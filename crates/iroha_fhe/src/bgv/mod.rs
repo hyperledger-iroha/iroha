@@ -29,8 +29,9 @@
 //! concrete upper-digit executor lowers precision on its validated tableau;
 //! no generic public precision cast, division or noise reset is exposed.
 //! A ciphertext at level `l` lives modulo
-//! `Q_l = q_0 * ... * q_l`. Polynomials are limb-major canonical residues in
-//! coefficient form; that is also the canonical encoding.
+//! `Q_l = q_0 * ... * q_l`. Ciphertext residues and canonical polynomial word arrays use limb-major
+//! coefficient order. Switching-key byte frames pack canonical residues in
+//! the profile's pinned NTT evaluation order.
 //!
 //! # Equations
 //!

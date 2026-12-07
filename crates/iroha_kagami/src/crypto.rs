@@ -267,7 +267,7 @@ mod tests {
         let sandbox_root = fs::canonicalize(sandbox.path()).expect("canonical custody sandbox");
         let out_dir = sandbox_root.join("custody");
         let args = Args {
-            algorithm: AlgorithmArg(Algorithm::Ed25519),
+            algorithm: AlgorithmArg::default(),
             seed: Some("42".repeat(32)),
             out_dir: out_dir.clone(),
             pop: false,
@@ -284,6 +284,7 @@ mod tests {
             ExposedPrivateKey::from_str(private_record.trim_end()).expect("parse private key");
         let reconstructed = KeyPair::from_private_key(exposed_private.0.clone())
             .expect("derive matching public key");
+        assert_eq!(reconstructed.algorithm(), Algorithm::MlDsa);
         assert_eq!(public_record, format!("{}\n", reconstructed.public_key()));
         assert_eq!(private_record, format!("{exposed_private}\n"));
         assert!(!output.contains(private_record.trim_end()));

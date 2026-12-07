@@ -23,7 +23,7 @@ from iroha_python.crypto import Ed25519KeyPair, NetworkId
 def _account(seed: int) -> str:
     public_key = Ed25519KeyPair.from_private_key(bytes([seed]) * 32).public_key
     return AccountAddress.from_account(
-        public_key=public_key,
+        algorithm="ed25519", public_key=public_key,
     ).to_i105(0x02F1)
 
 

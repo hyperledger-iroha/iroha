@@ -85,6 +85,11 @@ fn raw_npos_genesis_receives_the_chain_bound_localnet_epoch_seed() {
         localnet_staking_policy(REAL_GENESIS_ACCOUNT_KEYPAIR.public_key(), None, false).unwrap(),
     )
     .expect("generate NPoS localnet genesis");
+    assert!(
+        genesis
+            .crypto_admission_policy()
+            .allows(iroha_crypto::Algorithm::default())
+    );
     let parameters = genesis
         .effective_parameters()
         .expect("generated NPoS genesis parameters");

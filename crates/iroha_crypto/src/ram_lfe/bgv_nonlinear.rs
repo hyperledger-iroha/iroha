@@ -395,7 +395,11 @@ impl RamLfeBgvNonlinearPlanV1 {
             RamLfeBgvNonlinearShapeV1::Bounded => {
                 16 * shape.maximum_layer_payload_bytes() + shape.projection_payload_bytes()
             }
-            RamLfeBgvNonlinearShapeV1::Refresh => 1_962_112,
+            // The three unique maps at gate g retain 5g + 488 + 3(g mod 128)
+            // coordinates in total. Summing over g = 0..319 gives 463,904.
+            RamLfeBgvNonlinearShapeV1::Refresh => {
+                463_904 * size_of::<u16>() + shape.projection_payload_bytes()
+            }
         }
     }
     /// Exact retained support graphs, sharing only the identical bounded graph.

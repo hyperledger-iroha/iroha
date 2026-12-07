@@ -9,7 +9,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 use tokio_rustls::rustls::{
-    ServerConfig, ServerConnection, StreamOwned, crypto::ring, pki_types::PrivatePkcs8KeyDer,
+    ServerConfig, ServerConnection, StreamOwned, crypto::aws_lc_rs, pki_types::PrivatePkcs8KeyDer,
 };
 
 fn credential(bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
@@ -60,7 +60,7 @@ impl Server {
         let identity = rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
         let certificate_der = identity.cert.der().to_vec();
         let certificate = reqwest::Certificate::from_der(identity.cert.der()).unwrap();
-        let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()

@@ -146,7 +146,7 @@ impl RamLfeBgvAffinePlanV1 {
             std::array::from_ref(&input),
             layout,
             SlotLinearBudget {
-                coefficient_bytes: INPUT_COEFFICIENTS * std::mem::size_of::<u32>(),
+                coefficient_bytes: INPUT_COEFFICIENTS * std::mem::size_of::<u16>(),
                 layout_metadata_bytes: layout_bytes,
                 preparation_scratch_bytes: (SLOTS + 1) * std::mem::size_of::<u32>(),
                 output_residue_bytes: residue_bytes,

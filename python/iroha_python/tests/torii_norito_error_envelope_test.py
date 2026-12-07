@@ -200,7 +200,7 @@ def test_exact12_capability_transport_surfaces_the_norito_error_envelope_once(mo
     public_key = Ed25519KeyPair.from_private_key(bytes([0x11]) * 32).public_key
     canonical_auth = ToriiCanonicalRequestAuth(
         network_id=network_id.literal,
-        account_id=AccountAddress.from_account(public_key=public_key).to_i105(0x02F1),
+        account_id=AccountAddress.from_account(algorithm="ed25519", public_key=public_key).to_i105(0x02F1),
         signer=lambda _message: bytes([0x44]) * 64,
         timestamp_ms=4_102_444_801_000,
         nonce="privacy-capability-envelope-test",

@@ -62,7 +62,6 @@ libc = "0.2.177"
 blake3.workspace = true
 base64 = { workspace = true }
 hex = "0.4"
-x25519-dalek = "3.0.0"
 sorafs_car = { workspace = true, features = ["manifest"] }
 sorafs_manifest = { workspace = true }
 tracing.workspace = true

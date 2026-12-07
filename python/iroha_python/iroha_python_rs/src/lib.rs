@@ -1424,21 +1424,21 @@ fn parse_wallet_signature(fields: &Bound<'_, PyDict>) -> PyResult<WalletSignatur
         PyValueError::new_err("approve.signature is required")
     })?
     .extract::<Vec<u8>>()?;
-    let sig = fixed_array::<64>(&sig_bytes, "signature")?;
-    let algorithm = match fields.get_item("algorithm")? {
-        Some(value) if !value.is_none() => {
-            let alg_str = value.extract::<String>()?;
-            Algorithm::from_str(&alg_str).map_err(|_| {
-                PyValueError::new_err(format!(
-                    "unsupported connect signature algorithm `{alg_str}`"
-                ))
-            })?
-        }
-        _ => Algorithm::Ed25519,
-    };
+    let label: String = dict_require(fields, "algorithm", || {
+        PyValueError::new_err("wallet signature algorithm is required")
+    })?
+    .extract()?;
+    let algorithm = Algorithm::ALL
+        .iter()
+        .copied()
+        .find(|alg| alg.as_static_str() == label)
+        .ok_or_else(|| PyValueError::new_err("unknown Connect signature algorithm"))?;
+    if sig_bytes.len() != algorithm.signature_payload_len() {
+        return Err(PyValueError::new_err("wrong Connect signature length"));
+    }
     Ok(WalletSignatureV1::new(
         algorithm,
-        checked_signature_from_bytes_for_algorithm(&sig, algorithm, "approve.signature")?,
+        checked_signature_from_bytes_for_algorithm(&sig_bytes, algorithm, "approve.signature")?,
     ))
 }
 fn parse_connect_control(fields: &Bound<'_, PyDict>) -> PyResult<ConnectControlV1> {
@@ -1458,7 +1458,7 @@ fn parse_connect_control(fields: &Bound<'_, PyDict>) -> PyResult<ConnectControlV
                 PyValueError::new_err("open.app_public_key is required")
             })?
             .extract::<Vec<u8>>()?;
-            let app_pk = fixed_array::<32>(&pk_bytes, "app_public_key")?;
+            let app_pk = fixed_array::<1184>(&pk_bytes, "app_public_key")?;
             let network_id = *dict_require(payload, "network_id", || {
                 PyValueError::new_err("open.network_id is required")
             })?
@@ -1480,11 +1480,11 @@ fn parse_connect_control(fields: &Bound<'_, PyDict>) -> PyResult<ConnectControlV
             })
         }
         "Approve" => {
-            let pk_bytes = dict_require(payload, "wallet_public_key", || {
-                PyValueError::new_err("approve.wallet_public_key is required")
+            let pk_bytes = dict_require(payload, "wallet_ciphertext", || {
+                PyValueError::new_err("approve.wallet_ciphertext is required")
             })?
             .extract::<Vec<u8>>()?;
-            let wallet_pk = fixed_array::<32>(&pk_bytes, "wallet_public_key")?;
+            let wallet_ct = fixed_array::<1088>(&pk_bytes, "wallet_ciphertext")?;
             let account_id = dict_require(payload, "account_id", || {
                 PyValueError::new_err("approve.account_id is required")
             })?
@@ -1499,7 +1499,7 @@ fn parse_connect_control(fields: &Bound<'_, PyDict>) -> PyResult<ConnectControlV
             };
             let sig_wallet = parse_wallet_signature(payload)?;
             Ok(ConnectControlV1::Approve {
-                wallet_pk,
+                wallet_ct,
                 account_id,
                 permissions,
                 proof,
@@ -1894,7 +1894,7 @@ fn encode_frame_kind(py: Python<'_>, kind: &FrameKind) -> PyResult<Py<PyDict>> {
                     mapping.set_item("fields", fields)?;
                 }
                 ConnectControlV1::Approve {
-                    wallet_pk,
+                    wallet_ct,
                     account_id,
                     permissions,
                     proof,
@@ -1902,7 +1902,7 @@ fn encode_frame_kind(py: Python<'_>, kind: &FrameKind) -> PyResult<Py<PyDict>> {
                 } => {
                     mapping.set_item("control_type", "Approve")?;
                     let fields = PyDict::new(py);
-                    fields.set_item("wallet_public_key", PyBytes::new(py, wallet_pk))?;
+                    fields.set_item("wallet_ciphertext", PyBytes::new(py, wallet_ct))?;
                     fields.set_item("account_id", account_id)?;
                     fields.set_item("permissions", encode_permissions_dict(py, permissions))?;
                     fields.set_item("proof", encode_proof_dict(py, proof))?;
@@ -1981,14 +1981,12 @@ fn encode_frame_kind(py: Python<'_>, kind: &FrameKind) -> PyResult<Py<PyDict>> {
     Ok(mapping.unbind())
 }
 fn decode_connect_frame_bytes(bytes: &[u8]) -> PyResult<ConnectFrameV1> {
-    let (frame, used) = norito::core::decode_field_canonical::<ConnectFrameV1>(bytes)
-        .map_err(|err| PyValueError::new_err(format!("failed to decode connect frame: {err}")))?;
-    if used != bytes.len() {
-        return Err(PyValueError::new_err(
-            "connect frame payload contains trailing bytes",
-        ));
-    }
-    Ok(frame)
+    iroha_torii_shared::connect::decode_connect_frame_bare(bytes)
+        .map_err(|err| PyValueError::new_err(format!("failed to decode connect frame: {err}")))
+}
+fn encode_connect_frame_bytes(frame: &ConnectFrameV1) -> PyResult<Vec<u8>> {
+    iroha_torii_shared::connect::encode_connect_frame_bare(frame)
+        .map_err(|err| PyValueError::new_err(format!("failed to encode connect frame: {err}")))
 }
 fn sorafs_default_policy() -> AliasCachePolicy {
     AliasCachePolicy::new(
@@ -5142,7 +5140,7 @@ fn seal_connect_payload_py(
     let dir = parse_connect_direction(direction)?;
     let payload = parse_connect_payload(payload)?;
     let frame = connect_sdk::seal_envelope(&key_arr, &sid_arr, dir, sequence, payload);
-    let encoded = codec::Encode::encode(&frame);
+    let encoded = encode_connect_frame_bytes(&frame)?;
     Ok(Py::from(PyBytes::new(py, encoded.as_slice())))
 }
 #[pyfunction]
@@ -11835,19 +11833,22 @@ impl TransactionBuilder {
     }
     /// Finalize the transaction using a wallet-provided external signature.
     fn build_with_signature(&mut self, signature: &[u8]) -> PyResult<SignedTransactionEnvelope> {
-        ensure_ed25519_account(&self.authority)?;
+        let signatory =
+            require_single_signatory(&self.authority, "external transaction signature")?;
+        let (algorithm, _) = public_key_to_bytes(signatory, "account signatory public key")?;
         self.validate_executable()?;
-        if signature.len() != 64 {
+        if signature.len() != algorithm.signature_payload_len() {
             return Err(PyValueError::new_err(format!(
-                "Ed25519 signature must be 64 bytes, got {}",
+                "{algorithm} signature must be {} bytes, got {}",
+                algorithm.signature_payload_len(),
                 signature.len()
             )));
         }
         let signed = self.to_model_builder().build_with_signature(
             checked_signature_from_bytes_for_algorithm(
                 signature,
-                Algorithm::Ed25519,
-                "Ed25519 signature",
+                algorithm,
+                "transaction signature",
             )?,
         );
         signed.verify_signature().map_err(|err| {
@@ -15501,7 +15502,7 @@ fn encode_connect_frame_py(py: Python<'_>, frame: &Bound<'_, PyDict>) -> PyResul
         seq,
         kind,
     };
-    let encoded = norito::codec::Encode::encode(&proto_frame);
+    let encoded = encode_connect_frame_bytes(&proto_frame)?;
     Ok(Py::from(PyBytes::new(py, encoded.as_slice())))
 }
 #[pyfunction]

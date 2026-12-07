@@ -119,7 +119,7 @@ test("an externally signed payload hash finalizes to the native transaction hash
       publicKey: WALLET.publicKey,
       authority: WALLET.accountId,
     }),
-    /64 Ed25519 signature bytes/u,
+    /Signature verification failed/u,
   );
   assert.throws(
     () => transactionPayloadSigningHash(Buffer.concat([draft.payloadBytes, Buffer.from([0])])),

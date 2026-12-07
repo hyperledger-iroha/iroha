@@ -243,11 +243,9 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
   HTTP 409 `already_committed` or `already_enqueued` resubmission rejection.
 - Fixed: `getBlock` and other explorer block records accept the
   `hash:<HEX>#<CRC>` literals Torii renders instead of rejecting every block.
-- Fixed: Connect app sessions encode and strictly decode plain frames in the
-  native relay layout (`[u8; 32]` sid and X25519 keys element-framed;
-  `sig_wallet` as a u32 algorithm plus an element-framed signature), pinned by
-  live TAIRA relay frames in `fixtures/connect/relay_frames_v1.json`. The
-  previous raw-array layout was closed by the relay and is now rejected.
+- Connect v1 sessions use ML-KEM-768. The app sends its encapsulation key,
+  and the wallet returns a ciphertext and signs its approval with its I105
+  account key. Rust and SDK fixtures pin the relay frames and encrypted reply.
   `CONNECT_SIGN_REQUEST_TX_FRAME_OVERHEAD_V1` is now 472 bytes.
 - Fixed: SNS suffix policies decode the native tagged `status` and
   `auction_kind` values (`{"status": ..., "detail": null}`), and a Connect app
@@ -670,10 +668,8 @@ All notable changes to `@iroha/iroha-js` are documented in this file.
   Node-crypto fallback when the host binary is absent while preserving
   fail-closed behavior for present-but-unverified binaries. Shipped account
   examples are curve-valid canonical I105 literals and are regression-scanned.
-- Fixed the built-in browser Connect approval handoff: browser Connect verifies
-  the `{accountId, walletPublicKey, signature}` proof, while the Nexus facade
-  projects the account and derives its Ed25519 controller instead of treating
-  the X25519 `walletPublicKey` as a transaction key. Verified approvals are now
+- The browser verifies the wallet signature against the canonical single-key
+  account. The Nexus facade preserves that signing key. Verified approvals are
   returned as detached per-consumer snapshots, and a second approval frame
   closes the session without replacing the first identity. Submissions using
   `{wait: true, signal}` enforce intrinsic cancellation before dispatch and

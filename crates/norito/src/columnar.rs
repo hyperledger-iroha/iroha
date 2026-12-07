@@ -2875,114 +2875,6 @@ pub fn view_aos_u64_enum_bool(body: &[u8]) -> Result<AosU64EnumBoolView<'_>, Err
     Ok(AosU64EnumBoolView { n, body, rows })
 }
 
-// -- Test-only helpers -------------------------------------------------------
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn encode_ncb_u64_str_u32_bool_force_u32_delta(
-    rows: &[(u64, &str, u32, bool)],
-) -> Vec<u8> {
-    // Force: ids non-delta, names offsets-based, u32 delta
-    let n = rows.len();
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&(n as u32).to_le_bytes());
-    buf.push(DESC_U64_STR_U32DELTA_BOOL);
-    // ids
-    pad_to(&mut buf, 8);
-    for &(id, _, _, _) in rows {
-        buf.extend_from_slice(&id.to_le_bytes());
-    }
-    // names offsets-based
-    pad_to(&mut buf, 4);
-    let base_off = buf.len();
-    buf.extend(std::iter::repeat_n(0u8, 4 * (n + 1)));
-    let mut acc: u32 = 0;
-    let mut offs = Vec::with_capacity(n + 1);
-    offs.push(0);
-    for &(_, s, _, _) in rows {
-        let b = s.as_bytes();
-        acc = acc.wrapping_add(b.len() as u32);
-        offs.push(acc);
-        buf.extend_from_slice(b);
-    }
-    for (i, v) in offs.iter().enumerate() {
-        let p = base_off + i * 4;
-        buf[p..p + 4].copy_from_slice(&v.to_le_bytes());
-    }
-    // u32 delta
-    pad_to(&mut buf, 4);
-    if n > 0 {
-        buf.extend_from_slice(&rows[0].2.to_le_bytes());
-        let mut prev = rows[0].2 as i64;
-        for &(_, _, v, _) in rows.iter().skip(1) {
-            let d = (v as i64) - prev;
-            prev = v as i64;
-            write_var_u64(&mut buf, zigzag_encode(d));
-        }
-    }
-    // flags
-    let bit_bytes = n.div_ceil(8);
-    let start = buf.len();
-    buf.extend(std::iter::repeat_n(0u8, bit_bytes));
-    for (i, &(_, _, _, f)) in rows.iter().enumerate() {
-        if f {
-            buf[start + (i / 8)] |= 1u8 << (i % 8);
-        }
-    }
-    buf
-}
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn encode_ncb_u64_bytes_u32_bool_force_u32_delta(
-    rows: &[(u64, &[u8], u32, bool)],
-) -> Vec<u8> {
-    // Force: ids non-delta, bytes offsets+blob, u32 delta
-    let n = rows.len();
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&(n as u32).to_le_bytes());
-    buf.push(DESC_U64_BYTES_U32DELTA_BOOL);
-    // ids
-    pad_to(&mut buf, 8);
-    for &(id, _, _, _) in rows {
-        buf.extend_from_slice(&id.to_le_bytes());
-    }
-    // bytes offsets+blob
-    pad_to(&mut buf, 4);
-    let base_off = buf.len();
-    buf.extend(std::iter::repeat_n(0u8, 4 * (n + 1)));
-    let mut acc: u32 = 0;
-    let mut offs = Vec::with_capacity(n + 1);
-    offs.push(0);
-    for &(_, b, _, _) in rows {
-        acc = acc.wrapping_add(b.len() as u32);
-        offs.push(acc);
-        buf.extend_from_slice(b);
-    }
-    for (i, v) in offs.iter().enumerate() {
-        let p = base_off + i * 4;
-        buf[p..p + 4].copy_from_slice(&v.to_le_bytes());
-    }
-    // u32 delta
-    pad_to(&mut buf, 4);
-    if n > 0 {
-        buf.extend_from_slice(&rows[0].2.to_le_bytes());
-        let mut prev = rows[0].2 as i64;
-        for &(_, _, v, _) in rows.iter().skip(1) {
-            let d = (v as i64) - prev;
-            prev = v as i64;
-            write_var_u64(&mut buf, zigzag_encode(d));
-        }
-    }
-    // flags
-    let bit_bytes = n.div_ceil(8);
-    let start = buf.len();
-    buf.extend(std::iter::repeat_n(0u8, bit_bytes));
-    for (i, &(_, _, _, f)) in rows.iter().enumerate() {
-        if f {
-            buf[start + (i / 8)] |= 1u8 << (i % 8);
-        }
-    }
-    buf
-}
 /// Owned enum used by the enum-shaped adaptive encoder/decoder.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowEnumOwned {
@@ -4317,17 +4209,6 @@ fn write_str_columns(
     let bytes = sink.into_inner();
     debug_assert_eq!(bytes.len(), capacity);
     Some(bytes)
-}
-
-#[inline]
-#[cfg(test)]
-fn write_var_u64(buf: &mut Vec<u8>, v: u64) {
-    let mut vv = v;
-    while vv >= 0x80 {
-        buf.push((vv as u8) | 0x80);
-        vv >>= 7;
-    }
-    buf.push(vv as u8);
 }
 
 struct DeltaSizeTracker {

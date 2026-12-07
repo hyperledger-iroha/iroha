@@ -1,3 +1,4 @@
+import type { CryptoAlgorithm } from "./index.js";
 import type { NexusTransactionCodec } from "./nexus-app.js";
 import type { NetworkId } from "./index.js";
 
@@ -125,7 +126,7 @@ export interface BrowserTransactionSignable {
   payloadHashHex?: string;
   authority: string;
   signingPublicKey?: BrowserTransactionBytes | string;
-  signatureAlgorithm?: "ed25519" | 0;
+  signatureAlgorithm?: CryptoAlgorithm;
 }
 
 export interface BrowserTransactionSignableConstraints {
@@ -142,12 +143,12 @@ export interface ValidatedBrowserTransactionSignable {
   payloadHashHex: string;
   authority: string;
   signingPublicKey: Uint8Array;
-  signatureAlgorithm: "ed25519";
+  signatureAlgorithm: CryptoAlgorithm;
 }
 
 export interface BrowserTransactionSignatureObject {
-  algorithm?: "ed25519" | 0;
-  alg?: "ed25519" | 0;
+  algorithm?: CryptoAlgorithm;
+  alg?: CryptoAlgorithm;
   signature?: BrowserTransactionBytes | string;
   bytes?: BrowserTransactionBytes | string;
   payload?: BrowserTransactionBytes | string;

@@ -18,7 +18,7 @@ dev-tools = []
 # Diagnostic arithmetic fixtures; request only from development dependencies.
 bfv-test-fixtures = []
 # General application surface. Consensus-only consumers should use
-# `consensus` so they do not pull PQC and batch-verification helpers.
+# `consensus` so they do not pull batch-verification and BFV acceleration helpers.
 application = ["rand", "json", "ecc-batch", "bfv-accel", "pqc"]
 # Select the native Ed25519 kernels on supported CPUs.
 consensus = ["rand", "bls", "ed25519-native", "ed25519-dalek/fast"]
@@ -43,7 +43,8 @@ crypto-parity-tests = ["dep:amcl", "dep:openssl", "dep:secp256k1"]
 bls = ["dep:arrayvec", "dep:ark-serialize", "dep:blst", "dep:blstrs", "dep:group", "dep:pairing", "dep:w3f-bls", "dep:rand_chacha_03"]
 
 # Allow creating key using random number generator which is tricky in some environments like Smart Contracts
-rand = []
+# Random key generation includes the backend for the default ML-DSA-65 signer.
+rand = ["pqc"]
 # Enable parallel helpers for Merkle tree construction
 rayon = ["dep:rayon"]
 # Enable elliptic-curve batch verification (deterministic) where available.

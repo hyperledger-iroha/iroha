@@ -4,12 +4,12 @@ export { AccountAddressError, AccountAddressErrorCode } from "./addressErrors.js
 "use strict";
 
 import {
-  ED25519_ALGORITHM,
   JS_TYPE_BIGINT,
   JS_TYPE_NUMBER,
   JS_TYPE_OBJECT,
   JS_TYPE_STRING,
 } from "./commonLiterals.js";
+import { CRYPTO_ALGORITHMS } from "./cryptoAlgorithms.js";
 import { blake2b256 } from "./blake2b.js";
 import { assertValidEd25519PublicKey } from "./ed25519Strict.js";
 import { defaultNativeRuntime, resolveNativeRuntimeBinding } from "./nativeRuntime.js";
@@ -777,7 +777,7 @@ export class AccountAddress {
         `AccountAddress.fromAccount options contains unsupported fields: ${extras.join(", ")}`,
       );
     }
-    const { publicKey, algorithm = ED25519_ALGORITHM } = options;
+    const { publicKey, algorithm = CRYPTO_ALGORITHMS.ML_DSA } = options;
     const header = {
       version: HEADER_VERSION_V1,
       classId: AddressClass.SINGLE_KEY,

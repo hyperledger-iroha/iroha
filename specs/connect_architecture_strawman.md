@@ -27,7 +27,7 @@ Swift, Android, and JavaScript SDKs.
       │                    │ 2. route frame     │
       │                    │────────────────────│
       │                    │                    │
-      │                    │     3. approve frame (wallet pk, account,
+      │                    │     3. approve frame (KEM ciphertext, account,
       │                    │        permissions, proof/attest)
       │<────────────────────────────────────────│
       │                    │                    │
@@ -49,7 +49,7 @@ All SDKs MUST use the canonical Norito schema defined in `connect_norito_bridge`
 - `ConnectFrameV1` (ciphertext frames w/ AEAD payload)
 - Control codes:
   - `open_ext` (metadata, permissions)
-  - `approve_ext` (account, permissions, proofs, signature)
+  - `mlkem768_approve_with_alg` (ciphertext, account, permissions, proofs, signature)
   - `reject`, `close`, `ping/pong`, `error`
 
 Swift uses the Norito bridge and fails closed when the XCFramework is missing:
@@ -57,7 +57,7 @@ Swift uses the Norito bridge and fails closed when the XCFramework is missing:
 | Function | Description | Status |
 |----------|-------------|--------|
 | `connect_norito_encode_control_open_ext` | dApp open frame | Implemented in bridge |
-| `connect_norito_encode_control_approve_ext` | Wallet approval | Implemented |
+| `connect_norito_encode_control_mlkem768_approve_with_alg` | Wallet approval | Implemented |
 | `connect_norito_encode_envelope_sign_request_tx/raw` | Sign requests | Implemented |
 | `connect_norito_encode_envelope_sign_result_ok/err` | Sign results | Implemented |
 | `connect_norito_decode_*` | Parsing for wallets/dApps | Implemented |
@@ -68,7 +68,7 @@ Swift uses the Norito bridge and fails closed when the XCFramework is missing:
   the shared bridge.
 - Android and JavaScript expose the same envelope families, error codes, and
   metadata keys.
-- Cross-SDK fixtures and integration tests keep X25519 key exchange, AEAD,
+- Cross-SDK fixtures and integration tests keep ML-KEM-768 encapsulation, AEAD,
   sequence, and Norito behaviour aligned.
 
 ## Transport Contract
@@ -110,32 +110,21 @@ Swift uses the Norito bridge and fails closed when the XCFramework is missing:
 ### Session identifiers & salts
 
 - `sid` is exactly
-  `BLAKE2b-256("iroha-connect|sid|" || network_id_raw_32 || app_ephemeral_pk || nonce16)`.
+  `BLAKE2b-256("iroha-connect|sid|ml-kem-768|" || network_id_raw_32 || app_ephemeral_pk || nonce16)`.
   `network_id_raw_32` is the exact genesis-derived `NetworkId` payload, never
   a display label or legacy chain identifier. DApps send all four committed
   fields to `/v1/connect/session`; Torii rejects noncanonical encodings,
   cross-network SIDs, duplicate registration, and response substitution.
-- The same salt feeds every key-derivation step so SDKs never rely on entropy harvested from the host platform.
+- Traffic keys use the salt `BLAKE2b-256("iroha-connect|salt|ml-kem-768|" || sid)`.
 
 ### Ephemeral key handling
 
-- Every session uses fresh X25519 key material. Provider-neutral software-backed
-  custody is valid on every platform. Applications may explicitly select
-  Keychain/Secure Enclave custody through `ConnectCrypto` on Swift or
-  StrongBox/TEE-backed keystores on Android; JS requires a secure-context
-  WebCrypto instance or the native `iroha_js_host` plug-in.
-- Open frames include the dApp ephemeral public key plus an optional attestation
-  bundle. Wallet approvals return the wallet public key and any hardware
-  attestation needed only when an application explicitly selects that
-  compliance profile. Hardware custody and attestation are not ordinary Connect
-  build, test, governance, deployment, or release gates.
-- Attestation payloads follow the accepted schema:
-  `attestation { platform, evidence_b64, statement_hash }`.
-  Browsers may omit the block; native wallets include it whenever hardware-backed keys are in use.
+- The application generates a fresh ML-KEM-768 encapsulation and decapsulation key pair using system entropy. The launch URI and Open carry the 1,184-byte encapsulation key. The wallet checks the Open against the original launch and encapsulates to this key.
+- Approve carries the 1,088-byte ML-KEM ciphertext. The app verifies the signed approval before decapsulating. Each plaintext control encodes its KEM field as a little-endian u64 byte count followed by raw octets.
 
 ### Directional keys & AEAD
 
-- Shared secrets are expanded with HKDF-SHA256 (via the Rust bridge helpers) and domain-separated info strings:
+- The 32-byte ML-KEM shared secret is expanded with HKDF-SHA256 (via the Rust bridge helpers) and domain-separated info strings:
   - `iroha-connect|k_app` → app→wallet traffic.
   - `iroha-connect|k_wallet` → wallet→app traffic.
 - AEAD is ChaCha20-Poly1305 for the v1 envelope (`connect_norito_bridge` exposes helpers on every platform).
@@ -148,8 +137,9 @@ Swift uses the Norito bridge and fails closed when the XCFramework is missing:
   constraint, and requested permissions. A second Open terminates the session.
 - Approve carries a canonical account identifier and a detached account-key
   signature. The preimage binds the exact NetworkId and encoded constraints,
-  SID, application and wallet X25519 keys, account identifier, accepted
+  SID, suite tag `kem=ml-kem-768`, application encapsulation key (`app_pk`), wallet ciphertext (`wallet_ct`), account identifier, accepted
   permissions, optional sign-in proof, and the session relay-auth hash.
+- The signature carries the canonical `iroha_crypto::Algorithm` discriminant of its single-key account. New signing keys default to ML-DSA-65 (`ml-dsa`, tag 4). Existing Ed25519, SM2, GOST and other supported accounts use their own signing algorithms.
 - Torii verifies this account signature before delivering Approve. Wrong-network
   Open frames, signed-field substitution, approval-before-Open, and a second
   approval terminate the session. There is no legacy chain-label or unsigned
@@ -220,7 +210,7 @@ live in the sibling `iroha-docs` repository at
 
 - **Surfaces considered:** WebSocket transport, Norito bridge encode/decode,
   journal persistence, telemetry exporters, and app-facing callbacks.
-- **Primary goals:** protect session secrets (X25519 keys, derived AEAD keys,
+- **Primary goals:** protect session secrets (ML-KEM decapsulation keys and shared secrets, derived AEAD keys,
   nonce/sequence counters) from leaks in logs/telemetry, prevent replay and
   downgrade attacks, and bound retention of journals and anomaly reports.
 - **Mitigations codified:**

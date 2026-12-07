@@ -138,7 +138,7 @@ fn check_key_codecs(profile: &BgvProfile, keys: &KeySet, section: &Section<'_>, 
     let relinearization_frame = relinearization.to_bytes(profile).expect("frame");
     assert_eq!(
         relinearization_frame,
-        frame(&[0, 0, 0, 0, 0], &relinearization_words)
+        section.bytes("relinearization_key_frame")
     );
     let galois_words = section.words("galois_key");
     let galois = SwitchingKey::from_canonical_words(
@@ -148,10 +148,8 @@ fn check_key_codecs(profile: &BgvProfile, keys: &KeySet, section: &Section<'_>, 
     )
     .expect("galois key");
     assert_eq!(Some(&galois), keys.evaluation.galois(element));
-    let mut galois_header = vec![1_u8];
-    galois_header.extend_from_slice(&element.to_le_bytes());
     let galois_frame = galois.to_bytes(profile).expect("frame");
-    assert_eq!(galois_frame, frame(&galois_header, &galois_words));
+    assert_eq!(galois_frame, section.bytes("galois_key_frame"));
     // Evaluation keys: the two frames in order, and back.
     let evaluation =
         EvaluationKeys::from_keys(profile, relinearization, [galois]).expect("evaluation keys");

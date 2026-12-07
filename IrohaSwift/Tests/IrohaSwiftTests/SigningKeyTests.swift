@@ -330,12 +330,12 @@ final class SigningKeyTests: XCTestCase {
                 vector.name
             )
             if vector.valid {
-                let constructed = try AccountAddress.fromAccount(publicKey: publicKey)
+                let constructed = try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "ed25519")
                 XCTAssertEqual(try constructed.canonicalBytes(), canonical, vector.name)
                 XCTAssertNoThrow(try AccountAddress.fromCanonicalBytes(canonical), vector.name)
             } else {
                 XCTAssertThrowsError(
-                    try AccountAddress.fromAccount(publicKey: publicKey),
+                    try AccountAddress.fromAccount(publicKey: publicKey, algorithm: "ed25519"),
                     vector.name
                 ) { error in
                     XCTAssertEqual(error as? AccountAddressError, .invalidPublicKey, vector.name)
@@ -359,7 +359,7 @@ final class SigningKeyTests: XCTestCase {
         XCTAssertNotEqual(keySlice.startIndex, 0)
         XCTAssertTrue(Ed25519PublicKeyAdmission.isValidPublicKey(keySlice))
 
-        let address = try AccountAddress.fromAccount(publicKey: keySlice)
+        let address = try AccountAddress.fromAccount(publicKey: keySlice, algorithm: "ed25519")
         let canonical = try address.canonicalBytes()
         var framedAddress = Data([0xAA, 0xBB])
         framedAddress.append(canonical)

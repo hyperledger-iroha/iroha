@@ -658,11 +658,6 @@ int32_t connect_norito_encode_envelope_sign_request_raw(
     const uint8_t* bytes, unsigned long bytes_len,
     uint8_t** out_ptr, unsigned long* out_len);
 
-int32_t connect_norito_encode_envelope_sign_result_ok(
-    uint64_t seq,
-    const uint8_t* sig, unsigned long sig_len,
-    uint8_t** out_ptr, unsigned long* out_len);
-
 // Encode the current signature algorithm and its exact signature bytes.
 int32_t connect_norito_encode_envelope_sign_result_ok_with_alg(
     uint64_t seq,
@@ -1159,21 +1154,21 @@ int32_t connect_norito_decode_control_kind(
     const uint8_t* inp, unsigned long inp_len,
     uint8_t* out_sid, uint8_t* out_dir, uint64_t* out_seq, uint16_t* out_kind);
 
-int32_t connect_norito_decode_control_open_pub(
+int32_t connect_norito_decode_control_mlkem768_open_key(
     const uint8_t* inp, unsigned long inp_len,
-    uint8_t* out_pk);
+    uint8_t* out_pk, unsigned long out_len);
 
-int32_t connect_norito_decode_control_approve_pub(
+int32_t connect_norito_decode_control_mlkem768_wallet_ciphertext(
     const uint8_t* inp, unsigned long inp_len,
-    uint8_t* out_pk);
+    uint8_t* out_pk, unsigned long out_len);
 
 int32_t connect_norito_decode_control_approve_account(
     const uint8_t* inp, unsigned long inp_len,
     uint8_t** out_ptr, unsigned long* out_len);
 
-int32_t connect_norito_decode_control_approve_sig(
+int32_t connect_norito_decode_control_approve_signature_bytes(
     const uint8_t* inp, unsigned long inp_len,
-    uint8_t* out_sig); // 64 bytes
+    uint8_t** out_ptr, unsigned long* out_len);
 
 // Return the current wallet signature algorithm label from an Approve frame.
 int32_t connect_norito_decode_control_approve_sig_alg(
@@ -1241,7 +1236,7 @@ int32_t connect_norito_connect_approval_preimage(
     const uint8_t* sid, unsigned long sid_len,
     const uint8_t* app_pk, unsigned long app_pk_len,
     const uint8_t* nonce, unsigned long nonce_len,
-    const uint8_t* wallet_pk, unsigned long wallet_pk_len,
+    const uint8_t* wallet_ct, unsigned long wallet_ct_len,
     const char* account_id, unsigned long account_id_len,
     const uint8_t* permissions_json, unsigned long permissions_len,
     const uint8_t* proof_json, unsigned long proof_len,
@@ -1253,7 +1248,7 @@ int32_t connect_norito_connect_verify_approval(
     const uint8_t* sid, unsigned long sid_len,
     const uint8_t* app_pk, unsigned long app_pk_len,
     const uint8_t* nonce, unsigned long nonce_len,
-    const uint8_t* wallet_pk, unsigned long wallet_pk_len,
+    const uint8_t* wallet_ct, unsigned long wallet_ct_len,
     const char* account_id, unsigned long account_id_len,
     const uint8_t* permissions_json, unsigned long permissions_len,
     const uint8_t* proof_json, unsigned long proof_len,
@@ -1261,15 +1256,24 @@ int32_t connect_norito_connect_verify_approval(
     const char* algorithm, unsigned long algorithm_len,
     const uint8_t* signature, unsigned long signature_len);
 
-int32_t connect_norito_connect_generate_keypair(uint8_t* out_pk, uint8_t* out_sk);
-int32_t connect_norito_connect_public_from_private(
-    const uint8_t* private_key, uint8_t* out_pk);
-int32_t connect_norito_connect_derive_keys(
-    const uint8_t* private_key,
-    const uint8_t* peer_public_key,
-    const uint8_t* sid,
-    uint8_t* out_app_key,
-    uint8_t* out_wallet_key);
+int32_t connect_norito_connect_mlkem768_keypair(
+    uint8_t* out_pk, unsigned long out_pk_len,
+    uint8_t* out_sk, unsigned long out_sk_len);
+int32_t connect_norito_connect_mlkem768_public_from_private(
+    const uint8_t* sk, unsigned long sk_len,
+    uint8_t* out_pk, unsigned long out_pk_len);
+int32_t connect_norito_connect_mlkem768_encapsulate(
+    const uint8_t* pk, unsigned long pk_len,
+    const uint8_t* sid, unsigned long sid_len,
+    uint8_t* out_ct, unsigned long out_ct_len,
+    uint8_t* out_app, unsigned long out_app_len,
+    uint8_t* out_wallet, unsigned long out_wallet_len);
+int32_t connect_norito_connect_mlkem768_decapsulate(
+    const uint8_t* sk, unsigned long sk_len,
+    const uint8_t* ct, unsigned long ct_len,
+    const uint8_t* sid, unsigned long sid_len,
+    uint8_t* out_app, unsigned long out_app_len,
+    uint8_t* out_wallet, unsigned long out_wallet_len);
 int32_t connect_norito_connect_encrypt_envelope(
     const uint8_t* key,
     const uint8_t* sid,
@@ -1293,22 +1297,11 @@ int32_t connect_norito_encode_control_open_ext(
     const uint8_t* permissions_json, unsigned long permissions_len,
     uint8_t** out_ptr, unsigned long* out_len);
 
-int32_t connect_norito_encode_control_approve_ext(
+int32_t connect_norito_encode_control_mlkem768_approve_with_alg(
     const uint8_t* sid,
     uint8_t dir,
     uint64_t seq,
-    const uint8_t* wallet_pk, unsigned long wallet_pk_len,
-    const char* account_id,
-    const uint8_t* permissions_json, unsigned long permissions_len,
-    const uint8_t* proof_json, unsigned long proof_len,
-    const uint8_t* sig, unsigned long sig_len,
-    uint8_t** out_ptr, unsigned long* out_len);
-
-int32_t connect_norito_encode_control_approve_ext_with_alg(
-    const uint8_t* sid,
-    uint8_t dir,
-    uint64_t seq,
-    const uint8_t* wallet_pk,
+    const uint8_t* wallet_ct, unsigned long wallet_ct_len,
     const char* account_id,
     unsigned long account_len,
     const char* permissions_json,

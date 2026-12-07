@@ -717,6 +717,49 @@ fn secret_key_custody_frames_are_cleared_on_success_error_and_unwind() {
     fixtures::disarm_fault();
 }
 
+#[test]
+fn packed_switching_key_frame_scratch_and_partial_digits_clear() {
+    let profile = profile();
+    let secret = fixtures::secret_key(&profile, &mut FixtureEntropy::new(master(7))).unwrap();
+    let key = fixtures::switching_key(
+        &profile,
+        &secret,
+        SwitchingKeyKind::Galois(5),
+        &mut FixtureEntropy::new(master(8)),
+    )
+    .unwrap();
+    let (frame, encoding) = observe(POLYNOMIAL_BYTES, || key.to_bytes(&profile).unwrap());
+    assert_eq!(encoding.freed, 0, "packing borrows the resident limbs");
+    let ((), success) = observe(POLYNOMIAL_BYTES, || {
+        drop(SwitchingKey::from_bytes(&profile, &frame).unwrap())
+    });
+    assert_cleared("decoded digits", success);
+    assert_eq!(success.freed, 2 * profile.digit_count());
+
+    let mut invalid = frame.clone();
+    // Set just the final 41-bit special-prime residue to its largest bit pattern.
+    for bit in invalid.len() * 8 - 41..invalid.len() * 8 {
+        invalid[bit / 8] |= 1 << (bit % 8);
+    }
+    let (error, rejected) = observe(POLYNOMIAL_BYTES, || {
+        SwitchingKey::from_bytes(&profile, &invalid).err()
+    });
+    assert!(matches!(error, Some(BgvError::NonCanonical { .. })));
+    assert_cleared("partially decoded last digit", rejected);
+    assert_eq!(rejected.freed, success.freed);
+
+    fixtures::arm_fault(FaultPoint::SwitchingKeyAfterFirstDigit);
+    let (result, unwound) = observe(POLYNOMIAL_BYTES, || {
+        catch_unwind(AssertUnwindSafe(|| {
+            SwitchingKey::from_bytes(&profile, &frame)
+        }))
+    });
+    fixtures::disarm_fault();
+    assert!(result.is_err());
+    assert_cleared("decoder unwind after one digit", unwound);
+    assert_eq!(unwound.freed, 2);
+}
+
 /// An explicit offline threshold, independent of consensus membership.
 fn threshold_context(profile: &BgvProfile) -> iroha_fhe::bgv::threshold::ThresholdContext {
     iroha_fhe::bgv::threshold::ThresholdContext::new(profile, [41; 32], 12, 2, vec![1, 2, 7])

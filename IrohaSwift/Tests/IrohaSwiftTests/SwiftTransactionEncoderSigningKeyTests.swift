@@ -15,9 +15,9 @@ final class SwiftTransactionEncoderSigningKeyTests: XCTestCase {
             try failRequiredNativeTestCapability("Invalid fixture private key")
         }
         let signingKey = try SigningKey.fromMultihashPrivateKey(privateKeyBytes)
-        let authority = try AccountId.make(publicKey: try signingKey.publicKey())
+        let authority = try AccountId.make(publicKey: try signingKey.publicKey(), algorithm: signingKey.algorithm.wireName)
         let sponsorKeypair = try Keypair(privateKeyBytes: Data(repeating: 0x12, count: 32))
-        let sponsor = try AccountId.make(publicKey: sponsorKeypair.publicKey)
+        let sponsor = try AccountId.make(publicKey: sponsorKeypair.publicKey, algorithm: "ed25519")
         let programId = try FeeSponsorProgramId(sponsor: sponsor, name: "wallet_fx")
         let request = TransferRequest(networkId: TestNetworkIds.canonical,
                                       authority: authority,

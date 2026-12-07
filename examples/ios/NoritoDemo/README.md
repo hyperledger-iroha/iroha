@@ -26,7 +26,7 @@ Environment bootstrap
   - `CONNECT_NETWORK_ID` — exact canonical checksummed `NetworkId` bound into the SID and `Open` constraints.
   - The app generates a fresh app key and non-zero 16-byte nonce, derives the SID from those inputs, and rejects substituted session responses; an arbitrary SID cannot be configured.
   - `CONNECT_ROLE` — default role in the picker (`app` or `wallet`).
-  - Optional helpers: `CONNECT_PEER_PUB_B64`, `CONNECT_SHARED_KEY_B64`,
+  - Optional approval inputs include
     `CONNECT_APPROVE_ACCOUNT_ID`, `CONNECT_APPROVE_PRIVATE_KEY_B64`, `CONNECT_APPROVE_SIGNATURE_B64`.
 
 Provisioning manifest status (OA12)
@@ -42,18 +42,18 @@ Next steps
 - When `NoritoBridge.xcframework` is linked, the demo UI exposes encrypted send/receive using the bridge.
 
 Key derivation (demo)
-- The SwiftUI demo includes X25519 + HKDF-SHA256 key derivation UI. Generate a local ephemeral key and paste the peer’s base64 public key to derive direction keys.
-- Derived keys are used automatically for encryption/decryption; the `AEAD Key` field is a manual diagnostic input.
-- Connect key derivation requires NoritoBridge's `BLAKE2b-256("iroha-connect|salt|" || sid)` salt. The demo fails closed if the bridge primitive is unavailable.
+- The app generates an ephemeral ML-KEM-768 key pair for its session.
+- Encrypted messages use the authenticated session’s direction keys.
+- Connect key derivation requires NoritoBridge's `BLAKE2b-256("iroha-connect|salt|ml-kem-768|" || sid)` salt. The demo fails closed if the bridge primitive is unavailable.
 
 Control handshake + auto keying
 - App role auto-sends the one-shot, sequence-1 `Open` control frame bound to the exact `NetworkId`, app public key, and launch nonce after WS connects.
-- Wallet role derives keys on `Open` and can sign/send `Approve` with account_id and signature via the UI.
-- App role derives keys on `Approve`. The derived keys populate the demo’s AEAD fields automatically.
+- Wallet role checks the launch key and encapsulates on `Open` and can sign/send `Approve` with account_id and signature via the UI.
+- App role verifies the wallet account signature, then decapsulates the signed ciphertext on `Approve`. The derived keys populate the demo’s AEAD fields automatically.
 - The Connect handshake is disabled when the required bridge controls are unavailable.
 
 Approve UI (wallet)
-- Fields: Account ID, wallet Ed25519 private key (base64), signature output (base64).
+- Fields: Account ID, wallet account private-key multihash (base64), signature output (base64).
 - "Sign Approve" must use the SDK/native approval preimage, which binds the exact `NetworkId`, constraints, SID, app and wallet keys, canonical I105 account, accepted permissions/proof, and relay token.
 - "Send Approve" transmits the control with account_id and signature.
 

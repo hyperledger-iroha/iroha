@@ -7,7 +7,7 @@ final class SignedTransactionEnvelopeValidationTests: XCTestCase {
 
     private func fixture() throws -> (SignedTransactionEnvelope, String, Data) {
         let key = try Keypair(privateKeyBytes: Data(repeating: 0x35, count: 32))
-        let authority = try AccountId.make(publicKey: key.publicKey)
+        let authority = try AccountId.make(publicKey: key.publicKey, algorithm: "ed25519")
         let payload = try CanonicalUnsignedTransactionTestSupport.genericPayload(authority: authority)
         let envelope = try InstructionTransactionV1.envelope(
             payload: payload, signature: key.sign(InstructionTransactionV1.signingMessage(payload: payload)),
@@ -34,7 +34,7 @@ final class SignedTransactionEnvelopeValidationTests: XCTestCase {
         XCTAssertThrowsError(try sdk.requireCanonicalSignedEnvelope(envelope: original,
             expectedNetworkId: NetworkId(bytes: Data(repeating: 0x94, count: 32)),
             expectedAuthority: authority))
-        let other = try AccountId.make(publicKey: Keypair(privateKeyBytes: Data(repeating: 0x36, count: 32)).publicKey)
+        let other = try AccountId.make(publicKey: Keypair(privateKeyBytes: Data(repeating: 0x36, count: 32)).publicKey, algorithm: "ed25519")
         XCTAssertThrowsError(try sdk.requireCanonicalSignedEnvelope(envelope: original,
             expectedNetworkId: TestNetworkIds.canonical, expectedAuthority: other))
         let candidates = [

@@ -41,8 +41,8 @@ export interface IrohaConnectApproval {
   readonly accountId: string;
   /** Ed25519 key bound to `accountId` by the approval proof. */
   readonly signingPublicKey: Uint8Array;
-  /** Ephemeral X25519 key of the encrypted Connect transport. */
-  readonly walletPublicKey: Uint8Array;
+  /** ML-KEM-768 ciphertext of the encrypted Connect transport. */
+  readonly walletCiphertext: Uint8Array;
   readonly sid: string;
   readonly toriiUrl: string;
 }

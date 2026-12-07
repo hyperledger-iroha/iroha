@@ -30,7 +30,7 @@ function ed25519PublicKeyBytes() {
 }
 
 function demoAccountId() {
-  const address = AccountAddress.fromAccount({ publicKey: ed25519PublicKeyBytes() });
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ed25519PublicKeyBytes() });
   return address.toI105();
 }
 
@@ -116,7 +116,7 @@ test("resolveAlias normalises IBAN input and requires canonical alias responses"
 });
 
 test("resolveAlias attaches canonical auth when provided", async () => {
-  const { privateKey, publicKey } = generateKeyPair({ seed: Buffer.alloc(32, 12) });
+  const { privateKey, publicKey } = generateKeyPair({ algorithm: "ed25519", seed: Buffer.alloc(32, 12) });
   const signerAccountAlias = "operator-1@mibank.paynet";
   let lastRequest = null;
   const fetchImpl = async (input, init) => {

@@ -284,7 +284,11 @@ public final class NoritoJavaCodecAdapter implements NoritoCodecAdapter {
   /** Rejects transaction payload bytes that are not the exact canonical Norito encoding. */
   public static void validateCanonicalTransactionPayload(final byte[] encoded)
       throws NoritoException {
-    decodeCanonicalTransactionPayload(encoded);
+    try {
+      org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapter.validateCanonicalTransactionPayload(encoded);
+    } catch (final org.hyperledger.iroha.sdk.tx.norito.NoritoException error) {
+      throw new NoritoException("Invalid canonical Norito transaction payload", error);
+    }
   }
 
   /** Decodes one exact canonical payload so callers can verify signature-bound fields. */

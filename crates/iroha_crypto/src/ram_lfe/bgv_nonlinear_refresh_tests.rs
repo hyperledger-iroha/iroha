@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::ram_lfe::{
-    HiddenRamFheInstruction as Op, HiddenRamFheProgram, RamLfeError, RamLfeInitialMemoryV1,
-    RamLfeReferenceInputV1, clearing::cleared_cells, ram_lfe_reference_execute_v1,
-    ram_lfe_reference_normalize_v1,
+    HiddenRamFheInstruction as Op, HiddenRamFheProgram, RamLfeBgvNonlinearPlanV1, RamLfeError,
+    RamLfeInitialMemoryV1, RamLfeReferenceInputV1, clearing::cleared_cells,
+    ram_lfe_reference_execute_v1, ram_lfe_reference_normalize_v1,
 };
 use iroha_fhe::bgv::{BgvParameters, BgvProfile, SlotLinearBudget, cost::CostModel};
 use std::cell::Cell;
@@ -187,8 +187,8 @@ fn scalar(
 fn fixed_refresh_geometry_support_and_all_public_stage_indices() {
     assert_eq!(SHAPE.class(), RamLfeClassV1::Refresh);
     assert_eq!(SHAPE.private_payload_bytes(), 543_870);
-    assert_eq!(SHAPE.maximum_layer_payload_bytes(), 5_232);
-    assert_eq!(SHAPE.projection_payload_bytes(), 106_496);
+    assert_eq!(SHAPE.maximum_layer_payload_bytes(), 2_616);
+    assert_eq!(SHAPE.projection_payload_bytes(), 53_248);
     assert_eq!(SHAPE.preparation_scratch_bytes(), 2_052);
     let mut cells = 0;
     let mut metadata = 0;
@@ -224,7 +224,12 @@ fn fixed_refresh_geometry_support_and_all_public_stage_indices() {
     }
     let bytes = SHAPE.projection_layout_metadata_bytes::<4>().unwrap();
     let projection = SHAPE.projection_layout::<4>(bytes).unwrap();
-    assert_eq!(cells * 4 + projection.coefficient_count() * 4, 1_962_112);
+    let retained = (cells + projection.coefficient_count()) * size_of::<u16>();
+    assert_eq!(retained, 981_056);
+    assert_eq!(
+        RamLfeBgvNonlinearPlanV1::matrix_payload_bytes(SHAPE),
+        retained
+    );
     assert_eq!(metadata + bytes, 5_098_896);
     for row in 64..128 {
         assert!(projection.row_segments(row).unwrap().is_empty());

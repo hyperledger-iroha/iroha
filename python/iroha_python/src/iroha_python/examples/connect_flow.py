@@ -18,7 +18,7 @@ python -m iroha_python.examples.connect_flow \\
   --base-url http://127.0.0.1:8080 \\
   --network-id '<exact-checksummed-network-id>' \\
   --sid '<derived-base64url-sid>' \\
-  --app-public-key '<32-byte-x25519-public-key-hex>' \\
+  --app-public-key '<1184-byte-ml-kem-768-encapsulation-key-hex>' \\
   --nonce '<16-byte-nonce-hex>' \\
   --auth-token admin-token
 ```
@@ -257,7 +257,7 @@ def _run_preview_mode(args: argparse.Namespace, parser: argparse.ArgumentParser)
             private_key = _parse_fixed_length_hex(
                 args.preview_app_private_key,
                 field="--preview-app-private-key",
-                expected_length=32,
+                expected_length=2400,
             )
         except ValueError as exc:
             parser.error(str(exc))
@@ -352,7 +352,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--app-public-key",
-        help="Hex-encoded 32-byte X25519 public key for the application.",
+        help="Hex-encoded 1184-byte ML-KEM-768 encapsulation key for the application.",
     )
     parser.add_argument(
         "--sequence",
@@ -423,7 +423,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--preview-app-private-key",
-        help="Hex-encoded 32-byte X25519 private key for deterministic preview keypairs (mode=preview).",
+        help="Hex-encoded 2400-byte ML-KEM-768 decapsulation key for deterministic preview keypairs (mode=preview).",
     )
     args = parser.parse_args()
 
@@ -464,7 +464,7 @@ def main() -> None:
     try:
         network_id = NetworkId.parse(args.network_id)
         app_public_key = _parse_fixed_length_hex(
-            args.app_public_key, field="--app-public-key", expected_length=32
+            args.app_public_key, field="--app-public-key", expected_length=1184
         )
         nonce = _parse_fixed_length_hex(args.nonce, field="--nonce", expected_length=16)
         sid_bytes = _decode_sid(args.sid)

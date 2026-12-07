@@ -918,6 +918,41 @@ mod tests {
         );
     }
     #[test]
+    fn account_private_key_file_accepts_expanded_ml_dsa_keys() {
+        for algorithm in [
+            iroha_crypto::Algorithm::MlDsa,
+            iroha_crypto::Algorithm::MlDsa87,
+        ] {
+            let pair = KeyPair::try_from_seed(vec![42; 32], algorithm).unwrap();
+            let encoded = ExposedPrivateKey(pair.private_key().clone()).to_string();
+            assert!(encoded.len() > 4096);
+            let mut key_file = tempfile::NamedTempFile::new().unwrap();
+            writeln!(key_file, "{encoded}").unwrap();
+            key_file.flush().unwrap();
+
+            let mut table = config_sample();
+            let account = table.get_mut("account").unwrap().as_table_mut().unwrap();
+            account.remove("private_key");
+            account.insert(
+                "public_key".into(),
+                toml::Value::String(pair.public_key().to_string()),
+            );
+            account.insert(
+                "private_key_file".into(),
+                toml::Value::String(key_file.path().to_string_lossy().into_owned()),
+            );
+            let config = ConfigReader::new()
+                .with_toml_source(TomlSource::inline(table))
+                .read_and_complete::<user::Root>()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(config.key_pair.public_key(), pair.public_key());
+            assert!(config.key_pair.private_key() == pair.private_key());
+        }
+    }
+
+    #[test]
     fn load_table_preserves_source_path_for_relative_key_files() {
         let mut table = config_sample();
         let account = table
@@ -1233,7 +1268,10 @@ mod tests {
         for (name, replacement) in [
             ("network.identity", Vec::new()),
             ("network.identity", vec![b'x'; 513]),
-            ("account.key", vec![b'x'; 4097]),
+            (
+                "account.key",
+                vec![b'x'; iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES + 1],
+            ),
             ("account.key", b"not a canonical key\n".to_vec()),
         ] {
             let key = path.with_file_name(name);

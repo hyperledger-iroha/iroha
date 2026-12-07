@@ -438,7 +438,7 @@ final class ToriiDaIngestTests: XCTestCase {
     }
 
     private func makeDaOwner(privateKey: Curve25519.Signing.PrivateKey) throws -> String {
-        try AccountAddress.fromAccount(publicKey: privateKey.publicKey.rawRepresentation)
+        try AccountAddress.fromAccount(publicKey: privateKey.publicKey.rawRepresentation, algorithm: "ed25519")
             .toI105(networkPrefix: AccountId.defaultNetworkPrefix)
     }
 
@@ -477,7 +477,7 @@ final class ToriiDaIngestTests: XCTestCase {
 
     func testSubmitRejectsAnIdenticalControllerWithAForeignI105PrefixBeforePosting() async throws {
         let key = try Curve25519.Signing.PrivateKey(rawRepresentation: Data(repeating: 0x47, count: 32))
-        let address = try AccountAddress.fromAccount(publicKey: key.publicKey.rawRepresentation)
+        let address = try AccountAddress.fromAccount(publicKey: key.publicKey.rawRepresentation, algorithm: "ed25519")
         let submission = ToriiDaBlobSubmission(networkId: TestNetworkIds.canonical,
             owner: try address.toI105(chainDiscriminant: 753), payload: Data("test".utf8), privateKey: key.rawRepresentation)
         let configuration = URLSessionConfiguration.ephemeral

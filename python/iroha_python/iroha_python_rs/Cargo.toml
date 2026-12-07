@@ -39,7 +39,6 @@ hex = "0.4.3"
 base64 = { workspace = true }
 sha2 = "0.11.1"
 zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "std"] }
-x25519-dalek = "3.0.0"
 futures = { workspace = true }
 blake3 = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }

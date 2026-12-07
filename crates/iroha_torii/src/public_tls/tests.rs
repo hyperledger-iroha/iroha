@@ -99,7 +99,7 @@ fn client_config(ca: &[u8]) -> Arc<rustls::ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(ca.to_vec())).unwrap();
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -337,11 +337,16 @@ async fn real_tls_uses_normal_roots_names_and_exact_same_authenticated_router() 
             &request(token, body),
         )
         .await;
-        let encrypted = exchange(
-            server.tls(identity.connector(), HOST).await.unwrap(),
-            &request(token, body),
-        )
-        .await;
+        let tls = server.tls(identity.connector(), HOST).await.unwrap();
+        assert_eq!(
+            tls.get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .unwrap()
+                .name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+        let encrypted = exchange(tls, &request(token, body)).await;
         let expected = format!("HTTP/1.1 {}", status.as_u16());
         assert!(
             plain.starts_with(expected.as_bytes()),

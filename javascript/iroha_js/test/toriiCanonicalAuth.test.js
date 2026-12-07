@@ -33,8 +33,8 @@ test("ToriiClient emits an exact ASCII alias credential and a verifiable signatu
     });
   };
   const client = new ToriiClient("https://localhost:8080", { fetchImpl });
-  const { privateKey, publicKey } = generateKeyPair({ seed: Buffer.alloc(32, 9) });
-  const targetAccountId = AccountAddress.fromAccount({ publicKey }).toI105(369);
+  const { privateKey, publicKey } = generateKeyPair({ algorithm: "ed25519", seed: Buffer.alloc(32, 9) });
+  const targetAccountId = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105(369);
 
   await client.accountAssets(targetAccountId).list(
     { limit: 1 },
@@ -81,8 +81,8 @@ test("ToriiClient transports an exact canonical I105 credential as canonical hex
     });
   };
   const client = new ToriiClient("https://localhost:8080", { fetchImpl });
-  const { privateKey, publicKey } = generateKeyPair({ seed: Buffer.alloc(32, 10) });
-  const accountId = AccountAddress.fromAccount({ publicKey }).toI105(369);
+  const { privateKey, publicKey } = generateKeyPair({ algorithm: "ed25519", seed: Buffer.alloc(32, 10) });
+  const accountId = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105(369);
 
   await client.accountAssets(accountId).list(
     { limit: 1 },
@@ -103,8 +103,8 @@ test("ToriiClient rejects every noncanonical canonical-auth credential before fe
     throw new Error("fetch must not run for invalid canonical auth");
   };
   const client = new ToriiClient("https://localhost:8080", { fetchImpl });
-  const { privateKey, publicKey } = generateKeyPair({ seed: Buffer.alloc(32, 11) });
-  const targetAccountId = AccountAddress.fromAccount({ publicKey }).toI105();
+  const { privateKey, publicKey } = generateKeyPair({ algorithm: "ed25519", seed: Buffer.alloc(32, 11) });
+  const targetAccountId = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105();
   const invalidCredentials = [
     ` ${AUTH_ALIAS}`,
     `${AUTH_ALIAS} `,
@@ -143,8 +143,8 @@ test("ToriiClient canonical auth accepts byte-array private keys", async () => {
     });
   };
   const client = new ToriiClient("https://localhost:8080", { fetchImpl });
-  const { privateKey, publicKey } = generateKeyPair({ seed: Buffer.alloc(32, 3) });
-  const targetAccountId = AccountAddress.fromAccount({ publicKey }).toI105();
+  const { privateKey, publicKey } = generateKeyPair({ algorithm: "ed25519", seed: Buffer.alloc(32, 3) });
+  const targetAccountId = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105();
 
   await client.accountAssets(targetAccountId).list(
     { limit: 1 },
@@ -228,8 +228,8 @@ test("ToriiClient canonical auth rejects non-byte private key arrays", async () 
       throw new Error("fetch must not run");
     },
   });
-  const { publicKey } = generateKeyPair({ seed: Buffer.alloc(32, 7) });
-  const targetAccountId = AccountAddress.fromAccount({ publicKey }).toI105();
+  const { publicKey } = generateKeyPair({ algorithm: "ed25519", seed: Buffer.alloc(32, 7) });
+  const targetAccountId = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105();
 
   await assert.rejects(
     () =>

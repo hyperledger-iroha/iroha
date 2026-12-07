@@ -793,7 +793,7 @@ sequenceDiagram
 | `snnet.pqkem` `kem_id` | Meaning              | Status |
 |------------------------|----------------------|--------|
 | `0x00`                 | ML-KEM-512 (Kyber)   | Lightweight PQ profile; opt-in when guarding mobile/edge peers. |
-| `0x01`                 | ML-KEM-768 (Kyber)   | Default PQ profile; SHOULD be marked required once SNNet-16 lands. |
+| `0x01`                 | ML-KEM-768 (Kyber)   | Required by the default client and relay policies. |
 | `0x02`                 | ML-KEM-1024 (Kyber)  | Reserved for high-security tier. |
 
 | `snnet.pqsig` `sig_id` | Meaning         | Status |

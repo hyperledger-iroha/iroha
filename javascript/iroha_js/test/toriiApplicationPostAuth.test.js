@@ -15,12 +15,12 @@ import {
 function accountId() {
   const { publicKey } = generateKeyPairSync("ed25519");
   const der = publicKey.export({ format: "der", type: "spki" });
-  return AccountAddress.fromAccount({ publicKey: der.subarray(der.length - 32) }).toI105();
+  return AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: der.subarray(der.length - 32) }).toI105();
 }
 
 const PRIVATE_KEY = Buffer.alloc(32, 0x5a);
 const PUBLIC_KEY = Buffer.from(ed25519.getPublicKey(PRIVATE_KEY));
-const AUTH_ACCOUNT = AccountAddress.fromAccount({ publicKey: PUBLIC_KEY }).toI105();
+const AUTH_ACCOUNT = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: PUBLIC_KEY }).toI105();
 const FOREIGN_ACCOUNT = accountId();
 const AUTH = Object.freeze({
   accountId: AUTH_ACCOUNT,

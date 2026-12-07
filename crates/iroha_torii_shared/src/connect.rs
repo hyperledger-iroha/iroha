@@ -10,6 +10,10 @@ use norito::{
     codec::{Decode, Encode},
     core::{DecodeFlagsGuard, Error, Header},
 };
+/// ML-KEM-768 encapsulation key sent by the application.
+pub type AppPublicKey = [u8; soranet_pq::MlKemSuite::MlKem768.public_key_len()];
+/// ML-KEM-768 ciphertext returned by the wallet.
+pub type WalletCiphertext = [u8; soranet_pq::MlKemSuite::MlKem768.ciphertext_len()];
 /// Wallet signature used across Connect control and payload messages.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
@@ -40,12 +44,12 @@ impl WalletSignatureV1 {
     pub fn into_parts(self) -> (Algorithm, Signature) {
         (self.algorithm, self.signature)
     }
-    /// Construct an Ed25519 signature from raw bytes.
+    /// Admit raw signature bytes of the account’s declared algorithm.
+    /// Verification of the signed transcript requires the account public key.
     #[must_use]
-    pub fn from_ed25519_bytes(bytes: &[u8]) -> Option<Self> {
-        iroha_crypto::ed25519_parse_signature(bytes)
-            .ok()
-            .map(|signature| Self::new(Algorithm::Ed25519, signature))
+    pub fn from_algorithm_bytes(algorithm: Algorithm, bytes: &[u8]) -> Option<Self> {
+        let signature = iroha_crypto::parse_account_signature(algorithm, bytes).ok()?;
+        Some(Self::new(algorithm, signature))
     }
 }
 fn ensure_connect_layout(flags: u8) -> Result<(), Error> {
@@ -73,7 +77,9 @@ fn encode_connect_control_payload(control: &ConnectControlV1) -> Result<Vec<u8>,
             permissions,
         } => {
             let mut body = Vec::new();
-            let app_pk = encode_field(app_pk)?;
+            soranet_pq::MlKemSuite::MlKem768
+                .validate_public_key(app_pk)
+                .map_err(|error| Error::Message(error.to_string()))?;
             body.extend(&(app_pk.len() as u64).to_le_bytes());
             body.extend(app_pk);
             let app_meta = encode_field(app_meta)?;
@@ -88,16 +94,18 @@ fn encode_connect_control_payload(control: &ConnectControlV1) -> Result<Vec<u8>,
             (0u32, body)
         }
         ConnectControlV1::Approve {
-            wallet_pk,
+            wallet_ct,
             account_id,
             permissions,
             proof,
             sig_wallet,
         } => {
             let mut body = Vec::new();
-            let wallet_pk = encode_field(wallet_pk)?;
-            body.extend(&(wallet_pk.len() as u64).to_le_bytes());
-            body.extend(wallet_pk);
+            soranet_pq::MlKemSuite::MlKem768
+                .validate_ciphertext(wallet_ct)
+                .map_err(|error| Error::Message(error.to_string()))?;
+            body.extend(&(wallet_ct.len() as u64).to_le_bytes());
+            body.extend(wallet_ct);
             let account_id = encode_field(account_id)?;
             body.extend(&(account_id.len() as u64).to_le_bytes());
             body.extend(account_id);
@@ -324,8 +332,8 @@ pub struct ConnectSessionClaimV1 {
     pub sid: [u8; 32],
     /// Exact deployment identity for this session.
     pub network_id: NetworkId,
-    /// X25519 application public key committed by the canonical session id.
-    pub app_pk: [u8; 32],
+    /// ML-KEM-768 application encapsulation key committed by the canonical session id.
+    pub app_pk: [u8; soranet_pq::MlKemSuite::MlKem768.public_key_len()],
     /// Fresh nonce committed by the canonical session id.
     pub nonce: [u8; 16],
     /// Hash authorizing the application role's one-time token.
@@ -401,8 +409,8 @@ mod signature_tests {
         let signature =
             Signature::try_new(key_pair.private_key(), b"iroha-connect-wallet-signature")
                 .expect("Connect signature fixture signs");
-        let sig =
-            WalletSignatureV1::from_ed25519_bytes(signature.payload()).expect("ed25519 helper");
+        let sig = WalletSignatureV1::from_algorithm_bytes(Algorithm::Ed25519, signature.payload())
+            .expect("ed25519 helper");
         assert_eq!(sig.algorithm, Algorithm::Ed25519);
         assert_eq!(sig.bytes(), signature.payload());
     }
@@ -420,7 +428,7 @@ mod signature_tests {
             let mut malformed = signature.payload().to_vec();
             malformed[..32].copy_from_slice(&replacement_r);
             assert!(
-                WalletSignatureV1::from_ed25519_bytes(&malformed).is_none(),
+                WalletSignatureV1::from_algorithm_bytes(Algorithm::Ed25519, &malformed).is_none(),
                 "{label} Ed25519 signature R must fail at the Connect boundary"
             );
         }
@@ -510,8 +518,13 @@ fn decode_connect_control_payload(bytes: &[u8]) -> Result<(ConnectControlV1, usi
     let control = match tag {
         0 => {
             let app_pk_len = read_len(body, &mut offset)?;
-            let app_pk =
-                decode_field_with_len::<[u8; 32]>(body, &mut offset, app_pk_len, "app_pk")?;
+            let app_pk: AppPublicKey = read_slice(body, offset, app_pk_len)?
+                .try_into()
+                .map_err(|_| Error::LengthMismatch)?;
+            offset += app_pk_len;
+            soranet_pq::MlKemSuite::MlKem768
+                .validate_public_key(&app_pk)
+                .map_err(|error| Error::Message(error.to_string()))?;
             let app_meta_len = read_len(body, &mut offset)?;
             let app_meta = decode_field_with_len::<Option<AppMeta>>(
                 body,
@@ -541,9 +554,14 @@ fn decode_connect_control_payload(bytes: &[u8]) -> Result<(ConnectControlV1, usi
             }
         }
         1 => {
-            let wallet_pk_len = read_len(body, &mut offset)?;
-            let wallet_pk =
-                decode_field_with_len::<[u8; 32]>(body, &mut offset, wallet_pk_len, "wallet_pk")?;
+            let wallet_ct_len = read_len(body, &mut offset)?;
+            let wallet_ct: WalletCiphertext = read_slice(body, offset, wallet_ct_len)?
+                .try_into()
+                .map_err(|_| Error::LengthMismatch)?;
+            offset += wallet_ct_len;
+            soranet_pq::MlKemSuite::MlKem768
+                .validate_ciphertext(&wallet_ct)
+                .map_err(|error| Error::Message(error.to_string()))?;
             let account_id_len = read_len(body, &mut offset)?;
             let account_id =
                 decode_field_with_len::<String>(body, &mut offset, account_id_len, "account_id")?;
@@ -569,7 +587,7 @@ fn decode_connect_control_payload(bytes: &[u8]) -> Result<(ConnectControlV1, usi
                 "sig_wallet",
             )?;
             ConnectControlV1::Approve {
-                wallet_pk,
+                wallet_ct,
                 account_id,
                 permissions,
                 proof,
@@ -773,8 +791,8 @@ pub enum FrameKind {
 pub enum ConnectControlV1 {
     /// Open a session from the application side (minimal plaintext).
     Open {
-        /// Application ephemeral X25519 public key (32 bytes).
-        app_pk: [u8; 32],
+        /// Application ephemeral ML-KEM-768 encapsulation key.
+        app_pk: [u8; soranet_pq::MlKemSuite::MlKem768.public_key_len()],
         /// Optional application metadata for display.
         app_meta: Option<AppMeta>,
         /// Exact deployment constraints enforced before approval.
@@ -784,8 +802,8 @@ pub enum ConnectControlV1 {
     },
     /// Approve the session from the wallet side.
     Approve {
-        /// Wallet ephemeral X25519 public key (32 bytes).
-        wallet_pk: [u8; 32],
+        /// Wallet ML-KEM-768 encapsulation ciphertext.
+        wallet_ct: [u8; soranet_pq::MlKemSuite::MlKem768.ciphertext_len()],
         /// Wallet account identifier (canonical I105 string).
         account_id: String,
         /// Accepted (possibly narrowed) permissions/namespaces.
@@ -1038,7 +1056,7 @@ mod tests {
             dir: Dir::AppToWallet,
             seq: 1,
             kind: FrameKind::Control(ConnectControlV1::Open {
-                app_pk: [1u8; 32],
+                app_pk: [1; 1184],
                 app_meta: Some(AppMeta {
                     name: "DemoApp".into(),
                     url: Some("https://example.org".into()),
@@ -1096,7 +1114,7 @@ mod tests {
         let _ = domain;
         let account_id = AccountId::new(public_key).to_string();
         ConnectControlV1::Approve {
-            wallet_pk: [0x42; 32],
+            wallet_ct: [0x42; 1088],
             account_id,
             permissions: None,
             proof: Some(SignInProofV1 {
@@ -1116,11 +1134,11 @@ mod tests {
     #[test]
     fn wallet_signature_from_ed25519_bytes_rejects_inert_payload() {
         assert!(
-            WalletSignatureV1::from_ed25519_bytes(&[0u8; 64]).is_none(),
+            WalletSignatureV1::from_algorithm_bytes(Algorithm::Ed25519, &[0u8; 64]).is_none(),
             "all-zero wallet signatures must fail at the Connect boundary"
         );
         assert!(
-            WalletSignatureV1::from_ed25519_bytes(&[]).is_none(),
+            WalletSignatureV1::from_algorithm_bytes(Algorithm::Ed25519, &[]).is_none(),
             "empty wallet signatures must fail at the Connect boundary"
         );
     }

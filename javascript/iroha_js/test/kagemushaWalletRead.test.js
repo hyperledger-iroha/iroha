@@ -20,7 +20,7 @@ const cases = [
   ["LedgerEpoch", { ...ledger, boundary: "18446744073709551615" }, `ledger/${ledger.entrypointHash}/epochs/18446744073709551615`, 262_144],
 ];
 const original = Uint8Array.of(1, 4, 7, 9); // Transport only; deliberately not a verified proof.
-function auth() { return { canonicalAuth: { accountId: AccountAddress.fromAccount({ publicKey }).toI105(753), privateKey: key } }; }
+function auth() { return { canonicalAuth: { accountId: AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105(753), privateKey: key } }; }
 function client(fetchImpl, opts = {}) {
   return new ToriiClient("https://wallet.invalid", { localSigningContext: new LocalSigningContext(network, 753), fetchImpl, maxRetries: 3,
     defaultHeaders: { Authorization: "must-not-leak", "X-Iroha-Witness": "must-not-leak" }, ...opts });
@@ -39,7 +39,7 @@ test("current wallet originals use five exact authenticated, non-replayed privat
       const h = new Headers(init.headers);
       assert.equal(h.get("accept"), "application/x-norito"); assert.equal(h.get("accept-encoding"), "identity");
       assert.equal(h.get("authorization"), null); assert.equal(h.get("x-iroha-witness"), null);
-      assert.equal(h.get("x-iroha-account"), AccountAddress.fromAccount({ publicKey }).canonicalHex());
+      assert.equal(h.get("x-iroha-account"), AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).canonicalHex());
       const message = canonicalRequestSignatureMessage({ networkId: network, method: "GET", path: new URL(url).pathname, timestampMs: Number(h.get("x-iroha-timestamp-ms")), nonce: h.get("x-iroha-nonce") });
       assert.ok(verify(null, message, createPublicKey({ key: Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), publicKey]), format: "der", type: "spki" }), Buffer.from(h.get("x-iroha-signature"), "base64")));
       assert.ok(h.get("x-iroha-signature")); assert.ok(h.get("x-iroha-nonce"));

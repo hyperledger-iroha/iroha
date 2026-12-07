@@ -12,7 +12,7 @@ function jsonResponse(status, body) {
   });
 }
 
-const ACCOUNT_ID = AccountAddress.fromAccount({ publicKey: ed25519.getPublicKey(Buffer.alloc(32, 0x5a)) }).toI105();
+const ACCOUNT_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ed25519.getPublicKey(Buffer.alloc(32, 0x5a)) }).toI105();
 const APPLICATION_SIGNING_CONTEXT = new LocalSigningContext(NetworkId.fromBytes(Buffer.alloc(32, 0xa5)), 753);
 const APPLICATION_AUTH = Object.freeze({ accountId: ACCOUNT_ID, privateKey: Buffer.alloc(32, 0x5a) });
 const PROGRAM_ID = "identifier_lookup_retail";

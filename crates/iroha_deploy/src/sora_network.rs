@@ -2852,6 +2852,7 @@ pub(crate) fn generate_raw_genesis(
             iroha_crypto::Algorithm::Ed25519,
             iroha_crypto::Algorithm::Secp256k1,
             iroha_crypto::Algorithm::BlsNormal,
+            iroha_crypto::Algorithm::MlDsa,
         ])
         .expect("explicit canonical genesis producer policy"),
     )
@@ -7545,7 +7546,10 @@ impl crate::managed::PreparedLocalnet {
         )?;
         let runtime =
             iroha_fs::PrivateDirectory::open(root.path().join(LOCALNET_RUNTIME_DIRECTORY))?;
-        let bytes = runtime.read(LOCALNET_OPERATOR_SIGNER_KEY_FILE, 4096)?;
+        let bytes = runtime.read(
+            LOCALNET_OPERATOR_SIGNER_KEY_FILE,
+            iroha_crypto::MAX_PRIVATE_KEY_FILE_BYTES,
+        )?;
         let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
         let literal = text.strip_suffix('\n').ok_or_else(invalid)?;
         let key: ExposedPrivateKey = literal.parse().map_err(|_| invalid())?;

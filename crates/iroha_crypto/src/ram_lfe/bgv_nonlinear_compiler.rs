@@ -185,20 +185,20 @@ impl RamLfeBgvNonlinearShapeV1 {
         }) * size_of::<u16>()
     }
 
-    /// Exact maximum layer coefficient payload for this public class schedule.
+    /// Exact maximum layer payload in two-byte F257 coefficients.
     /// Bounded layers all have this size; refresh gate/mode maps may be smaller.
     #[must_use]
     pub const fn maximum_layer_payload_bytes(self) -> usize {
         (match self {
             Self::Bounded => LAYER_CELLS,
             Self::Refresh => 3 * (REFRESH_GATES - 1) + 292 + (REFRESH_GATES - 1) % SLOTS,
-        }) * size_of::<u32>()
+        }) * size_of::<u16>()
     }
 
-    /// Exact coefficient payload of the complete ordered-output projection.
+    /// Exact payload in two-byte F257 coefficients for the ordered-output projection.
     #[must_use]
     pub const fn projection_payload_bytes(self) -> usize {
-        RAM_LFE_V1_MAX_OUTPUTS * self.columns() * size_of::<u32>()
+        RAM_LFE_V1_MAX_OUTPUTS * self.columns() * size_of::<u16>()
     }
 
     /// One clearing logical row, including its structural-zero bias coordinate.

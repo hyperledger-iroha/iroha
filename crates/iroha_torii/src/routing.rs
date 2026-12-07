@@ -5215,7 +5215,7 @@ pub struct ConnectSessionRequest {
     pub sid: String,
     /// Exact target deployment identity derived from genesis.
     pub network_id: iroha_data_model::NetworkId,
-    /// X25519 application public key (canonical base64url without padding).
+    /// ML-KEM-768 application encapsulation key (canonical base64url without padding).
     pub app_pk: String,
     /// Fresh 16-byte session nonce (canonical base64url without padding).
     pub nonce: String,
@@ -5232,7 +5232,7 @@ pub struct ConnectSessionResponse {
     pub sid: String,
     /// Exact deployment identity bound into `sid` and both deep links.
     pub network_id: iroha_data_model::NetworkId,
-    /// X25519 application public key bound into `sid`.
+    /// ML-KEM-768 application encapsulation key bound into `sid`.
     pub app_pk: String,
     /// Fresh 16-byte nonce bound into `sid`.
     pub nonce: String,
@@ -5289,13 +5289,18 @@ async fn handle_connect_session_with_rng<R: rand::rand_core::TryCryptoRng + ?Siz
     let sid_bytes: [u8; 32] = decode_canonical(&req.sid, 32)?
         .try_into()
         .map_err(|_| malformed())?;
-    let app_pk: [u8; 32] = decode_canonical(&req.app_pk, 32)?
-        .try_into()
-        .map_err(|_| malformed())?;
+    let app_pk: iroha_torii_shared::connect::AppPublicKey = decode_canonical(
+        &req.app_pk,
+        std::mem::size_of::<iroha_torii_shared::connect::AppPublicKey>(),
+    )?
+    .try_into()
+    .map_err(|_| malformed())?;
     let nonce: [u8; 16] = decode_canonical(&req.nonce, 16)?
         .try_into()
         .map_err(|_| malformed())?;
-    if app_pk.iter().all(|byte| *byte == 0) || nonce.iter().all(|byte| *byte == 0) {
+    if iroha_torii_shared::connect_sdk::validate_app_public_key(&app_pk).is_err()
+        || nonce.iter().all(|byte| *byte == 0)
+    {
         return Err(malformed());
     }
     if iroha_torii_shared::connect_sdk::derive_session_id(&network_id, &app_pk, &nonce) != sid_bytes
@@ -5412,7 +5417,7 @@ mod connect_session_tests {
         )))
     }
     fn valid_request(network_id: NetworkId) -> ConnectSessionRequest {
-        let app_pk = [0x33; 32];
+        let app_pk = [0x33; 1184];
         let nonce = [0x44; 16];
         let sid = iroha_torii_shared::connect_sdk::derive_session_id(&network_id, &app_pk, &nonce);
         ConnectSessionRequest {

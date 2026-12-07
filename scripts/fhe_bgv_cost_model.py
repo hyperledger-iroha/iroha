@@ -380,7 +380,13 @@ class Profile:
         return 32 + 8 * 2 * (self.top + 1) * self.degree
 
     def switching_key_bytes(self) -> int:
-        return 37 + 8 * self.digit_count() * 2 * (self.top + 1 + len(self.special)) * self.degree
+        """Canonical switching key: every main and special limb has its public packed width."""
+        polynomial = sum((self.degree * q.bit_length() + 7) // 8 for q in self.main + self.special)
+        return 37 + 2 * self.digit_count() * polynomial
+
+    def switching_key_residue_bytes(self) -> int:
+        """Resident evaluation-form residue payload of one switching key."""
+        return 8 * self.digit_count() * 2 * (self.top + 1 + len(self.special)) * self.degree
 
     def evaluation_key_bytes(self, galois_keys: int) -> int:
         return (galois_keys + 1) * self.switching_key_bytes()
@@ -2091,7 +2097,7 @@ def derived_blocks(runs: list) -> dict:
         _, name, shape = RUN_CONFIGS[config]
         p = profile(name, shape)
         plan = cached_plan(shape, instruction_profile(name))
-        keys = p.evaluation_key_bytes(p.broadcast_steps())
+        keys = (p.broadcast_steps() + 1) * p.switching_key_residue_bytes()
         projected = keys + plan["peak_working_bytes"]
         peak_rss = run["process"]["peak_rss_bytes"]["value"]
         tape_ns = run["tape"]["wall_ns"]["value"]
@@ -2107,7 +2113,7 @@ def derived_blocks(runs: list) -> dict:
             ),
             "memory": {
                 "peak_rss_bytes": measured(peak_rss, "bytes"),
-                "projected_evaluation_keys_bytes": projection(keys, "bytes"),
+                "projected_evaluation_keys_bytes": projection(keys, "bytes", basis="resident evaluation-form residue payload"),
                 "projected_peak_working_bytes": projection(plan["peak_working_bytes"], "bytes"),
                 "projected_total_bytes": projection(projected, "bytes"),
                 "measured_over_projected_permille": projection(
@@ -2627,7 +2633,7 @@ def summary_frame(runs: list, host: dict, root: Path = ROOT) -> dict:
             "The sixteen pinned October5 harness manifests listed in ARCHIVED_WORD_FRAME_RUNS recorded"
             " the retired u64-residue byte layout. Their runs[*].sizes and measured encoding comparison"
             " remain historical values tied to the recorded source/artifact; current candidate and"
-            " measured-profile size projections use the sole prime-width packed ciphertext layout.",
+            " measured-profile size projections use the prime-width packed ciphertext and switching-key layouts.",
             "Single-threaded scalar reference path; no accelerated kernel exists for 50 to 60-bit moduli.",
             "Raw harness runs stay under the ignored dist/zk-resource-harness/; only this summary is tracked.",
             "The host ran other builds during the runs; the recorded system load is part of each run. Each"
@@ -2909,7 +2915,7 @@ def comparison_table(summary: dict) -> str:
         )
     )
     for label, key in (
-        ("Evaluation keys (canonical frames)", "evaluation_keys_frame_bytes"),
+        ("Evaluation keys (recorded historical frames)", "evaluation_keys_frame_bytes"),
         ("Input ciphertext (recorded historical frame)", "input_ciphertext_frame_bytes"),
         ("Process peak resident memory", "peak_rss_bytes"),
     ):
@@ -3415,18 +3421,32 @@ ARCHIVED_WORD_FRAME_RUNS = {'027d66e6bf8b70878e5152e23cab2350f0e08ed2c9fd30139ab
                                                                       'source_dirty_digest': '9444ec5ffc460cd647c765c6a4f62de0d1956cfa3929addc75d19c9145c5826a'}}
 
 
-def recorded_ciphertext_bytes(run: dict, p: Profile, level: int) -> int:
-    """Validate a recorded frame size at its pinned historical/current format."""
+def recorded_word_frames(run: dict) -> bool:
+    """Identify the archived full-word ciphertext and switching-key frames by their provenance."""
     identity = run["run"]
     manifest = identity.get("manifest_sha256")
     archived = ARCHIVED_WORD_FRAME_RUNS.get(manifest)
     if archived is not None:
         if any(identity.get(key) != expected for key, expected in archived.items()):
             raise ValueError("archived frame source/artifact provenance differs")
-        return 36 + 8 * p.noise_bound_words() + 8 * 2 * (level + 1) * p.degree
+        return True
     if identity.get("artifact") in {item["artifact"] for item in ARCHIVED_WORD_FRAME_RUNS.values()}:
         raise ValueError("unlisted archived word-frame manifest")
+    return False
+
+
+def recorded_ciphertext_bytes(run: dict, p: Profile, level: int) -> int:
+    """Validate a recorded ciphertext frame size against its pinned format."""
+    if recorded_word_frames(run):
+        return 36 + 8 * p.noise_bound_words() + 8 * 2 * (level + 1) * p.degree
     return p.ciphertext_bytes(level)
+
+
+def recorded_switching_key_bytes(run: dict, p: Profile) -> int:
+    """Validate a recorded switching-key frame size against its pinned format."""
+    if recorded_word_frames(run):
+        return 37 + p.switching_key_residue_bytes()
+    return p.switching_key_bytes()
 
 
 def equal_workload_run_problems(run: dict, p: Profile) -> list:
@@ -3453,12 +3473,13 @@ def equal_workload_run_problems(run: dict, p: Profile) -> list:
     try:
         input_bytes = recorded_ciphertext_bytes(run, p, p.top)
         output_bytes = recorded_ciphertext_bytes(run, p, plan.steps[-1]["level"])
+        switching_bytes = recorded_switching_key_bytes(run, p)
     except ValueError as error:
         return problems + [f"{config}: {error}"]
     expected_sizes = {
         "public_key_frame": p.public_key_bytes(),
-        "switching_key_frame": p.switching_key_bytes(),
-        "evaluation_keys_frame": p.evaluation_key_bytes(p.broadcast_steps()),
+        "switching_key_frame": switching_bytes,
+        "evaluation_keys_frame": (p.broadcast_steps() + 1) * switching_bytes,
         "input_ciphertext_frame": input_bytes,
         "output_ciphertext_frame": output_bytes,
     }
@@ -3555,10 +3576,11 @@ def tape_run_problems(run: dict, name: str, shape: tuple) -> list:
     try:
         input_bytes = recorded_ciphertext_bytes(run, p, p.top)
         output_bytes = recorded_ciphertext_bytes(run, p, plan["level"])
+        switching_bytes = recorded_switching_key_bytes(run, p)
     except ValueError as error:
         return problems + [f"{config}: {error}"]
     expected_sizes = {
-        "evaluation_keys_frame": p.evaluation_key_bytes(p.broadcast_steps()),
+        "evaluation_keys_frame": (p.broadcast_steps() + 1) * switching_bytes,
         "input_ciphertext_frame": input_bytes,
         "output_ciphertext_frame": output_bytes,
     }

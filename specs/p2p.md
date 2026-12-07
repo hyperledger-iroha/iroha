@@ -689,6 +689,7 @@ admission API.
 
 - TLS-over-TCP is compiled unconditionally; there is no feature or supported build profile that removes it.
 - `[network].address` is the TLS 1.3 listener and outbound TCP dials always upgrade to TLS 1.3 with the exact `iroha-p2p/1` ALPN. There is no plaintext listener, retry, or runtime downgrade knob.
+- The TLS provider offers hybrid X25519 + ML-KEM-768 (`X25519MLKEM768`) first. Nodes using the defaults negotiate this group.
 - Identity remains authenticated by the canonical V5 application handshake, which binds the certificate fingerprint and configured `NetworkId`; rustls separately verifies possession of the self-signed certificate key.
 - Requesting QUIC currently aborts startup because of the locked dependency;
   requesting it without compiled support also remains an error. There is no

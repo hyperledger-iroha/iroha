@@ -1,3 +1,5 @@
+import { connectSignatureLength, connectSignatureTag, verifyConnectSignature, MAX_ACCOUNT_PUBLIC_KEY_BYTES, MAX_SIGNED_ENVELOPE_OVERHEAD } from "./connectApproval.js";
+import { getCurveEntryById } from "./curveRegistry.js";
 import { Buffer } from "buffer";
 import { AccountAddress } from "./address.js";
 import {
@@ -6,7 +8,6 @@ import {
   registerConnectSession,
 } from "./connect.browser.js";
 import { blake2b256 } from "./blake2b.js";
-import { verifyEd25519Strict as verifyEd25519 } from "./ed25519Strict.js";
 import {
   BrowserTransactionCodecError,
   buildBrowserTransferPayload,
@@ -23,9 +24,8 @@ import {
 } from "./numericV1.js";
 
 const ALGORITHM_ED25519 = "ed25519";
-const ALGORITHM_ED25519_TAG = 0;
 const MAX_PAYLOAD_BYTES = 1024 * 1024;
-const MAX_SIGNED_TRANSACTION_BYTES = MAX_PAYLOAD_BYTES + 4096;
+const MAX_SIGNED_TRANSACTION_BYTES = MAX_PAYLOAD_BYTES + MAX_SIGNED_ENVELOPE_OVERHEAD;
 const MAX_TORII_RESPONSE_BYTES = 64 * 1024;
 const DEFAULT_TORII_REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 1_000;
@@ -505,14 +505,15 @@ const BROWSER_CONNECT_APPROVAL_FIELDS = new Set([
   "networkId",
   "nativeIdentity",
   "signingPublicKey",
-  "walletPublicKey",
+  "walletCiphertext",
   "signature",
 ]);
 
 function projectBrowserConnectApproval(value, preview, config) {
   // Browser Connect verifies the approval proof; the facade keeps only the
-  // account identity and never treats the X25519 wallet key as a signing key.
+  // account identity and never treats the ML-KEM-768 ciphertext as a signing key.
   let approval;
+  let controller;
   try {
     approval = snapshotDataFields(
       value,
@@ -530,12 +531,17 @@ function projectBrowserConnectApproval(value, preview, config) {
       throw new TypeError("browser Connect approval belongs to another network");
     }
     if (Object.hasOwn(approval, "nativeIdentity")) {
-      requireToriiNativeIdentity(approval.nativeIdentity, {
+      controller = requireToriiNativeIdentity(approval.nativeIdentity, {
         accountId: approval.accountId,
         networkId: approval.networkId,
         baseUrl: config.connectBaseUrl ?? config.toriiBaseUrl ?? config.baseUrl,
-      });
+      }).controller;
+    } else {
+      const parsed = AccountAddress.fromI105(approval.accountId).controllerInfo();
+      if (parsed?.tag !== 0) throw new Error("expected a single-key account");
+      controller = { algorithm: getCurveEntryById(parsed.curve)?.algorithm, publicKeyHex: Buffer.from(parsed.publicKey).toString("hex") };
     }
+    if (!controller.publicKeyHex) throw new Error("expected a single-key account");
   } catch (error) {
     throw new NexusAppError(
       "invalid_wallet_approval",
@@ -544,9 +550,9 @@ function projectBrowserConnectApproval(value, preview, config) {
     );
   }
   for (const [field, byteLength] of [
-    ["signingPublicKey", 32],
-    ["walletPublicKey", 32],
-    ["signature", 64],
+    ["signingPublicKey", controller.publicKeyHex.length / 2],
+    ["walletCiphertext", 1088],
+    ["signature", connectSignatureLength(controller.algorithm)],
   ]) {
     try {
       const bytes = approval[field];
@@ -636,9 +642,9 @@ function canonicalAccountAddress(accountId, chainDiscriminant, context) {
   if (
     typeof accountId !== "string" ||
     accountId.length === 0 ||
-    accountId.length > 512 ||
+    accountId.length > 32 * 1024 ||
     accountId.trim() !== accountId ||
-    Buffer.byteLength(accountId, "utf8") > 1536
+    Buffer.byteLength(accountId, "utf8") > 32 * 1024
   ) {
     throw new NexusAppError(
       "invalid_account_id",
@@ -660,7 +666,7 @@ function canonicalAccountAddress(accountId, chainDiscriminant, context) {
   }
 }
 
-function accountEd25519PublicKey(accountId, chainDiscriminant) {
+function accountController(accountId, chainDiscriminant) {
   let address;
   try {
     address = canonicalAccountAddress(
@@ -671,30 +677,26 @@ function accountEd25519PublicKey(accountId, chainDiscriminant) {
   } catch (error) {
     throw new NexusAppError(
       "missing_signing_public_key",
-      `approved account must be a canonical single-key Ed25519 I105 account for chain discriminant ${chainDiscriminant}`,
+      `approved account must be a canonical single-key I105 account for chain discriminant ${chainDiscriminant}`,
       error,
     );
   }
   const controller = address.controllerInfo();
-  if (
-    !controller ||
-    controller.tag !== 0 ||
-    controller.curve !== 1 ||
-    controller.publicKey.length !== 32
-  ) {
+  const algorithm = getCurveEntryById(controller?.curve)?.algorithm;
+  if (controller?.tag !== 0 || !algorithm) {
     throw new NexusAppError(
       "missing_signing_public_key",
-      "approved account must be a canonical single-key Ed25519 I105 account",
+      "approved account must be a canonical single-key I105 account",
     );
   }
-  return Buffer.from(controller.publicKey);
+  return { publicKey: Buffer.from(controller.publicKey), algorithm };
 }
 
 function transferSourceAccountId(sourceAssetHoldingId) {
   if (
     typeof sourceAssetHoldingId !== "string" ||
     sourceAssetHoldingId.length === 0 ||
-    sourceAssetHoldingId.length > 1024 ||
+    sourceAssetHoldingId.length > 33 * 1024 ||
     sourceAssetHoldingId.trim() !== sourceAssetHoldingId
   ) {
     throw new NexusAppError(
@@ -721,69 +723,13 @@ function transferSourceAccountId(sourceAssetHoldingId) {
   return parts[1];
 }
 
-function validateEd25519PublicKey(publicKey, context) {
-  if (publicKey.length !== 32) {
-    throw new NexusAppError(
-      "invalid_signing_public_key",
-      `${context} must be a 32-byte Ed25519 public key`,
-    );
-  }
-  return publicKey;
-}
-
-function validateEd25519SignatureForPayload(publicKey, payloadBytes, signature) {
-  let verified = false;
-  try {
-    verified = verifyEd25519(irohaPrehash(payloadBytes), signature, publicKey);
-  } catch {
-    verified = false;
-  }
-  if (!verified) {
-    throw new NexusAppError(
-      "invalid_signature",
-      "Ed25519 signature does not verify for the signable payload",
-    );
-  }
-}
-
-function normalizeAlgorithm(algorithm) {
-  if (algorithm === undefined || algorithm === null) {
-    return ALGORITHM_ED25519;
-  }
-  if (typeof algorithm === "number") {
-    if (Number.isInteger(algorithm) && algorithm === ALGORITHM_ED25519_TAG) {
-      return ALGORITHM_ED25519;
-    }
-    throw new NexusAppError(
-      "unsupported_signature_algorithm",
-      `unsupported signature algorithm ${String(algorithm)}`,
-    );
-  }
-  if (typeof algorithm !== "string") {
-    throw new NexusAppError(
-      "unsupported_signature_algorithm",
-      `unsupported signature algorithm ${String(algorithm)}`,
-    );
-  }
-  if (!algorithm || !/^[\x20-\x7e]+$/.test(algorithm)) {
-    throw new NexusAppError(
-      "unsupported_signature_algorithm",
-      `unsupported signature algorithm ${algorithm}`,
-    );
-  }
-  if (algorithm !== algorithm.trim()) {
-    throw new NexusAppError(
-      "unsupported_signature_algorithm",
-      `unsupported signature algorithm ${algorithm}`,
-    );
-  }
-  if (algorithm === ALGORITHM_ED25519 || algorithm === "0") {
-    return ALGORITHM_ED25519;
-  }
-  throw new NexusAppError(
-    "unsupported_signature_algorithm",
-    `unsupported signature algorithm ${String(algorithm)}`,
+function validateTransactionSignature(signable, signature) {
+  const { signatureAlgorithm, payloadBytes, signingPublicKey } = signable;
+  const verified = verifyConnectSignature(
+    connectSignatureTag(signatureAlgorithm), signature.signature, irohaPrehash(payloadBytes), signingPublicKey,
   );
+  if (!verified) throw new NexusAppError("invalid_signature", "wallet signature does not verify for the signable payload");
+  return signature;
 }
 
 function nexusSignableErrorCode(error) {
@@ -828,7 +774,7 @@ function copyValidatedSignable(signable) {
     payloadHashHex: signable.payloadHashHex,
     authority: signable.authority,
     signingPublicKey: Buffer.from(signable.signingPublicKey),
-    signatureAlgorithm: ALGORITHM_ED25519,
+    signatureAlgorithm: signable.signatureAlgorithm,
   });
 }
 
@@ -886,7 +832,7 @@ function normalizeConnectSession(session) {
     ["signingPublicKey", "signing_public_key"],
     "connect session",
     "invalid_connect_session",
-    { maxBytes: 32 },
+    { maxBytes: 16 * 1024 },
   );
   return {
     sid: requireNonEmptyString(session.sid, "session.sid"),
@@ -914,66 +860,45 @@ function isRawByteSignature(value) {
   );
 }
 
-function normalizeSignature(signature) {
+function normalizeSignature(signature, algorithm) {
+  const maxBytes = connectSignatureLength(algorithm);
+  let value;
   if (isRawByteSignature(signature) || !signature || typeof signature !== "object") {
-    let bytes;
     try {
-      bytes = toBuffer(signature, "signature", { maxBytes: 64 });
+      value = toBuffer(signature, "signature", { maxBytes });
     } catch (error) {
       throw new NexusAppError("invalid_signature", error.message, error);
     }
-    if (bytes.length !== 64) {
-      throw new NexusAppError(
-        "invalid_signature",
-        `Ed25519 signature must be 64 bytes, got ${bytes.length}`,
-      );
+  } else {
+    signature = snapshotDataFields(signature, SIGNATURE_FIELDS, "signature", "invalid_signature");
+    for (const label of ["algorithm", "alg"]) {
+      if (Object.hasOwn(signature, label) && signature[label] !== algorithm) {
+        throw new NexusAppError("unsupported_signature_algorithm", `signature.${label} must match the ${algorithm} account controller`);
+      }
     }
-    return { algorithm: ALGORITHM_ED25519, signature: bytes };
-  }
-  signature = snapshotDataFields(
-    signature,
-    SIGNATURE_FIELDS,
-    "signature",
-    "invalid_signature",
-  );
-  const algorithmDescriptor = Object.getOwnPropertyDescriptor(signature, "algorithm");
-  const algDescriptor = Object.getOwnPropertyDescriptor(signature, "alg");
-  const algorithm = normalizeAlgorithm(algorithmDescriptor?.value);
-  const aliasAlgorithm = normalizeAlgorithm(algDescriptor?.value);
-  if (algorithmDescriptor && algDescriptor && algorithm !== aliasAlgorithm) {
-    throw new NexusAppError(
-      "unsupported_signature_algorithm",
-      "signature.algorithm conflicts with signature.alg",
+    value = normalizeByteAliases(
+      signature, ["signature", "bytes", "payload"], "signature", "invalid_signature", { maxBytes },
     );
   }
-  const bytes = normalizeByteAliases(
-    signature,
-    ["signature", "bytes", "payload"],
-    "signature",
-    "invalid_signature",
-    { maxBytes: 64 },
-  );
-  if (bytes === null) {
-    throw new NexusAppError(
-      "invalid_signature",
-      "signature must include signature, bytes, or payload",
-    );
+  if (value?.length !== maxBytes) {
+    throw new NexusAppError("invalid_signature", `${algorithm} signature must be ${maxBytes} bytes`);
   }
-  if (bytes.length !== 64) {
-    throw new NexusAppError(
-      "invalid_signature",
-      `Ed25519 signature must be 64 bytes, got ${bytes.length}`,
-    );
-  }
-  return { algorithm, signature: bytes };
+  return { algorithm, signature: value };
 }
 
 function defaultBuildTransferPayload(input) {
   return buildBrowserTransferPayload(input);
 }
 
-function defaultFinalizeSignedTransaction(signable, signature, publicKey) {
-  return finalizeBrowserSignedTransaction(signable, signature, publicKey);
+function finalizeNexusTransaction(signable, signature, publicKey) {
+  try {
+    return finalizeBrowserSignedTransaction(signable, signature, publicKey);
+  } catch (error) {
+    if (error instanceof BrowserTransactionCodecError && error.code === "invalid_signature") {
+      throw new NexusAppError("invalid_signature", error.message, error);
+    }
+    throw error;
+  }
 }
 
 function normalizePayloadBuildResult(result) {
@@ -2286,15 +2211,16 @@ export class NexusAppClient {
         );
       }
     }
+    const accountController = canonicalAccountAddress(accountId, chainDiscriminant, "wallet approval account").controllerInfo();
+    if (accountController?.tag !== 0) throw new NexusAppError("missing_signing_public_key", "approval requires a single-key account");
     const approvedSigningPublicKey = normalizeByteAliases(
       approved,
       ["signingPublicKey", "signing_public_key"],
       "wallet approval",
       "invalid_wallet_approval",
-      { maxBytes: 32 },
+      { maxBytes: accountController.publicKey.length },
     );
-    const signingPublicKey = validateEd25519PublicKey(
-      normalizeConsistentByteSources(
+    const signingPublicKey = normalizeConsistentByteSources(
         [
           {
             value: this.config.signingPublicKey,
@@ -2309,15 +2235,13 @@ export class NexusAppClient {
             context: "wallet approval.signingPublicKey",
           },
           {
-            value: accountEd25519PublicKey(accountId, chainDiscriminant),
+            value: accountController.publicKey,
             context: "wallet approval account controller",
           },
         ],
         "approval_account_mismatch",
-        { maxBytes: 32 },
-      ),
-      "approved signingPublicKey",
-    );
+        { maxBytes: accountController.publicKey.length },
+      );
     normalized.approvedAccountId = accountId;
     normalized.approvedAccount = accountId;
     normalized.signingPublicKey = Buffer.from(signingPublicKey);
@@ -2498,6 +2422,7 @@ export class NexusAppClient {
         );
       }
     }
+    const controller = accountController(authority, chainDiscriminant);
     const signingPublicKey = normalizeConsistentByteSources(
       [
         {
@@ -2509,12 +2434,12 @@ export class NexusAppClient {
           context: "config.signingPublicKey",
         },
         {
-          value: accountEd25519PublicKey(authority, chainDiscriminant),
+          value: controller.publicKey,
           context: "transfer authority account controller",
         },
       ],
       "approval_account_mismatch",
-      { maxBytes: 32 },
+      { maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
     );
     return {
       input: { ...payloadInput, signingPublicKey },
@@ -2524,13 +2449,8 @@ export class NexusAppClient {
         payloadBytes,
         payloadHashHex,
         authority,
-        signingPublicKey: signingPublicKey
-          ? validateEd25519PublicKey(
-              toBuffer(signingPublicKey, "signingPublicKey", { maxBytes: 32 }),
-              "signingPublicKey",
-            )
-          : null,
-        signatureAlgorithm: ALGORITHM_ED25519,
+        signingPublicKey,
+        signatureAlgorithm: controller.algorithm,
       },
     };
   }
@@ -2583,15 +2503,15 @@ export class NexusAppClient {
           value:
             approvedAccount === null && configuredAuthority === null
               ? null
-              : accountEd25519PublicKey(
+              : accountController(
                   approvedAccount ?? configuredAuthority,
                   chainDiscriminant,
-                ),
+                ).publicKey,
           context: "approved/configured account controller",
         },
       ],
       "approval_account_mismatch",
-      { maxBytes: 32 },
+      { maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
     );
     const canonicalSignable = validateNexusTransferSignable(signable, {
       networkId: this.config.networkId ?? null,
@@ -2611,15 +2531,15 @@ export class NexusAppClient {
           context: "signable.signingPublicKey",
         },
         {
-          value: accountEd25519PublicKey(
+          value: accountController(
             canonicalSignable.authority,
             chainDiscriminant,
-          ),
+          ).publicKey,
           context: "signable authority account controller",
         },
       ],
       "approval_account_mismatch",
-      { maxBytes: 32 },
+      { maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
     );
     let injected;
     try {
@@ -2640,7 +2560,7 @@ export class NexusAppClient {
       );
     }
     if (injected !== undefined) {
-      return normalizeSignature(injected);
+      return validateTransactionSignature(canonicalSignable, normalizeSignature(injected, canonicalSignable.signatureAlgorithm));
     }
     const appSession = normalizedSession.appSession;
     let signTransaction;
@@ -2671,7 +2591,7 @@ export class NexusAppClient {
         error,
       );
     }
-    return normalizeSignature({ algorithm: ALGORITHM_ED25519, signature });
+    return validateTransactionSignature(canonicalSignable, normalizeSignature(signature, canonicalSignable.signatureAlgorithm));
   }
 
   async finalizeAndSubmit(signable, signature, options = {}) {
@@ -2721,8 +2641,6 @@ export class NexusAppClient {
       "signable",
       "invalid_payload",
     );
-    normalizeAlgorithm(signable.signatureAlgorithm);
-    const normalizedSignature = normalizeSignature(signature);
     const signingPublicKey = normalizeConsistentByteSources(
       [
         {
@@ -2738,15 +2656,15 @@ export class NexusAppClient {
           context: "config.signingPublicKey",
         },
         {
-          value: accountEd25519PublicKey(
+          value: accountController(
             signable.authority,
             this.config.chainDiscriminant,
-          ),
+          ).publicKey,
           context: "signable authority account controller",
         },
       ],
       "approval_account_mismatch",
-      { maxBytes: 32 },
+      { maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
     );
     if (!signingPublicKey) {
       throw new NexusAppError(
@@ -2754,10 +2672,7 @@ export class NexusAppClient {
         "signing public key is required to finalize a wallet-signed transaction",
       );
     }
-    const publicKey = validateEd25519PublicKey(
-      signingPublicKey,
-      "signingPublicKey",
-    );
+    const publicKey = signingPublicKey;
     const canonicalSignable = validateNexusTransferSignable(
       {
         ...signable,
@@ -2774,13 +2689,8 @@ export class NexusAppClient {
       this.config.chainDiscriminant,
       "signable authority",
     );
-    const { payloadBytes } = canonicalSignable;
-    validateEd25519SignatureForPayload(
-      publicKey,
-      payloadBytes,
-      normalizedSignature.signature,
-    );
-    const expectedFinalized = finalizeBrowserSignedTransaction(
+    const normalizedSignature = normalizeSignature(signature, canonicalSignable.signatureAlgorithm);
+    const expectedFinalized = finalizeNexusTransaction(
       canonicalSignable,
       normalizedSignature,
       publicKey,
@@ -2819,11 +2729,7 @@ export class NexusAppClient {
     try {
       finalizedResult =
         transactionFinalizer === null
-          ? defaultFinalizeSignedTransaction(
-              canonicalSignable,
-              normalizedSignature,
-              publicKey,
-            )
+          ? expectedFinalized
           : Reflect.apply(transactionFinalizer, transactionCodec, [
               canonicalSignable,
               normalizedSignature,
@@ -3098,7 +3004,7 @@ export class NexusAppClient {
         },
       ],
       "approval_account_mismatch",
-      { maxBytes: 32 },
+      { maxBytes: MAX_ACCOUNT_PUBLIC_KEY_BYTES },
     );
     const draft = this.buildTransferDraft({
       ...input,

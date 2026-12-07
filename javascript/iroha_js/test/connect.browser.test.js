@@ -3,10 +3,13 @@ import { createHash } from "node:crypto";
 import { build } from "esbuild";
 import test from "node:test";
 import { readFileSync } from "node:fs";
-import { ed25519, x25519 } from "@noble/curves/ed25519.js";
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
 import { blake2b } from "@noble/hashes/blake2.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
+import { sha512 } from "@noble/hashes/sha2.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 
 import {
@@ -95,12 +98,10 @@ RecordingWebSocket.instances = [];
 RecordingWebSocket.OPEN = 1;
 
 const encoder = new TextEncoder();
-const CONNECT_SALT_PREFIX = encoder.encode("iroha-connect|salt|");
+const CONNECT_SALT_PREFIX = encoder.encode("iroha-connect|salt|ml-kem-768|");
 const CONNECT_AAD_PREFIX = encoder.encode("connect:v1");
 const CONNECT_K_APP = encoder.encode("iroha-connect|k_app");
 const CONNECT_K_WALLET = encoder.encode("iroha-connect|k_wallet");
-const X25519_HKDF_SALT = encoder.encode("iroha:x25519:hkdf:v1");
-const X25519_HKDF_INFO = encoder.encode("iroha:x25519:session-key");
 const APPROVE_DOMAIN = encoder.encode("iroha-connect|approve|v1");
 const RELAY_AUTH_DOMAIN = encoder.encode("iroha-connect|relay-auth|v1");
 const CONNECT_ENVELOPE_TYPE_NAME = "iroha_torii_shared::connect::EnvelopeV1";
@@ -203,7 +204,7 @@ test("Connect session vector fixture matches browser crypto helpers", () => {
   const sidBytes = Buffer.from(connectVectors.sid_hex, "hex");
   assert.equal(
     Buffer.from(blake2b(Buffer.concat([
-      Buffer.from("iroha-connect|sid|", "utf8"),
+      Buffer.from("iroha-connect|sid|ml-kem-768|", "utf8"),
       Buffer.from(networkId.toBytes()),
       appPublicKey,
       nonce,
@@ -234,13 +235,13 @@ test("Connect session vector fixture matches browser crypto helpers", () => {
   const approval = connectVectors.approval;
   const preimage = approvalPreimage(
     preview,
-    Buffer.from(approval.wallet_pk_hex, "hex"),
+    Buffer.from(approval.wallet_ct_hex, "hex"),
     approval.account_id,
     connectVectors.tokens.relay,
   );
   assert.equal(preimage.toString("hex"), approval.approve_preimage_hex);
   assert.equal(
-    ed25519.verify(
+    ml_dsa65.verify(
       Buffer.from(approval.signature_hex, "hex"),
       preimage,
       Buffer.from(approval.account_public_key_hex, "hex"),
@@ -249,33 +250,34 @@ test("Connect session vector fixture matches browser crypto helpers", () => {
   );
 });
 
-test("Connect browser keeps wallet signatures on the canonical numeric algorithm tag", () => {
-  for (const target of ["../src/connect.browser.js", "../dist/connect.browser.js"]) {
-    const source = readFileSync(new URL(target, import.meta.url), "utf8");
-    assert.match(source, /payload\.signature\.algorithm !== ALGORITHM_ED25519/);
-    assert.doesNotMatch(source, /normalizeWalletSignatureAlgorithmTag/);
-    assert.doesNotMatch(source, /encodeWalletSignature/);
-    assert.doesNotMatch(source, /Uint8Array\.of\(signature\.algorithm\)/);
-  }
+test("Connect rejects a substituted preview or relay SID before opening a socket", () => {
+  const preview = makePreview();
+  const registered = { sid: preview.sidBase64Url, token_app: "app", token_relay: "relay" };
+  const options = { preview, session: registered, baseUrl: preview.node, webSocketImpl: RecordingWebSocket };
+  const count = RecordingWebSocket.instances.length;
+  assert.throws(() => createConnectAppSession({ ...options, preview: { ...preview, nonce: new Uint8Array(16).fill(99) } }), /preview SID/);
+  assert.throws(() => createConnectAppSession({ ...options, session: { ...registered, sid: "different" } }), /session SID/);
+  assert.equal(RecordingWebSocket.instances.length, count);
 });
 
-function approvalPreimage(preview, walletPublicKey, accountId, relayToken) {
+function approvalPreimage(preview, walletCiphertext, accountId, relayToken) {
   const constraints = encodeStruct([Buffer.from(preview.networkId.toBytes())]);
   return Buffer.concat([
     taggedApproveField("domain", APPROVE_DOMAIN),
+    taggedApproveField("kem", encoder.encode("ml-kem-768")),
     taggedApproveField("network_id", preview.networkId.toBytes()),
     taggedApproveField("constraints", blake2b(constraints, { dkLen: 32 })),
     taggedApproveField("sid", preview.sidBytes),
     taggedApproveField("app_pk", preview.appKeyPair.publicKey),
-    taggedApproveField("wallet_pk", walletPublicKey),
+    taggedApproveField("wallet_ct", walletCiphertext),
     taggedApproveField("account_id", Buffer.from(accountId, "utf8")),
     taggedApproveField("relay_auth", relayAuthHash(preview, relayToken)),
   ]);
 }
 
-function encodeApproveControlWithSignature(walletPublicKey, accountId, signature, encodeSignature = encodeRelayWalletSignature) {
+function encodeApproveControlWithSignature(walletCiphertext, accountId, signature, encodeSignature = encodeRelayWalletSignature) {
   const body = encodeStruct([
-    elementFramed(walletPublicKey),
+    Buffer.from(walletCiphertext),
     encodeString(accountId),
     Buffer.from([0]),
     Buffer.from([0]),
@@ -287,12 +289,12 @@ function encodeApproveControlWithSignature(walletPublicKey, accountId, signature
   return Buffer.concat([u32(1), u64(body.length), body]);
 }
 
-function encodeApproveControl(preview, walletPublicKey, accountId, accountPrivateKey, relayToken) {
+function encodeApproveControl(preview, walletCiphertext, accountId, accountPrivateKey, relayToken) {
   return encodeApproveControlWithSignature(
-    walletPublicKey,
+    walletCiphertext,
     accountId,
     ed25519.sign(
-      approvalPreimage(preview, walletPublicKey, accountId, relayToken),
+      approvalPreimage(preview, walletCiphertext, accountId, relayToken),
       accountPrivateKey,
     ),
   );
@@ -396,9 +398,14 @@ function frameNorito(typeName, payload) {
   ]);
 }
 
+function transactionDigest(bytes) {
+  const digest = blake2b(bytes, { dkLen: 32 });
+  digest[31] |= 1;
+  return digest;
+}
+
 function deriveKeys(preview, walletPrivateKey) {
-  const shared = x25519.getSharedSecret(walletPrivateKey, preview.appKeyPair.publicKey);
-  const sessionKey = hkdf(sha256, shared, X25519_HKDF_SALT, X25519_HKDF_INFO, 32);
+  const { sharedSecret: sessionKey } = ml_kem768.encapsulate(preview.appKeyPair.publicKey, walletPrivateKey);
   const salt = blake2b(Buffer.concat([CONNECT_SALT_PREFIX, Buffer.from(preview.sidBytes)]), { dkLen: 32 });
   return {
     appKey: hkdf(sha256, sessionKey, salt, CONNECT_K_APP, 32),
@@ -552,16 +559,17 @@ function decodeAppSignRequest(preview, keys, frameBytes) {
   };
 }
 
+function testAppPair() {
+  const { publicKey, secretKey } = ml_kem768.keygen(new Uint8Array(64).fill(0x33));
+  return { publicKey, privateKey: secretKey };
+}
+
 function makePreview() {
-  const appPrivateKey = new Uint8Array(32).fill(0x33);
   return createConnectSessionPreview({
     networkId: CANONICAL_NETWORK_ID,
     node: "https://taira.sora.org",
     nonce: new Uint8Array(16).fill(0x11),
-    appKeyPair: {
-      publicKey: x25519.getPublicKey(appPrivateKey),
-      privateKey: appPrivateKey,
-    },
+    appKeyPair: testAppPair(),
   });
 }
 
@@ -631,7 +639,7 @@ async function createApprovedTestSession({
   const account = nativeInspection ? makeNativeInspectionFixtureAccount() : makeAccount();
   const relayToken = "relay-token";
   const walletPrivateKey = new Uint8Array(32).fill(0x55);
-  const walletPublicKey = x25519.getPublicKey(walletPrivateKey);
+  const walletCiphertext = ml_kem768.encapsulate(preview.appKeyPair.publicKey, walletPrivateKey).cipherText;
   const keys = deriveKeys(preview, walletPrivateKey);
   const session = createConnectAppSession({
     baseUrl: "https://taira.sora.org",
@@ -665,7 +673,7 @@ async function createApprovedTestSession({
       seq: 1,
       control: encodeApproveControl(
         preview,
-        walletPublicKey,
+        walletCiphertext,
         account.accountId,
         account.privateKey,
         relayToken,
@@ -681,10 +689,7 @@ test("createConnectSessionPreview is deterministic with fixed nonce and keypair"
     networkId: CANONICAL_NETWORK_ID,
     node: "https://taira.sora.org",
     nonce: new Uint8Array(16).fill(0x11),
-    appKeyPair: {
-      publicKey: new Uint8Array(32).fill(0x22),
-      privateKey: new Uint8Array(32).fill(0x33),
-    },
+    appKeyPair: testAppPair(),
   };
 
   const first = createConnectSessionPreview(options);
@@ -707,10 +712,7 @@ test("createConnectSessionPreview is deterministic with fixed nonce and keypair"
 });
 
 test("createConnectSessionPreview rejects coercible non-byte array entries", () => {
-  const appKeyPair = {
-    publicKey: new Uint8Array(32).fill(0x22),
-    privateKey: new Uint8Array(32).fill(0x33),
-  };
+  const appKeyPair = testAppPair();
   for (const entry of ["1", true, null]) {
     const nonce = new Array(16).fill(0x11);
     nonce[0] = entry;
@@ -901,14 +903,14 @@ const relayFrames = JSON.parse(
 );
 
 /** Session preview bound to a captured frame's sid (and optional app key). */
-function relayPreview(sidHex, appPublicKeyHex = "11".repeat(32)) {
+function relayPreview(sidHex, appPublicKeyHex = connectVectors.app_pk_hex) {
   return {
     sidBytes: Buffer.from(sidHex, "hex"),
     networkId: NetworkId.parse(relayFrames.network_id),
-    nonce: new Uint8Array(16).fill(0x01),
+    nonce: Buffer.from(connectVectors.nonce_hex, "hex"),
     appKeyPair: {
       publicKey: Buffer.from(appPublicKeyHex, "hex"),
-      privateKey: new Uint8Array(32).fill(0x02),
+      privateKey: Buffer.from(connectVectors.app_sk_hex, "hex"),
     },
   };
 }
@@ -926,7 +928,64 @@ function relaySession(preview) {
   return { session, socket };
 }
 
-test("Connect plain frames use the native relay layout pinned by live TAIRA frames", async () => {
+test("browser opens the Rust ML-DSA account approval and decrypts its wallet reply", async () => {
+  const vectors = connectVectors;
+  const publicKey = Buffer.from(vectors.app_pk_hex, "hex");
+  const preview = createConnectSessionPreview({
+    networkId: NetworkId.parse(vectors.network_id), nonce: Buffer.from(vectors.nonce_hex, "hex"),
+    node: "https://taira.sora.org",
+    appKeyPair: { publicKey, privateKey: Buffer.from(vectors.app_sk_hex, "hex") },
+  });
+  const account = vectors.approval;
+  const session = createConnectAppSession({
+    preview, baseUrl: preview.node, webSocketImpl: RecordingWebSocket,
+    session: { sid: preview.sidBase64Url, token_app: vectors.tokens.app, token_relay: vectors.tokens.relay },
+    inspectAccountIdentity: (accountId) => inspectToriiAccountIdentityViaNativeTransport({
+      accountId, networkId: preview.networkId, baseUrl: preview.node,
+    }, async ({ body }) => ({
+      ...JSON.parse(body), canonical_hex: account.account_canonical_hex,
+      controller: { kind: "single", algorithm: account.signature_algorithm, public_key_hex: account.account_public_key_hex },
+    })),
+  });
+  const socket = RecordingWebSocket.instances.at(-1);
+  socket.open();
+  socket.receive(Buffer.from(relayFrames.approve.hex, "hex"));
+  const approval = await session.waitForApproval();
+  assert.equal(toHex(approval.walletCiphertext), account.wallet_ct_hex);
+  assert.equal(toHex(approval.signingPublicKey), account.account_public_key_hex);
+  const reply = JSON.parse(readFileSync(new URL("../../../fixtures/connect/sign_result_ok_v1.json", import.meta.url), "utf8"));
+  const message = Buffer.from(reply.message_hex, "hex");
+  const pending = session.signTransaction(message);
+  await new Promise(resolve => setImmediate(resolve));
+  socket.receive(Buffer.from(reply.frame_base64, "base64"));
+  await assert.rejects(pending, error => error.code === "INVALID_SIGNATURE");
+  const transfer = JSON.parse(readFileSync(new URL("../../../fixtures/sdk/nexus_connect_transfer_ml_dsa_v1.json", import.meta.url)));
+  const bytes = Buffer.from(transfer.expected.payload_bytes_hex, "hex");
+  const encoder = new TextEncoder();
+  const seed = hkdf(sha512, Buffer.from(account.account_private_key_seed_hex, "hex"),
+    encoder.encode("iroha:ml-dsa:keygen:v1"), encoder.encode("iroha:ml-dsa:fips204:keypair"), 32);
+  const signer = ml_dsa65.keygen(seed);
+  assert.deepEqual(Buffer.from(signer.publicKey), Buffer.from(approval.signingPublicKey));
+  const signature = ml_dsa65.sign(transactionDigest(bytes), signer.secretKey);
+  const keys = { walletKey: Buffer.from(vectors.k_wallet_hex, "hex") };
+  for (const [index, [label, reply, tag]] of [
+    ["wrong controller", ml_dsa65.sign(transactionDigest(bytes), ml_dsa65.keygen(new Uint8Array(32)).secretKey), 4],
+    ["wrong algorithm", new Uint8Array(64), 0],
+    ["changed payload", ml_dsa65.sign(transactionDigest(bytes.subarray(1)), signer.secretKey), 4],
+    ["valid", signature, 4],
+  ].entries()) {
+    const input = Buffer.from(bytes);
+    const request = session.signTransaction(input);
+    input.fill(0);
+    await new Promise(resolve => setImmediate(resolve));
+    socket.receive(encodeSignResultOk(preview, keys, 3 + index, reply, tag));
+    if (label === "valid") assert.deepEqual(Buffer.from(await request), Buffer.from(signature));
+    else await assert.rejects(request, error => error.code === (tag === 4 ? "INVALID_SIGNATURE" : "UNSUPPORTED_ALGORITHM"), label);
+  }
+  session.close();
+});
+
+test("Connect plain frames use the native relay layout pinned by shared v1 frames", async () => {
   const open = relayFrames.open;
   const { session: openSession, socket: openSocket } = relaySession(
     relayPreview(open.sid_hex, open.app_pk_hex),
@@ -952,8 +1011,8 @@ test("Connect plain frames use the native relay layout pinned by live TAIRA fram
     return true;
   });
 
-  // The live Approve decodes completely (relay layout wallet_pk and sig_wallet);
-  // it is then rejected only because it signs a different session's preimage.
+  // The fixture Approve decodes completely (relay layout wallet_ct and sig_wallet);
+  // its signature binds a different relay token.
   const approve = relayFrames.approve;
   const { session: approveSession, socket: approveSocket } = relaySession(
     relayPreview(approve.sid_hex),
@@ -964,9 +1023,9 @@ test("Connect plain frames use the native relay layout pinned by live TAIRA fram
     approve.hex.endsWith(
       Buffer.concat([
         u64(4),
-        u32(0),
-        u64(8 + 64 * 9),
-        u64(64),
+        u32(4),
+        u64(8 + 3309 * 9),
+        u64(3309),
         elementFramed(Buffer.from(approve.signature_hex, "hex")),
       ]).toString("hex"),
     ),
@@ -1115,9 +1174,9 @@ test("createConnectAppSession handles approval and sign success", async () => {
   const account = makeAccount();
   const relayToken = "relay-token";
   const walletPrivateKey = new Uint8Array(32).fill(0x55);
-  const walletPublicKey = x25519.getPublicKey(walletPrivateKey);
+  const walletCiphertext = ml_kem768.encapsulate(preview.appKeyPair.publicKey, walletPrivateKey).cipherText;
   const approvalSignature = ed25519.sign(
-    approvalPreimage(preview, walletPublicKey, account.accountId, relayToken),
+    approvalPreimage(preview, walletCiphertext, account.accountId, relayToken),
     account.privateKey,
   );
   const keys = deriveKeys(preview, walletPrivateKey);
@@ -1139,19 +1198,19 @@ test("createConnectAppSession handles approval and sign success", async () => {
       sidBytes: preview.sidBytes,
       dir: 1,
       seq: 1,
-      control: encodeApproveControl(preview, walletPublicKey, account.accountId, account.privateKey, relayToken),
+      control: encodeApproveControl(preview, walletCiphertext, account.accountId, account.privateKey, relayToken),
     }),
   );
 
   const approval = await session.waitForApproval();
   assert.equal(approval.accountId, account.accountId);
   assert.deepEqual(Buffer.from(approval.signingPublicKey), Buffer.from(account.publicKey));
-  assert.deepEqual(Buffer.from(approval.walletPublicKey), Buffer.from(walletPublicKey));
+  assert.deepEqual(Buffer.from(approval.walletCiphertext), Buffer.from(walletCiphertext));
   assert.deepEqual(Buffer.from(approval.signature), Buffer.from(approvalSignature));
   assert.equal(Object.isFrozen(approval), true);
 
   approval.signingPublicKey.fill(0);
-  approval.walletPublicKey.fill(0);
+  approval.walletCiphertext.fill(0);
   approval.signature.fill(0);
   assert.throws(() => {
     approval.accountId = "mutated-account";
@@ -1159,7 +1218,7 @@ test("createConnectAppSession handles approval and sign success", async () => {
   const secondApproval = await session.waitForApproval();
   assert.notStrictEqual(secondApproval, approval);
   assert.notStrictEqual(secondApproval.signingPublicKey, approval.signingPublicKey);
-  assert.notStrictEqual(secondApproval.walletPublicKey, approval.walletPublicKey);
+  assert.notStrictEqual(secondApproval.walletCiphertext, approval.walletCiphertext);
   assert.notStrictEqual(secondApproval.signature, approval.signature);
   assert.equal(secondApproval.accountId, account.accountId);
   assert.deepEqual(
@@ -1167,8 +1226,8 @@ test("createConnectAppSession handles approval and sign success", async () => {
     Buffer.from(account.publicKey),
   );
   assert.deepEqual(
-    Buffer.from(secondApproval.walletPublicKey),
-    Buffer.from(walletPublicKey),
+    Buffer.from(secondApproval.walletCiphertext),
+    Buffer.from(walletCiphertext),
   );
   assert.deepEqual(
     Buffer.from(secondApproval.signature),
@@ -1193,7 +1252,7 @@ test("createConnectAppSession handles approval and sign success", async () => {
   const signRequest = decodeAppSignRequest(preview, keys, socket.sent[1]);
   assert.deepEqual([...signRequest.txBytes.values()], [0xaa, 0xbb, 0xcc]);
 
-  const signature = Buffer.alloc(64, 0x77);
+  const signature = Buffer.from(ed25519.sign(transactionDigest(signRequest.txBytes), account.privateKey));
   socket.receive(encodeSignResultOk(preview, keys, signRequest.seq, signature));
   const detached = await signPromise;
   assert.deepEqual(Buffer.from(detached), signature);
@@ -1208,11 +1267,11 @@ test("the compact encrypted signature layout is excluded from plaintext approval
   });
   const socket = RecordingWebSocket.instances.at(-1);
   socket.open();
-  const walletPublicKey = x25519.getPublicKey(new Uint8Array(32).fill(0x55));
-  const signature = ed25519.sign(approvalPreimage(preview, walletPublicKey, account.accountId, "relay-token"), account.privateKey);
+  const walletCiphertext = ml_kem768.encapsulate(preview.appKeyPair.publicKey, new Uint8Array(32).fill(0x55)).cipherText;
+  const signature = ed25519.sign(approvalPreimage(preview, walletCiphertext, account.accountId, "relay-token"), account.privateKey);
   const approval = session.waitForApproval();
   socket.receive(encodeControlFrame({ sidBytes: preview.sidBytes, dir: 1, seq: 1,
-    control: encodeApproveControlWithSignature(walletPublicKey, account.accountId, signature, encodeCompactWalletSignature) }));
+    control: encodeApproveControlWithSignature(walletCiphertext, account.accountId, signature, encodeCompactWalletSignature) }));
   await assert.rejects(approval, /approve\.sig_wallet\.algorithm must be a 4-byte discriminant/u);
 });
 
@@ -1226,7 +1285,7 @@ test("Connect rejects encrypted sign results with noncanonical framing", async (
       (seq, account) => frameNorito(CONNECT_ENVELOPE_TYPE_NAME, encodeStruct([Buffer.concat([u64(seq), Buffer.of(0)]), signResult(signature(account))]))],
     [/sign_result_ok length mismatch/u,
       (seq, account) => frameNorito(CONNECT_ENVELOPE_TYPE_NAME, encodeStruct([u64(seq), Buffer.concat([signResult(signature(account)), Buffer.of(0)])]))],
-    [/payload\.signature Ed25519 signature must be 64 bytes/u,
+    [/payload\.signature signature length does not match its algorithm/u,
       (seq, account) => frameNorito(CONNECT_ENVELOPE_TYPE_NAME, encodeStruct([u64(seq), signResult(signature(account).subarray(1))]))],
   ];
   for (const [expected, envelope] of cases) {
@@ -1250,7 +1309,7 @@ test("Connect encrypts a complete execution payload as one bounded-size wire mes
   RecordingWebSocket.instances.length = 0;
   const preview = makePreview(), account = makeAccount(), relayToken = "relay-token";
   const walletPrivateKey = new Uint8Array(32).fill(0x55);
-  const walletPublicKey = x25519.getPublicKey(walletPrivateKey);
+  const walletCiphertext = ml_kem768.encapsulate(preview.appKeyPair.publicKey, walletPrivateKey).cipherText;
   const keys = deriveKeys(preview, walletPrivateKey);
   const session = createConnectAppSession({
     baseUrl: "https://taira.sora.org", preview,
@@ -1259,7 +1318,7 @@ test("Connect encrypts a complete execution payload as one bounded-size wire mes
   });
   const socket = RecordingWebSocket.instances[0]; socket.open();
   socket.receive(encodeControlFrame({ sidBytes: preview.sidBytes, dir: 1, seq: 1,
-    control: encodeApproveControl(preview, walletPublicKey, account.accountId, account.privateKey, relayToken) }));
+    control: encodeApproveControl(preview, walletCiphertext, account.accountId, account.privateKey, relayToken) }));
   await session.waitForApproval();
   // Transport geometry fixture, not a proof or a native wallet interoperability claim.
   const payload = Buffer.alloc(4 * 1024 * 1024, 0xab);
@@ -1268,7 +1327,7 @@ test("Connect encrypts a complete execution payload as one bounded-size wire mes
   assert.equal(socket.sent[1].length, payload.length + CONNECT_SIGN_REQUEST_TX_FRAME_OVERHEAD_V1);
   const decoded = decodeAppSignRequest(preview, keys, socket.sent[1]);
   assert.deepEqual(Buffer.from(decoded.txBytes), payload);
-  const signature = Buffer.alloc(64, 0x77);
+  const signature = Buffer.from(ed25519.sign(transactionDigest(decoded.txBytes), account.privateKey));
   socket.receive(encodeSignResultOk(preview, keys, decoded.seq, signature));
   assert.deepEqual(Buffer.from(await pending), signature);
   session.close();
@@ -1292,7 +1351,7 @@ test("createConnectAppSession rejects a mixed-torsion approval signature", async
   const account = makeAccount();
   const relayToken = "relay-token";
   const walletPrivateKey = new Uint8Array(32).fill(0x55);
-  const walletPublicKey = x25519.getPublicKey(walletPrivateKey);
+  const walletCiphertext = ml_kem768.encapsulate(preview.appKeyPair.publicKey, walletPrivateKey).cipherText;
   const session = createConnectAppSession({
     baseUrl: "https://taira.sora.org",
     preview,
@@ -1307,7 +1366,7 @@ test("createConnectAppSession rejects a mixed-torsion approval signature", async
   socket.open();
   const preimage = approvalPreimage(
     preview,
-    walletPublicKey,
+    walletCiphertext,
     account.accountId,
     relayToken,
   );
@@ -1317,7 +1376,7 @@ test("createConnectAppSession rejects a mixed-torsion approval signature", async
       dir: 1,
       seq: 1,
       control: encodeApproveControlWithSignature(
-        walletPublicKey,
+        walletCiphertext,
         account.accountId,
         mixedTorsionSignature(preimage, account.privateKey),
       ),
@@ -1413,7 +1472,7 @@ test("createConnectAppSession shares one stable in-flight gate before approval",
   const signingKey = makeSigningKey();
   const relayToken = "relay-token";
   const walletPrivateKey = new Uint8Array(32).fill(0x55);
-  const walletPublicKey = x25519.getPublicKey(walletPrivateKey);
+  const walletCiphertext = ml_kem768.encapsulate(preview.appKeyPair.publicKey, walletPrivateKey).cipherText;
   const keys = deriveKeys(preview, walletPrivateKey);
   const session = createConnectAppSession({
     baseUrl: "https://taira.sora.org",
@@ -1446,7 +1505,7 @@ test("createConnectAppSession shares one stable in-flight gate before approval",
       seq: 1,
       control: encodeApproveControl(
         preview,
-        walletPublicKey,
+        walletCiphertext,
         account.accountId,
         account.privateKey,
         relayToken,
@@ -1613,7 +1672,7 @@ test("createConnectAppSession rejects duplicate approvals without replacing iden
   const account = makeAccount();
   const relayToken = "relay-token";
   const walletPrivateKey = new Uint8Array(32).fill(0x55);
-  const walletPublicKey = x25519.getPublicKey(walletPrivateKey);
+  const walletCiphertext = ml_kem768.encapsulate(preview.appKeyPair.publicKey, walletPrivateKey).cipherText;
   const session = createConnectAppSession({
     baseUrl: "https://taira.sora.org",
     preview,
@@ -1633,7 +1692,7 @@ test("createConnectAppSession rejects duplicate approvals without replacing iden
       seq: 1,
       control: encodeApproveControl(
         preview,
-        walletPublicKey,
+        walletCiphertext,
         account.accountId,
         account.privateKey,
         relayToken,
@@ -1656,7 +1715,7 @@ test("createConnectAppSession rejects duplicate approvals without replacing iden
       seq: 2,
       control: encodeApproveControl(
         preview,
-        x25519.getPublicKey(replacementWalletPrivateKey),
+        ml_kem768.encapsulate(preview.appKeyPair.publicKey, replacementWalletPrivateKey).cipherText,
         replacementAccountId,
         replacementPrivateKey,
         relayToken,
@@ -1680,13 +1739,13 @@ test("createConnectAppSession rejects duplicate approvals without replacing iden
   );
 });
 
-test("createConnectAppSession rejects unsupported wallet signature algorithm tags", async () => {
+test("createConnectAppSession rejects a transaction signature tagged for a different account algorithm", async () => {
   RecordingWebSocket.instances.length = 0;
   const preview = makePreview();
   const account = makeAccount();
   const relayToken = "relay-token";
   const walletPrivateKey = new Uint8Array(32).fill(0x12);
-  const walletPublicKey = x25519.getPublicKey(walletPrivateKey);
+  const walletCiphertext = ml_kem768.encapsulate(preview.appKeyPair.publicKey, walletPrivateKey).cipherText;
   const keys = deriveKeys(preview, walletPrivateKey);
   const session = createConnectAppSession({
     baseUrl: "https://taira.sora.org",
@@ -1705,7 +1764,7 @@ test("createConnectAppSession rejects unsupported wallet signature algorithm tag
       sidBytes: preview.sidBytes,
       dir: 1,
       seq: 1,
-      control: encodeApproveControl(preview, walletPublicKey, account.accountId, account.privateKey, relayToken),
+      control: encodeApproveControl(preview, walletCiphertext, account.accountId, account.privateKey, relayToken),
     }),
   );
 
@@ -1762,7 +1821,7 @@ test("createConnectAppSession surfaces wallet sign errors", async () => {
   const account = makeAccount();
   const relayToken = "relay-token";
   const walletPrivateKey = new Uint8Array(32).fill(0x55);
-  const walletPublicKey = x25519.getPublicKey(walletPrivateKey);
+  const walletCiphertext = ml_kem768.encapsulate(preview.appKeyPair.publicKey, walletPrivateKey).cipherText;
   const keys = deriveKeys(preview, walletPrivateKey);
   const session = createConnectAppSession({
     baseUrl: "https://taira.sora.org",
@@ -1781,7 +1840,7 @@ test("createConnectAppSession surfaces wallet sign errors", async () => {
       sidBytes: preview.sidBytes,
       dir: 1,
       seq: 1,
-      control: encodeApproveControl(preview, walletPublicKey, account.accountId, account.privateKey, relayToken),
+      control: encodeApproveControl(preview, walletCiphertext, account.accountId, account.privateKey, relayToken),
     }),
   );
   await session.waitForApproval();
@@ -1812,7 +1871,7 @@ test("createConnectAppSession surfaces encrypted close frames", async () => {
   const account = makeAccount();
   const relayToken = "relay-token";
   const walletPrivateKey = new Uint8Array(32).fill(0x55);
-  const walletPublicKey = x25519.getPublicKey(walletPrivateKey);
+  const walletCiphertext = ml_kem768.encapsulate(preview.appKeyPair.publicKey, walletPrivateKey).cipherText;
   const keys = deriveKeys(preview, walletPrivateKey);
   const session = createConnectAppSession({
     baseUrl: "https://taira.sora.org",
@@ -1831,7 +1890,7 @@ test("createConnectAppSession surfaces encrypted close frames", async () => {
       sidBytes: preview.sidBytes,
       dir: 1,
       seq: 1,
-      control: encodeApproveControl(preview, walletPublicKey, account.accountId, account.privateKey, relayToken),
+      control: encodeApproveControl(preview, walletCiphertext, account.accountId, account.privateKey, relayToken),
     }),
   );
   await session.waitForApproval();
@@ -1920,7 +1979,7 @@ function nativeInspectedTestSession(inspectAccountIdentity) {
   RecordingWebSocket.instances.length = 0;
   const preview = makePreview();
   const account = makeAccount();
-  const walletPublicKey = x25519.getPublicKey(new Uint8Array(32).fill(0x55));
+  const walletCiphertext = ml_kem768.encapsulate(preview.appKeyPair.publicKey, new Uint8Array(32).fill(0x55)).cipherText;
   const session = createConnectAppSession({
     baseUrl: "https://taira.sora.org", preview,
     session: { sid: preview.sidBase64Url, token_app: "token-app", token_relay: "relay-token" },
@@ -1931,7 +1990,7 @@ function nativeInspectedTestSession(inspectAccountIdentity) {
   socket.open();
   const approve = (sequence = 1, privateKey = account.privateKey) => socket.receive(encodeControlFrame({
     sidBytes: preview.sidBytes, dir: 1, seq: sequence,
-    control: encodeApproveControl(preview, walletPublicKey, account.accountId, privateKey, "relay-token"),
+    control: encodeApproveControl(preview, walletCiphertext, account.accountId, privateKey, "relay-token"),
   }));
   return { account, preview, session, socket, approve };
 }
@@ -1940,7 +1999,7 @@ test("wallet facade rejects a substituted browser approval network and unbound i
   const account = makeNativeInspectionFixtureAccount();
   const validProof = {
     accountId: account.accountId, networkId: CANONICAL_NETWORK_ID,
-    signingPublicKey: account.publicKey, walletPublicKey: new Uint8Array(32),
+    signingPublicKey: account.publicKey, walletCiphertext: new Uint8Array(1088),
     signature: new Uint8Array(64),
   };
   const facade = new NexusAppClient({
@@ -2049,7 +2108,7 @@ test("browser-only Connect verifies approval and raw signature using native Tori
   const preview = browser.createConnectSessionPreview({
     networkId: browser.NetworkId.parse(CANONICAL_NETWORK_ID.toString()),
     node: "https://taira.sora.org", nonce: new Uint8Array(16).fill(0x11),
-    appKeyPair: { privateKey: new Uint8Array(32).fill(0x33), publicKey: x25519.getPublicKey(new Uint8Array(32).fill(0x33)) },
+    appKeyPair: testAppPair(),
   });
   const publicClient = new browser.ToriiBrowserClient("https://taira.sora.org", {
     networkId: preview.networkId,
@@ -2072,7 +2131,7 @@ test("browser-only Connect verifies approval and raw signature using native Tori
   socket.open();
   socket.receive(encodeControlFrame({
     sidBytes: preview.sidBytes, dir: 1, seq: 1,
-    control: encodeApproveControl(preview, x25519.getPublicKey(walletPrivateKey), account.accountId, account.privateKey, "relay-token"),
+    control: encodeApproveControl(preview, ml_kem768.encapsulate(preview.appKeyPair.publicKey, walletPrivateKey).cipherText, account.accountId, account.privateKey, "relay-token"),
   }));
   const approval = await session.waitForApproval();
   assert.equal(approval.accountId, account.accountId);

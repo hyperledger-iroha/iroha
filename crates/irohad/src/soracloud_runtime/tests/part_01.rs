@@ -1589,7 +1589,8 @@ async fn queued_runtime_submission_requires_the_committed_crypto_policy() -> Res
     transaction.apply();
     block.commit_world_overlay_for_testing()?;
 
-    let signer = Arc::new(Signer(KeyPair::random()));
+    let key_pair = KeyPair::try_random_with_algorithm(Algorithm::Ed25519)?;
+    let signer = Arc::new(Signer(key_pair));
     let submission = iroha_config::parameters::actual::SoracloudRuntimeSubmission {
         signer: Some(
             iroha_config::parameters::actual::SoracloudRuntimeMutationSignerBinding {

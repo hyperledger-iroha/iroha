@@ -31083,7 +31083,7 @@ async fn handler_connect_session(
     let sid: crate::connect::Sid = sid_bytes
         .try_into()
         .map_err(|_| malformed("connect session sid had wrong length".into()))?;
-    let app_pk: [u8; 32] = B64
+    let app_pk: iroha_torii_shared::connect::AppPublicKey = B64
         .decode(response.app_pk.as_bytes())
         .map_err(|err| malformed(format!("connect session app key decode failed: {err}")))?
         .try_into()

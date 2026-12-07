@@ -484,7 +484,7 @@ class AccountAddress:
 
     @classmethod
     def from_account(
-        cls, *, public_key: bytes, algorithm: str = "ed25519"
+        cls, *, public_key: bytes, algorithm: str = "ml-dsa"
     ) -> "AccountAddress":
         header = AddressHeader.new(
             version=HEADER_VERSION_V1, class_=AddressClass.SINGLE_KEY, norm_version=HEADER_NORM_VERSION_V1

@@ -1869,7 +1869,7 @@ python -m iroha_python.examples.connect_flow \
   --base-url http://127.0.0.1:8080 \
   --network-id '<exact-checksummed-network-id>' \
   --sid '<derived-base64url-sid>' \
-  --app-public-key '<32-byte-x25519-public-key-hex>' \
+  --app-public-key '<1184-byte-ml-kem-768-encapsulation-key-hex>' \
   --nonce '<16-byte-nonce-hex>' \
   --app-name "Demo App" \
   --app-url https://demo.example \
@@ -1981,7 +1981,8 @@ ciphertext_frame = ConnectFrame(
 from iroha_python import (
     generate_connect_keypair,
     connect_public_key_from_private,
-    derive_connect_direction_keys,
+    encapsulate_connect_keys,
+    decapsulate_connect_keys,
     build_connect_approve_preimage,
     ConnectPermissions,
     ConnectSignInProof,
@@ -1990,19 +1991,18 @@ from iroha_python import (
 pair = generate_connect_keypair()
 assert connect_public_key_from_private(pair.private_key) == pair.public_key
 
-app_key, wallet_key = derive_connect_direction_keys(
-    local_private_key=b"\x11" * 32,
-    peer_public_key=b"\x22" * 32,
-    sid=b"\x33" * 32,
+wallet_ct, app_key, wallet_key = encapsulate_connect_keys(
+    preview.app_key_pair.public_key, preview.sid_bytes
 )
-assert len(app_key) == len(wallet_key) == 32
+# On the app, verify the wallet approval before using its ciphertext.
+assert decapsulate_connect_keys(preview.app_key_pair.private_key, wallet_ct, preview.sid_bytes) == (app_key, wallet_key)
 
 preimage = build_connect_approve_preimage(
     network_id=preview.network_id,
     sid=preview.sid_bytes,
     app_public_key=preview.app_key_pair.public_key,
     nonce=preview.nonce,
-    wallet_public_key=b"\xCC" * 32,
+    wallet_ciphertext=wallet_ct,
     account_id="sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
     permissions=ConnectPermissions(methods=["SIGN_REQUEST_TX"], events=[]),
     proof=ConnectSignInProof(
@@ -2060,7 +2060,7 @@ assert isinstance(restored, ConnectEnvelope)
 assert restored.payload.payload == b"hash"
 ```
 
-For repeated messaging, use `ConnectSessionKeys.derive(...)` and `ConnectSession` to manage per-direction keys, sequence counters, and anti-replay checks while calling the sealing helpers. `ConnectSession.snapshot_state()` returns a `ConnectSessionState` snapshot (including the monotonic counters and last-seen values) that can be serialised via `to_dict()` and restored with `ConnectSession.from_state(...)`. Persist the snapshot after every successful decrypt so wallets can resume after crashes without reusing sequence numbers, satisfying the PY6-P1 anti-replay requirement.
+For repeated messaging, use `ConnectSessionKeys.decapsulate(...)` and `ConnectSession` to manage per-direction keys, sequence counters, and anti-replay checks while calling the sealing helpers. `ConnectSession.snapshot_state()` returns a `ConnectSessionState` snapshot (including the monotonic counters and last-seen values) that can be serialised via `to_dict()` and restored with `ConnectSession.from_state(...)`. Persist the snapshot after every successful decrypt so wallets can resume after crashes without reusing sequence numbers, satisfying the PY6-P1 anti-replay requirement.
 
 Use `ToriiClient.get_pipeline_recovery_typed` to inspect pipeline recovery
 sidecars with structured DAG and transaction summaries before streaming

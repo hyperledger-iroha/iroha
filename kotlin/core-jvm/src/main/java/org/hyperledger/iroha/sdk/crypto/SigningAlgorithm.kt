@@ -25,6 +25,9 @@ enum class SigningAlgorithm(
     fun isNativeBacked(): Boolean = this != ED25519
 
     companion object {
+        /** Algorithm used for new app-level signing keys when the caller omits the suite. */
+        @JvmField val DEFAULT: SigningAlgorithm = ML_DSA
+
         @JvmStatic
         fun fromAlgorithmName(name: String?): SigningAlgorithm {
             if (name == AIGIS_SIG2_SM3.wireName || name == AIGIS_SIG2_SM3.providerName) return AIGIS_SIG2_SM3

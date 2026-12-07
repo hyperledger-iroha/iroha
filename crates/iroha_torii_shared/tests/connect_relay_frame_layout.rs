@@ -1,10 +1,5 @@
-//! Live TAIRA relay frames re-encode byte-identically with the native Connect codec.
-//!
-//! `fixtures/connect/relay_frames_v1.json` holds plain Open, Approve and Close frames
-//! captured from the live relay. The JavaScript SDK pins the same bytes, so both sides
-//! share one wire layout: `[u8; 32]` fields are element-framed (each byte one u64
-//! length-prefixed element), `sig_wallet` is a u32 algorithm discriminant followed by an
-//! element-framed signature, and the Open `NetworkId` stays a raw 32-byte hash.
+//! Connect v1 deterministic cross-SDK wire vectors with compact ML-KEM fields.
+//! Session identifiers and signature bytes retain the zero-flag Norito element framing.
 use iroha_crypto::Algorithm;
 use iroha_data_model::NetworkId;
 use iroha_torii_shared::connect::{
@@ -24,8 +19,10 @@ fn hex_field(value: &Value, name: &str) -> Vec<u8> {
     hex::decode(value[name].as_str().expect("hex string")).expect("hex")
 }
 
-fn array32(value: &Value, name: &str) -> [u8; 32] {
-    hex_field(value, name).try_into().expect("32 bytes")
+fn array<const N: usize>(value: &Value, name: &str) -> [u8; N] {
+    hex_field(value, name)
+        .try_into()
+        .expect("fixed field width")
 }
 
 fn element_framed(bytes: &[u8]) -> Vec<u8> {
@@ -44,13 +41,13 @@ fn roundtrip(bytes: &[u8]) -> ConnectFrameV1 {
     assert_eq!(
         encode_connect_frame_bare(&frame).expect("re-encode"),
         bytes,
-        "native Connect codec must reproduce the live relay bytes"
+        "native Connect codec must reproduce the shared relay bytes"
     );
     frame
 }
 
 #[test]
-fn typed_open_frame_encodes_exactly_like_the_live_relay() {
+fn typed_open_frame_encodes_exactly_like_the_shared_vector() {
     let fixture = fixture();
     let open = &fixture["open"];
     let bytes = hex_field(open, "hex");
@@ -60,11 +57,11 @@ fn typed_open_frame_encodes_exactly_like_the_live_relay() {
         .parse()
         .expect("network id literal");
     let frame = ConnectFrameV1 {
-        sid: array32(open, "sid_hex"),
+        sid: array(open, "sid_hex"),
         dir: Dir::AppToWallet,
         seq: 1,
         kind: FrameKind::Control(ConnectControlV1::Open {
-            app_pk: array32(open, "app_pk_hex"),
+            app_pk: array(open, "app_pk_hex"),
             app_meta: None,
             constraints: Constraints { network_id },
             permissions: None,
@@ -85,15 +82,15 @@ fn typed_open_frame_encodes_exactly_like_the_live_relay() {
 }
 
 #[test]
-fn live_approve_and_close_frames_roundtrip_with_typed_fields() {
+fn shared_approve_and_close_frames_roundtrip_with_typed_fields() {
     let fixture = fixture();
     let approve = &fixture["approve"];
     let bytes = hex_field(approve, "hex");
     let frame = roundtrip(&bytes);
-    assert_eq!(frame.sid, array32(approve, "sid_hex"));
+    assert_eq!(frame.sid, array(approve, "sid_hex"));
     assert_eq!(frame.dir, Dir::WalletToApp);
     let FrameKind::Control(ConnectControlV1::Approve {
-        wallet_pk,
+        wallet_ct,
         account_id,
         permissions,
         proof,
@@ -102,20 +99,21 @@ fn live_approve_and_close_frames_roundtrip_with_typed_fields() {
     else {
         panic!("expected Approve");
     };
-    assert_eq!(wallet_pk, array32(approve, "wallet_pk_hex"));
+    assert_eq!(wallet_ct, array(approve, "wallet_ct_hex"));
     assert_eq!(account_id, approve["account_id"].as_str().expect("account"));
     assert_eq!((permissions, proof), (None, None));
     let signature = hex_field(approve, "signature_hex");
     assert_eq!(
         sig_wallet,
-        WalletSignatureV1::from_ed25519_bytes(&signature).expect("ed25519 signature")
+        WalletSignatureV1::from_algorithm_bytes(Algorithm::MlDsa, &signature)
+            .expect("ML-DSA-65 signature")
     );
-    assert_eq!(sig_wallet.algorithm, Algorithm::Ed25519);
-    // sig_wallet field: u32 algorithm field, then u64 64 + element-framed bytes.
+    assert_eq!(sig_wallet.algorithm, Algorithm::MlDsa);
+    // sig_wallet field: u32 algorithm field, then the signature length and element-framed bytes.
     let mut expected = 4_u64.to_le_bytes().to_vec();
-    expected.extend_from_slice(&0_u32.to_le_bytes());
-    expected.extend_from_slice(&(8 + 64 * 9_u64).to_le_bytes());
-    expected.extend_from_slice(&64_u64.to_le_bytes());
+    expected.extend_from_slice(&(Algorithm::MlDsa as u32).to_le_bytes());
+    expected.extend_from_slice(&(8 + signature.len() as u64 * 9).to_le_bytes());
+    expected.extend_from_slice(&(signature.len() as u64).to_le_bytes());
     expected.extend(element_framed(&signature));
     assert!(bytes.ends_with(&expected));
 
@@ -158,7 +156,8 @@ fn native_sign_result_envelope_uses_the_element_framed_signature_layout() {
     let envelope = EnvelopeV1 {
         seq: 2,
         payload: ConnectPayloadV1::SignResultOk {
-            signature: WalletSignatureV1::from_ed25519_bytes(&signature).expect("signature"),
+            signature: WalletSignatureV1::from_algorithm_bytes(Algorithm::MlDsa, &signature)
+                .expect("signature"),
         },
     };
     let framed = encode_connect_envelope_framed(&envelope).expect("encode envelope");
@@ -167,9 +166,9 @@ fn native_sign_result_envelope_uses_the_element_framed_signature_layout() {
         envelope
     );
     let mut native_signature = 4_u64.to_le_bytes().to_vec();
-    native_signature.extend_from_slice(&0_u32.to_le_bytes());
-    native_signature.extend_from_slice(&(8 + 64 * 9_u64).to_le_bytes());
-    native_signature.extend_from_slice(&64_u64.to_le_bytes());
+    native_signature.extend_from_slice(&(Algorithm::MlDsa as u32).to_le_bytes());
+    native_signature.extend_from_slice(&(8 + signature.len() as u64 * 9).to_le_bytes());
+    native_signature.extend_from_slice(&(signature.len() as u64).to_le_bytes());
     native_signature.extend(element_framed(&signature));
     assert!(framed.ends_with(&native_signature));
 }

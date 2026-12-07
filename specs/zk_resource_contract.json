@@ -13915,9 +13915,9 @@
         "candidates": {
           "source": "specs/fhe_bgv_cost_summary.json",
           "values": {
-            "bgv.f257.n14.q6x50.p2x60": 50331944,
-            "bgv.f257.n16.q22x50.p2x60": 2214592808,
-            "bgv.f257.n16.q32x50.p2x60": 4563403048
+            "bgv.f257.n14.q6x50.p2x60": 41287976,
+            "bgv.f257.n16.q22x50.p2x60": 1758986536,
+            "bgv.f257.n16.q32x50.p2x60": 3607101736
           }
         }
       },

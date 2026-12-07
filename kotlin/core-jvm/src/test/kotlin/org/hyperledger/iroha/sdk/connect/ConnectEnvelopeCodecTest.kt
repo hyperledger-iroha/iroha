@@ -1,11 +1,24 @@
 package org.hyperledger.iroha.sdk.connect
 
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 
 class ConnectEnvelopeCodecTest {
+    @Test
+    fun aigisSignResultUsesTheSigningAlgorithmTagForItsRegisteredCurve() {
+        val algorithm = "aigis-sig2-sm3"
+        assertEquals(algorithm, org.hyperledger.iroha.sdk.address.algorithmForCurveId(17))
+        assertEquals(algorithm, org.hyperledger.iroha.sdk.crypto.SigningAlgorithm.fromBridgeCode(12).wireName)
+        val signature = ByteArray(2445) { it.toByte() }
+        val envelope = ConnectEnvelopeCodec.encodeSignResultOkEnvelope(7L, signature, algorithm)
+        val result = ConnectEnvelopeCodec.decodeEnvelope(envelope).payload as ConnectEnvelopeCodec.SignResultOkPayload
+        assertEquals(algorithm, result.algorithm)
+        assertContentEquals(signature, result.signature())
+    }
+
     @Test
     fun directionTagsRejectValuesThatOnlyMatchAfterByteTruncation() {
         assertEquals(ConnectDirection.APP_TO_WALLET, ConnectDirection.fromTag(0))
@@ -42,7 +55,7 @@ class ConnectEnvelopeCodecTest {
             "ED25519",
             " Ed25519 ",
             "ed25519 ",
-            "secp256k1",
+            "SECP256K1",
             "ed\t25519",
             "ed\u200B25519",
             "\u0435d25519",

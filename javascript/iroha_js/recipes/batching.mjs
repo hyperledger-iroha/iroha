@@ -23,7 +23,7 @@ const privateKey = Buffer.from(
   "hex",
 );
 const authority = AccountAddress.fromAccount({
-  publicKey: Buffer.from(ed25519.getPublicKey(privateKey)),
+  algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(privateKey)),
 }).toI105();
 const recipient =
   "sorauﾛ1Prﾇuﾉﾉ4ﾒdﾛﾑｲﾄn5tﾆﾒrsR9ﾋ2Gｷ7gWeFzyﾁﾋﾁAHﾌTJQQ4L";

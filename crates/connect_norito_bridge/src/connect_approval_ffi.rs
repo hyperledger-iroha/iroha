@@ -8,21 +8,21 @@ use iroha_data_model::{NetworkId, account::AccountId};
 use iroha_torii_shared::{connect as proto, connect_sdk};
 use libc::{c_char, c_int, c_uchar, c_ulong, malloc};
 use std::ptr;
-type ConnectIdentityParts = (NetworkId, [u8; 32], [u8; 32], [u8; 16]);
+type ConnectIdentityParts = (NetworkId, [u8; 32], proto::AppPublicKey, [u8; 16]);
 pub(super) fn parse_connect_wallet_signature_algorithm_label(
     alg_str: &str,
 ) -> Result<Algorithm, c_int> {
-    if alg_str != "ed25519" {
-        return Err(-8);
-    }
-    Ok(Algorithm::Ed25519)
+    Algorithm::ALL
+        .iter()
+        .copied()
+        .find(|alg| alg.as_static_str() == alg_str)
+        .ok_or(-8)
 }
 pub(super) fn connect_wallet_signature_from_algorithm_bytes(
     algorithm: Algorithm,
     signature: &[u8],
 ) -> Option<proto::WalletSignatureV1> {
-    connect_signature_from_algorithm_bytes(algorithm, signature)
-        .map(|signature| proto::WalletSignatureV1::new(algorithm, signature))
+    proto::WalletSignatureV1::from_algorithm_bytes(algorithm, signature)
 }
 pub(super) fn connect_signature_from_algorithm_bytes(
     algorithm: Algorithm,
@@ -56,11 +56,13 @@ pub(super) fn validate_exact_connect_identity(
     let network_id =
         network_id_from_raw_bytes(network_id_bytes).map_err(|_| ERR_CONNECT_IDENTITY)?;
     let sid: [u8; 32] = sid.try_into().map_err(|_| ERR_CONNECT_IDENTITY)?;
-    let app_public_key: [u8; 32] = app_public_key
+    let app_public_key: proto::AppPublicKey = app_public_key
         .try_into()
         .map_err(|_| ERR_CONNECT_IDENTITY)?;
     let nonce: [u8; 16] = nonce.try_into().map_err(|_| ERR_CONNECT_IDENTITY)?;
-    if app_public_key.iter().all(|byte| *byte == 0) || nonce.iter().all(|byte| *byte == 0) {
+    if connect_sdk::validate_app_public_key(&app_public_key).is_err()
+        || nonce.iter().all(|byte| *byte == 0)
+    {
         return Err(ERR_CONNECT_IDENTITY);
     }
     if connect_sdk::derive_session_id(&network_id, &app_public_key, &nonce) != sid {
@@ -87,7 +89,7 @@ pub unsafe extern "C" fn connect_norito_connect_derive_session_id(
         {
             return -1;
         }
-        if network_id_len != 32 || app_pk_len != 32 || nonce_len != 16 || out_sid_len != 32 {
+        if network_id_len != 32 || app_pk_len != 1184 || nonce_len != 16 || out_sid_len != 32 {
             return ERR_CONNECT_IDENTITY;
         }
         let network_id = match network_id_from_raw_bytes(std::slice::from_raw_parts(
@@ -99,10 +101,12 @@ pub unsafe extern "C" fn connect_norito_connect_derive_session_id(
         };
         let app_pk = std::slice::from_raw_parts(app_pk_ptr, app_pk_len as usize);
         let nonce = std::slice::from_raw_parts(nonce_ptr, nonce_len as usize);
-        if app_pk.iter().all(|byte| *byte == 0) || nonce.iter().all(|byte| *byte == 0) {
+        if connect_sdk::validate_app_public_key(app_pk).is_err()
+            || nonce.iter().all(|byte| *byte == 0)
+        {
             return ERR_CONNECT_IDENTITY;
         }
-        let app_pk: [u8; 32] = app_pk.try_into().expect("length checked");
+        let app_pk: proto::AppPublicKey = app_pk.try_into().expect("length checked");
         let nonce: [u8; 16] = nonce.try_into().expect("length checked");
         let sid = connect_sdk::derive_session_id(&network_id, &app_pk, &nonce);
         ptr::copy_nonoverlapping(sid.as_ptr(), out_sid_ptr, sid.len());
@@ -143,8 +147,8 @@ pub unsafe extern "C" fn connect_norito_connect_relay_auth_hash(
 struct ParsedConnectApprovalInputs {
     network_id: NetworkId,
     sid: [u8; 32],
-    app_public_key: [u8; 32],
-    wallet_public_key: [u8; 32],
+    app_public_key: proto::AppPublicKey,
+    wallet_ciphertext: proto::WalletCiphertext,
     account_id: String,
     account_signatory: PublicKey,
     permissions: Option<proto::PermissionsV1>,
@@ -161,8 +165,8 @@ unsafe fn parse_connect_approval_inputs(
     app_pk_len: c_ulong,
     nonce_ptr: *const c_uchar,
     nonce_len: c_ulong,
-    wallet_pk_ptr: *const c_uchar,
-    wallet_pk_len: c_ulong,
+    wallet_ct_ptr: *const c_uchar,
+    wallet_ct_len: c_ulong,
     account_id_ptr: *const c_char,
     account_id_len: c_ulong,
     permissions_ptr: *const c_uchar,
@@ -176,7 +180,7 @@ unsafe fn parse_connect_approval_inputs(
         || sid_ptr.is_null()
         || app_pk_ptr.is_null()
         || nonce_ptr.is_null()
-        || wallet_pk_ptr.is_null()
+        || wallet_ct_ptr.is_null()
         || account_id_ptr.is_null()
         || relay_token_ptr.is_null()
         || (permissions_len > 0 && permissions_ptr.is_null())
@@ -186,9 +190,9 @@ unsafe fn parse_connect_approval_inputs(
     }
     if network_id_len != 32
         || sid_len != 32
-        || app_pk_len != 32
+        || app_pk_len != 1184
         || nonce_len != 16
-        || wallet_pk_len != 32
+        || wallet_ct_len != 1088
         || account_id_len == 0
         || relay_token_len == 0
     {
@@ -200,11 +204,11 @@ unsafe fn parse_connect_approval_inputs(
         unsafe { std::slice::from_raw_parts(app_pk_ptr, app_pk_len as usize) },
         unsafe { std::slice::from_raw_parts(nonce_ptr, nonce_len as usize) },
     )?;
-    let wallet_public_key: [u8; 32] =
-        unsafe { std::slice::from_raw_parts(wallet_pk_ptr, wallet_pk_len as usize) }
+    let wallet_ciphertext: proto::WalletCiphertext =
+        unsafe { std::slice::from_raw_parts(wallet_ct_ptr, wallet_ct_len as usize) }
             .try_into()
             .expect("length checked");
-    if wallet_public_key.iter().all(|byte| *byte == 0) {
+    if wallet_ciphertext.iter().all(|byte| *byte == 0) {
         return Err(ERR_CONNECT_APPROVAL);
     }
     let account_id = std::str::from_utf8(unsafe {
@@ -218,7 +222,6 @@ unsafe fn parse_connect_approval_inputs(
     let account = parsed_account;
     let account_signatory = account
         .try_signatory()
-        .filter(|key| key.try_algorithm().ok() == Some(Algorithm::Ed25519))
         .cloned()
         .ok_or(ERR_CONNECT_APPROVAL)?;
     let permissions = unsafe { parse_permissions_bytes(permissions_ptr, permissions_len) }
@@ -236,7 +239,7 @@ unsafe fn parse_connect_approval_inputs(
         network_id,
         sid,
         app_public_key,
-        wallet_public_key,
+        wallet_ciphertext,
         account_id: account_id.to_owned(),
         account_signatory,
         permissions,
@@ -255,8 +258,8 @@ pub unsafe extern "C" fn connect_norito_connect_approval_preimage(
     app_pk_len: c_ulong,
     nonce_ptr: *const c_uchar,
     nonce_len: c_ulong,
-    wallet_pk_ptr: *const c_uchar,
-    wallet_pk_len: c_ulong,
+    wallet_ct_ptr: *const c_uchar,
+    wallet_ct_len: c_ulong,
     account_id_ptr: *const c_char,
     account_id_len: c_ulong,
     permissions_ptr: *const c_uchar,
@@ -283,8 +286,8 @@ pub unsafe extern "C" fn connect_norito_connect_approval_preimage(
             app_pk_len,
             nonce_ptr,
             nonce_len,
-            wallet_pk_ptr,
-            wallet_pk_len,
+            wallet_ct_ptr,
+            wallet_ct_len,
             account_id_ptr,
             account_id_len,
             permissions_ptr,
@@ -303,7 +306,7 @@ pub unsafe extern "C" fn connect_norito_connect_approval_preimage(
             },
             &inputs.sid,
             &inputs.app_public_key,
-            &inputs.wallet_public_key,
+            &inputs.wallet_ciphertext,
             &inputs.account_id,
             inputs.permissions.as_ref(),
             inputs.proof.as_ref(),
@@ -330,8 +333,8 @@ pub unsafe extern "C" fn connect_norito_connect_verify_approval(
     app_pk_len: c_ulong,
     nonce_ptr: *const c_uchar,
     nonce_len: c_ulong,
-    wallet_pk_ptr: *const c_uchar,
-    wallet_pk_len: c_ulong,
+    wallet_ct_ptr: *const c_uchar,
+    wallet_ct_len: c_ulong,
     account_id_ptr: *const c_char,
     account_id_len: c_ulong,
     permissions_ptr: *const c_uchar,
@@ -358,8 +361,8 @@ pub unsafe extern "C" fn connect_norito_connect_verify_approval(
             app_pk_len,
             nonce_ptr,
             nonce_len,
-            wallet_pk_ptr,
-            wallet_pk_len,
+            wallet_ct_ptr,
+            wallet_ct_len,
             account_id_ptr,
             account_id_len,
             permissions_ptr,
@@ -376,7 +379,10 @@ pub unsafe extern "C" fn connect_norito_connect_verify_approval(
             algorithm_ptr as *const u8,
             algorithm_len as usize,
         )) {
-            Ok("ed25519") => Algorithm::Ed25519,
+            Ok(label) => match parse_connect_wallet_signature_algorithm_label(label) {
+                Ok(algorithm) => algorithm,
+                Err(_) => return ERR_CONNECT_APPROVAL,
+            },
             _ => return ERR_CONNECT_APPROVAL,
         };
         let signature_bytes = std::slice::from_raw_parts(signature_ptr, signature_len as usize);
@@ -392,7 +398,7 @@ pub unsafe extern "C" fn connect_norito_connect_verify_approval(
             },
             &inputs.sid,
             &inputs.app_public_key,
-            &inputs.wallet_public_key,
+            &inputs.wallet_ciphertext,
             &inputs.account_id,
             inputs.permissions.as_ref(),
             inputs.proof.as_ref(),

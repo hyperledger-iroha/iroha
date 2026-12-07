@@ -110,8 +110,8 @@ public final class ConnectWalletRequest {
     }
     final byte[] appPublicKey = decodeBase64Url(appPkLiteral, "app_pk");
     final byte[] nonce = decodeBase64Url(nonceLiteral, "nonce");
-    if (appPublicKey.length != 32 || nonce.length != 16) {
-      throw new ConnectProtocolException("Connect app_pk and nonce must decode to 32 and 16 bytes");
+    if (appPublicKey.length != 1184 || nonce.length != 16) {
+      throw new ConnectProtocolException("Connect app_pk and nonce must decode to 1184 and 16 bytes");
     }
     if (!java.util.Arrays.equals(
         sessionId, ConnectCrypto.deriveSessionId(networkId, appPublicKey, nonce))) {
@@ -198,7 +198,7 @@ public final class ConnectWalletRequest {
 
   /** Builds the exact approval preimage after the launch-bound {@code Open} has been consumed. */
   public byte[] buildApprovePreimage(
-      final byte[] walletPublicKey,
+      final byte[] walletCiphertext,
       final String accountId,
       final byte[] permissionsHash,
       final byte[] proofHash)
@@ -210,7 +210,7 @@ public final class ConnectWalletRequest {
         networkId,
         sessionId,
         appPublicKey,
-        walletPublicKey,
+        walletCiphertext,
         accountId,
         permissionsHash,
         proofHash,

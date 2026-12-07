@@ -7,10 +7,10 @@ use super::*;
 use iroha_data_model::account::AccountAddress;
 use norito::json::{BoundedJsonError, FastJsonWrite, JsonSerialize, JsonWriteSink};
 
-pub const MAX_REQUEST_BYTES: usize = 4096;
+pub const MAX_REQUEST_BYTES: usize = 32 * 1024;
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_ACCOUNT_BYTES: usize = 2048;
-const MAX_RESPONSE_BYTES: usize = 8192;
+const MAX_ACCOUNT_BYTES: usize = 32 * 1024;
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const ENDPOINT: &str = "v1/accounts/inspect";
 
 #[derive(crate::json_macros::JsonDeserialize)]
@@ -101,7 +101,7 @@ fn inspect(
     body: &[u8],
 ) -> Result<AccountInspectionResponse, Error> {
     if body.len() > MAX_REQUEST_BYTES {
-        return Err(invalid("account inspection request exceeds 4096 bytes"));
+        return Err(invalid("account inspection request exceeds 32768 bytes"));
     }
     // A stricter local scope composes with the original admitted query owner.
     norito::with_decode_limits_scope(
@@ -204,7 +204,7 @@ async fn handle(
         BODY_READ_TIMEOUT,
         BoundedBodyReadMessages {
             context: "native account inspection",
-            too_large: "account inspection request exceeds 4096 bytes",
+            too_large: "account inspection request exceeds 32768 bytes",
             protocol_error: "account inspection body stream ended with a protocol error",
             timeout: "account inspection body exceeded the read deadline",
         },
@@ -302,6 +302,33 @@ mod tests {
             Some(hex::encode(bytes).as_str())
         );
         assert_eq!(json.as_object().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn long_single_key_accounts_fit_inspection_limits() {
+        let network = network(0xbc);
+        let ml_dsa = KeyPair::try_from_seed(vec![0x87; 32], Algorithm::MlDsa87).unwrap();
+        let sm2 = KeyPair::try_from_seed(vec![0x42; 32], Algorithm::Sm2).unwrap();
+        let (_, encoded) = sm2.public_key().try_to_bytes().unwrap();
+        let sec1 = &encoded[encoded.len() - 65..];
+        let payload =
+            iroha_crypto::sm::encode_sm2_public_key_payload(&"x".repeat(8191), sec1).unwrap();
+        let personalized_sm2 =
+            iroha_crypto::PublicKey::from_bytes(Algorithm::Sm2, &payload).unwrap();
+        for key in [ml_dsa.public_key(), &personalized_sm2] {
+            let account = AccountId::new(key.clone()).to_string();
+            let request = body(&network, &account);
+            assert!(request.len() <= MAX_REQUEST_BYTES);
+            let inspected = inspect(&network, &request).unwrap();
+            let bytes = norito::json::to_vec(&inspected).unwrap();
+            assert!(bytes.len() <= MAX_RESPONSE_BYTES);
+            let json: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
+            assert_eq!(json["account_id"].as_str(), Some(account.as_str()));
+            assert_eq!(
+                json["controller"]["algorithm"].as_str(),
+                Some(key.algorithm().as_static_str())
+            );
+        }
     }
 
     #[test]

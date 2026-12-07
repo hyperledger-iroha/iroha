@@ -52,7 +52,7 @@ tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time
 tonic = { version = "0.14.6", default-features = false, features = ["server", "router", "codegen"], optional = true }
 tonic-prost = { version = "0.14.6", optional = true }
 reqwest = { workspace = true, features = ["rustls", "blocking"] }
-quinn = { version = "0.11.12", default-features = false, features = ["rustls", "runtime-tokio"], optional = true }
+quinn = { workspace = true, optional = true }
 rcgen = { version = "=0.14.10", optional = true }
 futures = { workspace = true }
 tempfile = "3.23.0"
@@ -73,7 +73,7 @@ rustix = { version = "1.1.4", features = ["fs"] }
 [dev-dependencies]
 iroha_data_model = { workspace = true, default-features = false, features = ["application-model", "test-fixtures", "transparent_api"] }
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
-tokio-rustls = { workspace = true, features = ["ring"] }
+tokio-rustls = { workspace = true }
 iroha_logger = { workspace = true }
 futures = "0.3.31"
 hex = "0.4.3"

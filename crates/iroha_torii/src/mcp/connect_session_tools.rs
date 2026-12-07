@@ -34,9 +34,15 @@ pub(super) fn build_connect_session_create_body(arguments: &Map) -> Result<Value
     let network_id = iroha_data_model::NetworkId::from_genesis_hash(
         iroha_crypto::HashOf::from_untyped_unchecked(genesis_hash),
     );
-    let app_pk: [u8; 32] = decode_canonical(arguments, "app_pk", 32)?
-        .try_into()
-        .map_err(|_| "validated Connect app key had the wrong length".to_owned())?;
+    let app_pk: iroha_torii_shared::connect::AppPublicKey = decode_canonical(
+        arguments,
+        "app_pk",
+        std::mem::size_of::<iroha_torii_shared::connect::AppPublicKey>(),
+    )?
+    .try_into()
+    .map_err(|_| "validated Connect app key had the wrong length".to_owned())?;
+    iroha_torii_shared::connect_sdk::validate_app_public_key(&app_pk)
+        .map_err(|error| format!("invalid `app_pk`: {error}"))?;
     let nonce: [u8; 16] = decode_canonical(arguments, "nonce", 16)?
         .try_into()
         .map_err(|_| "validated Connect nonce had the wrong length".to_owned())?;

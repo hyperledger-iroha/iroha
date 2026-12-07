@@ -82,8 +82,8 @@ structure ResultCommitment where
 
 /-- `wire` is the complete canonical stored frame. The executed-wire identity in
 the result commitment and the original proposal are separate projections.
-The Merkle inputs summarize proposal validation, the selected metered cache or
-attached-output validation, and the returned checked input commitment.
+The validation inputs summarize proposal validation, output structure, the
+output Merkle tree, and the returned checked input commitment.
 `proposalChunks` contains the canonical Norito encoding of the original
 projection after preflight. A failed projection or codec operation gives none.
 The version byte is supplied by the block wire format. -/
@@ -107,7 +107,7 @@ structure Frame where
   deriving DecidableEq, Repr
 
 /-- The complete output verdict checks actual row structure and all cached output nodes. -/
-def Frame.outputMerkleOk (f : Frame) := f.outputStructureOk && f.outputNodesOk
+def Frame.outputMerkleOk (f : Frame) : Bool := f.outputStructureOk && f.outputNodesOk
 
 /-- A measurement obtained during successful witness verification, by the complete
 validation or the seal-bound route (`SealBound.verifyWitness_nodes` supplies `nodes`).
@@ -119,21 +119,23 @@ structure PreparedIdentity where
   exact : owner.wireIdentity = some measured
   nodes : owner.outputNodesOk = true
 
-/-- Attaching only the certificate transfers the witness measurement to the
-certified owner under the certificate-free projection equality. -/
+/-- Attaching only the certificate preserves the certificate-free projection
+and the checked output tree. -/
 def PreparedIdentity.afterCertificate (before certified : Frame) (value : Nat × Nat)
     (measured : before.wireIdentity = some value)
     (preserved : certified.wireIdentity = before.wireIdentity)
-    (nodes : before.outputNodesOk = true) (nodesPreserved : certified.outputNodesOk = before.outputNodesOk) :
-    PreparedIdentity :=
+    (nodes : before.outputNodesOk = true)
+    (nodesPreserved : certified.outputNodesOk = before.outputNodesOk) : PreparedIdentity :=
   ⟨certified, value, preserved.trans measured, nodesPreserved.trans nodes⟩
 
-/-- Frame equality here includes the shared allocation identity. The native
-pointer comparison identifies the same immutable value without traversing it.
-Eligibility also requires inactive codec meters and sufficient archive space. -/
+/-- Eligibility requires inactive codec meters and sufficient archive space.
+Frame equality includes the immutable shared allocation identity. -/
+private def usePrepared (f : Frame) (p : PreparedIdentity) (eligible : Bool) : Bool :=
+  eligible && p.owner == f
+
 def appendIdentity (f : Frame) (prepared : Option PreparedIdentity) (eligible : Bool) :=
   match prepared with
-  | some p => if eligible && p.owner == f then some p.measured else f.wireIdentity
+  | some p => if usePrepared f p eligible then some p.measured else f.wireIdentity
   | none => f.wireIdentity
 
 /-- Fresh append can use the actual measurement of the original execution
@@ -141,11 +143,13 @@ when its only transformation was certificate attachment. -/
 theorem appendIdentity_afterCertificate (before certified : Frame) (value : Nat × Nat)
     (measured : before.wireIdentity = some value)
     (preserved : certified.wireIdentity = before.wireIdentity)
-    (nodes : before.outputNodesOk = true) (nodesPreserved : certified.outputNodesOk = before.outputNodesOk) :
+    (nodes : before.outputNodesOk = true)
+    (nodesPreserved : certified.outputNodesOk = before.outputNodesOk) :
     appendIdentity certified
-      (some (PreparedIdentity.afterCertificate before certified value measured preserved nodes nodesPreserved)) true =
+      (some (PreparedIdentity.afterCertificate before certified value measured preserved nodes
+        nodesPreserved)) true =
         some value := by
-  simp [appendIdentity, PreparedIdentity.afterCertificate]
+  simp [appendIdentity, usePrepared, PreparedIdentity.afterCertificate]
 
 @[simp] theorem appendIdentity_exact (f : Frame) (prepared : Option PreparedIdentity)
     (eligible : Bool) : appendIdentity f prepared eligible = f.wireIdentity := by
@@ -154,14 +158,14 @@ theorem appendIdentity_afterCertificate (before certified : Frame) (value : Nat 
   | some p =>
     by_cases h : p.owner = f
     · subst f
-      cases eligible <;> simp [appendIdentity,p.exact]
-    · simp [appendIdentity,h]
+      cases eligible <;> simp [appendIdentity,usePrepared,p.exact]
+    · simp [appendIdentity,usePrepared,h]
 
 /-- Structure runs in the current call. Only an eligible receipt for this very
 allocation can discharge the already checked output tree traversal. -/
 def appendOutputMerkle (f : Frame) (prepared : Option PreparedIdentity) (eligible : Bool) : Bool :=
   f.outputStructureOk && (match prepared with
-    | some p => if eligible && p.owner == f then true else f.outputNodesOk
+    | some p => if usePrepared f p eligible then true else f.outputNodesOk
     | none => f.outputNodesOk)
 
 @[simp] theorem appendOutputMerkle_exact (f : Frame) (prepared : Option PreparedIdentity)
@@ -171,8 +175,8 @@ def appendOutputMerkle (f : Frame) (prepared : Option PreparedIdentity) (eligibl
   | some p =>
     by_cases h : p.owner = f
     · subst f
-      cases eligible <;> simp [appendOutputMerkle, Frame.outputMerkleOk, p.nodes]
-    · simp [appendOutputMerkle, Frame.outputMerkleOk, h]
+      cases eligible <;> simp [appendOutputMerkle, Frame.outputMerkleOk, usePrepared, p.nodes]
+    · simp [appendOutputMerkle, Frame.outputMerkleOk, usePrepared, h]
 
 structure Env where
   pool : Nat
@@ -362,7 +366,8 @@ theorem source_iff (env : Env) (h : UInt64) (hdr : Header) (qc : QC) (s : Source
 
 theorem validated_iff (env : Env) (f : Frame) : validate env f = .ok () ↔
     ∃ cert, f.cert = some cert ∧ f.hasResults = true ∧ f.proposalCommitmentsOk = true ∧
-      f.outputMerkleOk = true ∧ ∃ r, env.decodeResult env.rootScope cert.resultPreimage = .ok r ∧
+      f.outputMerkleOk = true ∧
+      ∃ r, env.decodeResult env.rootScope cert.resultPreimage = .ok r ∧
         f.timestampMs < 2^64 ∧ r.headerHeight = f.height ∧ r.timestamp.toNat = f.timestampMs ∧
         ∃ len hash, f.wireIdentity = some (len,hash) ∧ r.height = f.height ∧
           r.identity = ⟨len,hash,f.inputRoot,f.outputRoot⟩ := by
@@ -480,7 +485,8 @@ private def publicationControls : Prop :=
   let hdr : Header := ⟨101,41,3,8,9⟩
   let b : Body := ⟨⟨⟨3,9,41,config⟩,hdr,[12],[1,8,9,10]⟩,202,some 1,some 1⟩
   let c : Certificate := ⟨some 1,[2],[3],[4],[5]⟩
-  let f : Frame := ⟨34,9,57,[6,7],some 1,true,some c,true,true,true,40,some (9,18),25,50,some [[8],[],[9,10]],false⟩
+  let f : Frame :=
+    ⟨34,9,57,[6,7],some 1,true,some c,true,true,true,40,some (9,18),25,50,some [[8],[],[9,10]],false⟩
   let commitment : ResultCommitment := ⟨9,40,9,⟨9,18,25,50⟩⟩
   let env : Env := {
     pool := 1, instanceId := 3, rootScope := 24, tip := 8, config := fun _ => .ok (some config),
@@ -490,6 +496,10 @@ private def publicationControls : Prop :=
     decodeResult := fun scope bytes => if scope = 24 ∧ bytes = [5] then .ok commitment else .error invalid,
     store := fun frame => frame == f }
   let old := {env with tip := 9, staging := none, read := fun _ => .ok (some (b.toBodyValue,qc)), store := fun _ => false}
+  let prepared : PreparedIdentity := ⟨f,(9,18),rfl,rfl⟩
+  let badTree := {f with id := 35, outputNodesOk := false}
+  let badStructure := {f with outputStructureOk := false}
+  let structurePrepared : PreparedIdentity := ⟨badStructure,(9,18),rfl,rfl⟩
   let rejected := CommitWorker.AppendResult.rejected none
   let refusal : CommitApply.Refusal := ⟨16,some 27⟩
   write env b qc = .ok (.appended f) ∧ write old b qc = .ok .alreadyStored ∧
@@ -501,10 +511,15 @@ private def publicationControls : Prop :=
     result (write {env with staging := some (41,{f with outputRoot := 10}), store := fun _ => true} b qc) = rejected ∧
     result (write {env with staging := some (41,{f with proposalChunks := some [[8,9]]}), store := fun _ => true} b qc) = rejected ∧
     result (write {env with decodeResult := fun _ _ => .error (.deferred refusal)} b qc) = .deferred refusal ∧
-    result (write {old with read := fun _ => .error (.deferred refusal)} b qc) = .deferred refusal
+    result (write {old with read := fun _ => .error (.deferred refusal)} b qc) = .deferred refusal ∧
+    write {env with preparedIdentity := some prepared, reuseEligible := true} b qc =
+      .ok (.appended f) ∧
+    appendOutputMerkle badTree (some prepared) true = false ∧
+    validate {env with preparedIdentity := some structurePrepared, reuseEligible := true}
+      badStructure = .error invalid
 
 example : publicationControls := by
-  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
+  exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl,rfl⟩
 
 private def Part.rustCheck : Part → String
   | .header => "norito::verify_exact_canonical_frame(body.header(), certificate.consensus_header())
@@ -1209,6 +1224,87 @@ def rustRules : List (String × String) := [
             .as_ref()
             .filter(|slot| slot.staged.block_hash == *block_hash)?;
         Some((slot.staged.clone(), slot.prepared.clone()))
+    }"#),
+  ("kuraWitnessedOutputSeal", r#"fn validated_output_seal(
+        &self,
+        block: &SignedBlock,
+    ) -> Result<&SealedExecutionOutputs, String> {
+        self.validated_output_seal_with(block, None)
+    }"#),
+  ("kuraValidateExecutionOutputs", r#"pub fn validate_execution_outputs(
+        &self,
+        limits: &output_budget::ExecutionOutputLimits,
+    ) -> Result<(), SetExecutionOutputsError> {
+        self.validate_output_merkle_cache()
+            .map_err(|error| SetExecutionOutputsError::InvalidOutputs(error.to_string()))?;
+        limits
+            .validate_outputs(self.execution_outputs())
+            .map_err(SetExecutionOutputsError::InvalidLimits)?;
+        let candidate = SignedBlockOutputCandidate {
+            signatures: OutputFieldRef(&self.signatures),
+            payload: OutputFieldRef(&self.payload),
+            result: self.result.as_ref().map(OutputFieldRef),
+            commit_certificate: None,
+        };
+        let frame_len = norito::canonical_frame_len(&candidate)
+            .map_err(|error| SetExecutionOutputsError::Encoding(error.to_string()))?;
+        let actual = u64::try_from(frame_len)
+            .ok()
+            .and_then(|len| len.checked_add(1))
+            .ok_or_else(|| {
+                SetExecutionOutputsError::Encoding("executed wire length overflows u64".into())
+            })?;
+        let limit = limits
+            .max_executed_wire_bytes
+            .min(consensus::MAX_EXECUTED_BLOCK_WIRE_BYTES);
+        if actual > limit {
+            return Err(SetExecutionOutputsError::ExecutedWireTooLarge { actual, limit });
+        }
+        enforce_payload_len_limit(frame_len.saturating_sub(norito::core::Header::SIZE))
+            .map_err(|error| SetExecutionOutputsError::Encoding(error.to_string()))?;
+        Ok(())
+    }"#),
+  ("kuraOutputMerkleCache", r#"pub fn validate_output_merkle_cache(&self) -> Result<(), MerkleError> {
+        let result = self
+            .result
+            .as_ref()
+            .ok_or_else(|| MerkleError::InvalidLayout("block outputs are missing".into()))?;
+        self.validate_proposal_commitments()
+            .map_err(MerkleError::InvalidLayout)?;
+        self.validate_attached_output_merkle(result)
+    }"#),
+  ("kuraValidateOutputStructure", r#"pub fn validate_execution_result_structure(&self) -> Result<(), String> {
+        self.validate_proposal_commitments()?;
+        let result = self
+            .result
+            .as_ref()
+            .ok_or("block has no execution outputs")?;
+        self.validate_attached_result_structure(result)
+    }"#),
+  ("kuraValidateProposalCommitments", r#"pub fn validate_proposal_commitments(&self) -> Result<(), String> {
+        let header = self.header();
+        let external = MerkleTree::root_from_typed_leaves(
+            self.external_entrypoints_slice()
+                .iter()
+                .map(TransactionEntrypoint::hash),
+        );
+        if header.merkle_root() != external
+            || header.execution_context_hash() != self.execution_context().map(HashOf::new)
+            || header.da_proof_policies_hash() != self.da_proof_policies().map(HashOf::new)
+            || header.da_commitments_hash()
+                != self
+                    .da_commitments()
+                    .and_then(crate::da::commitment::DaCommitmentBundle::merkle_commitment)
+            || header.da_pin_intents_hash()
+                != self
+                    .da_pin_intents()
+                    .and_then(crate::da::pin_intent::DaPinIntentBundle::merkle_commitment)
+            || header.npos_effects_hash() != self.npos_consensus_effects().map(HashOf::new)
+            || header.global_beacon_pulse_hash() != self.global_beacon_pulse().map(HashOf::new)
+        {
+            return Err("proposal header commitments differ from their actual payload".into());
+        }
+        Ok(())
     }"#),
   ("kuraValidateExecuted", r#"pub(super) fn validate(
     block: &SignedBlock,

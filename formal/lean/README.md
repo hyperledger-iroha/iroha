@@ -780,9 +780,14 @@ retry, successful primitive operations and delivery to a receptive Core.
   projection as measuring during append. The proof assumes attachment
   preserves that projection and a shared pointer identifies one immutable
   frame. Metered, ineligible and unrelated frames use the original projection.
-  `KuraAppend.appendOutputMerkle_exact` proves that the same eligible receipt
-  lets append recheck only output structure: the witness check already accepted
-  every cached output node (`PreparedIdentity.nodes`).
+  `KuraAppend.appendOutputMerkle_exact` proves that append may reuse the output
+  Merkle check from the eligible receipt. Witness verification establishes
+  validity of every cached leaf and internal node (`PreparedIdentity.nodes`),
+  and certificate attachment preserves the checked tree. Append still checks
+  proposal commitments and output structure and compares the certified input
+  and output commitments. Both unmetered paths read the input commitment from
+  the checked header root and entrypoint count. Metered append runs the full
+  Merkle validator.
   `KuraAppend.SealBound` covers the seal-bound route of the output checks
   (`StateBlock::bound_seal`). Finishing, the prepare witness check, commit
   authorization and the attachment check may skip the complete

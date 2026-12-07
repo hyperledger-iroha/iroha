@@ -103,7 +103,7 @@ pub fn native_https_server_identity_v1(
     }
     let private_key = PrivateKeyDer::try_from(private_key.to_vec()).map_err(|_| invalid())?;
     let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|_| invalid())?
