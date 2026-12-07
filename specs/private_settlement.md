@@ -2106,13 +2106,16 @@ The ignored, release-only test
 `atomic_private_settlement_real_process_leakage_harness` starts one N=3
 network for one `left` or `right` variant and settles one bundle. It scans the
 carrier block, carrier events, receipt queries, telemetry, continuous atomicity
-observations, coordinator and operator logs, and every file of every
-validator's storage for canaries. It writes nine non-packet artifacts. It
-captures no packets and compares no variants: the one-shot driver owns the
-loopback packet capture, and the left/right differential belongs to
+observations, coordinator and operator logs, and every regular file found
+below each validator's declared storage roots after shutdown for canaries. It
+writes nine non-packet artifacts. It captures no packets and compares no
+variants: the one-shot driver owns the loopback packet capture, and the
+left/right differential belongs to
 `scripts/private_settlement_leakage_audit.py`.
 
-After shutdown the leakage run inventories each validator's storage:
+After shutdown the leakage run inventories each validator's storage. It first
+requires the coordinator and every validator process it recorded before
+shutdown to have exited and been reaped, within 30 seconds:
 
 - The storage roots come from the configuration the validator's latest start
   loaded, read the way `iroha3d` reads it: the node file, the `--sora` profile
@@ -2125,13 +2128,31 @@ After shutdown the leakage run inventories each validator's storage:
 - Every file below a root is classified as one declared storage component
   with a descriptive id, such as `lane_frame`, `native_context`,
   `private_settlement_sidecar_record`, `snapshot_generation` or
-  `sumeragi_safety_record`. The run fails on an undeclared file, a symbolic
-  link or other non-regular file, an unreadable file, or a missing mandatory
-  component. Exported components need a non-empty file on every validator;
-  sidecar records need one on every participant-committee validator. An empty
-  file counts as present but is not exported. The SCCP keeper key is
-  classified as a secret: it is scanned in memory and is neither exported nor
-  hashed.
+  `sumeragi_safety_record`. A declaration names only what the validator
+  writes: the seven SoraFS lock files by exact path, tiered manifest chunks
+  with the writer's prefix of at most three lowercase hex digits, cold payload
+  directories from the writer's segment table, and snapshot indexes as
+  canonical integers no later than their snapshot. The run fails on an
+  undeclared file, including a plausible name the validator does not write, a
+  symbolic link or other non-regular file, an unreadable file, or a missing
+  mandatory component. A component whose requirement is `exported` needs a
+  non-empty file on every validator, and sidecar records need one on every
+  participant-committee validator; an optional component is exported when a
+  non-empty file is present. An empty file counts as present but is not
+  exported. The SCCP keeper key is classified as a secret: it is scanned in
+  memory and is neither exported nor hashed.
+- Before reading anything, the run records a manifest of every directory and
+  regular file below the roots without following links: type, device, inode,
+  link count, mode, size and modification and change times. A file whose link
+  count exceeds its names below that validator's roots is also reachable
+  outside the capture boundary and fails the run, as does an inode named both
+  as key material and as exportable content; the tiered writer's links between
+  snapshots stay inside the roots. Each file is opened relative to its root,
+  one directory at a time, without following links, and must match its
+  manifest entry when opened and after it is read. The manifest is taken again
+  after the last read and must be unchanged. Exported bytes are charged, before
+  each file is read, against one budget shared by the whole network: the
+  2 GiB restricted-archive bound less the other restricted sources.
 - Block stores and lane frames form the `merge_artifact` group, and the
   snapshot pointer and generations form the `snapshot_artifact` group. Every
   other component is in the `kura_artifact` group, sidecar records included,
@@ -2142,20 +2163,72 @@ After shutdown the leakage run inventories each validator's storage:
   network's per-peer configuration layer (`snapshot.mode = "read_write"`,
   `snapshot.create_every_ms = 2000`). Before shutdown the run waits, for at
   most 300 seconds, until every validator logs a published snapshot at or
-  above the settlement's finalized height. Each validator's snapshot pointer
-  must name a generation holding exactly the five canonical artifacts.
+  above the settlement's finalized height; it checks the deadline before each
+  poll and again before accepting a successful one, and never sleeps past it.
+  Each validator's snapshot pointer must name a generation holding exactly the
+  five canonical artifacts.
 
-The storage evidence is schema version 2. Each storage group's public frame
-(`iroha:aps-leakage-artifact:v2`) lists, for every exported file in archive
-order, its component id, the digest of its archive path, its size and its
-digest. The restricted archive (`APSRAW2`) retains each exported file at
-`<component>/peer-<index>/<ordinal>` under its group, and one `storage_inventory`
-record per validator (`peer-<index>.json`). That record lists the validator's
-roots, every file with its component, disposition (`exported`, `empty` or
-`withheld_secret`), size and digest, and a per-component summary. The release
-runner replays each record against its mirror of the declared components. It
-binds the exported files to the retained rows and rejects any other layout.
-The audit's paired differential is unchanged.
+The storage evidence is schema version 2. Version 2 changed group and path
+identity: sidecar records moved from the separate `confidential_da` restricted
+group into `kura_artifact`, a `storage_inventory` group was added, and a file's
+source path no longer appears in the public frame or as an archive row name.
+Each storage group's public frame (`iroha:aps-leakage-artifact:v2`) lists, for
+every exported file in archive order, its component id, the digest of its
+synthetic archive path, its size and its digest. The restricted archive
+(`APSRAW2`) retains each exported file at `<component>/peer-<index>/<ordinal>`
+under its group, ordinals following the canonical order of the validator's
+paths, and one `storage_inventory` record per validator (`peer-<index>.json`).
+That record lists the validator's roots and every file with its root, relative
+and peer path, component, disposition (`exported`, `empty` or `withheld_secret`)
+and size, plus a per-component summary; only exported files have a content
+digest and an archive path, so source paths, empty files and withheld keys
+appear only here. The release runner replays each record against its mirror of
+the declared components: root paths must be unique, each `peer_path` must be the
+one derived from its root, its file or companion kind and its relative name,
+files must be in canonical path order, and counts must be integers, not
+booleans. It binds the exported files to the retained rows and rejects any other
+layout.
+
+The restricted archive also holds one `carrier_shape` record
+(`carrier-shape.json`). It gives the bare Norito lengths of the carrier
+transaction, its one instruction, the committee-certified bundle, its manifest
+and authority catalog, and of each leg's delta, encrypted outputs and Prepare
+and Commit certificates, each leg's nullifier and output-commitment slot counts
+and signer counts, and the carrier block's transaction count. The release
+runner requires exactly these fields, version 1 and one leg per participant.
+
+The audit's paired differential keeps the raw rule: equal public file sets,
+sizes and JSON shapes, and equal lengths for every row of the restricted
+fixed-shape groups. With `--structure-output` it also reports three
+predeclared structural checks, each with its own verdict, and fails if the raw
+rule or any of them fails:
+
+1. Carrier shape: the two `carrier_shape` records must be equal field by field.
+   The public `block-wire.bin` of each side is read to its field boundaries;
+   the block signature count, the transaction count and every transaction's
+   field and nested field lengths must be equal, and each side's transaction
+   count must equal its record's.
+2. Inventory structure: per validator, the inventory header, roots, component
+   summary and per-component disposition counts must be equal, and so must the
+   multiset of files keyed by root, component, group, class, disposition,
+   relative and peer path template, path length, final-name length and, for
+   empty and withheld files, size. A template keeps every path character
+   except each run of exactly 64 lowercase hexadecimal digits, a digest-named
+   file or directory, which becomes one placeholder; a different digest alone
+   is expected.
+3. Settlement-state structure: in every snapshot generation, matched by
+   validator and height, the `private_settlement_pools`,
+   `private_settlement_outputs`, `private_settlement_staged_locks` and
+   `private_settlement_receipts` subtrees are decoded with an explicit schema.
+   Strings compare by UTF-8 length, integers by decimal length, fixed-width
+   byte arrays by element count, lists by count and staged locks by key
+   variant; the row multisets must be equal. An unknown field or lock variant
+   fails, and so does a pair with no generation to compare.
+
+Every other snapshot subtree, tiered state and every other storage component
+are covered only by the raw rule. A same-side difference neither cancels a
+pair's raw failure nor rules out a smaller systematic signal; any revised
+release criterion must be specified before its runs and reported separately.
 
 The N=3 smoke and cold one-call tests stop and restart every validator, one at a
 time, after finality; the cold one-call test runs each SDK continuation in a
@@ -2198,10 +2271,10 @@ Prepare, and a registered bundle that reaches its expiry height). Until they
 exist and pass, the matrix above is not met.
 
 At the measured revision `447cb721aa` neither real-process harness could
-produce a passing run. They had the defects below. Each except the last was
-repaired in harness code alone; the last is open. No validator, SDK, Torii or
-core source changed. The repairs corrected several expected outcomes and added
-checks, and several of them changed what the harness accepts or exercises. For
+produce a passing run. They had the defects below. Each was repaired in
+harness code alone. No validator, SDK, Torii or core source changed. The
+repairs corrected several expected outcomes and added checks, and several of
+them changed what the harness accepts or exercises. For
 example, the repair of defect 6 deliberately waits for the replicated
 registration before requesting Commit votes, the repair of defect 9 replaced
 the mandatory refusal of an exact retry with the acknowledgement checks, and
@@ -2258,10 +2331,15 @@ settlement predicate and no loosened quorum threshold:
     this revision writes neither and refuses both as retired storage, so the
     harness's source inventory was empty. The run now inventories every file
     below each validator's resolved storage roots, as described above.
+14. After finality, the leakage run read each validator's status once for its
+    telemetry record and failed on the typed retryable `status_state_busy`
+    response of defect 10. That read now retries only this response, for at
+    most 120 seconds.
 
 Defects 1-4 were found by earlier diagnostic runs and defect 5 by reading.
 Defects 6-8 were found by three fault runs and defects 9-13 by five `left`
 leakage runs of the partly repaired harness, each run stopping at one defect.
+Defect 14 was found by a `right` leakage run after the review fixes.
 
 The independent review of these repairs found that the repair of defect 3
 still accepted a generic status-only HTTP 503 from the vote client, which
@@ -2298,10 +2376,10 @@ the leakage needles include the printable canonical hexadecimal account string,
 and each startup readiness status request is bounded by the remaining startup
 budget.
 
-Repaired-harness runs on 2026-12-06 (UTC). The test executable was rebuilt in
-release mode, with the measured build's features, from `447cb721aa` plus the
-harness fixes; it is not the measured test executable. Every validator ran the
-measured `iroha3d` executable (SHA-256
+Repaired-harness runs on 2026-12-06 and 2026-12-07 (UTC). The test executable
+was rebuilt in release mode, with the measured build's features, from
+`447cb721aa` plus the harness fixes; it is not the measured test executable.
+Every validator ran the measured `iroha3d` executable (SHA-256
 `efd7363e6c7ecde299f984a9353b1f8777b1f7d00b176d14156ab7ad2566a40b`). Runs were
 sequential on one host and used the default per-user macOS TMPDIR
 (`/var/folders/.../T/`, reached through the `/var` to `/private/var` symlink)
@@ -2343,7 +2421,8 @@ without an override; every test network lived below it.
   names) before its first vote refusal, and a seed-5 run during which the host
   slept.
 
-- Leakage harness, N=3: no run passed. The furthest `left` run scanned seven
+- Leakage harness, N=3, on 2026-12-06, before the repair of defect 13: no
+  run passed. The furthest `left` run scanned seven
   non-packet source classes (carrier block wire, carrier event, receipt
   queries, telemetry, continuous atomicity observations, coordinator logs and
   operator logs) and found no canary, then stopped at defect 13, before the
@@ -2352,13 +2431,163 @@ without an override; every test network lived below it.
   repaired `right` run started; earlier `right` diagnostics of the unrepaired
   harness did run.
 
+- Leakage harness, N=3, on 2026-12-07, after the repair of defect 13 and
+  before the review fixes below: two networks, `left` (run 17) and `right`
+  (run 18), with a test executable rebuilt from `447cb721aa` plus the harness
+  repairs through defect 13. Each passed its in-process canary scan of every
+  source class above, including every regular file found below the declared
+  roots: 1,992 files per network (1,528 exported, 448 empty, 16 withheld keeper
+  keys), with every validator's snapshot at height 9. The release runner's
+  replay of each network's 16 inventory records passed. The paired non-packet
+  comparison FAILED the raw rule. The public file sets were equal, but
+  `block-wire.bin` had 24,983 and 25,041 bytes and `operator.json` 3,575 and
+  3,576 bytes, and 645 restricted rows differed in length: the carrier block
+  wire, 12 SoraNet ticket-revocation files, 24 Sumeragi safety records, 16
+  tiered-state manifests, 496 tiered-state chunks, 16 canonical block stores,
+  48 lane frames and 32 snapshot generations. The carrier transaction encoded
+  to 11,422 bytes on both sides with equal field lengths, and its block held
+  one transaction on both sides. The 58 block bytes are one skipped-leader
+  public key in the block's consensus certificate: the carrier's height was
+  decided in view 0 on the left and view 1 on the right. What caused that view
+  change is unestablished. `operator.json` differs because validator stdout
+  byte counts cross a decimal digit boundary. No planted canary was found and
+  no disclosure of a planted secret was established, but the pair is a failed
+  differential.
+- A third network, a second `left` run (run 19) with the same executables,
+  served as a same-side control. It passed its canary scan with the same
+  inventory counts and replay, and differed from run 17 in every class in
+  which run 18 did. Its figures are calibration only.
+
+Calibration from runs 17, 18 and 19 (L1 = run 17, L2 = run 19, R = run 18).
+A same-side difference neither cancels the pair's failure nor rules out a
+smaller systematic signal. Rows are restricted fixed-shape rows; the last
+column counts rows equal in L1 and L2 but different in R.
+
+| Class | L1 / L2 / R bytes | Rows differing L1-L2 / L1-R / L2-R | Equal in L1, L2 only |
+| --- | --- | --- | ---: |
+| public `block-wire.bin` | 24,983 / 25,041 / 25,041 | 1 / 1 / 0 | 0 |
+| public `operator.json` | 3,575 / 3,574 / 3,576 | 1 / 1 / 1 | 0 |
+| `carrier-block-wire.bin` | 24,983 / 25,041 / 25,041 | 1 / 1 / 0 | 0 |
+| `soranet_ticket_revocations` (16) | 11,280 / 10,080 / 10,080 | 13 / 12 / 11 | 1 |
+| `sumeragi_safety_record` (64) | 27,792 / 27,792 / 27,792 | 16 / 24 / 32 | 20 |
+| `tiered_state_cold_manifest` (32) | 13,232 / 13,280 / 13,280 | 16 / 16 / 0 | 0 |
+| `tiered_state_cold_manifest_chunk` (512) | 1,793,696 / 1,791,504 / 1,793,584 | 496 / 496 / 512 | 16 |
+| `canonical_block_data` (16) | 3,229,808 / 3,233,520 / 3,234,464 | 16 / 16 / 16 | 0 |
+| `lane_frame` (48) | 117,168 / 116,224 / 116,224 | 16 / 48 / 48 | 32 |
+| `snapshot_generation` (160) | 27,016,256 / 27,015,584 / 27,015,936 | 32 / 32 / 32 | 0 |
+
+The other public files and the event and query rows had equal lengths in all
+three runs. The 20 safety-record rows are a permutation: each validator's
+safety-record size multiset is equal in all three runs. The 32 lane-frame rows
+are a different order of the same sizes in L2 and R. The 16 chunk rows are one
+`private_settlement_outputs` row whose key hash placed it in tiered bucket 5
+only in R. The one ticket-revocation row holds 48-byte entries, whose number
+depends on connections and time.
+
+Per height, from validator 0's block journal (all 16 journals give the same
+rows): encoded block bytes, the view in which the block was decided, and the
+skipped-leader count with the skipped global validators.
+
+| Height | L1 | L2 | R |
+| ---: | --- | --- | --- |
+| 1 | 67,250, genesis | 67,250 | 67,250 |
+| 2 | 13,936, v4, 4 [3,2,0,1] | 13,936, v5, 4 [3,0,2,1] | 13,936, v4, 4 [1,3,2,0] |
+| 3 | 14,088, v0, 0 | 14,146, v1, 1 [0] | 14,088, v0, 0 |
+| 4 | 14,088, v0, 0 | 14,088, v0, 0 | 14,088, v0, 0 |
+| 5 | 14,584, v2, 2 [1,3] | 14,526, v1, 1 [1] | 14,526, v1, 1 [0] |
+| 6 | 14,468, v0, 0 | 14,526, v1, 1 [3] | 14,584, v2, 2 [1,3] |
+| 7 | 14,468, v0, 0 | 14,584, v2, 2 [0,2] | 14,643, v4, 3 [3,2,1] |
+| 8 | 24,018, v6, 3 [0,1,2] | 24,018, v9, 3 [2,1,0] | 24,018, v9, 3 [2,0,1] |
+| 9 | 24,963, v0, 0 | 25,021, v1, 1 [1] | 25,021, v1, 1 [0] |
+| Total | 201,863 | 202,095 | 202,154 |
+
+Every per-height difference is in the certificate's skipped-leader vector: 58
+bytes per key, plus one byte when the vector's length prefix grows. View
+changes occurred at several heights in both `left` runs.
+
+Snapshot size depends on digest values. The snapshot writer persists the State
+as JSON (`crates/iroha_core/src/snapshot.rs:5156-5188`), and every fixed-width
+privacy digest is written as a JSON array of decimal byte values
+(`crates/iroha_data_model/src/json_helpers.rs:201-225`, applied to every digest
+type by `define_privacy_digest!` at
+`crates/iroha_data_model/src/privacy.rs:1160-1185`). Each byte takes one to
+three digits, so a generation's size is a function of the values of its
+fixed-width digests as well as their widths. In the four settlement subtrees of
+runs 17, 18 and 19, over all 16 validators and both heights, row counts and the
+lengths of every key, hash string, decimal string and base64 ciphertext were
+equal. The only leaves of different length were such arrays: 32-byte roots,
+nullifiers, output commitments and encrypted-output commitments, ephemeral keys
+and recipients, and 96-byte Prepare and Commit BLS aggregates. Aligned by role
+(receipt, barrier, pool by data space, output by leg and position), no value
+among 14,496 leaves was equal in the two `left` runs and different in the
+`right` run: every value that changed between the pair also changed between the
+two same-side runs. Structurally, a digest that is a deterministic function of a
+secret, with no fresh randomness, would give a secret-dependent snapshot size
+under this rendering; these runs observed none, which does not exclude it. The
+carrier itself carries values of these kinds: each
+`PrivateSettlementLegReceiptV1` row of the Finalize bundle holds the leg's
+`PrivateSettlementDeltaV1` with `old_root`, `new_root`, `nullifiers`,
+`output_commitments` and `encrypted_outputs` (recipient, ephemeral key,
+commitment and ciphertext), and its Prepare and Commit
+`PrivateSettlementPhaseCertificateV1` with `aggregate_signature`
+(`crates/iroha_data_model/src/nexus/private_settlement.rs`, lines 580-616,
+4851-4859, 5060-5066 and 5092-5100, and
+`crates/iroha_data_model/src/privacy/credentials.rs:487-501`). These runs do not
+establish that each snapshot leaf equals a carrier value.
+
+An independent review of runs 17 and 18 found harness and tooling gaps, which
+were then repaired in harness and script code alone. The paired audit compared
+synthetic archive ordinals instead of source paths, so a rename or an extra
+empty file could pass (now the inventory-structure check). A file hard-linked
+outside the capture boundary could be exported. Some declared filename rules
+accepted names the validator never writes. The snapshot wait could accept a
+success after its deadline. Replay did not derive `peer_path` or require
+unique roots, canonical order and strict integers. Acquisition did not require
+reaped processes and an unchanged tree. The collection byte bound applied per
+validator, not to the network. The carrier-shape and settlement-state checks
+were added at the same time. All three structural checks were specified before
+the next pair ran; applying them to runs 17, 18 and 19 afterwards is not
+evidence.
+
+- Leakage harness, N=3, on 2026-12-07, after the review fixes and the repair
+  of defect 14: one `left` run (run 22) and one `right` run (run 23) on fresh
+  networks with one rebuilt test executable. Each passed its in-process canary
+  scan of every source class above, with the same inventory counts as runs 17
+  and 18, and the release runner's replay of each network's 16 inventory
+  records and of its carrier shape record passed. The four predeclared results
+  of the pair, each reported on its own:
+
+  1. Raw rule: FAILED. `operator.json` had 3,573 and 3,574 bytes, because five
+     validators' stdout byte counts crossed 100,000, and 635 restricted rows
+     differed in length: 11 SoraNet ticket-revocation files, 32 Sumeragi safety
+     records, 16 tiered-state manifests, all 512 tiered-state chunks, 32 lane
+     frames and 32 snapshot generations. The public block wire, the carrier
+     block wire and the canonical block stores had equal lengths on both
+     sides. Each validator's safety-record and lane-frame size multisets were
+     equal on both sides.
+  2. Carrier shape: passed, with no mismatch.
+  3. Inventory structure: passed, with no mismatch.
+  4. Settlement-state structure: passed, with no mismatch in 32 snapshot
+     generations and 1,808 rows.
+
+  The raw rule is the specified criterion, so this pair is also a failed
+  differential. The three structural passes do not cancel that failure, and
+  one pair cannot rule out a smaller systematic signal. Two earlier runs with
+  the same fixes except the repair of defect 14 are not part of the pair: its
+  `left` run (run 20) passed, and its `right` run (run 21) stopped before a
+  scan verdict on defect 14.
+
+TODO: run randomized, interleaved repetitions of `left` and `right` networks
+under a release criterion specified before they run. No paired real-process
+leakage differential has passed.
+
 These runs show route-loss, hold and restart behaviour on real processes for
 N=3 only. They include no persistence-cut, abort or expiry trial, no Commit
 request under registration lag, no other N and no release seed matrix, no
-packet capture and no left/right differential, and they
-are not a release qualification: the release runner, the smoke-campaign gate
-and the fault reporter were not run, and the test executable is not the
-measured one.
+packet capture and no passing left/right differential, and they
+are not a release qualification: the release runner's complete validation,
+the smoke-campaign gate and the fault reporter were not run, and the test
+executable is not the measured one.
 
 ### Leakage and performance
 
@@ -2400,9 +2629,12 @@ byte-for-byte from that retained source.
 Non-packet evidence is retained once more in an owner-only
 `restricted_audit_source` archive. Its canonical rows preserve the exact source
 bytes for block wire, queries, events, operator/coordinator logs, telemetry,
-Kura/merge/snapshot inputs, confidential DA, and all 16 peer atomicity
-observations. Replay verifies each public digest projection against those raw
-bytes. Atomicity replay additionally requires a common byte-identical baseline
+Kura/merge/snapshot inputs, the storage inventory records, the carrier shape
+record, and all 16 peer atomicity observations. Confidential sidecar records
+are exported files of the `kura_artifact` group and are listed in the storage
+inventory records; there is no separate confidential-DA capture. Replay
+verifies each public digest projection against those raw bytes. Atomicity
+replay additionally requires a common byte-identical baseline
 and terminal state across every peer, bounded nondecreasing heights, no baseline
 or terminal staged locks, and exactly the expected N=3 pool/root/nullifier/
 output/receipt transition with no partial visible or spendable state.
