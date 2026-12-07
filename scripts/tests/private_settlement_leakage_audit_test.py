@@ -564,7 +564,7 @@ class PairedStructureTests(unittest.TestCase):
     def test_shape_changing_rename_fails_structure(self) -> None:
         lane = "ab" * 32
         renamed = _inventory_document(lane).replace(
-            b"00000000000000000003.frame", b"0000000000000000003.frame"
+            b"00000000000000000003.frame", b"00000000000000000004.frame"
         )
         with tempfile.TemporaryDirectory() as temporary:
             left, right = self.write_pair(Path(temporary), _inventory_document(lane), renamed)
@@ -575,6 +575,14 @@ class PairedStructureTests(unittest.TestCase):
             self.assertFalse(report["passed"])
             parts = [item["part"] for item in report["inventory_structure"]["mismatches"]]
             self.assertEqual(parts, ["files"])
+        # A name outside its component's declared grammar is refused, not compared.
+        outside = _inventory_document(lane).replace(
+            b"00000000000000000003.frame", b"0000000000000000003.frame"
+        )
+        with self.assertRaisesRegex(MODULE.AuditInputError, "declared grammar"):
+            MODULE.compare_inventory_structure(
+                {"peer-000.json": _inventory_document(lane)}, {"peer-000.json": outside}
+            )
 
     def test_extra_empty_file_fails_structure_but_not_the_raw_rule(self) -> None:
         lane = "ab" * 32
@@ -658,6 +666,68 @@ class InventoryNameGroupingTests(unittest.TestCase):
         report = self.compare(left, right)
         self.assertFalse(report["passed"], report)
         self.assertIn("roots", [item["part"] for item in report["mismatches"]])
+
+    def test_grouping_mismatch_reports_role_multiplicities(self) -> None:
+        report = self.compare(
+            self.document([self.shared] * 4), self.document([self.shared] * 3 + ["ef" * 32])
+        )
+        [mismatch] = report["mismatches"]
+        self.assertEqual((mismatch["part"], mismatch["decided"]), ("name_grouping", True))
+        self.assertEqual(
+            mismatch["roles"],
+            [
+                {
+                    "role": [
+                        "sumeragi_records", "sumeragi_safety_record", "{hex64}/{hex64}.record", 1
+                    ],
+                    "left_multiplicities": [4],
+                    "right_multiplicities": [1, 3],
+                }
+            ],
+        )
+
+
+class DigestNameGroupingSearchTests(unittest.TestCase):
+    """The renaming search: symmetric groups, cross-role equality and its bound."""
+
+    @staticmethod
+    def names(count: int, seed: str) -> list[str]:
+        return [hashlib.sha256(f"{seed}{index}".encode()).hexdigest() for index in range(count)]
+
+    def test_symmetric_directories_match_after_individualization(self) -> None:
+        left_lanes, right_lanes = self.names(2, "left"), self.names(2, "right")
+
+        def files(lanes: list[str]) -> list[tuple[tuple[str, ...], tuple[str, ...]]]:
+            return [((part,), (lane,)) for lane in lanes for part in ("data", "index")]
+
+        self.assertIs(MODULE.digest_name_grouping_matches(files(left_lanes), files(right_lanes)), True)
+        # One refinement cannot separate the two lanes; the bound leaves it undecided.
+        self.assertIsNone(
+            MODULE.digest_name_grouping_matches(files(left_lanes), files(right_lanes), budget=1)
+        )
+
+    def test_equal_names_across_roles_are_compared(self) -> None:
+        shared, other = self.names(2, "x")
+        left = [(("lane_frame",), (shared,)), (("lane_block",), (shared,))]
+        right = [(("lane_frame",), (shared,)), (("lane_block",), (other,))]
+        self.assertIs(MODULE.digest_name_grouping_matches(left, right), False)
+
+    def test_refinement_equivalent_but_distinct_groupings_fail(self) -> None:
+        # A six-cycle and two triangles of two-slot files: every name fills one first and one
+        # second slot on both sides, so only individualization tells them apart.
+        left_names, right_names = self.names(6, "cycle"), self.names(6, "triangles")
+        left = [(("pair",), (left_names[i], left_names[(i + 1) % 6])) for i in range(6)]
+        right = [
+            (("pair",), (right_names[base + i], right_names[base + (i + 1) % 3]))
+            for base in (0, 3)
+            for i in range(3)
+        ]
+        self.assertIs(MODULE.digest_name_grouping_matches(left, right), False)
+        self.assertIsNone(MODULE.digest_name_grouping_matches(left, right, budget=1))
+        # The same cycle under other names and file order is the same grouping.
+        other = self.names(6, "other")
+        rotated = [(("pair",), (other[(i + 2) % 6], other[(i + 3) % 6])) for i in (5, 1, 3, 0, 4, 2)]
+        self.assertIs(MODULE.digest_name_grouping_matches(left, rotated), True)
 
 
 

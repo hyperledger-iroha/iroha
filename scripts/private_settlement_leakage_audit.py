@@ -91,10 +91,8 @@ STORAGE_COMPONENT_FIELDS = frozenset(
     {"id", "group", "class", "requirement", "files", "exported"}
 )
 STORAGE_DISPOSITIONS = ("empty", "exported", "withheld_secret")
-# Run-specific cryptographic names in storage paths (lane ids, generation digests, record and
-# payload hashes) are exactly 64 lowercase hex digits; each becomes one typed, fixed-width
-# placeholder. Every other name part stays literal, and every length is kept.
-_HEX64_NAME = re.compile(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])")
+# Bound on the colour refinements one validator's digest-name grouping comparison may spend.
+STORAGE_GROUPING_REFINEMENT_BUDGET = 10_000
 
 
 class AuditInputError(ValueError):
@@ -750,8 +748,21 @@ def read_restricted_source_archive(
     return rows, contents
 
 
-def _storage_name_template(name: str) -> str:
-    return _HEX64_NAME.sub("{hex64}", name)
+def _release_runner() -> Any:
+    """The release runner, imported lazily: it imports this module at its own load."""
+
+    import private_settlement_release_runner as runner
+
+    return runner
+
+
+def _storage_path_slots(
+    root: str, component: str, path: str, label: str
+) -> tuple[str, tuple[str, ...]]:
+    slots = _release_runner().leakage_storage_path_slots(root, component, path)
+    if slots is None:
+        raise AuditInputError(f"{label}.path does not follow its component's declared grammar")
+    return slots
 
 
 def _exact_object(value: Any, fields: frozenset[str], label: str) -> dict[str, Any]:
@@ -771,29 +782,35 @@ def _typed(value: Any, kinds: tuple[type, ...], label: str) -> Any:
 def storage_inventory_structure(raw: bytes, label: str) -> dict[str, Any]:
     """The structural view of one validator's restricted storage inventory.
 
-    Paths keep their template (run-specific 64-hex names as one fixed-width placeholder),
-    their length and their final name's length; empty, withheld and exported files are all
-    counted, and any field outside the declared record fails.
+    Configured root paths compare literally. Each file path must classify under exactly its
+    declared component; its writer-defined `{hex64}` slots are separated from a skeleton
+    that keeps every other part literally, together with the path's length and its final
+    name's length. The slot values are kept only to compare which slots hold equal names
+    (`compare_inventory_structure`), never to compare names between runs. Empty, withheld
+    and exported files are all counted, and any field outside the declared record fails.
     """
 
     document = _exact_object(_strict_json_loads(raw, label), STORAGE_INVENTORY_FIELDS, label)
     roots = []
+    root_paths: dict[str, tuple[str, str | None]] = {}
     for index, item in enumerate(_typed(document["roots"], (list,), f"{label}.roots")):
-        root = _exact_object(item, STORAGE_ROOT_FIELDS, f"{label}.roots[{index}]")
+        root_label = f"{label}.roots[{index}]"
+        root = _exact_object(item, STORAGE_ROOT_FIELDS, root_label)
         path = root["path"]
         if path is not None:
-            _typed(path, (str,), f"{label}.roots[{index}].path")
-        roots.append(
-            (
-                _typed(root["id"], (str,), f"{label}.roots[{index}].id"),
-                _typed(root["config_key"], (str,), f"{label}.roots[{index}].config_key"),
-                _typed(root["kind"], (str,), f"{label}.roots[{index}].kind"),
-                None if path is None else _storage_name_template(path),
-                None if path is None else len(path.encode("utf-8")),
-                _typed(root["present"], (bool,), f"{label}.roots[{index}].present"),
-            )
+            _typed(path, (str,), f"{root_label}.path")
+        entry = (
+            _typed(root["id"], (str,), f"{root_label}.id"),
+            _typed(root["config_key"], (str,), f"{root_label}.config_key"),
+            _typed(root["kind"], (str,), f"{root_label}.kind"),
+            path,
+            _typed(root["present"], (bool,), f"{root_label}.present"),
         )
+        if root_paths.setdefault(entry[0], (entry[2], path)) != (entry[2], path):
+            raise AuditInputError(f"{root_label} repeats a storage root")
+        roots.append(entry)
     files: Counter[tuple[Any, ...]] = Counter()
+    named_files: list[tuple[tuple[Any, ...], tuple[str, ...]]] = []
     dispositions: Counter[tuple[str, str]] = Counter()
     for index, item in enumerate(_typed(document["files"], (list,), f"{label}.files")):
         file_label = f"{label}.files[{index}]"
@@ -811,22 +828,32 @@ def storage_inventory_structure(raw: bytes, label: str) -> dict[str, Any]:
             if exported:
                 _typed(record[field], (str,), f"{file_label}.{field}")
         path = record["path"]
-        files[
-            (
-                record["root"],
-                record["component"],
-                record["group"],
-                record["class"],
-                disposition,
-                _storage_name_template(path),
-                len(path.encode("utf-8")),
-                len(path.rsplit("/", 1)[-1].encode("utf-8")),
-                _storage_name_template(record["peer_path"]),
-                len(record["peer_path"].encode("utf-8")),
-                # Exported sizes are the raw rule's; empty and withheld files keep theirs here.
-                None if exported else size,
-            )
-        ] += 1
+        root_kind, root_path = root_paths.get(record["root"], (None, None))
+        if root_path is None:
+            raise AuditInputError(f"{file_label} lies below an unlisted or absent root")
+        if root_kind == "file" and path.startswith("@file"):
+            peer_path = root_path + path[len("@file") :]
+        else:
+            peer_path = f"{root_path}/{path}"
+        if record["peer_path"] != peer_path:
+            raise AuditInputError(f"{file_label}.peer_path does not follow from its root")
+        skeleton, digests = _storage_path_slots(
+            record["root"], record["component"], path, file_label
+        )
+        attributes = (
+            record["root"],
+            record["component"],
+            record["group"],
+            record["class"],
+            disposition,
+            skeleton,
+            len(path.encode("utf-8")),
+            len(path.rsplit("/", 1)[-1].encode("utf-8")),
+            # Exported sizes are the raw rule's; empty and withheld files keep theirs here.
+            None if exported else size,
+        )
+        files[attributes] += 1
+        named_files.append((attributes, digests))
         dispositions[(record["component"], disposition)] += 1
     components = []
     for index, item in enumerate(
@@ -850,6 +877,7 @@ def storage_inventory_structure(raw: bytes, label: str) -> dict[str, Any]:
         ),
         "roots": roots,
         "files": files,
+        "named_files": named_files,
         "dispositions": dispositions,
         "components": components,
     }
@@ -861,10 +889,170 @@ def _multiset_examples(counter: Counter[Any]) -> list[Any]:
     ]
 
 
+class _DigestNameGraph:
+    """Which digest slots of one validator's files hold the same name.
+
+    A name that fills exactly one slot carries no equality and stays in its file's label;
+    every repeated name is a vertex joined to each slot it fills.
+    """
+
+    def __init__(self, named_files: Sequence[tuple[tuple[Any, ...], tuple[str, ...]]]) -> None:
+        counts = Counter(name for _attributes, names in named_files for name in names)
+        self.names = sorted(name for name, count in counts.items() if count > 1)
+        index = {name: position for position, name in enumerate(self.names)}
+        self.file_labels: list[tuple[Any, ...]] = []
+        self.file_slots: list[tuple[tuple[int, int], ...]] = []
+        self.name_slots: list[list[tuple[int, int]]] = [[] for _ in self.names]
+        for position, (attributes, names) in enumerate(named_files):
+            repeated = tuple(
+                (slot, index[name]) for slot, name in enumerate(names) if name in index
+            )
+            for slot, vertex in repeated:
+                self.name_slots[vertex].append((slot, position))
+            self.file_labels.append(
+                (attributes, tuple(name in index for name in names))
+            )
+            self.file_slots.append(repeated)
+
+
+def _refine_digest_colours(
+    graphs: tuple[_DigestNameGraph, _DigestNameGraph],
+    file_colours: list[list[int]],
+    name_colours: list[list[int]],
+) -> tuple[list[list[int]], list[list[int]]]:
+    """Joint colour refinement of both validators' graphs to its stable partition."""
+
+    classes = len({*file_colours[0], *file_colours[1]})
+    classes += len({*name_colours[0], *name_colours[1]})
+    while True:
+        palette: dict[tuple[Any, ...], int] = {}
+        next_files = [
+            [
+                palette.setdefault(
+                    (
+                        "file",
+                        colours[position],
+                        tuple((slot, names[vertex]) for slot, vertex in slots),
+                    ),
+                    len(palette),
+                )
+                for position, slots in enumerate(graph.file_slots)
+            ]
+            for graph, colours, names in zip(graphs, file_colours, name_colours)
+        ]
+        next_names = [
+            [
+                palette.setdefault(
+                    (
+                        "name",
+                        names[vertex],
+                        tuple(sorted((slot, colours[position]) for slot, position in slots)),
+                    ),
+                    len(palette),
+                )
+                for vertex, slots in enumerate(graph.name_slots)
+            ]
+            for graph, colours, names in zip(graphs, file_colours, name_colours)
+        ]
+        file_colours, name_colours = next_files, next_names
+        if len(palette) == classes:
+            return file_colours, name_colours
+        classes = len(palette)
+
+
+def digest_name_grouping_matches(
+    left: Sequence[tuple[tuple[Any, ...], tuple[str, ...]]],
+    right: Sequence[tuple[tuple[Any, ...], tuple[str, ...]]],
+    budget: int = STORAGE_GROUPING_REFINEMENT_BUDGET,
+) -> bool | None:
+    """Whether one bijection of digest names maps the left files exactly onto the right files.
+
+    Each argument lists one validator's files as (value-free attributes, digest-slot names in
+    slot order). The renaming is one bijection over all of the validator's slots, so equal
+    names within a role, across roles and within one file are all compared, while no name is
+    compared between the two runs. Colour refinement with individualization searches for the
+    bijection; a bijection that is found is verified exactly. Returns None when `budget`
+    refinements did not decide.
+    """
+
+    graphs = (_DigestNameGraph(left), _DigestNameGraph(right))
+    palette: dict[Any, int] = {}
+    file_colours = [
+        [palette.setdefault(("file", label), len(palette)) for label in graph.file_labels]
+        for graph in graphs
+    ]
+    name_colours = [
+        [palette.setdefault(("name",), len(palette)) for _ in graph.names] for graph in graphs
+    ]
+    remaining = [budget]
+
+    def verify(name_colours: list[list[int]]) -> bool:
+        right_by_colour = {colour: vertex for vertex, colour in enumerate(name_colours[1])}
+        renaming = [right_by_colour[colour] for colour in name_colours[0]]
+        mapped = Counter(
+            (label, tuple((slot, renaming[vertex]) for slot, vertex in slots))
+            for label, slots in zip(graphs[0].file_labels, graphs[0].file_slots)
+        )
+        return mapped == Counter(zip(graphs[1].file_labels, graphs[1].file_slots))
+
+    def search(file_colours: list[list[int]], name_colours: list[list[int]]) -> bool | None:
+        if remaining[0] <= 0:
+            return None
+        remaining[0] -= 1
+        file_colours, name_colours = _refine_digest_colours(graphs, file_colours, name_colours)
+        if Counter(file_colours[0]) != Counter(file_colours[1]) or Counter(
+            name_colours[0]
+        ) != Counter(name_colours[1]):
+            return False
+        members: dict[int, tuple[list[int], list[int]]] = {}
+        for side in (0, 1):
+            for vertex, colour in enumerate(name_colours[side]):
+                members.setdefault(colour, ([], []))[side].append(vertex)
+        ambiguous = sorted(
+            (len(left_members), colour)
+            for colour, (left_members, _right_members) in members.items()
+            if len(left_members) > 1
+        )
+        if not ambiguous:
+            return verify(name_colours)
+        left_members, right_members = members[ambiguous[0][1]]
+        fresh = 1 + max([*file_colours[0], *file_colours[1], *name_colours[0], *name_colours[1]])
+        undecided = False
+        for candidate in right_members:
+            individualized = [list(name_colours[0]), list(name_colours[1])]
+            individualized[0][left_members[0]] = fresh
+            individualized[1][candidate] = fresh
+            outcome = search(file_colours, individualized)
+            if outcome:
+                return True
+            undecided = undecided or outcome is None
+        return None if undecided else False
+
+    return search(file_colours, name_colours)
+
+
+def _digest_role_multiplicities(
+    named_files: Sequence[tuple[tuple[Any, ...], tuple[str, ...]]],
+) -> dict[tuple[Any, ...], list[int]]:
+    """Per role (root, component, skeleton, slot), how many slots each distinct name fills."""
+
+    roles: dict[tuple[Any, ...], Counter[str]] = {}
+    for attributes, names in named_files:
+        for slot, name in enumerate(names):
+            role = (attributes[0], attributes[1], attributes[5], slot)
+            roles.setdefault(role, Counter())[name] += 1
+    return {role: sorted(counter.values()) for role, counter in roles.items()}
+
+
 def compare_inventory_structure(
     left: dict[str, bytes], right: dict[str, bytes]
 ) -> dict[str, Any]:
-    """Decision 2(ii): compare the validators' storage inventories structurally."""
+    """Decision 2(ii): compare the validators' storage inventories structurally.
+
+    Per validator: header, literal roots, component summaries and dispositions; the multiset
+    of value-free file attributes; and, when those agree, the equality partition of the
+    writer-defined digest names up to one consistent renaming.
+    """
 
     mismatches: list[dict[str, Any]] = []
     if sorted(left) != sorted(right) or not left:
@@ -905,6 +1093,33 @@ def compare_inventory_structure(
                     "right_only_count": sum(right_only.values()),
                     "left_only": _multiset_examples(left_only),
                     "right_only": _multiset_examples(right_only),
+                }
+            )
+            continue
+        grouping = digest_name_grouping_matches(
+            left_view["named_files"], right_view["named_files"]
+        )
+        if grouping is not True:
+            left_roles = _digest_role_multiplicities(left_view["named_files"])
+            right_roles = _digest_role_multiplicities(right_view["named_files"])
+            roles = sorted(
+                (role for role in set(left_roles) | set(right_roles)
+                 if left_roles.get(role) != right_roles.get(role)),
+                key=repr,
+            )
+            mismatches.append(
+                {
+                    "peer": peer,
+                    "part": "name_grouping",
+                    "decided": grouping is not None,
+                    "roles": [
+                        {
+                            "role": list(role),
+                            "left_multiplicities": left_roles.get(role, []),
+                            "right_multiplicities": right_roles.get(role, []),
+                        }
+                        for role in roles[:STRUCTURE_MISMATCH_EXAMPLES]
+                    ],
                 }
             )
     return {"passed": not mismatches, "mismatches": mismatches}

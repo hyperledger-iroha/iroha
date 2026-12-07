@@ -3439,6 +3439,36 @@ class LeakageCarrierShapeTests(unittest.TestCase):
             self.validate(_carrier_shape_document(), "shape.json")
 
 
+class LeakageStoragePathSlotsTests(unittest.TestCase):
+    """Digest slots come from the one declared pattern of the named component."""
+
+    def test_slots_follow_only_the_declared_component(self) -> None:
+        first, second = "ab" * 32, "cd" * 32
+        height = f"{3:020}"
+        slots = MODULE.leakage_storage_path_slots
+        self.assertEqual(
+            slots("sumeragi_records", "sumeragi_safety_record", f"{first}/{second}.record"),
+            ("{hex64}/{hex64}.record", (first, second)),
+        )
+        self.assertEqual(
+            slots("kura", "native_context", f"native-contexts/{height}-{first}.nrt"),
+            (f"native-contexts/{height}-{{hex64}}.nrt", (first,)),
+        )
+        self.assertEqual(
+            slots("sumeragi_installation_log", "sumeragi_installation_log", "@file"),
+            ("@file", ()),
+        )
+        for root, component, path in (
+            ("kura", "lane_frame", f"native-contexts/{height}-{first}.nrt"),
+            ("snapshot", "native_context", f"native-contexts/{height}-{first}.nrt"),
+            ("kura", "lane_frame", f"lanes/{first}/{3:019}.frame"),
+            ("kura", "lane_frame", f"lanes/{first.upper()}/{height}.frame"),
+            ("kura", "lane_frame", f"lanes/{first}/{2**64:020}.frame"),
+        ):
+            with self.subTest(path=path):
+                self.assertIsNone(slots(root, component, path))
+
+
 class LeakageStorageSchemaV2Tests(unittest.TestCase):
     """Schema version 2 of the validator storage evidence."""
 

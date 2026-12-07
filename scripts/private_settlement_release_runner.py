@@ -3746,6 +3746,7 @@ class _LeakageStoragePattern:
 
     def __init__(self, pattern: str) -> None:
         self.numeric_groups: list[int] = []
+        self.digest_groups: list[int] = []
         if pattern.startswith("@"):
             self.expression = re.compile(re.escape(pattern))
             return
@@ -3758,22 +3759,71 @@ class _LeakageStoragePattern:
                 group += 1
                 if part in ("{dec20}", "{dec}"):
                     self.numeric_groups.append(group)
+                if part == "{hex64}":
+                    self.digest_groups.append(group)
                 expression.append(f"({self._TOKENS[part]})")
             else:
                 expression.append(re.escape(part))
         self.expression = re.compile("".join(expression))
 
-    def fullmatch(self, path: str) -> bool:
+    def slots(self, path: str) -> tuple[str, tuple[str, ...]] | None:
+        """The path's skeleton and digest-slot values, or None if it does not match.
+
+        The skeleton keeps every literal part and every non-digest token's value; each
+        `{hex64}` slot becomes the placeholder `{hex64}` and its value is returned in order.
+        """
+
         match = self.expression.fullmatch(path)
-        return match is not None and all(
-            int(match.group(group)) <= U64_MAX for group in self.numeric_groups
-        )
+        if match is None or any(
+            int(match.group(group)) > U64_MAX for group in self.numeric_groups
+        ):
+            return None
+        skeleton: list[str] = []
+        cursor = 0
+        for group in self.digest_groups:
+            start, end = match.span(group)
+            skeleton.extend((path[cursor:start], "{hex64}"))
+            cursor = end
+        skeleton.append(path[cursor:])
+        return "".join(skeleton), tuple(match.group(group) for group in self.digest_groups)
+
+    def fullmatch(self, path: str) -> bool:
+        return self.slots(path) is not None
 
 
 def _leakage_storage_pattern_regex(pattern: str) -> _LeakageStoragePattern:
     """Matcher of one declared storage path pattern."""
 
     return _LeakageStoragePattern(pattern)
+
+
+_LEAKAGE_STORAGE_PATTERNS_BY_ROOT: dict[str, list[tuple[str, _LeakageStoragePattern]]] = {}
+
+
+def leakage_storage_path_slots(
+    root: str, component: str, path: str
+) -> tuple[str, tuple[str, ...]] | None:
+    """Skeleton and digest-slot values of a path that classifies as exactly `component`.
+
+    Shared with the paired inventory-structure check
+    (`private_settlement_leakage_audit.storage_inventory_structure`), which compares the
+    writer-defined `{hex64}` slots only up to a consistent renaming. Returns None unless
+    exactly one declared pattern of `root` matches and it belongs to `component`.
+    """
+
+    if not _LEAKAGE_STORAGE_PATTERNS_BY_ROOT:
+        for candidate, candidate_root, pattern, *_rest in LEAKAGE_STORAGE_COMPONENTS:
+            _LEAKAGE_STORAGE_PATTERNS_BY_ROOT.setdefault(candidate_root, []).append(
+                (candidate, _leakage_storage_pattern_regex(pattern))
+            )
+    matches = [
+        (candidate, slots)
+        for candidate, expression in _LEAKAGE_STORAGE_PATTERNS_BY_ROOT.get(root, [])
+        if (slots := expression.slots(path)) is not None
+    ]
+    if len(matches) != 1 or matches[0][0] != component:
+        return None
+    return matches[0][1]
 
 
 def _leakage_tiered_payload_order_holds(path: str) -> bool:
