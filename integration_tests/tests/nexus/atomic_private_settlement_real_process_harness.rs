@@ -16199,6 +16199,43 @@ fn leakage_carrier_shape_record_has_exactly_the_replayed_fields() {
 }
 
 #[test]
+fn leakage_telemetry_status_propagates_a_local_timeout_and_other_named_refusals() {
+    use std::cell::Cell;
+    let start = Instant::now();
+    let clock = Cell::new(start);
+    let deadline = start + Duration::from_secs(10);
+    let now = || clock.get();
+    let sleep = |pause: Duration| clock.set(clock.get() + pause);
+    // A local timeout carries no HTTP answer from Torii and fails at once.
+    let mut polls = 0;
+    let failure = leakage_status_retrying_transient(deadline, now, sleep, || {
+        polls += 1;
+        Err::<u8, _>(iroha::Error::Timeout {
+            operation: "diagnostic.status",
+        })
+    })
+    .unwrap_err();
+    assert_eq!(polls, 1, "{failure:#}");
+    // Every named transient reason other than StateBusy fails at once.
+    for reason in [
+        iroha::StatusFailureReason::DeadlineElapsed,
+        iroha::StatusFailureReason::MailboxUnavailable,
+        iroha::StatusFailureReason::CheckpointChanged,
+    ] {
+        let mut polls = 0;
+        let failure = leakage_status_retrying_transient(deadline, now, sleep, || {
+            polls += 1;
+            Err::<u8, _>(iroha::Error::StatusUnavailable {
+                reason: Some(reason),
+                retry_after: None,
+            })
+        })
+        .unwrap_err();
+        assert_eq!(polls, 1, "{reason:?}: {failure:#}");
+    }
+}
+
+#[test]
 fn leakage_telemetry_status_retries_only_typed_transient_refusals_before_its_deadline() {
     use std::cell::Cell;
     let busy = || iroha::Error::StatusUnavailable {
