@@ -62,6 +62,33 @@ class FixtureIdentityTests(unittest.TestCase):
             (root / "link").symlink_to("missing")
             self.assertNotEqual(inventory_digest(original), inventory_digest(inventory(root)))
 
+    def test_manifest_records_the_executable_flag_but_not_the_extracting_umask(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staged = root / "staged"
+            staged.mkdir()
+            (staged / "tool").write_bytes(b"#!/bin/sh\n")
+            (staged / "tool").chmod(0o755)
+            (staged / "data").write_bytes(b"data")
+            (staged / "data").chmod(0o644)
+            archive = root / "source.tar"
+            subprocess.run(["tar", "-cf", str(archive), "-C", str(staged), "tool", "data"], check=True)
+            digests = []
+            for mask in (0o022, 0o077):
+                out = root / f"umask-{mask:03o}"
+                out.mkdir()
+                previous = os.umask(mask)
+                try:
+                    subprocess.run(["tar", "-xf", str(archive), "-C", str(out)], check=True)
+                finally:
+                    os.umask(previous)
+                # The extracting process's umask reaches the exported modes, as in _populate.
+                self.assertEqual((out / "tool").stat().st_mode & 0o777, 0o755 & ~mask)
+                digests.append(inventory_digest(inventory(out)))
+            self.assertEqual(digests[0], digests[1])
+            (out / "tool").chmod(0o600)
+            self.assertNotEqual(digests[0], inventory_digest(inventory(out)))
+
 
 class StableSourceTests(unittest.TestCase):
     def setUp(self):
@@ -123,6 +150,32 @@ class StableSourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inventory mismatch"), self.lease([]):
             self.fail("unexpected lease")
         self.assertEqual(len(self.created), 1)
+
+    def test_migration_and_paired_daemon_ignore_the_umask_of_the_original_export(self):
+        staged = builder._populate.side_effect
+
+        def populate(repo, source, commit, inputs):
+            staged(repo, source, commit, inputs)
+            # Like tar, create the executable with the process umask applied.
+            os.close(os.open(source / "tool", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o755))
+
+        previous = os.umask(0o022)
+        try:
+            with patch.object(builder, "_populate", side_effect=populate):
+                source, scope = self.frozen_reuse()
+                self.assertEqual((source / "tool").stat().st_mode & 0o777, 0o755)
+                # The campaign runner leases under umask 077, unlike the original staging.
+                os.umask(0o077)
+                with scope, self.lease([self.b]) as current, self.lease([self.b], "daemon") as daemon:
+                    self.assertEqual(current, source)
+                    self.assertEqual((current / "ordinary").read_bytes(), b"B")
+                    self.assertEqual((current / "tool").stat().st_mode & 0o777, 0o755)
+                    self.assertEqual((daemon / "tool").stat().st_mode & 0o777, 0o700)
+                    harness = json.loads((source.parent / "harness.json").read_bytes())
+                    paired = json.loads((source.parent / "daemon.json").read_bytes())
+                    self.assertEqual(harness["source_sha256"], paired["source_sha256"])
+        finally:
+            os.umask(previous)
 
     def test_refuse_source_changes_during_lease(self):
         with self.assertRaisesRegex(ValueError, "inventory mismatch"), self.lease([]) as source:

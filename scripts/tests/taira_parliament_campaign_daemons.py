@@ -65,7 +65,10 @@ def inventory(root: Path) -> dict:
             elif stat.S_ISDIR(info.st_mode):
                 entries[key] = ["directory"]
             elif stat.S_ISREG(info.st_mode):
-                entries[key] = [info.st_mode & 0o111, digest(path)]
+                # Git records only whether a file is executable, read from the owner bit. The
+                # group and other bits come from the umask of whichever process extracted the
+                # archive, so they are not part of the source identity.
+                entries[key] = [0o111 if info.st_mode & stat.S_IXUSR else 0, digest(path)]
             else:
                 raise ValueError(f"unsupported source entry {key}")
     return entries
