@@ -89,6 +89,8 @@ const LEAKAGE_STORAGE_INVENTORY_VERSION: u32 = 2;
 const LEAKAGE_SNAPSHOT_CREATE_EVERY_MS: i64 = 2_000;
 /// Longest wait for every validator to publish a snapshot of the finalized settlement.
 const LEAKAGE_SNAPSHOT_DEADLINE: Duration = Duration::from_secs(300);
+/// Bound on the wait, after shutdown, for every original leakage process to be reaped.
+const LEAKAGE_REAP_DEADLINE: Duration = Duration::from_secs(30);
 /// Log message the snapshot writer emits for each published generation.
 const LEAKAGE_SNAPSHOT_PUBLISHED_MESSAGE: &str = "Successfully created a snapshot of state";
 /// The five canonical artifacts of one complete snapshot generation.
@@ -3642,23 +3644,48 @@ fn classify_leakage_storage_file_v2(
     Ok(component)
 }
 
-/// Device, inode and link count of one enumerated storage file.
+/// Kind of one storage entry, from its mode as `fstatat` reports it without following links.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct LeakageStorageInodeV2 {
+enum LeakageStorageEntryKindV2 {
+    Directory,
+    RegularFile,
+    SymbolicLink,
+    Other,
+}
+
+/// Identity and change markers of one storage entry. Two observations of an unchanged entry
+/// are equal; a replaced, rewritten, relinked or re-permissioned entry differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct LeakageStorageStatV2 {
+    kind: LeakageStorageEntryKindV2,
     dev: u64,
     ino: u64,
     nlink: u64,
+    mode: u32,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
 }
 
-impl LeakageStorageInodeV2 {
-    #[cfg(unix)]
-    fn of(metadata: &fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt as _;
-        Self {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-            nlink: metadata.nlink(),
-        }
+#[cfg(unix)]
+impl LeakageStorageStatV2 {
+    fn of(stat: &rustix::fs::Stat) -> Result<Self> {
+        use rustix::fs::FileType;
+        Ok(Self {
+            kind: match FileType::from_raw_mode(stat.st_mode) {
+                FileType::Directory => LeakageStorageEntryKindV2::Directory,
+                FileType::RegularFile => LeakageStorageEntryKindV2::RegularFile,
+                FileType::Symlink => LeakageStorageEntryKindV2::SymbolicLink,
+                _ => LeakageStorageEntryKindV2::Other,
+            },
+            dev: stat.st_dev as u64,
+            ino: u64::from(stat.st_ino),
+            nlink: u64::from(stat.st_nlink),
+            mode: u32::from(stat.st_mode),
+            size: u64::try_from(stat.st_size)?,
+            mtime: (i64::from(stat.st_mtime), i64::from(stat.st_mtime_nsec)),
+            ctime: (i64::from(stat.st_ctime), i64::from(stat.st_ctime_nsec)),
+        })
     }
 }
 
@@ -3668,7 +3695,7 @@ struct LeakageStorageFoundV2 {
     root: &'static str,
     relative_path: String,
     absolute: PathBuf,
-    inode: LeakageStorageInodeV2,
+    stat: LeakageStorageStatV2,
 }
 
 /// Every name of an inventoried file must be one of this validator's in-scope names: a
@@ -3685,15 +3712,15 @@ fn ensure_leakage_storage_links_v2(
         BTreeMap::<(u64, u64), Vec<&(LeakageStorageFoundV2, &LeakageStorageComponentV2)>>::new();
     for item in classified {
         inodes
-            .entry((item.0.inode.dev, item.0.inode.ino))
+            .entry((item.0.stat.dev, item.0.stat.ino))
             .or_default()
             .push(item);
     }
     for names in inodes.values() {
         let first = &names[0].0;
-        let nlink = first.inode.nlink;
+        let nlink = first.stat.nlink;
         ensure!(
-            names.iter().all(|(found, _)| found.inode.nlink == nlink),
+            names.iter().all(|(found, _)| found.stat.nlink == nlink),
             "storage file {} changed its link count during enumeration",
             first.absolute.display()
         );
@@ -3717,48 +3744,174 @@ fn ensure_leakage_storage_links_v2(
     Ok(())
 }
 
-/// Every file below the roots that exist. A root nested inside another root is walked as
-/// part of the outer root, and each file belongs to its most specific root. A symbolic
-/// link, a non-regular file, a non-UTF-8 name or a root of the wrong kind fails.
+/// Every directory and regular file below the present storage roots, keyed by absolute path,
+/// with its identity: the acquisition manifest of one validator's storage.
+type LeakageStorageManifestV2 = BTreeMap<PathBuf, LeakageStorageStatV2>;
+
 #[cfg(unix)]
-fn walk_leakage_storage_roots(
-    roots: &[LeakageStorageRootV2],
-) -> Result<Vec<LeakageStorageFoundV2>> {
+const LEAKAGE_STORAGE_DIRECTORY_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY
+    .union(rustix::fs::OFlags::DIRECTORY)
+    .union(rustix::fs::OFlags::NOFOLLOW)
+    .union(rustix::fs::OFlags::CLOEXEC);
+
+#[cfg(unix)]
+const LEAKAGE_STORAGE_FILE_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY
+    .union(rustix::fs::OFlags::NOFOLLOW)
+    .union(rustix::fs::OFlags::NOCTTY)
+    .union(rustix::fs::OFlags::CLOEXEC);
+
+/// Record one manifest entry; a path seen twice must carry the same identity.
+#[cfg(unix)]
+fn insert_leakage_storage_manifest_entry_v2(
+    manifest: &mut LeakageStorageManifestV2,
+    path: PathBuf,
+    stat: LeakageStorageStatV2,
+) -> Result<()> {
+    if let Some(previous) = manifest.insert(path.clone(), stat) {
+        ensure!(
+            previous == stat,
+            "storage entry {} changed while it was enumerated",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Enumerate one opened storage directory. Each name is inspected with `fstatat` relative
+/// to the directory descriptor without following links, and each subdirectory is opened
+/// with `O_NOFOLLOW` relative to it and must be the entry just inspected.
+#[cfg(unix)]
+fn walk_leakage_storage_directory_v2(
+    directory: &rustix::fd::OwnedFd,
+    absolute: &Path,
+    manifest: &mut LeakageStorageManifestV2,
+    visited: &mut usize,
+) -> Result<()> {
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(directory)
+        .wrap_err_with(|| format!("list storage directory {}", absolute.display()))?
+    {
+        let entry =
+            entry.wrap_err_with(|| format!("list storage directory {}", absolute.display()))?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        *visited += 1;
+        ensure!(
+            *visited <= LEAKAGE_MAX_SOURCE_FILES,
+            "storage inventory exceeds its entry bound"
+        );
+        names.push(
+            std::str::from_utf8(name)
+                .map_err(|_| eyre!("storage name below {} is not UTF-8", absolute.display()))?
+                .to_owned(),
+        );
+    }
+    for name in names {
+        let path = absolute.join(&name);
+        let stat = LeakageStorageStatV2::of(
+            &rustix::fs::statat(
+                directory,
+                name.as_str(),
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .wrap_err_with(|| format!("inspect storage entry {}", path.display()))?,
+        )?;
+        match stat.kind {
+            LeakageStorageEntryKindV2::Directory => {
+                let child = rustix::fs::openat(
+                    directory,
+                    name.as_str(),
+                    LEAKAGE_STORAGE_DIRECTORY_FLAGS,
+                    rustix::fs::Mode::empty(),
+                )
+                .wrap_err_with(|| format!("open storage directory {}", path.display()))?;
+                ensure!(
+                    LeakageStorageStatV2::of(&rustix::fs::fstat(&child)?)? == stat,
+                    "storage directory {} changed while it was opened",
+                    path.display()
+                );
+                insert_leakage_storage_manifest_entry_v2(manifest, path.clone(), stat)?;
+                walk_leakage_storage_directory_v2(&child, &path, manifest, visited)?;
+            }
+            LeakageStorageEntryKindV2::RegularFile => {
+                insert_leakage_storage_manifest_entry_v2(manifest, path, stat)?;
+            }
+            LeakageStorageEntryKindV2::SymbolicLink => {
+                return Err(eyre!(
+                    "storage tree holds a symbolic link at {}",
+                    path.display()
+                ));
+            }
+            LeakageStorageEntryKindV2::Other => {
+                return Err(eyre!(
+                    "storage tree holds a non-regular file at {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The acquisition manifest of the roots that exist. Each root is a trusted, canonical path
+/// from the resolved configuration, inspected and opened without following a final link; a
+/// root nested inside another root is walked as part of the outer root. A symbolic link, a
+/// non-regular file, a non-UTF-8 name or a root of the wrong kind fails.
+#[cfg(unix)]
+fn leakage_storage_manifest_v2(roots: &[LeakageStorageRootV2]) -> Result<LeakageStorageManifestV2> {
+    let inspect = |path: &Path| -> Result<Option<LeakageStorageStatV2>> {
+        match rustix::fs::statat(rustix::fs::CWD, path, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(error) => {
+                Err(error).wrap_err_with(|| format!("inspect storage path {}", path.display()))
+            }
+            Ok(stat) => LeakageStorageStatV2::of(&stat).map(Some),
+        }
+    };
+    let mut manifest = BTreeMap::new();
     let mut present_directories = Vec::new();
     for root in roots {
         let Some(path) = &root.path else { continue };
-        match fs::symlink_metadata(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).wrap_err_with(|| format!("inspect storage root {}", root.id));
-            }
-            Ok(metadata) => {
+        let Some(stat) = inspect(path)? else { continue };
+        ensure!(
+            stat.kind != LeakageStorageEntryKindV2::SymbolicLink,
+            "storage root {} is a symbolic link",
+            root.id
+        );
+        match root.kind {
+            LeakageStorageRootKindV2::Directory => {
                 ensure!(
-                    !metadata.file_type().is_symlink(),
-                    "storage root {} is a symbolic link",
+                    stat.kind == LeakageStorageEntryKindV2::Directory,
+                    "storage root {} is not a directory",
                     root.id
                 );
-                match root.kind {
-                    LeakageStorageRootKindV2::Directory => {
+                present_directories.push(path.clone());
+            }
+            LeakageStorageRootKindV2::File => {
+                ensure!(
+                    stat.kind == LeakageStorageEntryKindV2::RegularFile,
+                    "storage root {} is not a regular file",
+                    root.id
+                );
+                insert_leakage_storage_manifest_entry_v2(&mut manifest, path.clone(), stat)?;
+                for suffix in root.companions {
+                    let mut companion = path.as_os_str().to_os_string();
+                    companion.push(suffix);
+                    let companion = PathBuf::from(companion);
+                    if let Some(stat) = inspect(&companion)? {
                         ensure!(
-                            metadata.is_dir(),
-                            "storage root {} is not a directory",
-                            root.id
+                            stat.kind == LeakageStorageEntryKindV2::RegularFile,
+                            "storage file {} is not a regular file",
+                            companion.display()
                         );
-                        present_directories.push(path.clone());
-                    }
-                    LeakageStorageRootKindV2::File => {
-                        ensure!(
-                            metadata.is_file(),
-                            "storage root {} is not a regular file",
-                            root.id
-                        );
+                        insert_leakage_storage_manifest_entry_v2(&mut manifest, companion, stat)?;
                     }
                 }
             }
         }
     }
-    let mut files = BTreeMap::new();
     let mut visited = 0_usize;
     for directory in &present_directories {
         if present_directories
@@ -3767,68 +3920,148 @@ fn walk_leakage_storage_roots(
         {
             continue;
         }
-        let mut stack = vec![directory.clone()];
-        while let Some(current) = stack.pop() {
-            for entry in fs::read_dir(&current)
-                .wrap_err_with(|| format!("list storage directory {}", current.display()))?
-            {
-                let path = entry?.path();
-                visited += 1;
-                ensure!(
-                    visited <= LEAKAGE_MAX_SOURCE_FILES,
-                    "storage inventory exceeds its entry bound"
-                );
-                let metadata = fs::symlink_metadata(&path)?;
-                let file_type = metadata.file_type();
-                if file_type.is_symlink() {
-                    return Err(eyre!(
-                        "storage tree holds a symbolic link at {}",
-                        path.display()
-                    ));
-                } else if file_type.is_dir() {
-                    stack.push(path);
-                } else if file_type.is_file() {
-                    files.insert(path, LeakageStorageInodeV2::of(&metadata));
-                } else {
-                    return Err(eyre!(
-                        "storage tree holds a non-regular file at {}",
-                        path.display()
-                    ));
-                }
-            }
-        }
+        let anchor = rustix::fs::open(
+            directory.as_path(),
+            LEAKAGE_STORAGE_DIRECTORY_FLAGS,
+            rustix::fs::Mode::empty(),
+        )
+        .wrap_err_with(|| format!("open storage root {}", directory.display()))?;
+        let stat = LeakageStorageStatV2::of(&rustix::fs::fstat(&anchor)?)?;
+        insert_leakage_storage_manifest_entry_v2(&mut manifest, directory.clone(), stat)?;
+        walk_leakage_storage_directory_v2(&anchor, directory, &mut manifest, &mut visited)?;
     }
-    for root in roots
+    Ok(manifest)
+}
+
+/// The regular files of a manifest, each assigned to its most specific root.
+#[cfg(unix)]
+fn leakage_storage_found_v2(
+    roots: &[LeakageStorageRootV2],
+    manifest: &LeakageStorageManifestV2,
+) -> Result<Vec<LeakageStorageFoundV2>> {
+    manifest
         .iter()
-        .filter(|root| root.kind == LeakageStorageRootKindV2::File)
-    {
-        let Some(path) = &root.path else { continue };
-        for candidate in std::iter::once(path.clone()).chain(root.companions.iter().map(|suffix| {
-            let mut companion = path.as_os_str().to_os_string();
-            companion.push(suffix);
-            PathBuf::from(companion)
-        })) {
-            match fs::symlink_metadata(&candidate) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error)
-                        .wrap_err_with(|| format!("inspect storage file {}", candidate.display()));
+        .filter(|(_, stat)| stat.kind == LeakageStorageEntryKindV2::RegularFile)
+        .map(|(absolute, stat)| leakage_storage_owner_v2(roots, absolute.clone(), *stat))
+        .collect()
+}
+
+/// The storage tree must be the same after acquisition as before it: no entry added,
+/// removed, replaced or changed.
+#[cfg(unix)]
+fn ensure_leakage_storage_manifest_unchanged_v2(
+    before: &LeakageStorageManifestV2,
+    after: &LeakageStorageManifestV2,
+) -> Result<()> {
+    if before == after {
+        return Ok(());
+    }
+    let changed = before
+        .keys()
+        .chain(after.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|path| before.get(*path) != after.get(*path))
+        .take(8)
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>();
+    Err(eyre!(
+        "storage tree changed during acquisition: {}",
+        changed.join(", ")
+    ))
+}
+
+/// Open one inventoried file without following a symbolic link anywhere below its trusted
+/// root: every directory component is opened with `O_NOFOLLOW` relative to the previous one.
+#[cfg(unix)]
+fn open_leakage_storage_file_anchored_v2(
+    root: &LeakageStorageRootV2,
+    relative_path: &str,
+) -> Result<File> {
+    let path = root
+        .path
+        .as_ref()
+        .ok_or_else(|| eyre!("storage root {} is absent", root.id))?;
+    let descriptor = match root.kind {
+        LeakageStorageRootKindV2::File => {
+            let suffix = relative_path
+                .strip_prefix("@file")
+                .ok_or_else(|| eyre!("file root {} names a relative path", root.id))?;
+            ensure!(
+                suffix.is_empty() || root.companions.contains(&suffix),
+                "file root {} has no companion {suffix}",
+                root.id
+            );
+            let mut target = path.as_os_str().to_os_string();
+            target.push(suffix);
+            rustix::fs::open(
+                Path::new(&target),
+                LEAKAGE_STORAGE_FILE_FLAGS,
+                rustix::fs::Mode::empty(),
+            )?
+        }
+        LeakageStorageRootKindV2::Directory => {
+            let mut directory = rustix::fs::open(
+                path.as_path(),
+                LEAKAGE_STORAGE_DIRECTORY_FLAGS,
+                rustix::fs::Mode::empty(),
+            )?;
+            let mut parts = relative_path.split('/').peekable();
+            loop {
+                let part = parts
+                    .next()
+                    .ok_or_else(|| eyre!("storage file path is empty"))?;
+                ensure!(
+                    !part.is_empty() && part != "." && part != "..",
+                    "storage file path {relative_path} is not canonical"
+                );
+                if parts.peek().is_none() {
+                    break rustix::fs::openat(
+                        &directory,
+                        part,
+                        LEAKAGE_STORAGE_FILE_FLAGS,
+                        rustix::fs::Mode::empty(),
+                    )?;
                 }
-                Ok(metadata) => {
-                    ensure!(
-                        metadata.is_file() && !metadata.file_type().is_symlink(),
-                        "storage file {} is not a regular file",
-                        candidate.display()
-                    );
-                    files.insert(candidate, LeakageStorageInodeV2::of(&metadata));
-                }
+                directory = rustix::fs::openat(
+                    &directory,
+                    part,
+                    LEAKAGE_STORAGE_DIRECTORY_FLAGS,
+                    rustix::fs::Mode::empty(),
+                )?;
             }
         }
-    }
-    files
-        .into_iter()
-        .map(|(absolute, inode)| leakage_storage_owner_v2(roots, absolute, inode))
-        .collect()
+    };
+    Ok(File::from(descriptor))
+}
+
+/// Read one inventoried file through an anchored no-follow open. The opened file must be the
+/// manifest's entry before and after the read, and must hold exactly its recorded size.
+#[cfg(unix)]
+fn read_leakage_storage_file_v2(
+    root: &LeakageStorageRootV2,
+    item: &LeakageStorageFoundV2,
+) -> Result<Vec<u8>> {
+    let mut file = open_leakage_storage_file_anchored_v2(root, &item.relative_path)
+        .wrap_err("open storage file below its root without following links")?;
+    ensure!(
+        LeakageStorageStatV2::of(&rustix::fs::fstat(&file)?)? == item.stat,
+        "storage file is not the manifest's entry when opened"
+    );
+    let size = usize::try_from(item.stat.size)?;
+    ensure!(
+        size <= LEAKAGE_MAX_SOURCE_BYTES,
+        "storage file exceeds the leakage source byte bound"
+    );
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(item.stat.size.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() == size && LeakageStorageStatV2::of(&rustix::fs::fstat(&file)?)? == item.stat,
+        "storage file changed while it was read"
+    );
+    Ok(bytes)
 }
 
 /// The most specific root of one file: a file root or its companion, or else the deepest
@@ -3836,7 +4069,7 @@ fn walk_leakage_storage_roots(
 fn leakage_storage_owner_v2(
     roots: &[LeakageStorageRootV2],
     absolute: PathBuf,
-    inode: LeakageStorageInodeV2,
+    stat: LeakageStorageStatV2,
 ) -> Result<LeakageStorageFoundV2> {
     for root in roots
         .iter()
@@ -3848,7 +4081,7 @@ fn leakage_storage_owner_v2(
                 root: root.id,
                 relative_path: "@file".to_owned(),
                 absolute,
-                inode,
+                stat,
             });
         }
         for suffix in root.companions {
@@ -3859,7 +4092,7 @@ fn leakage_storage_owner_v2(
                     root: root.id,
                     relative_path: format!("@file{suffix}"),
                     absolute,
-                    inode,
+                    stat,
                 });
             }
         }
@@ -3889,7 +4122,7 @@ fn leakage_storage_owner_v2(
         root: root.id,
         relative_path,
         absolute,
-        inode,
+        stat,
     })
 }
 
@@ -4034,7 +4267,33 @@ fn inventory_leakage_peer_storage_v2(
     roots: Vec<LeakageStorageRootV2>,
     needles: &[LeakageCanaryNeedleV1],
 ) -> Result<LeakagePeerStorageV2> {
-    let found = walk_leakage_storage_roots(&roots)?;
+    inventory_leakage_peer_storage_observed_v2(
+        peer_index,
+        committee_member,
+        working_dir,
+        roots,
+        needles,
+        &mut |_| Ok(()),
+    )
+}
+
+/// [`inventory_leakage_peer_storage_v2`] with `between_reads(index)` called before the read
+/// of the `index`-th classified file and once more, with the file count, before the second
+/// manifest; tests use it to change the tree during acquisition. The acquisition certifies an
+/// immutable tree: every file is opened anchored at its trusted root without following links
+/// and must be the first manifest's entry, and the second manifest must equal the first.
+#[cfg(unix)]
+fn inventory_leakage_peer_storage_observed_v2(
+    peer_index: usize,
+    committee_member: bool,
+    working_dir: &Path,
+    roots: Vec<LeakageStorageRootV2>,
+    needles: &[LeakageCanaryNeedleV1],
+    between_reads: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<LeakagePeerStorageV2> {
+    let before = leakage_storage_manifest_v2(&roots)
+        .wrap_err_with(|| format!("validator {peer_index} storage manifest"))?;
+    let found = leakage_storage_found_v2(&roots, &before)?;
     let mut undeclared = Vec::new();
     let mut classified = Vec::with_capacity(found.len());
     for item in found {
@@ -4056,24 +4315,21 @@ fn inventory_leakage_peer_storage_v2(
     );
     ensure_leakage_storage_links_v2(&classified)
         .wrap_err_with(|| format!("validator {peer_index} storage links"))?;
-    let mut files = Vec::with_capacity(classified.len());
+    let count = classified.len();
+    let mut files = Vec::with_capacity(count);
     let mut total = 0_usize;
-    for (item, component) in classified {
-        let content = read_stable_leakage_source(&item.absolute)
-            .and_then(|content| {
-                let reopened = LeakageStorageInodeV2::of(&fs::symlink_metadata(&item.absolute)?);
-                ensure!(
-                    reopened == item.inode,
-                    "storage file changed its inode or link count after enumeration"
-                );
-                Ok(content)
-            })
-            .wrap_err_with(|| {
-                format!(
-                    "read storage file {}:{} of validator {peer_index}",
-                    item.root, item.relative_path
-                )
-            })?;
+    for (index, (item, component)) in classified.into_iter().enumerate() {
+        between_reads(index)?;
+        let root = roots
+            .iter()
+            .find(|root| root.id == item.root)
+            .ok_or_else(|| eyre!("storage root {} is not declared", item.root))?;
+        let content = read_leakage_storage_file_v2(root, &item).wrap_err_with(|| {
+            format!(
+                "read storage file {}:{} of validator {peer_index}",
+                item.root, item.relative_path
+            )
+        })?;
         total = total
             .checked_add(content.len())
             .ok_or_else(|| eyre!("storage byte count overflow"))?;
@@ -4110,6 +4366,11 @@ fn inventory_leakage_peer_storage_v2(
             archive_path: None,
         });
     }
+    between_reads(count)?;
+    let after = leakage_storage_manifest_v2(&roots)
+        .wrap_err_with(|| format!("validator {peer_index} storage manifest after reads"))?;
+    ensure_leakage_storage_manifest_unchanged_v2(&before, &after)
+        .wrap_err_with(|| format!("validator {peer_index} storage"))?;
     // Canonical order, replayed by the release runner: component-wise by the recorded
     // daemon-relative path, which also fixes each exported file's archive ordinal.
     files.sort_by(|left, right| left.peer_path.split('/').cmp(right.peer_path.split('/')));
@@ -4517,6 +4778,44 @@ fn wait_for_leakage_snapshots(network: &Network, minimum_height: u64) -> Result<
             LEAKAGE_SNAPSHOT_DEADLINE.as_secs()
         )
     })
+}
+
+/// Require every original process to be gone before its evidence is captured. `kill(pid, 0)`
+/// sends no signal; it reports `ESRCH` only once the process has exited and been reaped, so
+/// a live process or an unreaped zombie keeps the wait pending until `budget` runs out.
+#[cfg(unix)]
+fn ensure_leakage_processes_reaped(processes: &[(String, u32)], budget: Duration) -> Result<()> {
+    let deadline = Instant::now()
+        .checked_add(budget)
+        .ok_or_else(|| eyre!("reap deadline exceeds the monotonic clock range"))?;
+    leakage_poll_until(
+        deadline,
+        Duration::from_millis(100),
+        Instant::now,
+        std::thread::sleep,
+        || {
+            let mut remaining = Vec::new();
+            for (label, pid) in processes {
+                let raw = rustix::process::Pid::from_raw(i32::try_from(*pid)?)
+                    .ok_or_else(|| eyre!("{label} has no valid process id"))?;
+                match rustix::process::test_kill_process(raw) {
+                    Err(rustix::io::Errno::SRCH) => {}
+                    Ok(()) | Err(rustix::io::Errno::PERM) => {
+                        remaining.push(format!("{label} (pid {pid})"));
+                    }
+                    Err(error) => {
+                        return Err(error).wrap_err_with(|| format!("inspect {label} (pid {pid})"));
+                    }
+                }
+            }
+            Ok(if remaining.is_empty() {
+                LeakagePollV1::Ready(())
+            } else {
+                LeakagePollV1::Pending(format!("still present: {}", remaining.join(", ")))
+            })
+        },
+    )
+    .wrap_err("an original leakage process was not reaped before evidence capture")
 }
 
 struct LeakageRestrictedSourceRefV2<'a> {
@@ -12401,6 +12700,15 @@ fn run_real_process_leakage_campaign(
         "aps-leakage snapshots published at heights {snapshot_heights:?} (finalized height {})",
         receipt.finalized_height
     );
+    // Evidence is captured only from processes that are gone: record each original child
+    // before shutdown and require all of them to be reaped afterwards.
+    let mut original_processes = vec![("leakage coordinator".to_owned(), coordinator.pid)];
+    for (peer_index, peer) in network.all_peers().enumerate() {
+        let pid = runtime
+            .block_on(peer.process_id())
+            .ok_or_else(|| eyre!("validator {peer_index} has no process before shutdown"))?;
+        original_processes.push((format!("validator {peer_index}"), pid));
+    }
     let coordinator_sources = coordinator.stop_and_collect_logs()?;
     let coordinator_source_refs = coordinator_sources
         .iter()
@@ -12409,6 +12717,13 @@ fn run_real_process_leakage_campaign(
     ensure_leakage_sources_redacted(&needles, "coordinator logs", &coordinator_source_refs)?;
     drop(coordinator);
     runtime.block_on(network.shutdown());
+    for (peer_index, peer) in network.all_peers().enumerate() {
+        ensure!(
+            !peer.is_running() && runtime.block_on(peer.process_id()).is_none(),
+            "validator {peer_index} still has a run after shutdown"
+        );
+    }
+    ensure_leakage_processes_reaped(&original_processes, LEAKAGE_REAP_DEADLINE)?;
     let (operator_records, operator_sources) = leakage_operator_log_records(&network)?;
     let operator_source_refs = operator_sources
         .iter()
@@ -15486,7 +15801,10 @@ fn leakage_storage_inventory_walks_classifies_and_fails_closed() {
     std::os::unix::fs::symlink(kura.join("query-index-status.norito"), kura.join("link")).unwrap();
     let failure =
         inventory_leakage_peer_storage_v2(3, true, &peer, roots.clone(), &[]).unwrap_err();
-    assert!(failure.to_string().contains("symbolic link"), "{failure:#}");
+    assert!(
+        format!("{failure:#}").contains("symbolic link"),
+        "{failure:#}"
+    );
     fs::remove_file(kura.join("link")).unwrap();
     // A missing mandatory surface fails.
     let pointer = fs::read(kura.join("snapshot/current")).unwrap();
@@ -15665,6 +15983,86 @@ fn leakage_poll_until_checks_the_deadline_before_polling_and_accepting() {
         .is_err()
     );
     assert_eq!(polls.get(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn leakage_storage_acquisition_certifies_an_unchanged_tree() {
+    let fresh = || {
+        let temporary = tempfile::tempdir().unwrap();
+        let peer = temporary.path().canonicalize().unwrap();
+        let roots = leakage_storage_test_tree(&peer);
+        (temporary, peer, roots)
+    };
+    // A file rewritten after the first manifest is not the entry it lists.
+    let (_temporary, peer, roots) = fresh();
+    let journal = peer.join("storage/lane_geometry_journal.norito");
+    let failure =
+        inventory_leakage_peer_storage_observed_v2(3, true, &peer, roots, &[], &mut |index| {
+            if index == 0 {
+                fs::write(&journal, b"rewritten-geometry")?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        format!("{failure:#}").contains("not the manifest's entry"),
+        "{failure:#}"
+    );
+    // A directory swapped for a symbolic link is never followed.
+    let (_temporary, peer, roots) = fresh();
+    let kura = peer.join("storage");
+    let failure =
+        inventory_leakage_peer_storage_observed_v2(3, true, &peer, roots, &[], &mut |index| {
+            if index == 0 {
+                fs::rename(kura.join("blocks"), peer.join("blocks-moved"))?;
+                std::os::unix::fs::symlink(peer.join("blocks-moved"), kura.join("blocks"))?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        format!("{failure:#}").contains("without following links"),
+        "{failure:#}"
+    );
+    // A file added after the last read changes the second manifest.
+    let (_temporary, peer, roots) = fresh();
+    let count = inventory_leakage_peer_storage_v2(3, true, &peer, roots.clone(), &[])
+        .unwrap()
+        .files
+        .len();
+    let late = peer.join("storage/tiered_state/00000000000000000003/manifest/b.json");
+    let failure =
+        inventory_leakage_peer_storage_observed_v2(3, true, &peer, roots, &[], &mut |index| {
+            if index == count {
+                leakage_storage_test_write(&late, b"late");
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        format!("{failure:#}").contains("changed during acquisition"),
+        "{failure:#}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn leakage_processes_must_be_reaped_before_capture() {
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let processes = vec![("test child".to_owned(), child.id())];
+    let failure =
+        ensure_leakage_processes_reaped(&processes, Duration::from_millis(300)).unwrap_err();
+    assert!(
+        format!("{failure:#}").contains("still present: test child"),
+        "{failure:#}"
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    ensure_leakage_processes_reaped(&processes, Duration::from_secs(5)).unwrap();
 }
 
 #[test]
