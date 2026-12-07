@@ -4267,21 +4267,25 @@ fn inventory_leakage_peer_storage_v2(
     roots: Vec<LeakageStorageRootV2>,
     needles: &[LeakageCanaryNeedleV1],
 ) -> Result<LeakagePeerStorageV2> {
+    let mut budget = LEAKAGE_MAX_SOURCE_BYTES;
     inventory_leakage_peer_storage_observed_v2(
         peer_index,
         committee_member,
         working_dir,
         roots,
         needles,
+        &mut budget,
         &mut |_| Ok(()),
     )
 }
 
-/// [`inventory_leakage_peer_storage_v2`] with `between_reads(index)` called before the read
-/// of the `index`-th classified file and once more, with the file count, before the second
-/// manifest; tests use it to change the tree during acquisition. The acquisition certifies an
-/// immutable tree: every file is opened anchored at its trusted root without following links
-/// and must be the first manifest's entry, and the second manifest must equal the first.
+/// [`inventory_leakage_peer_storage_v2`] charging every exported file to the shared
+/// restricted archive `budget` before it is read and retained, with `between_reads(index)`
+/// called before the read of the `index`-th classified file and once more, with the file
+/// count, before the second manifest; tests use it to change the tree during acquisition.
+/// The acquisition certifies an immutable tree: every file is opened anchored at its trusted
+/// root without following links and must be the first manifest's entry, and the second
+/// manifest must equal the first.
 #[cfg(unix)]
 fn inventory_leakage_peer_storage_observed_v2(
     peer_index: usize,
@@ -4289,6 +4293,7 @@ fn inventory_leakage_peer_storage_observed_v2(
     working_dir: &Path,
     roots: Vec<LeakageStorageRootV2>,
     needles: &[LeakageCanaryNeedleV1],
+    budget: &mut usize,
     between_reads: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<LeakagePeerStorageV2> {
     let before = leakage_storage_manifest_v2(&roots)
@@ -4324,6 +4329,21 @@ fn inventory_leakage_peer_storage_observed_v2(
             .iter()
             .find(|root| root.id == item.root)
             .ok_or_else(|| eyre!("storage root {} is not declared", item.root))?;
+        if component.class != LeakageStorageClassV2::Secret && item.stat.size > 0 {
+            // Charge the file's manifest size before it is read; the read must then hold
+            // exactly that many bytes.
+            *budget = usize::try_from(item.stat.size)
+                .ok()
+                .and_then(|size| budget.checked_sub(size))
+                .ok_or_else(|| {
+                    eyre!(
+                        "storage file {}:{} of validator {peer_index} would exceed the shared \
+                         restricted archive budget",
+                        item.root,
+                        item.relative_path
+                    )
+                })?;
+        }
         let content = read_leakage_storage_file_v2(root, &item).wrap_err_with(|| {
             format!(
                 "read storage file {}:{} of validator {peer_index}",
@@ -4453,6 +4473,7 @@ fn collect_leakage_peer_storage_v2(
     peer: &NetworkPeer,
     committee_member: bool,
     needles: &[LeakageCanaryNeedleV1],
+    budget: &mut usize,
 ) -> Result<LeakagePeerStorageV2> {
     let (working_dir, config) = leakage_peer_resolved_config(peer)?;
     let roots = leakage_storage_roots_from_config(&config, &working_dir)?;
@@ -4466,7 +4487,15 @@ fn collect_leakage_peer_storage_v2(
         "validator {peer_index} resolved Kura store {} differs from the test network's",
         kura.display()
     );
-    inventory_leakage_peer_storage_v2(peer_index, committee_member, &working_dir, roots, needles)
+    inventory_leakage_peer_storage_observed_v2(
+        peer_index,
+        committee_member,
+        &working_dir,
+        roots,
+        needles,
+        budget,
+        &mut |_| Ok(()),
+    )
 }
 
 #[derive(Clone, Debug, norito::JsonSerialize)]
@@ -12733,18 +12762,32 @@ fn run_real_process_leakage_campaign(
     // Every file below every validator's resolved storage roots, classified, scanned and
     // checked against the declared storage components.
     let committee_members = leakage_committee_member_indices(shape);
-    let storage = network
-        .all_peers()
-        .enumerate()
-        .map(|(peer_index, peer)| {
-            collect_leakage_peer_storage_v2(
-                peer_index,
-                peer,
-                committee_members.contains(&peer_index),
-                &needles,
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
+    // One archive budget shared by every validator: what the non-storage restricted sources
+    // already hold is spent, and each exported storage file is charged before it is retained.
+    let mut archive_budget = [block_wire.len(), event_source.len()]
+        .into_iter()
+        .chain(query_sources.iter().map(Vec::len))
+        .chain(telemetry_sources.iter().map(Vec::len))
+        .chain(operator_sources.iter().map(Vec::len))
+        .chain(coordinator_sources.iter().map(|(_, bytes)| bytes.len()))
+        .chain(
+            atomicity_observation_sources
+                .iter()
+                .map(|(_, bytes)| bytes.len()),
+        )
+        .try_fold(0_usize, usize::checked_add)
+        .and_then(|retained| LEAKAGE_MAX_SOURCE_BYTES.checked_sub(retained))
+        .ok_or_else(|| eyre!("non-storage restricted sources exceed the archive bound"))?;
+    let mut storage = Vec::with_capacity(shape.process_count());
+    for (peer_index, peer) in network.all_peers().enumerate() {
+        storage.push(collect_leakage_peer_storage_v2(
+            peer_index,
+            peer,
+            committee_members.contains(&peer_index),
+            &needles,
+            &mut archive_budget,
+        )?);
+    }
     ensure!(
         storage.len() == shape.process_count(),
         "storage inventory omitted a validator"
@@ -15997,14 +16040,21 @@ fn leakage_storage_acquisition_certifies_an_unchanged_tree() {
     // A file rewritten after the first manifest is not the entry it lists.
     let (_temporary, peer, roots) = fresh();
     let journal = peer.join("storage/lane_geometry_journal.norito");
-    let failure =
-        inventory_leakage_peer_storage_observed_v2(3, true, &peer, roots, &[], &mut |index| {
+    let failure = inventory_leakage_peer_storage_observed_v2(
+        3,
+        true,
+        &peer,
+        roots,
+        &[],
+        &mut usize::MAX,
+        &mut |index| {
             if index == 0 {
                 fs::write(&journal, b"rewritten-geometry")?;
             }
             Ok(())
-        })
-        .unwrap_err();
+        },
+    )
+    .unwrap_err();
     assert!(
         format!("{failure:#}").contains("not the manifest's entry"),
         "{failure:#}"
@@ -16012,15 +16062,22 @@ fn leakage_storage_acquisition_certifies_an_unchanged_tree() {
     // A directory swapped for a symbolic link is never followed.
     let (_temporary, peer, roots) = fresh();
     let kura = peer.join("storage");
-    let failure =
-        inventory_leakage_peer_storage_observed_v2(3, true, &peer, roots, &[], &mut |index| {
+    let failure = inventory_leakage_peer_storage_observed_v2(
+        3,
+        true,
+        &peer,
+        roots,
+        &[],
+        &mut usize::MAX,
+        &mut |index| {
             if index == 0 {
                 fs::rename(kura.join("blocks"), peer.join("blocks-moved"))?;
                 std::os::unix::fs::symlink(peer.join("blocks-moved"), kura.join("blocks"))?;
             }
             Ok(())
-        })
-        .unwrap_err();
+        },
+    )
+    .unwrap_err();
     assert!(
         format!("{failure:#}").contains("without following links"),
         "{failure:#}"
@@ -16032,18 +16089,74 @@ fn leakage_storage_acquisition_certifies_an_unchanged_tree() {
         .files
         .len();
     let late = peer.join("storage/tiered_state/00000000000000000003/manifest/b.json");
-    let failure =
-        inventory_leakage_peer_storage_observed_v2(3, true, &peer, roots, &[], &mut |index| {
+    let failure = inventory_leakage_peer_storage_observed_v2(
+        3,
+        true,
+        &peer,
+        roots,
+        &[],
+        &mut usize::MAX,
+        &mut |index| {
             if index == count {
                 leakage_storage_test_write(&late, b"late");
             }
             Ok(())
-        })
-        .unwrap_err();
+        },
+    )
+    .unwrap_err();
     assert!(
         format!("{failure:#}").contains("changed during acquisition"),
         "{failure:#}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn leakage_storage_charges_the_shared_archive_budget_before_retention() {
+    let temporary = tempfile::tempdir().unwrap();
+    let peer = temporary.path().canonicalize().unwrap();
+    let roots = leakage_storage_test_tree(&peer);
+    let exported = inventory_leakage_peer_storage_v2(3, true, &peer, roots.clone(), &[])
+        .unwrap()
+        .files
+        .iter()
+        .filter_map(|file| file.content.as_ref().map(Vec::len))
+        .sum::<usize>();
+    // Exactly the exported bytes fit; withheld key material and empty files are not charged.
+    let mut budget = exported;
+    inventory_leakage_peer_storage_observed_v2(
+        3,
+        true,
+        &peer,
+        roots.clone(),
+        &[],
+        &mut budget,
+        &mut |_| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(budget, 0);
+    // One byte less is refused before the file that would exceed it is read.
+    let mut budget = exported - 1;
+    let mut reads = 0_usize;
+    let failure = inventory_leakage_peer_storage_observed_v2(
+        3,
+        true,
+        &peer,
+        roots,
+        &[],
+        &mut budget,
+        &mut |_| {
+            reads += 1;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{failure:#}").contains("shared restricted archive budget"),
+        "{failure:#}"
+    );
+    assert!(budget < exported);
+    assert!(reads > 0);
 }
 
 #[cfg(unix)]
