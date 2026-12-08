@@ -12,6 +12,8 @@ mod contract_state;
 #[path = "makoto_round_support/genesis_world.rs"]
 mod genesis_world;
 mod makoto_world_support;
+#[path = "makoto_round_support/participant.rs"]
+mod participant;
 #[path = "makoto_world_support/queue.rs"]
 mod queue;
 #[path = "makoto_world_support/separate_assets.rs"]
@@ -214,7 +216,16 @@ fn configuration(
     if env::args().nth(2).as_deref() == Some("--contract-state") {
         contract_state::permission(&mut cfg, &accounts[0]);
     }
-    let chain = CertifiedTestChain::start(cfg).map_err(|e| format!("{e:?}"))?;
+    let chain = if env::args().nth(2).as_deref() == Some("--participant") {
+        let prepared = CertifiedTestChain::prepare(cfg).map_err(|e| format!("{e:?}"))?;
+        CertifiedTestChain::from_prepared_with_time_source(
+            prepared,
+            iroha_primitives::time::TimeSource::new_system(),
+        )
+    } else {
+        CertifiedTestChain::start(cfg)
+    }
+    .map_err(|e| format!("{e:?}"))?;
     Ok((chain, id, assets))
 }
 
@@ -253,6 +264,7 @@ fn main() -> Result<()> {
     let (mut chain, id, assets) =
         configuration(&accounts, funded, delegate, business.as_ref().zip(mode))?;
     match env::args().nth(2).as_deref() {
+        Some("--participant") => return participant::run(output, &mut chain),
         Some("--issue-queue-input") => return queue::issue(output, &chain, &keys[0], &id),
         Some("--check-queue-application") => return queue::check(output, &mut chain),
         _ => {}
