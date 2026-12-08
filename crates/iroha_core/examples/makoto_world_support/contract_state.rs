@@ -1,0 +1,232 @@
+//! Deploy through ordinary signed instructions, then execute against that certified World.
+use super::*;
+use iroha_data_model::{
+    alias_setup::ResolvedAccountAliasV1,
+    isi::smart_contract_code::{
+        CommitContractDeployment, RegisterSmartContractBytes, RegisterSmartContractCode,
+    },
+    smart_contract::{ContractAddress, ContractAlias, ContractArtifactId},
+    transaction::executable::ContractInvocation,
+};
+use iroha_executor_data_model::permission::account::{
+    AccountAliasPermissionScope, CanManageAccountAlias,
+};
+use iroha_model_base::topology::DataSpaceId;
+use std::num::NonZeroU64;
+const DS: DataSpaceId = DataSpaceId::UNIVERSAL;
+pub(super) fn permission(cfg: &mut TestChainConfig, account: &AccountId) {
+    let alias = ResolvedAccountAliasV1::new("state_probe@universal".parse().unwrap(), DS);
+    cfg.genesis_instructions.push(
+        Grant::account_permission(
+            CanManageAccountAlias {
+                scope: AccountAliasPermissionScope::Alias(alias),
+            },
+            account.clone(),
+        )
+        .into(),
+    );
+}
+fn artifact() -> Result<Vec<u8>> {
+    use iroha_data_model::smart_contract::{entrypoint::*, manifest::*};
+    let descriptor = ivm::EmbeddedContractInterfaceV1 {
+        events: vec![],
+        enum_types: vec![],
+        permissions: vec![],
+        callables: vec![ivm::call::EmbeddedCallableV1 {
+            entry_pc: 0,
+            frame_bytes: 0,
+            arguments: ivm::call::CallSchemaV1::empty(),
+            results: ivm::call::CallSchemaV1::unit(),
+        }],
+        seiyaku_name: "StateProbe".into(),
+        compiler_fingerprint: "world-read-test".into(),
+        abi_hash: ivm::syscalls::compute_abi_hash(ivm::SyscallPolicy::AbiV1),
+        features_bitmap: 0,
+        access_set_hints: None,
+        kotoba: vec![],
+        entrypoints: vec![ivm::EmbeddedEntrypointDescriptor {
+            name: "run".into(),
+            kind: EntryPointKind::Kotoage,
+            params: vec![],
+            argument_schema: None,
+            return_type: Some("()".into()),
+            return_schema: Some(EntrypointValueTypeV1 {
+                nodes: vec![EntrypointValueTypeNodeV1::Unit],
+            }),
+            authorization: EntrypointAuthorizationV1::Anyone,
+            read_keys: vec!["state:balance".into()],
+            write_keys: vec![],
+            access_hints_complete: Some(true),
+            access_hints_skipped: vec![],
+            triggers: vec![],
+            entry_pc: 0,
+        }],
+        error_messages: vec![],
+        error_types: vec![],
+        states: vec![ivm::EmbeddedStateDescriptor {
+            name: "balance".into(),
+            ty: ivm::EmbeddedStateType::Bool,
+        }],
+    };
+    let metadata = ivm::ProgramMetadata {
+        max_cycles: 1000,
+        ..Default::default()
+    };
+    let mut code = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
+    let header = code.len();
+    code.extend(descriptor.encode_section());
+    let path: iroha_model_base::state_path::StatePath = "balance".parse()?;
+    let payload = ivm_abi::codec::encode_canonical_norito(&path)?;
+    let literal =
+        ivm::pointer_abi::encode_tlv(ivm::pointer_abi::PointerType::NoritoBytes, &payload)?;
+    let pad = (4 - (code.len() - header + literal.len()) % 4) % 4;
+    code.extend(b"LTLB");
+    for n in [1, pad, literal.len()] {
+        code.extend((n as u32).to_le_bytes());
+    }
+    code.extend(24u64.to_le_bytes());
+    code.extend(literal);
+    code.resize(code.len() + pad, 0);
+    // Preserve HAS in r5, LEN in r6 and the second presence result in r7 before returning Unit.
+    for word in [
+        0x340a0000,
+        0x62000000 | ivm::syscalls::SYSCALL_STATE_HAS,
+        0x20050a00,
+        0x340a0000,
+        0x62000000 | ivm::syscalls::SYSCALL_STATE_LEN,
+        0x20060a00,
+        0x20070b00,
+        0x310c0000,
+        0x200a0c00,
+        0x200b0001,
+        0x48000100,
+    ] {
+        code.extend(word.to_le_bytes());
+    }
+    Ok(code)
+}
+pub(super) fn cases(
+    chain: &mut CertifiedTestChain,
+    keys: &[KeyPair; 2],
+    id: &AssetDefinitionId,
+    output: &Path,
+) -> Result<()> {
+    {
+        let view = chain.state().world_view();
+        let slot = view.consensus_schedule().ready(2)?;
+        let epoch = &slot.epoch;
+        let key = slot.height_config()?.epoch.id;
+        let layout = epoch.da_layout;
+        let roster: Vec<_> = epoch.committee.iter().map(|row| norito::json!({
+            "key": (hex(row.validator.public_key().to_bytes().1)), "pop": (hex(&row.proof_of_possession))
+        })).collect();
+        let anchor = norito::json!({
+            "epoch": (key.epoch), "context": (hex(key.context.as_bytes())), "first": 2, "last": (epoch.authorization.last_height),
+            "layout": {"chunk_size": (layout.chunk_size_bytes), "data_shards": (layout.data_shards),
+                "parity_shards": (layout.parity_shards), "max_payload": (layout.max_payload_size_bytes),
+                "max_chunks": (layout.max_chunk_count)},
+            "roster": roster
+        });
+        fs::write(output.join("epoch.json"), norito::json::to_string(&anchor)?)?;
+    }
+    let account = AccountId::new(keys[0].public_key().clone());
+    let address = ContractAddress::derive(&chain.network_id(), &account, 0, DS)?;
+    let alias = ContractAlias::from_components("state_probe", None, "universal")?;
+    let code = artifact()?;
+    let verified =
+        ivm::verify_contract_artifact_with_declared_profile(&code).map_err(|e| format!("{e:?}"))?;
+    let hash = verified.code_hash;
+    let artifact_id = ContractArtifactId::new(DS, hash);
+    let budget = iroha_allocation::AllocationBudget::new(10_485_760);
+    let _reserve = budget.try_reserve_bytes(8_388_608)?;
+    let ctx = norito::core::DecodeBudgetContext::try_new_owned(
+        norito::DecodeLimits::new(16_384, 1_048_576, 16_384, 8_388_608, 256),
+        &budget,
+    )?;
+    let manifest = verified.manifest.try_signed(&ctx, 1_048_576, &keys[0])?;
+    fs::write(
+        output.join("2.code.bare"),
+        norito::codec::encode_adaptive(&code),
+    )?;
+    fs::write(
+        output.join("2.manifest.bare"),
+        norito::codec::encode_adaptive(&manifest),
+    )?;
+    fs::write(
+        output.join("2.signing.nrt"),
+        manifest.signature_payload_bytes(&ctx, 1_048_576)?,
+    )?;
+    fs::write(
+        output.join("2.artifact.bare"),
+        norito::codec::encode_adaptive(&artifact_id),
+    )?;
+    let deploy = vec![
+        RegisterSmartContractBytes {
+            artifact_id: artifact_id.clone(),
+            code,
+        }
+        .into(),
+        RegisterSmartContractCode {
+            artifact_id,
+            manifest,
+        }
+        .into(),
+        CommitContractDeployment {
+            expected_deploy_nonce: 0,
+            contract_address: address.clone(),
+            code_hash: hash,
+            contract_alias: alias,
+            lease_expiry_ms: None,
+            expected_previous_contract_address: None,
+        }
+        .into(),
+    ];
+    capture_height(
+        chain,
+        keys,
+        id,
+        &[deploy],
+        &[1],
+        output,
+        Round::Fresh,
+        100_000,
+    )?;
+    let call = Executable::ContractCall(ContractInvocation {
+        contract_address: address,
+        expected_code_hash: hash,
+        entrypoint: "run".into(),
+        arguments: None,
+    });
+    capture_executables(
+        chain,
+        keys,
+        id,
+        id,
+        [(&keys[0], call.clone(), NonZeroU64::new(1000))].into_iter(),
+        &[1],
+        &output.join("fresh-height-3"),
+        Round::Fresh,
+        100_000,
+    )?;
+    capture_executables(
+        chain,
+        keys,
+        id,
+        id,
+        [(&keys[0], call, NonZeroU64::new(100))].into_iter(),
+        &[180],
+        &output.join("fresh-height-4"),
+        Round::Fresh,
+        100_000,
+    )
+}
+
+pub(super) fn length_unfunded(
+    fault: &iroha_data_model::executor::fault::IvmFaultV1,
+) -> Result<bool> {
+    use iroha_data_model::executor::fault::*;
+    Ok(fault.kind == IvmFaultKindV1::OutOfGas
+        && fault.site.code_hash == ivm::contract_code_hash(&artifact()?)
+        && fault.site.selector == IvmInvocationSelectorV1::Entrypoint(0)
+        && fault.site.position == IvmFaultPositionV1::Execute { pc_offset: 16 })
+}

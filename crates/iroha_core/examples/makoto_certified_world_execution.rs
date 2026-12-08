@@ -7,6 +7,8 @@
 mod account_metadata;
 #[path = "makoto_world_support/application.rs"]
 mod application;
+#[path = "makoto_world_support/contract_state.rs"]
+mod contract_state;
 #[path = "makoto_round_support/genesis_world.rs"]
 mod genesis_world;
 mod makoto_world_support;
@@ -209,6 +211,9 @@ fn configuration(
     if let Some((business, mode)) = business {
         separate_assets::genesis(&mut cfg, business, accounts, mode);
     }
+    if env::args().nth(2).as_deref() == Some("--contract-state") {
+        contract_state::permission(&mut cfg, &accounts[0]);
+    }
     let chain = CertifiedTestChain::start(cfg).map_err(|e| format!("{e:?}"))?;
     Ok((chain, id, assets))
 }
@@ -229,7 +234,8 @@ fn main() -> Result<()> {
     let metadata = env::args().nth(2).as_deref() == Some("--account-metadata");
     let remove = env::args().nth(2).as_deref() == Some("--remove-metadata");
     let delegate = remove || env::args().nth(2).as_deref() == Some("--metadata-grant");
-    let funded = if registration || metadata || delegate {
+    let contract = env::args().nth(2).as_deref() == Some("--contract-state");
+    let funded = if registration || metadata || delegate || contract {
         1_000_000
     } else {
         10_000
@@ -284,6 +290,9 @@ fn main() -> Result<()> {
     fs::write(output.join("genesis-amx.bare"), &amx)?;
     if let Some((business, mode)) = business.zip(mode) {
         return separate_assets::cases(&mut chain, &keys, &business, &id, output, mode);
+    }
+    if contract {
+        return contract_state::cases(&mut chain, &keys, &id, output);
     }
     if remove {
         return account_metadata::removals(&mut chain, &keys, &id, output);
@@ -833,6 +842,37 @@ fn capture_assets<'a>(
     round: Round,
     fee_cap: u32,
 ) -> Result<()> {
+    let transactions = batches.map(|(signer, instructions)| {
+        (
+            signer,
+            Executable::Instructions(instructions.clone().into()),
+            None,
+        )
+    });
+    capture_executables(
+        chain,
+        keys,
+        id,
+        fee_id,
+        transactions,
+        expected_codes,
+        output,
+        round,
+        fee_cap,
+    )
+}
+
+fn capture_executables<'a>(
+    chain: &mut CertifiedTestChain,
+    keys: &[KeyPair; 2],
+    id: &AssetDefinitionId,
+    fee_id: &AssetDefinitionId,
+    batches: impl ExactSizeIterator<Item = (&'a KeyPair, Executable, Option<std::num::NonZeroU64>)>,
+    expected_codes: &[u8],
+    output: &Path,
+    round: Round,
+    fee_cap: u32,
+) -> Result<()> {
     fs::create_dir_all(output)?;
     let state = chain.state().clone();
     let parent = chain.committed(chain.height());
@@ -956,7 +996,7 @@ fn capture_assets<'a>(
     let mut transactions = Vec::new();
     let batch_count = batches.len();
     assert_eq!(batch_count, expected_codes.len());
-    for (signer, instructions) in batches {
+    for (signer, executable, gas) in batches {
         let mut tx = TransactionBuilder::new(
             chain.network_id(),
             AccountId::new(signer.public_key().clone()),
@@ -966,10 +1006,10 @@ fn capture_assets<'a>(
                     asset_definition_id: fee_id.clone(),
                     max_amount: fee_cap.into(),
                 }],
-                None,
+                gas,
             ),
         )
-        .with_instructions(instructions.clone());
+        .with_executable(executable);
         tx.set_creation_time(created);
         tx.set_ttl(Duration::from_secs(60));
         let signed = tx.sign(signer.private_key());
@@ -1359,6 +1399,11 @@ fn capture_assets<'a>(
                 141
             }
             Err(iri) if account_metadata::missing_key(iri) => 136,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::IvmFault(fault),
+                ),
+            )) if contract_state::length_unfunded(fault)? => 180,
             other => {
                 return Err(
                     format!("unexpected certified result at {height}/{index}: {other:?}").into(),
@@ -1371,6 +1416,10 @@ fn capture_assets<'a>(
                 .network_entrypoint_at(index)
                 .ok_or("missing receipt input")?;
             receipt.validate_for_network_input(input, height)?;
+            fs::write(
+                output.join(format!("gas-{index}.txt")),
+                receipt.schedule.gas_used.to_string(),
+            )?;
             fs::write(
                 output.join(format!("receipt-{index}.bare")),
                 norito::codec::encode_adaptive(receipt),
