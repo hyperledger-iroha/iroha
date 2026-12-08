@@ -43,6 +43,7 @@ pub struct ApsSidecarMaterialFixtureV1 {
     pub validator_keys: Vec<KeyPair>,
     pub pool_governance: PrivateSettlementPoolGovernanceV1,
     pub plaintext: PrivateSettlementAuditPlaintextV1,
+    pub accounts: ApsSettlementAccountsV1,
 }
 
 #[doc(hidden)]
@@ -256,10 +257,56 @@ pub fn authorize_output_view_keys(
     }
 }
 
+/// Signing keys of the payer, recipient and public sponsor of one fixture leg.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ApsSettlementAccountsV1 {
+    pub payer: KeyPair,
+    pub recipient: KeyPair,
+    pub sponsor: KeyPair,
+}
+
+impl ApsSettlementAccountsV1 {
+    /// The canonical fixture seeds (payer `0x38`, recipient `0x39`, sponsor `0x23`) under one
+    /// signature algorithm.
+    #[doc(hidden)]
+    pub fn with_algorithm(algorithm: Algorithm) -> Self {
+        Self::with_algorithms([algorithm; 3])
+    }
+
+    /// The canonical fixture seeds under the payer, recipient and sponsor algorithms, in order.
+    #[doc(hidden)]
+    pub fn with_algorithms([payer, recipient, sponsor]: [Algorithm; 3]) -> Self {
+        Self {
+            payer: KeyPair::from_seed(vec![0x38; 32], payer),
+            recipient: KeyPair::from_seed(vec![0x39; 32], recipient),
+            sponsor: KeyPair::from_seed(vec![0x23; 32], sponsor),
+        }
+    }
+}
+
 #[doc(hidden)]
 pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
     min_approvals: u8,
     ordinal: u8,
+) -> ApsSidecarMaterialFixtureV1 {
+    aps_sidecar_material_fixture_with_accounts_v1(
+        min_approvals,
+        ordinal,
+        ApsSettlementAccountsV1::with_algorithm(Algorithm::Ed25519),
+        PrivateSettlementCapsulePaddingV1::KiB16,
+    )
+}
+
+/// Build one valid fixture leg for the given payer, recipient and sponsor keys, sealing its
+/// capsule in `padding`. With the canonical Ed25519 accounts and `KiB16` this is exactly the
+/// canonical fixture.
+#[doc(hidden)]
+pub fn aps_sidecar_material_fixture_with_accounts_v1(
+    min_approvals: u8,
+    ordinal: u8,
+    accounts: ApsSettlementAccountsV1,
+    padding: PrivateSettlementCapsulePaddingV1,
 ) -> ApsSidecarMaterialFixtureV1 {
     assert!(ordinal < 2);
     let local = usize::from(ordinal);
@@ -330,7 +377,11 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
         validator_pops,
     };
     let authority_digest = authority.digest().expect("authority digest");
-    let sponsor_key = KeyPair::from_seed(vec![0x23; 32], Algorithm::Ed25519);
+    let ApsSettlementAccountsV1 {
+        payer,
+        recipient,
+        sponsor: sponsor_key,
+    } = accounts.clone();
     let mut manifest = AtomicPrivateSettlementV1 {
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         network_id: network(1),
@@ -369,8 +420,6 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
     manifest.fee_intent_digest = manifest
         .computed_fee_intent_digest()
         .expect("fee intent digest");
-    let payer = KeyPair::from_seed(vec![0x38; 32], Algorithm::Ed25519);
-    let recipient = KeyPair::from_seed(vec![0x39; 32], Algorithm::Ed25519);
     let asset_definition_id = AssetDefinitionId::derive_from_components(
         DomainId::try_new("bank-a", "regulated").expect("fixture domain"),
         "cbdc".parse().expect("fixture asset name"),
@@ -592,7 +641,7 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
     let audit_capsule = seal_private_settlement_audit_capsule_v1_with_rng(
         &audit_plaintext,
         aad,
-        PrivateSettlementCapsulePaddingV1::KiB16,
+        padding,
         &policy,
         &mut capsule_rng,
     )
@@ -700,6 +749,7 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
         validator_keys,
         pool_governance,
         plaintext,
+        accounts,
     }
 }
 

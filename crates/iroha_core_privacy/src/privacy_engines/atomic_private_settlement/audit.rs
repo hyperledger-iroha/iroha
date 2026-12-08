@@ -461,8 +461,8 @@ mod tests {
     };
     use iroha_data_model::nexus::private_settlement_capsule_canonical_upper_bound_v1;
     use iroha_data_model::nexus::{
-        PrivateSettlementAuditPolicyBodyV1, PrivateSettlementAuditorV1,
-        PrivateSettlementHybridPublicKeyV1,
+        PrivateSettlementAuditPayerSignatureV1, PrivateSettlementAuditPolicyBodyV1,
+        PrivateSettlementAuditorV1, PrivateSettlementHybridPublicKeyV1,
     };
     use rand::rand_core::{TryCryptoRng, TryRng};
 
@@ -890,6 +890,174 @@ mod tests {
             .expect("governed auditor opens the 256 KiB capsule");
             assert_eq!(opened.as_slice(), canonical.as_slice());
         }
+    }
+
+    /// The class a leg needs is set by the length of its canonical private plaintext, and that
+    /// length depends on the payer, recipient and sponsor key algorithms. A leg of single-key
+    /// accounts carries seven account identifiers (the payer three times, the recipient and the
+    /// sponsor twice each) and four signature entries (the payer authorization and the
+    /// recipient, payer-change and sponsor view-key authorizations). Canonical Norito frames
+    /// every byte of a public key and of a signature separately, so each costs about two bytes.
+    ///
+    /// Every length below is pinned: this test fails if the plaintext layout, the encoding, or a
+    /// key or signature width changes. Each leg is a complete valid fixture leg of its bundle.
+    /// Sealing refuses every class below the smallest that fits with the typed size error and
+    /// seals every class from it upward; the governed auditor opens the same bytes. The capsule
+    /// of the canonical Ed25519 leg under one Ed25519 auditor is the 18,025-byte `KiB16` capsule
+    /// that the real-process happy-day harness measures (`capsule_norito_bytes`).
+    #[test]
+    fn capsule_class_of_a_leg_is_pinned_by_payer_recipient_and_sponsor_algorithms() {
+        use super::super::test_fixtures::{
+            ApsSettlementAccountsV1, aps_sidecar_material_fixture_with_accounts_v1,
+        };
+        use Algorithm::{Ed25519, MlDsa, MlDsa87};
+        use PrivateSettlementCapsulePaddingV1::{KiB4, KiB16, KiB64, KiB256};
+        let classes = [KiB4, KiB16, KiB64, KiB256];
+        assert_eq!(
+            classes.map(maximum_plaintext_bytes),
+            [4_088, 16_376, 65_528, 262_136]
+        );
+
+        // The canonical fixture leg, exactly as every Ed25519 test seals it.
+        let canonical_fixture = sidecar_fixture();
+        assert_eq!(canonical_fixture.sidecar.policy.body.auditors.len(), 1);
+        assert_eq!(
+            norito::encode_canonical(&canonical_fixture.plaintext)
+                .expect("canonical Ed25519 leg")
+                .len(),
+            4_312
+        );
+        let canonical_capsule = &canonical_fixture.sidecar.payload.audit_capsule;
+        assert_eq!(canonical_capsule.padding, KiB16);
+        assert_eq!(
+            norito::encode_canonical(canonical_capsule)
+                .expect("canonical capsule")
+                .len(),
+            18_025
+        );
+
+        // One account identifier and one signature entry, by algorithm.
+        let mut widths = Vec::new();
+        for algorithm in [Ed25519, MlDsa, MlDsa87] {
+            let key = KeyPair::from_seed(vec![0x38; 32], algorithm);
+            let body = canonical_fixture.plaintext.payer_authorization.body.clone();
+            let entry = PrivateSettlementAuditPayerSignatureV1::new(
+                key.public_key().clone(),
+                iroha_crypto::SignatureOf::try_new(key.private_key(), &body)
+                    .expect("signature entry signs"),
+            );
+            widths.push((
+                algorithm,
+                key.public_key().to_bytes().1.len(),
+                entry.signature.payload().len(),
+                norito::encode_canonical(&AccountId::new(key.public_key().clone()))
+                    .expect("account identifier encodes")
+                    .len(),
+                norito::encode_canonical(&entry)
+                    .expect("signature entry encodes")
+                    .len(),
+            ));
+        }
+        eprintln!(
+            "(algorithm, raw key bytes, raw signature bytes, account identifier bytes, \
+             signature entry bytes): {widths:?}"
+        );
+        assert_eq!(
+            widths,
+            [
+                (Ed25519, 32, 64, 119, 253),
+                (
+                    MlDsa,
+                    ML_DSA_65_PUBLIC_KEY_BYTES,
+                    ML_DSA_65_SIGNATURE_BYTES,
+                    3_960,
+                    10_584
+                ),
+                (
+                    MlDsa87,
+                    iroha_crypto::ML_DSA_87_PUBLIC_KEY_BYTES,
+                    iroha_crypto::ML_DSA_87_SIGNATURE_BYTES,
+                    5_240,
+                    14_500
+                ),
+            ]
+        );
+
+        // ([payer, recipient, sponsor], plaintext bytes, smallest class, capsule bytes in it).
+        let mut rows = Vec::new();
+        for roster in [
+            [Ed25519, Ed25519, Ed25519],
+            [MlDsa, MlDsa, MlDsa],
+            [MlDsa87, MlDsa87, MlDsa87],
+            [MlDsa, Ed25519, Ed25519],
+            [Ed25519, MlDsa, Ed25519],
+            [Ed25519, Ed25519, MlDsa],
+        ] {
+            let material = aps_sidecar_material_fixture_with_accounts_v1(
+                1,
+                0,
+                ApsSettlementAccountsV1::with_algorithms(roster),
+                KiB256,
+            );
+            let canonical =
+                norito::encode_canonical(&material.plaintext).expect("canonical roster leg");
+            let policy = &material.sidecar.policy;
+            let aad = material.sidecar.payload.audit_capsule.aad;
+            assert_eq!(
+                aad.plaintext_commitment,
+                private_settlement_audit_plaintext_commitment_v1(&canonical)
+                    .expect("plaintext commitment")
+            );
+            let mut rng = iroha_crypto::rng_from_seed_slice(b"roster capsule classes");
+            let mut smallest = None;
+            for padding in classes {
+                let sealed = seal_private_settlement_audit_capsule_v1_with_rng(
+                    &canonical, aad, padding, policy, &mut rng,
+                );
+                if canonical.len() > maximum_plaintext_bytes(padding) {
+                    assert_eq!(
+                        sealed.expect_err("a class that is too small refuses the leg"),
+                        PrivateSettlementAuditCryptoErrorV1::InvalidPlaintextSize,
+                        "{roster:?} in {padding:?}"
+                    );
+                    continue;
+                }
+                let capsule = sealed.expect("a class that fits seals the leg");
+                assert_eq!(capsule.ciphertext.len(), padding.ciphertext_bytes());
+                capsule.validate_against(policy).expect("wire is valid");
+                let opened = open_private_settlement_audit_capsule_v1(
+                    &capsule,
+                    policy,
+                    &material.auditor,
+                    material.hybrid.secret(),
+                )
+                .expect("the governed auditor opens the capsule");
+                assert_eq!(opened.as_slice(), canonical.as_slice());
+                if smallest.is_none() {
+                    let capsule_bytes = norito::encode_canonical(&capsule)
+                        .expect("capsule encodes")
+                        .len();
+                    smallest = Some((padding, capsule_bytes));
+                }
+            }
+            let (class, capsule_bytes) = smallest.expect("the 256 KiB class seals every roster");
+            rows.push((roster, canonical.len(), class, capsule_bytes));
+        }
+        eprintln!(
+            "([payer, recipient, sponsor], plaintext bytes, smallest class, capsule bytes): \
+             {rows:#?}"
+        );
+        assert_eq!(
+            rows,
+            [
+                ([Ed25519, Ed25519, Ed25519], 4_312, KiB16, 18_025),
+                ([MlDsa, MlDsa, MlDsa], 72_531, KiB256, 263_785),
+                ([MlDsa87, MlDsa87, MlDsa87], 97_162, KiB256, 263_785),
+                ([MlDsa, Ed25519, Ed25519], 36_501, KiB64, 67_177),
+                ([Ed25519, MlDsa, Ed25519], 22_328, KiB64, 67_177),
+                ([Ed25519, Ed25519, MlDsa], 22_328, KiB64, 67_177),
+            ]
+        );
     }
 
     /// Decrypt the authenticated padded frame as one governed auditor.
