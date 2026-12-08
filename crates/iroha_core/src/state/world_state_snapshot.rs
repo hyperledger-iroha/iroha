@@ -363,6 +363,34 @@ fn capture(
         .finish(selection_schema(world.runtime_selection.get())?)
 }
 
+#[cfg(feature = "dev-tools")]
+impl WorldBlock<'_> {
+    /// Inspect a complete uncommitted World for offline execution differentials.
+    /// Both the native accumulator root and snapshot come from this one overlay.
+    /// The borrowed rows retain their allocation charges throughout inspection.
+    /// # Errors
+    /// Canonical projection, bounded snapshot capture or the consumer refuses.
+    pub fn with_execution_snapshot_for_testing<T>(
+        &self,
+        budget: &AllocationBudget,
+        consume: impl FnOnce(&WorldStateSnapshotV1, Hash) -> T,
+    ) -> Result<T, WorldStateSnapshotError> {
+        let accumulator = WorldStateAccumulator::capture(self)?;
+        let root = accumulator.root(self.runtime_selection.get())?;
+        let captured = capture(self, &accumulator, budget)?;
+        Ok(consume(&captured.snapshot, root))
+    }
+}
+
+#[cfg(feature = "dev-tools")]
+impl crate::state::StateBlock<'_> {
+    /// Borrow the original ordered events retained by this execution before publication.
+    /// This read-only fixture accessor cannot change the sealed worker state.
+    pub fn execution_events_for_testing(&self) -> &[iroha_data_model::events::EventBox] {
+        &self.world.external_event_buf
+    }
+}
+
 // Complete reconstruction uses only private native journal preimages. The
 // stored complete World is first independently cold-checked by `capture`.
 fn reconstruct(
