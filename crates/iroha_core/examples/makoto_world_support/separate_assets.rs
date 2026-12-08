@@ -190,10 +190,11 @@ pub(super) fn cases(
     let accounts = keys
         .each_ref()
         .map(|k| AccountId::new(k.public_key().clone()));
-    let publish = |chain: &mut CertifiedTestChain,
-                   name: &str,
-                   signed: Vec<(usize, Vec<InstructionBox>)>,
-                   codes: &[u8]|
+    let publish_asset = |chain: &mut CertifiedTestChain,
+                         selected: &AssetDefinitionId,
+                         name: &str,
+                         signed: Vec<(usize, Vec<InstructionBox>)>,
+                         codes: &[u8]|
      -> Result<()> {
         let out = root.join(name);
         fs::create_dir_all(&out)?;
@@ -201,7 +202,7 @@ pub(super) fn cases(
         capture_assets(
             chain,
             keys,
-            business,
+            selected,
             fees,
             signed.iter().map(|(signer, batch)| (&keys[*signer], batch)),
             codes,
@@ -210,6 +211,11 @@ pub(super) fn cases(
             10_000,
         )
     };
+    let publish =
+        |chain: &mut CertifiedTestChain,
+         name: &str,
+         signed: Vec<(usize, Vec<InstructionBox>)>,
+         codes: &[u8]| { publish_asset(chain, business, name, signed, codes) };
     if mode == Mode::MintBudget {
         let third = currency(9)?;
         let mint = |id: &AssetDefinitionId, holder: usize, amount: u32| -> InstructionBox {
@@ -227,6 +233,22 @@ pub(super) fn cases(
             ],
             &[145, 1],
         )?;
+        let payer = AssetId::new(fees.clone(), accounts[0].clone());
+        let available = chain
+            .state()
+            .world_view()
+            .assets()
+            .get(&payer)
+            .ok_or("missing payer")?
+            .0
+            .clone();
+        let drain = Transfer::asset_quantity(payer, available, accounts[1].clone()).into();
+        publish(
+            chain,
+            "budget-fee-rollback",
+            vec![(0, vec![mint(business, 0, 15), mint(&third, 0, 30), drain])],
+            &[130],
+        )?;
         publish(
             chain,
             "budget-rollback",
@@ -239,11 +261,15 @@ pub(super) fn cases(
         publish(
             chain,
             "last-issuance",
-            vec![(0, vec![mint(business, 1, 4), mint(&third, 0, 80)])],
+            vec![(
+                0,
+                vec![mint(business, 0, 4), burn(business, 4), mint(&third, 0, 80)],
+            )],
             &[1],
         )?;
-        publish(
+        publish_asset(
             chain,
+            &third,
             "closed-issuance",
             vec![
                 (0, vec![mint(&third, 1, 20)]),
