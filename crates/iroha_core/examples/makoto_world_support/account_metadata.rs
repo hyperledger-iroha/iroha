@@ -127,3 +127,105 @@ pub(super) fn delegated(
     }
     Ok(())
 }
+
+pub(super) fn removal_denied(reason: TransactionRejectionRef<'_>) -> bool {
+    matches!(reason, TransactionRejectionRef::Baseline(TransactionRejectionReason::Validation(
+        ValidationFail::NotPermitted(text))) if text == "authority cannot remove this metadata")
+}
+
+pub(super) fn missing_key(reason: TransactionRejectionRef<'_>) -> bool {
+    matches!(
+        reason,
+        TransactionRejectionRef::Baseline(TransactionRejectionReason::Validation(
+            ValidationFail::InstructionFailed(InstructionExecutionError::Find(
+                iroha_data_model::query::error::FindError::MetadataKey(_)
+            ))
+        ))
+    )
+}
+
+pub(super) fn removals(
+    chain: &mut CertifiedTestChain,
+    keys: &[KeyPair; 2],
+    id: &AssetDefinitionId,
+    root: &Path,
+) -> Result<()> {
+    let owners = keys
+        .each_ref()
+        .map(|kp| AccountId::new(kp.public_key().clone()));
+    let third = AccountId::new(
+        KeyPair::from_seed(vec![46; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone(),
+    );
+    let set = |who: &AccountId, k: &str, v: &str| -> InstructionBox {
+        SetKeyValue::account(
+            who.clone(),
+            k.parse().unwrap(),
+            iroha_primitives::json::Json::new(v),
+        )
+        .into()
+    };
+    let del = |who: &AccountId, k: &str| -> InstructionBox {
+        RemoveKeyValue::account(who.clone(), k.parse().unwrap()).into()
+    };
+    for (name, instructions, decisions) in [
+        (
+            "seed",
+            vec![
+                vec![
+                    set(&owners[0], "alpha", "original"),
+                    set(&owners[0], "keep", "other"),
+                ],
+                vec![set(&owners[1], "rank", "delegated")],
+            ],
+            vec![1, 1],
+        ),
+        (
+            "delegated-and-denied",
+            vec![vec![del(&owners[1], "rank")], vec![del(&third, "rank")]],
+            vec![1, 135],
+        ),
+        (
+            "rollback-and-remove",
+            vec![
+                vec![del(&owners[0], "alpha"), del(&owners[0], "missing")],
+                vec![del(&owners[0], "alpha")],
+            ],
+            vec![136, 1],
+        ),
+        (
+            "missing-and-reserved",
+            vec![
+                vec![del(&owners[0], "alpha")],
+                vec![del(&owners[0], "contract_deploy_nonce")],
+            ],
+            vec![136, 134],
+        ),
+        (
+            "set-remove",
+            vec![vec![
+                set(&owners[0], "keep", "replacement"),
+                del(&owners[0], "keep"),
+            ]],
+            vec![1],
+        ),
+    ] {
+        let out = root.join(name);
+        fs::create_dir_all(&out)?;
+        fs::copy(root.join("genesis-amx.bare"), out.join("genesis-amx.bare"))?;
+        values(chain, &owners, &out, "before")?;
+        capture_height(
+            chain,
+            keys,
+            id,
+            &instructions,
+            &decisions,
+            &out,
+            Round::Fresh,
+            100_000,
+        )?;
+        values(chain, &owners, &out, "after")?;
+    }
+    Ok(())
+}

@@ -225,7 +225,8 @@ fn main() -> Result<()> {
         .map(|k| AccountId::new(k.public_key().clone()));
     let registration = env::args().nth(2).as_deref() == Some("--accounts");
     let metadata = env::args().nth(2).as_deref() == Some("--account-metadata");
-    let delegate = env::args().nth(2).as_deref() == Some("--metadata-grant");
+    let remove = env::args().nth(2).as_deref() == Some("--remove-metadata");
+    let delegate = remove || env::args().nth(2).as_deref() == Some("--metadata-grant");
     let funded = if registration || metadata || delegate {
         1_000_000
     } else {
@@ -274,6 +275,9 @@ fn main() -> Result<()> {
     fs::write(output.join("genesis-amx.bare"), &amx)?;
     if let Some(business) = business {
         return separate_assets::cases(&mut chain, &keys, &business, &id, output);
+    }
+    if remove {
+        return account_metadata::removals(&mut chain, &keys, &id, output);
     }
     if delegate {
         return account_metadata::delegated(&mut chain, &keys, &id, output);
@@ -1250,6 +1254,8 @@ fn capture_assets(
             )) => 0,
             Err(iri) if account_metadata::foreign(iri) => 133,
             Err(iri) if account_metadata::native_key(iri) => 134,
+            Err(iri) if account_metadata::removal_denied(iri) => 135,
+            Err(iri) if account_metadata::missing_key(iri) => 136,
             other => {
                 return Err(
                     format!("unexpected certified result at {height}/{index}: {other:?}").into(),
