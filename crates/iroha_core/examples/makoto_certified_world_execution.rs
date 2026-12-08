@@ -814,7 +814,7 @@ fn capture_height(
         keys,
         id,
         id,
-        instructions,
+        instructions.iter().map(|batch| (&keys[0], batch)),
         expected_codes,
         output,
         round,
@@ -822,12 +822,12 @@ fn capture_height(
     )
 }
 
-fn capture_assets(
+fn capture_assets<'a>(
     chain: &mut CertifiedTestChain,
     keys: &[KeyPair; 2],
     id: &AssetDefinitionId,
     fee_id: &AssetDefinitionId,
-    instructions: &[Vec<InstructionBox>],
+    batches: impl ExactSizeIterator<Item = (&'a KeyPair, &'a Vec<InstructionBox>)>,
     expected_codes: &[u8],
     output: &Path,
     round: Round,
@@ -954,10 +954,12 @@ fn capture_assets(
     )?;
     let created = parent.block().header().creation_time() + Duration::from_millis(1);
     let mut transactions = Vec::new();
-    for instructions in instructions {
+    let batch_count = batches.len();
+    assert_eq!(batch_count, expected_codes.len());
+    for (signer, instructions) in batches {
         let mut tx = TransactionBuilder::new(
             chain.network_id(),
-            accounts[0].clone(),
+            AccountId::new(signer.public_key().clone()),
             FeePaymentIntent::authority(
                 vec![FeeChargeLimit {
                     kind: FeeChargeKind::Nexus,
@@ -970,7 +972,7 @@ fn capture_assets(
         .with_instructions(instructions.clone());
         tx.set_creation_time(created);
         tx.set_ttl(Duration::from_secs(60));
-        let signed = tx.sign(keys[0].private_key());
+        let signed = tx.sign(signer.private_key());
         signed.verify_signature()?;
         transactions.push(signed);
     }
@@ -1219,7 +1221,7 @@ fn capture_assets(
     )?;
     let mut decisions = Vec::new();
     let mut fees = Vec::new();
-    for index in 0..instructions.len() {
+    for index in 0..batch_count {
         let (_, row) = committed
             .block()
             .network_execution_output_at(index.try_into()?)

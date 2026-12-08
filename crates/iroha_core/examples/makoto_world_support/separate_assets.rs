@@ -12,6 +12,7 @@ pub(super) enum Mode {
     Batch,
     Mixed,
     Permissions,
+    Delegation,
 }
 impl Mode {
     pub(super) fn parse(option: Option<&str>) -> Option<Self> {
@@ -24,6 +25,7 @@ impl Mode {
             Some("--supply-no-grants") => Some(Self::NoGrants),
             Some("--supply-batches") => Some(Self::Batch),
             Some("--ledger-permissions") => Some(Self::Permissions),
+            Some("--ledger-delegation") => Some(Self::Delegation),
             Some("--mixed-assets") => Some(Self::Mixed),
             _ => None,
         }
@@ -115,6 +117,83 @@ pub(super) fn cases(
     let accounts = keys
         .each_ref()
         .map(|k| AccountId::new(k.public_key().clone()));
+    if mode == Mode::Delegation {
+        let permission = |subject: usize| -> iroha_data_model::permission::Permission {
+            iroha_executor_data_model::permission::account::CanModifyAccountMetadata {
+                account: accounts[subject].clone(),
+            }
+            .into()
+        };
+        let grant = |subject, recipient: usize| -> InstructionBox {
+            Grant::account_permission(permission(subject), accounts[recipient].clone()).into()
+        };
+        let revoke = |subject, recipient: usize| -> InstructionBox {
+            Revoke::account_permission(permission(subject), accounts[recipient].clone()).into()
+        };
+        let set = |subject: usize, rank: u32| -> InstructionBox {
+            SetKeyValue::account(
+                accounts[subject].clone(),
+                "rank".parse().unwrap(),
+                iroha_primitives::json::Json::new(rank),
+            )
+            .into()
+        };
+        for (name, signed, codes) in [
+            (
+                "grant-and-use",
+                vec![
+                    (1, vec![set(0, 1)]),
+                    (0, vec![grant(0, 1)]),
+                    (1, vec![set(0, 2)]),
+                ],
+                vec![133, 1, 1],
+            ),
+            (
+                "revoke-and-deny",
+                vec![
+                    (1, vec![set(0, 3)]),
+                    (0, vec![revoke(0, 1)]),
+                    (1, vec![set(0, 4)]),
+                ],
+                vec![1, 1, 133],
+            ),
+            (
+                "reciprocal-grants",
+                vec![
+                    (1, vec![grant(1, 0)]),
+                    (0, vec![grant(0, 1)]),
+                    (0, vec![set(1, 5)]),
+                    (1, vec![set(0, 6)]),
+                ],
+                vec![1, 1, 1, 1],
+            ),
+            (
+                "partial-revoke",
+                vec![
+                    (1, vec![revoke(1, 0)]),
+                    (0, vec![set(1, 7)]),
+                    (1, vec![set(0, 8)]),
+                ],
+                vec![1, 133, 1],
+            ),
+        ] {
+            let out = root.join(name);
+            fs::create_dir_all(&out)?;
+            fs::copy(root.join("genesis-amx.bare"), out.join("genesis-amx.bare"))?;
+            capture_assets(
+                chain,
+                keys,
+                business,
+                fees,
+                signed.iter().map(|(owner, batch)| (&keys[*owner], batch)),
+                &codes,
+                &out,
+                Round::Fresh,
+                10_000,
+            )?;
+        }
+        return Ok(());
+    }
     let payer = AssetId::new(business.clone(), accounts[0].clone());
     let transfer = |amount: u32| -> InstructionBox {
         Transfer::asset_quantity(payer.clone(), amount, accounts[1].clone()).into()
@@ -299,7 +378,7 @@ pub(super) fn cases(
             keys,
             business,
             fees,
-            &instructions,
+            instructions.iter().map(|batch| (&keys[0], batch)),
             &decisions,
             &out,
             Round::Fresh,
