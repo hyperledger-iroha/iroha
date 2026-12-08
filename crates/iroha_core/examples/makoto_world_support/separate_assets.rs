@@ -138,12 +138,31 @@ pub(super) fn cases(
             let revoke = || -> InstructionBox {
                 Revoke::account_permission(token.clone(), accounts[1].clone()).into()
             };
+            let foreign: iroha_data_model::permission::Permission =
+                iroha_executor_data_model::permission::account::CanModifyAccountMetadata {
+                    account: accounts[1].clone(),
+                }
+                .into();
             vec![
                 ("grant", vec![vec![grant()]], vec![1]),
                 ("duplicate", vec![vec![grant()]], vec![139]),
                 ("revoke", vec![vec![revoke()]], vec![1]),
                 ("missing", vec![vec![revoke()]], vec![140]),
                 ("rollback-grant", vec![vec![grant(), grant()]], vec![139]),
+                (
+                    "foreign-grant",
+                    vec![vec![
+                        Grant::account_permission(foreign.clone(), accounts[0].clone()).into(),
+                    ]],
+                    vec![141],
+                ),
+                (
+                    "foreign-revoke",
+                    vec![vec![
+                        Revoke::account_permission(foreign, accounts[0].clone()).into(),
+                    ]],
+                    vec![141],
+                ),
             ]
         } else if mode == Mode::Mixed {
             let from_receiver = |amount: u32| -> InstructionBox {

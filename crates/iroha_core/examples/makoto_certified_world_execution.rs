@@ -7,6 +7,8 @@
 mod account_metadata;
 #[path = "makoto_world_support/application.rs"]
 mod application;
+#[path = "makoto_round_support/genesis_world.rs"]
+mod genesis_world;
 mod makoto_world_support;
 #[path = "makoto_world_support/queue.rs"]
 mod queue;
@@ -14,8 +16,6 @@ mod queue;
 mod separate_assets;
 #[path = "makoto_round_support/view_change.rs"]
 mod view_change;
-#[path = "makoto_round_support/genesis_world.rs"]
-mod genesis_world;
 use iroha_core::{
     state::{World, WorldReadOnly},
     sumeragi::{
@@ -1298,6 +1298,15 @@ fn capture_assets(
                     ),
                 ),
             )) => 140,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::NotPermitted(reason),
+                ),
+            )) if &**reason
+                == "authority cannot grant or revoke permission `CanModifyAccountMetadata`" =>
+            {
+                141
+            }
             Err(iri) if account_metadata::missing_key(iri) => 136,
             other => {
                 return Err(
