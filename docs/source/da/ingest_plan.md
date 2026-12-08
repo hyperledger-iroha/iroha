@@ -156,6 +156,13 @@ hashing, chunking, and verifying optional manifests.
 
 1. Verify request Norito header matches `DaIngestRequest`.
 2. Fail if `total_size` differs from the canonical (decompressed) payload length or exceeds the configured max.
+   The node-owned ceiling is 64 MiB and applies to both the transmitted bytes and the advertised
+   `total_size`; it is checked before any decoder is built, so a submitted `total_size` never sizes
+   a buffer, and an oversized request answers `413 Payload Too Large`. Within that ceiling,
+   decoding stops one byte past `total_size`, so a compressed payload that inflates beyond the
+   advertised length is rejected without materialising the whole expansion. zstd frames are also
+   capped at a `2^26` back-reference window, matching the payload ceiling, so a frame header cannot
+   make the node reserve a larger window than any acceptable payload needs.
 3. Enforce `chunk_size` alignment (power-of-two, <= 2 MiB).
 4. Ensure `data_shards + parity_shards` <= global maximum and parity >= 2.
 5. `retention_policy.required_replica_count` must respect governance baseline.

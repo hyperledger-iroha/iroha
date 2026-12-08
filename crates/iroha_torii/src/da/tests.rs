@@ -1618,6 +1618,144 @@ fn normalize_payload_rejects_size_mismatch() {
 }
 
 #[test]
+fn normalize_payload_handles_zstd() {
+    let mut request = sample_request();
+    let canonical = request.payload.clone();
+    request.payload = zstd::stream::encode_all(canonical.as_slice(), 3).expect("zstd payload");
+    request.compression = Compression::Zstd;
+    request.total_size = canonical.len() as u64;
+
+    let normalized = normalize_payload(&request).expect("normalize zstd payload");
+    assert_eq!(normalized.as_slice(), canonical.as_slice());
+}
+
+#[test]
+fn normalize_payload_stops_inflating_past_total_size() {
+    // 64 MiB of zeros compresses to a few KiB; the request only advertises the
+    // sample payload length, so decoding must stop right after that length
+    // instead of materialising the whole expansion before comparing sizes.
+    let expanded = vec![0u8; 64 * 1024 * 1024];
+    let mut encoder = GzEncoder::new(Vec::new(), FlateCompression::default());
+    encoder.write_all(&expanded).expect("write gzip payload");
+    let gzip = encoder.finish().expect("finish gzip payload");
+    let zstd = zstd::stream::encode_all(expanded.as_slice(), 3).expect("zstd payload");
+
+    for (compression, payload) in [(Compression::Gzip, gzip), (Compression::Zstd, zstd)] {
+        let mut request = sample_request();
+        request.total_size = request.payload.len() as u64;
+        request.payload = payload;
+        request.compression = compression;
+
+        let err = match normalize_payload(&request) {
+            Ok(_) => panic!("expected {compression:?} payload to be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(
+            err.1.contains("decompresses to more than total_size"),
+            "unexpected error message for {compression:?}: {}",
+            err.1
+        );
+    }
+}
+
+#[test]
+fn normalize_payload_enforces_server_owned_size_ceiling() {
+    let ceiling = usize::try_from(MAX_PAYLOAD_BYTES).expect("ceiling fits in usize");
+
+    // A payload sitting exactly on the ceiling is still accepted.
+    let mut request = sample_request();
+    request.compression = Compression::Identity;
+    request.payload = vec![0u8; ceiling];
+    request.total_size = MAX_PAYLOAD_BYTES;
+    assert_eq!(
+        normalize_payload(&request)
+            .expect("payload at the ceiling")
+            .len(),
+        ceiling
+    );
+
+    // One byte past it is refused.
+    request.payload.push(0);
+    request.total_size = MAX_PAYLOAD_BYTES + 1;
+    let err = normalize_payload(&request).expect_err("payload above the ceiling");
+    assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(
+        err.1.contains("64 MiB DA ingest limit"),
+        "unexpected error message: {}",
+        err.1
+    );
+
+    // Transmitted bytes above the ceiling are refused even when `total_size` is small, so the
+    // declared length never decides how much the node is willing to hold.
+    request.total_size = 7;
+    let err = normalize_payload(&request).expect_err("transmitted bytes above the ceiling");
+    assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // A declared length above the ceiling is refused before any decoder is built, so a few
+    // compressed bytes cannot ask the node to reserve more than it allows.
+    let mut request = sample_request();
+    let canonical = request.payload.clone();
+    let mut encoder = GzEncoder::new(Vec::new(), FlateCompression::default());
+    encoder.write_all(&canonical).expect("write gzip payload");
+    request.payload = encoder.finish().expect("finish gzip payload");
+    request.compression = Compression::Gzip;
+    request.total_size = MAX_PAYLOAD_BYTES + 1;
+    let err = normalize_payload(&request).expect_err("declared length above the ceiling");
+    assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // The ceiling itself is inclusive: a declared length of exactly `MAX_PAYLOAD_BYTES` gets as
+    // far as the length comparison instead of being rejected as oversized.
+    request.total_size = MAX_PAYLOAD_BYTES;
+    let err = normalize_payload(&request).expect_err("gzip length mismatch");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(
+        err.1.contains("decompresses to more than total_size")
+            || err.1.contains("total_size advertises"),
+        "unexpected error message: {}",
+        err.1
+    );
+}
+
+#[test]
+fn normalize_payload_bounds_zstd_decoder_window() {
+    fn frame_with_window_log(payload: &[u8], window_log: u32) -> Vec<u8> {
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).expect("zstd encoder");
+        encoder
+            .set_parameter(zstd::zstd_safe::CParameter::WindowLog(window_log))
+            .expect("set zstd window log");
+        encoder.write_all(payload).expect("write zstd payload");
+        encoder.finish().expect("finish zstd payload")
+    }
+
+    let mut request = sample_request();
+    let canonical = request.payload.clone();
+    request.compression = Compression::Zstd;
+    request.total_size = canonical.len() as u64;
+
+    // A frame asking for exactly the permitted window still decodes.
+    request.payload = frame_with_window_log(&canonical, ZSTD_WINDOW_LOG_MAX);
+    assert_eq!(
+        normalize_payload(&request)
+            .expect("frame at the window bound")
+            .as_slice(),
+        canonical.as_slice()
+    );
+
+    // One step past the bound and the decoder refuses the frame instead of reserving the window
+    // its header asks for.
+    request.payload = frame_with_window_log(&canonical, ZSTD_WINDOW_LOG_MAX + 1);
+    let err = normalize_payload(&request).expect_err("frame above the window bound");
+    assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    assert!(
+        err.1
+            .contains("Frame requires too much memory for decoding"),
+        "unexpected error message: {}",
+        err.1
+    );
+}
+
+#[test]
 fn build_receipt_includes_pdp_commitment() {
     let request = sample_request();
     let signer = KeyPair::random();

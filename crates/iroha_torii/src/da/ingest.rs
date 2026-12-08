@@ -59,7 +59,7 @@ use sorafs_manifest::{
     deal::XorAmount,
     pdp::{HashAlgorithmV1, PDP_COMMITMENT_VERSION_V1, PdpCommitmentV1},
 };
-use zstd::stream::decode_all as zstd_decode_all;
+use zstd::stream::read::Decoder as ZstdDecoder;
 
 use super::persistence::{RECEIPT_SIGNATURE_PLACEHOLDER, ReceiptInsertOutcome};
 use super::rs16::build_chunk_commitments;
@@ -840,9 +840,34 @@ pub async fn handler_get_da_manifest(
     Ok(response)
 }
 
+/// Server-owned ceiling on both the transmitted and the canonical payload length.
+///
+/// The value is fixed by the node rather than taken from the request so that a submitted
+/// `total_size` can never size a buffer. It is checked before any decoder is constructed, so an
+/// oversized submission is refused without allocating for it.
+const MAX_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Largest zstd back-reference window (`2^26` = 64 MiB) a submitted frame may ask for.
+///
+/// This matches [`MAX_PAYLOAD_BYTES`], so every payload the node is willing to accept still
+/// decodes, while a frame header advertising a larger window is rejected before the decoder
+/// allocates the window it asks for.
+const ZSTD_WINDOW_LOG_MAX: u32 = 26;
+
 fn normalize_payload(
     request: &DaIngestRequest,
 ) -> Result<CanonicalPayload<'_>, (StatusCode, String)> {
+    // Apply the node's own ceiling before anything is allocated: both the bytes already on the
+    // wire and the canonical length the request advertises have to fit it.
+    if request.total_size > MAX_PAYLOAD_BYTES || request.payload.len() as u64 > MAX_PAYLOAD_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "payload exceeds the {} MiB DA ingest limit",
+                MAX_PAYLOAD_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
     match request.compression {
         Compression::Identity => Ok(CanonicalPayload {
             bytes: Cow::Borrowed(&request.payload),
@@ -929,15 +954,18 @@ fn pdp_commitment_header_value(bytes: &[u8]) -> Result<HeaderValue, (StatusCode,
 }
 
 fn decompress_reader<R>(
-    mut reader: R,
+    reader: R,
     expected_len: usize,
     algorithm: &'static str,
 ) -> Result<Vec<u8>, (StatusCode, String)>
 where
     R: Read,
 {
+    // Stop one byte past the advertised `total_size` so a payload that inflates
+    // beyond it is rejected without materialising the whole expansion.
+    let limit = u64::try_from(expected_len).map_or(u64::MAX, |len| len.saturating_add(1));
     let mut buffer = Vec::with_capacity(expected_len.min(16 * 1024));
-    reader.read_to_end(&mut buffer).map_err(|err| {
+    reader.take(limit).read_to_end(&mut buffer).map_err(|err| {
         (
             StatusCode::BAD_REQUEST,
             format!("failed to decompress {algorithm} payload: {err}"),
@@ -947,13 +975,21 @@ where
 }
 
 fn decompress_zstd(payload: &[u8], expected_len: usize) -> Result<Vec<u8>, (StatusCode, String)> {
-    let bytes = zstd_decode_all(payload).map_err(|err| {
+    let mut decoder = ZstdDecoder::new(payload).map_err(|err| {
         (
             StatusCode::BAD_REQUEST,
             format!("failed to decompress zstd payload: {err}"),
         )
     })?;
-    verify_decompressed_len(bytes, expected_len, "zstd")
+    // Bound the window as well as the output: without this a frame header can make the decoder
+    // reserve a multi-gigabyte back-reference window before a single output byte is produced.
+    decoder.window_log_max(ZSTD_WINDOW_LOG_MAX).map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("failed to bound zstd decoder window: {err}"),
+        )
+    })?;
+    decompress_reader(decoder, expected_len, "zstd")
 }
 
 fn verify_decompressed_len(
@@ -961,6 +997,14 @@ fn verify_decompressed_len(
     expected_len: usize,
     algorithm: &'static str,
 ) -> Result<Vec<u8>, (StatusCode, String)> {
+    if buffer.len() > expected_len {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{algorithm} payload decompresses to more than total_size ({expected_len} bytes)"
+            ),
+        ));
+    }
     if buffer.len() != expected_len {
         Err((
             StatusCode::BAD_REQUEST,
