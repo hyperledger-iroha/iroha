@@ -1,6 +1,7 @@
 //! Export an in-process NPoS epoch window with the original Core headers, certified
-//! results and physical World roots. This component fixture explicitly seeds a
-//! genuine finalized DKG at H8; compare each R's parent World before chaining it.
+//! results and physical World roots. Use `--on-chain` for a continuous, elected history:
+//! H8 installs its threshold key through the signed lifecycle instruction. The optional
+//! `--elected` component fixture instead installs a DKG between certified heights.
 mod makoto_world_support;
 use iroha_core::sumeragi::crypto::BlsCrypto;
 use iroha_core::{
@@ -217,9 +218,9 @@ fn record(chain: &CertifiedTestChain, height: u64, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Execute the same stock component history through its actual elected leaders. The H9
-/// bootstrap cut is written separately, preserving the explicit fixture-side DKG boundary.
-fn elected(dest: &Path) -> Result<()> {
+/// Commit every block under its actual elected leader. Preserve the H9 opening separately
+/// so readers can independently check whether the key was installed in certified H8.
+fn elected(dest: &Path, on_chain: bool) -> Result<()> {
     use iroha_core::sumeragi::{crypto::KeyPairSigner, test_chain::fixture_keys};
     use iroha_sumeragi::{
         crypto::{Signer, Verifier},
@@ -245,6 +246,7 @@ fn elected(dest: &Path) -> Result<()> {
             if height == 9 {
                 h8 = Some(before.root()?);
                 h9_opening = Some(cut.root()?);
+                assert_eq!(h8 == h9_opening, on_chain);
             } else {
                 assert_eq!(before.root()?, cut.root()?);
             }
@@ -253,7 +255,12 @@ fn elected(dest: &Path) -> Result<()> {
         } else {
             ControlWitness::empty()
         };
-        let proposal = chain.proposal(None, Vec::new());
+        let transactions = if on_chain && height == 8 {
+            vec![chain.npos_bootstrap_transaction()]
+        } else {
+            Vec::new()
+        };
+        let proposal = chain.proposal(None, transactions);
         fs::write(out.join("block.nrt"), proposal.canonical_wire()?.into_vec())?;
         let body = chain.author_proposal(proposal, control);
         let view = chain.state().world_view();
@@ -328,8 +335,26 @@ fn elected(dest: &Path) -> Result<()> {
         fs::write(out.join("proposal-message.nrt"), message.encode()?)?;
         drop(view);
         let mut execution = chain.begin_available_proposal(authorized)?;
-        let _committed = execution.publish(Signers::Selected(seats))?;
+        let committed = execution.publish(Signers::Selected(seats))?;
         drop(execution);
+        if on_chain && height == 8 {
+            let (_, output) = committed
+                .block()
+                .network_execution_output_at(0)
+                .ok_or("missing lifecycle outcome")?;
+            assert!(
+                output.result().is_ok(),
+                "lifecycle installation refused: {:?}",
+                output.result()
+            );
+            assert!(
+                chain
+                    .state()
+                    .world_view()
+                    .active_global_beacon_key_session()
+                    .is_some()
+            );
+        }
         record(&chain, height, &out)?;
         let after = snapshot(&chain, &out)?;
         let committed = chain.committed(height);
@@ -355,8 +380,10 @@ fn main() -> Result<()> {
     let destination = env::args_os().nth(1).ok_or("missing output directory")?;
     let dest = Path::new(&destination);
     fs::create_dir_all(dest)?;
-    if env::args().nth(2).as_deref() == Some("--elected") {
-        return elected(dest);
+    match env::args().nth(2).as_deref() {
+        Some("--elected") => return elected(dest, false),
+        Some("--on-chain") => return elected(dest, true),
+        _ => {}
     }
     let mut chain = CertifiedTestChain::npos_boundary_fixture();
     assert_eq!(chain.height(), 9);

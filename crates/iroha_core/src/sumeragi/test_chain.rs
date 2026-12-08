@@ -1126,6 +1126,118 @@ impl CertifiedTestChain {
         self.commit_with_control(None, Vec::new(), Signers::Quorum, control);
     }
 
+    fn prepare_fixture_session(
+        &mut self,
+        current: &iroha_data_model::sumeragi::epoch::ValidatorEpochContextV1,
+    ) -> crate::beacon::ValidatedGlobalThresholdBeaconSessionV1 {
+        use crate::beacon::prepared_session_and_signers_fixture_for_keys_v1;
+        use iroha_data_model::{
+            consensus::{GLOBAL_THRESHOLD_BEACON_VERSION_V1, GlobalThresholdBeaconDkgSessionV1},
+            sumeragi::epoch::BeaconEpochBindingV1,
+        };
+        assert!(self.npos_beacon_signers.is_none());
+        let pairs = fixture_keys();
+        let roster = pairs
+            .iter()
+            .map(|key| PeerId::new(key.public_key().clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            roster,
+            current
+                .committee
+                .iter()
+                .map(|member| member.validator.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            current.authorization.beacon,
+            BeaconEpochBindingV1::Bootstrap,
+            "an installed beacon requires its original private signing custody"
+        );
+        let id = iroha_crypto::Hash::new(b"native original BLS boundary fixture DKG").into();
+        let (session, signers) = prepared_session_and_signers_fixture_for_keys_v1(
+            GlobalThresholdBeaconDkgSessionV1 {
+                version: GLOBAL_THRESHOLD_BEACON_VERSION_V1,
+                network_id: self.network_id(),
+                session_id: id,
+                attempt_id: id,
+                authority_generation: current.authorization.authority_generation,
+                roster_hash: crate::beacon::global_threshold_beacon_roster_hash_v1(&roster),
+                committee_size: 4,
+                threshold: 2,
+                start_height: current.authorization.first_height,
+                commitments_end_height: current.authorization.first_height + 1,
+                deliveries_end_height: current.authorization.first_height + 2,
+                acceptances_end_height: current.authorization.first_height + 3,
+            },
+            &pairs,
+            &self.state().ivm_execution_budget(),
+        );
+        self.npos_beacon_signers = Some(signers);
+        session
+    }
+
+    /// Build the first certified DKG installation as an ordinary signed transaction.
+    /// The World changes only when the actual executor accepts this transaction.
+    pub fn npos_bootstrap_transaction(&mut self) -> SignedTransaction {
+        use iroha_data_model::isi::consensus_keys::{
+            ApplyThresholdKeyLifecycleCertificateV1, ThresholdKeyLifecycleActionV1,
+            ThresholdKeyLifecycleCertificateV1, ThresholdKeyLifecycleSignatureV1,
+        };
+        let height = self.height() + 1;
+        let current = self
+            .state
+            .view()
+            .world()
+            .consensus_schedule()
+            .ready(height)
+            .unwrap()
+            .epoch
+            .clone();
+        let session = self.prepare_fixture_session(&current);
+        let record = crate::beacon::FinalizedGlobalThresholdBeaconKeySessionRecordV1::new(
+            session.record().clone(),
+            &self.state().ivm_execution_budget(),
+        )
+        .unwrap();
+        let keys = fixture_keys();
+        let mut certificate = ThresholdKeyLifecycleCertificateV1 {
+            version: crate::state::THRESHOLD_KEY_LIFECYCLE_CERTIFICATE_VERSION_V1,
+            action: ThresholdKeyLifecycleActionV1::FinalizeGlobalBeaconKey,
+            expected_active_session_id: None,
+            effective_height: height,
+            network_id: self.network_id(),
+            roster_hash: session.roster_hash,
+            committee_size: 4,
+            quorum: 3,
+            session_id: session.session_id,
+            transcript_hash: session.transcript_hash,
+            public_state: norito::encode_canonical(&record).unwrap(),
+            signatures: Vec::new(),
+        };
+        let bytes =
+            crate::state::threshold_key_lifecycle_certificate_preimage_v1(&certificate).unwrap();
+        certificate.signatures = keys
+            .iter()
+            .take(3)
+            .enumerate()
+            .map(|(index, key)| ThresholdKeyLifecycleSignatureV1 {
+                signer_index: u16::try_from(index).unwrap(),
+                signature: iroha_crypto::Signature::try_new(key.private_key(), &bytes).unwrap(),
+            })
+            .collect();
+        let owner = KeyPair::from_seed(vec![0xce; 32], Algorithm::Ed25519);
+        assert_eq!(
+            &AccountId::new(owner.public_key().clone()),
+            self.genesis_account()
+        );
+        self.sign(
+            &owner,
+            [ApplyThresholdKeyLifecycleCertificateV1 { certificate }.into()],
+            self.committed(self.height()).block_time_ms() + 1,
+        )
+    }
+
     /// Prepare the next mandatory control under this exact fixture's retained signer custody.
     /// Stops before execution so a caller can inspect the genuine prestate and author the
     /// same control under its scheduled leader. Bootstrap installs an explicit proved DKG
@@ -1134,13 +1246,9 @@ impl CertifiedTestChain {
         use crate::beacon::{
             GlobalThresholdBeaconPartialSignerV1 as _, GlobalThresholdBeaconPulseAggregatorV1,
             RetainedFinalizedGlobalThresholdBeaconSessionV1,
-            prepared_session_and_signers_fixture_for_keys_v1,
         };
         use iroha_data_model::{
-            consensus::{
-                GLOBAL_THRESHOLD_BEACON_VERSION_V1, GlobalThresholdBeaconChainAnchorV1,
-                GlobalThresholdBeaconDkgSessionV1, GlobalThresholdBeaconPulseContextV1,
-            },
+            consensus::{GlobalThresholdBeaconChainAnchorV1, GlobalThresholdBeaconPulseContextV1},
             sumeragi::epoch::{BeaconEpochBindingV1, InstalledBeaconEpochBindingV1},
         };
         let boundary = self
@@ -1169,48 +1277,9 @@ impl CertifiedTestChain {
             .unwrap()
             .epoch
             .clone();
-        let mut pairs = VALIDATOR_SEEDS
-            .iter()
-            .map(|seed| KeyPair::from_seed(vec![*seed; 32], Algorithm::BlsNormal))
-            .collect::<Vec<_>>();
-        pairs.sort_by_key(|key| PeerId::new(key.public_key().clone()));
-        let roster = pairs
-            .iter()
-            .map(|key| PeerId::new(key.public_key().clone()))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            roster,
-            current
-                .committee
-                .iter()
-                .map(|member| member.validator.clone())
-                .collect::<Vec<_>>()
-        );
         if self.npos_beacon_signers.is_none() {
-            assert_eq!(
-                current.authorization.beacon,
-                BeaconEpochBindingV1::Bootstrap,
-                "an installed beacon requires its original private signing custody"
-            );
-            let id = iroha_crypto::Hash::new(b"native original BLS boundary fixture DKG").into();
-            let (session, signers) = prepared_session_and_signers_fixture_for_keys_v1(
-                GlobalThresholdBeaconDkgSessionV1 {
-                    version: GLOBAL_THRESHOLD_BEACON_VERSION_V1,
-                    network_id: self.network_id(),
-                    session_id: id,
-                    attempt_id: id,
-                    authority_generation: current.authorization.authority_generation,
-                    roster_hash: crate::beacon::global_threshold_beacon_roster_hash_v1(&roster),
-                    committee_size: 4,
-                    threshold: 2,
-                    start_height: current.authorization.first_height,
-                    commitments_end_height: current.authorization.first_height + 1,
-                    deliveries_end_height: current.authorization.first_height + 2,
-                    acceptances_end_height: current.authorization.first_height + 3,
-                },
-                &pairs,
-                &self.state().ivm_execution_budget(),
-            );
+            let session = self.prepare_fixture_session(&current);
+            let id = session.session_id;
             let mut record = RetainedFinalizedGlobalThresholdBeaconSessionV1 {
                 session,
                 activated_at_height: None,
@@ -1230,7 +1299,6 @@ impl CertifiedTestChain {
                     .global_beacon_active_session
                     .insert(crate::state::GLOBAL_THRESHOLD_BEACON_SINGLETON_KEY, id);
             });
-            self.npos_beacon_signers = Some(signers);
         }
         // Read authority from the current native World. Providers only supply the exact
         // original shares: signing and native pulse admission both verify this session.
