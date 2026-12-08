@@ -6611,8 +6611,19 @@ struct ScriptedChildV1 {
     running: std::cell::Cell<bool>,
     pid: std::cell::Cell<Option<u32>>,
     executable: std::cell::RefCell<Option<PathBuf>>,
-    pid_after_executable: std::cell::Cell<Option<Option<u32>>>,
+    pid_after_executable: std::cell::Cell<PidAfterExecutableV1>,
     checks: std::cell::Cell<usize>,
+}
+
+/// What a scripted child's PID becomes once its executable has been read.
+#[cfg(test)]
+#[derive(Default)]
+enum PidAfterExecutableV1 {
+    /// The PID stays as it is.
+    #[default]
+    Unchanged,
+    /// The PID becomes this value: `Some` for a replacement process, `None` for none.
+    Becomes(Option<u32>),
 }
 
 #[cfg(test)]
@@ -6643,7 +6654,10 @@ impl TrackedChildV1 for &ScriptedChildV1 {
             .borrow()
             .clone()
             .ok_or_else(|| eyre!("no process with PID {pid}"))?;
-        if let Some(next) = self.pid_after_executable.take() {
+        if let PidAfterExecutableV1::Becomes(next) = self
+            .pid_after_executable
+            .replace(PidAfterExecutableV1::Unchanged)
+        {
             self.pid.set(next);
         }
         Ok(executable)
@@ -6711,7 +6725,9 @@ fn health_is_accepted_only_from_the_tracked_child() {
         *child.executable.borrow_mut() = None;
     }
     fn replaced_during_verification(child: &ScriptedChildV1, _: &Path) {
-        child.pid_after_executable.set(Some(Some(4343)));
+        child
+            .pid_after_executable
+            .set(PidAfterExecutableV1::Becomes(Some(4343)));
     }
     fn other_image_loaded(child: &ScriptedChildV1, other_image: &Path) {
         *child.executable.borrow_mut() = Some(other_image.to_owned());
