@@ -1809,6 +1809,19 @@ impl CertifiedTestChain {
         result: Hash32,
         signers: Signers,
     ) -> Qc {
+        self.commit_qc_at_view(height, 0, block_hash, result, signers)
+    }
+
+    /// Sign the selected commit votes at their actual round view.
+    #[must_use]
+    pub fn commit_qc_at_view(
+        &self,
+        height: u64,
+        view: u64,
+        block_hash: Hash32,
+        result: Hash32,
+        signers: Signers,
+    ) -> Qc {
         let context = self.certificate_context(height);
         assert_eq!(context.committee.len(), 4, "four-seat component fixture");
         let epoch = super::schedule::core_epoch(&context).unwrap().id;
@@ -1829,7 +1842,7 @@ impl CertifiedTestChain {
                     instance: self.instance,
                     epoch,
                     height,
-                    view: 0,
+                    view,
                     block_hash,
                     result,
                     signer,
@@ -1866,7 +1879,7 @@ impl CertifiedTestChain {
                     instance: self.instance,
                     epoch,
                     height,
-                    view: 0,
+                    view,
                     block_hash,
                     result,
                     signers: signers_bitmap,
@@ -2073,8 +2086,9 @@ impl PendingTestExecution<'_> {
                 return Err("original pending certificate cannot be replaced".into());
             }
         } else {
-            let qc = self.chain.commit_qc(
+            let qc = self.chain.commit_qc_at_view(
                 self.block.header().height,
+                self.block.header().origin_view,
                 self.block_hash,
                 self.result,
                 signers,

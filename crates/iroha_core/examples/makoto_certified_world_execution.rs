@@ -6,6 +6,8 @@
 #[path = "makoto_world_support/application.rs"]
 mod application;
 mod makoto_world_support;
+#[path = "makoto_round_support/view_change.rs"]
+mod view_change;
 use iroha_core::{
     state::{World, WorldReadOnly},
     sumeragi::{
@@ -176,6 +178,10 @@ fn main() -> Result<()> {
     let output = env::args_os().nth(1).ok_or("expected output directory")?;
     let output = Path::new(&output);
     fs::create_dir_all(output)?;
+    if env::args().nth(2).as_deref() == Some("--epoch-window") {
+        return application::epoch_window(output);
+    }
+    let view_one = env::args().nth(2).as_deref() == Some("--view-change");
     let keys = [42u8, 43].map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519));
     let accounts = keys
         .each_ref()
@@ -220,9 +226,9 @@ fn main() -> Result<()> {
         ]],
         &[1],
         output,
-        false,
+        view_one,
     )?;
-    capture_successors(&mut chain, &keys, &id, output, false)
+    capture_successors(&mut chain, &keys, &id, output, view_one)
 }
 
 fn capture_successors(
@@ -595,6 +601,48 @@ fn fresh_proposal(
     fs::write(out.join("manifest.json"), norito::json::to_string(&meta)?)?;
     Ok((authorized, Signers::Selected(set_a)))
 }
+fn application_at_view_one(
+    chain: &CertifiedTestChain,
+    parent: &SignedBlock,
+    transactions: Vec<SignedTransaction>,
+) -> Result<SignedBlock> {
+    use iroha_core::tx::AcceptedTransaction;
+    use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+    use iroha_primitives::time::TimeSource;
+    let state = chain.state().world_view();
+    let slot = state.consensus_schedule().ready(2)?;
+    let cadence = Duration::from_millis(slot.params.block_time_ms);
+    let payment_time = transactions
+        .iter()
+        .map(|tx| tx.creation_time() + Duration::from_millis(1))
+        .fold(parent.header().creation_time() + cadence, Duration::max);
+    let (_, now) = TimeSource::new_mock(payment_time);
+    let policy = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519])?;
+    let txs = transactions
+        .into_iter()
+        .map(|tx| {
+            AcceptedTransaction::accept_with_time_source(
+                tx,
+                &chain.network_id(),
+                Duration::from_secs(1),
+                state.parameters().transaction(),
+                &policy,
+                &now,
+            )
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(payload::assemble(
+        chain.state(),
+        payload::Assembly {
+            parent,
+            view: 1,
+            cadence,
+            proposed_time: Duration::ZERO,
+        },
+        &txs,
+    )?)
+}
+
 fn capture_height(
     chain: &mut CertifiedTestChain,
     keys: &[KeyPair; 2],
@@ -721,9 +769,14 @@ fn capture_height(
         signed.verify_signature()?;
         transactions.push(signed);
     }
-    let proposal = chain.proposal(None, transactions);
+    let view_one = height == 2 && opening_round;
+    let proposal = if view_one {
+        application_at_view_one(chain, parent.block(), transactions)?
+    } else {
+        chain.proposal(None, transactions)
+    };
     fs::write(output.join("block.nrt"), payload::encode(&proposal)?)?;
-    {
+    if !view_one {
         for (name, features, reason) in [
             ("wrong-da-policy", false, "Some(DaProofPolicyMismatch)"),
             (
@@ -761,7 +814,7 @@ fn capture_height(
     if height >= 3 {
         application::parent_services(output, chain, &proposal)?;
     }
-    let fresh_result = if height == 2 {
+    let fresh_result = if height == 2 && !opening_round {
         let (mut fresh_chain, _, _) = configured_chain(&accounts)?;
         assert_eq!(fresh_chain.network_id(), chain.network_id());
         let base = fresh_chain.author_proposal(proposal.clone(), Default::default());
@@ -784,7 +837,28 @@ fn capture_height(
         None
     };
     let available = chain.author_proposal(proposal, Default::default());
-    let (available, signers) = if opening_round {
+    let (available, signers) = if view_one {
+        // The stock authoring shortcut sets an origin of zero. A view-one
+        // application must refuse under that original, and pass under its TC.
+        match chain.begin_available_proposal(available.clone()) {
+            Err(e) if e.contains("Ok(Some(Invalid))") => {
+                fs::write(output.join("wrong-core-origin.txt"), e)?
+            }
+            Err(e) => {
+                return Err(
+                    format!("wrong-origin control did not complete its native check: {e}").into(),
+                );
+            }
+            Ok(_) => {
+                return Err("stock executed an original with a different application view".into());
+            }
+        }
+        fs::write(
+            output.join("wrong-core-origin.nrt"),
+            norito::encode_canonical(available.header())?,
+        )?;
+        view_change::first(chain, &available, &output.join("fresh-proposal"))?
+    } else if opening_round {
         fresh_proposal(chain, &available, &output.join("fresh-proposal"))?
     } else {
         (available, Signers::Quorum)

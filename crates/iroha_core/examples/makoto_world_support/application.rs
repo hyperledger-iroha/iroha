@@ -106,35 +106,40 @@ pub(super) fn parent_services(
             .as_deref()
             .ok_or("missing parent QC")?,
     )?;
-    let mut other = chain.commit_qc(
+    let mut other = chain.commit_qc_at_view(
         original.height,
+        original.view,
         original.block_hash,
         original.result,
         Signers::LastThree,
     );
     if other.signers == original.signers {
-        other = chain.commit_qc(
+        other = chain.commit_qc_at_view(
             original.height,
+            original.view,
             original.block_hash,
             original.result,
             Signers::Quorum,
         );
     }
     assert_ne!(other.signers, original.signers);
-    let wrong = chain.commit_qc(
+    let wrong = chain.commit_qc_at_view(
         original.height,
+        original.view,
         original.block_hash,
         Hash32([0x83; 32]),
         Signers::Quorum,
     );
-    let foreign = chain.commit_qc(
+    let foreign = chain.commit_qc_at_view(
         original.height,
+        original.view,
         Hash32([0x61; 32]),
         original.result,
         Signers::Quorum,
     );
-    let small = chain.commit_qc(
+    let small = chain.commit_qc_at_view(
         original.height,
+        original.view,
         original.block_hash,
         original.result,
         Signers::BelowQuorum,
@@ -170,5 +175,39 @@ pub(super) fn parent_services(
             Err(err) => return Err(format!("stock rejected {name}: {err}").into()),
         }
     }
+    Ok(())
+}
+
+/// Observe a real committee transition. The dev fixture installs a proved DKG
+/// prestate at H8, then executes its certified H9 pulse and H10 election.
+pub(super) fn epoch_window(out: &Path) -> Result<()> {
+    use iroha_core::sumeragi::test_chain::CertifiedTestChain;
+    use iroha_data_model::sumeragi_finality::ScheduledSlot;
+    let mut chain = CertifiedTestChain::npos_boundary_fixture();
+    assert_eq!(chain.height(), 9);
+    chain.commit(Vec::new());
+    let mut rows = Vec::new();
+    for height in [8, 9, 10] {
+        let block = chain.committed(height);
+        let effect = &block.commitment().schedule;
+        let current = &effect.current;
+        let ordinary = |slot: &ScheduledSlot| matches!(slot, ScheduledSlot::Ready(next) if next.epoch == *current);
+        let canonical =
+            effect.boundary.is_none() && ordinary(&effect.next) && ordinary(&effect.after_next);
+        rows.push(norito::json!({"height":height,"last":(current.authorization.last_height),"ordinary":canonical,
+                                 "boundary":(effect.boundary.is_some()), "pending":(matches!(&effect.after_next, ScheduledSlot::PendingBoundary { .. }))}));
+        fs::write(
+            out.join(format!("schedule-{height}.nrt")),
+            norito::encode_canonical(effect)?,
+        )?;
+    }
+    fs::write(
+        out.join("genesis.wire"),
+        chain.genesis().canonical_wire()?.into_vec(),
+    )?;
+    fs::write(
+        out.join("epoch-window.json"),
+        norito::json::to_string(&rows)?,
+    )?;
     Ok(())
 }
