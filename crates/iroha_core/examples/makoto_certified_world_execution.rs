@@ -3,9 +3,13 @@
 //! executor, retain its ordered events and store the resulting executed Kura block.
 //!
 //! Run `cargo run -p iroha_core --features dev-tools,iroha-core-tests --example makoto_certified_world_execution -- OUTPUT_DIR`.
+#[path = "makoto_world_support/account_metadata.rs"]
+mod account_metadata;
 #[path = "makoto_world_support/application.rs"]
 mod application;
 mod makoto_world_support;
+#[path = "makoto_world_support/queue.rs"]
+mod queue;
 #[path = "makoto_round_support/view_change.rs"]
 mod view_change;
 use iroha_core::{
@@ -188,8 +192,18 @@ fn main() -> Result<()> {
         .each_ref()
         .map(|k| AccountId::new(k.public_key().clone()));
     let registration = env::args().nth(2).as_deref() == Some("--accounts");
-    let funded = if registration { 1_000_000 } else { 10_000 };
+    let metadata = env::args().nth(2).as_deref() == Some("--account-metadata");
+    let funded = if registration || metadata {
+        1_000_000
+    } else {
+        10_000
+    };
     let (mut chain, id, assets) = configured_chain(&accounts, funded)?;
+    match env::args().nth(2).as_deref() {
+        Some("--issue-queue-input") => return queue::issue(output, &chain, &keys[0], &id),
+        Some("--check-queue-application") => return queue::check(output, &mut chain),
+        _ => {}
+    }
     let initial = iroha_core::state::State::new_for_testing(
         World::new(),
         iroha_core::kura::Kura::blank_kura_for_testing(),
@@ -220,6 +234,9 @@ fn main() -> Result<()> {
         Hash::prehashed(signed_context.nexus_amx_context_hash)
     );
     fs::write(output.join("genesis-amx.bare"), &amx)?;
+    if metadata {
+        return account_metadata::cases(&mut chain, &keys, &id, output);
+    }
     if registration {
         return registration_cases(&mut chain, &keys, &id, output);
     }
@@ -1130,6 +1147,8 @@ fn capture_height(
                     iroha_data_model::ValidationFail::NotPermitted(reason),
                 ),
             )) if &**reason == "account registration cannot seed reserved native metadata" => 132,
+            Err(iri) if account_metadata::foreign(iri) => 133,
+            Err(iri) if account_metadata::native_key(iri) => 134,
             other => {
                 return Err(
                     format!("unexpected certified result at {height}/{index}: {other:?}").into(),
