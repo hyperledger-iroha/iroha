@@ -123,14 +123,9 @@ fn parameter_lag(output: &Path, source: &[ScheduledSlot], outcome: &ScheduleOutc
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let output = env::args_os().nth(1).ok_or("expected output directory")?;
-    let output = Path::new(&output);
-    fs::create_dir_all(output)?;
-    let keys = [42u8, 43].map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519));
-    let accounts = keys
-        .each_ref()
-        .map(|k| AccountId::new(k.public_key().clone()));
+fn configured_chain(
+    accounts: &[AccountId; 2],
+) -> Result<(CertifiedTestChain, AssetDefinitionId, [AssetId; 2])> {
     let mut cfg = TestChainConfig::new(World::new(), 1_000);
     cfg.clock_bootstrap_in_genesis = true;
     let mut nexus = iroha_config::parameters::actual::Nexus::default();
@@ -144,7 +139,7 @@ fn main() -> Result<()> {
         nexus.fees.clone().into_custom_parameter()?,
     ));
     cfg.nexus = Some(nexus);
-    for a in &accounts {
+    for a in accounts {
         cfg.genesis_instructions
             .push(Register::account(Account::new(a.clone())).into());
     }
@@ -171,7 +166,19 @@ fn main() -> Result<()> {
         )
         .into(),
     );
-    let mut chain = CertifiedTestChain::start(cfg).map_err(|e| format!("{e:?}"))?;
+    let chain = CertifiedTestChain::start(cfg).map_err(|e| format!("{e:?}"))?;
+    Ok((chain, id, assets))
+}
+
+fn main() -> Result<()> {
+    let output = env::args_os().nth(1).ok_or("expected output directory")?;
+    let output = Path::new(&output);
+    fs::create_dir_all(output)?;
+    let keys = [42u8, 43].map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519));
+    let accounts = keys
+        .each_ref()
+        .map(|k| AccountId::new(k.public_key().clone()));
+    let (mut chain, id, assets) = configured_chain(&accounts)?;
     let initial = iroha_core::state::State::new_for_testing(
         World::new(),
         iroha_core::kura::Kura::blank_kura_for_testing(),
@@ -651,17 +658,26 @@ fn capture_height(
             }
         }
     }
-    let available = chain.author_proposal(proposal, Default::default());
     let fresh_result = if height == 2 {
-        let genuine = fresh_proposal(chain, &available, &output.join("fresh-proposal"))?;
-        let pending = chain.begin_available_proposal(genuine)?;
+        let (mut fresh_chain, _, _) = configured_chain(&accounts)?;
+        assert_eq!(fresh_chain.network_id(), chain.network_id());
+        let base = fresh_chain.author_proposal(proposal.clone(), Default::default());
+        let genuine = fresh_proposal(&fresh_chain, &base, &output.join("fresh-proposal"))?;
+        let mut pending = fresh_chain.begin_available_proposal(genuine)?;
         let result = pending.result();
         fs::write(output.join("fresh-proposal/result.bin"), result.0)?;
-        drop(pending);
+        // The initial topology votes with seats 1, 2, and 3. Capture the stock
+        // Kura block after its real publisher commits that exact certificate.
+        let published = pending.publish(Signers::LastThree)?;
+        fs::write(
+            output.join("fresh-proposal/certified.wire"),
+            published.block().canonical_wire()?.into_vec(),
+        )?;
         Some(result)
     } else {
         None
     };
+    let available = chain.author_proposal(proposal, Default::default());
     let original_header = norito::encode_canonical(available.header())?;
     let original_availability = norito::encode_canonical(available.availability())?;
     fs::write(output.join("core-header.nrt"), &original_header)?;
