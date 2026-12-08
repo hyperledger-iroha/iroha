@@ -370,7 +370,7 @@ impl AccountProfileValidationFixture {
             .unpack(|_| {});
         let block = valid.as_ref();
         state_block
-            .verify_execution_output_seal(block)
+            .verified_execution_output(block)
             .expect("outputs retain their actual State execution owner");
         assert_eq!(
             block.execution_outputs().len(),

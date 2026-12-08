@@ -274,6 +274,11 @@ impl WitnessInspection<'_> {
     pub fn wire(&self) -> &iroha_data_model::block::consensus::ExecWitness {
         self.0.wire()
     }
+    /// Borrow the retained owner itself, for the production checks that take it.
+    /// An offered tamper stays visible through it: the owner hashes offered bytes afresh.
+    pub(crate) fn captured(&self) -> &crate::state::CapturedExecWitness {
+        self.0
+    }
     /// Reconstruct and alter an offered wire, retaining the funded original separately.
     /// This test injection never lends mutable original buffers or creates authority.
     pub fn offer_reconstructed_tamper(

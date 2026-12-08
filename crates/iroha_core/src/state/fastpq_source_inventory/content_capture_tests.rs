@@ -328,7 +328,7 @@ fn cached_public_mutation_is_refused_before_repeat_capture_and_each_first_getter
                     }));
                     assert!(refusal.is_err());
                     assert_eq!(cached_outputs(&block), [true; 3]);
-                    block.verify_execution_output_seal(&native_source).unwrap();
+                    block.verified_execution_output(&native_source).unwrap();
                     if first_operation == 0 {
                         block.capture_exec_witness().unwrap();
                     } else {
@@ -580,7 +580,7 @@ fn cached_prebuilt_batches_are_refused_before_recapture_and_every_first_getter()
                             .fastpq_batches
                             .is_empty()
                     );
-                    block.verify_execution_output_seal(&native_source).unwrap();
+                    block.verified_execution_output(&native_source).unwrap();
                     if first_operation == 0 {
                         block.capture_exec_witness().unwrap();
                     } else {
@@ -668,7 +668,7 @@ fn foreign_output_binding_cannot_replace_the_original_completed_capture() {
                 assert_eq!(block.sumeragi_lane_state_seal, prior_lane_seal);
                 assert_eq!(cached_outputs(&block), [true, with_transfer, true]);
                 block.capture_exec_witness().unwrap();
-                block.verify_execution_output_seal(&native_source).unwrap();
+                block.verified_execution_output(&native_source).unwrap();
                 assert!(block.verify_execution_output_publication().is_err());
                 drop(block);
                 assert_not_published(state);
@@ -779,9 +779,9 @@ fn actual_native_public_content_mutations_cannot_publish_without_recapture_or_ge
             assert!(
                 original
                     .state
-                    .verify_sumeragi_execution_witness(
+                    .verify_captured_execution_witness(
                         original.block.as_ref(),
-                        original.witness.wire()
+                        original.witness.captured()
                     )
                     .is_err()
             );
@@ -800,9 +800,9 @@ fn actual_native_prebuilt_batches_cannot_publish_without_recapture_or_getters() 
             assert!(
                 original
                     .state
-                    .verify_sumeragi_execution_witness(
+                    .verify_captured_execution_witness(
                         original.block.as_ref(),
-                        original.witness.wire()
+                        original.witness.captured()
                     )
                     .is_err()
             );

@@ -474,7 +474,7 @@ fn transfer_mint_transfer_keeps_one_accounted_entry_before_d7_relation_activatio
                 })
             })
             .unwrap();
-        block.verify_execution_output_seal(&source).unwrap();
+        block.verified_execution_output(&source).unwrap();
         let inventory = block.fastpq_source_inventory().unwrap().unwrap();
         assert_eq!(inventory.entries().len(), 1);
         assert_eq!(inventory.entries()[0].entry_hash, hash);

@@ -1458,12 +1458,6 @@ pub(super) const STATE_HASH_FUNCTIONS: &[StateHashFunction] = &[
         UseOwner::Other(Use::BlockContent, SEALED_BLOCK_WIRE),
     ),
     function(
-        "crates/iroha_core/src/state/output_seal.rs",
-        "verify_sumeragi_execution_witness",
-        1,
-        UseOwner::Other(Use::BlockContent, SEALED_BLOCK_WIRE),
-    ),
-    function(
         "crates/iroha_core/src/state/retail_contract_state_snapshot.rs",
         "capture_local_retail_contract_state_v1",
         1,

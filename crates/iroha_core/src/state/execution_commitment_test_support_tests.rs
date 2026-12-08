@@ -89,7 +89,7 @@ fn retained_execution_projection_matches_canonical_consensus_projection_without_
         staged.exec_witness.is_some(),
         "projection only borrows the actual witness"
     );
-    staged.verify_execution_output_seal(valid.as_ref()).unwrap();
+    staged.verified_execution_output(valid.as_ref()).unwrap();
     assert!(matches!(
         staged.execution_output_plan.as_ref(),
         Some(crate::state::output_capacity::ExecutionOutputPlanState::Sealed(_))
@@ -113,7 +113,7 @@ fn retained_execution_projection_requires_the_actual_cached_witness() {
         staged.execution_commitment_for_testing(&valid).unwrap_err(),
         "test projection requires a captured execution witness"
     );
-    staged.verify_execution_output_seal(valid.as_ref()).unwrap();
+    staged.verified_execution_output(valid.as_ref()).unwrap();
     // The consuming witness owner may extract the cache after sealing; ordinary
     // mutable field access cannot restore or replace completed execution state.
     assert_eq!(
