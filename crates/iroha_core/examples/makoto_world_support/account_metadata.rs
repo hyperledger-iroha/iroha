@@ -90,3 +90,40 @@ pub(super) fn cases(
     }
     Ok(())
 }
+
+pub(super) fn delegated(
+    chain: &mut CertifiedTestChain,
+    keys: &[KeyPair; 2],
+    id: &AssetDefinitionId,
+    root: &Path,
+) -> Result<()> {
+    let accounts = keys
+        .each_ref()
+        .map(|k| AccountId::new(k.public_key().clone()));
+    for (name, key, n) in [
+        ("delegated", "rank", 3u64),
+        ("delegated-replace", "rank", 5),
+    ] {
+        let out = root.join(name);
+        fs::create_dir_all(&out)?;
+        fs::copy(root.join("genesis-amx.bare"), out.join("genesis-amx.bare"))?;
+        values(chain, &accounts, &out, "before")?;
+        let write = SetKeyValue::account(
+            accounts[1].clone(),
+            key.parse()?,
+            iroha_primitives::json::Json::new(n),
+        );
+        capture_height(
+            chain,
+            keys,
+            id,
+            &[vec![write.into()]],
+            &[1],
+            &out,
+            Round::Fresh,
+            100_000,
+        )?;
+        values(chain, &accounts, &out, "after")?;
+    }
+    Ok(())
+}

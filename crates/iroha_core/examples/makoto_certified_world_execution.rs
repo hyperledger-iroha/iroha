@@ -135,6 +135,13 @@ fn configured_chain(
     accounts: &[AccountId; 2],
     payer: u32,
 ) -> Result<(CertifiedTestChain, AssetDefinitionId, [AssetId; 2])> {
+    chain_with_metadata_permission(accounts, payer, false)
+}
+fn chain_with_metadata_permission(
+    accounts: &[AccountId; 2],
+    payer: u32,
+    delegate: bool,
+) -> Result<(CertifiedTestChain, AssetDefinitionId, [AssetId; 2])> {
     let mut cfg = TestChainConfig::new(World::new(), 1_000);
     cfg.clock_bootstrap_in_genesis = true;
     let mut nexus = iroha_config::parameters::actual::Nexus::default();
@@ -175,6 +182,17 @@ fn configured_chain(
         )
         .into(),
     );
+    if delegate {
+        cfg.genesis_instructions.push(
+            Grant::account_permission(
+                iroha_executor_data_model::permission::account::CanModifyAccountMetadata {
+                    account: accounts[1].clone(),
+                },
+                accounts[0].clone(),
+            )
+            .into(),
+        );
+    }
     let chain = CertifiedTestChain::start(cfg).map_err(|e| format!("{e:?}"))?;
     Ok((chain, id, assets))
 }
@@ -193,12 +211,13 @@ fn main() -> Result<()> {
         .map(|k| AccountId::new(k.public_key().clone()));
     let registration = env::args().nth(2).as_deref() == Some("--accounts");
     let metadata = env::args().nth(2).as_deref() == Some("--account-metadata");
-    let funded = if registration || metadata {
+    let delegate = env::args().nth(2).as_deref() == Some("--metadata-grant");
+    let funded = if registration || metadata || delegate {
         1_000_000
     } else {
         10_000
     };
-    let (mut chain, id, assets) = configured_chain(&accounts, funded)?;
+    let (mut chain, id, assets) = chain_with_metadata_permission(&accounts, funded, delegate)?;
     match env::args().nth(2).as_deref() {
         Some("--issue-queue-input") => return queue::issue(output, &chain, &keys[0], &id),
         Some("--check-queue-application") => return queue::check(output, &mut chain),
@@ -234,6 +253,9 @@ fn main() -> Result<()> {
         Hash::prehashed(signed_context.nexus_amx_context_hash)
     );
     fs::write(output.join("genesis-amx.bare"), &amx)?;
+    if delegate {
+        return account_metadata::delegated(&mut chain, &keys, &id, output);
+    }
     if metadata {
         return account_metadata::cases(&mut chain, &keys, &id, output);
     }
