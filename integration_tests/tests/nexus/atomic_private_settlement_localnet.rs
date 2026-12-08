@@ -3984,7 +3984,7 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
                 &network,
                 &runtime,
                 shape,
-                SmokeInventoryReadinessV1::Immediate,
+                SmokeInventoryReadinessV1::FinalUntil(StatusDeadlineV1::inventory_from_now()?),
             )?;
             ensure!(
                 initial_inventory
@@ -4044,10 +4044,11 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
                     && runtime.block_on(peer.process_id()).is_none(),
                 "smoke restart target #{peer_index} did not stop"
             );
+            let restart_deadline = StatusDeadlineV1::restart_from_now()?;
             runtime
                 .block_on(async {
-                    tokio::time::timeout(
-                        FINALITY_TIMEOUT,
+                    tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(restart_deadline.at),
                         peer.start_checked(config_layers.iter(), None),
                     )
                     .await
@@ -4057,9 +4058,16 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
                 .block_on(peer.process_id())
                 .ok_or_else(|| eyre!("smoke restart target #{peer_index} did not recover"))?;
             ensure!(
-                before_pid != after_pid && peer.client().status().get().is_ok(),
+                before_pid != after_pid,
                 "smoke restart target #{peer_index} lacks a healthy replacement process"
             );
+            bounded_peer_status_v1(&runtime, peer, peer_index, restart_deadline).wrap_err_with(
+                || {
+                    format!(
+                        "smoke restart target #{peer_index} lacks a healthy replacement process"
+                    )
+                },
+            )?;
             ensure!(
                 wait_for_identical_receipt(&network, final_manifest.bundle_id)? == receipt,
                 "smoke restart target #{peer_index} changed the finalized receipt"
@@ -4124,7 +4132,7 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
             &network,
             &runtime,
             shape,
-            SmokeInventoryReadinessV1::Immediate,
+            SmokeInventoryReadinessV1::FinalUntil(StatusDeadlineV1::inventory_from_now()?),
         )?;
         ensure!(
             initial_inventory

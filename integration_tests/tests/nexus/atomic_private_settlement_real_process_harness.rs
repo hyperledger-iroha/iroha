@@ -5457,43 +5457,133 @@ fn controller_readiness_status_v1(
     let Some(deadline) = startup_deadline else {
         return status(None).map_err(eyre::Report::from);
     };
+    bounded_status_v1(peer_index, StatusDeadlineV1::startup(deadline), |cutoff| {
+        Ok(status(Some(cutoff)))
+    })
+}
+
+/// The absolute deadline of one bounded status read, and the words its errors use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StatusDeadlineV1 {
+    at: Instant,
+    step: &'static str,
+    name: &'static str,
+}
+
+impl StatusDeadlineV1 {
+    /// The network's original startup deadline: initial readiness, and the session and
+    /// leakage inventories taken during setup.
+    const fn startup(at: Instant) -> Self {
+        Self {
+            at,
+            step: "startup",
+            name: "original startup deadline",
+        }
+    }
+
+    /// A restart's deadline. Its replacement process's start and its health read share it.
+    const fn restart(at: Instant) -> Self {
+        Self {
+            at,
+            step: "restart",
+            name: "restart deadline",
+        }
+    }
+
+    /// A later inventory's deadline (after startup).
+    const fn inventory(at: Instant) -> Self {
+        Self {
+            at,
+            step: "inventory",
+            name: "inventory deadline",
+        }
+    }
+
+    /// `FINALITY_TIMEOUT` from now, taken immediately before the replacement process starts.
+    fn restart_from_now() -> Result<Self> {
+        Ok(Self::restart(finality_deadline_from_now()?))
+    }
+
+    /// `FINALITY_TIMEOUT` from now, taken when the inventory starts.
+    fn inventory_from_now() -> Result<Self> {
+        Ok(Self::inventory(finality_deadline_from_now()?))
+    }
+}
+
+/// The bound every other post-startup wait in these files uses (receipt, convergence,
+/// registration, restart start).
+fn finality_deadline_from_now() -> Result<Instant> {
+    Instant::now()
+        .checked_add(FINALITY_TIMEOUT)
+        .ok_or_else(|| eyre!("status deadline exceeds the monotonic clock range"))
+}
+
+/// The one bounded status rule, behind every status read that may wait. HTTP 503 with
+/// exactly one typed `status_state_busy` or `status_deadline_elapsed` reason is retried
+/// until `deadline.at` (`controller_readiness_waits_out_v1`); every other status error fails
+/// at once and keeps its cause; an answer observed at or after the deadline fails; and
+/// `status` receives the deadline itself as its request cutoff
+/// (`controller_readiness_request_until`). An outer error from `status` (an identity check
+/// around the request) is returned at once and never retried. Retries write nothing.
+fn bounded_status_v1(
+    peer_index: usize,
+    deadline: StatusDeadlineV1,
+    mut status: impl FnMut(Instant) -> Result<std::result::Result<(), iroha::Error>>,
+) -> Result<()> {
+    let StatusDeadlineV1 { at, step, name } = deadline;
     let mut last_error: Option<iroha::Error> = None;
     loop {
-        if Instant::now() >= deadline {
+        if Instant::now() >= at {
             let error = last_error.map_or_else(
-                || eyre!("no successful startup status observation"),
+                || eyre!("no successful {step} status observation"),
                 eyre::Report::from,
             );
-            return Err(error).wrap_err_with(|| {
-                format!("smoke peer {peer_index} exceeded the original startup deadline")
-            });
+            return Err(error)
+                .wrap_err_with(|| format!("smoke peer {peer_index} exceeded the {name}"));
         }
         // Every request carries the deadline itself, never a duration sampled before the
         // request starts.
-        match status(Some(deadline)) {
+        match status(at)? {
             Ok(()) => {
                 ensure!(
-                    Instant::now() < deadline,
-                    "smoke peer {peer_index} became ready after the original startup deadline"
+                    Instant::now() < at,
+                    "smoke peer {peer_index} became ready after the {name}"
                 );
                 return Ok(());
             }
             // Each request is cut off at the deadline, so an error observed at or after it
             // is the deadline's expiry.
-            Err(error) if Instant::now() >= deadline => last_error = Some(error),
+            Err(error) if Instant::now() >= at => last_error = Some(error),
             Err(error) if controller_readiness_waits_out_v1(&error) => {
                 last_error = Some(error);
-                thread::sleep(
-                    POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
-                );
+                thread::sleep(POLL_INTERVAL.min(at.saturating_duration_since(Instant::now())));
             }
             Err(error) => {
                 return Err(error).wrap_err_with(|| {
-                    format!("smoke peer {peer_index} startup status failed permanently")
+                    format!("smoke peer {peer_index} {step} status failed permanently")
                 });
             }
         }
     }
+}
+
+/// One validator's health with the bounded status rule: every request goes to that
+/// validator's own status endpoint and is cut off at `deadline.at`.
+fn bounded_peer_status_v1(
+    runtime: &tokio::runtime::Runtime,
+    peer: &NetworkPeer,
+    peer_index: usize,
+    deadline: StatusDeadlineV1,
+) -> Result<()> {
+    let client = peer.client();
+    bounded_status_v1(peer_index, deadline, |cutoff| {
+        Ok(runtime
+            .block_on(controller_readiness_request_until(
+                cutoff,
+                client.client().status().get(),
+            ))
+            .map(|_| ()))
+    })
 }
 
 /// One startup status request, cut off at the absolute `cutoff`. A request that would start
@@ -5520,9 +5610,10 @@ async fn controller_readiness_request_until<T>(
         }))
 }
 
-/// Startup readiness waits out only HTTP 503 with exactly one typed `status_state_busy` or
-/// `status_deadline_elapsed` reason. The client builds `StatusUnavailable` only for HTTP 503,
-/// with a reason only when exactly one recognized `x-iroha-reject-code` is present.
+/// Startup readiness, restart health and later inventory health (`bounded_status_v1`) wait
+/// out only HTTP 503 with exactly one typed `status_state_busy` or `status_deadline_elapsed`
+/// reason. The client builds `StatusUnavailable` only for HTTP 503, with a reason only when
+/// exactly one recognized `x-iroha-reject-code` is present.
 fn controller_readiness_waits_out_v1(error: &iroha::Error) -> bool {
     matches!(
         error,
@@ -6316,6 +6407,7 @@ fn collect_process_inventory(
     shape: TopologyShape,
     revision: &str,
     coordinator: &CoordinatorProcessV1,
+    health_deadline: StatusDeadlineV1,
 ) -> Result<Vec<RealProcessInventoryRowV1>> {
     let validator_sha =
         std::env::var(HARNESS_VALIDATOR_SHA_ENV).wrap_err("missing validator executable digest")?;
@@ -6345,6 +6437,13 @@ fn collect_process_inventory(
             peer.id()
         );
         let lane = index / VALIDATORS_PER_LANE;
+        // The PID and image above are read once and the row records them. Only the health
+        // request repeats, under the bounded status rule; any other error fails at once.
+        let health_observed = peer.is_running();
+        if health_observed {
+            bounded_peer_status_v1(runtime, peer, index, health_deadline)
+                .wrap_err("process inventory is incomplete or unhealthy")?;
+        }
         rows.push(RealProcessInventoryRowV1 {
             role: if lane == 0 {
                 "global_validator".to_owned()
@@ -6358,7 +6457,7 @@ fn collect_process_inventory(
             pid,
             executable_sha256: actual_sha,
             revision: revision.to_owned(),
-            health_observed: peer.is_running() && peer.client().status().get().is_ok(),
+            health_observed,
         });
     }
     ensure!(
@@ -6536,11 +6635,12 @@ fn smoke_evidence_binds_bytes_and_rejects_overwrite_or_path_escape() {
     assert!(write_smoke_evidence(temporary.path(), "unsafe.json", &value).is_err());
 }
 
-/// The final inventory remains a single health observation. Only initial
-/// startup may await readiness, within its already established startup budget.
+/// Initial startup awaits readiness within its already established startup budget, under
+/// its own policy (`smoke_inventory_transient_status_v1`). A later inventory reads health with
+/// the bounded status rule until its own deadline (`smoke_final_inventory_health_v1`).
 #[derive(Clone, Copy)]
 enum SmokeInventoryReadinessV1 {
-    Immediate,
+    FinalUntil(StatusDeadlineV1),
     StartupUntil(Instant),
 }
 
@@ -6589,42 +6689,35 @@ fn smoke_inventory_health_v1(
     // errors retain the SDK's typed result from the actual status request.
     mut probe: impl FnMut(Option<Duration>) -> Result<std::result::Result<(), iroha::Error>>,
 ) -> Result<()> {
+    let deadline = match readiness {
+        SmokeInventoryReadinessV1::FinalUntil(deadline) => {
+            return smoke_final_inventory_health_v1(peer_index, deadline, probe);
+        }
+        SmokeInventoryReadinessV1::StartupUntil(deadline) => deadline,
+    };
     let mut last_error: Option<iroha::Error> = None;
     loop {
-        let remaining = match readiness {
-            SmokeInventoryReadinessV1::Immediate => None,
-            SmokeInventoryReadinessV1::StartupUntil(deadline) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    let error = last_error.map_or_else(
-                        || eyre!("no successful startup status observation"),
-                        eyre::Report::from,
-                    );
-                    return Err(error).wrap_err_with(|| {
-                        format!("smoke peer {peer_index} exceeded the original startup deadline")
-                    });
-                }
-                Some(remaining)
-            }
-        };
-        let status = probe(remaining)
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let error = last_error.map_or_else(
+                || eyre!("no successful startup status observation"),
+                eyre::Report::from,
+            );
+            return Err(error).wrap_err_with(|| {
+                format!("smoke peer {peer_index} exceeded the original startup deadline")
+            });
+        }
+        let status = probe(Some(remaining))
             .wrap_err_with(|| format!("smoke peer {peer_index} inventory identity check failed"))?;
         match status {
             Ok(()) => {
-                if let SmokeInventoryReadinessV1::StartupUntil(deadline) = readiness {
-                    ensure!(
-                        Instant::now() < deadline,
-                        "smoke peer {peer_index} became ready after the original startup deadline"
-                    );
-                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "smoke peer {peer_index} became ready after the original startup deadline"
+                );
                 return Ok(());
             }
             Err(error) => {
-                let SmokeInventoryReadinessV1::StartupUntil(deadline) = readiness else {
-                    return Err(error).wrap_err_with(|| {
-                        format!("smoke peer {peer_index} final inventory health check failed")
-                    });
-                };
                 if !smoke_inventory_transient_status_v1(&error) {
                     return Err(error).wrap_err_with(|| {
                         format!("smoke peer {peer_index} startup status failed permanently")
@@ -6637,6 +6730,32 @@ fn smoke_inventory_health_v1(
             }
         }
     }
+}
+
+/// A later inventory's health: `probe` makes one status request, cut off at `deadline.at`
+/// by the caller, and is called again only after a waited-out refusal (`bounded_status_v1`).
+/// It receives no relative budget. An outer (identity) error is never retried and keeps its
+/// own context; a status error keeps the final inventory's.
+fn smoke_final_inventory_health_v1(
+    peer_index: usize,
+    deadline: StatusDeadlineV1,
+    mut probe: impl FnMut(Option<Duration>) -> Result<std::result::Result<(), iroha::Error>>,
+) -> Result<()> {
+    let mut identity_failed = false;
+    bounded_status_v1(peer_index, deadline, |_| {
+        probe(None)
+            .wrap_err_with(|| format!("smoke peer {peer_index} inventory identity check failed"))
+            .inspect_err(|_| identity_failed = true)
+    })
+    .map_err(|error| {
+        if identity_failed {
+            error
+        } else {
+            error.wrap_err(format!(
+                "smoke peer {peer_index} final inventory health check failed"
+            ))
+        }
+    })
 }
 
 #[test]
@@ -6994,34 +7113,51 @@ fn smoke_process_inventory(
             peer.id()
         );
         let client = peer.client();
-        smoke_inventory_health_v1(index, readiness, |_| {
-            let mut check_identity = || {
-                smoke_inventory_identity_v1(
-                    pid,
-                    &expected_sha,
-                    || runtime.block_on(peer.process_id()),
-                    |live_pid| images.sha256(&executable_for_pid(live_pid)?),
-                )
-            };
-            check_identity()?;
-            let status = match readiness {
-                SmokeInventoryReadinessV1::Immediate => client.status().get(),
-                SmokeInventoryReadinessV1::StartupUntil(deadline) => {
+        let mut check_identity = || {
+            smoke_inventory_identity_v1(
+                pid,
+                &expected_sha,
+                || runtime.block_on(peer.process_id()),
+                |live_pid| images.sha256(&executable_for_pid(live_pid)?),
+            )
+        };
+        match readiness {
+            SmokeInventoryReadinessV1::StartupUntil(deadline) => {
+                smoke_inventory_health_v1(index, readiness, |_| {
+                    check_identity()?;
                     // Recompute after image verification; the HTTP request may
                     // consume only the original startup budget that remains.
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    runtime.block_on(async {
+                    let status = runtime.block_on(async {
                         tokio::time::timeout(remaining, client.client().status().get())
                             .await
                             .unwrap_or(Err(iroha::Error::Timeout {
                                 operation: "diagnostic.status",
                             }))
-                    })
-                }
-            };
-            check_identity()?;
-            Ok(status.map(|_| ()))
-        })?;
+                    });
+                    check_identity()?;
+                    Ok(status.map(|_| ()))
+                })?;
+            }
+            SmokeInventoryReadinessV1::FinalUntil(deadline) => {
+                // Identity is compared once before and once after the health read, as around
+                // the former single read; only the status request repeats.
+                check_identity().wrap_err_with(|| {
+                    format!("smoke peer {index} inventory identity check failed")
+                })?;
+                smoke_inventory_health_v1(index, readiness, |_| {
+                    Ok(runtime
+                        .block_on(controller_readiness_request_until(
+                            deadline.at,
+                            client.client().status().get(),
+                        ))
+                        .map(|_| ()))
+                })?;
+                check_identity().wrap_err_with(|| {
+                    format!("smoke peer {index} inventory identity check failed")
+                })?;
+            }
+        }
         // Retain only a commitment to the complete ordered input layers: they
         // contain runtime private keys and must not enter a research artifact.
         let layers = network
@@ -10942,14 +11078,25 @@ fn restart_quorum_progress_peer(
     let config_layers = network
         .config_layers_for_peer(&stopped.peer)
         .collect::<Vec<_>>();
-    runtime.block_on(stopped.peer.start_checked(config_layers.iter(), None))?;
+    let restart_deadline = StatusDeadlineV1::restart_from_now()?;
+    runtime
+        .block_on(async {
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(restart_deadline.at),
+                stopped.peer.start_checked(config_layers.iter(), None),
+            )
+            .await
+        })
+        .wrap_err("quorum-progress restart timed out")??;
     let after_pid = runtime
         .block_on(stopped.peer.process_id())
         .ok_or_else(|| eyre!("quorum-progress restart has no live PID"))?;
     ensure!(
-        after_pid != stopped.before_pid && stopped.peer.client().status().get().is_ok(),
+        after_pid != stopped.before_pid,
         "quorum-progress restart did not produce a healthy new process"
     );
+    bounded_peer_status_v1(runtime, &stopped.peer, stopped.peer_index, restart_deadline)
+        .wrap_err("quorum-progress restart did not produce a healthy new process")?;
     let acknowledgement = FaultRestartAckV1 {
         format_version: 1,
         revision: stopped.revision,
@@ -10999,14 +11146,25 @@ fn restart_peer_with_evidence(
     );
     observer.checkpoint_active_phase(&[format!("command:{}", sha256_hex(&command_bytes))])?;
     observer.complete_phase()?;
-    runtime.block_on(peer.start_checked(config_layers.iter(), None))?;
+    let restart_deadline = StatusDeadlineV1::restart_from_now()?;
+    runtime
+        .block_on(async {
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(restart_deadline.at),
+                peer.start_checked(config_layers.iter(), None),
+            )
+            .await
+        })
+        .wrap_err("validator restart timed out")??;
     let after_pid = runtime
         .block_on(peer.process_id())
         .ok_or_else(|| eyre!("restarted target has no live PID"))?;
     ensure!(
-        after_pid != before_pid && peer.client().status().get().is_ok(),
+        after_pid != before_pid,
         "validator restart did not produce a healthy new process"
     );
+    bounded_peer_status_v1(runtime, &peer, peer_index, restart_deadline)
+        .wrap_err("validator restart did not produce a healthy new process")?;
     let acknowledgement = FaultRestartAckV1 {
         format_version: 1,
         revision,
@@ -11789,6 +11947,7 @@ fn run_fresh_route_fault_trial(
             TopologyShape::new(request.participants),
             &request.commit,
             coordinator,
+            StatusDeadlineV1::inventory_from_now()?,
         )?);
         (nonfinalized, receipt)
     } else {
@@ -12212,8 +12371,14 @@ fn run_real_process_fault_campaign(
             && signed_rs16_da_observations >= request.minimum_signed_rs16_da_observations,
         "fault campaign did not complete its fresh-bundle/RS16 matrix"
     );
-    let process_inventory =
-        collect_process_inventory(&network, &runtime, shape, &request.commit, &coordinator)?;
+    let process_inventory = collect_process_inventory(
+        &network,
+        &runtime,
+        shape,
+        &request.commit,
+        &coordinator,
+        StatusDeadlineV1::inventory_from_now()?,
+    )?;
     let payload = materialize_fault_campaign_payload(&request, trials, &normalization)?;
     Ok(RealProcessFaultResultV1 {
         version: 1,
@@ -13374,8 +13539,14 @@ fn run_real_process_leakage_campaign(
     write_leakage_port_manifest(&network, shape)?;
     verify_controller_readiness(&network, &runtime, Some(startup_deadline))?;
     let mut coordinator = CoordinatorProcessV1::start(&network.client())?;
-    let inventory =
-        collect_process_inventory(&network, &runtime, shape, &request.commit, &coordinator)?;
+    let inventory = collect_process_inventory(
+        &network,
+        &runtime,
+        shape,
+        &request.commit,
+        &coordinator,
+        StatusDeadlineV1::startup(startup_deadline),
+    )?;
     let sponsor = network.client();
     prepare_participant_assets(&network, shape)?;
     let activated_height = require_genesis_private_note_profile(&sponsor)?;

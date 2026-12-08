@@ -861,6 +861,7 @@ pub(super) struct RetainedBenchmarkNetwork {
     shape: TopologyShape,
     activated_height: u64,
     initial_inventory: Vec<RealProcessInventoryRowV1>,
+    startup_deadline: Instant,
 }
 
 #[cfg(unix)]
@@ -893,8 +894,14 @@ impl RetainedBenchmarkNetwork {
         let coordinator = CoordinatorProcessV1::start(&network.client())?;
         prepare_participant_assets(&network, shape)?;
         let activated_height = require_genesis_private_note_profile(&network.client())?;
-        let initial_inventory =
-            collect_process_inventory(&network, &runtime, shape, &request.commit, &coordinator)?;
+        let initial_inventory = collect_process_inventory(
+            &network,
+            &runtime,
+            shape,
+            &request.commit,
+            &coordinator,
+            StatusDeadlineV1::startup(startup_deadline),
+        )?;
         Ok(Self {
             network,
             runtime,
@@ -902,6 +909,7 @@ impl RetainedBenchmarkNetwork {
             shape,
             activated_height,
             initial_inventory,
+            startup_deadline,
         })
     }
 
@@ -913,13 +921,31 @@ impl RetainedBenchmarkNetwork {
         super::verify_signed_rs16_finality(&self.network, &self.runtime, height)
     }
 
+    /// A later inventory (before each attempt, in each attempt's setup before
+    /// measurement-ready, and after each accept): health with the bounded status rule until
+    /// `FINALITY_TIMEOUT` after the inventory starts.
     pub(super) fn inventory(&self, commit: &str) -> Result<Vec<RealProcessInventoryRowV1>> {
+        self.inventory_until(commit, StatusDeadlineV1::inventory_from_now()?)
+    }
+
+    /// The ready record's inventories are session setup and keep the original startup
+    /// deadline.
+    fn startup_inventory(&self, commit: &str) -> Result<Vec<RealProcessInventoryRowV1>> {
+        self.inventory_until(commit, StatusDeadlineV1::startup(self.startup_deadline))
+    }
+
+    fn inventory_until(
+        &self,
+        commit: &str,
+        health_deadline: StatusDeadlineV1,
+    ) -> Result<Vec<RealProcessInventoryRowV1>> {
         let current = collect_process_inventory(
             &self.network,
             &self.runtime,
             self.shape,
             commit,
             &self.coordinator,
+            health_deadline,
         )?;
         ensure!(
             canonical_harness_json_bytes(&current)?
@@ -1122,7 +1148,7 @@ impl RetainedBenchmarkNetwork {
         identity: &HarnessJsonValue,
         commit: &str,
     ) -> Result<HarnessJsonValue> {
-        let inventory = self.inventory(commit)?;
+        let inventory = self.startup_inventory(commit)?;
         let mut peers = Vec::new();
         for (index, peer) in self.network.all_peers().enumerate() {
             let process = &inventory[index + 1];
@@ -1170,7 +1196,7 @@ impl RetainedBenchmarkNetwork {
             self.shape,
             &inventory,
         )?;
-        self.inventory(commit)?;
+        self.startup_inventory(commit)?;
         Ok(document)
     }
 }
@@ -1740,7 +1766,7 @@ pub(super) fn run_from_environment() -> Result<()> {
         );
         row.insert(
             "process_inventory".to_owned(),
-            norito::json::to_value(&active.inventory(&session.commit)?)?,
+            norito::json::to_value(&active.startup_inventory(&session.commit)?)?,
         );
         row.insert("worker_pid".to_owned(), std::process::id().into());
         let ports = active.network_ports_document(&identity, &session.commit)?;
