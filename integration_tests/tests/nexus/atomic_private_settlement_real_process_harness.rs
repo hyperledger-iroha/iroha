@@ -5417,9 +5417,10 @@ fn leakage_operator_log_records(
 /// original startup deadline, this is a startup observation: HTTP 503 with exactly one
 /// typed `status_state_busy` or `status_deadline_elapsed` reason is retried until that
 /// deadline (`controller_readiness_waits_out_v1`), every other error fails at once, an
-/// answer observed at or after the deadline fails, and each status request may use only
-/// the startup budget that remains. Without a deadline the single status read is final.
-/// Every network path (smoke, retained session, fault, leakage) passes its startup deadline.
+/// answer observed at or after the deadline fails, and each status request is cut off at
+/// that deadline itself (`controller_readiness_request_until`). Without a deadline the single
+/// status read is final. Every network path (smoke, retained session, fault, leakage) passes
+/// its startup deadline.
 fn verify_controller_readiness(
     network: &Network,
     runtime: &tokio::runtime::Runtime,
@@ -5432,41 +5433,33 @@ fn verify_controller_readiness(
             peer.id()
         );
         let client = peer.client();
-        controller_readiness_status_v1(peer_index, startup_deadline, |remaining| {
-            match remaining {
-                None => client.status().get().map(|_| ()),
-                // As in the startup inventory, the request is bounded by the original
-                // startup budget that remains.
-                Some(remaining) => runtime
-                    .block_on(async {
-                        tokio::time::timeout(remaining, client.client().status().get())
-                            .await
-                            .unwrap_or(Err(iroha::Error::Timeout {
-                                operation: "diagnostic.status",
-                            }))
-                    })
-                    .map(|_| ()),
-            }
+        controller_readiness_status_v1(peer_index, startup_deadline, |cutoff| match cutoff {
+            None => client.status().get().map(|_| ()),
+            Some(cutoff) => runtime
+                .block_on(controller_readiness_request_until(
+                    cutoff,
+                    client.client().status().get(),
+                ))
+                .map(|_| ()),
         })?;
     }
     // Exact acknowledgements are required after each real route request by its scenario.
     Ok(())
 }
 
-/// `status` receives the startup budget that remains for its request, or `None` for
+/// `status` receives the original startup deadline as its request cutoff, or `None` for
 /// the final single read.
 fn controller_readiness_status_v1(
     peer_index: usize,
     startup_deadline: Option<Instant>,
-    mut status: impl FnMut(Option<Duration>) -> std::result::Result<(), iroha::Error>,
+    mut status: impl FnMut(Option<Instant>) -> std::result::Result<(), iroha::Error>,
 ) -> Result<()> {
     let Some(deadline) = startup_deadline else {
         return status(None).map_err(eyre::Report::from);
     };
     let mut last_error: Option<iroha::Error> = None;
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if Instant::now() >= deadline {
             let error = last_error.map_or_else(
                 || eyre!("no successful startup status observation"),
                 eyre::Report::from,
@@ -5475,7 +5468,9 @@ fn controller_readiness_status_v1(
                 format!("smoke peer {peer_index} exceeded the original startup deadline")
             });
         }
-        match status(Some(remaining)) {
+        // Every request carries the deadline itself, never a duration sampled before the
+        // request starts.
+        match status(Some(deadline)) {
             Ok(()) => {
                 ensure!(
                     Instant::now() < deadline,
@@ -5483,8 +5478,8 @@ fn controller_readiness_status_v1(
                 );
                 return Ok(());
             }
-            // Each request is bounded by the deadline, so an error observed at or after
-            // it is the deadline's expiry.
+            // Each request is cut off at the deadline, so an error observed at or after it
+            // is the deadline's expiry.
             Err(error) if Instant::now() >= deadline => last_error = Some(error),
             Err(error) if controller_readiness_waits_out_v1(&error) => {
                 last_error = Some(error);
@@ -5499,6 +5494,30 @@ fn controller_readiness_status_v1(
             }
         }
     }
+}
+
+/// One startup status request, cut off at the absolute `cutoff`. A request that would start
+/// at or after the cutoff is not sent. Otherwise the timer is the instant itself
+/// (`timeout_at`), not a duration sampled earlier, so time lost before the request starts
+/// never extends it. A request still pending at the cutoff becomes the local
+/// `diagnostic.status` timeout, which the caller reports as the deadline's expiry. How late a
+/// loaded scheduler observes the already armed timer is not bounded here (an accepted
+/// limit); the caller refuses any answer observed at or after the deadline.
+async fn controller_readiness_request_until<T>(
+    cutoff: Instant,
+    request: impl std::future::Future<Output = std::result::Result<T, iroha::Error>>,
+) -> std::result::Result<T, iroha::Error> {
+    let cutoff = tokio::time::Instant::from_std(cutoff);
+    if tokio::time::Instant::now() >= cutoff {
+        return Err(iroha::Error::Timeout {
+            operation: "diagnostic.status",
+        });
+    }
+    tokio::time::timeout_at(cutoff, request)
+        .await
+        .unwrap_or(Err(iroha::Error::Timeout {
+            operation: "diagnostic.status",
+        }))
 }
 
 /// Startup readiness waits out only HTTP 503 with exactly one typed `status_state_busy` or
