@@ -5581,22 +5581,19 @@ fn controller_readiness_retries_only_typed_transient_status_before_the_startup_d
         retry_after: None,
     };
     let budget = Duration::from_secs(5);
+    let deadline = Instant::now() + budget;
     let mut polls = 0;
-    let mut budgets = Vec::new();
-    controller_readiness_status_v1(4, Some(Instant::now() + budget), |remaining| {
-        budgets.push(remaining);
+    let mut cutoffs = Vec::new();
+    controller_readiness_status_v1(4, Some(deadline), |cutoff| {
+        cutoffs.push(cutoff);
         polls += 1;
         if polls == 1 { Err(busy()) } else { Ok(()) }
     })
     .unwrap();
     assert_eq!(polls, 2);
-    // Each request receives only the startup budget that remains.
-    assert!(
-        budgets
-            .iter()
-            .all(|remaining| remaining.is_some_and(|value| !value.is_zero() && value <= budget))
-    );
-    assert!(budgets[1] <= budgets[0]);
+    // Every request is cut off at the original startup deadline itself, never at a duration
+    // sampled before the request starts.
+    assert_eq!(cutoffs, [Some(deadline); 2]);
 
     let mut polls = 0;
     let error = controller_readiness_status_v1(4, Some(Instant::now() + budget), |_| {
@@ -5618,12 +5615,12 @@ fn controller_readiness_retries_only_typed_transient_status_before_the_startup_d
     .unwrap_err();
     assert!(format!("{error:?}").contains("exceeded the original startup deadline"));
 
-    // A request that overruns the remaining budget times out and cannot pass late.
+    // A request that runs to its cutoff times out and cannot pass late.
     let error = controller_readiness_status_v1(
         4,
         Some(Instant::now() + Duration::from_millis(300)),
-        |remaining| {
-            std::thread::sleep(remaining.unwrap());
+        |cutoff| {
+            std::thread::sleep(cutoff.unwrap().saturating_duration_since(Instant::now()));
             Err(iroha::Error::Timeout {
                 operation: "diagnostic.status",
             })
@@ -5634,8 +5631,8 @@ fn controller_readiness_retries_only_typed_transient_status_before_the_startup_d
 
     let mut polls = 0;
     assert!(
-        controller_readiness_status_v1(4, None, |remaining| {
-            assert_eq!(remaining, None);
+        controller_readiness_status_v1(4, None, |cutoff| {
+            assert_eq!(cutoff, None);
             polls += 1;
             Err(busy())
         })
@@ -5705,8 +5702,13 @@ fn controller_readiness_fails_at_the_startup_deadline_while_status_stays_busy() 
     let error = controller_readiness_status_v1(
         2,
         Some(Instant::now() + Duration::from_millis(200)),
-        |remaining| {
-            std::thread::sleep(remaining.expect("startup budget") + Duration::from_millis(50));
+        |cutoff| {
+            std::thread::sleep(
+                cutoff
+                    .expect("startup cutoff")
+                    .saturating_duration_since(Instant::now())
+                    + Duration::from_millis(50),
+            );
             Ok(())
         },
     )
@@ -5769,7 +5771,6 @@ fn controller_readiness_fails_at_once_on_every_other_error() {
     ];
     for (label, error) in &others {
         let mut polls = 0;
-        let started = Instant::now();
         let failure = controller_readiness_status_v1(
             2,
             Some(Instant::now() + Duration::from_secs(5)),
@@ -5779,16 +5780,84 @@ fn controller_readiness_fails_at_once_on_every_other_error() {
             },
         )
         .unwrap_err();
+        // One request and a permanent failure: a waited-out error would be polled again
+        // every 250 ms of the five-second budget and end as the deadline's expiry. No wall
+        // clock bound is asserted, so a scheduling pause cannot fail this falsely.
         assert_eq!(polls, 1, "{label} fails at once");
+        let failure = format!("{failure:?}");
         assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "{label} is not waited out"
+            failure.contains("smoke peer 2 startup status failed permanently"),
+            "{label}: {failure}"
         );
         assert!(
-            format!("{failure:?}").contains("smoke peer 2 startup status failed permanently"),
-            "{label}: {failure:?}"
+            !failure.contains("exceeded the original startup deadline"),
+            "{label} is not waited out: {failure}"
         );
     }
+}
+
+#[test]
+fn controller_readiness_request_stops_at_the_original_startup_cutoff() {
+    // On tokio's paused clock: the cutoff is fixed, then four seconds pass before the request
+    // starts (the time lost between taking the cutoff and arming the request timer). A
+    // relative ten-second timer sampled before that gap would fire at fourteen seconds; the
+    // pending request must stop at the cutoff itself. A request that would start at or after
+    // the cutoff is not sent. The paused clock cannot model how late a loaded scheduler
+    // observes an already armed timer; that delay is an accepted limit, and the caller
+    // refuses any answer observed at or after the deadline.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .expect("paused current-thread runtime");
+    runtime.block_on(async {
+        let cutoff = tokio::time::Instant::now() + Duration::from_secs(10);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let refused = controller_readiness_request_until(
+            cutoff.into_std(),
+            std::future::pending::<std::result::Result<(), iroha::Error>>(),
+        )
+        .await;
+        assert!(
+            matches!(
+                refused,
+                Err(iroha::Error::Timeout {
+                    operation: "diagnostic.status"
+                })
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(tokio::time::Instant::now(), cutoff);
+        // At the cutoff the request is not polled, so it is never sent.
+        let polled = std::cell::Cell::new(false);
+        let late = controller_readiness_request_until(
+            cutoff.into_std(),
+            std::future::poll_fn(|_| {
+                polled.set(true);
+                std::task::Poll::Ready(Ok::<(), iroha::Error>(()))
+            }),
+        )
+        .await;
+        assert!(
+            matches!(
+                late,
+                Err(iroha::Error::Timeout {
+                    operation: "diagnostic.status"
+                })
+            ),
+            "{late:?}"
+        );
+        assert!(!polled.get(), "a request at the cutoff was sent");
+        // An answer that arrives before the cutoff is returned when it arrives.
+        let cutoff = tokio::time::Instant::now() + Duration::from_secs(10);
+        let answered = controller_readiness_request_until(cutoff.into_std(), async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok::<u8, iroha::Error>(5)
+        })
+        .await;
+        assert!(matches!(answered, Ok(5)), "{answered:?}");
+        assert_eq!(tokio::time::Instant::now() + Duration::from_secs(7), cutoff);
+    });
 }
 
 #[cfg(unix)]
