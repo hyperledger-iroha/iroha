@@ -283,7 +283,37 @@ fn capture_successors(
         &[130, 1],
         &directory(4)?,
         opening_round,
-    )
+    )?;
+    if opening_round {
+        capture_height(
+            chain,
+            keys,
+            id,
+            &[vec![
+                Transfer::asset_quantity(
+                    AssetId::new(id.clone(), accounts[0].clone()),
+                    7u32,
+                    accounts[1].clone(),
+                )
+                .into(),
+            ]],
+            &[1],
+            &directory(5)?,
+            true,
+        )?;
+        capture_height(
+            chain,
+            keys,
+            id,
+            &[vec![
+                Log::new(iroha_data_model::Level::INFO, "settled again".into()).into(),
+            ]],
+            &[1],
+            &directory(6)?,
+            true,
+        )?;
+    }
+    Ok(())
 }
 
 /// Supplemental projections use the same original result-bearing block with independent
