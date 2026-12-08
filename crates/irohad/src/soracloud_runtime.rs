@@ -1848,8 +1848,8 @@ impl SoracloudIvmHost {
         let path = self
             .state_dir
             .join(root_name)
-            .join(sanitize_path_component(self.service_name().as_ref()))
-            .join(sanitize_path_component(self.service_version()))
+            .join(storage_path_component(self.service_name().as_ref()))
+            .join(storage_path_component(self.service_version()))
             .join(relative);
         match fs::read(path) {
             Ok(bytes) => Ok(Some(bytes)),
@@ -4269,12 +4269,12 @@ impl SoracloudRuntimeManager {
         view: &StateView<'_>,
     ) -> eyre::Result<()> {
         for (service_name, versions) in &snapshot.services {
-            let service_dir_name = sanitize_path_component(service_name);
+            let service_dir_name = storage_path_component(service_name);
             let service_root = self.services_root().join(service_dir_name);
             fs::create_dir_all(&service_root)
                 .wrap_err_with(|| format!("create {}", service_root.display()))?;
             for (service_version, plan) in versions {
-                let version_dir = service_root.join(sanitize_path_component(service_version));
+                let version_dir = service_root.join(storage_path_component(service_version));
                 fs::create_dir_all(&version_dir)
                     .wrap_err_with(|| format!("create {}", version_dir.display()))?;
                 write_json_atomic(&version_dir.join("runtime_plan.json"), plan)?;
@@ -4358,9 +4358,9 @@ impl SoracloudRuntimeManager {
             .map(|(service_name, versions)| {
                 let desired_versions = versions
                     .keys()
-                    .map(|version| sanitize_path_component(version))
+                    .map(|version| storage_path_component(version))
                     .collect();
-                (sanitize_path_component(service_name), desired_versions)
+                (storage_path_component(service_name), desired_versions)
             })
             .collect();
 
@@ -4378,9 +4378,9 @@ impl SoracloudRuntimeManager {
             .map(|(service_name, versions)| {
                 let desired_versions = versions
                     .keys()
-                    .map(|version| sanitize_path_component(version))
+                    .map(|version| storage_path_component(version))
                     .collect();
-                (sanitize_path_component(service_name), desired_versions)
+                (storage_path_component(service_name), desired_versions)
             })
             .collect();
 
@@ -9553,16 +9553,16 @@ fn build_runtime_snapshot(
                 .is_some_and(|state| state.active_service_version == service_version);
             let service_dir = state_dir
                 .join("services")
-                .join(sanitize_path_component(&service_name))
-                .join(sanitize_path_component(&service_version));
+                .join(storage_path_component(&service_name))
+                .join(storage_path_component(&service_version));
             let config_dir = service_dir.join("configs");
             let config_exports_dir = service_dir.join("config_exports");
             let effective_env_path = service_dir.join("effective_env.json");
             let secret_envelopes_dir = service_dir.join("secret_envelopes");
             let secret_payload_dir = state_dir
                 .join("secrets")
-                .join(sanitize_path_component(&service_name))
-                .join(sanitize_path_component(&service_version));
+                .join(storage_path_component(&service_name))
+                .join(storage_path_component(&service_version));
             let service_data_dir = build_native_service_data_dir(state_dir, &service_name);
             let bundle_cache_path =
                 artifacts_root.join(hash_cache_name(bundle.container.bundle_hash));
@@ -11133,7 +11133,7 @@ fn read_hosted_http_runtime_state(
 fn build_native_service_data_dir(state_dir: &Path, service_name: &str) -> PathBuf {
     state_dir
         .join("service_data")
-        .join(sanitize_path_component(service_name))
+        .join(storage_path_component(service_name))
 }
 
 fn write_hosted_http_runtime_state_document(
@@ -11378,7 +11378,7 @@ fn build_hosted_http_service_volume_dir(
 ) -> PathBuf {
     build_native_service_data_dir(state_dir, service_name)
         .join("revisions")
-        .join(sanitize_path_component(service_version))
+        .join(storage_path_component(service_version))
         .join("volumes")
         .join(if volume_kind.is_per_replica() {
             "per-replica"
@@ -13688,6 +13688,15 @@ fn manifest_is_committed(view: &StateView<'_>, state: &State, manifest_digest: &
     has_active_pin || state.find_da_commitment_by_manifest(&digest).is_some()
 }
 
+/// Lossy spelling used for log lines, cache keys and the directory families
+/// whose names are shared with other crates.
+///
+/// Distinct inputs can share one spelling (`a/b` and `a?b` both become `a_b`),
+/// so this does not give an identifier its own storage identity: use
+/// [`storage_path_component`] for that. `.` and `..` survive the character
+/// filter and would resolve to the root itself or its parent when joined, so
+/// they (and the empty string) are mapped to inert names as a backstop for the
+/// remaining callers.
 fn sanitize_path_component(raw: &str) -> String {
     let sanitized: String = raw
         .chars()
@@ -13696,14 +13705,36 @@ fn sanitize_path_component(raw: &str) -> String {
             _ => '_',
         })
         .collect();
-    // `.` and `..` survive the character filter but are not plain directory
-    // names: joined onto a root they resolve to the root itself or its parent.
-    // Service names and versions are only required to be non-empty, so map
-    // those (and the empty string) to inert names.
     match sanitized.as_str() {
         "" | "." | ".." => "_".repeat(sanitized.len().max(1)),
         _ => sanitized,
     }
+}
+
+/// Derives the on-disk identity of an authoritative identifier such as a
+/// service name or a revision.
+///
+/// The readable prefix is only a convenience for operators; the appended digest
+/// of the raw identifier is what keeps the component unique, so two accepted
+/// identifiers never share a directory and no identifier can spell `.` or `..`
+/// and resolve to its parent. The mapping is pure and hardware independent, so
+/// every peer derives the same path for the same authoritative state.
+fn storage_path_component(raw: &str) -> String {
+    const READABLE_PREFIX_CHARS: usize = 32;
+    let readable = sanitize_path_component(raw)
+        .chars()
+        .take(READABLE_PREFIX_CHARS)
+        .collect::<String>();
+    let readable = readable.trim_matches('.');
+    let readable = if readable.is_empty() {
+        "item"
+    } else {
+        readable
+    };
+    format!(
+        "sc-{readable}-{}",
+        hex::encode(Hash::new(raw.as_bytes()).as_ref())
+    )
 }
 
 fn build_effective_service_environment(
@@ -14049,6 +14080,22 @@ mod tests {
         compute_proposal_digest,
     };
     use sorafs_node::{NodeHandle, config::StorageConfig};
+
+    /// Materialized `<root>/<service>/<revision>` path, spelled the way the
+    /// runtime derives it.
+    fn service_revision_dir(root: &str, service_name: &str, service_version: &str) -> PathBuf {
+        PathBuf::from(root)
+            .join(storage_path_component(service_name))
+            .join(storage_path_component(service_version))
+    }
+
+    /// Materialized `service_data/<service>/revisions/<revision>` path.
+    fn service_data_revision_dir(service_name: &str, service_version: &str) -> PathBuf {
+        PathBuf::from("service_data")
+            .join(storage_path_component(service_name))
+            .join("revisions")
+            .join(storage_path_component(service_version))
+    }
 
     fn load_deployment_bundle_fixture() -> Result<SoraDeploymentBundleV1> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -14461,10 +14508,10 @@ mod tests {
         let service_dir = temp_dir
             .path()
             .join("services")
-            .join(sanitize_path_component(
+            .join(storage_path_component(
                 bundle.service.service_name.as_ref(),
             ))
-            .join(sanitize_path_component(&bundle.service.service_version));
+            .join(storage_path_component(&bundle.service.service_version));
         let replica_plan: SoracloudRuntimeServicePlan = read_json_optional(
             service_dir
                 .join("replicas/replica-0001/runtime_plan.json")
@@ -16349,27 +16396,27 @@ mod tests {
         assert!(
             temp_dir
                 .path()
-                .join("services/web_portal/2026.02.0/runtime_plan.json")
+                .join(service_revision_dir("services", "web_portal", "2026.02.0").join("runtime_plan.json"))
                 .exists()
         );
         assert!(
             temp_dir
                 .path()
-                .join("services/web_portal/2026.02.0/deployment_bundle.json")
+                .join(service_revision_dir("services", "web_portal", "2026.02.0").join("deployment_bundle.json"))
                 .exists()
         );
         assert_eq!(
             fs::read_to_string(
                 temp_dir
                     .path()
-                    .join("services/web_portal/2026.02.0/configs/ui/settings"),
+                    .join(service_revision_dir("services", "web_portal", "2026.02.0").join("configs/ui/settings")),
             )?,
             config_value.get().clone(),
         );
         let effective_env: BTreeMap<String, String> = read_json_optional(
             &temp_dir
                 .path()
-                .join("services/web_portal/2026.02.0/effective_env.json"),
+                .join(service_revision_dir("services", "web_portal", "2026.02.0").join("effective_env.json")),
         )?
         .expect("effective env should exist");
         assert_eq!(
@@ -16382,14 +16429,14 @@ mod tests {
             fs::read_to_string(
                 temp_dir
                     .path()
-                    .join("services/web_portal/2026.02.0/config_exports/runtime/ui_settings.json"),
+                    .join(service_revision_dir("services", "web_portal", "2026.02.0").join("config_exports/runtime/ui_settings.json")),
             )?,
             config_value.get().clone(),
         );
         let materialized_secret_entry: SoraServiceSecretEntryV1 = read_json_optional(
             &temp_dir
                 .path()
-                .join("services/web_portal/2026.02.0/secret_envelopes/db/password"),
+                .join(service_revision_dir("services", "web_portal", "2026.02.0").join("secret_envelopes/db/password")),
         )?
         .expect("materialized secret envelope should exist");
         assert_eq!(materialized_secret_entry.secret_name, "db/password");
@@ -16397,7 +16444,7 @@ mod tests {
             fs::read(
                 temp_dir
                     .path()
-                    .join("secrets/web_portal/2026.02.0/db/password"),
+                    .join(service_revision_dir("secrets", "web_portal", "2026.02.0").join("db/password")),
             )?,
             service_secret_ciphertext
         );
@@ -16496,13 +16543,13 @@ mod tests {
 
         let config_path = temp_dir
             .path()
-            .join("services/web_portal/2026.02.0/configs/runtime/feature_flag");
+            .join(service_revision_dir("services", "web_portal", "2026.02.0").join("configs/runtime/feature_flag"));
         let secret_envelope_path = temp_dir
             .path()
-            .join("services/web_portal/2026.02.0/secret_envelopes/db/password");
+            .join(service_revision_dir("services", "web_portal", "2026.02.0").join("secret_envelopes/db/password"));
         let secret_payload_path = temp_dir
             .path()
-            .join("secrets/web_portal/2026.02.0/db/password");
+            .join(service_revision_dir("secrets", "web_portal", "2026.02.0").join("db/password"));
         assert!(config_path.exists());
         assert!(secret_envelope_path.exists());
         assert!(secret_payload_path.exists());
@@ -19061,7 +19108,7 @@ mod tests {
         }
 
         let temp_dir = tempfile::tempdir()?;
-        let stale_dir = temp_dir.path().join("services/stale_service/stale_version");
+        let stale_dir = temp_dir.path().join(service_revision_dir("services", "stale_service", "stale_version"));
         fs::create_dir_all(&stale_dir)?;
         fs::write(stale_dir.join("runtime_plan.json"), "{}")?;
 
@@ -19089,7 +19136,13 @@ mod tests {
                 .any(|artifact| artifact.kind == SoraArtifactKindV1::Bundle
                     && !artifact.available_locally)
         );
-        assert!(!temp_dir.path().join("services/stale_service").exists());
+        assert!(
+            !temp_dir
+                .path()
+                .join("services")
+                .join(storage_path_component("stale_service"))
+                .exists()
+        );
         Ok(())
     }
 
@@ -19372,14 +19425,14 @@ mod tests {
         assert!(
             temp_dir
                 .path()
-                .join("services/web_portal/2026.02.0")
+                .join(service_revision_dir("services", "web_portal", "2026.02.0"))
                 .join(SORACLOUD_HOSTED_HTTP_RUNTIME_STATE_FILE_V1)
                 .exists()
         );
         assert!(
             temp_dir
                 .path()
-                .join("services/web_portal/2026.03.0")
+                .join(service_revision_dir("services", "web_portal", "2026.03.0"))
                 .join(SORACLOUD_HOSTED_HTTP_RUNTIME_STATE_FILE_V1)
                 .exists()
         );
@@ -19446,7 +19499,7 @@ mod tests {
         );
         manager.reconcile_once()?;
 
-        let service_dir = temp_dir.path().join("services/web_portal/2026.02.0");
+        let service_dir = temp_dir.path().join(service_revision_dir("services", "web_portal", "2026.02.0"));
         let summary = read_hosted_http_runtime_state(&service_dir)?;
         let snapshot = manager.snapshot.read().clone();
         let plan = snapshot
@@ -19465,9 +19518,10 @@ mod tests {
                 SoraServiceHealthStatusV1::Degraded
             );
             assert!(
-                plan.local_replicas[0]
-                    .materialization_dir
-                    .ends_with("services/web_portal/2026.02.0/replicas/replica-0001")
+                Path::new(&plan.local_replicas[0].materialization_dir).ends_with(
+                    service_revision_dir("services", "web_portal", "2026.02.0")
+                        .join("replicas/replica-0001")
+                )
             );
             assert_eq!(plan.local_replicas[1].replica_slot, 2);
             assert_eq!(
@@ -19475,9 +19529,10 @@ mod tests {
                 SoraServiceHealthStatusV1::Degraded
             );
             assert!(
-                plan.local_replicas[1]
-                    .materialization_dir
-                    .ends_with("services/web_portal/2026.02.0/replicas/replica-0002")
+                Path::new(&plan.local_replicas[1].materialization_dir).ends_with(
+                    service_revision_dir("services", "web_portal", "2026.02.0")
+                        .join("replicas/replica-0002")
+                )
             );
             assert_eq!(summary.replicas.len(), 2);
             assert_eq!(summary.health_status, SoraServiceHealthStatusV1::Degraded);
@@ -19538,19 +19593,28 @@ mod tests {
                 .iter()
                 .find(|volume| volume.kind == SoraLeaseVolumeKindV1::ServiceLeaseVolume)
                 .expect("replica two shared service volume");
-            assert!(replica_one_root.local_materialization_dir.ends_with(
-                "service_data/web_portal/revisions/2026.02.0/volumes/per-replica/replica-0001/root_disk"
-            ));
-            assert!(replica_two_root.local_materialization_dir.ends_with(
-                "service_data/web_portal/revisions/2026.02.0/volumes/per-replica/replica-0002/root_disk"
-            ));
+            assert!(
+                Path::new(&replica_one_root.local_materialization_dir).ends_with(
+                    service_data_revision_dir("web_portal", "2026.02.0")
+                        .join("volumes/per-replica/replica-0001/root_disk")
+                )
+            );
+            assert!(
+                Path::new(&replica_two_root.local_materialization_dir).ends_with(
+                    service_data_revision_dir("web_portal", "2026.02.0")
+                        .join("volumes/per-replica/replica-0002/root_disk")
+                )
+            );
             assert_eq!(
                 replica_one_shared.local_materialization_dir,
                 replica_two_shared.local_materialization_dir
             );
-            assert!(replica_one_shared.local_materialization_dir.ends_with(
-                "service_data/web_portal/revisions/2026.02.0/volumes/shared/index_state"
-            ));
+            assert!(
+                Path::new(&replica_one_shared.local_materialization_dir).ends_with(
+                    service_data_revision_dir("web_portal", "2026.02.0")
+                        .join("volumes/shared/index_state")
+                )
+            );
         } else {
             assert!(summary.is_none());
             assert!(plan.local_replica_slots.is_empty());
@@ -20443,33 +20507,33 @@ mod tests {
                         supports_private_secret_payload_reads: false,
                         materialization_dir: temp_dir
                             .path()
-                            .join("services/restored_service/2026.03.0")
+                            .join(service_revision_dir("services", "restored_service", "2026.03.0"))
                             .display()
                             .to_string(),
                         config_materialization_dir: temp_dir
                             .path()
-                            .join("services/restored_service/2026.03.0/configs")
+                            .join(service_revision_dir("services", "restored_service", "2026.03.0").join("configs"))
                             .display()
                             .to_string(),
                         effective_env: BTreeMap::new(),
                         effective_env_materialization_path: temp_dir
                             .path()
-                            .join("services/restored_service/2026.03.0/effective_env.json")
+                            .join(service_revision_dir("services", "restored_service", "2026.03.0").join("effective_env.json"))
                             .display()
                             .to_string(),
                         config_exports_materialization_dir: temp_dir
                             .path()
-                            .join("services/restored_service/2026.03.0/config_exports")
+                            .join(service_revision_dir("services", "restored_service", "2026.03.0").join("config_exports"))
                             .display()
                             .to_string(),
                         secret_envelopes_materialization_dir: temp_dir
                             .path()
-                            .join("services/restored_service/2026.03.0/secret_envelopes")
+                            .join(service_revision_dir("services", "restored_service", "2026.03.0").join("secret_envelopes"))
                             .display()
                             .to_string(),
                         secret_payload_materialization_dir: temp_dir
                             .path()
-                            .join("secrets/restored_service/2026.03.0")
+                            .join(service_revision_dir("secrets", "restored_service", "2026.03.0"))
                             .display()
                             .to_string(),
                         lease_volumes: Vec::new(),
@@ -20959,17 +21023,21 @@ mod tests {
         let temp_dir = tempfile::tempdir()?;
         let service_root = temp_dir
             .path()
-            .join("secrets")
-            .join(bundle.service.service_name.to_string())
-            .join(bundle.service.service_version.clone())
+            .join(service_revision_dir(
+                "secrets",
+                bundle.service.service_name.as_ref(),
+                &bundle.service.service_version,
+            ))
             .join("db");
         fs::create_dir_all(&service_root)?;
         fs::write(service_root.join("password"), b"super-secret")?;
         let credential_root = temp_dir
             .path()
-            .join("credentials")
-            .join(bundle.service.service_name.to_string())
-            .join(bundle.service.service_version.clone())
+            .join(service_revision_dir(
+                "credentials",
+                bundle.service.service_name.as_ref(),
+                &bundle.service.service_version,
+            ))
             .join("vault");
         fs::create_dir_all(&credential_root)?;
         fs::write(credential_root.join("token"), br#"{"token":"abc"}"#)?;
@@ -21023,7 +21091,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_path_component_rejects_dot_segments() {
+    fn sanitize_path_component_maps_dot_segments_for_its_remaining_callers() {
         assert_eq!(sanitize_path_component(""), "_");
         assert_eq!(sanitize_path_component("."), "_");
         assert_eq!(sanitize_path_component(".."), "__");
@@ -21033,14 +21101,72 @@ mod tests {
     }
 
     #[test]
+    fn storage_path_component_keeps_distinct_identifiers_apart() {
+        // The identifiers below are all accepted on-chain, and the lossy
+        // spelling collapses them onto shared directories.
+        let accepted = [
+            "web_portal",
+            "web.portal",
+            "web-portal",
+            "WEB_PORTAL",
+            "_",
+            "__",
+            "",
+            ".",
+            "..",
+            "...",
+            "2026.02.0",
+            "2026.03.0",
+        ];
+        let components = accepted
+            .iter()
+            .map(|raw| storage_path_component(raw))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            components.len(),
+            accepted.len(),
+            "every accepted identifier needs its own storage identity"
+        );
+        assert_eq!(
+            sanitize_path_component(".."),
+            sanitize_path_component("__"),
+            "the lossy spelling demonstrates the overlap being removed"
+        );
+
+        for raw in accepted {
+            let component = storage_path_component(raw);
+            // Deterministic, so every peer derives the same path from the same
+            // authoritative state.
+            assert_eq!(component, storage_path_component(raw));
+            assert_ne!(component, ".");
+            assert_ne!(component, "..");
+            assert!(component.len() <= 255);
+            assert!(
+                component
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            );
+            assert_eq!(Path::new(&component).components().count(), 1);
+        }
+    }
+
+    #[test]
     fn ivm_host_dot_dot_service_version_cannot_read_other_service_secrets() -> Result<()> {
         let mut bundle = load_deployment_bundle_fixture()?;
         bundle.container.capabilities.network = SoraNetworkPolicyV1::Allowlist(Vec::new());
         bundle.service.service_version = "..".to_string();
         let temp_dir = tempfile::tempdir()?;
         let secrets_root = temp_dir.path().join("secrets");
-        fs::create_dir_all(secrets_root.join(bundle.service.service_name.to_string()))?;
-        let victim_root = secrets_root.join("victim_service").join("1.0.0").join("db");
+        fs::create_dir_all(
+            secrets_root.join(storage_path_component(
+                bundle.service.service_name.as_ref(),
+            )),
+        )?;
+        // Materialized exactly where the runtime writes the victim's secret.
+        let victim_root = secrets_root
+            .join(storage_path_component("victim_service"))
+            .join(storage_path_component("1.0.0"))
+            .join("db");
         fs::create_dir_all(&victim_root)?;
         fs::write(victim_root.join("password"), b"victim-secret")?;
 
@@ -21059,6 +21185,16 @@ mod tests {
             private_host.read_material("secrets", "victim_service/1.0.0/db/password")?,
             None
         );
+        // The `..` revision owns a directory under the secrets root instead of
+        // resolving to the root itself.
+        assert!(
+            secrets_root
+                .join(storage_path_component(
+                    bundle.service.service_name.as_ref()
+                ))
+                .join(storage_path_component(".."))
+                .starts_with(&secrets_root)
+        );
         Ok(())
     }
 
@@ -21069,9 +21205,11 @@ mod tests {
         let temp_dir = tempfile::tempdir()?;
         let service_root = temp_dir
             .path()
-            .join("secrets")
-            .join(bundle.service.service_name.to_string())
-            .join(bundle.service.service_version.clone())
+            .join(service_revision_dir(
+                "secrets",
+                bundle.service.service_name.as_ref(),
+                &bundle.service.service_version,
+            ))
             .join("db");
         fs::create_dir_all(&service_root)?;
         fs::write(service_root.join("password"), b"filesystem-secret")?;
@@ -21953,10 +22091,10 @@ exec python3 /tmp/inrou-health.py
         let service_dir = temp_dir
             .path()
             .join("services")
-            .join(sanitize_path_component(
+            .join(storage_path_component(
                 bundle.service.service_name.as_ref(),
             ))
-            .join(sanitize_path_component(&bundle.service.service_version));
+            .join(storage_path_component(&bundle.service.service_version));
         let runtime_state = wait_for_hosted_http_runtime_state_to_be_healthy(
             &manager,
             &service_dir,
@@ -21976,13 +22114,13 @@ exec python3 /tmp/inrou-health.py
         assert!(
             temp_dir
                 .path()
-                .join("service_data/web_portal/revisions/2026.02.0/volumes/per-replica/replica-0001/root_disk/rootfs.ext4")
+                .join(service_data_revision_dir("web_portal", "2026.02.0").join("volumes/per-replica/replica-0001/root_disk/rootfs.ext4"))
                 .exists()
         );
         assert!(
             temp_dir
                 .path()
-                .join("service_data/web_portal/revisions/2026.02.0/volumes/shared/index_state/lease.raw")
+                .join(service_data_revision_dir("web_portal", "2026.02.0").join("volumes/shared/index_state/lease.raw"))
                 .exists()
         );
         probe_hosted_http_health(
@@ -22111,10 +22249,10 @@ exec python3 /tmp/inrou-health.py
         let service_dir = temp_dir
             .path()
             .join("services")
-            .join(sanitize_path_component(
+            .join(storage_path_component(
                 bundle.service.service_name.as_ref(),
             ))
-            .join(sanitize_path_component(&bundle.service.service_version));
+            .join(storage_path_component(&bundle.service.service_version));
         let runtime_state =
             read_hosted_http_runtime_state(&service_dir)?.expect("hosted runtime state");
         let replica = runtime_state
@@ -22136,13 +22274,13 @@ exec python3 /tmp/inrou-health.py
         assert!(
             temp_dir
                 .path()
-                .join("service_data/web_portal/revisions/2026.02.0/volumes/per-replica/replica-0001/root_disk/rootfs.ext4")
+                .join(service_data_revision_dir("web_portal", "2026.02.0").join("volumes/per-replica/replica-0001/root_disk/rootfs.ext4"))
                 .exists()
         );
         assert!(
             temp_dir
                 .path()
-                .join("service_data/web_portal/revisions/2026.02.0/volumes/shared/index_state/boot-marker")
+                .join(service_data_revision_dir("web_portal", "2026.02.0").join("volumes/shared/index_state/boot-marker"))
                 .exists()
         );
         probe_hosted_http_health(
@@ -22284,10 +22422,10 @@ exec python3 /tmp/inrou-shared-volume.py
         let service_dir = temp_dir
             .path()
             .join("services")
-            .join(sanitize_path_component(
+            .join(storage_path_component(
                 bundle.service.service_name.as_ref(),
             ))
-            .join(sanitize_path_component(&bundle.service.service_version));
+            .join(storage_path_component(&bundle.service.service_version));
         let runtime_state =
             read_hosted_http_runtime_state(&service_dir)?.expect("hosted runtime state");
         assert_eq!(runtime_state.replicas.len(), 2);
@@ -22322,7 +22460,7 @@ exec python3 /tmp/inrou-shared-volume.py
             fs::read_to_string(
                 temp_dir
                     .path()
-                    .join("service_data/web_portal/revisions/2026.02.0/volumes/shared/index_state/replica-1.txt")
+                    .join(service_data_revision_dir("web_portal", "2026.02.0").join("volumes/shared/index_state/replica-1.txt"))
             )?,
             "1\n"
         );
@@ -22330,20 +22468,20 @@ exec python3 /tmp/inrou-shared-volume.py
             fs::read_to_string(
                 temp_dir
                     .path()
-                    .join("service_data/web_portal/revisions/2026.02.0/volumes/shared/index_state/replica-2.txt")
+                    .join(service_data_revision_dir("web_portal", "2026.02.0").join("volumes/shared/index_state/replica-2.txt"))
             )?,
             "2\n"
         );
         assert!(
             temp_dir
                 .path()
-                .join("service_data/web_portal/revisions/2026.02.0/volumes/per-replica/replica-0001/root_disk/rootfs.ext4")
+                .join(service_data_revision_dir("web_portal", "2026.02.0").join("volumes/per-replica/replica-0001/root_disk/rootfs.ext4"))
                 .exists()
         );
         assert!(
             temp_dir
                 .path()
-                .join("service_data/web_portal/revisions/2026.02.0/volumes/per-replica/replica-0002/root_disk/rootfs.ext4")
+                .join(service_data_revision_dir("web_portal", "2026.02.0").join("volumes/per-replica/replica-0002/root_disk/rootfs.ext4"))
                 .exists()
         );
         Ok(())
