@@ -5414,12 +5414,12 @@ fn leakage_operator_log_records(
 }
 
 /// Every peer must run its live route controller and answer status. With the network's
-/// original startup deadline, this is a startup observation: as for the startup inventory
-/// (`smoke_inventory_health_v1`), a typed transient status refusal such as
-/// `status_state_busy` while State is being published is retried until that deadline, and
-/// any other error fails at once, and each status request may use only the startup
-/// budget that remains. Without a deadline the single status read is final. Every network
-/// path (smoke, retained session, fault, leakage) passes its startup deadline.
+/// original startup deadline, this is a startup observation: HTTP 503 with exactly one
+/// typed `status_state_busy` or `status_deadline_elapsed` reason is retried until that
+/// deadline (`controller_readiness_waits_out_v1`), every other error fails at once, an
+/// answer observed at or after the deadline fails, and each status request may use only
+/// the startup budget that remains. Without a deadline the single status read is final.
+/// Every network path (smoke, retained session, fault, leakage) passes its startup deadline.
 fn verify_controller_readiness(
     network: &Network,
     runtime: &tokio::runtime::Runtime,
@@ -5463,14 +5463,56 @@ fn controller_readiness_status_v1(
     let Some(deadline) = startup_deadline else {
         return status(None).map_err(eyre::Report::from);
     };
-    smoke_inventory_health_v1(
-        peer_index,
-        SmokeInventoryReadinessV1::StartupUntil(deadline),
-        |remaining| {
-            let remaining =
-                remaining.ok_or_else(|| eyre!("startup readiness lacks its remaining budget"))?;
-            Ok(status(Some(remaining)))
-        },
+    let mut last_error: Option<iroha::Error> = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let error = last_error.map_or_else(
+                || eyre!("no successful startup status observation"),
+                eyre::Report::from,
+            );
+            return Err(error).wrap_err_with(|| {
+                format!("smoke peer {peer_index} exceeded the original startup deadline")
+            });
+        }
+        match status(Some(remaining)) {
+            Ok(()) => {
+                ensure!(
+                    Instant::now() < deadline,
+                    "smoke peer {peer_index} became ready after the original startup deadline"
+                );
+                return Ok(());
+            }
+            // Each request is bounded by the deadline, so an error observed at or after
+            // it is the deadline's expiry.
+            Err(error) if Instant::now() >= deadline => last_error = Some(error),
+            Err(error) if controller_readiness_waits_out_v1(&error) => {
+                last_error = Some(error);
+                thread::sleep(
+                    POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Err(error) => {
+                return Err(error).wrap_err_with(|| {
+                    format!("smoke peer {peer_index} startup status failed permanently")
+                });
+            }
+        }
+    }
+}
+
+/// Startup readiness waits out only HTTP 503 with exactly one typed `status_state_busy` or
+/// `status_deadline_elapsed` reason. The client builds `StatusUnavailable` only for HTTP 503,
+/// with a reason only when exactly one recognized `x-iroha-reject-code` is present.
+fn controller_readiness_waits_out_v1(error: &iroha::Error) -> bool {
+    matches!(
+        error,
+        iroha::Error::StatusUnavailable {
+            reason: Some(
+                iroha::StatusFailureReason::StateBusy | iroha::StatusFailureReason::DeadlineElapsed
+            ),
+            ..
+        }
     )
 }
 
