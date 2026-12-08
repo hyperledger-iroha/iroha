@@ -10,6 +10,8 @@ mod application;
 mod makoto_world_support;
 #[path = "makoto_world_support/queue.rs"]
 mod queue;
+#[path = "makoto_world_support/separate_assets.rs"]
+mod separate_assets;
 #[path = "makoto_round_support/view_change.rs"]
 mod view_change;
 use iroha_core::{
@@ -142,6 +144,15 @@ fn chain_with_metadata_permission(
     payer: u32,
     delegate: bool,
 ) -> Result<(CertifiedTestChain, AssetDefinitionId, [AssetId; 2])> {
+    configuration(accounts, payer, delegate, None)
+}
+
+fn configuration(
+    accounts: &[AccountId; 2],
+    payer: u32,
+    delegate: bool,
+    business: Option<&AssetDefinitionId>,
+) -> Result<(CertifiedTestChain, AssetDefinitionId, [AssetId; 2])> {
     let mut cfg = TestChainConfig::new(World::new(), 1_000);
     cfg.clock_bootstrap_in_genesis = true;
     let mut nexus = iroha_config::parameters::actual::Nexus::default();
@@ -193,6 +204,9 @@ fn chain_with_metadata_permission(
             .into(),
         );
     }
+    if let Some(business) = business {
+        separate_assets::genesis(&mut cfg, business, accounts);
+    }
     let chain = CertifiedTestChain::start(cfg).map_err(|e| format!("{e:?}"))?;
     Ok((chain, id, assets))
 }
@@ -217,7 +231,12 @@ fn main() -> Result<()> {
     } else {
         10_000
     };
-    let (mut chain, id, assets) = chain_with_metadata_permission(&accounts, funded, delegate)?;
+    let business = if env::args().nth(2).as_deref() == Some("--separate-assets") {
+        Some(separate_assets::business()?)
+    } else {
+        None
+    };
+    let (mut chain, id, assets) = configuration(&accounts, funded, delegate, business.as_ref())?;
     match env::args().nth(2).as_deref() {
         Some("--issue-queue-input") => return queue::issue(output, &chain, &keys[0], &id),
         Some("--check-queue-application") => return queue::check(output, &mut chain),
@@ -253,6 +272,9 @@ fn main() -> Result<()> {
         Hash::prehashed(signed_context.nexus_amx_context_hash)
     );
     fs::write(output.join("genesis-amx.bare"), &amx)?;
+    if let Some(business) = business {
+        return separate_assets::cases(&mut chain, &keys, &business, &id, output);
+    }
     if delegate {
         return account_metadata::delegated(&mut chain, &keys, &id, output);
     }
@@ -774,6 +796,30 @@ fn capture_height(
     round: Round,
     fee_cap: u32,
 ) -> Result<()> {
+    capture_assets(
+        chain,
+        keys,
+        id,
+        id,
+        instructions,
+        expected_codes,
+        output,
+        round,
+        fee_cap,
+    )
+}
+
+fn capture_assets(
+    chain: &mut CertifiedTestChain,
+    keys: &[KeyPair; 2],
+    id: &AssetDefinitionId,
+    fee_id: &AssetDefinitionId,
+    instructions: &[Vec<InstructionBox>],
+    expected_codes: &[u8],
+    output: &Path,
+    round: Round,
+    fee_cap: u32,
+) -> Result<()> {
     fs::create_dir_all(output)?;
     let state = chain.state().clone();
     let parent = chain.committed(chain.height());
@@ -804,6 +850,16 @@ fn capture_height(
         output.join("asset-incarnation.bare"),
         norito::codec::encode_adaptive(inc),
     )?;
+    if fee_id != id {
+        let fee_inc = view
+            .axt_asset_incarnations()
+            .get(fee_id)
+            .ok_or("missing fee asset incarnation")?;
+        fs::write(
+            output.join("fee-asset-incarnation.bare"),
+            norito::codec::encode_adaptive(fee_inc),
+        )?;
+    }
     let nexus = state.nexus_snapshot();
     fs::write(
         output.join("lane-catalog.bare"),
@@ -837,15 +893,29 @@ fn capture_height(
         application::controls(output, &opening, params)?;
     }
     let policy = RootFeePolicy::from_parameters(params)?.ok_or("missing governed fee policy")?;
-    assert_eq!(&policy.fee_asset_id, id);
+    assert_eq!(&policy.fee_asset_id, fee_id);
     fs::write(
         output.join("parameters.bare"),
         norito::codec::encode_adaptive(params),
     )?;
     let def = view.asset_definition(&id)?;
-    for name in ["definition.bare", "fee-definition.bare"] {
-        fs::write(output.join(name), norito::codec::encode_adaptive(&def))?;
-    }
+    let fee_def = view.asset_definition(fee_id)?;
+    fs::write(
+        output.join("definition.bare"),
+        norito::codec::encode_adaptive(&def),
+    )?;
+    fs::write(
+        output.join("fee-definition.bare"),
+        norito::codec::encode_adaptive(&fee_def),
+    )?;
+    let fee_holdings: Vec<_> = accounts
+        .iter()
+        .map(|owner| {
+            view.assets()
+                .get(&AssetId::new(fee_id.clone(), owner.clone()))
+                .map(|v| v.0.to_string())
+        })
+        .collect();
     let ks: Vec<_> = view
         .smart_contract_state()
         .iter()
@@ -867,7 +937,7 @@ fn capture_height(
     fs::write(output.join("opening.json"), norito::json::to_string(&json)?)?;
     fs::write(
         output.join("fee-holdings.json"),
-        norito::json::to_string(&holdings)?,
+        norito::json::to_string(&fee_holdings)?,
     )?;
     let created = parent.block().header().creation_time() + Duration::from_millis(1);
     let mut transactions = Vec::new();
@@ -878,7 +948,7 @@ fn capture_height(
             FeePaymentIntent::authority(
                 vec![FeeChargeLimit {
                     kind: FeeChargeKind::Nexus,
-                    asset_definition_id: id.clone(),
+                    asset_definition_id: fee_id.clone(),
                     max_amount: fee_cap.into(),
                 }],
                 None,
@@ -1169,6 +1239,15 @@ fn capture_height(
                     iroha_data_model::ValidationFail::NotPermitted(reason),
                 ),
             )) if &**reason == "account registration cannot seed reserved native metadata" => 132,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::Math(
+                            iroha_data_model::isi::error::MathError::NotEnoughQuantity,
+                        ),
+                    ),
+                ),
+            )) => 0,
             Err(iri) if account_metadata::foreign(iri) => 133,
             Err(iri) if account_metadata::native_key(iri) => 134,
             other => {
