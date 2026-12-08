@@ -451,9 +451,14 @@ const _: () = assert!(
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_fixtures::aps_sidecar_material_fixture_v1 as sidecar_fixture;
+    use super::super::test_fixtures::{
+        aps_sidecar_material_fixture_v1 as sidecar_fixture, authorize_output_view_keys,
+        authorize_payer_inputs,
+    };
     use super::*;
-    use iroha_crypto::{Algorithm, HybridKeyPair, KeyPair};
+    use iroha_crypto::{
+        Algorithm, HybridKeyPair, KeyPair, ML_DSA_65_PUBLIC_KEY_BYTES, ML_DSA_65_SIGNATURE_BYTES,
+    };
     use iroha_data_model::nexus::private_settlement_capsule_canonical_upper_bound_v1;
     use iroha_data_model::nexus::{
         PrivateSettlementAuditPolicyBodyV1, PrivateSettlementAuditorV1,
@@ -743,6 +748,148 @@ mod tests {
             error.to_string(),
             "private-settlement audit plaintext does not fit the selected padding class"
         );
+    }
+
+    /// New signing keys default to ML-DSA-65. A leg whose payer, recipient and sponsor are
+    /// ML-DSA-65 accounts carries eleven public keys and four signatures in its canonical
+    /// private plaintext: the three account identifiers, the payer authorization's account and
+    /// signer, and each view-key authorization's account and signer. That plaintext fits none of
+    /// the 4, 16 and 64 KiB classes: sealing refuses each with the typed size error, which names
+    /// neither the class nor the size. Only the 256 KiB class seals it, and every governed
+    /// auditor opens the same bytes. The same leg with the fixture's Ed25519 accounts needs the
+    /// 16 KiB class.
+    #[test]
+    fn ml_dsa_accounts_fit_only_the_256_kib_capsule_class() {
+        use PrivateSettlementCapsulePaddingV1::{KiB4, KiB16, KiB64, KiB256};
+        let classes = [KiB4, KiB16, KiB64, KiB256];
+        let smallest_class = |length: usize| {
+            classes
+                .into_iter()
+                .find(|padding| length <= maximum_plaintext_bytes(*padding))
+        };
+        let base = fixture();
+        let ed25519_bytes = base.plaintext.len();
+        assert_eq!(smallest_class(ed25519_bytes), Some(KiB16));
+
+        let material = sidecar_fixture();
+        let nullifiers = material.sidecar.payload.statement.nullifiers.clone();
+        let mut manifest = material.sidecar.manifest;
+        let mut plaintext = material.plaintext;
+        let ed25519_account_bytes = norito::encode_canonical(&plaintext.payer)
+            .expect("Ed25519 account encodes")
+            .len();
+        let ed25519_signature_bytes =
+            norito::encode_canonical(&plaintext.payer_authorization.signatures[0])
+                .expect("Ed25519 signature entry encodes")
+                .len();
+        let [payer, recipient, sponsor] =
+            [0x61_u8, 0x62, 0x63].map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::MlDsa));
+        for key in [&payer, &recipient, &sponsor] {
+            assert_eq!(
+                key.public_key().to_bytes().1.len(),
+                ML_DSA_65_PUBLIC_KEY_BYTES
+            );
+        }
+        plaintext.payer = AccountId::new(payer.public_key().clone());
+        plaintext.recipient = AccountId::new(recipient.public_key().clone());
+        plaintext.sponsor = AccountId::new(sponsor.public_key().clone());
+        // The sponsor is public: rebind the manifest so the leg stays a valid leg of its bundle.
+        manifest.sponsor = plaintext.sponsor.clone();
+        manifest.reimbursement_terms_commitment = plaintext
+            .reimbursement_terms_commitment()
+            .expect("reimbursement terms commitment");
+        manifest.bundle_id = manifest.computed_bundle_id().expect("bundle id");
+        plaintext.bundle_id = manifest.bundle_id;
+        authorize_output_view_keys(&mut plaintext, [&recipient, &payer, &sponsor]);
+        authorize_payer_inputs(&mut plaintext, &nullifiers, &payer);
+        plaintext
+            .validate_against_manifest(&manifest)
+            .expect("the ML-DSA leg is a valid leg of its bundle");
+        let payer_authorization = &plaintext.payer_authorization;
+        for entry in &payer_authorization.signatures {
+            entry
+                .signature
+                .verify(&entry.signer, &payer_authorization.body)
+                .expect("payer authorization verifies");
+            assert_eq!(entry.signature.payload().len(), ML_DSA_65_SIGNATURE_BYTES);
+        }
+        for output in &plaintext.outputs {
+            let authorization = &output.view_key_authorization;
+            for entry in &authorization.signatures {
+                entry
+                    .signature
+                    .verify(&entry.signer, &authorization.body)
+                    .expect("view-key authorization verifies");
+                assert_eq!(entry.signature.payload().len(), ML_DSA_65_SIGNATURE_BYTES);
+            }
+        }
+
+        let canonical = norito::encode_canonical(&plaintext).expect("canonical ML-DSA leg");
+        let aad = PrivateSettlementAuditAadV1 {
+            bundle_id: manifest.bundle_id,
+            plaintext_commitment: private_settlement_audit_plaintext_commitment_v1(&canonical)
+                .expect("plaintext commitment"),
+            ..base.aad
+        };
+        eprintln!(
+            "canonical private leg: {ed25519_bytes} bytes with Ed25519 accounts, {} bytes with \
+             ML-DSA-65 accounts; one account identifier {ed25519_account_bytes} -> {} bytes, one \
+             signature entry {ed25519_signature_bytes} -> {} bytes; plaintext limits {:?} bytes \
+             for KiB4, KiB16, KiB64, KiB256",
+            canonical.len(),
+            norito::encode_canonical(&plaintext.payer)
+                .expect("ML-DSA account encodes")
+                .len(),
+            norito::encode_canonical(&plaintext.payer_authorization.signatures[0])
+                .expect("ML-DSA signature entry encodes")
+                .len(),
+            classes.map(maximum_plaintext_bytes)
+        );
+        assert_eq!(smallest_class(canonical.len()), Some(KiB256));
+
+        let mut rng = iroha_crypto::rng_from_seed_slice(b"ML-DSA private settlement capsule");
+        for padding in [KiB4, KiB16, KiB64] {
+            let error = seal_private_settlement_audit_capsule_v1_with_rng(
+                &canonical,
+                aad,
+                padding,
+                &base.policy,
+                &mut rng,
+            )
+            .expect_err("a class below 256 KiB must refuse the ML-DSA leg");
+            assert_eq!(
+                error,
+                PrivateSettlementAuditCryptoErrorV1::InvalidPlaintextSize
+            );
+            assert_eq!(
+                error.to_string(),
+                "private-settlement audit plaintext does not fit the selected padding class"
+            );
+        }
+
+        let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
+            &canonical,
+            aad,
+            KiB256,
+            &base.policy,
+            &mut rng,
+        )
+        .expect("the 256 KiB class seals the ML-DSA leg");
+        assert_eq!(capsule.padding, KiB256);
+        assert_eq!(capsule.ciphertext.len(), KiB256.ciphertext_bytes());
+        capsule
+            .validate_against(&base.policy)
+            .expect("wire remains valid");
+        for (auditor_id, recipient_key) in &base.recipients {
+            let opened = open_private_settlement_audit_capsule_v1(
+                &capsule,
+                &base.policy,
+                auditor_id,
+                recipient_key.secret(),
+            )
+            .expect("governed auditor opens the 256 KiB capsule");
+            assert_eq!(opened.as_slice(), canonical.as_slice());
+        }
     }
 
     /// Decrypt the authenticated padded frame as one governed auditor.
