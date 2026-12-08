@@ -5,6 +5,516 @@ fn max_record_bytes() -> usize {
         .expect("the sidecar record limit fits the address space")
 }
 
+fn open_inventory_test_store(root: &Path) -> PrivateSettlementFileSidecarStoreV1 {
+    PrivateSettlementFileSidecarStoreV1::open(root, Default::default()).unwrap()
+}
+
+fn slot_zero(store: &PrivateSettlementFileSidecarStoreV1) -> SidecarInventorySlotV1 {
+    let bytes = store
+        .inventory_directory
+        .read("0", max_record_bytes())
+        .unwrap();
+    norito::decode_canonical(&bytes).unwrap()
+}
+
+fn publish_test_slot(
+    store: &PrivateSettlementFileSidecarStoreV1,
+    slot: &str,
+    value: SidecarInventorySlotV1,
+    mode: PublishMode,
+) {
+    let bytes = norito::encode_canonical(&value).unwrap();
+    store
+        .inventory_directory
+        .write_atomic_from_staging(&store.staging, slot, &bytes, mode)
+        .unwrap();
+}
+
+fn publish_test_inventory_size(store: &PrivateSettlementFileSidecarStoreV1, size: u32) {
+    let bytes = norito::encode_canonical(&size).unwrap();
+    store
+        .persist_named_record_v1(".inventory-size", &bytes, true)
+        .unwrap();
+}
+
+#[test]
+fn sidecar_inventory_recovers_each_initialization_prefix() {
+    let temporary = tempfile::tempdir().unwrap();
+    for has_size in [false, true] {
+        let root = temporary.path().join(format!("prefix-{has_size}"));
+        let owner = PrivateDirectory::open_or_create(&root).unwrap();
+        let staging = owner.create_child(SIDECAR_STAGING_DIRECTORY_V1).unwrap();
+        let lock = acquire_sidecar_store_writer_lock_v1(&staging).unwrap();
+        if has_size {
+            owner
+                .write_atomic_from_staging(
+                    &staging,
+                    ".inventory-size",
+                    &norito::encode_canonical(&0_u32).unwrap(),
+                    PublishMode::CreateNew,
+                )
+                .unwrap();
+        }
+        drop(lock);
+        let store = open_inventory_test_store(&root);
+        assert!(store.inventory_directory.entries(0).unwrap().is_empty());
+        let bytes = store
+            .root
+            .read(".inventory-size", max_record_bytes())
+            .unwrap();
+        assert_eq!(norito::decode_canonical::<u32>(&bytes).unwrap(), 0);
+        drop(store);
+        assert!(owner.remove_private(".inventory-size").unwrap());
+        assert_eq!(
+            PrivateSettlementFileSidecarStoreV1::open(&root, Default::default()).unwrap_err(),
+            PrivateSettlementSidecarStoreErrorV1::Corrupt
+        );
+    }
+}
+
+#[test]
+fn sidecar_inventory_recovers_each_slot_growth_and_record_create_prefix() {
+    use SidecarInventorySlotV1::{Creating, Held, Vacant};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let fixture = sidecar_fixture();
+    let record = DurablePrivateSettlementSidecarV1::new(fixture.sidecar.clone());
+    let digest = record.payload_digest();
+    let record_bytes = norito::encode_canonical(&record).unwrap();
+    for (prefix, size, slot, record_published) in [
+        ("vacant-tail", 0_u32, Vacant, false),
+        ("size-published", 1, Vacant, false),
+        ("create-intent", 1, Creating(digest), false),
+        ("record-published", 1, Creating(digest), true),
+        ("create-complete", 1, Held(digest), true),
+    ] {
+        let root = temporary.path().join(prefix);
+        let store = open_inventory_test_store(&root);
+        publish_test_slot(&store, "0", Vacant, PublishMode::CreateNew);
+        if size != 0 {
+            publish_test_inventory_size(&store, size);
+        }
+        if slot != Vacant {
+            publish_test_slot(&store, "0", Creating(digest), PublishMode::Replace);
+        }
+        if record_published {
+            store
+                .persist_record_v1(digest, &record_bytes, false)
+                .unwrap();
+        }
+        if slot == Held(digest) {
+            publish_test_slot(&store, "0", Held(digest), PublishMode::Replace);
+        }
+        drop(store);
+        let reopened = open_inventory_test_store(&root);
+        if record_published {
+            assert!(
+                reopened.read_record_v1(digest).unwrap() == record,
+                "{prefix}"
+            );
+            assert_eq!(slot_zero(&reopened), Held(digest), "{prefix}");
+        } else {
+            assert_eq!(
+                reopened
+                    .public_status(digest, fixture.sidecar.stored_at_height)
+                    .unwrap_err(),
+                PrivateSettlementSidecarStoreErrorV1::Unavailable,
+                "{prefix}"
+            );
+        }
+        let outcome = reopened.store(fixture.sidecar.clone()).unwrap();
+        assert_eq!(
+            outcome,
+            if record_published {
+                PrivateSettlementSidecarStoreOutcomeV1::AlreadyStored
+            } else {
+                PrivateSettlementSidecarStoreOutcomeV1::Stored
+            },
+            "{prefix}"
+        );
+        assert_eq!(
+            reopened.inventory_directory.entries(1).unwrap(),
+            ["0"],
+            "{prefix}"
+        );
+        assert_eq!(slot_zero(&reopened), Held(digest), "{prefix}");
+    }
+}
+
+#[test]
+fn sidecar_inventory_retains_the_same_slot_across_phase_publication() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("audit");
+    let store = open_inventory_test_store(&root);
+    let fixture = sidecar_fixture();
+    let digest = fixture.sidecar.payload_digest();
+    let name = sidecar_file_name_v1(digest);
+    store.store(fixture.sidecar.clone()).unwrap();
+    let collecting = store.root.read(&name, max_record_bytes()).unwrap();
+    let approval = audit_approval(&store, &fixture, digest, 12);
+    store
+        .record_audited(digest, vec![approval.clone()], 12)
+        .unwrap();
+    let audited = store.root.read(&name, max_record_bytes()).unwrap();
+    // Restore the exact pre-rename image, including the unpublished new bytes in staging.
+    store.persist_record_v1(digest, &collecting, true).unwrap();
+    store
+        .staging
+        .write_atomic(".iroha-fs-1-0.tmp", &audited, PublishMode::CreateNew)
+        .unwrap();
+    drop(store);
+
+    let reopened = open_inventory_test_store(&root);
+    assert_eq!(
+        reopened.read_record_v1(digest).unwrap().lifecycle,
+        PrivateSettlementSidecarLifecycleV1::Collecting
+    );
+    assert_eq!(slot_zero(&reopened), SidecarInventorySlotV1::Held(digest));
+    reopened.record_audited(digest, vec![approval], 12).unwrap();
+    drop(reopened);
+    let reopened = open_inventory_test_store(&root);
+    assert_eq!(
+        reopened.root.read(&name, max_record_bytes()).unwrap(),
+        audited
+    );
+    assert_eq!(slot_zero(&reopened), SidecarInventorySlotV1::Held(digest));
+}
+
+#[test]
+fn sidecar_inventory_releases_a_terminal_record_across_restart_and_loss() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("terminal");
+    let fixture = sidecar_fixture();
+    let digest = fixture.sidecar.payload_digest();
+    let store = open_inventory_test_store(&root);
+    stage_fixture(&store, &fixture, digest);
+    assert_eq!(store.staged_lock_evidence_v1().unwrap().counts.total, 6);
+    let held = slot_zero(&store);
+    assert_eq!(held, SidecarInventorySlotV1::Held(digest));
+    let height = fixture.sidecar.manifest.expiry_height + 1;
+    assert_eq!(
+        store
+            .reconcile_terminal_state(digest, None, None, height)
+            .unwrap(),
+        PrivateSettlementReconciliationOutcomeV1::Expired
+    );
+    assert_eq!(slot_zero(&store), SidecarInventorySlotV1::Vacant);
+    // Cut after the terminal record was published and before the old Held slot was vacated.
+    publish_test_slot(&store, "0", held, PublishMode::Replace);
+    drop(store);
+    let reopened = open_inventory_test_store(&root);
+    assert_eq!(
+        reopened.read_record_v1(digest).unwrap().lifecycle,
+        PrivateSettlementSidecarLifecycleV1::Expired
+    );
+    assert_eq!(reopened.staged_lock_evidence_v1().unwrap().counts.total, 0);
+    assert_eq!(slot_zero(&reopened), SidecarInventorySlotV1::Vacant);
+    drop(reopened);
+    fs::remove_file(root.join(sidecar_file_name_v1(digest))).unwrap();
+    let reopened = open_inventory_test_store(&root);
+    assert!(reopened.state.lock().unwrap().index.is_empty());
+    assert_eq!(reopened.staged_lock_evidence_v1().unwrap().counts.total, 0);
+}
+
+#[test]
+fn sidecar_inventory_reuses_the_terminal_slot_after_retention_prune() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("prune");
+    let fixture = sidecar_fixture();
+    let digest = fixture.sidecar.payload_digest();
+    let store = open_inventory_test_store(&root);
+    stage_fixture(&store, &fixture, digest);
+    let expiry = fixture.sidecar.manifest.expiry_height;
+    let retention = fixture
+        .sidecar
+        .payload
+        .availability
+        .body
+        .retention_until_height;
+    store
+        .reconcile_terminal_state(digest, None, None, expiry + 1)
+        .unwrap();
+    assert_eq!(store.prune(retention).unwrap(), 0);
+    drop(store);
+    let reopened = open_inventory_test_store(&root);
+    assert_eq!(reopened.prune(retention + 1).unwrap(), 1);
+    drop(reopened);
+    let reopened = open_inventory_test_store(&root);
+    assert!(!root.join(sidecar_file_name_v1(digest)).exists());
+    assert_eq!(slot_zero(&reopened), SidecarInventorySlotV1::Vacant);
+    let successor = sidecar_fixture_with_threshold_and_ordinal(1, 1);
+    let next_digest = successor.sidecar.payload_digest();
+    reopened.store(successor.sidecar).unwrap();
+    assert_eq!(
+        slot_zero(&reopened),
+        SidecarInventorySlotV1::Held(next_digest)
+    );
+    assert_eq!(reopened.inventory_directory.entries(1).unwrap(), ["0"]);
+}
+
+#[test]
+fn sidecar_inventory_rejects_missing_or_truncated_evidence_with_a_live_record() {
+    let temporary = tempfile::tempdir().unwrap();
+    let fixture = sidecar_fixture();
+    for damage in [
+        "directory",
+        "missing-size",
+        "short-size",
+        "missing-slot",
+        "missing-slot-and-record",
+        "short-slot",
+        "vacant-slot",
+        "linked-slot",
+        "oversized-slot",
+    ] {
+        let root = temporary.path().join(damage);
+        let store = open_inventory_test_store(&root);
+        store.store(fixture.sidecar.clone()).unwrap();
+        store
+            .staging
+            .write_atomic(".iroha-fs-1-0.tmp", b"partial", PublishMode::CreateNew)
+            .unwrap();
+        drop(store);
+        let slot = root.join(".inventory/0");
+        let size = root.join(".inventory-size");
+        match damage {
+            "directory" => {
+                fs::rename(root.join(".inventory"), temporary.path().join("displaced")).unwrap()
+            }
+            "missing-size" => fs::remove_file(size).unwrap(),
+            "missing-slot" => fs::remove_file(slot).unwrap(),
+            "missing-slot-and-record" => {
+                fs::remove_file(slot).unwrap();
+                fs::remove_file(root.join(sidecar_file_name_v1(fixture.sidecar.payload_digest())))
+                    .unwrap();
+            }
+            "short-size" | "short-slot" => {
+                let target = if damage == "short-size" { size } else { slot };
+                let file = fs::OpenOptions::new().write(true).open(target).unwrap();
+                file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+                file.sync_all().unwrap();
+            }
+            "linked-slot" => fs::hard_link(slot, temporary.path().join("slot-link")).unwrap(),
+            "oversized-slot" => fs::OpenOptions::new()
+                .write(true)
+                .open(slot)
+                .unwrap()
+                .set_len(257)
+                .unwrap(),
+            "vacant-slot" => fs::write(
+                slot,
+                norito::encode_canonical(&SidecarInventorySlotV1::Vacant).unwrap(),
+            )
+            .unwrap(),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            PrivateSettlementFileSidecarStoreV1::open(&root, Default::default()).unwrap_err(),
+            PrivateSettlementSidecarStoreErrorV1::Corrupt,
+            "{damage}"
+        );
+        assert_eq!(
+            fs::read(
+                root.join(SIDECAR_STAGING_DIRECTORY_V1)
+                    .join(".iroha-fs-1-0.tmp")
+            )
+            .unwrap(),
+            b"partial",
+            "{damage}"
+        );
+    }
+}
+
+#[test]
+fn sidecar_inventory_write_failure_refuses_availability_until_reopen() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("failed-inventory-write");
+    let store = open_inventory_test_store(&root);
+    let fixture = sidecar_fixture();
+    let material = provisional_material_fixture(&fixture);
+    // The next CreateNew collides before the size or record can be published.
+    publish_test_slot(
+        &store,
+        "0",
+        SidecarInventorySlotV1::Vacant,
+        PublishMode::CreateNew,
+    );
+    assert_eq!(
+        store.store(fixture.sidecar.clone()),
+        Err(PrivateSettlementSidecarStoreErrorV1::Backend)
+    );
+    assert_eq!(
+        store.store_provisional_unverified_for_tests(
+            material.clone(),
+            fixture.sidecar.stored_at_height
+        ),
+        Err(PrivateSettlementSidecarStoreErrorV1::Backend)
+    );
+    drop(store);
+    let recovered = open_inventory_test_store(&root);
+    assert_eq!(
+        recovered
+            .store_provisional_unverified_for_tests(material, fixture.sidecar.stored_at_height)
+            .unwrap(),
+        PrivateSettlementSidecarStoreOutcomeV1::Stored
+    );
+}
+
+#[test]
+fn sidecar_inventory_rejects_held_record_loss_during_another_create() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("overlapping-loss");
+    let store = open_inventory_test_store(&root);
+    let first = sidecar_fixture();
+    let lost = first.sidecar.payload_digest();
+    stage_fixture(&store, &first, lost);
+    let second = sidecar_fixture_with_threshold_and_ordinal(1, 1);
+    let record = DurablePrivateSettlementSidecarV1::new(second.sidecar);
+    let digest = record.payload_digest();
+    publish_test_slot(
+        &store,
+        "1",
+        SidecarInventorySlotV1::Vacant,
+        PublishMode::CreateNew,
+    );
+    publish_test_inventory_size(&store, 2);
+    publish_test_slot(
+        &store,
+        "1",
+        SidecarInventorySlotV1::Creating(digest),
+        PublishMode::Replace,
+    );
+    store
+        .persist_record_v1(digest, &norito::encode_canonical(&record).unwrap(), false)
+        .unwrap();
+    drop(store);
+    fs::remove_file(root.join(sidecar_file_name_v1(lost))).unwrap();
+    assert_eq!(
+        PrivateSettlementFileSidecarStoreV1::open(&root, Default::default()).unwrap_err(),
+        PrivateSettlementSidecarStoreErrorV1::Corrupt
+    );
+}
+
+#[test]
+fn duplicate_held_slots_refuse_restart_and_preserve_both_obligations() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("duplicate");
+    let store = open_inventory_test_store(&root);
+    let fixture = sidecar_fixture();
+    let digest = fixture.sidecar.payload_digest();
+    stage_fixture(&store, &fixture, digest);
+    let held = slot_zero(&store);
+    assert_eq!(held, SidecarInventorySlotV1::Held(digest));
+    publish_test_slot(&store, "1", held, PublishMode::CreateNew);
+    publish_test_inventory_size(&store, 2);
+    drop(store);
+    assert_eq!(
+        PrivateSettlementFileSidecarStoreV1::open(&root, Default::default()).unwrap_err(),
+        PrivateSettlementSidecarStoreErrorV1::Corrupt
+    );
+    let expected = norito::encode_canonical(&held).unwrap();
+    for slot in ["0", "1"] {
+        assert_eq!(
+            fs::read(root.join(INVENTORY_DIRECTORY).join(slot)).unwrap(),
+            expected
+        );
+    }
+    assert!(root.join(sidecar_file_name_v1(digest)).exists());
+}
+
+#[test]
+fn multiple_recovery_prefixes_refuse_restart_before_repairing_either_slot() {
+    use SidecarInventorySlotV1::{Creating, Vacant};
+    let temporary = tempfile::tempdir().unwrap();
+    let first = Creating(Hash::new(b"first interrupted create"));
+    let second = Creating(Hash::new(b"second interrupted create"));
+    for (name, size, tail) in [("two-repairs", 2, second), ("repair-and-orphan", 1, Vacant)] {
+        let root = temporary.path().join(name);
+        let store = open_inventory_test_store(&root);
+        publish_test_slot(&store, "0", first, PublishMode::CreateNew);
+        publish_test_slot(&store, "1", tail, PublishMode::CreateNew);
+        publish_test_inventory_size(&store, size);
+        drop(store);
+        assert_eq!(
+            PrivateSettlementFileSidecarStoreV1::open(&root, Default::default()).unwrap_err(),
+            PrivateSettlementSidecarStoreErrorV1::Corrupt,
+            "{name}"
+        );
+        for (number, value) in [("0", first), ("1", tail)] {
+            assert_eq!(
+                fs::read(root.join(INVENTORY_DIRECTORY).join(number)).unwrap(),
+                norito::encode_canonical(&value).unwrap(),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn promotion_recovery_with_provisional_bytes_requires_the_certified_held_record() {
+    use SidecarInventorySlotV1::{Creating, Held, Vacant};
+    let temporary = tempfile::tempdir().unwrap();
+    let fixture = sidecar_fixture();
+    let digest = fixture.sidecar.payload_digest();
+    let record = DurablePrivateSettlementSidecarV1::new(fixture.sidecar.clone());
+    let material = provisional_material_fixture(&fixture);
+    for (name, slot, certified) in [
+        ("intent", Creating(digest), false),
+        ("published", Creating(digest), true),
+        ("acknowledged", Held(digest), true),
+        ("lost-after-ack", Held(digest), false),
+    ] {
+        let root = temporary.path().join(name);
+        let store = open_inventory_test_store(&root);
+        store
+            .store_provisional_unverified_for_tests(
+                material.clone(),
+                fixture.sidecar.stored_at_height,
+            )
+            .unwrap();
+        let provisional = root.join(provisional_file_name_v1(digest));
+        let original = fs::read(&provisional).unwrap();
+        publish_test_slot(&store, "0", slot, PublishMode::CreateNew);
+        publish_test_inventory_size(&store, 1);
+        if certified {
+            store
+                .persist_record_v1(digest, &norito::encode_canonical(&record).unwrap(), false)
+                .unwrap();
+        }
+        let temp_name = ".iroha-fs-1-0.tmp";
+        store
+            .staging
+            .write_atomic(temp_name, b"unpublished", PublishMode::CreateNew)
+            .unwrap();
+        drop(store);
+        let staged = root.join(SIDECAR_STAGING_DIRECTORY_V1).join(temp_name);
+        let result = PrivateSettlementFileSidecarStoreV1::open(&root, Default::default());
+        if slot == Held(digest) && !certified {
+            assert_eq!(
+                result.unwrap_err(),
+                PrivateSettlementSidecarStoreErrorV1::Corrupt
+            );
+            assert_eq!(fs::read(provisional).unwrap(), original);
+            assert_eq!(fs::read(staged).unwrap(), b"unpublished");
+        } else {
+            let reopened = result.unwrap();
+            assert!(!staged.exists(), "{name}");
+            if certified {
+                assert_eq!(slot_zero(&reopened), Held(digest));
+                assert!(reopened.read_record_v1(digest).unwrap() == record);
+                assert!(!provisional.exists(), "{name}");
+            } else {
+                assert_eq!(slot_zero(&reopened), Vacant);
+                assert_eq!(fs::read(provisional).unwrap(), original);
+                assert_eq!(
+                    reopened.promote(fixture.sidecar.clone()).unwrap(),
+                    PrivateSettlementSidecarStoreOutcomeV1::Stored
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn sidecar_custody_uses_the_original_native_exclusive_writer_lock() {
     let temporary = tempfile::tempdir().unwrap();
@@ -140,7 +650,7 @@ fn sidecar_custody_recovers_a_real_promotion_prefix_at_the_configured_count_limi
     .unwrap();
     let store = PrivateSettlementFileSidecarStoreV1::open(&root, config).unwrap();
     store
-        .store_provisional(material, fixture.sidecar.stored_at_height)
+        .store_provisional_unverified_for_tests(material, fixture.sidecar.stored_at_height)
         .unwrap();
     // Exact crash point: final bytes have committed, provisional deletion has not.
     let final_record = DurablePrivateSettlementSidecarV1::new(fixture.sidecar);
@@ -150,8 +660,10 @@ fn sidecar_custody_recovers_a_real_promotion_prefix_at_the_configured_count_limi
         &store.read_provisional_record_v1(digest).unwrap()
     ));
     let encoded = norito::encode_canonical(&final_record).unwrap();
-    store.persist_record_v1(digest, &encoded, false).unwrap();
-    assert_eq!(store.root.entries(3).unwrap().len(), 3);
+    store
+        .create_inventoried_record_v1(&mut store.state.lock().unwrap(), digest, &encoded)
+        .unwrap();
+    assert_eq!(store.root.entries(5).unwrap().len(), 5);
     drop(store);
     let recovered = PrivateSettlementFileSidecarStoreV1::open(&root, config).unwrap();
     assert!(recovered.read_record_v1(digest).unwrap() == final_record);
@@ -339,7 +851,7 @@ fn sidecar_custody_preserves_staging_on_unknown_or_unsafe_committed_entry() {
         staging.read(".iroha-fs-1-0.tmp", 7).unwrap().as_slice(),
         b"partial"
     );
-    assert_eq!(owner.entries(3).unwrap().len(), 3);
+    assert_eq!(owner.entries(5).unwrap().len(), 5);
 }
 
 #[cfg(unix)]
@@ -394,7 +906,7 @@ fn sidecar_custody_restart_preserves_authenticated_records_under_64_descriptor_l
         reopened.staging.entries(1).unwrap(),
         [SIDECAR_WRITER_LOCK_FILE_V1]
     );
-    assert_eq!(reopened.root.entries(3).unwrap().len(), 3);
+    assert_eq!(reopened.root.entries(5).unwrap().len(), 5);
     assert_eq!(
         acquire_sidecar_store_writer_lock_v1(&reopened.staging).unwrap_err(),
         PrivateSettlementSidecarStoreErrorV1::StoreAlreadyOpen

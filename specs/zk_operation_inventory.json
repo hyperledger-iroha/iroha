@@ -3435,6 +3435,8 @@
    "sdk": {
     "rust": [
      {"path": "crates/iroha/src/client/private_settlement.rs", "via": ["type_name"]},
+     {"path": "crates/iroha/src/client/private_settlement/operation.rs", "via": ["type_name"]},
+     {"path": "crates/iroha/src/client/private_settlement/operation/abort.rs", "via": ["type_name"]},
      {"path": "crates/iroha/src/client/private_settlement/operation/observation/finality.rs", "via": ["type_name"]},
      {"path": "crates/iroha/src/client/private_settlement/verified_abort.rs", "via": ["type_name"]}
     ],
@@ -11916,7 +11918,7 @@
      "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs",
      "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs"
     ],
-    "census": {"poseidon": 1, "sha2_256": 26, "sha3_384": 3},
+    "census": {"poseidon": 1, "sha2_256": 26, "sha3_384": 3, "shake256": 3},
     "native": [
      {
       "role": "statement digest and outer commitments",
@@ -11946,7 +11948,7 @@
      "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs",
      "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs"
     ],
-    "census": {"poseidon": 1, "sha2_256": 13, "sha3_256": 1, "sha3_384": 3},
+    "census": {"poseidon": 1, "sha2_256": 13, "sha3_256": 1, "sha3_384": 3, "shake256": 3},
     "native": [
      {
       "role": "statement digest",
@@ -12009,7 +12011,7 @@
      "crates/iroha_core_privacy/src/privacy_engines/proof_managed_note_stark.rs",
      "crates/iroha_core_privacy/src/privacy_engines/privacy_outer_hash.rs"
     ],
-    "census": {"iroha_hash": 2, "poseidon": 1, "sha2_256": 2, "sha3_384": 3},
+    "census": {"iroha_hash": 2, "poseidon": 1, "sha2_256": 2, "sha3_384": 3, "shake256": 3},
     "native": [
      {
       "role": "carrier and bundle digests",
@@ -13163,12 +13165,14 @@
      "private_settlement_availability_public_code_v1",
      "private_settlement_bundle_receipt_v1",
      "private_settlement_bundle_status_v1",
+     "private_settlement_cleanup_carrier_limit_v1",
      "private_settlement_committee_proof_v1",
      "private_settlement_leg_ordinal_for_payload_v1",
      "private_settlement_leg_status_v1",
      "private_settlement_manifest_with_availability_v1",
      "private_settlement_phase_certificates_from_v1",
      "private_settlement_phase_certificates_v1",
+     "private_settlement_phase_rejected_v1",
      "private_settlement_reserved_prepared_digest_v1",
      "private_settlement_resource_path_v1",
      "private_settlement_test_network_state_evidence_v1",
@@ -13186,7 +13190,6 @@
      "request_private_settlement_prepare_vote_v1",
      "select_private_settlement_authenticated_quorum_v1",
      "send_private_settlement_availability_request_v1",
-     "send_private_settlement_builder_v1",
      "submit_private_settlement_audit_approval_quorum_for_authority_v1",
      "submit_private_settlement_audit_approval_quorum_inner_v1",
      "submit_private_settlement_audit_approval_quorum_v1",
@@ -13203,9 +13206,15 @@
    },
    {
     "family": "rust",
+    "path": "crates/iroha/src/client/private_settlement/admission.rs",
+    "product": "atomic_settlement",
+    "symbols": ["send_private_settlement_builder_v1"]
+   },
+   {
+    "family": "rust",
     "path": "crates/iroha/src/client/private_settlement/leg_fanout.rs",
     "product": "atomic_settlement",
-    "symbols": ["collect_private_settlement_leg_results_v1", "collect_private_settlement_legs_v1"]
+    "symbols": ["collect_private_settlement_leg_results_observed_v1", "collect_private_settlement_leg_results_v1", "collect_private_settlement_legs_v1"]
    },
    {
     "family": "rust",

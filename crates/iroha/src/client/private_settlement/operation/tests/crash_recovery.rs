@@ -1,0 +1,2488 @@
+//! Coordinator crashes inside Prepare, resumed against stateful simulated sidecar committees.
+//!
+//! Each simulated member keeps one record per leg and applies the acceptance rules of the
+//! node's sidecar store and Torii routes that these restarts depend on: a provisional-only
+//! record is invisible to the sponsor's phase-certificate read (404), promotion requires the
+//! member's own provisional material, a Prepare QC handoff requires the member's own staged
+//! vote, and a Commit vote requires the member's own durable equivalent Prepare QC. Past a
+//! configured Prepare deadline a Prepare QC handoff is admitted only as the registered barrier's
+//! certificate. A member marked as lagging has not yet applied the Register and refuses Commit
+//! votes with the uniform phase rejection. A faulted request fails with an error that panics
+//! where the leg worker drops it. Votes and QCs are real BLS signatures; proofs, World
+//! execution and the store's persistence are not. A scripted workflow clock can replace the
+//! system clock, so that a Commit wait's schedule is exact whatever the host's load.
+
+use super::*;
+use iroha_torii_shared::private_settlement_api::PrivateSettlementLegUploadDispositionV1;
+use std::sync::{OnceLock, atomic::AtomicU64};
+
+/// One member's local record of one leg.
+#[derive(Clone, Debug, Default)]
+struct Record {
+    provisional: bool,
+    // The final manifest of the promoted record.
+    manifest: Option<AtomicPrivateSettlementV1>,
+    prepared: bool,
+    prepare: Option<PrivateSettlementPhaseCertificateV1>,
+    commit: Option<PrivateSettlementPhaseCertificateV1>,
+}
+
+/// Four simulated committee members answering both legs' committee endpoints.
+pub(super) struct Sidecars {
+    request: PrivateSettlementRequest,
+    hosts: Vec<String>,
+    records: Mutex<BTreeMap<(usize, usize), Record>>,
+    // Requests that never reach a member: the coordinator stopped before sending them.
+    cut: Mutex<BTreeSet<(&'static str, usize)>>,
+    // As `cut`, for one leg only: (stage, leg, member).
+    leg_cut: Mutex<BTreeSet<(&'static str, usize, usize)>>,
+    // Members whose Torii refuses every sponsor request, and how.
+    refusing: Mutex<BTreeMap<usize, Refusing>>,
+    // As `refusing`, for one route of one leg only: (stage, leg, member) -> how.
+    leg_refusing: Mutex<BTreeMap<(&'static str, usize, usize), Refusing>>,
+    // Routes whose window has passed for one leg: every member rejects (stage, leg).
+    closed: Mutex<BTreeSet<(&'static str, usize)>>,
+    // Members retaining different material under this leg's identity.
+    conflicting: Mutex<BTreeSet<usize>>,
+    // Members whose phase-certificate read of one leg reports what they store only once:
+    // every later read omits that phase's QC (and, for Prepare, the Commit QC that would
+    // need it). (leg, member) -> (phase, reads so far).
+    fickle: Mutex<BTreeMap<(usize, usize), (PrivateSettlementPhaseV1, usize)>>,
+    // Every request a member was sent, delivered or not: (stage, leg, member).
+    requests: Mutex<Vec<(&'static str, usize, usize)>>,
+    // Signed retention has passed: every member refuses the sponsor as unavailable.
+    retired: AtomicBool,
+    // Past this height a Prepare QC handoff is admitted only as the registered barrier's
+    // certificate for the leg (the Torii route's Commit-window repair). `None`: no deadline.
+    prepare_deadline: Mutex<Option<u64>>,
+    // The barrier of the Register that the simulated chain applied.
+    registered: Mutex<Option<PrivateSettlementPrepareBarrierV1>>,
+    // Members whose State has not yet applied that Register: each refuses this many more
+    // Commit votes of its leg with the uniform phase rejection. (leg, member) -> refusals.
+    lagging: Mutex<BTreeMap<(usize, usize), usize>>,
+    // (leg, member): once four Commit votes of the leg were requested (one full vote pass),
+    // another authorized coordinator's partial handoff leaves the leg's genuine Commit QC,
+    // signed by members 0, 1 and 2 over the registered barrier, with this member only.
+    late_commit: Mutex<Option<(usize, usize)>>,
+    // (stage, leg, member): that member's next such request fails with [`PanicsWhenDropped`].
+    leg_fault: Mutex<Option<(&'static str, usize, usize)>>,
+    // The name of each thread that dropped such a failure.
+    fault_drops: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+/// A failed request whose error panics where it is dropped, unless that thread is already
+/// unwinding. A leg's own worker drops a member's failed Commit vote while it counts the votes,
+/// so this makes that leg worker panic outside every committee request worker. Each drop
+/// records the dropping thread's name.
+#[derive(Debug)]
+struct PanicsWhenDropped(Arc<Mutex<Vec<Option<String>>>>);
+
+impl std::fmt::Display for PanicsWhenDropped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("simulated request failure that panics when dropped")
+    }
+}
+
+impl std::error::Error for PanicsWhenDropped {}
+
+impl Drop for PanicsWhenDropped {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap()
+            .push(std::thread::current().name().map(str::to_owned));
+        if !std::thread::panicking() {
+            panic!("simulated leg worker panic");
+        }
+    }
+}
+
+fn refusal(status: StatusCode, code: &str) -> eyre::Result<Response<Vec<u8>>> {
+    json(
+        status,
+        &iroha_torii_shared::ErrorEnvelope::new(code, "simulated sidecar refusal"),
+    )
+}
+
+/// How a member that refuses every sponsor request answers, as Torii's public layer does.
+#[derive(Clone, Copy, Debug)]
+enum Refusing {
+    /// 429 `private_settlement_account_busy`: typed admission without a delay.
+    AccountBusy,
+    /// 503 `private_settlement_overloaded` with `Retry-After: 1`, as for a verifier resource
+    /// limit: typed admission that the SDK retries twice before it surfaces.
+    Overloaded,
+    /// 503 `private_settlement_service_unavailable` with `Retry-After: 1`, as for a verifier
+    /// fault: not admission, so the SDK treats the member as unavailable.
+    ServiceUnavailable,
+}
+
+impl Refusing {
+    fn answer(self) -> eyre::Result<Response<Vec<u8>>> {
+        let (status, code) = match self {
+            Self::AccountBusy => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "private_settlement_account_busy",
+            ),
+            Self::Overloaded => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "private_settlement_overloaded",
+            ),
+            Self::ServiceUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "private_settlement_service_unavailable",
+            ),
+        };
+        let mut response = refusal(status, code)?;
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            response
+                .headers_mut()
+                .insert("retry-after", http::HeaderValue::from_static("1"));
+        }
+        Ok(response)
+    }
+}
+
+fn unavailable() -> eyre::Result<Response<Vec<u8>>> {
+    refusal(StatusCode::NOT_FOUND, "private_settlement_unavailable")
+}
+
+fn rejected() -> eyre::Result<Response<Vec<u8>>> {
+    refusal(StatusCode::BAD_REQUEST, "private_settlement_phase_rejected")
+}
+
+impl Sidecars {
+    fn new(request: &PrivateSettlementRequest) -> Arc<Self> {
+        let hosts = request.0.endpoints[0]
+            .iter()
+            .map(|endpoint| endpoint.host_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            request.0.endpoints.iter().all(|committee| committee
+                .iter()
+                .map(|endpoint| endpoint.host_str().unwrap())
+                .eq(hosts.iter().map(String::as_str))),
+            "both fixture legs address the same four members"
+        );
+        Arc::new(Self {
+            request: request.clone(),
+            hosts,
+            records: Mutex::new(BTreeMap::new()),
+            cut: Mutex::new(BTreeSet::new()),
+            leg_cut: Mutex::new(BTreeSet::new()),
+            refusing: Mutex::new(BTreeMap::new()),
+            leg_refusing: Mutex::new(BTreeMap::new()),
+            closed: Mutex::new(BTreeSet::new()),
+            conflicting: Mutex::new(BTreeSet::new()),
+            fickle: Mutex::new(BTreeMap::new()),
+            requests: Mutex::new(Vec::new()),
+            retired: AtomicBool::new(false),
+            prepare_deadline: Mutex::new(None),
+            registered: Mutex::new(None),
+            lagging: Mutex::new(BTreeMap::new()),
+            late_commit: Mutex::new(None),
+            leg_fault: Mutex::new(None),
+            fault_drops: Arc::new(Mutex::new(Vec::new())),
+        })
+    }
+
+    pub(super) fn register(&self, barrier: PrivateSettlementPrepareBarrierV1) {
+        *self.registered.lock().unwrap() = Some(barrier);
+    }
+
+    pub(super) fn serves(&self, url: &Url) -> bool {
+        url.host_str()
+            .is_some_and(|host| self.hosts.iter().any(|known| known == host))
+    }
+
+    fn cut(&self, stage: &'static str, members: std::ops::Range<usize>) {
+        self.cut
+            .lock()
+            .unwrap()
+            .extend(members.map(|member| (stage, member)));
+    }
+
+    fn cut_leg(&self, stage: &'static str, leg: usize, members: std::ops::Range<usize>) {
+        self.leg_cut
+            .lock()
+            .unwrap()
+            .extend(members.map(|member| (stage, leg, member)));
+    }
+
+    fn restore(&self) {
+        self.cut.lock().unwrap().clear();
+        self.leg_cut.lock().unwrap().clear();
+    }
+
+    fn uncut(&self, stage: &'static str, member: usize) {
+        self.cut.lock().unwrap().remove(&(stage, member));
+    }
+
+    /// `members` of `leg` refuse their next `refusals` Commit votes as a member whose State
+    /// has not yet applied the Register does: with the uniform phase rejection.
+    fn lag(&self, leg: usize, members: std::ops::Range<usize>, refusals: usize) {
+        self.lagging
+            .lock()
+            .unwrap()
+            .extend(members.map(|member| ((leg, member), refusals)));
+    }
+
+    /// Commit votes requested from `member` of `leg` from request number `first` on.
+    fn commit_votes_from(&self, first: usize, leg: usize, member: usize) -> usize {
+        self.leg_stages_from(first, leg)
+            .into_iter()
+            .filter(|sent| *sent == ("commit-vote", member))
+            .count()
+    }
+
+    /// Requests sent to members of `leg`'s committee from request number `first` on.
+    fn leg_stages_from(&self, first: usize, leg: usize) -> Vec<(&'static str, usize)> {
+        self.requests.lock().unwrap()[first..]
+            .iter()
+            .filter(|(_, sent, _)| *sent == leg)
+            .map(|(stage, _, member)| (*stage, *member))
+            .collect()
+    }
+
+    fn records(&self) -> BTreeMap<(usize, usize), Record> {
+        self.records.lock().unwrap().clone()
+    }
+
+    fn seed(&self, leg: usize, member: usize, record: Record) {
+        self.records.lock().unwrap().insert((leg, member), record);
+    }
+
+    fn stages_from(&self, first: usize) -> Vec<&'static str> {
+        self.requests.lock().unwrap()[first..]
+            .iter()
+            .map(|(stage, _, _)| *stage)
+            .collect()
+    }
+
+    fn request_count(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    fn leg_of(&self, payload_digest: Hash) -> eyre::Result<usize> {
+        self.request
+            .0
+            .materials
+            .iter()
+            .position(|material| material.payload_digest().ok() == Some(payload_digest))
+            .ok_or_else(|| eyre!("simulated sidecar has no leg {payload_digest}"))
+    }
+
+    fn authority(
+        &self,
+        leg: usize,
+    ) -> (
+        PrivateSettlementCommitteeAuthorityV1,
+        Vec<iroha_crypto::KeyPair>,
+    ) {
+        let material = &self.request.0.materials[leg];
+        fixtures::finalization_authority_v1(
+            material.statement.route,
+            material.statement.leg_ordinal,
+        )
+    }
+
+    fn vote(
+        &self,
+        leg: usize,
+        member: usize,
+        body: &PrivateSettlementPhaseBodyV1,
+        payload_digest: Hash,
+    ) -> eyre::Result<Response<Vec<u8>>> {
+        let (authority, keys) = self.authority(leg);
+        let vote = crate::client::private_settlement::tests::phase_votes_v1(
+            &authority,
+            &keys,
+            body,
+            &[member],
+        )
+        .remove(0);
+        json(
+            StatusCode::OK,
+            &PrivateSettlementPhaseVoteResponseV1 {
+                bundle_id: body.bundle_id,
+                payload_digest,
+                leg_ordinal: body.leg_ordinal,
+                vote,
+            },
+        )
+    }
+
+    /// Answer one committee request at the chain's current `height`.
+    pub(super) fn respond(
+        &self,
+        http: &TransportRequest,
+        height: u64,
+    ) -> eyre::Result<Response<Vec<u8>>> {
+        let member = self
+            .hosts
+            .iter()
+            .position(|host| Some(host.as_str()) == http.url.host_str())
+            .expect("served host");
+        let path = http.url.path().to_owned();
+        let (stage, leg) = if path.ends_with("/availability-shares") {
+            let upload: PrivateSettlementAvailabilityShareRequestV1 =
+                norito::json::from_slice(&http.body)?;
+            (
+                "availability",
+                usize::from(upload.material.statement.leg_ordinal),
+            )
+        } else if path.ends_with("/legs") {
+            let upload: PrivateSettlementLegUploadRequestV1 = norito::json::from_slice(&http.body)?;
+            (
+                "promotion",
+                usize::from(upload.payload.statement.leg_ordinal),
+            )
+        } else if path.ends_with("/phase-certificates") {
+            let leg = self
+                .request
+                .0
+                .materials
+                .iter()
+                .position(|material| {
+                    material
+                        .payload_digest()
+                        .is_ok_and(|digest| path.contains(&digest.to_string()))
+                })
+                .ok_or_else(|| eyre!("recovery path names no original leg"))?;
+            ("recover", leg)
+        } else if path.ends_with("/prepare-votes") {
+            let vote: PrivateSettlementPrepareVoteRequestV1 = norito::json::from_slice(&http.body)?;
+            ("prepare-vote", self.leg_of(vote.payload_digest)?)
+        } else if path.ends_with("/commit-votes") {
+            let vote: PrivateSettlementCommitVoteRequestV1 = norito::json::from_slice(&http.body)?;
+            ("commit-vote", self.leg_of(vote.payload_digest)?)
+        } else if path.ends_with("/phases/certificates") {
+            let handoff: PrivateSettlementPhaseCertificateRequestV1 =
+                norito::json::from_slice(&http.body)?;
+            let stage = match handoff.certificate.body.phase {
+                PrivateSettlementPhaseV1::Prepare => "prepare-handoff",
+                PrivateSettlementPhaseV1::Commit => "commit-handoff",
+            };
+            (stage, self.leg_of(handoff.payload_digest)?)
+        } else {
+            panic!("unexpected committee request {path}")
+        };
+        self.requests.lock().unwrap().push((stage, leg, member));
+        if self.cut.lock().unwrap().contains(&(stage, member))
+            || self.leg_cut.lock().unwrap().contains(&(stage, leg, member))
+        {
+            return Err(eyre!(
+                "simulated coordinator stop: the request never arrived"
+            ));
+        }
+        {
+            let mut fault = self.leg_fault.lock().unwrap();
+            if *fault == Some((stage, leg, member)) {
+                *fault = None;
+                return Err(eyre::Report::new(PanicsWhenDropped(
+                    self.fault_drops.clone(),
+                )));
+            }
+        }
+        if let Some(refusing) = self.refusing.lock().unwrap().get(&member).copied() {
+            return refusing.answer();
+        }
+        if let Some(refusing) = self
+            .leg_refusing
+            .lock()
+            .unwrap()
+            .get(&(stage, leg, member))
+            .copied()
+        {
+            return refusing.answer();
+        }
+        if self.retired.load(Ordering::Relaxed) {
+            return unavailable();
+        }
+        if self.closed.lock().unwrap().contains(&(stage, leg)) {
+            return rejected();
+        }
+        // `commit_vote` refuses a barrier that is not registered in the member's own State.
+        if stage == "commit-vote"
+            && let Some(refusals) = self.lagging.lock().unwrap().get_mut(&(leg, member))
+            && *refusals > 0
+        {
+            *refusals -= 1;
+            return rejected();
+        }
+        // The partial handoff lands between the leg's first vote pass and its next read.
+        let handed = stage == "recover"
+            && *self.late_commit.lock().unwrap() == Some((leg, member))
+            && self
+                .leg_stages_from(0, leg)
+                .iter()
+                .filter(|(sent, _)| *sent == "commit-vote")
+                .count()
+                >= 4;
+        let late_commit = if handed {
+            self.registered.lock().unwrap().as_ref().map(|barrier| {
+                phase_certificates(
+                    &self.request,
+                    &barrier.manifest,
+                    PrivateSettlementPhaseV1::Commit,
+                    barrier.prepared_bundle_digest,
+                )
+                .remove(leg)
+            })
+        } else {
+            None
+        };
+        let material = &self.request.0.materials[leg];
+        let payload_digest = material.payload_digest()?;
+        let conflicting = self.conflicting.lock().unwrap().contains(&member);
+        let mut records = self.records.lock().unwrap();
+        let record = records.entry((leg, member)).or_default();
+        match stage {
+            "availability" => {
+                let upload: PrivateSettlementAvailabilityShareRequestV1 =
+                    norito::json::from_slice(&http.body)?;
+                if conflicting || &upload.material != material {
+                    return refusal(StatusCode::CONFLICT, "private_settlement_conflict");
+                }
+                let disposition = if record.provisional || record.manifest.is_some() {
+                    PrivateSettlementLegUploadDispositionV1::AlreadyStored
+                } else {
+                    PrivateSettlementLegUploadDispositionV1::Stored
+                };
+                if record.manifest.is_none() {
+                    record.provisional = true;
+                }
+                let (_, keys) = self.authority(leg);
+                let share = PrivateSettlementAvailabilityShareV1 {
+                    version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+                    body: material.availability_body,
+                    signer: material.committee_authority.validators[member].clone(),
+                    signature: Signature::try_new(
+                        keys[member].private_key(),
+                        &material.availability_body.signature_preimage()?,
+                    )?
+                    .payload()
+                    .to_vec(),
+                };
+                json(
+                    StatusCode::OK,
+                    &PrivateSettlementAvailabilityShareResponseV1 {
+                        bundle_id: share.body.bundle_id,
+                        payload_digest: share.body.payload_digest,
+                        leg_ordinal: share.body.leg_ordinal,
+                        disposition,
+                        share,
+                    },
+                )
+            }
+            "promotion" => {
+                let upload: PrivateSettlementLegUploadRequestV1 =
+                    norito::json::from_slice(&http.body)?;
+                if conflicting {
+                    return refusal(StatusCode::CONFLICT, "private_settlement_conflict");
+                }
+                validate_availability_certificate_v1(
+                    &upload.payload.availability,
+                    &material.committee_authority,
+                )?;
+                if upload.payload.availability.body.payload_digest != payload_digest
+                    || upload.manifest.legs[leg].payload_digest != payload_digest
+                {
+                    return refusal(StatusCode::CONFLICT, "private_settlement_conflict");
+                }
+                let disposition = match &record.manifest {
+                    Some(manifest) if manifest == &upload.manifest => {
+                        PrivateSettlementLegUploadDispositionV1::AlreadyStored
+                    }
+                    Some(_) => {
+                        return refusal(StatusCode::CONFLICT, "private_settlement_conflict");
+                    }
+                    // Promotion moves only this member's own provisional record.
+                    None if !record.provisional => return unavailable(),
+                    None => {
+                        record.manifest = Some(upload.manifest.clone());
+                        record.provisional = false;
+                        PrivateSettlementLegUploadDispositionV1::Stored
+                    }
+                };
+                json(
+                    StatusCode::OK,
+                    &PrivateSettlementLegUploadResponseV1 {
+                        bundle_id: upload.manifest.bundle_id,
+                        payload_digest,
+                        leg_ordinal: material.statement.leg_ordinal,
+                        disposition,
+                        lifecycle: PrivateSettlementLifecycleDtoV1::Audited,
+                    },
+                )
+            }
+            "recover" => {
+                if record.commit.is_none() {
+                    record.commit = late_commit;
+                }
+                // The sponsor read consults only certified (promoted) records.
+                let Some(manifest) = &record.manifest else {
+                    return unavailable();
+                };
+                let (mut prepare, mut commit) = (record.prepare.clone(), record.commit.clone());
+                if let Some((phase, reads)) = self.fickle.lock().unwrap().get_mut(&(leg, member)) {
+                    *reads += 1;
+                    if *reads > 1 {
+                        if *phase == PrivateSettlementPhaseV1::Prepare {
+                            prepare = None;
+                        }
+                        commit = None;
+                    }
+                }
+                json(
+                    StatusCode::OK,
+                    &PrivateSettlementPhaseCertificatesResponseV1 {
+                        bundle_id: manifest.bundle_id,
+                        payload_digest,
+                        leg_ordinal: material.statement.leg_ordinal,
+                        lifecycle: if commit.is_some() {
+                            PrivateSettlementLifecycleDtoV1::CommitCertified
+                        } else if record.prepared {
+                            PrivateSettlementLifecycleDtoV1::Prepared
+                        } else {
+                            PrivateSettlementLifecycleDtoV1::Audited
+                        },
+                        prepare_certificate: prepare,
+                        commit_certificate: commit,
+                    },
+                )
+            }
+            "prepare-vote" => {
+                let vote: PrivateSettlementPrepareVoteRequestV1 =
+                    norito::json::from_slice(&http.body)?;
+                if record.manifest.as_ref() != Some(&vote.manifest) {
+                    return rejected();
+                }
+                let (authority, _) = self.authority(leg);
+                let body = expected_phase_body_v1(
+                    &vote.manifest,
+                    material.statement.leg_ordinal,
+                    &authority,
+                    PrivateSettlementPhaseV1::Prepare,
+                    private_settlement_reserved_prepared_digest_v1(),
+                )?;
+                // Staging is idempotent for the same transition.
+                record.prepared = true;
+                drop(records);
+                self.vote(leg, member, &body, payload_digest)
+            }
+            "commit-vote" => {
+                let vote: PrivateSettlementCommitVoteRequestV1 =
+                    norito::json::from_slice(&http.body)?;
+                let barrier = vote.barrier;
+                // Commit signing requires this member's own durable equivalent Prepare QC.
+                let own_prepare = record.prepare.as_ref().is_some_and(|own| {
+                    barrier
+                        .prepare_certificates
+                        .get(leg)
+                        .is_some_and(|registered| {
+                            phase_certificates_are_quorum_equivalent_v1(own, registered)
+                        })
+                });
+                if !record.prepared
+                    || !own_prepare
+                    || record.manifest.as_ref() != Some(&barrier.manifest)
+                {
+                    return rejected();
+                }
+                let (authority, _) = self.authority(leg);
+                let body = expected_phase_body_v1(
+                    &barrier.manifest,
+                    material.statement.leg_ordinal,
+                    &authority,
+                    PrivateSettlementPhaseV1::Commit,
+                    barrier.prepared_bundle_digest,
+                )?;
+                drop(records);
+                self.vote(leg, member, &body, payload_digest)
+            }
+            _ => {
+                let handoff: PrivateSettlementPhaseCertificateRequestV1 =
+                    norito::json::from_slice(&http.body)?;
+                let certificate = handoff.certificate;
+                let phase = certificate.body.phase;
+                let Some(manifest) = record.manifest.clone() else {
+                    return rejected();
+                };
+                if manifest != handoff.manifest || !record.prepared {
+                    return rejected();
+                }
+                let (authority, _) = self.authority(leg);
+                let expected = expected_phase_body_v1(
+                    &manifest,
+                    material.statement.leg_ordinal,
+                    &authority,
+                    phase,
+                    certificate.body.prepared_bundle_digest,
+                )?;
+                if validate_phase_certificate_v1(
+                    &certificate,
+                    &expected,
+                    material.statement.leg_ordinal,
+                    &authority,
+                )
+                .is_err()
+                    || (phase == PrivateSettlementPhaseV1::Commit && record.prepare.is_none())
+                {
+                    return rejected();
+                }
+                // Past the Prepare deadline only the registered barrier's certificate repairs
+                // this staged member's custody.
+                let late = self
+                    .prepare_deadline
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|deadline| height > deadline);
+                if phase == PrivateSettlementPhaseV1::Prepare
+                    && late
+                    && !self
+                        .registered
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|barrier| {
+                            barrier.manifest == manifest
+                                && barrier
+                                    .prepare_certificates
+                                    .get(leg)
+                                    .is_some_and(|registered| {
+                                        phase_certificates_are_quorum_equivalent_v1(
+                                            registered,
+                                            &certificate,
+                                        )
+                                    })
+                        })
+                {
+                    return rejected();
+                }
+                let slot = match phase {
+                    PrivateSettlementPhaseV1::Prepare => &mut record.prepare,
+                    PrivateSettlementPhaseV1::Commit => &mut record.commit,
+                };
+                if let Some(existing) = slot.as_ref() {
+                    if !phase_certificates_are_quorum_equivalent_v1(existing, &certificate) {
+                        return rejected();
+                    }
+                } else {
+                    *slot = Some(certificate);
+                }
+                json(
+                    StatusCode::OK,
+                    &PrivateSettlementPhaseCertificateResponseV1 {
+                        bundle_id: manifest.bundle_id,
+                        payload_digest,
+                        leg_ordinal: material.statement.leg_ordinal,
+                        phase,
+                        lifecycle: if record.commit.is_some() {
+                            PrivateSettlementLifecycleDtoV1::CommitCertified
+                        } else {
+                            PrivateSettlementLifecycleDtoV1::Prepared
+                        },
+                    },
+                )
+            }
+        }
+    }
+}
+
+/// A file-backed operation using the SDK's own phase owners against simulated committees.
+fn sidecar_fixture() -> (
+    impl Fn() -> PrivateSettlementOperation,
+    Arc<Transport>,
+    Arc<Sidecars>,
+    Client,
+) {
+    let (open, _, transport, sidecars, sponsor) = sidecar_fixture_with_peer();
+    (open, transport, sidecars, sponsor)
+}
+
+/// As [`sidecar_fixture`], with a second coordinator that has its own durable stores
+/// and the same exact request, sponsor, committees and chain.
+fn sidecar_fixture_with_peer() -> (
+    impl Fn() -> PrivateSettlementOperation,
+    impl Fn() -> PrivateSettlementOperation,
+    Arc<Transport>,
+    Arc<Sidecars>,
+    Client,
+) {
+    sidecar_fixture_with_clock(None)
+}
+
+/// As [`sidecar_fixture_with_peer`]; every operation opened uses `clock`, when given, for both
+/// its workflow engine and its driver instead of the system clock.
+fn sidecar_fixture_with_clock(
+    clock: Option<Arc<dyn WorkflowClock>>,
+) -> (
+    impl Fn() -> PrivateSettlementOperation,
+    impl Fn() -> PrivateSettlementOperation,
+    Arc<Transport>,
+    Arc<Sidecars>,
+    Client,
+) {
+    let native = NativeFinalityFixture::start("private-settlement-prepare-crash-recovery");
+    let verifier = native.verifier();
+    let mut client = client_with_base_url(base_url());
+    client.network_id = native.network_id();
+    client.chain = native.chain_id().parse().unwrap();
+    let (request, _) = prepared(&client);
+    let sidecars = Sidecars::new(&request);
+    let transport = Arc::new(Transport(Mutex::new(World {
+        proofs: BTreeMap::from([(1, native.genesis_proof().clone())]),
+        native,
+        carriers: BTreeMap::new(),
+        receipt: None,
+        submissions: 0,
+        defer_registration_observation: false,
+        defer_terminal_observation: false,
+        hold_finalize: false,
+        reject_register: false,
+        reject_finalize: false,
+        shed_forwarded_register: false,
+        refuse_late_register: false,
+        sidecars: Some(sidecars.clone()),
+    })));
+    let client =
+        client.with_test_http_transport(DefaultHttpTransport::from_shared(transport.clone()));
+    crate::client::evidence_http_tests::mark_data_model_compatible(&client);
+    let account = client.account_client().unwrap();
+    let sponsor = client.clone();
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let coordinator = |name: &'static str| {
+        let (account, request, verifier, dir, clock) = (
+            account.clone(),
+            request.clone(),
+            verifier.clone(),
+            dir.clone(),
+            clock.clone(),
+        );
+        move || {
+            let storage = Arc::new(
+                FileWorkflowStorage::open_or_create(dir.path().join(format!("{name}-settlement")))
+                    .unwrap(),
+            );
+            let finality = Arc::new(
+                FilePrivateSettlementFinality::open(
+                    dir.path().join(format!("{name}-finality")),
+                    &[56; 32],
+                    2 << 20,
+                )
+                .unwrap(),
+            );
+            match &clock {
+                Some(clock) => account.settlement_with_clock(
+                    request.clone(),
+                    storage,
+                    finality,
+                    verifier.clone(),
+                    &PrivateSettlementLegEvidence::default(),
+                    clock.clone(),
+                ),
+                None => {
+                    account.private_settlement(request.clone(), storage, finality, verifier.clone())
+                }
+            }
+            .unwrap()
+        }
+    };
+    (
+        coordinator("original"),
+        coordinator("peer"),
+        transport,
+        sidecars,
+        sponsor,
+    )
+}
+
+fn prepare_state(operation: &PrivateSettlementOperation) -> crate::workflow::RoundStateV1 {
+    operation.load().unwrap().unwrap().steps[PREPARE]
+        .round
+        .as_ref()
+        .expect("the Prepare round identity is durable")
+        .state
+}
+
+/// Read-only recovery sends reads only and leaves Prepare incomplete.
+async fn assert_read_only_recovery_keeps_prepare_pending(
+    open: &(impl Fn() -> PrivateSettlementOperation + Sync),
+    transport: &Transport,
+    sidecars: &Sidecars,
+) {
+    let before = sidecars.request_count();
+    let submissions = transport.0.lock().unwrap().submissions;
+    let recovered = open()
+        .recover(&interrupted_options())
+        .await
+        .expect("read-only recovery reports incomplete Prepare custody as pending");
+    assert!(recovered.outcome.is_none());
+    assert!(
+        sidecars
+            .stages_from(before)
+            .iter()
+            .all(|stage| *stage == "recover"),
+        "read-only recovery only reads: {:?}",
+        sidecars.stages_from(before)
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, submissions);
+    let journal = open().load().unwrap().unwrap();
+    assert!(!journal.steps[PREPARE].is_done());
+    // Register is a transaction step, so its record always exists: nothing was opened.
+    let register = journal.steps[REGISTER]
+        .transaction
+        .as_ref()
+        .expect("transaction step record");
+    assert!(register.attempts.is_empty());
+    assert!(register.unsigned_payload.is_none() && register.signed_transaction.is_none());
+}
+
+/// Resume to a verified settlement; every member of both committees ends with the same QCs.
+async fn assert_resume_settles(
+    open: &(impl Fn() -> PrivateSettlementOperation + Sync),
+    transport: &Transport,
+    sidecars: &Sidecars,
+) -> BTreeMap<(usize, usize), Record> {
+    let settled = match open().run(&PrivateSettlementRunOptions::default()).await {
+        Ok(settled) => settled,
+        Err(error) => panic!(
+            "resume must settle on a healthy committee; register submitted: {}, error: {error:?}",
+            transport.0.lock().unwrap().submissions > 0
+        ),
+    };
+    assert_eq!(
+        settled
+            .outcome
+            .settled_receipt()
+            .expect("verified settlement")
+            .receipt()
+            .finalized_height,
+        3
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    let records = sidecars.records();
+    for leg in 0..2 {
+        let prepare = records[&(leg, 0)].prepare.clone().unwrap();
+        for member in 0..4 {
+            let record = &records[&(leg, member)];
+            assert!(record.prepared && record.manifest.is_some());
+            assert_eq!(record.prepare.as_ref(), Some(&prepare));
+            assert!(record.commit.is_some());
+        }
+    }
+    records
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_prepare_resumes_a_crash_between_round_intent_and_promotion() {
+    // Zero members: the stop follows the durable round intent before any promotion arrives.
+    // Two members: promotion reached fewer than three members of each committee.
+    for promoted in [0, 2] {
+        let (open, transport, sidecars, _) = sidecar_fixture();
+        sidecars.cut("promotion", promoted..4);
+        assert!(open().run(&interrupted_options()).await.is_err());
+        let operation = open();
+        let journal = operation.load().unwrap().unwrap();
+        assert!(journal.steps[AVAILABILITY].is_done());
+        assert_eq!(
+            prepare_state(&operation),
+            crate::workflow::RoundStateV1::RoundStarted
+        );
+        drop(operation);
+        let records = sidecars.records();
+        for leg in 0..2 {
+            for member in 0..4 {
+                let record = &records[&(leg, member)];
+                assert_eq!(record.manifest.is_some(), member < promoted);
+                assert!(!record.prepared);
+            }
+        }
+        sidecars.restore();
+        assert_read_only_recovery_keeps_prepare_pending(&open, &transport, &sidecars).await;
+        assert_resume_settles(&open, &transport, &sidecars).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_resume_redistributes_a_prepare_certificate_held_below_quorum() {
+    // Every member staged and voted; the coordinator stopped after one QC handoff per leg.
+    for read_only_first in [false, true] {
+        let (open, transport, sidecars, _) = sidecar_fixture();
+        sidecars.cut("prepare-handoff", 1..4);
+        assert!(open().run(&interrupted_options()).await.is_err());
+        let records = sidecars.records();
+        let mut originals = Vec::new();
+        for leg in 0..2 {
+            originals.push(
+                records[&(leg, 0)]
+                    .prepare
+                    .clone()
+                    .expect("one handoff arrived"),
+            );
+            for member in 0..4 {
+                assert!(records[&(leg, member)].prepared);
+                assert_eq!(records[&(leg, member)].prepare.is_some(), member == 0);
+            }
+        }
+        sidecars.restore();
+        if read_only_first {
+            assert_read_only_recovery_keeps_prepare_pending(&open, &transport, &sidecars).await;
+        }
+        // Register is signed only after three distinct members hold the Prepare QC; Commit
+        // then finds a quorum of members able to sign, so the bundle settles.
+        let records = assert_resume_settles(&open, &transport, &sidecars).await;
+        for (leg, original) in originals.iter().enumerate() {
+            assert_eq!(
+                records[&(leg, 3)].prepare.as_ref(),
+                Some(original),
+                "resume redistributes the original certificate bytes"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_prepare_resume_fails_closed_on_conflicting_leg_custody() {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    sidecars.cut("promotion", 0..4);
+    assert!(open().run(&interrupted_options()).await.is_err());
+    sidecars.restore();
+    // Two members now retain different material under this leg's identity.
+    sidecars.conflicting.lock().unwrap().extend([2, 3]);
+    let before = sidecars.request_count();
+    assert!(
+        open()
+            .run(&PrivateSettlementRunOptions::default())
+            .await
+            .is_err()
+    );
+    let stages = sidecars.stages_from(before);
+    assert!(
+        stages
+            .iter()
+            .all(|stage| ["recover", "promotion", "availability"].contains(stage)),
+        "no vote or handoff is requested without three promoted members: {stages:?}"
+    );
+    assert!(!open().load().unwrap().unwrap().steps[PREPARE].is_done());
+    assert_eq!(transport.0.lock().unwrap().submissions, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_prepare_resumes_while_one_member_keeps_refusing_admission() {
+    // Typed admission (429, and 503 overloaded after its retries) and a 503 service error alike.
+    for refusing in [
+        Refusing::AccountBusy,
+        Refusing::Overloaded,
+        Refusing::ServiceUnavailable,
+    ] {
+        let (open, transport, sidecars, _) = sidecar_fixture();
+        // The stop follows the durable round intent before any promotion arrives, so every
+        // member holds only provisional material and answers the recovery read with 404.
+        sidecars.cut("promotion", 0..4);
+        assert!(open().run(&interrupted_options()).await.is_err());
+        sidecars.restore();
+        // From now on member 3 of both committees refuses every request.
+        sidecars.refusing.lock().unwrap().insert(3, refusing);
+        // The three members that did not refuse can still form a quorum: pending, not failed.
+        assert_read_only_recovery_keeps_prepare_pending(&open, &transport, &sidecars).await;
+        let before = sidecars.request_count();
+        let settled = match open().run(&PrivateSettlementRunOptions::default()).await {
+            Ok(settled) => settled,
+            Err(error) => {
+                panic!(
+                    "one refusing member ({refusing:?}) must not block three healthy ones: {error:?}"
+                )
+            }
+        };
+        assert_eq!(
+            settled
+                .outcome
+                .settled_receipt()
+                .expect("verified settlement")
+                .receipt()
+                .finalized_height,
+            3
+        );
+        assert_eq!(transport.0.lock().unwrap().submissions, 2);
+        let records = sidecars.records();
+        for leg in 0..2 {
+            let prepare = records[&(leg, 0)].prepare.clone().expect("Prepare QC");
+            for member in 0..3 {
+                let record = &records[&(leg, member)];
+                assert!(record.prepared && record.manifest.is_some());
+                assert_eq!(record.prepare.as_ref(), Some(&prepare));
+                assert!(record.commit.is_some());
+            }
+            // The refusing member kept only its provisional upload ...
+            let refusing = &records[&(leg, 3)];
+            assert!(refusing.provisional && refusing.manifest.is_none() && !refusing.prepared);
+            assert!(refusing.prepare.is_none() && refusing.commit.is_none());
+            // ... although it was asked at each stage that fans out to the whole committee.
+            let asked = sidecars
+                .leg_stages_from(before, leg)
+                .into_iter()
+                .filter_map(|(stage, member)| (member == 3).then_some(stage))
+                .collect::<BTreeSet<_>>();
+            assert!(
+                ["recover", "promotion", "prepare-vote", "commit-vote"]
+                    .iter()
+                    .all(|stage| asked.contains(stage)),
+                "{refusing:?}, leg {leg}: {asked:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_resumes_while_one_member_answers_503() {
+    for refusing in [Refusing::Overloaded, Refusing::ServiceUnavailable] {
+        let (open, transport, sidecars, _) = sidecar_fixture();
+        // Every Commit QC handoff is lost, so Commit is pending on both legs.
+        sidecars.cut("commit-handoff", 0..4);
+        assert!(open().run(&interrupted_options()).await.is_err());
+        let journal = open().load().unwrap().unwrap();
+        assert!(journal.steps[REGISTER].is_done());
+        assert!(!journal.steps[COMMIT].is_done());
+        sidecars.restore();
+        // From now on member 3 of both committees answers every request with this 503.
+        sidecars.refusing.lock().unwrap().insert(3, refusing);
+        let before = sidecars.request_count();
+        let settled = match open().run(&PrivateSettlementRunOptions::default()).await {
+            Ok(settled) => settled,
+            Err(error) => {
+                panic!("one member answering {refusing:?} ended the Commit resume: {error:?}")
+            }
+        };
+        assert_eq!(
+            settled
+                .outcome
+                .settled_receipt()
+                .expect("verified settlement")
+                .receipt()
+                .finalized_height,
+            3
+        );
+        assert_eq!(transport.0.lock().unwrap().submissions, 2);
+        let records = sidecars.records();
+        for leg in 0..2 {
+            let commit = records[&(leg, 0)].commit.clone().expect("Commit QC");
+            assert_eq!(commit.signers_bitmap, 0b0111);
+            for member in 0..3 {
+                assert_eq!(records[&(leg, member)].commit.as_ref(), Some(&commit));
+            }
+            assert!(records[&(leg, 3)].commit.is_none());
+            // Member 3 was still asked to vote: its answer only cost its own vote.
+            assert!(
+                sidecars
+                    .leg_stages_from(before, leg)
+                    .contains(&("commit-vote", 3)),
+                "{refusing:?}, leg {leg}"
+            );
+        }
+    }
+}
+
+/// Options whose observation timeout is `budget` and whose poll interval is 10 ms.
+fn lag_options(budget: Duration) -> PrivateSettlementRunOptions {
+    let mut options = PrivateSettlementRunOptions::default();
+    options.workflow.observation_timeout = budget;
+    options.workflow.poll_interval = Duration::from_millis(10);
+    options
+}
+
+/// The Register is Applied, but two of the four voters of leg 0 do not see it yet: each refuses
+/// its first two Commit votes with the uniform phase rejection, then votes. One call settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_waits_for_two_voters_that_do_not_yet_see_the_registration() {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    sidecars.lag(0, 2..4, 2);
+    let settled = match open().run(&lag_options(Duration::from_secs(20))).await {
+        Ok(settled) => settled,
+        Err(error) => {
+            panic!("two voters that see the applied Register late must not end the call: {error:?}")
+        }
+    };
+    assert_eq!(
+        settled
+            .outcome
+            .settled_receipt()
+            .expect("verified settlement")
+            .receipt()
+            .finalized_height,
+        3
+    );
+    // Register and Finalize only: no other carrier, and no Abort.
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    let records = sidecars.records();
+    for leg in 0..2 {
+        let commit = records[&(leg, 0)].commit.clone().expect("Commit QC");
+        assert_eq!(commit.signers_bitmap, 0b0111);
+        for member in 0..4 {
+            assert_eq!(records[&(leg, member)].commit.as_ref(), Some(&commit));
+        }
+    }
+    for member in 0..4 {
+        // Leg 0 was collected three times: two refused passes and the one that formed the QC.
+        assert_eq!(
+            sidecars.commit_votes_from(0, 0, member),
+            3,
+            "member {member}"
+        );
+        // Leg 1 completed in the first pass and was kept: its committee voted once.
+        assert_eq!(
+            sidecars.commit_votes_from(0, 1, member),
+            1,
+            "member {member}"
+        );
+    }
+}
+
+/// A 5 s observation timeout and a 500 ms poll interval.
+fn short_wait_options() -> PrivateSettlementRunOptions {
+    let mut options = lag_options(Duration::from_secs(5));
+    options.workflow.poll_interval = Duration::from_millis(500);
+    options
+}
+
+/// Scripted time for a Commit wait.
+///
+/// As an operation's workflow clock it moves only when the call sleeps (by the requested
+/// duration plus that sleep's scripted lateness) or when a scripted Commit collection takes
+/// time, so a wait's schedule is exact whatever the host's load. Wrapped around the
+/// operation's own phase owner, it records when each active Commit collection starts and runs
+/// every collection unchanged against the simulated committees.
+struct ScriptedCommit {
+    now: AtomicU64,
+    phases: OnceLock<Arc<dyn SettlementPhases>>,
+    context: OnceLock<Arc<Mutex<Option<PublicContext>>>>,
+    // Milliseconds that the active Commit collection with this number (from 0) takes.
+    durations: BTreeMap<usize, u64>,
+    // Milliseconds by which the sleep with this number wakes late. Only sleeps after the first
+    // active Commit collection started are numbered, from 0.
+    late: BTreeMap<usize, u64>,
+    // The numbered sleep during which the driver loses its public context, so that the next
+    // local height check fails with a binding error.
+    lose_context: Option<usize>,
+    // Start and pass of every active Commit collection.
+    starts: Mutex<Vec<(u64, PhasePass)>>,
+    sleeps: AtomicUsize,
+}
+
+impl ScriptedCommit {
+    fn new(
+        durations: &[(usize, u64)],
+        late: &[(usize, u64)],
+        lose_context: Option<usize>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            now: AtomicU64::new(SystemWorkflowClock::new().now_unix_ms()),
+            phases: OnceLock::new(),
+            context: OnceLock::new(),
+            durations: durations.iter().copied().collect(),
+            late: late.iter().copied().collect(),
+            lose_context,
+            starts: Mutex::new(Vec::new()),
+            sleeps: AtomicUsize::new(0),
+        })
+    }
+
+    /// Collections take no time and every sleep wakes on time.
+    fn instantaneous() -> Arc<Self> {
+        Self::new(&[], &[], None)
+    }
+
+    /// A sidecar fixture whose every operation runs on this clock.
+    fn fixture(
+        self: &Arc<Self>,
+    ) -> (
+        impl Fn() -> PrivateSettlementOperation,
+        Arc<Transport>,
+        Arc<Sidecars>,
+    ) {
+        let clock: Arc<dyn WorkflowClock> = self.clone();
+        let (open, _, transport, sidecars, _) = sidecar_fixture_with_clock(Some(clock));
+        (open, transport, sidecars)
+    }
+
+    /// `operation`, its own phase owner wrapped by this script.
+    fn wrap(
+        self: &Arc<Self>,
+        mut operation: PrivateSettlementOperation,
+    ) -> PrivateSettlementOperation {
+        assert!(self.phases.set(operation.driver.phases.clone()).is_ok());
+        assert!(self.context.set(operation.driver.state.clone()).is_ok());
+        Arc::get_mut(&mut operation.driver).unwrap().phases = self.clone();
+        operation
+    }
+
+    /// When each active Commit collection started, in milliseconds after the first one. Only
+    /// the first is the call's active pass; every later one is a repeat.
+    fn starts(&self) -> Vec<u64> {
+        let starts = self.starts.lock().unwrap();
+        for (number, (_, pass)) in starts.iter().enumerate() {
+            let expected = if number == 0 {
+                PhasePass::Active
+            } else {
+                PhasePass::Repeat
+            };
+            assert_eq!(*pass, expected, "collection {number}");
+        }
+        starts
+            .iter()
+            .map(|(start, _)| start - starts[0].0)
+            .collect()
+    }
+}
+
+impl WorkflowClock for ScriptedCommit {
+    fn now_unix_ms(&self) -> u64 {
+        self.now.load(Ordering::SeqCst)
+    }
+
+    fn sleep(&self, duration: Duration) -> WorkflowFuture<'_, ()> {
+        let mut milliseconds = u64::try_from(duration.as_millis()).unwrap();
+        if !self.starts.lock().unwrap().is_empty() {
+            let sleep = self.sleeps.fetch_add(1, Ordering::SeqCst);
+            milliseconds += self.late.get(&sleep).copied().unwrap_or(0);
+            if self.lose_context == Some(sleep) {
+                *self.context.get().unwrap().lock().unwrap() = None;
+            }
+        }
+        self.now.fetch_add(milliseconds, Ordering::SeqCst);
+        Box::pin(async {})
+    }
+}
+
+impl SettlementPhases for ScriptedCommit {
+    fn run(
+        &self,
+        phase: usize,
+        journal: WorkflowJournalV1,
+        pass: PhasePass,
+    ) -> WorkflowFuture<'_, PhaseRun> {
+        Box::pin(async move {
+            let phases = self.phases.get().unwrap();
+            if phase != COMMIT || pass == PhasePass::Probe {
+                return phases.run(phase, journal, pass).await;
+            }
+            let number = {
+                let mut starts = self.starts.lock().unwrap();
+                starts.push((self.now_unix_ms(), pass));
+                starts.len() - 1
+            };
+            let collection = phases.run(phase, journal, pass).await;
+            let took = self.durations.get(&number).copied().unwrap_or(0);
+            self.now.fetch_add(took, Ordering::SeqCst);
+            collection
+        })
+    }
+
+    fn forget_settled(
+        &self,
+        journal: &WorkflowJournalV1,
+    ) -> std::result::Result<(), PrivateSettlementError> {
+        self.phases.get().unwrap().forget_settled(journal)
+    }
+}
+
+/// One start every `interval` milliseconds from 0 through `last`.
+fn every(interval: u64, last: u64) -> Vec<u64> {
+    (0..=last / interval)
+        .map(|start| start * interval)
+        .collect()
+}
+
+/// The typed phase quorum error of a run, its verified votes and its phase-rejected members.
+fn quorum_shortfall(
+    result: &std::result::Result<PrivateSettlementResult, PrivateSettlementError>,
+) -> (usize, Vec<usize>) {
+    match result {
+        Err(PrivateSettlementError::Protocol(error)) => {
+            let typed = error
+                .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                .unwrap_or_else(|| panic!("typed phase quorum error, not {error:?}"));
+            (
+                typed.verified_votes(),
+                typed.phase_rejected_roster_indices().to_vec(),
+            )
+        }
+        other => panic!("typed phase quorum error, not {other:?}"),
+    }
+}
+
+/// The run stopped in Commit: Register applied once, no Finalize or Abort, the Commit round
+/// started and still resumable.
+fn assert_stopped_in_commit(open: &impl Fn() -> PrivateSettlementOperation, transport: &Transport) {
+    assert_eq!(transport.0.lock().unwrap().submissions, 1);
+    let journal = open().load().unwrap().unwrap();
+    assert!(journal.steps[REGISTER].is_done());
+    assert!(!journal.steps[COMMIT].is_done());
+    assert_eq!(
+        journal.steps[COMMIT]
+            .round
+            .as_ref()
+            .expect("the Commit round identity is durable")
+            .state,
+        crate::workflow::RoundStateV1::RoundStarted
+    );
+    assert!(
+        journal.steps[FINALIZE]
+            .transaction
+            .as_ref()
+            .is_none_or(|transaction| transaction.attempts.is_empty())
+    );
+}
+
+/// The index of the first Commit vote request sent to any member.
+fn first_commit_vote(sidecars: &Sidecars) -> usize {
+    sidecars
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .position(|(stage, _, _)| *stage == "commit-vote")
+        .expect("a Commit vote was requested")
+}
+
+/// Every member of leg 0 was asked for `leg0` Commit votes and every member of leg 1 for `leg1`.
+fn assert_commit_votes(sidecars: &Sidecars, leg0: usize, leg1: usize) {
+    for member in 0..4 {
+        assert_eq!(
+            sidecars.commit_votes_from(0, 0, member),
+            leg0,
+            "leg 0 member {member}"
+        );
+        assert_eq!(
+            sidecars.commit_votes_from(0, 1, member),
+            leg1,
+            "leg 1 member {member}"
+        );
+    }
+}
+
+/// Two voters of leg 0 never see the Register within the call's budget. The call repeats the
+/// Commit collection only within its observation timeout and then returns the typed phase
+/// quorum error; a later call resumes the journaled round and settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_wait_ends_with_the_typed_shortfall_and_a_later_call_resumes() {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.lag(0, 2..4, usize::MAX);
+    let result = scripted.wrap(open()).run(&short_wait_options()).await;
+    assert_eq!(quorum_shortfall(&result), (2, vec![2, 3]));
+    // Collections that take no time start every 500 ms through exactly 5 s, and none later.
+    assert_eq!(scripted.starts(), every(500, 5_000));
+    // Each collection asked every member of leg 0 once; leg 1 completed in the first and was
+    // kept.
+    assert_commit_votes(&sidecars, 11, 1);
+    assert_stopped_in_commit(&open, &transport);
+    let records = sidecars.records();
+    for member in 0..4 {
+        assert!(records[&(0, member)].commit.is_none());
+    }
+    // Each lagging member refuses once more, then votes: the resumed round waits again.
+    sidecars.lag(0, 2..4, 1);
+    let before = sidecars.request_count();
+    let settled = match open().run(&lag_options(Duration::from_secs(20))).await {
+        Ok(settled) => settled,
+        Err(error) => panic!("the journaled Commit round must resume: {error:?}"),
+    };
+    settled
+        .outcome
+        .settled_receipt()
+        .expect("verified settlement");
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    let records = sidecars.records();
+    for leg in 0..2 {
+        let commit = records[&(leg, 0)].commit.clone().expect("Commit QC");
+        for member in 0..4 {
+            assert_eq!(records[&(leg, member)].commit.as_ref(), Some(&commit));
+        }
+    }
+    for member in 0..4 {
+        // One refused pass and the one that formed the QC.
+        assert_eq!(sidecars.commit_votes_from(before, 0, member), 2);
+        // Leg 1's QC was already held by its whole committee: read, never voted again.
+        assert_eq!(sidecars.commit_votes_from(before, 1, member), 0);
+    }
+}
+
+/// Every member of leg 0 refuses its Commit vote for good. The uniform refusal names no cause,
+/// so the call waits within its budget as for lagging members, then returns the typed phase
+/// quorum error. It sends no QC handoff or other write for that leg, no Finalize and no Abort.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_wait_never_outlasts_its_budget_for_an_invalid_leg() {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.closed.lock().unwrap().insert(("commit-vote", 0));
+    let result = scripted.wrap(open()).run(&short_wait_options()).await;
+    assert_eq!(quorum_shortfall(&result), (0, vec![0, 1, 2, 3]));
+    assert_eq!(scripted.starts(), every(500, 5_000));
+    assert_commit_votes(&sidecars, 11, 1);
+    let stages = sidecars.leg_stages_from(first_commit_vote(&sidecars), 0);
+    assert!(
+        stages
+            .iter()
+            .all(|(stage, _)| ["commit-vote", "recover"].contains(stage)),
+        "a refused leg is only read and asked to vote: {stages:?}"
+    );
+    assert_stopped_in_commit(&open, &transport);
+    assert!(
+        sidecars
+            .records()
+            .iter()
+            .all(|((leg, _), record)| *leg != 0 || record.commit.is_none())
+    );
+}
+
+/// A timer that wakes late moves every later start. A wake past the budget starts nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_wait_starts_no_collection_after_a_late_wake() {
+    for (late, starts) in [
+        // The tenth sleep, due to end at exactly 5 s, wakes 1 ms late: nothing starts then.
+        ((9, 1), every(500, 4_500)),
+        // The third sleep wakes 250 ms late; starts follow its wake until one more poll
+        // interval no longer fits.
+        (
+            (2, 250),
+            vec![
+                0, 500, 1_000, 1_750, 2_250, 2_750, 3_250, 3_750, 4_250, 4_750,
+            ],
+        ),
+    ] {
+        let scripted = ScriptedCommit::new(&[], &[late], None);
+        let (open, transport, sidecars) = scripted.fixture();
+        sidecars.lag(0, 2..4, usize::MAX);
+        let result = scripted.wrap(open()).run(&short_wait_options()).await;
+        assert_eq!(quorum_shortfall(&result), (2, vec![2, 3]), "{late:?}");
+        assert_eq!(scripted.starts(), starts, "{late:?}");
+        assert_commit_votes(&sidecars, starts.len(), 1);
+        assert_stopped_in_commit(&open, &transport);
+    }
+}
+
+/// The budget runs from the first collection's start. A first collection that leaves less than
+/// one poll interval of it is not repeated; one that leaves exactly one is repeated once, at
+/// the budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_wait_counts_the_first_collection_against_its_budget() {
+    for (took, starts) in [(4_501, vec![0]), (4_500, vec![0, 5_000])] {
+        let scripted = ScriptedCommit::new(&[(0, took)], &[], None);
+        let (open, transport, sidecars) = scripted.fixture();
+        sidecars.lag(0, 2..4, usize::MAX);
+        let result = scripted.wrap(open()).run(&short_wait_options()).await;
+        assert_eq!(quorum_shortfall(&result), (2, vec![2, 3]), "{took}");
+        assert_eq!(scripted.starts(), starts, "{took}");
+        assert_commit_votes(&sidecars, starts.len(), 1);
+        assert_stopped_in_commit(&open, &transport);
+    }
+}
+
+/// The budget bounds when a collection may start, not when it ends. The last one starts at
+/// exactly 5 s, forms the QC and returns 3 s later, and the call settles with its result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_wait_keeps_a_last_collection_that_ends_after_the_budget() {
+    let scripted = ScriptedCommit::new(&[(10, 3_000)], &[], None);
+    let (open, transport, sidecars) = scripted.fixture();
+    // Members 2 and 3 of leg 0 refuse the votes of the first ten collections, then vote.
+    sidecars.lag(0, 2..4, 10);
+    let settled = match scripted.wrap(open()).run(&short_wait_options()).await {
+        Ok(settled) => settled,
+        Err(error) => panic!("the last permitted collection's QC must settle: {error:?}"),
+    };
+    assert_eq!(
+        settled
+            .outcome
+            .settled_receipt()
+            .expect("verified settlement")
+            .receipt()
+            .finalized_height,
+        3
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    assert_eq!(scripted.starts(), every(500, 5_000));
+    assert_commit_votes(&sidecars, 11, 1);
+    let records = sidecars.records();
+    for leg in 0..2 {
+        let commit = records[&(leg, 0)].commit.clone().expect("Commit QC");
+        assert_eq!(commit.signers_bitmap, 0b0111);
+        for member in 0..4 {
+            assert_eq!(records[&(leg, member)].commit.as_ref(), Some(&commit));
+        }
+    }
+}
+
+/// However long the budget, one call starts at most 64 repeats of its Commit collection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_wait_starts_at_most_sixty_four_repeats() {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.lag(0, 2..4, usize::MAX);
+    let mut options = short_wait_options();
+    options.workflow.observation_timeout = Duration::from_secs(3_600);
+    let result = scripted.wrap(open()).run(&options).await;
+    assert_eq!(quorum_shortfall(&result), (2, vec![2, 3]));
+    assert_eq!(scripted.starts(), every(500, 32_000));
+    assert_eq!(
+        scripted.starts().len(),
+        1 + MAX_COMMIT_COLLECTION_REPEATS as usize
+    );
+    assert_commit_votes(&sidecars, 65, 1);
+    assert_stopped_in_commit(&open, &transport);
+}
+
+/// The local height check before a repeat runs after the poll delay, and its own local failure
+/// ends the call with that failure and no further request. Here the driver loses its public
+/// context during the first delay, which fails the check's binding.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_wait_returns_a_failed_local_height_check() {
+    let scripted = ScriptedCommit::new(&[], &[], Some(0));
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.lag(0, 2..4, usize::MAX);
+    match scripted.wrap(open()).run(&short_wait_options()).await {
+        Err(PrivateSettlementError::Binding) => {}
+        other => panic!("the local height check's own failure, not {other:?}"),
+    }
+    assert_eq!(scripted.starts(), vec![0]);
+    assert_commit_votes(&sidecars, 1, 1);
+    assert_stopped_in_commit(&open, &transport);
+}
+
+/// Voting on leg 0 has closed (every member refuses its Commit vote) when another authorized
+/// coordinator's partial handoff leaves the leg's genuine Commit QC with one member. The repeat
+/// reads the leg as the wallet's continuation does (three bound replies and one verified Commit
+/// QC) instead of asking for votes again, and the same call settles while Finalize is still
+/// admissible.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_wait_takes_a_commit_qc_that_one_member_reports_late() {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    sidecars.closed.lock().unwrap().insert(("commit-vote", 0));
+    *sidecars.late_commit.lock().unwrap() = Some((0, 0));
+    let settled = match open().run(&lag_options(Duration::from_secs(20))).await {
+        Ok(settled) => settled,
+        Err(error) => panic!("a verified Commit QC at one member must settle the call: {error:?}"),
+    };
+    assert_eq!(
+        settled
+            .outcome
+            .settled_receipt()
+            .expect("verified settlement")
+            .receipt()
+            .finalized_height,
+        3
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    let records = sidecars.records();
+    let commit = records[&(0, 0)]
+        .commit
+        .clone()
+        .expect("the handed Commit QC");
+    assert_eq!(commit.signers_bitmap, 0b0111);
+    for member in 1..4 {
+        assert!(records[&(0, member)].commit.is_none(), "member {member}");
+    }
+    // Only the first collection asked leg 0 for votes; leg 1 completed then and was kept.
+    assert_commit_votes(&sidecars, 1, 1);
+    // After its refused votes leg 0 was only read: no repair, vote or QC handoff.
+    let stages = sidecars.leg_stages_from(first_commit_vote(&sidecars), 0);
+    assert!(
+        stages
+            .iter()
+            .all(|(stage, _)| ["commit-vote", "recover"].contains(stage)),
+        "{stages:?}"
+    );
+}
+
+/// A shortfall that refusals do not explain ends the call after one collection: here two
+/// Commit votes of leg 0 never arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_does_not_repeat_a_shortfall_of_lost_votes() {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    sidecars.cut_leg("commit-vote", 0, 2..4);
+    let (verified, rejected) =
+        quorum_shortfall(&open().run(&lag_options(Duration::from_secs(20))).await);
+    assert_eq!((verified, rejected.as_slice()), (2, &[][..]));
+    for member in 0..4 {
+        assert_eq!(
+            sidecars.commit_votes_from(0, 0, member),
+            1,
+            "member {member}"
+        );
+    }
+    assert_stopped_in_commit(&open, &transport);
+}
+
+/// An observed typed admission refusal is returned as before and never repeated, even beside
+/// a phase rejection that the votes and refusals together could have outweighed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_does_not_repeat_a_typed_admission_refusal() {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    // Availability completes first; every promotion is lost.
+    sidecars.cut("promotion", 0..4);
+    assert!(open().run(&interrupted_options()).await.is_err());
+    sidecars.restore();
+    sidecars
+        .refusing
+        .lock()
+        .unwrap()
+        .insert(3, Refusing::AccountBusy);
+    sidecars.lag(0, 2..3, usize::MAX);
+    let before = sidecars.request_count();
+    match open().run(&lag_options(Duration::from_secs(20))).await {
+        Err(PrivateSettlementError::Admission(PrivateSettlementAdmissionError::AccountBusy {
+            ..
+        })) => {}
+        other => panic!("the observed typed admission refusal, not {other:?}"),
+    }
+    for member in 0..4 {
+        assert_eq!(
+            sidecars.commit_votes_from(before, 0, member),
+            1,
+            "member {member}"
+        );
+    }
+    assert_stopped_in_commit(&open, &transport);
+}
+
+/// How the sibling of the lagging leg fails in the same Commit collection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SiblingFailure {
+    /// Two members of the sibling's committee answer account-busy: a typed admission refusal,
+    /// which the fan-out ranks below the lagging leg's ordinary failure.
+    Busy,
+    /// Two of the sibling's Commit votes never arrive.
+    Lost,
+    /// The sibling's leg worker panics while it counts the votes (member 0's failed vote
+    /// panics when the worker drops it) and is joined as a panicked thread.
+    Panicked,
+}
+
+/// A failed sibling leg that the uniform refusal does not explain vetoes the repeat, whichever
+/// leg's error the leg fan-out returns. The call returns exactly the error that one collection
+/// returned before repeats existed and asks each member once.
+async fn assert_sibling_failure_vetoes_the_repeat(
+    lagging: usize,
+    sibling: usize,
+    failure: SiblingFailure,
+) {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    sidecars.lag(lagging, 2..4, usize::MAX);
+    match failure {
+        SiblingFailure::Busy => {
+            sidecars.leg_refusing.lock().unwrap().extend(
+                (2..4).map(|member| (("commit-vote", sibling, member), Refusing::AccountBusy)),
+            )
+        }
+        SiblingFailure::Lost => sidecars.cut_leg("commit-vote", sibling, 2..4),
+        SiblingFailure::Panicked => {
+            *sidecars.leg_fault.lock().unwrap() = Some(("commit-vote", sibling, 0));
+        }
+    }
+    let result = open().run(&lag_options(Duration::from_secs(20))).await;
+    // An ordinary failure outranks a transient admission refusal, and otherwise the first
+    // failed leg in leg order decides; a later leg's panic is discarded.
+    let expected = if failure == SiblingFailure::Lost && sibling == 0 {
+        (2, vec![])
+    } else {
+        (2, vec![2, 3])
+    };
+    assert_eq!(quorum_shortfall(&result), expected);
+    assert_commit_votes(&sidecars, 1, 1);
+    assert_stopped_in_commit(&open, &transport);
+    if failure == SiblingFailure::Panicked {
+        assert_eq!(
+            *sidecars.fault_drops.lock().unwrap(),
+            vec![Some(format!("aps-leg-{sibling}"))],
+            "the sibling's own leg worker panicked, not a committee request worker"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_does_not_repeat_beside_a_later_busy_leg() {
+    assert_sibling_failure_vetoes_the_repeat(0, 1, SiblingFailure::Busy).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_does_not_repeat_beside_an_earlier_busy_leg() {
+    assert_sibling_failure_vetoes_the_repeat(1, 0, SiblingFailure::Busy).await;
+}
+
+/// The first failed leg's refused shortfall would be returned; the later leg's lost votes
+/// still veto the repeat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_does_not_repeat_beside_a_later_leg_with_lost_votes() {
+    assert_sibling_failure_vetoes_the_repeat(0, 1, SiblingFailure::Lost).await;
+}
+
+/// A control: the earlier leg's lost votes decide, and that error never qualified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_does_not_repeat_beside_an_earlier_leg_with_lost_votes() {
+    assert_sibling_failure_vetoes_the_repeat(1, 0, SiblingFailure::Lost).await;
+}
+
+/// The first failed leg's refused shortfall is returned; the later leg's panicked worker, whose
+/// leg never reports an error of its own, still vetoes the repeat. An earlier panicked leg
+/// resumes its panic instead, as the leg fan-out's own tests show.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_does_not_repeat_beside_a_later_panicked_leg_worker() {
+    assert_sibling_failure_vetoes_the_repeat(0, 1, SiblingFailure::Panicked).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_prepare_resume_reuses_a_completed_leg_after_its_window_closed() {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    // Leg 0 completes Prepare on all four members; the coordinator stops before any leg-1
+    // QC handoff arrives.
+    sidecars.cut_leg("prepare-handoff", 1, 0..4);
+    assert!(open().run(&interrupted_options()).await.is_err());
+    assert!(!open().load().unwrap().unwrap().steps[PREPARE].is_done());
+    let records = sidecars.records();
+    let completed = records[&(0, 0)]
+        .prepare
+        .clone()
+        .expect("leg 0 holds its QC");
+    for member in 0..4 {
+        assert_eq!(records[&(0, member)].prepare.as_ref(), Some(&completed));
+        assert!(records[&(1, member)].prepared);
+        assert!(records[&(1, member)].prepare.is_none());
+    }
+    sidecars.restore();
+    // Leg 0 was stored first, so its Prepare window closes first: its members now reject
+    // Prepare votes and ordinary Prepare QC handoffs. Leg 1's window is still open.
+    sidecars
+        .closed
+        .lock()
+        .unwrap()
+        .extend([("prepare-vote", 0), ("prepare-handoff", 0)]);
+    let before = sidecars.request_count();
+    let settled = match open().run(&PrivateSettlementRunOptions::default()).await {
+        Ok(settled) => settled,
+        Err(error) => panic!("the completed leg must not block its pending sibling: {error:?}"),
+    };
+    assert_eq!(
+        settled
+            .outcome
+            .settled_receipt()
+            .expect("verified settlement")
+            .receipt()
+            .finalized_height,
+        3
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    // In Prepare the completed committee is only read: no promotion, vote or handoff.
+    let completed_committee = sidecars.leg_stages_from(before, 0);
+    assert!(
+        completed_committee
+            .iter()
+            .all(|(stage, _)| ["recover", "commit-vote", "commit-handoff"].contains(stage)),
+        "{completed_committee:?}"
+    );
+    let pending_committee = sidecars.leg_stages_from(before, 1);
+    assert!(
+        ["promotion", "prepare-vote", "prepare-handoff"]
+            .iter()
+            .all(|stage| pending_committee.iter().any(|(sent, _)| sent == stage)),
+        "{pending_committee:?}"
+    );
+    let records = sidecars.records();
+    let certified = records[&(1, 0)]
+        .prepare
+        .clone()
+        .expect("leg 1 completes Prepare");
+    for member in 0..4 {
+        assert_eq!(records[&(0, member)].prepare.as_ref(), Some(&completed));
+        assert_eq!(records[&(1, member)].prepare.as_ref(), Some(&certified));
+        assert!(records[&(0, member)].commit.is_some());
+        assert!(records[&(1, member)].commit.is_some());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_cold_reopen_before_prepare_finds_a_peer_settlement() {
+    let (open, open_peer, transport, sidecars, _) = sidecar_fixture_with_peer();
+    // This coordinator stops after durable availability, before any promotion arrives.
+    sidecars.cut("promotion", 0..4);
+    assert!(open().run(&interrupted_options()).await.is_err());
+    sidecars.restore();
+    // Another coordinator holding the same exact request settles the bundle meanwhile.
+    let settled = open_peer()
+        .run(&PrivateSettlementRunOptions::default())
+        .await
+        .expect("the other coordinator settles");
+    let finalize = settled
+        .outcome
+        .settled_receipt()
+        .expect("verified settlement")
+        .transaction_hash();
+    // Signed retention passes: no member serves this sponsor's phase evidence any more.
+    sidecars.retired.store(true, Ordering::Relaxed);
+    let journal = open().load().unwrap().unwrap();
+    assert!(journal.steps[AVAILABILITY].is_done());
+    assert!(!journal.steps[PREPARE].is_done());
+    let submissions = transport.0.lock().unwrap().submissions;
+    // Two cold reopens: the first authenticates the executed Finalize, the second reuses the
+    // pinned terminal without another proof read.
+    let mut cached = interrupted_options();
+    cached.max_finality_proof_reads = 0;
+    for options in [interrupted_options(), cached] {
+        let recovered = open()
+            .recover(&options)
+            .await
+            .expect("read-only recovery")
+            .outcome
+            .expect("the settlement is this wallet's verified outcome");
+        let receipt = recovered.settled_receipt().expect("settled, not aborted");
+        assert_eq!(receipt.transaction_hash(), finalize);
+        assert_eq!(receipt.receipt().finalized_height, 3);
+    }
+    assert_eq!(transport.0.lock().unwrap().submissions, submissions);
+    assert!(!open().load().unwrap().unwrap().steps[PREPARE].is_done());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_repairs_a_missed_prepare_handoff_after_prepare_completed() {
+    for past_prepare_deadline in [false, true] {
+        let (open, transport, sidecars, _) = sidecar_fixture();
+        // Member 3 of each committee staged and voted but missed the Prepare QC handoff, and
+        // member 0, which holds the QC, withholds its Commit vote.
+        sidecars.cut("prepare-handoff", 3..4);
+        sidecars.cut("commit-vote", 0..1);
+        assert!(open().run(&interrupted_options()).await.is_err());
+        let journal = open().load().unwrap().unwrap();
+        assert!(
+            journal.steps[PREPARE].is_done(),
+            "three holders complete Prepare"
+        );
+        assert!(journal.steps[REGISTER].is_done());
+        assert!(!journal.steps[COMMIT].is_done());
+        let barrier = sidecars.request.barrier(&journal).unwrap();
+        let records = sidecars.records();
+        for leg in 0..2 {
+            for member in 0..4 {
+                let record = &records[&(leg, member)];
+                assert!(record.prepared);
+                assert_eq!(record.prepare.is_some(), member != 3);
+                assert!(record.commit.is_none());
+            }
+        }
+        // Member 3's link recovers; member 0 still withholds its Commit vote.
+        sidecars.uncut("prepare-handoff", 3);
+        if past_prepare_deadline {
+            let height = transport.0.lock().unwrap().native.latest().height();
+            *sidecars.prepare_deadline.lock().unwrap() = Some(height - 1);
+        }
+        let settled = match open().run(&PrivateSettlementRunOptions::default()).await {
+            Ok(settled) => settled,
+            Err(error) => panic!(
+                "Commit must repair member 3's Prepare custody (past deadline: \
+                 {past_prepare_deadline}): {error:?}"
+            ),
+        };
+        assert_eq!(
+            settled
+                .outcome
+                .settled_receipt()
+                .expect("verified settlement")
+                .receipt()
+                .finalized_height,
+            3
+        );
+        assert_eq!(transport.0.lock().unwrap().submissions, 2);
+        let records = sidecars.records();
+        for (leg, registered) in barrier.prepare_certificates.iter().enumerate() {
+            assert_eq!(
+                records[&(leg, 3)].prepare.as_ref(),
+                Some(registered),
+                "member 3 holds the registered certificate bytes"
+            );
+            assert!(records[&(leg, 3)].commit.is_some());
+            assert!(records[&(leg, 0)].commit.is_none(), "member 0 never voted");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_commit_resume_reuses_a_completed_leg_after_its_window_closed() {
+    // Leg 0's Commit QC reaches all four members, or only two, before the coordinator stops;
+    // no leg-1 Commit QC handoff arrives. The read-only probe accepts leg 0 either way.
+    for holders in [4_usize, 2] {
+        let (open, transport, sidecars, _) = sidecar_fixture();
+        sidecars.cut_leg("commit-handoff", 0, holders..4);
+        sidecars.cut_leg("commit-handoff", 1, 0..4);
+        assert!(open().run(&interrupted_options()).await.is_err());
+        let journal = open().load().unwrap().unwrap();
+        assert!(journal.steps[REGISTER].is_done());
+        assert!(!journal.steps[COMMIT].is_done());
+        let records = sidecars.records();
+        let completed = records[&(0, 0)]
+            .commit
+            .clone()
+            .expect("leg 0 holds its Commit QC");
+        for member in 0..4 {
+            assert_eq!(
+                records[&(0, member)].commit.as_ref(),
+                (member < holders).then_some(&completed)
+            );
+            assert!(records[&(1, member)].commit.is_none());
+        }
+        sidecars.restore();
+        // Leg 0 was stored first, so its Commit window closes first: its members now reject
+        // Commit votes and Commit QC handoffs. Leg 1's window is still open.
+        sidecars
+            .closed
+            .lock()
+            .unwrap()
+            .extend([("commit-vote", 0), ("commit-handoff", 0)]);
+        let before = sidecars.request_count();
+        let settled = match open().run(&PrivateSettlementRunOptions::default()).await {
+            Ok(settled) => settled,
+            Err(error) => panic!(
+                "the completed leg ({holders} holders) must not block its pending sibling: \
+                 {error:?}"
+            ),
+        };
+        assert_eq!(
+            settled
+                .outcome
+                .settled_receipt()
+                .expect("verified settlement")
+                .receipt()
+                .finalized_height,
+            3
+        );
+        assert_eq!(transport.0.lock().unwrap().submissions, 2);
+        // The completed committee is only read: no repair, vote or handoff.
+        let completed_committee = sidecars.leg_stages_from(before, 0);
+        assert!(
+            completed_committee
+                .iter()
+                .all(|(stage, _)| *stage == "recover"),
+            "{completed_committee:?}"
+        );
+        let pending_committee = sidecars.leg_stages_from(before, 1);
+        assert!(
+            ["commit-vote", "commit-handoff"]
+                .iter()
+                .all(|stage| pending_committee.iter().any(|(sent, _)| sent == stage)),
+            "{pending_committee:?}"
+        );
+        let records = sidecars.records();
+        let certified = records[&(1, 0)]
+            .commit
+            .clone()
+            .expect("leg 1 completes Commit");
+        for member in 0..4 {
+            assert_eq!(
+                records[&(0, member)].commit.as_ref(),
+                (member < holders).then_some(&completed)
+            );
+            assert_eq!(records[&(1, member)].commit.as_ref(), Some(&certified));
+        }
+    }
+}
+
+/// The QC of `phase` that one member's record holds.
+fn held(
+    phase: PrivateSettlementPhaseV1,
+    record: &Record,
+) -> Option<PrivateSettlementPhaseCertificateV1> {
+    match phase {
+        PrivateSettlementPhaseV1::Prepare => record.prepare.clone(),
+        PrivateSettlementPhaseV1::Commit => record.commit.clone(),
+    }
+}
+
+/// The step of `phase`, and the stages of its vote and its QC handoff.
+fn phase_stages(phase: PrivateSettlementPhaseV1) -> (usize, &'static str, &'static str) {
+    match phase {
+        PrivateSettlementPhaseV1::Prepare => (PREPARE, "prepare-vote", "prepare-handoff"),
+        PrivateSettlementPhaseV1::Commit => (COMMIT, "commit-vote", "commit-handoff"),
+    }
+}
+
+/// Stop a run after leg 0 completed `phase` and before any leg-1 QC of the phase arrived, then
+/// close leg 0's window and let one member of leg 0 report its QC only once more.
+///
+/// Prepare: leg 0's QC reaches members 0 to 2, and member 2 will report it only once, so two
+/// honest holders remain. Commit: leg 0's orphaned QC reaches member 0 alone, which will report
+/// it only once. Returns the number of leg-0 holders and leg 0's QC.
+async fn withhold_a_completed_leg(
+    phase: PrivateSettlementPhaseV1,
+    open: &(impl Fn() -> PrivateSettlementOperation + Sync),
+    sidecars: &Sidecars,
+) -> (usize, PrivateSettlementPhaseCertificateV1) {
+    let (step, vote, handoff) = phase_stages(phase);
+    let (holders, reporter) = match phase {
+        PrivateSettlementPhaseV1::Prepare => (3, 2),
+        PrivateSettlementPhaseV1::Commit => (1, 0),
+    };
+    sidecars.cut_leg(handoff, 0, holders..4);
+    sidecars.cut_leg(handoff, 1, 0..4);
+    assert!(open().run(&interrupted_options()).await.is_err());
+    assert!(!open().load().unwrap().unwrap().steps[step].is_done());
+    let records = sidecars.records();
+    let completed = held(phase, &records[&(0, 0)]).expect("leg 0 holds its QC");
+    for member in 0..4 {
+        assert_eq!(
+            held(phase, &records[&(0, member)]).as_ref(),
+            (member < holders).then_some(&completed)
+        );
+        assert!(held(phase, &records[&(1, member)]).is_none());
+    }
+    sidecars.restore();
+    // The next read-only probe finds leg 0 complete (three Prepare reports; three Commit
+    // answers with one QC) and leg 1 pending. Every later read of `reporter` omits leg 0's QC,
+    // and leg 0's window has closed: its members reject votes and handoffs.
+    sidecars
+        .fickle
+        .lock()
+        .unwrap()
+        .insert((0, reporter), (phase, 0));
+    sidecars
+        .closed
+        .lock()
+        .unwrap()
+        .extend([(vote, 0), (handoff, 0)]);
+    (holders, completed)
+}
+
+/// A verified settlement in which, from request number `before` on, leg 0's committee was only
+/// read (for Commit: by one probe, never again) and leg 1 completed `phase` on every member.
+fn assert_withheld_leg_settled(
+    phase: PrivateSettlementPhaseV1,
+    settled: &PrivateSettlementResult,
+    (transport, sidecars, before): (&Transport, &Sidecars, usize),
+    (holders, completed): (usize, &PrivateSettlementPhaseCertificateV1),
+) {
+    assert_eq!(
+        settled
+            .outcome
+            .settled_receipt()
+            .expect("verified settlement")
+            .receipt()
+            .finalized_height,
+        3
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    let mut completed_committee = sidecars.leg_stages_from(before, 0);
+    match phase {
+        // Leg 0 is neither promoted nor asked for a Prepare vote again.
+        PrivateSettlementPhaseV1::Prepare => assert!(
+            completed_committee
+                .iter()
+                .all(|(stage, _)| !["promotion", "prepare-vote"].contains(stage)),
+            "{completed_committee:?}"
+        ),
+        // Leg 0 is read once, by the probe, and never again. The four reads are
+        // concurrent, so they arrive in any order.
+        PrivateSettlementPhaseV1::Commit => {
+            completed_committee.sort_unstable();
+            assert_eq!(
+                completed_committee,
+                (0..4).map(|member| ("recover", member)).collect::<Vec<_>>()
+            );
+        }
+    }
+    let records = sidecars.records();
+    let certified = held(phase, &records[&(1, 0)]).expect("leg 1 completes the phase");
+    for member in 0..4 {
+        assert_eq!(
+            held(phase, &records[&(0, member)]).as_ref(),
+            (member < holders).then_some(completed)
+        );
+        assert_eq!(
+            held(phase, &records[&(1, member)]).as_ref(),
+            Some(&certified)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_resume_keeps_a_leg_its_probe_verified_after_a_reporter_withholds() {
+    for phase in [
+        PrivateSettlementPhaseV1::Prepare,
+        PrivateSettlementPhaseV1::Commit,
+    ] {
+        let (open, transport, sidecars, _) = sidecar_fixture();
+        let (holders, completed) = withhold_a_completed_leg(phase, &open, &sidecars).await;
+        let before = sidecars.request_count();
+        let settled = match open().run(&PrivateSettlementRunOptions::default()).await {
+            Ok(settled) => settled,
+            Err(error) => panic!(
+                "{phase:?}: the leg the probe verified must survive its reporter withholding \
+                 it: {error:?}"
+            ),
+        };
+        assert_withheld_leg_settled(
+            phase,
+            &settled,
+            (&transport, &sidecars, before),
+            (holders, &completed),
+        );
+    }
+}
+
+/// A public read-only recovery probes the round, and the next call on the same handle probes it
+/// again, after leg 0's reporter stopped reporting it, and continues it.
+async fn recover_then_run_on_one_handle(phase: PrivateSettlementPhaseV1) {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    let (holders, completed) = withhold_a_completed_leg(phase, &open, &sidecars).await;
+    let before = sidecars.request_count();
+    let operation = open();
+    // The recovery finds leg 0 complete and leg 1 pending.
+    let recovered = operation
+        .recover(&interrupted_options())
+        .await
+        .expect("read-only recovery reports the phase as pending");
+    assert!(recovered.outcome.is_none());
+    assert!(
+        sidecars
+            .stages_from(before)
+            .iter()
+            .all(|stage| *stage == "recover"),
+        "read-only recovery only reads: {:?}",
+        sidecars.stages_from(before)
+    );
+    let settled = match operation.run(&PrivateSettlementRunOptions::default()).await {
+        Ok(settled) => settled,
+        Err(error) => panic!(
+            "{phase:?}: run after recover on one handle must keep the leg the recovery \
+             verified: {error:?}"
+        ),
+    };
+    assert_withheld_leg_settled(
+        phase,
+        &settled,
+        (&transport, &sidecars, before),
+        (holders, &completed),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_recover_then_run_on_one_handle_keeps_a_prepare_leg_it_verified() {
+    recover_then_run_on_one_handle(PrivateSettlementPhaseV1::Prepare).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_recover_then_run_on_one_handle_keeps_a_commit_leg_it_verified() {
+    recover_then_run_on_one_handle(PrivateSettlementPhaseV1::Commit).await;
+}
+
+/// A call on one handle verifies leg 0 while every leg-1 request of stage `failing` fails, and
+/// a retry on the same handle, after leg 0's reporter stopped reporting it, settles.
+async fn retry_after_a_sibling_failed(phase: PrivateSettlementPhaseV1, failing: &'static str) {
+    let (open, transport, sidecars, _) = sidecar_fixture();
+    let (holders, completed) = withhold_a_completed_leg(phase, &open, &sidecars).await;
+    let before = sidecars.request_count();
+    let operation = open();
+    sidecars.cut_leg(failing, 1, 0..4);
+    assert!(
+        operation.run(&interrupted_options()).await.is_err(),
+        "{phase:?}: every leg-1 {failing} request fails"
+    );
+    sidecars.restore();
+    let settled = match operation.run(&PrivateSettlementRunOptions::default()).await {
+        Ok(settled) => settled,
+        Err(error) => panic!(
+            "{phase:?}: a retry after leg 1's {failing} failed must keep the leg verified \
+             beside it: {error:?}"
+        ),
+    };
+    assert_withheld_leg_settled(
+        phase,
+        &settled,
+        (&transport, &sidecars, before),
+        (holders, &completed),
+    );
+}
+
+// Every read of leg 1 fails: Prepare's probe finds it pending and the continuation's
+// restart-safe read before its vote fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_retry_keeps_a_prepare_leg_verified_before_its_sibling_read_failed() {
+    retry_after_a_sibling_failed(PrivateSettlementPhaseV1::Prepare, "recover").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_retry_keeps_a_prepare_leg_verified_before_its_sibling_vote_failed() {
+    retry_after_a_sibling_failed(PrivateSettlementPhaseV1::Prepare, "prepare-vote").await;
+}
+
+// Every read of leg 1 fails: the Commit probe itself fails beside leg 0's accepted read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_retry_keeps_a_commit_leg_verified_before_its_sibling_read_failed() {
+    retry_after_a_sibling_failed(PrivateSettlementPhaseV1::Commit, "recover").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_retry_keeps_a_commit_leg_verified_before_its_sibling_vote_failed() {
+    retry_after_a_sibling_failed(PrivateSettlementPhaseV1::Commit, "commit-vote").await;
+}
+
+#[test]
+fn private_settlement_fresh_commit_collectors_repair_a_missed_prepare_handoff() {
+    // The public fresh leg collector and the fresh bundle collector, before and past the
+    // Prepare deadline.
+    for (bundle, past_prepare_deadline) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (open, transport, sidecars, client) = sidecar_fixture();
+        // Member 3 of each committee staged and voted but missed the Prepare QC handoff; the
+        // coordinator stops after Register, before any Commit vote arrives.
+        sidecars.cut("prepare-handoff", 3..4);
+        sidecars.cut("commit-vote", 0..4);
+        let journal = runtime.block_on(async {
+            assert!(open().run(&interrupted_options()).await.is_err());
+            open().load().unwrap().unwrap()
+        });
+        assert!(journal.steps[PREPARE].is_done() && journal.steps[REGISTER].is_done());
+        assert!(!journal.steps[COMMIT].is_done());
+        let barrier = sidecars.request.barrier(&journal).unwrap();
+        let records = sidecars.records();
+        for leg in 0..2 {
+            assert!(records[&(leg, 3)].prepared && records[&(leg, 3)].prepare.is_none());
+        }
+        // Member 3's link recovers; member 0, which holds the Prepare QC, withholds its
+        // Commit vote. Only a repaired member 3 leaves three voters.
+        sidecars.restore();
+        sidecars.cut("commit-vote", 0..1);
+        if past_prepare_deadline {
+            let height = transport.0.lock().unwrap().native.latest().height();
+            *sidecars.prepare_deadline.lock().unwrap() = Some(height - 1);
+        }
+        let endpoints = sidecars.request.0.endpoints.clone();
+        let before = sidecars.request_count();
+        let certificates = if bundle {
+            client.commit_private_settlement_bundle_v1(&endpoints, &barrier)
+        } else {
+            (0..endpoints.len())
+                .map(|leg| {
+                    client.certify_private_settlement_commit_v1(
+                        &endpoints[leg],
+                        barrier.manifest.legs[leg].payload_digest,
+                        &barrier,
+                        &sidecars.request.0.materials[leg].committee_authority,
+                    )
+                })
+                .collect::<eyre::Result<Vec<_>>>()
+        }
+        .unwrap_or_else(|error| {
+            panic!(
+                "fresh Commit (bundle: {bundle}, past deadline: {past_prepare_deadline}) must \
+                 repair member 3: {error:#}"
+            )
+        });
+        assert_eq!(certificates.len(), 2);
+        let records = sidecars.records();
+        for (leg, certificate) in certificates.iter().enumerate() {
+            assert_eq!(certificate.signers_bitmap, 0b1110);
+            assert_eq!(
+                records[&(leg, 3)].prepare.as_ref(),
+                Some(&barrier.prepare_certificates[leg]),
+                "member 3 holds the registered certificate bytes"
+            );
+            for member in 1..4 {
+                assert_eq!(records[&(leg, member)].commit.as_ref(), Some(certificate));
+            }
+            assert!(records[&(leg, 0)].commit.is_none(), "member 0 never voted");
+            // One custody read of the committee, then only member 3 is repaired.
+            let sent = sidecars.leg_stages_from(before, leg);
+            let asked = |wanted: &str| {
+                sent.iter()
+                    .filter_map(|(stage, member)| (*stage == wanted).then_some(*member))
+                    .collect::<Vec<_>>()
+            };
+            let mut read = asked("recover");
+            read.sort_unstable();
+            assert_eq!(read, vec![0, 1, 2, 3]);
+            assert_eq!(asked("prepare-handoff"), vec![3]);
+        }
+    }
+}
+
+#[test]
+fn private_settlement_prepare_recovery_reports_a_certificate_only_with_quorum_custody() {
+    let (_, _, sidecars, client) = sidecar_fixture();
+    let request = sidecars.request.clone();
+    let certificates = request
+        .materials()
+        .iter()
+        .map(|material| availability(material, &[0, 1, 2]))
+        .collect::<Vec<_>>();
+    let manifest = request.manifest_with(&certificates).unwrap();
+    let certificate = phase_certificates(
+        &request,
+        &manifest,
+        PrivateSettlementPhaseV1::Prepare,
+        private_settlement_reserved_prepared_digest_v1(),
+    )
+    .remove(0);
+    let material = &request.0.materials[0];
+    for holders in 0..=4 {
+        for member in 0..4 {
+            sidecars.seed(
+                0,
+                member,
+                Record {
+                    manifest: Some(manifest.clone()),
+                    prepared: true,
+                    prepare: (member < holders).then(|| certificate.clone()),
+                    ..Record::default()
+                },
+            );
+        }
+        let recovered = client
+            .recover_private_settlement_prepare_certificate_v1(
+                &request.0.endpoints[0],
+                &manifest,
+                material.payload_digest().unwrap(),
+                &material.committee_authority,
+            )
+            .expect("four bound replies");
+        assert_eq!(
+            recovered.is_some(),
+            holders >= 3,
+            "{holders} holders: a genuine QC alone is not quorum custody"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_carried_prepare_leg_still_meets_the_register_window_at_signing() {
+    // Admission's continuation reservation for this fixture's Register, read from a settlement
+    // of the same request over an independent fixture: carrier sizes do not depend on the run.
+    let reserved = {
+        let (open, _, _, sponsor) = sidecar_fixture();
+        open()
+            .run(&PrivateSettlementRunOptions::default())
+            .await
+            .expect("a healthy committee settles");
+        let operation = open();
+        let barrier = operation
+            .driver
+            .request
+            .barrier(&operation.load().unwrap().unwrap())
+            .unwrap();
+        let register = sponsor
+            .build_private_settlement_prepare_registration_request_v1(
+                &barrier,
+                PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
+            )
+            .unwrap();
+        iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
+            &register.transaction,
+            &barrier,
+        )
+        .unwrap()
+    };
+    // One coordinator over the fixture's committees and chain, reopened from its own stores
+    // with a governed Register limit chosen at each open (zero: the request's own limit).
+    let (fixture, transport, sidecars, sponsor) = sidecar_fixture();
+    let request = fixture().driver.request.clone();
+    let verifier = transport.0.lock().unwrap().native.verifier();
+    let dir = tempfile::tempdir().unwrap();
+    let register_limit = std::sync::atomic::AtomicU64::new(0);
+    let open = || {
+        let request = match register_limit.load(Ordering::SeqCst) {
+            0 => request.clone(),
+            limit => PrivateSettlementRequest::with_register_limit(
+                request.materials().to_vec(),
+                request.0.endpoints.clone(),
+                request.0.max_carrier_bytes,
+                limit,
+            )
+            .unwrap(),
+        };
+        sponsor
+            .account_client()
+            .unwrap()
+            .private_settlement(
+                request,
+                Arc::new(FileWorkflowStorage::open_or_create(dir.path().join("journal")).unwrap()),
+                Arc::new(
+                    FilePrivateSettlementFinality::open(
+                        dir.path().join("finality"),
+                        &[57; 32],
+                        2 << 20,
+                    )
+                    .unwrap(),
+                ),
+                verifier.clone(),
+            )
+            .unwrap()
+    };
+    // The Expired walk reads every height up to the tip; allow all of them in one call.
+    let options = PrivateSettlementRunOptions {
+        max_finality_proof_reads: 512,
+        ..interrupted_options()
+    };
+    // As in the carried-leg resume test: leg 0's Prepare QC reaches members 0 to 2 and
+    // member 2 will report it only once; no leg-1 Prepare QC arrives before the stop.
+    sidecars.cut_leg("prepare-handoff", 0, 3..4);
+    sidecars.cut_leg("prepare-handoff", 1, 0..4);
+    assert!(open().run(&options).await.is_err());
+    assert!(!open().load().unwrap().unwrap().steps[PREPARE].is_done());
+    sidecars.restore();
+    sidecars
+        .fickle
+        .lock()
+        .unwrap()
+        .insert((0, 2), (PrivateSettlementPhaseV1::Prepare, 0));
+    sidecars
+        .closed
+        .lock()
+        .unwrap()
+        .extend([("prepare-vote", 0), ("prepare-handoff", 0)]);
+    // The resume's probe verifies leg 0 and carries it; only leg 1 is promoted and voted.
+    // Prepare completes and Register is built and journaled while the window is open, but
+    // one byte below the reservation its signed bytes are refused, so it stays ReadyToSign.
+    register_limit.store(reserved - 1, Ordering::SeqCst);
+    let before = sidecars.request_count();
+    assert!(open().run(&options).await.is_err());
+    let completed_committee = sidecars.leg_stages_from(before, 0);
+    assert!(
+        completed_committee
+            .iter()
+            .all(|(stage, _)| !["promotion", "prepare-vote"].contains(stage)),
+        "{completed_committee:?}"
+    );
+    let ready = || {
+        let journal = open().load().unwrap().unwrap();
+        assert!(journal.steps[PREPARE].is_done());
+        journal.steps[REGISTER].transaction.clone().unwrap()
+    };
+    let register = ready();
+    assert!(register.unsigned_payload.is_some());
+    assert!(register.current_identity().is_none());
+    assert!(register.signed_transaction.is_none());
+    let payload = register.unsigned_payload;
+    // The wallet authenticates `expiry - 1`; the size no longer refuses.
+    let expiry = request.manifest().expiry_height;
+    let expired = PrivateSettlementAbortReasonV1::Expired;
+    register_limit.store(0, Ordering::SeqCst);
+    advance_tip(&transport, expiry - 1);
+    assert!(open().abort(expired, &options).await.is_err());
+    assert!(open().active_abort().unwrap().is_none());
+    // Resuming the journaled Register signs nothing.
+    assert!(open().run(&options).await.is_err());
+    let register = ready();
+    assert_eq!(register.unsigned_payload, payload);
+    assert!(register.current_identity().is_none());
+    assert!(register.signed_transaction.is_none());
+    assert_eq!(transport.0.lock().unwrap().submissions, 0);
+    // Strictly past expiry the Expired close-out is signed, submitted once and verified.
+    advance_tip(&transport, expiry + 1);
+    let result = open().abort(expired, &options).await.unwrap();
+    let receipt = result.outcome.abort_receipt().unwrap();
+    assert_eq!(receipt.receipt().reason, expired);
+    assert_eq!(receipt.receipt().finalized_height, expiry + 2);
+    assert_eq!(transport.0.lock().unwrap().submissions, 1);
+}

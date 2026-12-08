@@ -96,8 +96,10 @@ V1 explicitly and are encoded with canonical Norito.
 - `PrivateSettlementAuditPolicyV1` carries distinct auditor signing and hybrid
   encryption keys, key epoch and height validity, and `min_approvals`.
 - `PrivateSettlementAuditApprovalV1` is a purpose-separated signature over the
-  exact bundle, leg, route, roots, statement/proof/capsule/policy digests, key
-  epoch, authority context, and expiry.
+  exact network, bundle, leg, full route (data space, lane and lane
+  incarnation), auditor, policy digest and key epoch, statement/proof/capsule/
+  delta digests, old and new roots, authority digest and
+  `authority_context_height`, and expiry.
 - `PrivateSettlementReceiptV1` carries the exact manifest plus a compact,
   deduplicated authority catalog and per-leg delta, Prepare-QC, and Commit-QC
   references. `PrivateSettlementAbortReceiptV1` carries only opaque identifiers
@@ -250,6 +252,88 @@ coefficient beyond the committed composition chunks makes proving fail. The
 chunks are still committed on the whole evaluation domain, so proof bytes do
 not depend on this choice.
 
+The sole settlement profile is `IvmPrivateNoteFixed2In3OutMaskedQuotient`.
+Its public marked SHA-256 descriptor digest is
+`f495126c608a472c52195366f9903d340a4f785f2874aa61b68f5c023280a21d`.
+APZ1 retains four extension-field quotient openings per position and its
+2,527,280-byte frame. The relation-specific transcript profile binds the
+following decomposition before the first challenge.
+
+For trace length N=16,384, the honest masked columns have degree at most
+N+975=17,359. The degree-four quotient has degree at most 4·17,359−N=53,052.
+Seven binary folds with inclusive terminal degree 143 give an exclusive
+chunk coefficient cap D=(143+1)·128=18,432. The 136 distinct FRI positions
+and one DEEP point require h=137 extension-field coefficients per boundary.
+With stride s=D−h=18,295, four coefficient blocks cover 73,180 coefficients,
+including all 53,053 possible quotient coefficients. Before committing the
+blocks, the prover samples three private independent boundary polynomials
+T₀,T₁,T₂ of degree <h from domain-separated prover randomness. It replaces
+block Bᵢ by Bᵢ+XˢTᵢ−Tᵢ₋₁ with T₋₁=T₃=0. Every block has degree <D.
+The boundary terms cancel identically in the sum with weights Xⁱˢ.
+The existing composition root commits the randomized blocks before DEEP,
+batching, folding and query challenges. Both sampled and DEEP identities
+use s. The honest blocks have degree at most D−1=18,431. FRI bounds the
+batched divided differences at degree 18,431, which permits an individual
+block of degree D=18,432 under the batching soundness assumption. Thus the
+recomposed degree bound is 3·18,295+18,432=73,317, and multiplying by Xᴺ−1
+gives 89,701 (formerly 90,112). The verifier authenticates the recomposed
+quotient against the AIR.
+Fresh sampling of the masks is an honest-prover requirement. The wire contains
+the four randomized block answers and their existing commitment.
+
+This repair applies to APZ1. In
+`crates/iroha_core_privacy/src/privacy_engines/`, the IVM private-note profile
+IPS1 (`ivm_private_note/stark.rs`) and PQ-MASP profile PQS1 (`pq_masp/stark.rs`)
+still use the unmasked adjacent split in `proof_managed_note_stark.rs`. Their
+individual quotient openings lack boundary randomness, and the confidentiality
+finding remains open for both profiles.
+
+In the ideal oracle calculation, fix the honest verifier’s coins independently
+of the secret masks. For each successful honest trace, each base and
+auxiliary column is masked by (Xᴺ−1)r with 976 independent base-field
+coefficients. Direct disclosures use at most 2·136+2·4=280 scalar coordinates
+per column, including translated trace openings at the quartic DEEP point.
+Interpolation over the base field counts each extension point with its
+Frobenius conjugates and counts overlaps once. All these points are outside
+the trace subgroup, where the vanishing factor is invertible. Given the
+fixed copy challenges, each auxiliary column has fresh masks
+even though its native values depend on the base trace. Fixed columns are
+public. At each of at most 137 quotient positions, the recomposed value is
+determined by the opened current and translated trace values, the fixed columns
+and the AIR weights. Interpolation of a degree-<137 polynomial at up to 137
+distinct points over the extension field is onto. Independently for each
+position the three boundary evaluations therefore make the four block answers
+uniform over the affine space with that recomposed value. On overlapping
+trace positions the simulator reuses the same value and respects Frobenius
+conjugacy. This gives an exact
+simulation for these evaluation answers with ideal uniform coefficients.
+
+The independent FRI offset has 18,431 extension coefficients, is committed
+before DEEP and the mixing challenges, and is directly opened at 136 positions.
+The honest batched divided differences have degree at most 18,430. In the ideal
+oracle calculation the masked batch can therefore be sampled as a uniform
+polynomial in the entire offset space. At queried positions the offset answer
+is the sampled batch minus the batch value computed from the simulated openings.
+The successive folded mask-space dimensions are 18,431, 9,216, 4,608, 2,304,
+1,152, 576, 288 and 144. Each nonterminal layer opens at most 272 ordinates.
+All 1,024 terminal ordinates encode the final polynomial's 144 or fewer
+independent coefficients. A simulator folds the same sampled polynomial
+through all layers and discloses that entire terminal. Counting the layers
+as independent masks would give an incorrect leakage argument.
+
+The base, auxiliary, quotient, offset and FRI Merkle leaves are unsalted.
+The evaluation argument above treats their roots as ideal oracle commitments.
+Extending it to an adaptive Fiat–Shamir verifier requires a programmable
+random-oracle argument for the roots and unopened frontier preimages, including
+correlations across layers and the fully reconstructible terminal. Mask sampling
+assumes a secure secret prover RNG. Each boundary candidate
+combines fresh source bytes by XOR with a domain-separated SHAKE256 stream
+from a separate secret 64-byte draw. Conditional on any stream, independent
+uniform source draws remain uniform under XOR and canonical rejection. A joint
+real-transcript simulation, a QROM bound and
+protection against host side channels remain unestablished. The equality for
+fixed opening distributions supplies no end-to-end zero-knowledge claim.
+
 The verifier evaluates the complete AIR at the transcript-derived out-of-domain
 point from the DEEP openings and requires the opened composition chunks to equal
 the combined residues divided by the trace vanishing polynomial. The quotient
@@ -265,9 +349,14 @@ Global timeout certificates are delivered to the immutable union of the global r
 
 ## Audit capsule and approval
 
-`crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/audit.rs` pads the canonical plaintext
-to one configured class and encrypts it under a random 256-bit DEK with
-XChaCha20-Poly1305. The same DEK is independently wrapped to every auditor in
+`crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/audit.rs` frames the canonical plaintext
+as `APC1` magic, a little-endian `u32` length and the plaintext, zero-fills the
+rest of one configured class, and encrypts the whole class under a random
+256-bit DEK with XChaCha20-Poly1305. The ciphertext length is therefore the
+class size plus the 16-byte tag, independent of the plaintext length. Opening
+rejects a frame whose magic, length or plaintext commitment is wrong, and also
+any nonzero byte after the declared plaintext, so each plaintext and class has
+exactly one valid padded frame. The same DEK is independently wrapped to every auditor in
 the exact policy order using the existing X25519/ML-KEM-768 hybrid KEM and an
 independent authenticated nonce. Capsule and wrap AAD bind the network,
 dataspace route and incarnation, bundle, leg, policy, key epoch, and canonical
@@ -278,6 +367,13 @@ same AAD plus its exact auditor identity, recipient hybrid key, and KEM
 ciphertext. A capsule or wrapped DEK therefore cannot be transplanted to a
 different historical roster or authority height.
 
+Residual risk: zero padding closes the inactive tail as a channel, but the
+sealing client still chooses the DEK, the AEAD and wrap nonces and the hybrid
+KEM encapsulation randomness. No verifier can tell those values from fresh
+randomness, so a malicious or compromised sealing client can encode data in
+them for anyone who later sees the capsule. The protocol does not detect this;
+the sealing client is trusted to use a fresh cryptographic random source.
+
 The capsule includes the exact parties, asset, amount, memo, policy references,
 view data, note openings, and output-encryption openings required for audit. It
 contains spending-authority digests but no spending secrets. Decryption returns
@@ -287,6 +383,59 @@ signs through `crates/iroha_core/src/private_settlement/auditor.rs`. A
 deployment-owned credential-provider boundary keeps encryption and signing keys
 outside Iroha; Iroha independently checks the provider's governed public keys and
 returned approval signature.
+
+The approval signature is made with the auditor's governed signing key over
+`b"iroha:nexus:private-settlement:audit-approval-signature:v1\0"`, the
+little-endian `u64` length of the canonical Norito approval body, and that body.
+The body names the network, bundle, leg ordinal, full route (data space, lane
+and lane incarnation), auditor, audit-policy digest and key epoch, statement,
+proof, capsule and delta digests, old and new roots, the committee authority
+digest and `authority_context_height`, and the expiry height. Every verifier
+below checks the signature over that preimage, requires the approval's policy
+digest and key epoch to name the governed policy, and requires
+`0 < authority_context_height <= h <= expiry_height` at its own height `h`.
+
+- `validate_private_settlement_audit_approval_v1` in `iroha_data_model`, called
+  by Prepare and the sidecar store with the full leg payload after that payload
+  has passed its own validation, requires each body field to equal the
+  payload's statement and delta, the digests of the actual proof bytes and
+  capsule, and the policy digest and key epoch named by the statement. It also
+  compares the actual capsule AAD with the statement and the availability
+  authority. `h` is the Prepare or collection height.
+- `validate_private_settlement_committee_proof_response_v1` in
+  `iroha_torii_shared` receives the statement, proof, delta, availability
+  certificate, roster and capsule digest, but not the capsule or its AAD. It
+  binds the approval to those inputs, so its capsule binding is the digest
+  alone. `h` is the manifest's `authority_context_height`. It rejects a policy
+  whose approval signing key is also a roster validator key, as sidecar
+  admission does.
+- `validate_private_settlement_audit_approval_response_v1` in
+  `iroha_torii_shared`, used by the Rust client and the SDK native bridges,
+  receives the signed approval request and the committee's signed
+  acknowledgement. It has no statement to recompute; it checks the policy,
+  route, roster digest, request signature and the signed digest of the complete
+  approval, with `h` the acknowledgement's `authoritative_height`, and also
+  rejects a policy signing key shared with a roster validator.
+- `approve_private_settlement_leg_v1` in `iroha_core` checks the auditor view's
+  manifest, statement, delta, capsule AAD and availability certificate against
+  one another before it opens the capsule, and verifies the approval it signs.
+
+The SDK wrappers (Swift, Kotlin, JavaScript and Python) refuse a native
+verifier unless it exports the approval signature domain
+(`connect_norito_private_settlement_audit_approval_signature_domain_v1` and its
+JNI, N-API and Python counterparts) and reports exactly these bytes. A verifier
+built before the domain existed has no such export. Native artifacts pinned
+before this export are refused until they are rebuilt and pinned again.
+`fixtures/norito_rpc/atomic_private_settlement_audit_approval_kat_v1.json` is a
+known-answer vector generated by the Rust tests. The `iroha_torii_shared` tests
+and the Rust tests of the C, N-API and Python native entry points require its
+signed request to verify and an altered request and a retired bare-hash
+signature to fail.
+
+The domain differs from every other private-settlement signing domain, so an
+availability, phase-vote or payer signature by the same key does not verify as
+an approval, and an approval signature does not verify as one of those.
+
 Capsule access is a read-only authenticated `POST`, not a bearer read keyed only
 by the payload digest. Its strict `PrivateSettlementAuditorCapsuleRequestV1`
 body contains the complete access policy, and the canonical Norito JSON body is
@@ -435,8 +584,48 @@ and the retired `.tmp` directory layout are refused without migration. A failed
 publication with uncertain durability poisons the store until restart. These
 source contracts require native platform testing and crash-durability evidence;
 cross-compilation does not establish runtime qualification.
-Startup scanning rejects unknown, noncanonical, substituted, or capacity-
-violating records and reconstructs staged pool/nullifier/output reservations.
+
+Before admitting either signer, startup validates the canonical records against
+an independent inventory of certified nonterminal payload digests. The
+owner-private `.inventory-size` frame fixes the number of numbered slots in
+`.inventory`. A new store publishes size zero before creating that directory.
+At peak occupancy there are at most 4,096 slots. Freed slots are reused.
+
+To grow the inventory, the writer publishes one vacant slot and then its new
+size. To create a certified record it publishes the slot's creation intent,
+the record, and finally the held digest, in that order. Each publication uses
+the same fsynced staging and rename as the record. Nonterminal phase changes
+replace only the record. A terminal transition persists its evidence in the
+record, then vacates the slot before releasing in-memory reservations. Retention
+pruning can subsequently unlink that terminal record.
+
+On restart the store checks every allocated slot, including vacant slots.
+It can discard one excess vacant slot from interrupted growth, resolve a
+creation intent from the absence or presence of its validated initial record,
+or vacate a held slot whose exact record is durably terminal. A missing held
+record, an unaccounted nonterminal record, or a missing or malformed inventory
+in a populated store returns `Corrupt`. A successful scan reconstructs pool-head,
+nullifier and output reservations from the verified `Prepared` and
+`CommitCertified` legs.
+
+The inventory and records share the Kura store root. Wiping that root for a
+resync erases both. A fresh root opens empty, and replaying the public chain
+cannot reconstruct private pre-registration obligations. Rolling back the
+entire store to an older internally consistent copy can also pass the scan.
+Restoring just one leg's earlier valid phase can pass because the slot binds
+its payload digest, which stays the same across phases.
+
+After `Corrupt` or a known custody erasure or rollback, preserve the evidence
+and keep the validator out of availability and Prepare signing. To resume with
+outstanding legs, use independently authenticated, current committee evidence
+to establish each leg’s latest phase and reservations, then verify the repaired
+store passes startup. If a complete accounting is unavailable, keep signing
+offline until every possible obligation has a verified terminal outcome or has
+expired at the finalized height. An empty global lock table cannot establish
+this for unregistered legs. Preserve
+restricted material through its retention height. A populated pre-inventory
+store is refused. Drain it using its existing software, meet its retention
+obligations, and provision a fresh store before activating the new signer.
 
 Those locks use exact-route keys: pool heads are reserved by
 `(route, pool_id, old_epoch, old_root)`, nullifiers by
@@ -445,9 +634,9 @@ Those locks use exact-route keys: pool heads are reserved by
 alias, while a conflict on the same full route cannot be bypassed by reusing a
 pool identifier.
 
-Windows configured APS storage uses retained private root and `.tmp` owners,
-an exclusive original writer lock, bounded original-file reads and borrowed
-cross-parent journal publication. Failed mutations retain their original handles;
+On Windows, APS retains handles to the private root, `.staging` and `.inventory`.
+It uses an exclusive original writer lock, bounded original-file reads and
+borrowed cross-parent journal publication. Failed mutations retain their original handles;
 publication/disposition latches preserve the existing committed-error and restart
 boundary. The canonical records, reservation keys and lifecycle policy are shared
 with Unix. Native source and failure controls still require current-source
@@ -457,48 +646,512 @@ optional governed APS configuration remains disabled by default.
 Access views are least privilege:
 
 - the exact four-validator authority may fetch proof, approvals, and opaque
-  delta material;
-- a currently governed auditor may fetch the padded encrypted capsule through
-  the exact state-bound policy and stable-identity authorization described
-  above; decryption additionally requires the exact historical key retained by
-  that identity;
+  delta material of a promoted (certified) record while the current
+  private-settlement configuration is active;
+- a currently governed auditor may fetch the padded encrypted capsule of a
+  promoted record through the exact state-bound policy and stable-identity
+  authorization described above, under the same active configuration;
+  decryption additionally requires the exact historical key retained by that
+  identity;
 - public and authenticated client status views expose only lifecycle metadata;
-- missing, unauthorized, and retention-expired restricted reads share one
-  unavailable result class.
+- once a request passes authentication, configuration and request
+  admission, missing, unauthorized, and retention-expired restricted reads
+  share one unavailable result class. That is one response class, not timing
+  indistinguishability: a refusal from the in-memory index and one after a
+  record read take different time. Nor is it a promise of service until the
+  retention height (see the retention TODO below).
+
+Custody starts only at the availability-share route: `persist_and_sign` writes
+the sole new record, a provisional one. The leg-upload route promotes an
+existing provisional record whose restricted bytes match exactly; it cannot
+create one.
+
+A share request carries provisional material. Its manifest has a zero
+availability-certificate digest on every leg, because no availability
+certificate exists yet. The share route checks the manifest in that
+provisional form and refuses a final one. The leg-upload, vote and
+certificate routes require the final form, with every digest set.
+
+The share route runs these steps in order:
+
+1. Checks that read no state and run no cryptography. The authenticated
+   account must be the manifest sponsor; otherwise Torii answers 403
+   `private_settlement_sponsor_required`. This node must be one of the four
+   validators the request names; otherwise it answers 503
+   `private_settlement_service_unavailable`.
+2. The request policy, as one admitted job of the sponsor's account pool on
+   one committed view (see request admission under Torii interfaces):
+   - the provisional shape of the material and its manifest (400
+     `private_settlement_invalid_request`);
+   - the manifest's network, the governed admission window and the sponsor
+     account (400 `private_settlement_phase_rejected`);
+   - the governed participant, expiry-span, proof, capsule, padding and
+     auditor-threshold limits; the signed `retention_until_height`, which must
+     equal `expiry_height` plus the committed `sidecar_retention_blocks`; and
+     last the committee authority, whose roster proofs of possession are
+     cryptographic (400 `private_settlement_invalid_request`).
+3. A second admitted job of the same pool, after test-network route control,
+   on a new committed view. If the height moved since step 2, the request
+   policy runs again at the new height. Then
+   `admit_private_settlement_provisional_upload_v1` runs at that height. It
+   writes no durable record; it may hold an in-memory reservation and leave
+   an in-memory proof verdict (below).
+4. In the same job, `persist_and_sign` takes the verified upload that step 3
+   returned, writes its provisional record and only then signs the share. An
+   exact retry of material already durable here reuses the existing record
+   instead of writing a new one. It accepts no other input. Its last step before the write takes a fresh
+   committed view and repeats the network check and committed-state
+   entitlement of step 2 below
+   (`recheck_private_settlement_provisional_upload_v1`), so a receipt or
+   abort committed since step 3 released its view refuses the write and the
+   share with 403 `private_settlement_upload_not_admissible`. The write
+   repeats the identity and capacity checks under the store lock and takes
+   over exactly that upload's reservation, by digest and ticket. An upload
+   that holds no reservation, because its material was durable at the
+   precheck, is refused with 503 `private_settlement_admission_pending` if
+   the record has since been removed and another request now holds the
+   digest or bundle leg.
+
+   A block that commits after that fresh view and before the signature is
+   not seen: Torii reads committed state without ordering against block
+   commit, and the store lock does not order against it either, so no local
+   guard closes this window. A share signed in it is unusable, because
+   registration and finalization refuse a bundle with a committed receipt or
+   abort. Its cost is the record: it stays charged to its own sponsor, the
+   only account that may upload for that manifest, until its signed
+   retention passes, unless a committed receipt that binds its exact material
+   releases the charge earlier (see unbound records below). An abort alone
+   does not.
+
+`admit_private_settlement_provisional_upload_v1` runs these checks in order:
+
+1. The material passes its shape check (400
+   `private_settlement_invalid_request`) and names this node's network
+   (`NotAdmissible`, which Torii maps to 403
+   `private_settlement_upload_not_admissible`). A share caller does not see
+   that network refusal: the share route's request policy refuses a foreign
+   network first, with 400 `private_settlement_phase_rejected`.
+2. The current committed World entitles the leg to custody. Otherwise Torii
+   answers 403 `private_settlement_upload_not_admissible`. Entitlement means:
+   - the bundle has no committed receipt and no committed abort or expiry
+     marker. An abort need not move the pool head, so the head gates below
+     would still admit the legs of an aborted bundle. The refusal covers new
+     custody and new shares only. It removes nothing already retained:
+     pruning keeps a record until its signed retention passes;
+   - the statement's pool has committed state and governance, and both validate;
+   - the governance validates against the leg's audit policy at the
+     authority-context height;
+   - its digest is non-zero and equals the pool's restricted policy digest;
+   - route, pool and asset binding match;
+   - the pool does not retire at or before the leg's expiry;
+   - the statement spends the current committed head (`old_epoch`, `old_root`);
+   - no nullifier is spent, no output commitment exists, and no output
+     recipient is already indexed;
+   - statement and delta both name the successor frontier that the committed
+     pool derives from the leg's outputs.
+
+   These are the public gates of Prepare, evaluated at the current head.
+   Auditor approvals and durable availability do not exist yet; Prepare
+   checks them.
+3. The store precheck. It measures the record exactly as the write would
+   encode it at this height, then decides by identity before capacity:
+   - the same full material already durable here, as a provisional record or
+     as the certified record promoted from it, passes with no reservation.
+     Step 4 still runs: a durable record is evidence of its bytes, not of a
+     verified proof, and only an in-memory verdict for the exact verifier
+     input stands in for a run of the verifier;
+   - a digest or bundle leg durable here with other material is refused with
+     409 `private_settlement_conflict`;
+   - a digest or bundle leg that another request is admitting is refused with
+     503 `private_settlement_admission_pending` and `Retry-After: 1`;
+   - otherwise the capacity rules below apply (429
+     `private_settlement_sponsor_quota_exceeded` or 507
+     `private_settlement_capacity_exceeded`), and the new upload reserves its
+     share of every bound. The reservation lasts until the write takes it over
+     or the admission is dropped, whichever comes first.
+4. Proof verification of the leg intent. Every admitted upload needs a
+   successful native verification of its exact verifier input, or the
+   store's remembered positive verdict for that input (below); the verifier
+   itself does not run for every upload. A relation failure or a proof that
+   does not verify is refused with 400 `private_settlement_invalid_request`.
+   A verifier that stops on a local resource limit, such as a failed
+   allocation, including one while it checks an opened proof row, has not
+   judged the upload: Torii answers with the overload
+   refusal, 503 `private_settlement_overloaded` and `Retry-After: 1`, which
+   the SDK retries like a shed request. A verifier that stops on a local
+   invariant or profile fault, again including one in an opened-row check,
+   answers 503 `private_settlement_service_unavailable`. Every
+   refusal drops the admission, which releases the reservation. Only a
+   successful verification mints the
+   `PrivateSettlementVerifiedProvisionalUploadV1` that step 4 of the share
+   route consumes. It owns the exact material, borrows the store that admitted
+   it, and holds that admission's reservation; dropping it releases the
+   reservation without a write.
+
+   The store bounds this work per exact verifier input: one digest over the
+   canonical proof intent, statement and proof bytes, the genesis hash and
+   the authoritative height, which are everything the verifier reads. At most
+   one verification of an input runs concurrently on this node. A request
+   that reaches this step is first looked up among the remembered verdicts: a
+   remembered verdict decides this step at once, passing or refusing the
+   upload, even while every verification slot is busy. Only an input with no remembered verdict meets
+   the running limit: it is refused with 503
+   `private_settlement_admission_pending` and `Retry-After: 1`, and waits for
+   nothing, while the same input is being verified or while as many
+   verifications run as `sidecar_max_records`, whatever their inputs. A
+   definitive verdict (verified, or refused by the relation or the proof) is
+   remembered for later identical requests; a resource limit or invariant
+   fault refuses the request and is not remembered. The memory holds at most
+   `sidecar_max_records` verdicts, forgetting the oldest first. It is kept
+   only in memory and keyed only by the verifier input: it is never derived
+   from a record's existence and never persisted. So a retry after a fault,
+   after its verdict was forgotten, after a restart or at a new height is
+   eligible for a fresh verification, if it passes the steps before this one
+   and finds a free slot.
+
+An uploader therefore cannot choose a longer custody period, and two
+concurrent requests for one new digest or bundle leg cannot both reach the
+verifier. Exact retries of durable material share one concurrent
+verification per verifier input and reuse its verdict while the memory holds
+it; they are not limited to one verification over the record's lifetime. The
+request-admission permits of the sponsor's account pool bound how many
+distinct inputs run at once.
+
+**What the proof check establishes.** The native verifier accepts the leg's
+proof for its exact statement (the committed head it spends, its nullifiers,
+output commitments and successor frontier), bound to the manifest's proof
+intent, the network and the authoritative height. Together with the World
+gates this shows that the leg is a relation-valid transition from the current
+committed head that nothing committed has already spent or created. It does
+not show that the leg moves value: the settlement relation balances inputs
+against outputs and accepts a leg whose inputs are all zero-value padding, so
+proof acceptance is no evidence of a funded input, of note ownership by the
+sponsor, or that the bundle will reach Prepare. What entitles a sponsor to
+custody today is only: a registered account that signs the canonical request
+and passes the structural sponsor check; a manifest inside the governed
+admission window and limits; a leg that passes the World gates and the proof
+check above; and room in that sponsor's per-validator quota and the
+validator's capacity. No on-chain sponsor permission exists.
+
+A record is **unbound** while it charges its sponsor's quota. On a retained
+record only certified evidence ends the charge: a verified Prepare
+certificate persisted for the record, or the committed global receipt that
+finalized it, recorded as a `Finalized` lifecycle or as the release marker
+below. Pruning also ends the charge, by removing the record. A validator that
+signed a share but missed promotion keeps only the provisional record; when
+the committed receipt binds that record's exact material (the final manifest
+with its availability-certificate digests cleared equals the provisional
+manifest, which commits the leg's payload digest, and the receipt's leg delta
+and committee authority match), the finality worker writes the receipt's
+digest into the record as an accounting-only marker. The marker ends the
+charge; the record keeps its bytes and signed retention, and open rebuilds the
+release from it. The release is monotonic: a late promotion copies the marker
+into the certified record, whichever valid availability certificate it
+presents, and restart keeps it. A certified record promoted under another
+valid certificate for the same availability body is released the same way by
+a verified receipt whose final manifest differs from the record's only in
+availability-certificate digests and whose leg delta and committee authority
+match; its lifecycle is unchanged, so it still expires after its manifest
+height. The match is by payload: the receipt does not carry the winning
+availability body, so the record's `retention_until_height` is not compared
+and the record keeps its own. The release is accounting-only, so it changes
+no custody duration. A record is unbound exactly when it has no persisted
+Prepare certificate, its lifecycle is not `Finalized` and it carries no
+release marker: provisional records, `Collecting` and `Audited` records,
+`Prepared` records that hold only this node's own Prepare vote, and `Aborted`
+or `Expired` records, each of them only while it has neither that
+certificate nor a release marker. A receipt that binds the exact material
+can release a record in any of these lifecycles, a still `Collecting` one
+included. A local vote is not evidence: otherwise a
+sponsor could free its quota with votes that never form a certificate. A
+record is **live** while it is provisional or nonterminal; only live records
+can still grow. The store keeps two counts:
+- for each sponsor, the number and canonical bytes of its unbound records;
+- the number of live records.
+
+It rebuilds both exactly from the records on open, so a restart preserves
+them. Reservations of admitted but unwritten uploads exist only in memory; a
+restart drops them together with their requests.
+
+The bounds below are checked only when a new provisional record is admitted.
+Admitted but unwritten uploads count as stored records in every bound. The
+checks run in this order:
+
+| Order | Bound | Refusal |
+|---|---|---|
+| 1 | The new record is at most 11 MiB (`PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1`), 1 MiB below the 12 MiB readable record bound | `CapacityExceeded` |
+| 2 | The sponsor's unbound and reserved records + 1 ≤ `sidecar_max_unbound_records_per_sponsor`, and their bytes + the new record ≤ `sidecar_max_unbound_bytes_per_sponsor` | `SponsorQuotaExceeded` |
+| 3 | All records + reserved records + 1 ≤ `sidecar_max_records` | `CapacityExceeded` |
+| 4 | Stored bytes + reserved bytes + the new record + 1 MiB × (live records + reserved records + 1) ≤ `sidecar_max_total_bytes` | `CapacityExceeded` |
+
+An exact retry is recognized before these checks, so material already durable
+here is never refused by this new-record budget, even above the current
+bounds.
+
+Independently of these bounds, the write of a new provisional record and every
+creation of a certified record, promotion included, first check that the
+inventory can supply a slot. With all 4,096 slots allocated and none vacant,
+either is refused with `CapacityExceeded` (507
+`private_settlement_capacity_exceeded`) before any publication and before the
+store is poisoned; on the share route no share is signed.
+
+The 1 MiB held per live record (`PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1`)
+reserves room for later growth: promotion, approvals, certificates and terminal
+evidence. Promotion and lifecycle transitions never check the record count or
+byte total. Nothing is evicted to make room. Of the capacity checks, a later
+transition of an otherwise valid record is refused only if the record would
+pass the 12 MiB readable bound, or, for promotion, by the inventory-slot
+check above.
+
+The reserve size comes from inspecting those additions for small approval
+sets, not from a bound or a measurement. Approvals repeat the auditor's
+`AccountId`, whose controller is variable-width and can be multisig, and the
+protocol bounds the number of auditors, not their encoded bytes. A record
+that grows by more than 1 MiB is still accepted up to the readable bound, and
+the byte total can then exceed `sidecar_max_total_bytes` by the excess. The
+total also counts a grown live record's bytes and its full reserve, so a
+mixed store refuses new records sooner than the all-new arithmetic suggests.
+It counts canonical record bytes only: file replacement, staging and the
+inventory need additional disk space.
+
+Of the capacity limits, open refuses only a store above the hard maximum of
+4,096 records. Open also refuses an invalid record format, a store another
+writer owns, a record that fails its integrity checks, and an inventory it
+cannot recover. A store above a reduced `sidecar_max_records` or
+`sidecar_max_total_bytes` still opens, serves its records under the ordinary
+read policy and drains, and admits nothing new until it is back within
+bounds.
+
+**Retention.** This validator signs an availability share only after the
+material is durable here, and the signature promises custody until the
+signed `retention_until_height`. The store does not record whether a signed
+share left the node, so it treats every record as covered by that promise:
+certified and self-attested material keeps its signed retention. These
+records become eligible for pruning:
+- a terminal certified record, once the observed authoritative height
+  exceeds the `retention_until_height` of its signed availability body;
+- a provisional record, once the observed height exceeds the same signed
+  retention height.
+
+After each reconciliation page the worker prunes the whole store at the height
+that page sampled. A successful post-page prune removes every record already
+eligible at that page's sampled height. Neither the signed retention height nor
+the first page after it guarantees deletion. A certified record must become
+terminal. A matching receipt or Abort can resolve it; an unresolved expired
+record may wait for reconciliation of its own page. A failed disk operation
+interrupts the scan and stops the worker, which fails closed and prunes nothing
+while it is stopped. The signed retention
+bounds how long custody is promised, not how soon the disk is reclaimed.
 
 Nonterminal `Collecting`, `Audited`, `Prepared`, and `CommitCertified` records
-are never pruned. Terminal records may be pruned only after their signed
-retention height. A finalized global receipt or authoritative abort/expiry is
-required before staged reservations are released. Torii's supervised finality
-worker runs retention pruning against its synchronously snapshotted
-authoritative height on every reconciliation page, including an empty page;
-any reconciliation or pruning error stops the worker and fails the service
-closed.
+are never pruned. No record is reclaimed at manifest expiry, whatever its
+lifecycle or certificates. Only material this validator never attested to
+could be reclaimed earlier, and the store cannot tell such material apart:
+`persist_and_sign` writes a record immediately before signing it. Committee
+and auditor reads of a record end at its retention height at the latest;
+until then they also need a promoted record and an active configuration (see
+the TODO below).
+
+TODO: retained custody is not yet fully servable through retention. Committee
+and auditor reads consult only certified (promoted) records, so a validator
+that signed a share but missed promotion keeps the provisional record until
+its signed retention yet answers `private_settlement_unavailable` for it;
+after expiry the promotion route refuses even a requester holding the exact
+final certificate. The committee and auditor read routes also require the
+current private-settlement configuration to be active, so closing new
+admissions during a retention window refuses otherwise authorized historical
+reads. The intended fix is authenticated retrieval of the exact retained
+signed body (or certificate-backed recovery promotion) through retention
+without reopening voting, under a release-time access policy that does not
+depend on whether new settlements may start. Revoked auditor authority remains
+a legitimate refusal.
+
+Reconciliation moves an unresolved `Collecting`, `Audited`, `Prepared` or
+`CommitCertified` record to `Expired` once the height passes its expiry. The
+transition releases the record's pool-head, nullifier and output reservations;
+the record, and its quota charge if it is unbound, remain until pruning
+removes the record.
+
+As a consequence, a failed attempt, one that no Prepare certificate or
+committed receipt released, charges the sponsor's quota until pruning removes
+it. It is eligible for pruning once the observed height exceeds its signed
+retention, by default `expiry_height` plus 1,000,000 blocks
+(`sidecar_retention_blocks`). A certified record must become terminal. A
+matching receipt or Abort can resolve it; an unresolved expired record may wait
+for reconciliation of its own page. A successful
+post-page prune removes every record already eligible at that page's sampled
+height; neither the signed height nor the first page after it guarantees
+deletion (see "Retention" above). A sponsor
+whose unbound records fill `sidecar_max_unbound_records_per_sponsor` at one
+validator cannot store new material there until one of them is pruned or
+released; an exact retry of material already durable there is not refused for
+capacity. This is the chosen policy: releasing the charge at expiry while
+keeping the bytes would let one sponsor fill the global store over successive
+expiry windows.
+
+After pruning, the leg-status route answers `private_settlement_unavailable`
+for that leg. Bundle status answers from any surviving local leg of the
+bundle, or from a public terminal record when one exists.
+
+A finalized global receipt or authoritative abort/expiry is required before
+staged reservations are released. Committed terminal rows are found by bundle
+identifier, which does not bind the final manifest: this validator can hold
+another valid final manifest of the same intent, for example one with a
+different availability certificate for some leg, while the network settles
+the selected one. The production entry point `reconcile_committed_state_v1`
+first refuses a receipt and an abort for the same bundle together, whichever
+manifests they name, because committed state never holds both. It then sets
+aside a single row that names another manifest: the row does not change the
+record's lifecycle, and the record follows its own expiry and retention. A
+receipt for another final manifest can still release the record's charge
+when it binds the same projected material (see unbound records above). Only
+for a provisional record that a verified receipt does not bind is the
+set-aside remembered, as a reconciliation optimization: one committed receipt
+resolves a bundle, so the index marks the record in memory, reconciliation
+pages skip it, and a repeated observation of that receipt reads nothing. The mark is not persisted: after
+a restart the first page that reaches the record verifies the receipt once
+more and marks it again. Only a receipt whose projected manifest equals the
+record's makes that pass read the record; any other receipt is set aside
+from the index alone. A row that names the record's manifest must match it
+exactly, and any other inconsistency fails closed. Torii's supervised
+finality worker runs each reconciliation page as one blocking job: the page
+read, the committed rows at one authoritative height, reconciliation, and
+pruning at that height, including on an empty page.
+
+The page holds no store lock between its snapshot and a record's
+reconciliation, so an authorized writer (an audit approval, a certificate)
+can advance a record from a newer committed view in between. With no
+terminal row, `reconcile_committed_state_v1` then reports
+`StaleObservation` for a snapshot height below the record's local lifecycle
+height and writes nothing. The worker reads that bundle's rows again from a
+new committed view and reconciles the record once more; a record still stale
+after that stays pending until the next page reaches it. Any other
+reconciliation or pruning error stops the worker and fails the service
+closed. The exact-row entry point `reconcile_terminal_state` keeps refusing a
+height below the record's as an invalid transition.
 
 ## Prepared Rust SDK operation
 
 `AccountClient::private_settlement` uses the existing durable workflow owner for
 caller-retained prepared artifacts. It persists the exact availability snapshot
 before promotion, recovers committee certificates, and signs the exact Register
-and Finalize carriers through the normal account context. The returned
+and Finalize carriers through the normal account context. A returned
 `VerifiedPrivateSettlementReceipt` requires successful original Finalize
 input/output under pinned-genesis finality; a query receipt alone is insufficient.
 Read-only resume reauthenticates that original block, including at the final tip.
+Without a local Prepare checkpoint, resume still recognizes another
+coordinator's settlement of the same final manifest: it verifies the Prepare
+QCs of the authenticated Finalize against the retained manifest, deltas and
+committee authorities, then applies the same receipt checks. Identical
+provisional inputs alone do not give that manifest: it commits to the digest
+of each complete availability certificate, and another coordinator may certify
+availability with a different valid signer subset. Such a settlement is not
+recognized as this request's.
 No plaintext witness or restricted proof/capsule bytes enter its public journal.
 The caller still owns proving and retention of the prepared artifacts. Promotion
 retains the exact availability certificate and attempts every authorized replica;
 it requires `q = n - f` bound upload acknowledgements before Prepare. Upload
 acknowledgements are transport preflight, not an authenticated quorum; the
-independent Prepare QC remains authoritative. Recovery to a replica missing the
-original provisional material is still being qualified. The new SDK tests use
+independent Prepare QC remains authoritative. Members that hold only provisional
+material do not appear in the recovery read, so a read-only resume reports
+Prepare pending, not failed, when fewer than three members of a committee answer
+and the members that did not refuse admission can still form a quorum (at most
+one refuses); active continuation then repeats the journal-bound promotion before
+any vote. When a leg's promotion, vote or handoff pass then falls short of
+quorum, the call can return a typed refusal observed in that failed pass; it
+need not be the refusal that decided the quorum. A leg's initial strict recovery
+read with fewer than three bound replies likewise returns an observed refusal,
+if there is one, before that leg sends any vote. A later strict confirmation
+read can fail the same way after the leg's votes and handoff, and sibling legs
+proceed concurrently meanwhile. The two-refusal rule belongs to the read-only
+Prepare probe alone: with two refusals and fewer than three bound replies it
+returns the preferred refusal.
+The prepared operation's active Commit collection, whose every failed leg fell
+short only by members answering the Commit signer's uniform phase rejection,
+as voters whose State has not yet applied the Register answer, is collected
+again within the caller's `observation_timeout`; step 6 of the lifecycle states
+the condition, the bounds and what the call returns when they end the wait.
+The SDK does not repeat a Prepare vote pass, a read-only probe or a standalone
+collector's collection within a call.
+Recovery to a replica missing the original provisional material is still being
+qualified. The new SDK tests use
 synthetic outputs with real certificates; genuine localnet integration remains an
 acceptance requirement. See [the workflow contract](zk_durable_workflow.md).
+
+A Torii admission refusal carries a typed status and error code. For 503
+`private_settlement_overloaded`, 503 `private_settlement_admission_pending` and
+429 `private_settlement_account_busy`,
+the prepared operation and native wallet allow at most two retries per endpoint
+request, with fresh HTTP authentication over the same body. They wait the exact
+single `Retry-After` delta when it is one to five seconds and fits the original
+request deadline. A 429 `private_settlement_sponsor_quota_exceeded` or 403
+`private_settlement_upload_not_admissible` ends that endpoint request immediately.
+The bundle carrier route uses ordinary transaction ingress. Once sent, a carrier
+retains its journaled identity and any ambiguous admission, even if the HTTP response
+contains an overload code. Only the workflow authorizes retransmission.
+A committee can still meet quorum through other members. When policy prevents
+quorum, the caller receives the policy refusal and retains the original wallet
+reservations. The sponsor can explicitly resume after its quota or eligibility changes.
+
+An ordinary `abort(reason, &options)` requires a verified Register. The sponsor
+selects `ParticipantRejected`, `AuditUnavailable` or `SidecarUnavailable` and
+signs the original manifest and fee intent. A signed Finalize with unknown
+outcome excludes an ordinary Abort. A finalized rejection of that exact
+Finalize permits an ordinary Abort while the authenticated cursor is below
+`h_e`. Once the SDK knows that finality has reached `h_e`, it refuses to sign
+an ordinary Abort because the next execution height requires `Expired`.
+
+Run, Abort and Recover share the request's action lease. A call waits for
+another call on the same handle. A reopened handle returns a custody Busy
+error while another runner holds the lease. Run resumes the durably selected
+reason-bound child. Recover observes it and returns its progress. Each
+settlement carrier step admits one signed identity. An explicitly authorized
+retransmission uses its original bytes. A new child can mint its own first
+identity when the sponsor selects an eligible Abort or supersedes an ordinary
+Abort with Expired. An ambiguous or rejected submission never grants another
+identity for that same step.
+
+For a registered bundle, authenticating global finality through `h_e` permits a
+paid Expired Abort, including after an unresolved Finalize or ordinary Abort.
+With the original availability-complete manifest and either an unsigned
+Register or its authenticated rejection, finality must reach **strictly past**
+`h_e` before the sponsor can select Expired. A signed Register of unknown
+outcome also permits Expired strictly past `h_e`, where no Finalize can
+execute. The durable workflow (`AccountClient::private_settlement` or
+`settlement_with_evidence`, which the one-call wallet uses) neither builds nor
+signs a Register once its locally authenticated height leaves fewer than the two
+inclusion heights admission requires at or before `h_e`. A Register built and
+journaled before then and resumed after it is checked again at signing, so it
+gains no identity. A stale local height can only under-report; a Register signed
+then stays subject to the unknown-outcome rule above. The low-level Register
+builder (`build_private_settlement_prepare_registration_request_v1`) has no
+finality cursor and applies no height check. Only
+successful Abort execution verified under
+global finality releases the original reservations. A settled bundle returns
+its authenticated settlement. The block-start sweep, a height, a missing receipt
+and a rejected carrier leave wallet reservations in place.
+
+Each submitted Register, Finalize, ordinary Abort or Expired Abort is subject
+to normal fee admission, including a rejected attempt followed by another
+eligible carrier. An Abort creates no private reimbursement.
+
+Native preparation requires the signed retention height to equal the bundle expiry
+height plus the authenticated sidecar retention window. A mismatch or arithmetic
+overflow fails before preparation requests a wallet opening or reserves an input.
+The native one-call command `Abort(reason)` uses the same prepared operation.
+For either form of successful Abort, the native wallet validates every original
+reservation, then releases all input exclusions and records immutable completion
+markers in one publication. After interruption, Recover reauthenticates the
+terminal evidence and retries that publication. A repeated reconciliation has
+no effect. A consumed reservation can never be released, and a released
+reservation can never be consumed for the same intent.
 
 Within one phase the requests to the four validators of a leg's committee
 overlap, and up to four legs overlap, so at most sixteen requests are in flight.
 Every started request and leg joins before any response is used, and responses
-are read in roster order and leg order, so selected certificates, returned values
-and the reported error equal those of a serial loop. On a failure path a later
+are read in roster order and leg order for certificate selection. When a joined
+window cannot progress, an upload policy refusal takes precedence over a sponsor
+quota refusal, and either takes precedence over temporary overload. On a failure path a later
 validator or a later leg of the same window may already have been asked. Every
 worker runs in the calling thread's Tokio runtime context, if it has one, so the
 SDK's blocking-call guard refuses exactly the requests it would refuse on the
@@ -525,10 +1178,44 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    and durable availability. It fsyncs the verified delta and reservations
    before returning its Prepare vote. The gates that read only public state and
    the leg's own bytes run first, with keyed reads of exactly the leg's two
-   nullifiers and three output commitments; the native proof verifier runs last,
-   so a stale or replayed leg is refused without its cost.
+   nullifiers and three output commitments; the native proof verifier runs
+   after the leg's public-state validation gates, so a stale committed parent,
+   spent nullifier or existing output is refused before native verification.
+   An exact replay of an eligible leg this validator has already staged passes
+   those gates and can reach the verifier again. A conflict with another leg's local
+   reservations is found only when the verified leg is staged, after proof
+   verification. A native verifier that stops on a local resource limit, such
+   as a failed allocation, or on a local invariant or profile fault has not
+   judged the leg: the vote route answers as the share route does, 503
+   `private_settlement_overloaded` with `Retry-After: 1` or 503
+   `private_settlement_service_unavailable`. It signs no vote and stages
+   nothing. No verdict is stored for this stop. A later admissible request
+   that reaches the verifier can run it again. Because the verifier runs after
+   the public-state validation gates, these two answers reveal to the
+   authenticated sponsor no more than that its request passed them; the same
+   codes also come from permit shedding and worker failures, so a code alone
+   does not show that the verifier ran. Every other failure of these checks
+   answers the uniform 400 `private_settlement_phase_rejected`; that includes
+   a local persistence failure while the leg is read or staged, which this
+   release does not separate from a refusal. This is a stated limit: the SDK
+   does not resend that 400, skips that member for the pass, keeps the
+   sponsor's records and reservations, and can still complete with three
+   other eligible members; if a second member is also unavailable, the pass
+   falls short of quorum even though the leg is valid.
 4. The coordinator selects the canonical lowest exact three valid votes and
-   persists the resulting Prepare QC on every successfully staged responder.
+   hands the resulting Prepare QC to every successfully staged responder;
+   three exact acknowledgements from distinct configured members complete the
+   handoff. An acknowledgement is unsigned public status with no responder
+   signature and no digest of the stored QC. A member that already retains a
+   quorum-equivalent QC (same phase body and authority-catalog index) keeps it
+   and acknowledges, so its signer bitmap and aggregate signature may differ
+   from the submitted QC. Given authenticated distinct roster peers, at most one
+   Byzantine member and functioning honest storage, three acknowledgements imply
+   that at least two honest responders retained a valid certificate for the
+   same phase body and authority-catalog index at handoff; without
+   authenticated channels they are only the coordinator's observation. The QC
+   is valid because of its three member signatures, not because of the
+   acknowledgements.
    Once every leg has a Prepare QC, the complete Prepare barrier is immutable.
 5. The sponsor submits that complete barrier in one exact
    `RegisterAtomicPrivateSettlementPrepareV1` control carrier through the
@@ -549,15 +1236,117 @@ Collecting -> Audited -> Prepared -> CommitCertified -> Finalized
    public fee intent and the V1 constant of two successful fee-bearing
    carriers, and local auditor policy must accept the agreed aggregate
    sponsorship cost in that leg's CBDC. V1 does not introduce a fee-free
-   control transaction or silently infer a second reimbursement. Failures
-   before registration incur no settlement-carrier fee. If an already
-   registered bundle expires, the sponsor bears its one registration fee; if
-   the sponsor submits an abort carrier, it bears both registration and abort
-   fees. Neither failure path creates the private reimbursement output.
+   control transaction or silently infer a second reimbursement. Without a submitted carrier the sponsor pays no
+   settlement-carrier fee. A never-registered bundle can incur the Expired Abort
+   fee alone, or fees for a rejected Register and its Expired close-out. For a
+   registered bundle the sponsor can pay for Register, a subsequently rejected
+   Finalize or ordinary Abort, and a later eligible Abort. Each attempted carrier
+   follows normal fee admission. Only settlement creates private reimbursement.
 6. Every validator verifies that the barrier's certified-body identity and its
    complete replicated WSV lock set are live before voting Commit. The canonical
-   Commit QC binds the exact complete-bundle digest and is persisted on every
-   successful responder. Commit certification does not mutate WSV.
+   Commit QC binds the exact complete-bundle digest and is handed to every
+   successful responder; three exact acknowledgements complete the handoff,
+   with the limits stated in step 4: under its assumptions they show that at
+   least two honest responders retained an equivalent Commit QC, not
+   necessarily the submitted encoding. Commit certification does not mutate
+   WSV.
+   Every SDK Commit call that takes a separately supplied committee authority
+   first requires it to equal the authority the barrier's catalog assigns to the
+   leg and otherwise sends no request: another valid roster for the same route
+   must neither receive the registered Prepare QC nor certify a Commit QC.
+   Statements here about individual members assume that the caller supplies
+   the four endpoints in authenticated roster order; the SDK checks only that
+   they are valid and distinct. A member votes Commit only with its own durable
+   Prepare QC. Before collecting
+   Commit votes, both SDK Commit collectors, the fresh one and the restart-safe
+   one, read the leg's committee in one logical pass (one read per member, apart
+   from request retries) and attempt to hand the registered barrier's Prepare QC
+   for the leg to every valid answering member that reports none, such as a
+   staged member whose Prepare handoff was lost. Their read thresholds differ.
+   The fresh collector sets none: after a failed or inconclusive read it still
+   asks every member for a vote. The restart-safe collector first requires three
+   valid bound replies, and it returns a Commit QC that three members already
+   report without repair or votes. The repair adds no acknowledgement threshold.
+   Neither collector reports an individual member's failed repair, and the fresh
+   collector does not report a member's failed read. A local worker that cannot
+   be created or joined is still returned as an error, and a restart-safe read
+   with fewer than three valid bound replies fails, with a typed admission
+   refusal observed from a member when there is one. A failed read or repair of
+   one member does not by itself exclude that member: one that already
+   holds its Prepare QC may still vote, although holding it does not guarantee
+   a vote, and a lost acknowledgement can follow a successful write. A successful
+   repair restores only that one prerequisite, subject to the member's current
+   eligibility and every other check, and makes no Prepare vote. Forming a
+   Commit QC still takes three exact roster-aligned votes, and completing the
+   handoff takes three exact acknowledgements, with or without a repair. Past
+   the Prepare deadline and until the Commit deadline, Torii accepts a Prepare
+   QC only as this repair: it must be quorum-equivalent to the leg's certificate
+   in the live registered barrier at the authenticated height, and the member's
+   store still requires its own staged record, the expected body, a valid
+   aggregate signature, a height at most the expiry and no conflicting
+   certificate. The repair creates no vote.
+   A voter checks the registered lock set in its own State at its own
+   authoritative height, so the sponsor's verified `Applied` Register does not
+   mean that every voter's State has applied it yet. The Commit signer of a
+   voter that has not refuses the vote with the uniform `400
+   private_settlement_phase_rejected`. The signer gives that answer for every
+   failed phase check, and the route gives it for a malformed barrier and past
+   that member's Commit deadline. Earlier gates of the route keep their own
+   answers, including 403, 404, 429 and 503. Two voters refusing with the
+   uniform answer in one committee leave fewer than three votes. The prepared
+   SDK operation, and the one-call wallet that runs it, therefore repeat their
+   active Commit collection when every leg that failed in it fell short of three
+   verified votes only by members that gave the uniform answer: that leg's
+   verified votes plus those members reach three, no failed leg returned a typed
+   admission refusal or any other error, and no leg worker failed to start or
+   panicked. The rule is applied to every failed leg and every leg worker of the
+   joined collection before the leg fan-out selects the one error it returns, so
+   a later leg worker's failure prevents the repeat even when an earlier leg's
+   qualifying shortfall is returned. Among returned leg results that error is
+   chosen by the fan-out's precedence: a known admission policy refusal, then an
+   ordinary failure before a transient admission refusal, and otherwise the
+   first failed leg in leg order. A leg worker that could not start or panicked
+   returns no result: beside a policy refusal it takes precedence, beside a
+   transient refusal it ranks as an ordinary failure, and otherwise it ranks in
+   leg order. A read-only probe, the standalone collectors and the direct bundle
+   call make one collection, subject to their per-request admission retries.
+   Before each repeat the operation waits one `poll_interval` of the caller's
+   `WorkflowRunOptions`. A repeat reuses every leg already verified for the
+   round and reads every other leg under the wallet recovery rule below (three
+   valid bound replies and one verified Commit QC) before it repairs, votes or
+   hands off. A QC that another authorized coordinator left with one or two
+   members therefore completes the leg after the leg's voting has closed. No
+   repeat starts later than `observation_timeout` after the call's first active
+   collection started, but the last collection can finish after the deadline
+   for starting repeats. A call repeats at most 64 times; with the default 30 s
+   and 500 ms at most 60 repeats start. After each wait and before the repeat,
+   the operation stops once its locally authenticated height leaves no Finalize
+   inclusion height (`height + 1 > expiry`). The height check fetches no new
+   proof: it loads the local finality checkpoints and can verify their pinned
+   execution evidence. Its height can trail the network's, which can allow work
+   after actual expiry but never stops a wait early. A local failure of the
+   check, such as a held lease, an unavailable worker, a corrupt checkpoint or a
+   failed binding verification, ends Commit collection with the local error and
+   sends no further Commit request. Normal terminal observation still runs. The
+   uniform answer names no cause, so a member that refuses for good, for example
+   past its own Commit deadline, is asked again until the same
+   bounds end the wait. Unless the call independently verifies a terminal
+   outcome, it then returns the last collection's selected error, the typed
+   `PrivateSettlementPhaseQuorumError`, whose `phase_rejected_roster_indices`
+   names the refusing roster positions; a collection that fails otherwise ends
+   the wait with its own error. The failed collection journals no failure or new
+   intent, though earlier steps of the same call may have journaled progress. No
+   Abort is sent, and a later call resumes the journaled Commit round with a
+   read-only probe before its active collection. A refusal is never counted as a
+   vote, and the voter's check is unchanged. Signing a repeated Commit vote
+   reads the voter's restricted journal and does not mutate its WSV; a repeated
+   repair hands the same registered Prepare QC to a member that reported none.
+   A uniform answer does not prove registration lag. A Commit vote 404 from the
+   route's configuration check, for example when the State height changes during
+   it, cannot justify a repeat; a qualifying collection may ask that member
+   again. A Prepare vote shortfall is never repeated: there is no full
+   Prepare-pass retry. No real-network run has established that the default
+   budget lets a lagging voter catch up.
 7. The sponsor signs and submits one carrier containing exactly one
    `FinalizeAtomicPrivateSettlementV1` instruction. The carrier binds the
    sponsor and exact public fee intent and carries the complete certified
@@ -598,12 +1387,11 @@ for example, threshold-key lifecycle certificates still require their exact next
 When participant transactions travel on a lane, the lane only certifies their
 admission; the global block that merges the lane block executes them against
 the world state in its one canonical order
-([`sumeragi_lanes.md`](sumeragi_lanes.md)). A State or Kura frontier advance
-during candidate revalidation makes that round unavailable and preserves the
-durable signing journal for retry; it does not turn the already valid
-private-settlement effect into a semantic failure. The private-key action occurs
-only after the validator rechecks the exact State generation and durable Kura
-parent while both publication leases are held.
+([`sumeragi_lanes.md`](sumeragi_lanes.md)). Sumeragi persists its safety record before
+sending the corresponding consensus message. A participant signing Prepare
+verifies its committee and leg against one committed State view and durably
+stages the leg and its reservations before signing. Commit signing checks the
+registered global lock set and the participant's durable Prepare certificate.
 
 The complete prepared-bundle digest commits to every certified Prepare body and
 authority-catalog index, but normalizes away the signer bitmap and aggregate
@@ -612,9 +1400,84 @@ quorum-equivalent: a coordinator restart cannot fork Commit digests merely
 because a different honest validator is unavailable. Certificate cryptography
 is still verified independently before the normalized digest is accepted.
 Participant nodes expose a sponsor-authenticated, leg-scoped recovery read for
-their locally durable Prepare and Commit QCs. Restart-safe clients query at
-least three committee members, canonically select any recovered equivalent QC,
-re-fan it out, and verify that the certified body remains durably recoverable.
+their locally durable Prepare and Commit QCs. The restart-safe recover-or-certify
+methods read every committee member and require three bound replies; they
+canonically select any recovered equivalent QC. When fewer than three members
+report it, a pass that succeeds collects votes, re-fans the QC out and reads
+again to confirm that the certified body remains durably recoverable; a vote,
+handoff or confirming read that falls short ends the call with its error. A
+public recovery read alone sends no handoff, and the fresh Prepare collector
+returns on three exact handoff acknowledgements without a follow-up read. A
+recovery report is one endpoint's observation under the authenticated roster
+mapping, not an independent proof of durable storage.
+A genuine Prepare QC proves certification, not custody: Commit needs three
+members that each hold it, so the restart-safe completion test for Prepare is
+three distinct members reporting an equivalent QC. A leg that three members
+already report is complete: the restart-safe collector returns its QC from the
+recovery read without new votes. A read-only resume reports a QC held by fewer
+members as pending, or returns a typed refusal under the two-refusal rule above.
+Active continuation reads such a leg again and promotes it only if it is still
+pending on that read; when three members now report the QC it skips promotion
+and votes. Otherwise it promotes the leg and runs the restart-safe collector,
+whose own read may by then find three holders and return their QC without
+votes. If not, a pass that succeeds collects three votes and hands out the QC
+that read recovered, if any, and otherwise a new equivalent aggregate of those
+votes; a vote, handoff or confirming read that falls short ends the call with
+its error.
+In the wallet, Commit is complete for a leg once three members return bound
+answers and one of them reports a valid Commit QC; that QC is the leg's Finalize
+evidence. The standalone restart-safe Commit collector, and the restart-safe
+bundle call that delegates each leg to it, return a QC without repair, vote or
+handoff only when three members report it. With one or two reports, and only
+after their initial read reached three bound answers, they request votes and,
+when the vote pass succeeds, redistribute. Once that leg's Commit window has
+closed the vote pass fails, so a direct bundle call can fail where the wallet's
+continuation succeeds.
+The wallet repeats its active Commit collection, within the bounds of step 6,
+when the members that answered the uniform phase rejection could close the
+shortfall of every leg that failed in it. Each repeat reads every leg it has not
+kept under the rule above, so a QC that one or two members report completes the
+leg without votes. The standalone collectors and the direct bundle call make one
+pass and return its error.
+The wallet keeps, in memory, the certificate of every leg that it accepted as
+complete for the current round of Prepare or Commit (one or two valid holder
+reports of a Prepare QC do not complete a leg), bound to that round's identity
+and start ordinal, the exact statement the certificate signs and the bundle's
+leg count. Each leg is kept as soon as its own collector accepts it, so a
+sibling's failure in the same call does not discard it. Keeping it leaves the
+leg fan-out's joined-window rule (`leg_fanout.rs`) unchanged: a window with a
+failed or pending leg returns one selected result, so an earlier pending leg can
+decide it before a later leg's ordinary failure, at most one failure is
+returned, and no later window starts; the outer `run` or `abort` call still
+returns, in place of that error, a terminal outcome it authenticates once the
+workflow stops. Every later probe and retry of the round reuses the kept legs
+without reading them again: the active continuation within one call, a later
+public call on the same live operation, and each public call of the same live
+one-call wallet operation that reaches a prepared settlement phase (`run`,
+`abort`, and a `recover` past preparation), each of which opens the prepared
+operation anew; `id`, `prepare` and `prepared_request` open none. Each reuse
+first checks the kept certificate again against the leg's exact statement,
+inside that leg's own task, so it is not ordered before a sibling's read. The
+other legs are read again, window by window, and only those still pending are
+promoted and certified. A closed window on a kept leg therefore cannot block a
+sibling, even when a member that reported the leg omits it later. A different
+round binding replaces the kept legs, and they are discarded when the driver
+next loads a journal that records the phase complete or another current round;
+at most one certificate is held per leg and round phase. The journal has no
+place for partial certificates, so only the live process holds them: a process
+stop, or a new operation opened over the same request without the same evidence,
+loses them, and that new owner must obtain again from the committees any
+evidence the journal has not checkpointed. Its probe reads the legs window by
+window and can stop at an earlier pending or failed leg before later legs are
+read. If a member whose report completed a leg then withholds it (the third
+Prepare report, or the only Commit QC report) and no other member reports an
+equivalent certificate, that leg is pending again for the new owner and, with
+its window closed, cannot be certified again. The wallet may then stay pending
+until another holder reports an equivalent certificate, a peer coordinator
+finalizes, or the bundle expires. This residual affects liveness only: no
+certificate is used without verification, and the Expired Abort described above
+and the block-start expiry described below remain available and safe, subject to
+their own finality and admission conditions.
 The finalized carrier and receipt still retain the exact certificate bytes the
 sponsor presented; an authenticated coordinator transcript is the evidence for
 historical signer-subset collection when a deployment requires that provenance.
@@ -655,6 +1518,84 @@ Malformed identifiers and unavailable/inactive service configuration remain erro
 Receipt polling never reads encrypted sidecars. The separate bundle-status route
 aggregates the node's validated local ordinal subset; advanced all-leg lifecycle
 states still require every manifest leg to be present locally.
+
+**Request admission.** Every route in the table except carrier submission runs
+its admitted handler jobs on Tokio's blocking pool through
+`spawn_blocking_recoverable`: the handler's cryptography, sidecar reads and
+writes, and the encoding of proof-sized responses. So does the
+committed-state request policy of the share, leg-upload, vote and certificate
+routes. Work before admission does not run there (listed below). Before such
+a job starts, Torii takes a permit
+from one of three node-local pools. Each pool has `max_inflight_requests`
+permits:
+- canonical-account routes;
+- identity-bound routes (committee proof and the two auditor routes);
+- the unauthenticated bundle-status and receipt routes.
+
+One canonical account may hold at most `max_inflight_requests_per_account`
+permits of its pool. The permit moves into the worker and is released when
+the job ends, including when the client disconnects. A caller that
+disconnected receives nothing, although its job still holds the permit until
+it ends.
+
+A request that finds no permit is shed with `Retry-After: 1`:
+- 503 `private_settlement_overloaded` when the pool is full;
+- 429 `private_settlement_account_busy` when the account is at its cap.
+
+No request waits for a permit. A worker panic or cancellation answers 503
+`private_settlement_service_unavailable`. The share route gives the same 503
+`private_settlement_overloaded` answer and hint when its native proof
+verifier stops on a local resource limit (step 4 of
+`admit_private_settlement_provisional_upload_v1`), and so does the
+Prepare-vote route (step 3 of "Protocol state machine"), so the SDK retries it
+as it retries a shed request. Neither route remembers a verifier stop. A
+verifier fault, like a worker failure, answers 503
+`private_settlement_service_unavailable`, which the SDK does not resend; a
+later new request is eligible.
+
+The permits bound admitted jobs, not all work a request causes. Before a
+permit is taken:
+- the transport, the authentication middleware and the body extractor run,
+  including signature verification and the JSON decoding of the bounded body;
+- handlers sample the committed height and run checks that need no
+  committed-state policy: the sponsor match, digest parsing, the share and
+  upload routes' committee-membership check, the Commit-vote route's barrier
+  shape check, and on the authenticated read routes the active-configuration
+  check.
+
+Admitted jobs of all three pools share Tokio's blocking pool and the store
+mutex. A permit therefore isolates how many jobs each class runs, not their
+latency: a long store operation in one class delays store access in the
+others. Store reads under the mutex are kept short where the index allows it.
+A committee-proof read refuses a key outside the leg's four validators from
+the in-memory index before reading the record, and sponsor certificate
+recovery refuses an account other than the indexed sponsor the same way.
+Bundle status reads only that bundle's local legs, found by a range of the
+leg index, and validates each of them. A read the index admits still reads
+and validates a full record under the mutex: the index decides which requests
+read a record, and does not bound store latency.
+
+The share, leg-upload, Prepare-vote, Commit-vote and certificate routes admit
+two jobs in sequence: the request policy (with the phase deadline on the vote
+and certificate routes) before test-network route control, then the signing
+or promotion job after it. A request held by route control
+therefore holds no permit, and the second admission can still shed it.
+
+Bodies are bounded before they are buffered:
+- Canonical-account authentication reads at most 12 MiB
+  (`PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1`) for upload, share, vote,
+  certificate and carrier bodies, and 0 bytes for authenticated `GET`s. It
+  answers 413 `request_payload_too_large` above that.
+- The identity-bound routes give their signature middleware
+  (`enforce_identity_bound_signature`) an outer limit, applied while it reads
+  the body and before any signature work: 12 MiB for the auditor capsule and
+  approval `POST`s, and 0 bytes for the committee-proof `GET` and the
+  test-network state-commitment `GET`. The limit never exceeds the
+  operator-wide `max_body_bytes`. A longer body, chunked or not, is refused as
+  soon as the read passes the limit with 413
+  `operator_signature_body_too_large`, the code the middleware already used
+  for the operator-wide limit. The auditor routes keep the 12 MiB extractor
+  limit behind it.
 
 All restricted and authenticated settlement responses advertise private
 `no-store` behavior. The ordinary leg-status response exposes lifecycle and
@@ -707,7 +1648,7 @@ not create a missing parameter.
 `PrivateSettlementValidityLimitsV1` binds participant count, original
 context-to-expiry span, three phase durations, selected fixed padding classes,
 proof and complete canonical capsule bytes, canonical signed carrier bytes,
-minimum sidecar retention and minimum auditor threshold. The selected-context
+the sidecar retention window and minimum auditor threshold. The selected-context
 proof authenticates the complete Parameters cell before extracting the extension,
 and the native protocol's exact optional policy row or its absence in the same
 World cut. Neither node configuration nor a caller-supplied policy grants native
@@ -757,7 +1698,23 @@ including original sponsor identity and roster, metadata, fee intent, instructio
 framing and signatures. Register reserves the larger of its own frame and the
 conservative complete Finalize/Abort envelope derived from its original manifest,
 account and fee context. The sole canonical writer supplies size counting; the
-V1 wire-to-frame conversion is applied once. Native carriers allow at most sixteen
+V1 wire-to-frame conversion is applied once. The SDK Register, Finalize and
+Abort builders and the durable workflow signer apply the same frame rule, with
+Register's reservation, to the actual signed bytes, after the signer returns them
+and before they return or journal a signed carrier; a refusal there leaves no
+identity. The low-level Finalize and Abort builders take the caller's local
+allowance, not the governed Register limit, and hold the carrier to the fixed
+cleanup frame within it. The bundle submit call sends the carrier it is given
+without this check. The durable workflow keeps the
+caller's local allowance separate from the governed Register limit. Its phase
+limit is the smaller of the two for Register, and the fixed cleanup frame within
+the allowance for Finalize and Abort. When it builds a payload, and again before
+signing and before dispatch, it compares the canonical instruction encoding with
+the phase limit. After the signer returns, and again before dispatch, it compares
+the canonical signed frame with the phase limit and, for Register only, also the
+reserved Finalize/Abort continuation; the reservation is not checked before
+signing. A small governed Register limit therefore cannot refuse the Expired
+Abort of a never-registered bundle. Native preparation supplies both limits. Native carriers allow at most sixteen
 actual signers, while retaining the complete original nonsigning account roster.
 Current signature authentication and revocation still apply. While the same
 authenticated World cut contains staged private-settlement locks, generic
@@ -776,15 +1733,62 @@ fresh current count/byte admission. A terminal status or receipt remains readabl
 after admission closes. These rules do not treat expiry, a rejected carrier,
 local capacity refusal or an absent response as an authenticated business abort.
 
-`[nexus.atomic_private_settlement]` contains only `sidecar_max_records` and
-`sidecar_max_total_bytes`. They bound the local encrypted-sidecar store and are
-excluded from consensus policy identity. Exhaustion refuses local custody without
-establishing a settlement outcome or releasing unresolved reservations. Retired
-semantic configuration keys are rejected; there are no compatibility fields or
-environment-variable bypasses. Strict startup constructs settlement signers from
-the original configured node key and opens the durable store with these local
-bounds. Missing signers or a failed store open refuse Strict startup. Emergency
-Fast keeps the store and signers absent until a Strict restart.
+`[nexus.atomic_private_settlement]` contains only node-local resource bounds.
+They are excluded from consensus policy identity:
+
+| Key | Default | Bounds |
+|---|---|---|
+| `sidecar_max_records` | 256 | 1–4,096 |
+| `sidecar_max_total_bytes` | 3 GiB | 1 byte to 48 GiB |
+| `sidecar_max_unbound_records_per_sponsor` | 32, or `sidecar_max_records` when that is lower and this key is omitted | 1 to `sidecar_max_records` |
+| `sidecar_max_unbound_bytes_per_sponsor` | 384 MiB, or `sidecar_max_total_bytes` when that is lower and this key is omitted | 1 to `sidecar_max_total_bytes` |
+| `max_inflight_requests` | 32 permits per pool | 1–1,024 |
+| `max_inflight_requests_per_account` | 8, or `max_inflight_requests` when that is lower and this key is omitted | 1 to `max_inflight_requests` |
+
+An explicitly configured child limit above its parent is refused at parse
+time; an omitted one follows a lowered parent.
+
+The defaults admit the store's all-new worst case: 256 records at the 11 MiB
+admitted maximum plus their 1 MiB reserves need exactly 3 GiB, and 32 such
+records fit the 384 MiB sponsor byte quota. Grown live records can lower the
+number of new records that fit (see the growth reserve above).
+
+Request load per validator follows from the SDK fan-out: one pass of a phase
+sends at most one request per leg to each of the leg's four committee
+validators and runs at most four legs at once
+(`crates/iroha/src/client/private_settlement/leg_fanout.rs`); a pass need not
+reach every member, since a certificate handoff can skip a member that has
+not responded. A validator therefore receives at most one concurrent request
+per active leg and member in a pass. This bounds concurrency, not the
+requests of a phase: recovery, the vote, a certificate handoff and admission
+retries are separate sends and can each contact the same member again for
+the same leg. With three legs on sixteen validators in four disjoint groups
+of four, as in the localnet harness, that is at most one concurrent request
+per bundle per pass; with overlapping committees it is at most four. One
+request's two jobs take permits one after the other, never both at once. The
+account cap of 8 thus covers at least two of one sponsor's bundles in the
+same pass at one validator, and eight with disjoint committees, while no
+other request of that account holds a permit there; every account's requests
+also compete for the pool's `max_inflight_requests` permits.
+
+Records are counted separately from requests. A three-leg bundle leaves at
+most three unbound records for its sponsor on a validator that serves all
+three legs, so the 32-record quota holds ten such bundles at once, failed
+attempts included until they are pruned or released. Eight sponsors at the
+default quota can fill an empty store's 256 records. The quota is not a
+minimum number of sponsors needed to fill a store: retained records that no
+longer charge a quota still occupy it, so fewer sponsors can fill a store
+that holds them. Once the store is full, a bundle already started can be
+delayed where it still needs new custody. These figures are arithmetic from
+the configured bounds, not measurements of throughput or latency.
+
+Exhaustion refuses local custody or sheds the request without establishing a
+settlement outcome or releasing unresolved reservations. Retired semantic
+configuration keys are rejected; there are no compatibility fields or
+environment-variable bypasses. Strict startup constructs settlement signers
+from the original configured node key and opens the durable store with these
+local bounds. Missing signers or a failed store open refuse Strict startup.
+Emergency Fast keeps the store and signers absent until a Strict restart.
 
 ## Determinism and recovery invariants
 
@@ -792,9 +1796,14 @@ Fast keeps the store and signers absent until a Strict restart.
   separation; no JSON or platform-native layout enters consensus.
 - Committee choice is canonical and independent of arrival timing once at least
   three valid votes exist.
-- Expiry is height based, not wall-clock based.
+- Finalize may execute through the manifest expiry height. An Expired Abort can
+  execute only at a strictly greater finalized height.
 - A QC is never returned before the corresponding sidecar/delta/certificate is
-  durably persisted.
+  durably persisted. Every acknowledged nonterminal certified sidecar has a
+  durable inventory obligation. With intact inventory, restart refuses a
+  missing obligated record. This check assumes the store and the leg's phase
+  have not been rolled back and the Kura root has not been erased.
+  Only a persisted terminal transition permits release.
 - Commit votes require the complete all-Prepare certified-body identity to be
   present in the globally replicated WSV lock map. Independently valid 3-of-4
   aggregate encodings over the same bodies are accepted without rewriting the
@@ -819,10 +1828,14 @@ Fast keeps the store and signers absent until a Strict restart.
   finalized receipts remain restart-valid after a rotation while exact replay
   is rejected byte-silently and old-policy in-flight bundles remain inadmissible.
 - Signed RS16 `PayloadManifest`/`PayloadChunk` availability is mandatory for
-  deployment qualification. The native core's full-body transport does not yet
-  integrate that contract; private-settlement qualification fails closed until
-  the actual signed availability path is exercised. Full-body delivery is not
-  substitute evidence; see `sumeragi_goals.md`, open question 8.
+  deployment qualification. The node driver integrates it: startup wires the
+  payload worker (`crates/iroha_core/src/sumeragi/driver/startup.rs`), which
+  carries signed manifests, authenticated RS16 row acquisition and source-bound
+  payload custody. Whole-node loss/withholding, committee-geometry and resource
+  qualification remain open, so private-settlement qualification still requires
+  candidate runs that exercise that signed availability path; component tests
+  are not substitute evidence. See
+  [open question 8 in the Sumeragi goals](sumeragi_goals.md#open-questions-for-the-owner).
 
 ## Verification and publication gates
 
@@ -848,12 +1861,25 @@ Fast keeps the store and signers absent until a Strict restart.
   to one common delivery-blocking formal state; kind-specific delay delivery,
   retry timing, and hold release remain real-process obligations. This quotient
   is part of the specification rather than TLC `SYMMETRY` or `VIEW`, preserving
-  sound liveness checking with the pinned tool while the real-process matrix
-  retains every concrete controller mode. Durability is a temporal action
-  property over every transition, with abort/expiry as the sole staged-lock
-  release. A dedicated indexed mutation must violate that property by losing a
-  staged record on crash. Exact signer sets are retained until certification;
-  a second temporal action property checks every new sidecar, Prepare QC, and
+  sound liveness checking with the pinned tool. The model abstracts blocked
+  delivery until healing. The real-process trials exercise Torii route loss and
+  a held request released by Pass. Consensus-message faults remain a release
+  obligation. The comment at lines 22-26 of the pinned
+  `AtomicPrivateSettlementV1CommitteeFaults.tla`, which says that the
+  real-process matrix retains and distinguishes the three concrete controller
+  modes, is historical and does not describe the current harness; it is left
+  unchanged because `formal/private_settlement/MODEL_CHECK_EVIDENCE.md` records
+  that file's SHA-256 for the recorded model-check results. Durability is a
+  temporal action property over every transition. The global receipt, abort, or expiry removes
+  the replicated staged-lock rows, and each participant releases its local
+  staged reservation only later, by reconciling that authenticated terminal
+  outcome; a crash may fall between the two, and
+  `APSStagedReleaseOnlyAfterTerminal` requires every local release to start
+  from a committed terminal outcome. Dedicated indexed mutations must violate
+  these properties by losing a staged record on crash and by releasing a
+  reservation before any terminal outcome. Exact signer sets are retained
+  until certification;
+  a third temporal action property checks every new sidecar, Prepare QC, and
   Commit QC against its authenticated pre-state quorum before that no-longer-
   observable vote history is discarded. Durable QCs are opaque markers rather
   than retained signer bitmaps, and recovered-state initialization would need
@@ -866,12 +1892,13 @@ Fast keeps the store and signers absent until a Strict restart.
   indexed expiry action abstracts crossing the configured height and does not
   claim to model block-height passage or timing. The release runner requires the N=2
   validator-focused and full bounded-fault configurations, paper-primary N=3
-  fault configuration, N=4 clean path, and N=3 expiry/replay configuration.
-  Current mutable-checkout runs pass all five indexed positive rows, including
-  58,085 distinct states for full N=2 and 8,898,534 for paper-primary N=3, and
-  the staged-loss mutation produces the required action-property violation at
-  status 13. These are frozen-input development results, not clean-candidate
-  release evidence.
+  fault configuration, N=4 clean path, N=3 expiry/replay configuration, and N=3
+  abort/expiry configuration with committee, coordinator, and global crashes.
+  Current frozen-input runs pass all six indexed positive rows, including
+  120,215 distinct states for full N=2 and 11,827,554 for paper-primary N=3,
+  and each indexed mutation produces its required violation: status 13 for the
+  staged-loss and early-release mutations, status 12 for the others. These are
+  frozen-input development results, not clean-candidate release evidence.
 - Complete formal-release evidence is fail-closed over one exact ordered
   `(configuration, expected outcome, model)` matrix. Its source-sealed digest
   binds both TLA+ models, every configuration, and a separate evidence-code
@@ -906,18 +1933,28 @@ sidecar, staged delta, Prepare QC, Commit QC, receipt publication, and both the
 Kura-append and WSV-application boundaries of the all-Prepare registration and
 finalization carriers. Continuously assert that no strict subset becomes
 visible or spendable and that every node converges after healing. Keep signed
-RS16 DA/RBC enabled.
+RS16 DA/RBC enabled. This revision does not yet meet this paragraph: no
+authenticated consensus message controller exists (the fault trials control
+authenticated Torii private-settlement routes instead), and no trial crashes a
+process at any of the listed persistence boundaries.
+[Real-process fault evidence at this revision](#real-process-fault-evidence-at-this-revision)
+lists what runs.
 
-The feature-isolated adversarial daemon exposes one-shot process cuts for the
-distinct durability boundaries above. Each command binds the exact public bundle
-id, is stored in the peer's owner-only control directory, and is acknowledged
-with an fsynced canonical record before the process aborts. The sidecar,
-staged-delta, and committee-certificate cuts occur only after the corresponding
-record and directory entry are durable; the Kura cut follows the block and V2
-finality append; the WSV cut follows atomic state publication; and the receipt
-cut follows durable committee reconciliation. Shipping binaries do not compile
-these abort hooks. Presence of a hook is not evidence: the release harness must
-retain its exact command/acknowledgement and demonstrate restart convergence.
+The matrix requires a feature-isolated adversarial daemon that exposes one-shot
+process cuts for the distinct durability boundaries above. Each command must
+bind the exact public bundle id, be stored in the peer's owner-only control
+directory, and be acknowledged with an fsynced canonical record before the
+process aborts. The sidecar, staged-delta, and committee-certificate cuts must
+occur only after the corresponding record and directory entry are durable; the
+Kura cut must follow the block and V2 finality append; the WSV cut must follow
+atomic state publication; and the receipt cut must follow durable committee
+reconciliation. Shipping binaries must not compile these abort hooks. Presence
+of a hook is not evidence: the release harness must retain its exact
+command/acknowledgement and demonstrate restart convergence. No such hook exists
+at this revision: the validator's private-settlement test feature,
+`test-network-private-settlement-route-control`, adds only the Torii route
+controller and a read-only state-commitment route, and the harness's
+crash-boundary list is empty.
 For every trial whose nonfinalized checkpoint is after Prepare registration
 (all route-loss/phase-cut trials, Commit-QC cuts, both registration cuts, and
 all finalization cuts), the retained snapshot must show the complete `1 + 9N`
@@ -928,7 +1965,10 @@ head, two nullifiers, and three output reservations with an identical
 committee-local commitment. Sidecar, staged-delta, and Prepare-QC cuts occur
 before global registration and therefore retain the empty replicated plane.
 Every terminal snapshot must restore both lock planes to their exact empty
-commitments.
+commitments. At this revision only the route-loss and phase-cut trials exist:
+the harness requires both complete planes in each trial's nonfinalized snapshot
+and both empty planes, with zero lock rows, in each terminal snapshot. There is
+no persistence-cut trial or snapshot.
 
 Release execution first requires a completed
 `scripts/private_settlement_smoke_campaign.py` campaign: ten consecutive fresh
@@ -971,11 +2011,17 @@ Each real-process fault run emits one strict JSONL record for
 `scripts/private_settlement_fault_report.py`. The reporter requires the exact
 N=2,3,4,8,16 matrix across at least ten seeds per N, one validator restart in
 every committee, coordinator/global restarts, acknowledged 5/10/20-percent
-loss for restricted DA, Prepare, and Commit, all phase cuts and persistence
-boundaries, convergence, byte-identical invalid-leg state, exactly-once success,
-`exact_retry_idempotent` evidence (the original acknowledgment, unchanged fees,
-receipt and complete financial state), and zero partial visibility or spendability
-observations.
+loss for restricted DA, Prepare, and Commit, the four named phase cuts (three
+route holds and the restart trial), true summary fields for convergence,
+unchanged invalid-leg state (`invalid_leg_state_byte_identical`), exactly-once
+success and an idempotent exact retry (`exact_retry_idempotent`), and zero
+partial visibility or spendability observations. The reporter checks those
+summary fields, not the acknowledgments, balances or state; the Rust restart
+trial makes the detailed assertions behind them (see "Real-process fault
+evidence at this revision" below). It requires every record's
+`crash_recoveries` collection to be empty and reports an empty
+`crash_boundaries` requirement, so a passing report does not show the
+persistence-boundary crashes the matrix above requires.
 Every run binds the same full source commit and archived hardware-description
 SHA-256, plus the archived N-specific configuration SHA-256. A canonical
 configuration manifest covers N=2,3,4,8,16 in order and binds every exact
@@ -991,11 +2037,11 @@ with the recorded coordinator/prover width; the localnet builder must write the
 recorded validator width into every peer configuration; and the Rust harness
 must reject either mismatch before starting a validator. The execution record
 also fixes Cargo build jobs, release codegen units, and incremental compilation.
-The launcher removes caller-provided Rust flags, compiler wrappers, build
-targets, target-specific flags, and profile overrides before applying those
-canonical build settings. The summary binds
+The launcher removes its listed environment overrides and sets the recorded
+build and Rayon values. The Rust harness checks its own named settings. The
+summary binds
 every raw JSONL file by length and SHA-256. Every individual loss, phase-cut,
-and crash row also identifies
+and crash row (this revision produces no crash rows) also identifies
 one globally non-reusable record reference inside a SHA-256-bound archived
 authenticated-controller transcript and one inside an archived atomicity
 observation capture. The final DOI verifier resolves both digests to unique
@@ -1010,6 +2056,721 @@ published as real-process evidence.
 
 N=17 through 255 are deterministic state-machine, codec, carrier-size, and TLC
 tests. They must not be labeled real-network latency measurements.
+
+#### Real-process fault evidence at this revision
+
+This subsection records what the tests exercise. It does not relax the matrix
+above, which this revision does not yet meet.
+
+The ignored, release-only test `atomic_private_settlement_real_process_fault_harness`
+runs one network of 4 + 4N validator processes and one coordinator child
+process and settles thirteen fresh bundles in order:
+
+- Nine loss trials, one for each phase (restricted DA, Prepare, Commit) and
+  rate (5, 10 and 20 percent). The route controller on the first validator of
+  the first participant committee refuses exactly 1, 2 or 4 of 20 repeated
+  sponsor requests to that validator, and its acknowledgement must match those
+  counts. The harness then heals the route with `Pass`, and the ordinary
+  fan-out runs without a fault.
+- Three hold trials (`da_before_availability_qc`,
+  `prepare_before_complete_barrier`, `commit_before_complete_barrier`) at the
+  same validator. The controller holds one request until a `Pass` command
+  releases it, and the trial is recorded as delayed delivery.
+- One restart trial (`restart_before_global_finality`). After the complete
+  Prepare barrier, the first validator of every participant committee is
+  stopped with SIGTERM and killed only if it has not exited after 18 seconds.
+  Prepare recovery returns the same barrier, and Commit makes exact 3-of-4
+  progress without those validators. They restart, and then the first global
+  validator restarts. The idle coordinator child is killed with SIGKILL; its
+  replacement receives the manifest, endpoints, authority catalog and deltas
+  and runs recover-or-certify. The recovered barrier has the same normalized
+  digest, and the replacement obtains a valid Commit certificate for each leg;
+  the trial does not compare either set of certificate bytes with the
+  originals. A carrier with an invalid leg delta is refused and leaves unchanged
+  APS state commitments and counts on every validator. The carrier built from
+  the recovered certificates finalizes. Retrying that exact signed carrier is
+  acknowledged with the same bundle and carrier identity inside the live height
+  window, and leaves the fee balance, the receipt and the APS state commitments
+  and counts unchanged; the trial does not compare the original acknowledgment
+  byte for byte. These assertions belong to the Rust restart trial; the
+  coordinator kill is not a crash at a persistence boundary.
+
+Every trial checks the ledger unchanged before finality, both complete lock
+planes in its nonfinalized snapshot, convergence, finalization exactly once with
+the exact carrier fee, the continuous atomicity observations, and signed RS16
+finality. The crash-boundary list must be empty, so every `crash_recoveries`
+collection is empty, and the release runner and
+`scripts/private_settlement_fault_report.py` both require it to be empty.
+
+The ignored, release-only test
+`atomic_private_settlement_real_process_leakage_harness` starts one N=3
+network for one `left` or `right` variant and settles one bundle. It scans the
+carrier block, carrier events, receipt queries, telemetry, continuous atomicity
+observations, coordinator and operator logs, and every regular file found
+below each validator's declared storage roots after shutdown for canaries. It
+writes nine non-packet artifacts. It captures no packets and compares no
+variants: the one-shot driver owns the loopback packet capture, and the
+left/right differential belongs to
+`scripts/private_settlement_leakage_audit.py`.
+
+After shutdown the leakage run inventories each validator's storage. It first
+requires the coordinator and every validator process it recorded before
+shutdown to have exited and been reaped, within 30 seconds:
+
+- The storage roots come from the configuration the validator's latest start
+  loaded, read the way `iroha3d` reads it: the node file, the `--sora` profile
+  when that start used it, no `data_dir`. They are the node's state paths
+  (`iroha_config::parameters::defaults::data_dir::STATE_PATHS` and
+  `ENABLED_SERVICE_STATE_PATHS`), the Sumeragi record directory and
+  installation log, the Sumeragi body store that `iroha3d` derives from the
+  Kura store, and the SCCP keeper key directory. A root the harness cannot
+  resolve fails the run.
+- Every file below a root must match the validator's declared filename
+  grammars, and it is classified as exactly one declared storage component
+  with a descriptive id, such as `lane_frame`, `native_context`,
+  `private_settlement_sidecar_record`, `snapshot_generation` or
+  `sumeragi_safety_record`. A declaration follows the names the validator's
+  writers produce: the seven SoraFS lock files by exact path, tiered manifest
+  chunks with the writer's prefix of at most three lowercase hex digits, cold
+  payload directories from the writer's segment table, and snapshot indexes as
+  canonical integers no later than their snapshot. A filename that matches a
+  grammar does not show that the validator wrote the file. The run fails on an
+  undeclared file, including a plausible name no declared grammar admits, a
+  symbolic link or other non-regular file, an unreadable file, or a missing
+  mandatory component. A component whose requirement is `exported` needs a
+  non-empty file on every validator, and sidecar records need one on every
+  participant-committee validator; an optional component is exported when a
+  non-empty file is present. An empty file counts as present but is not
+  exported. The SCCP keeper key is classified as a secret: it is scanned in
+  memory and is neither exported nor hashed.
+- Before reading anything, the run records a manifest of every directory and
+  regular file below the roots without following links: type, device, inode,
+  link count, mode, size and modification and change times. A file whose link
+  count exceeds its names below that validator's roots is also reachable
+  outside the capture boundary and fails the run, as does an inode named both
+  as key material and as exportable content; the tiered writer's links between
+  snapshots stay inside the roots. Each file is opened relative to its root,
+  one directory at a time, without following links, and must match its
+  manifest entry when opened and after it is read. The manifest is taken again
+  after the last read and must be unchanged. Exported storage bytes are
+  charged, before each file is read, against one pre-read budget shared by the
+  whole network: the 2 GiB restricted-archive bound less the restricted
+  sources already held (the carrier block wire and the event, query,
+  telemetry, operator-log, coordinator and atomicity-observation sources). That
+  budget covers exported storage bytes only. The `carrier_shape` record, the
+  per-validator inventory records generated after acquisition and the
+  archive's row framing are outside it. The archive writer enforces the final
+  2 GiB cap after appending each row, so it refuses an oversized archive but
+  does not bound the memory used before that refusal.
+- Block stores and lane frames form the `merge_artifact` group, and the
+  snapshot pointer and generations form the `snapshot_artifact` group. Every
+  other component is in the `kura_artifact` group, sidecar records included,
+  so there is no separate confidential-DA group. Snapshot checkpoints are
+  optional: a root produces them only under a committed checkpoint policy, and
+  the test network commits none.
+- The leakage network alone enables the snapshot writer, through the test
+  network's per-peer configuration layer (`snapshot.mode = "read_write"`,
+  `snapshot.create_every_ms = 2000`). Before shutdown the run waits until
+  every validator logs a published snapshot at or above the settlement's
+  finalized height. Its 300-second deadline is an acceptance deadline, not a
+  hard wall-time limit: the deadline is checked before each poll and again
+  before a successful observation is accepted, so the last acceptable
+  observation is one that completes before the deadline, and each requested
+  sleep is capped at the time that remains. A synchronous log read begun
+  before the deadline, or a late operating-system wakeup, can finish after it,
+  and such an observation is refused. Each validator's snapshot pointer must
+  name a generation holding exactly the five canonical artifacts.
+
+The storage evidence is schema version 2. Version 2 changed group and path
+identity: sidecar records moved from the separate `confidential_da` restricted
+group into `kura_artifact`, a `storage_inventory` group was added, and a file's
+source path no longer appears in the public frame or as an archive row name.
+Each storage group's public frame (`iroha:aps-leakage-artifact:v2`) lists, for
+every exported file in archive order, its component id, the digest of its
+synthetic archive path, its size and its digest. The restricted archive
+(`APSRAW2`) retains each exported file at `<component>/peer-<index>/<ordinal>`
+under its group, ordinals following the canonical order of the validator's
+paths, and one `storage_inventory` record per validator (`peer-<index>.json`).
+That record lists the validator's roots and every file with its root, relative
+and peer path, component, disposition (`exported`, `empty` or `withheld_secret`)
+and size, plus a per-component summary; only exported files have a content
+digest and an archive path, so source paths, empty files and withheld keys
+appear only here. The release runner replays each record against its mirror of
+the declared components: root paths must be unique, each `peer_path` must be the
+one derived from its root, its file or companion kind and its relative name,
+files must be in canonical path order, and counts must be integers, not
+booleans. It binds the exported files to the retained rows and rejects any other
+layout.
+
+The restricted archive also holds one `carrier_shape` record
+(`carrier-shape.json`), version 2. It gives the bare Norito lengths of the
+carrier transaction, its one instruction, the committee-certified bundle, its
+manifest and authority catalog, and of each leg's delta, encrypted outputs and
+Prepare and Commit certificates, each leg's nullifier and output-commitment
+slot counts and signer counts, the carrier block's transaction count, and the
+carrier's ordinal among that block's transactions, found from its signed
+transaction entrypoint hash. The release runner requires exactly these fields,
+version 2, one leg per participant and an ordinal below the block's
+transaction count. A version 1 record, which has no ordinal, does not pass.
+
+The audit's paired differential keeps the raw rule: equal public file sets,
+sizes and JSON shapes, and equal lengths for every row of the restricted
+fixed-shape groups. With `--structure-output` it also reports three
+predeclared structural checks, each with its own verdict, and fails if the raw
+rule or any of them fails. Before it reports any structural check, each side
+must pass, on its own, the release runner's single-side validation, which the
+audit calls instead of reimplementing it: the side must hold the one canonical
+`carrier_shape` record, valid under the runner's typed layout, the one
+retained `carrier-block-wire.bin` row, whose length and SHA-256 the public
+`block-wire.bin` must equal (the binding the release replay applies), and the
+full set of validated per-validator inventory records with their storage
+groups. Two equally malformed or equally incomplete sides therefore fail
+instead of comparing equal.
+
+1. Carrier shape: the two validated `carrier_shape` records must be equal field
+   by field. The public `block-wire.bin` of each side is read to its field
+   boundaries: its frame and Norito header, the block signature count, the
+   transaction count and every transaction. Each transaction is decoded one
+   level further against the current signed-transaction layout: the signature
+   and payload structs must hold exactly their fields, the creation time, time
+   to live and nonce must have their fixed widths, every option (time to live,
+   nonce, attachments and multisignatures) must carry a valid tag and, when
+   present, exactly one body, and a field that does not decode fails. Fields
+   the layout leaves opaque at that level (the signature bytes, domain,
+   authority, instructions, fee payment, metadata, attachments and
+   multisignatures) are checked only for their framing and compared by length;
+   no nested semantic type, signer identity or signature is validated. The
+   block signature count, the transaction count and every transaction's field
+   and nested field lengths must be equal on both sides. On each side the
+   record's transaction count must equal the wire's, its ordinal must name a
+   transaction of the block, and that transaction's encoded length must equal
+   the record's `transaction_encoded_bytes`.
+2. Inventory structure: per validator, the inventory header, the roots
+   (compared literally), the component summary and the per-component
+   disposition counts must be equal. Each file's `peer_path` must follow from
+   its root and relative path, and the relative path must match its
+   component's declared grammar. The files must be equal as a multiset keyed by
+   root, component, group, class, disposition, path skeleton, path length,
+   final-name length and, for empty and withheld files, size. The skeleton
+   replaces only the writer-defined 64-hex digest slots of the declared
+   grammar, never text in a root string or elsewhere in a path. When those
+   multisets agree, the equality partition of digest names, that is which
+   slots in which files and directories hold the same name, must also agree up
+   to one consistent renaming over all of the validator's slots. Roles, lengths
+   and multiplicities are kept, and no digest value is compared between runs.
+   The search for that renaming is bounded (at most 10,000 search nodes per
+   validator, each refined to stability), and an undecided search fails.
+3. Settlement-state structure: in every snapshot generation, matched by
+   validator and height, the `private_settlement_pools`,
+   `private_settlement_outputs`, `private_settlement_staged_locks` and
+   `private_settlement_receipts` subtrees are decoded with an explicit schema.
+   Fixed-width fields must hold their canonical absolute width and form:
+   32-byte digests with their one-element wrapper, 96-byte BLS aggregates,
+   64-digit tree hexes, and hash-literal and BLS-key syntax (no hash checksum
+   is recomputed and no BLS point is validated).
+   Variable strings compare by UTF-8 length, integers by decimal length,
+   variable byte lists and lists by count, and staged locks by key variant; the
+   row multisets must be equal. An unknown field or lock variant, or a
+   malformed fixed field, fails even when both sides share it, and so does any
+   validator with no generation to compare. The World must hold exactly
+   today's eight settlement tables (`crates/iroha_core/src/state/tiered.rs:4465-4472`):
+   these four, and `private_settlement_governance`, `private_settlement_roots`,
+   `private_settlement_nullifiers` and `private_settlement_aborts`, whose
+   contents are covered only by the raw rule. A ninth settlement table fails,
+   so a future table gains no coverage by implication.
+
+Contents outside the four decoded tables have no additional state-structure
+check; the inventory-structure check still covers their paths and file
+multiplicities. Tiered-state contents and every other storage component's
+contents are covered only by the raw rule. A same-side difference neither
+cancels a pair's raw failure nor rules out a smaller systematic signal; any
+revised release criterion must be specified before its runs and reported
+separately.
+
+The N=3 smoke and cold one-call tests stop and restart every validator, one at a
+time, after finality; the cold one-call test runs each SDK continuation in a
+fresh child process that exits normally at a journal boundary, which is not a
+process crash. The happy-day test injects no fault.
+
+Crash, abort and expiry behaviour is otherwise tested only below the real
+network:
+
+- sidecar-store in-process I/O cuts that fail the k-th durable call and reopen
+  the store (`crates/iroha_core/src/private_settlement/sidecar_store/crash_tests.rs`,
+  including `abort_and_height_expiry_survive_each_terminal_write_cut`), and the
+  refusal of a missing obligated record
+  (`sidecar_store.rs::missing_prepared_record_refuses_restart`,
+  `sidecar_custody_tests.rs::sidecar_inventory_rejects_missing_or_truncated_evidence_with_a_live_record`);
+- coordinator crashes inside Prepare, resumed against stateful simulated sidecar
+  committees with real BLS votes but no real proofs, World execution or store
+  persistence (`crates/iroha/src/client/private_settlement/operation/tests/crash_recovery.rs`);
+- abort and height expiry on an in-memory State
+  (`crates/iroha_core/src/private_settlement/global_state.rs`,
+  `global_state/tests/max_legs.rs`, `global_state/tests/state_lock_indexes.rs`),
+  SDK abort receipts over synthetic outcomes
+  (`operation/tests/abort_receipt.rs`), and wallet abort cleanup over a
+  synthetic execution result
+  (`crates/iroha_private_settlement/src/wallet_store/tests/abort.rs`);
+- the TLA+ models in `formal/private_settlement/`, whose crashes, sponsor abort
+  and expiry are abstract transitions.
+
+No test covers, on a real network: a validator or sponsor crash at any listed
+persistence boundary; storage loss or corruption; expiry by block height; an
+abort after partial Prepare; loss or delay of the restricted-DA, Prepare or
+Commit fan-out itself, or of Sumeragi P2P traffic; or a Byzantine validator: no
+trial scripts Byzantine validator behavior. Every peer must run the same
+validator executable, which does not by itself establish how each instance
+behaves.
+
+TODO: add the real-process persistence-cut, abort and expiry trials required
+above (process-cut hooks for validators and the sponsor, an abort after partial
+Prepare, and a registered bundle that reaches its expiry height). Until they
+exist and pass, the matrix above is not met.
+
+At the measured revision `447cb721aa` neither real-process harness could
+produce a passing run. They had the defects below. Each was repaired in
+harness code alone. No validator, SDK, Torii or core source changed. The
+repairs corrected several expected outcomes and added checks, and several of
+them changed what the harness accepts or exercises. For
+example, the repair of defect 6 deliberately waits for the replicated
+registration before requesting Commit votes, the repair of defect 9 replaced
+the mandatory refusal of an exact retry with the acknowledgement checks, and
+the repair of defect 10 replaced one-shot startup readiness with a bounded
+retry of named transient responses; the repair of defect 5 also changed which
+Commit signer bitmaps pass, and the repair of defect 11 changed where the
+carrier block evidence is read. An independent review found no changed
+settlement predicate and no loosened quorum threshold:
+
+1. The parent created the coordinator runtime root below the default macOS
+   TMPDIR, whose `/var` prefix is a symlink to `/private/var`, and the
+   coordinator child refused the exported root as not canonical, so neither
+   harness could run under that TMPDIR.
+2. The leakage run submitted its carrier with the blocking SDK call from a
+   Tokio blocking-pool thread, which the SDK's guard against blocking calls
+   inside a runtime refuses.
+3. Every route-loss request error counted as a route-control refusal, so
+   another error could pass as controlled loss, and a count mismatch reported
+   neither the counts nor the error kinds.
+4. The route controller was armed on the first validator of the first
+   participant committee, while the loss and hold requests went to that
+   committee's first endpoint in peer-id order, generally another validator.
+5. The restart trial required Commit signer bit 0 to be clear, which holds
+   only when the stopped validator sits at position 0 of its committee roster.
+6. The fault trials requested Commit votes as soon as the sponsor saw its
+   Prepare registration `Applied`. The first fault run returned zero verified
+   Commit votes after sponsor-side `Applied`. Later runs waited until every
+   validator held the replicated registration before requesting Commit.
+   Registration lag is only the suspected cause of that run's failure: its
+   error reports the quorum count without per-validator lock observations, and
+   State advancing between the authenticated height and the signing view also
+   produces a redacted rejection. As a consequence the fault trials no longer
+   exercise a Commit request made before every voter holds the registration.
+   How the production SDK behaves under registration lag is a separate product
+   item that these runs do not test.
+7. The restart trial's finalization fee window also contained the replacement
+   coordinator's re-submitted Prepare registration, which pays its own carrier
+   fee.
+8. The restart trial never checkpointed its post-recovery observer phase, so
+   that phase's coverage could not be met before its deadline.
+9. The leakage run required Torii to refuse an exact retry of the finalized
+   carrier, which the protocol state machine above says Torii acknowledges.
+10. Startup controller readiness read each validator's status once and failed
+    on the typed retryable `status_state_busy` response, which the harness's
+    own startup inventory retries until the startup deadline. The first repair
+    covered only the fault and leakage runs. The happy-day smoke, its restart
+    and cold one-call variants and the retained benchmark session kept the
+    single read until a happy-day smoke failed on it before any settlement
+    step. Every network path now uses one rule. The deadline is the time taken
+    before the network starts plus the network's startup budget. Readiness
+    retries only HTTP 503 with exactly one status reason, `status_state_busy`
+    or `status_deadline_elapsed`. Each peer must return valid status before
+    the shared cutoff. The wait is inside startup and process wall time.
+    Workflow and session-attempt timers start later, potentially under
+    different conditions.
+11. The leakage run located the carrier block with a signed all-dataspace
+    block query from a sponsor that may not read the two restricted
+    dataspaces, and Torii refused it. The block is now read from the sponsor
+    validator's canonical block journal.
+12. The leakage canary inventory hex-decoded the canonical account rendering
+    without removing its `0x` prefix.
+13. The leakage run scanned merge-ledger (`merge_ledger/**/*.log`) and
+    WSV-checkpoint (`wsv_checkpoints/**/*.norito`) files. The validator at
+    this revision writes neither and refuses both as retired storage, so the
+    harness's source inventory was empty. The run now inventories every file
+    below each validator's resolved storage roots, as described above.
+14. After finality, the leakage run read each validator's status once for its
+    telemetry record and failed on the typed retryable `status_state_busy`
+    response of defect 10. That read now retries only the typed `StateBusy`
+    status refusal, within one 120-second deadline shared by every
+    validator's read. Each request's timer is that deadline's absolute instant
+    (`tokio::time::timeout_at`), so time lost before a request starts does not
+    extend it; the scheduler can still observe the cutoff late, and an answer
+    observed at or after the deadline is refused. A local request timeout
+    without an HTTP answer, every other named refusal and every other error
+    propagate at once, and a sustained `StateBusy` refusal fails at the
+    deadline.
+
+Defects 1-4 were found by earlier diagnostic runs and defect 5 by reading.
+Defects 6-8 were found by three fault runs and defects 9-13 by five `left`
+leakage runs of the partly repaired harness, each run stopping at one defect.
+Defect 14 was found by a `right` leakage run after the review fixes.
+
+The independent review of these repairs found that the repair of defect 3
+still accepted a generic status-only HTTP 503 from the vote client, which
+discards the response body; it already rejected typed admission errors. The
+route controller counts a drop before it publishes its acknowledgement, and an
+acknowledgement I/O failure returns `private_settlement_control_invalid`, also
+with HTTP 503, while the counts that later requests publish still match. The
+route-loss trials now send their requests on three paths:
+
+- The restricted DA trial sends every ordinal with the SDK share client, which
+  keeps Torii's HTTP status and public error code.
+- The Prepare and Commit trials send each expected refusal ordinal with the
+  harness's own probe, which carries the sponsor's canonical request signature
+  over the same body the SDK vote client sends and keeps each refusal's HTTP
+  status and public error code. The probe fails on a refusal body over 4,096
+  bytes, a JSON body that does not parse or a JSON code that is not a string,
+  so a matching reject-code header cannot stand in for an unread body.
+- Their later ordinals and the healing request are sent by the SDK vote
+  clients, which verify the returned vote.
+
+Each route-loss trial must refuse exactly ordinals 1 through its configured
+count with HTTP 503 and `private_settlement_controlled_loss`, and every later
+request must succeed; the controller counts are still checked independently,
+and a test supplying the right counts with a wrong code fails. The networks run
+after this repair therefore verify Torii's vote refusal codes and the SDK's
+subsequent success, not how the SDK vote methods handle those refusals. Only
+the four earlier networks exercised the stock SDK vote failure path under
+injected loss, and that path accepted a generic status-only HTTP 503. Neither
+design injects loss into the wallet's fan-out to several committee members.
+Following the same review, every fault trial's balance from before its first
+Prepare registration to after finalization must fall by exactly its net carrier
+fees (two, or three in the restart trial) in addition to the per-window checks,
+the leakage needles include the printable canonical hexadecimal account string,
+and each startup readiness status request is cut off at the shared startup
+cutoff itself.
+
+Repaired-harness runs on 2026-12-06 and 2026-12-07 (UTC). The test executable
+was rebuilt in release mode, with the measured build's features, from
+`447cb721aa` plus the harness fixes; it is not the measured test executable.
+Every validator ran the measured `iroha3d` executable (SHA-256
+`efd7363e6c7ecde299f984a9353b1f8777b1f7d00b176d14156ab7ad2566a40b`). Runs were
+sequential on one host and used the default per-user macOS TMPDIR
+(`/var/folders/.../T/`, reached through the `/var` to `/private/var` symlink)
+without an override; every test network lived below it.
+
+- Fault harness, N=3: four fresh networks passed all thirteen trials, 52 trials
+  in all: seed 0 with fixes 1-8, and seeds 1, 2 and 3 with fixes 1-12. In each
+  network every route-loss trial reported its configured first 1, 2 or 4 of 20
+  sponsor requests to the armed validator as refused and the other requests as
+  passed, and the controller acknowledged 20 matched requests with matching
+  dropped and passed counts; each hold acknowledged one held request and its
+  release. The share client identified the public loss code; the Prepare and
+  Commit vote clients identified only HTTP 503, so these four runs do not
+  establish which public code each vote refusal carried. The restart trial
+  made exact 3-of-4 Commit progress, each signer bitmap naming exactly the
+  three running validators of its committee, and its recovery and finalization
+  windows each charged exactly one carrier fee. Each network reported 0
+  partial-visible, 0 partial-spendable and 0 aborted private state changes over
+  34,800 to 36,790 continuous atomicity checks, and an empty crash-recovery
+  list. The three earlier failing fault runs, which found defects 6-8, are not
+  counted.
+
+- Fault harness, N=3, after the review repairs: two more fresh networks, seeds
+  4 and 5, passed all thirteen trials, 26 trials in all, with a test executable
+  rebuilt from `447cb721aa` plus every harness repair above except the probe's
+  failure on an oversized or unparsed refusal body, which was added after these
+  runs. In each network the share, Prepare-vote and Commit-vote route-loss
+  trials refused exactly ordinals 1 through 1, 2 or 4 of their 20 requests,
+  each refusal with HTTP 503 and public code
+  `private_settlement_controlled_loss` (21 refusals per network), every later
+  request succeeded, and the controller counts matched. The restart bitmaps
+  again named exactly the three running validators of each committee, every
+  trial's net carrier fees from its first Prepare registration through
+  finalization matched exactly, and the two networks reported 0
+  partial-visible, 0 partial-spendable and 0 aborted private state changes over
+  44,294 and 29,621 continuous atomicity checks, with empty crash-recovery
+  lists. Not counted: a seed-4 run that stopped on a defect of the new refusal
+  request (it built header names in a form that panics on Torii's mixed-case
+  names) before its first vote refusal, and a seed-5 run during which the host
+  slept.
+
+- Leakage harness, N=3, on 2026-12-06, before the repair of defect 13: no
+  run passed. The furthest `left` run scanned seven
+  non-packet source classes (carrier block wire, carrier event, receipt
+  queries, telemetry, continuous atomicity observations, coordinator logs and
+  operator logs) and found no canary, then stopped at defect 13, before the
+  Kura, confidential-DA and restricted audit-source scans and before writing
+  the nine non-packet evidence artifacts; it had written its port manifest. No
+  repaired `right` run started; earlier `right` diagnostics of the unrepaired
+  harness did run.
+
+- Leakage harness, N=3, on 2026-12-07, after the repair of defect 13 and
+  before the review fixes below: two networks, `left` (run 17) and `right`
+  (run 18), with a test executable rebuilt from `447cb721aa` plus the harness
+  repairs through defect 13. Each passed its in-process canary scan of every
+  source class above, including every regular file found below the declared
+  roots: 1,992 files per network (1,528 exported, 448 empty, 16 withheld keeper
+  keys), with every validator's snapshot at height 9. The release runner's
+  replay of each network's 16 inventory records passed. The paired non-packet
+  comparison FAILED the raw rule. The public file sets were equal, but
+  `block-wire.bin` had 24,983 and 25,041 bytes and `operator.json` 3,575 and
+  3,576 bytes, and 645 restricted rows differed in length: the carrier block
+  wire, 12 SoraNet ticket-revocation files, 24 Sumeragi safety records, 16
+  tiered-state manifests, 496 tiered-state chunks, 16 canonical block stores,
+  48 lane frames and 32 snapshot generations. The carrier transaction encoded
+  to 11,422 bytes on both sides with equal field lengths, and its block held
+  one transaction on both sides. The 58 block bytes are one skipped-leader
+  public key in the block's consensus certificate: the carrier's height was
+  decided in view 0 on the left and view 1 on the right. What caused that view
+  change is unestablished. `operator.json` differs because validator stdout
+  byte counts cross a decimal digit boundary. No planted canary was found and
+  no disclosure of a planted secret was established, but the pair is a failed
+  differential.
+- A third network, a second `left` run (run 19) with the same executables,
+  served as a same-side control. It passed its canary scan with the same
+  inventory counts and replay, and differed from run 17 in every class in
+  which run 18 did. Its figures are calibration only.
+
+Calibration from runs 17, 18 and 19 (L1 = run 17, L2 = run 19, R = run 18).
+A same-side difference neither cancels the pair's failure nor rules out a
+smaller systematic signal. Rows are restricted fixed-shape rows; the last
+column counts rows equal in L1 and L2 but different in R.
+
+| Class | L1 / L2 / R bytes | Rows differing L1-L2 / L1-R / L2-R | Equal in L1, L2 only |
+| --- | --- | --- | ---: |
+| public `block-wire.bin` | 24,983 / 25,041 / 25,041 | 1 / 1 / 0 | 0 |
+| public `operator.json` | 3,575 / 3,574 / 3,576 | 1 / 1 / 1 | 0 |
+| `carrier-block-wire.bin` | 24,983 / 25,041 / 25,041 | 1 / 1 / 0 | 0 |
+| `soranet_ticket_revocations` (16) | 11,280 / 10,080 / 10,080 | 13 / 12 / 11 | 1 |
+| `sumeragi_safety_record` (64) | 27,792 / 27,792 / 27,792 | 16 / 24 / 32 | 20 |
+| `tiered_state_cold_manifest` (32) | 13,232 / 13,280 / 13,280 | 16 / 16 / 0 | 0 |
+| `tiered_state_cold_manifest_chunk` (512) | 1,793,696 / 1,791,504 / 1,793,584 | 496 / 496 / 512 | 16 |
+| `canonical_block_data` (16) | 3,229,808 / 3,233,520 / 3,234,464 | 16 / 16 / 16 | 0 |
+| `lane_frame` (48) | 117,168 / 116,224 / 116,224 | 16 / 48 / 48 | 32 |
+| `snapshot_generation` (160) | 27,016,256 / 27,015,584 / 27,015,936 | 32 / 32 / 32 | 0 |
+
+The other public files and the event and query rows had equal lengths in all
+three runs. The 20 safety-record rows are a permutation: each validator's
+safety-record size multiset is equal in all three runs. The 32 lane-frame rows
+are a different order of the same sizes in L2 and R. The 16 chunk rows are one
+`private_settlement_outputs` row whose key hash placed it in tiered bucket 5
+only in R. The one ticket-revocation row holds 48-byte entries, whose number
+depends on connections and time.
+
+Per height, from validator 0's block journal (all 16 journals give the same
+rows): encoded block bytes, the view in which the block was decided, and the
+skipped-leader count with the skipped global validators.
+
+| Height | L1 | L2 | R |
+| ---: | --- | --- | --- |
+| 1 | 67,250, genesis | 67,250 | 67,250 |
+| 2 | 13,936, v4, 4 [3,2,0,1] | 13,936, v5, 4 [3,0,2,1] | 13,936, v4, 4 [1,3,2,0] |
+| 3 | 14,088, v0, 0 | 14,146, v1, 1 [0] | 14,088, v0, 0 |
+| 4 | 14,088, v0, 0 | 14,088, v0, 0 | 14,088, v0, 0 |
+| 5 | 14,584, v2, 2 [1,3] | 14,526, v1, 1 [1] | 14,526, v1, 1 [0] |
+| 6 | 14,468, v0, 0 | 14,526, v1, 1 [3] | 14,584, v2, 2 [1,3] |
+| 7 | 14,468, v0, 0 | 14,584, v2, 2 [0,2] | 14,643, v4, 3 [3,2,1] |
+| 8 | 24,018, v6, 3 [0,1,2] | 24,018, v9, 3 [2,1,0] | 24,018, v9, 3 [2,0,1] |
+| 9 | 24,963, v0, 0 | 25,021, v1, 1 [1] | 25,021, v1, 1 [0] |
+| Total | 201,863 | 202,095 | 202,154 |
+
+Every per-height difference is in the certificate's skipped-leader vector: 58
+bytes per key, plus one byte when the vector's length prefix grows. View
+changes occurred at several heights in both `left` runs.
+
+Snapshot size depends on digest values. The snapshot writer persists the State
+as JSON (`crates/iroha_core/src/snapshot.rs:5156-5188`), and every fixed-width
+privacy digest is written as a JSON array of decimal byte values
+(`crates/iroha_data_model/src/json_helpers.rs:201-225`, applied to every digest
+type by `define_privacy_digest!` at
+`crates/iroha_data_model/src/privacy.rs:1160-1185`). Each byte takes one to
+three digits, so a generation's size is a function of the values of its
+fixed-width digests as well as their widths. In the four settlement subtrees of
+runs 17, 18 and 19, over all 16 validators and both heights, row counts and the
+lengths of every key, hash string, decimal string and base64 ciphertext were
+equal. The only leaves of different length were such arrays: 32-byte roots,
+nullifiers, output commitments and encrypted-output commitments, ephemeral keys
+and recipients, and 96-byte Prepare and Commit BLS aggregates. Aligned by role
+(receipt, barrier, pool by data space, output by leg and position), 14,496
+leaves were compared. The three-run comparison found no leaf value stable
+across both left runs alone. Some fixture openings are derived from public
+context, so this comparison does not establish size independence from the
+planted amount or asset. The carrier itself carries values of these kinds: each
+`PrivateSettlementLegReceiptV1` row of the Finalize bundle holds the leg's
+`PrivateSettlementDeltaV1` with `old_root`, `new_root`, `nullifiers`,
+`output_commitments` and `encrypted_outputs` (recipient, ephemeral key,
+commitment and ciphertext), and its Prepare and Commit
+`PrivateSettlementPhaseCertificateV1` with `aggregate_signature`
+(`crates/iroha_data_model/src/nexus/private_settlement.rs`, lines 580-616,
+4851-4859, 5060-5066 and 5092-5100, and
+`crates/iroha_data_model/src/privacy/credentials.rs:487-501`). These runs do not
+establish that each snapshot leaf equals a carrier value.
+
+Open limitation of the product representation, which predates the harness and
+tooling repairs described here: the state JSON writes each privacy digest
+newtype that uses `fixed_bytes`
+(`crates/iroha_data_model/src/privacy.rs:1181-1185`) as a list of decimal byte
+values (`crates/iroha_data_model/src/json_helpers.rs:203,218`). A nullifier is a
+stable public value derived from the spending secret, with no fresh per-spend
+randomness
+(`crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/relation.rs:1049-1069`),
+so each stored nullifier contributes a number of digits that depends on its
+value. A reader who sees only storage sizes is in scope
+(`specs/private_settlement_threat_model.md:100-114,157-164`). The same nullifier
+is public on the carrier. No extra disclosure of an honest user's amount was
+demonstrated. This document claims neither that this representation discloses a
+private value nor that it does not, and the limitation stays open (APS-T13).
+
+Disclosure of the leakage fixture: its secret openings are not independently
+sampled. The asset-opening salt is fixed by leg ordinal
+(`integration_tests/tests/nexus/atomic_private_settlement_localnet.rs:1337`).
+The funded-note openings (spending authority, rho, blinding and memo digest)
+are derived from the network id, the pool's governance digest and ordinals
+(:1483-1539, used at :1586), and the reimbursement commitment's salt is derived
+from public context (:1723,
+`crates/iroha_data_model/src/nexus/private_settlement.rs:266,1645`); the
+real-process harness selects the private leg at
+`integration_tests/tests/nexus/atomic_private_settlement_real_process_harness.rs:12524`.
+Given that public context, the old root and the nullifiers depend
+deterministically on the selected private input, and the fresh
+output-encryption and capsule randomness does not re-randomize the funded leaf.
+A prospective claim about honest-wallet privacy needs independently sampled
+secret openings. The fixture is unchanged.
+
+An independent review of runs 17 and 18 found harness and tooling gaps, which
+were then repaired in harness and script code alone. The paired audit compared
+synthetic archive ordinals instead of source paths, so a rename or an extra
+empty file could pass (now the inventory-structure check). A file hard-linked
+outside the capture boundary could be exported. Some declared filename rules
+accepted names the validator never writes. The snapshot wait could accept a
+success after its deadline. Replay did not derive `peer_path` or require
+unique roots, canonical order and strict integers. Acquisition did not require
+reaped processes and an unchanged tree. The collection byte bound applied per
+validator, not to the network. The carrier-shape and settlement-state checks
+were added at the same time. All three structural checks were specified before
+the next pair ran; applying them to runs 17, 18 and 19 afterwards is not
+evidence.
+
+- Leakage harness, N=3, on 2026-12-07, after the review fixes and the repair
+  of defect 14: one `left` run (run 22) and one `right` run (run 23) on fresh
+  networks with one test executable, a harness rebuild from `447cb721aa` plus
+  the harness repairs, not the measured test executable. Each passed its
+  in-process canary scan of every source class above, with the same inventory
+  counts as runs 17 and 18, and the release runner's replay of each network's
+  16 inventory records and of its carrier shape record passed. The separate
+  Python postchecks of runs 20, 22 and 23 and the Python test suites run for
+  these repairs used a native extension built with plain cargo, not the
+  project's maturin build, and are engineering evidence; the byte-only pair
+  comparison needs no native extension. The pair ran no packet capture, no
+  production wheel qualification and no complete release campaign. The four
+  predeclared results of the pair, each reported on its own:
+
+  1. Raw rule: FAILED. `operator.json` had 3,573 and 3,574 bytes, because five
+     validators' stdout byte counts crossed 100,000, and 635 restricted rows
+     differed in length: 11 SoraNet ticket-revocation files, 32 Sumeragi safety
+     records, 16 tiered-state manifests, all 512 tiered-state chunks, 32 lane
+     frames and 32 snapshot generations. The public block wire, the carrier
+     block wire and the canonical block stores had equal lengths on both
+     sides. Each validator's safety-record and lane-frame size multisets were
+     equal on both sides.
+  2. Carrier shape: passed, with no mismatch.
+  3. Inventory structure: passed, with no mismatch.
+  4. Settlement-state structure: passed, with no mismatch in 32 snapshot
+     generations and 1,808 rows.
+
+  The tools at `22775493de` reported three structural passes for runs 22/23.
+  Those checks were subsequently found incomplete. The current paired check
+  refuses their v1 carrier records, so the three passes have not been
+  re-established.
+
+  The raw rule is the specified criterion, so this pair is also a failed
+  differential. The three structural passes do not cancel that failure, and
+  one pair cannot rule out a smaller systematic signal. Two earlier runs with
+  the same fixes except the repair of defect 14 are not part of the pair: its
+  `left` run (run 20) passed, and its `right` run (run 21) stopped before a
+  scan verdict on defect 14. These results were produced by the tools at
+  `22775493de` and stand as recorded. The stored records of this pair are
+  version 1 carrier records, so with this revision's tools they fail the
+  single-side validation and the paired structural checks are refused for
+  them.
+
+- Leakage harness, N=3, on 2026-12-07, after the fixes to the structural
+  checks and to defect 14 described above: one `left` run (run 24) and one
+  `right` run (run 25) on fresh networks with one test executable, a harness
+  rebuild from `447cb721aa` plus every harness repair above, not the measured
+  test executable. Each passed its in-process canary scan of every source
+  class above, with the same inventory counts as runs 17 and 18, and each side
+  passed the release runner's single-side validation of its version 2 carrier
+  record and its 16 inventory records. Its separate Python postchecks used
+  the same plain-cargo native extension. Like the earlier pairs, it ran no
+  packet capture, no production wheel qualification and no complete release
+  campaign. The four predeclared results of the pair, each reported on its
+  own:
+
+  1. Raw rule: FAILED. `block-wire.bin` had 25,041 and 24,983 bytes. The
+     carrier transaction had equal lengths, and the 58 bytes lie in the signed
+     block's fourth top-level field; in runs 17 and 18 a 58-byte difference
+     was one skipped-leader public key in the block's consensus certificate,
+     and the cause in this pair was not established. `operator.json` had 3,575
+     and 3,573 bytes, because four validators' stdout byte counts crossed
+     100,000. 651 restricted rows differed in length: the carrier block wire,
+     10 SoraNet ticket-revocation files, 32 Sumeragi safety records, 16
+     tiered-state manifests, 496 tiered-state chunks, 16 canonical block
+     stores, 48 lane frames and 32 snapshot generations. Each validator's
+     safety-record and lane-frame size multisets were equal on both sides.
+  2. Carrier shape: passed, with no mismatch.
+  3. Inventory structure: passed, with no mismatch, including the grouping of
+     digest names.
+  4. Settlement-state structure: passed, with no mismatch in 32 snapshot
+     generations and 1,808 rows.
+
+  The raw rule is the specified criterion, so this pair is also a failed
+  differential, and the three structural passes do not cancel that failure.
+
+At this revision no paired real-process leakage differential has passed, and
+the release criterion is unmet.
+
+Open work, not an adopted criterion: a prospective leakage criterion as an
+independent review proposed it. Adopting a release criterion is the owner's
+decision. The proposal:
+
+- Four results, each reported separately: the raw rule, carrier shape,
+  inventory structure and settlement-state structure.
+- Exact length equality only for format-proved fixed fields and frames under
+  equal public parameters: fixed-width digest and signature encodings, fixed
+  output slots and padded envelope classes, fixed-width storage descriptor
+  frames for the same entry identities and count, and fixed-schema event and
+  query projections where the writer guarantees the lengths; that guarantee is
+  established before any other row is added. A carrier transaction's length
+  can be required for matched topology, leg count, instruction and encoding
+  profile. Whole signed blocks, journals, ticket lists, variable-width operator
+  JSON, full decimal snapshots and tiered chunks have no such guarantee.
+- Raw differences kept and reported for every class, with the complete raw
+  length distributions and per-role lengths.
+- A size-only observer pre-registered before the runs, with its features, the
+  public covariates and the allowable effect size.
+- Independently seeded `left`, `right` and same-side networks, randomized
+  within interleaved host and time blocks, with matched route and public
+  workload and recorded block composition.
+- Production-quality, independently sampled secret openings.
+- Networks as the independent unit of analysis.
+- Blocked permutation tests of label association, and a prespecified
+  equivalence interval or held-out distinguishing-advantage bound, with
+  adequate power and multiplicity control. A failure to reject an association
+  is not equivalence. If conditioning on public context is claimed, what an
+  observer of lengths alone can infer is reported as well.
+- Deterministic tests of exact invariants kept separate from that statistical
+  result. Neither a same-side control nor the structural passes changes any
+  recorded raw failure.
+
+These runs show route-loss, hold and restart behaviour on real processes for
+N=3 only. They include no persistence-cut, abort or expiry trial, no Commit
+request under registration lag, no other N and no release seed matrix, no
+packet capture and no passing left/right differential, and they
+are not a release qualification: the release runner's complete validation,
+the smoke-campaign gate and the fault reporter were not run, and the test
+executable is not the measured one.
 
 ### Leakage and performance
 
@@ -1051,9 +2812,12 @@ byte-for-byte from that retained source.
 Non-packet evidence is retained once more in an owner-only
 `restricted_audit_source` archive. Its canonical rows preserve the exact source
 bytes for block wire, queries, events, operator/coordinator logs, telemetry,
-Kura/merge/snapshot inputs, confidential DA, and all 16 peer atomicity
-observations. Replay verifies each public digest projection against those raw
-bytes. Atomicity replay additionally requires a common byte-identical baseline
+Kura/merge/snapshot inputs, the storage inventory records, the carrier shape
+record, and all 16 peer atomicity observations. Confidential sidecar records
+are exported files of the `kura_artifact` group and are listed in the storage
+inventory records; there is no separate confidential-DA capture. Replay
+verifies each public digest projection against those raw bytes. Atomicity
+replay additionally requires a common byte-identical baseline
 and terminal state across every peer, bounded nondecreasing heights, no baseline
 or terminal staged locks, and exactly the expected N=3 pool/root/nullifier/
 output/receipt transition with no partial visible or spendable state.
@@ -1199,7 +2963,8 @@ attempts to each profile/N/seed, with adjacent counterbalanced profile pairs and
 a common economic-workload commitment. The grouped and paired bootstrap helpers
 in the reporter resample complete session groups, preserve empty groups and
 undefined replicates, and condition quantiles on successful measured attempts.
-These planning/statistics helpers have no production call sites yet.
+The release runner calls the session planner, and the retained-scope publication
+tool uses the grouped and paired statistics helpers.
 
 TODO: replace benchmark process ownership coherently with separate durable
 session-process and per-attempt evidence. A live warmed network cannot be called

@@ -26,6 +26,7 @@ impl OneCallPrivateSettlementError {
         use OneCallPrivateSettlementError as E;
         match self {
             E::Binding => WorkflowErrorCode::BindingMismatch,
+            E::RetentionPolicy => WorkflowErrorCode::InvalidInput,
             E::Capacity | E::Worker(_) | E::Storage(_) => {
                 WorkflowErrorCode::LocalResourceUnavailable
             }
@@ -108,6 +109,9 @@ fn finality_read_code(error: &FinalityReadError) -> WorkflowErrorCode {
     }
 }
 fn provider_code(error: &eyre::Report) -> WorkflowErrorCode {
+    if let Some(refusal) = error.downcast_ref::<iroha::client::PrivateSettlementAdmissionError>() {
+        return refusal.workflow_code();
+    }
     let http_code = |status| match status {
         401 | 403 => WorkflowErrorCode::AuthorizationDenied,
         404 | 405 | 501 => WorkflowErrorCode::UnsupportedOperation,
@@ -214,7 +218,9 @@ fn preparation_code(error: &AtomicPrivateSettlementPreparationErrorV1) -> Workfl
 }
 fn settlement_code(error: &PrivateSettlementError) -> WorkflowErrorCode {
     match error {
+        PrivateSettlementError::Admission(refusal) => refusal.workflow_code(),
         PrivateSettlementError::Binding => WorkflowErrorCode::BindingMismatch,
+        PrivateSettlementError::CarrierConflict => WorkflowErrorCode::JournalConflict,
         PrivateSettlementError::Workflow(error) => error.code,
         PrivateSettlementError::Custody(error) => match error.kind {
             WorkflowStorageErrorKind::Conflict => WorkflowErrorCode::JournalConflict,
@@ -255,6 +261,12 @@ fn settlement_code(error: &PrivateSettlementError) -> WorkflowErrorCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opposing_terminal_carrier_is_a_journal_conflict() {
+        let error = OneCallPrivateSettlementError::from(PrivateSettlementError::CarrierConflict);
+        assert_eq!(error.workflow_code(), WorkflowErrorCode::JournalConflict);
+    }
 
     #[test]
     fn native_worker_lifecycle_is_a_direct_local_failure_owner() {

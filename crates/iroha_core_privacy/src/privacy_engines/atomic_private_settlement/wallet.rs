@@ -1544,8 +1544,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn native_owner_bundle_produces_and_self_verifies_three_output_proof() {
+    struct FundedWalletCase {
+        manifest: AtomicPrivateSettlementV1,
+        statement: PrivateSettlementProofStatementV1,
+        capsule: PrivateSettlementAuditCapsuleV1,
+        policy: PrivateSettlementAuditPolicyV1,
+        plaintext: PrivateSettlementAuditPlaintextV1,
+        inputs: [AtomicPrivateSettlementInputSecretV1; 2],
+    }
+
+    fn funded_wallet_case() -> FundedWalletCase {
         let fixture = sidecar_fixture();
         let manifest = fixture.sidecar.manifest.clone();
         let policy = fixture.sidecar.policy.clone();
@@ -1697,6 +1705,124 @@ mod tests {
             AtomicPrivateSettlementInputSecretV1::new([0x82; 32], 1, &second_path)
                 .expect("second membership secret"),
         ];
+        FundedWalletCase {
+            manifest,
+            statement,
+            capsule,
+            policy,
+            plaintext,
+            inputs,
+        }
+    }
+
+    fn funded_quotient_proof_fixture() -> (
+        PrivateSettlementProofIntentV1,
+        PrivateSettlementProofStatementV1,
+        AtomicPrivateSettlementProverWitnessV1,
+    ) {
+        let case = funded_wallet_case();
+        let witness = AtomicPrivateSettlementProverWitnessV1::new(
+            case.plaintext,
+            case.inputs.each_ref().map(|input| {
+                AtomicPrivateSettlementInputWitnessV1::new(
+                    input.spending_secret,
+                    input.leaf_position,
+                    &input.authentication_path,
+                )
+                .expect("funded input")
+            }),
+        );
+        (case.manifest.proof_intent(), case.statement, witness)
+    }
+
+    #[test]
+    fn apz1_masked_quotient_proofs_verify_and_reject_corrupted_or_old_splitting() {
+        let (intent, statement, witness) = funded_quotient_proof_fixture();
+        super::super::stark::tests::check_quotient_mask_proofs(&intent, &statement, &witness);
+    }
+
+    #[test]
+    fn apz1_quotient_mask_sampling_failure_returns_randomness_without_a_candidate() {
+        use crate::privacy_engines::{
+            ivm_private_note::{PRIVATE_NOTE_BASE_WIDTH_V1, PRIVATE_NOTE_PROFILE_AUX_WIDTH_V1},
+            proof_managed_note_stark::{
+                NOTE_COPY_AUX_WIDTH_V1, PROOF_MANAGED_NOTE_MASK_DEGREE_V1,
+                ProofManagedNoteStarkErrorV1,
+            },
+        };
+        use rand::Rng;
+
+        struct FailDuringQuotientMask {
+            source: ChaCha12Rng,
+            trace_draws: usize,
+            boundary_draws: Option<usize>,
+        }
+
+        impl rand::TryRng for FailDuringQuotientMask {
+            type Error = std::io::Error;
+            fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+                unreachable!("field sampler uses bytes")
+            }
+            fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+                unreachable!("field sampler uses bytes")
+            }
+            fn try_fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), Self::Error> {
+                match (destination.len(), &mut self.boundary_draws) {
+                    (8, None) => self.trace_draws += 1,
+                    (64, None) => self.boundary_draws = Some(0),
+                    (8, Some(draws)) => {
+                        *draws += 1;
+                        if *draws == 5 {
+                            return Err(std::io::Error::other(
+                                "injected boundary-coefficient entropy failure",
+                            ));
+                        }
+                    }
+                    _ => panic!("unexpected settlement entropy request"),
+                }
+                self.source.fill_bytes(destination);
+                Ok(())
+            }
+        }
+
+        let (intent, statement, witness) = funded_quotient_proof_fixture();
+        let compiled =
+            super::super::relation::compile_witness_v1(&intent, &statement, &witness).unwrap();
+        let mut rng = FailDuringQuotientMask {
+            source: ChaCha12Rng::seed_from_u64(743),
+            trace_draws: 0,
+            boundary_draws: None,
+        };
+        let error = super::super::stark::prove_atomic_private_settlement_stark_v1_with_rng(
+            &intent,
+            &statement,
+            *intent.network_id.as_genesis_hash().as_ref(),
+            intent.authority_context_height,
+            &compiled,
+            &mut rng,
+        )
+        .expect_err("failed boundary mask sampling releases no proof candidate");
+        assert_eq!(error, ProofManagedNoteStarkErrorV1::Randomness);
+        assert!(
+            rng.trace_draws
+                >= (PRIVATE_NOTE_BASE_WIDTH_V1
+                    + NOTE_COPY_AUX_WIDTH_V1
+                    + PRIVATE_NOTE_PROFILE_AUX_WIDTH_V1)
+                    * (PROOF_MANAGED_NOTE_MASK_DEGREE_V1 + 1)
+        );
+        assert_eq!(rng.boundary_draws, Some(5));
+    }
+
+    #[test]
+    fn native_owner_bundle_produces_and_self_verifies_three_output_proof() {
+        let FundedWalletCase {
+            manifest,
+            statement,
+            capsule,
+            policy,
+            plaintext,
+            inputs,
+        } = funded_wallet_case();
         let encoded = encode_atomic_private_settlement_wallet_bundle_v1(
             "bank-a-wallet-positive",
             &manifest,

@@ -54,7 +54,7 @@ REQUEST_FIELDS = {
     "validators_per_dataspace",
     "global_validators",
     "quorum",
-    "mandatory_signed_rs16_da",
+    "mandatory_signed_rs16_da_rbc",
     "minimum_signed_rs16_da_observations",
     "authenticated_private_settlement_route_control",
     "seed",
@@ -90,7 +90,7 @@ RUST_RESULT_FIELDS = {
     "request_sha256",
     "commit",
     "participants",
-    "mandatory_signed_rs16_da",
+    "mandatory_signed_rs16_da_rbc",
     "signed_rs16_da_observations",
     "authenticated_private_settlement_route_control",
     "process_inventory",
@@ -374,6 +374,25 @@ def _configuration_file_bytes(value: Mapping[str, Any]) -> bytes:
     ).encode("utf-8")
 
 
+def _same_json(actual: Any, expected: Any) -> bool:
+    """Compare decoded JSON with its types, so ``true`` never equals ``1`` or ``1.0``.
+
+    A decoded string with no UTF-8 encoding (an escaped unpaired surrogate) is
+    unequal, so the caller reports its ordinary refusal instead of raising.
+    """
+
+    try:
+        return runner.canonical_bytes(actual) == runner.canonical_bytes(expected)
+    except UnicodeEncodeError:
+        return False
+
+
+def _exact_int(value: Any, expected: int) -> bool:
+    """Return whether ``value`` is the JSON integer ``expected``, never a float or Boolean."""
+
+    return isinstance(value, int) and not isinstance(value, bool) and value == expected
+
+
 def validate_request(value: Any) -> dict[str, Any]:
     """Validate and canonically bind one supported release request."""
 
@@ -383,7 +402,13 @@ def validate_request(value: Any) -> dict[str, Any]:
         request = runner.exact_fields(value, REQUEST_FIELDS, "harness request")
     except runner.RunnerError as error:
         raise HarnessError(str(error)) from error
-    if request["version"] != runner.VERSION or request["protocol"] != runner.PROTOCOL:
+    version = request["version"]
+    if (
+        isinstance(version, bool)
+        or not isinstance(version, int)
+        or version != runner.VERSION
+        or request["protocol"] != runner.PROTOCOL
+    ):
         raise HarnessError("request protocol header is invalid")
     if request["kind"] not in {"fault", "leakage"}:
         raise HarnessError(
@@ -402,13 +427,15 @@ def validate_request(value: Any) -> dict[str, Any]:
             "request participant visibility profile is not the canonical release profile"
         )
     if (
-        request["validators_per_dataspace"] != runner.VALIDATORS_PER_DATASPACE
-        or request["global_validators"] != runner.GLOBAL_VALIDATORS
+        not _exact_int(request["validators_per_dataspace"], runner.VALIDATORS_PER_DATASPACE)
+        or not _exact_int(request["global_validators"], runner.GLOBAL_VALIDATORS)
         or request["quorum"] != runner.QUORUM
-        or request["mandatory_signed_rs16_da"] is not True
+        or request["mandatory_signed_rs16_da_rbc"] is not True
         or request["authenticated_private_settlement_route_control"] is not True
-        or request["minimum_signed_rs16_da_observations"]
-        != runner.minimum_signed_rs16_da_observations(participants)
+        or not _exact_int(
+            request["minimum_signed_rs16_da_observations"],
+            runner.minimum_signed_rs16_da_observations(participants),
+        )
     ):
         raise HarnessError("request weakens the mandatory release topology")
     _require_sha(request["request_id"], "request_id")
@@ -463,7 +490,7 @@ def validate_request(value: Any) -> dict[str, Any]:
                 "reject_changed_certified_body": True,
             },
         }
-        if payload != expected_fault:
+        if not _same_json(payload, expected_fault):
             raise HarnessError("fault request differs from the canonical release matrix")
     else:
         if (
@@ -505,7 +532,7 @@ def validate_request(value: Any) -> dict[str, Any]:
         )
     except (KeyError, TypeError, runner.RunnerError) as error:
         raise HarnessError(f"embedded configuration is invalid: {error}") from error
-    if configuration != expected_configuration:
+    if not _same_json(configuration, expected_configuration):
         raise HarnessError("embedded configuration is not the canonical release profile")
     actual_configuration_sha = hashlib.sha256(
         _configuration_file_bytes(configuration)
@@ -1246,7 +1273,7 @@ def validate_rust_result(
         or result["request_sha256"] != request_sha
         or result["commit"] != request["commit"]
         or result["participants"] != request["participants"]
-        or result["mandatory_signed_rs16_da"] is not True
+        or result["mandatory_signed_rs16_da_rbc"] is not True
         or result["authenticated_private_settlement_route_control"] is not True
     ):
         raise HarnessError("Rust result does not bind the exact invocation")
@@ -1349,8 +1376,8 @@ def build_response(
         "configuration_sha256": request["configuration_sha256"],
         "participants": request["participants"],
         "passed": True,
-        "mandatory_signed_rs16_da": rust_result[
-            "mandatory_signed_rs16_da"
+        "mandatory_signed_rs16_da_rbc": rust_result[
+            "mandatory_signed_rs16_da_rbc"
         ],
         "signed_rs16_da_observations": rust_result[
             "signed_rs16_da_observations"

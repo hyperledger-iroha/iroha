@@ -744,6 +744,14 @@ fn governed_signer_tightening_cannot_strand_original_two_signer_cleanup() {
         &mut original_private.private_settlement_staged_locks,
     );
     std::mem::swap(
+        &mut config.world.private_settlement_lock_counts,
+        &mut original_private.private_settlement_lock_counts,
+    );
+    std::mem::swap(
+        &mut config.world.private_settlement_lock_expiries,
+        &mut original_private.private_settlement_lock_expiries,
+    );
+    std::mem::swap(
         &mut config.world.private_settlement_receipts,
         &mut original_private.private_settlement_receipts,
     );
@@ -935,6 +943,14 @@ fn native_cleanup_reservation_uses_only_the_matching_cuts_outstanding_locks() {
     std::mem::swap(
         &mut world.private_settlement_staged_locks,
         &mut prepared.private_settlement_staged_locks,
+    );
+    std::mem::swap(
+        &mut world.private_settlement_lock_counts,
+        &mut prepared.private_settlement_lock_counts,
+    );
+    std::mem::swap(
+        &mut world.private_settlement_lock_expiries,
+        &mut prepared.private_settlement_lock_expiries,
     );
     for result in [
         validate_final_policy(&world.view(), 2),

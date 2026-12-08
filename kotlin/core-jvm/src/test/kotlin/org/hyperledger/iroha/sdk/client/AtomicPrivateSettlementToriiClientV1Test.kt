@@ -438,19 +438,31 @@ class AtomicPrivateSettlementToriiClientV1Test {
             changedAttestation(approval, { this["responder"] = "" }),
             changedAttestation(approval, signature = "AQ=="),
         )
-        val authoritySubstitution = LinkedHashMap(approval)
-        val authority = LinkedHashMap(authoritySubstitution.objectField("committee_authority"))
-        val route = LinkedHashMap(authority.objectField("route"))
-        route["dataspace_id"] = 8L
-        authority["route"] = route
-        authoritySubstitution["committee_authority"] = authority
+        fun routeSubstitution(field: String, replacement: Any): Map<String, Any?> {
+            val substitution = LinkedHashMap(approval)
+            val authority = LinkedHashMap(substitution.objectField("committee_authority"))
+            val route = LinkedHashMap(authority.objectField("route"))
+            route[field] = replacement
+            authority["route"] = route
+            substitution["committee_authority"] = authority
+            return substitution
+        }
+        val authoritySubstitutions = listOf(
+            routeSubstitution("dataspace_id", 8L),
+            routeSubstitution("lane_id", 4L),
+            routeSubstitution("lane_incarnation", identifiers.stringField("bundle_json")),
+            changedAttestation(
+                approval,
+                { this["authority_digest"] = identifiers.stringField("bundle_json") },
+            ),
+        )
         val expired = LinkedHashMap(approval)
         expired["authoritative_height"] = 201L
         expired["responder_attestation"] = changedAttestation(
             approval,
             { this["authoritative_height"] = 201L },
         )["responder_attestation"]
-        val boundInvalidApprovals = invalidApprovals + authoritySubstitution + expired
+        val boundInvalidApprovals = invalidApprovals + authoritySubstitutions + expired
         boundInvalidApprovals.forEachIndexed { index, candidate ->
             val request = auditApprovalRequest()
             val error = assertFailsWith<java.util.concurrent.CompletionException>("approval $index") {
@@ -830,23 +842,28 @@ class AtomicPrivateSettlementToriiClientV1Test {
     private fun auditApprovalRequest(
         networkId: String = TestNetworkIds.canonical().literal,
         legOrdinal: Int = 0,
-        dataspaceId: Long = 7,
         expiryHeight: Long = 200,
     ): AtomicPrivateSettlementPreparedRequestV1 {
+        val acknowledgement = fixture.objectField("responses").objectField("audit_approval")
         val body = linkedMapOf<String, Any?>(
             "version" to 1,
             "network_id" to networkId,
             "bundle_id" to identifiers.stringField("bundle_json"),
             "leg_ordinal" to legOrdinal,
-            "dataspace_id" to dataspaceId,
+            "route" to acknowledgement.objectField("committee_authority").objectField("route"),
             "auditor_id" to "auditor-test",
             "audit_policy_digest" to identifiers.stringField("payload_json"),
             "audit_key_epoch" to 1,
+            "statement_digest" to identifiers.stringField("payload_json"),
             "proof_digest" to identifiers.stringField("payload_json"),
             "capsule_digest" to identifiers.stringField("payload_json"),
             "delta_digest" to identifiers.stringField("payload_json"),
             "old_root" to "11".repeat(32),
             "new_root" to "22".repeat(32),
+            "authority_digest" to acknowledgement.objectField("responder_attestation")
+                .objectField("body")
+                .stringField("authority_digest"),
+            "authority_context_height" to 100,
             "expiry_height" to expiryHeight,
         )
         val request = linkedMapOf<String, Any?>(

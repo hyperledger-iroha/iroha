@@ -7,6 +7,8 @@
 
 use super::*;
 
+pub(super) mod admission;
+pub use admission::PrivateSettlementAdmissionError;
 pub mod finality_custody;
 mod leg_fanout;
 mod operation;
@@ -18,8 +20,9 @@ pub use finality_custody::{
     PrivateSettlementFinalityStorageError,
 };
 pub use operation::{
-    PrivateSettlementError, PrivateSettlementOperation, PrivateSettlementRecovery,
-    PrivateSettlementRequest, PrivateSettlementResult, PrivateSettlementRunOptions,
+    PrivateSettlementError, PrivateSettlementLegEvidence, PrivateSettlementOperation,
+    PrivateSettlementRecovery, PrivateSettlementRequest, PrivateSettlementResult,
+    PrivateSettlementRunOptions,
 };
 pub use verified::{PrivateSettlementReceiptError, VerifiedPrivateSettlementReceipt};
 pub use verified_abort::VerifiedPrivateSettlementAbort;
@@ -62,7 +65,10 @@ use iroha_torii_shared::private_settlement_api::{
     validate_private_settlement_auditor_identity_v1,
     validate_private_settlement_committee_proof_response_v1,
 };
-use leg_fanout::{collect_private_settlement_leg_results_v1, collect_private_settlement_legs_v1};
+use leg_fanout::{
+    collect_private_settlement_leg_results_observed_v1, collect_private_settlement_leg_results_v1,
+    collect_private_settlement_legs_v1,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum decoded HTTP response size for private-settlement certificate and carrier reads.
@@ -97,6 +103,8 @@ enum PrivateSettlementAvailabilityFailureV1 {
     InvalidShare,
     #[error("substituted_response_binding")]
     SubstitutedResponse,
+    #[error("substituted_endpoint_identity")]
+    SubstitutedIdentity,
     #[error("request_failed")]
     Request,
 }
@@ -141,6 +149,202 @@ impl std::fmt::Display for PrivateSettlementAvailabilityQuorumFailureV1 {
 
 impl std::error::Error for PrivateSettlementAvailabilityQuorumFailureV1 {}
 
+/// Fewer than three distinct, roster-aligned, verified committee votes for one
+/// leg's Prepare or Commit phase.
+///
+/// Its display is exactly `private-settlement phase quorum is unavailable`;
+/// match this type rather than that text. The error source states the
+/// verified-vote count, names every endpoint that answered with another
+/// roster member's vote and, for Commit, every endpoint that answered with the
+/// uniform phase rejection. When an endpoint of the failed pass answered with a
+/// typed [`PrivateSettlementAdmissionError`], the preferred such refusal is
+/// returned instead of this error: an observed refusal, not necessarily the one
+/// that decided the quorum.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateSettlementPhaseQuorumError {
+    detail: PrivateSettlementPhaseQuorumDetailV1,
+}
+
+impl PrivateSettlementPhaseQuorumError {
+    /// Distinct roster-aligned verified votes that were collected (fewer than three).
+    #[must_use]
+    pub fn verified_votes(&self) -> usize {
+        self.detail.verified_votes
+    }
+
+    /// Zero-based roster indices whose endpoint answered with a vote verified
+    /// for another roster member. Such a vote was excluded, never counted.
+    #[must_use]
+    pub fn substituted_roster_indices(&self) -> &[usize] {
+        &self.detail.substituted_roster
+    }
+
+    /// Zero-based roster indices whose endpoint refused its Commit vote with
+    /// the uniform `400 private_settlement_phase_rejected`. The member's Commit
+    /// signer gives that answer for every failed phase check, and the route
+    /// gives it for a malformed barrier and past the member's Commit deadline,
+    /// so it names no cause: a member whose State has not yet applied the
+    /// Register answers it, and so does a member past its Commit deadline or
+    /// one refusing the barrier for another reason. Earlier gates of the route
+    /// answer otherwise (for example 403, 404, 429 or 503), and such a member is
+    /// not listed here. A refusal is never counted as a vote. Always empty for
+    /// Prepare.
+    #[must_use]
+    pub fn phase_rejected_roster_indices(&self) -> &[usize] {
+        &self.detail.phase_rejected_roster
+    }
+
+    // Whether the members that refused with the uniform phase rejection could, had they
+    // voted, complete the quorum with the votes already verified.
+    pub(in crate::client) fn refusals_could_complete_quorum(&self) -> bool {
+        self.detail
+            .verified_votes
+            .saturating_add(self.detail.phase_rejected_roster.len())
+            >= usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1)
+    }
+}
+
+impl std::fmt::Display for PrivateSettlementPhaseQuorumError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("private-settlement phase quorum is unavailable")
+    }
+}
+
+impl std::error::Error for PrivateSettlementPhaseQuorumError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.detail)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrivateSettlementPhaseQuorumDetailV1 {
+    verified_votes: usize,
+    // Bounded to the four roster positions by the collectors.
+    substituted_roster: Vec<usize>,
+    // Commit only, bounded likewise.
+    phase_rejected_roster: Vec<usize>,
+}
+
+impl std::fmt::Display for PrivateSettlementPhaseQuorumDetailV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "verified_votes={}, required_quorum={}",
+            self.verified_votes, PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1
+        )?;
+        for index in &self.substituted_roster {
+            write!(formatter, "; roster[{index}]=substituted_endpoint_identity")?;
+        }
+        for index in &self.phase_rejected_roster {
+            write!(formatter, "; roster[{index}]=phase_rejected")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for PrivateSettlementPhaseQuorumDetailV1 {}
+
+/// One Commit voter's uniform `400 private_settlement_phase_rejected` answer.
+///
+/// The Commit signer answers every failed phase check alike, as the route does a
+/// malformed barrier and a vote past the member's Commit deadline, so this names
+/// no cause. Earlier gates of the route answer otherwise. It is never counted as
+/// a vote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrivateSettlementCommitVoteRejectedV1;
+
+impl std::fmt::Display for PrivateSettlementCommitVoteRejectedV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .write_str("private-settlement Commit vote failed: private_settlement_phase_rejected")
+    }
+}
+
+impl std::error::Error for PrivateSettlementCommitVoteRejectedV1 {}
+
+// Whether `response` is the uniform phase rejection: status 400 with the recognized public
+// code `private_settlement_phase_rejected`.
+fn private_settlement_phase_rejected_v1(response: &Response<Vec<u8>>) -> bool {
+    response.status() == StatusCode::BAD_REQUEST
+        && private_settlement_availability_public_code_v1(response)
+            == Some("private_settlement_phase_rejected")
+}
+
+/// The committee authority supplied for one Commit leg is not the authority that
+/// the Prepare barrier's catalog assigns to that leg.
+///
+/// Every Commit call that takes a separate authority returns it before sending any
+/// request. Another internally valid roster for the same route would otherwise
+/// receive the registered Prepare QC and could certify a Commit QC that the
+/// barrier never names. Its display is exactly
+/// `private-settlement Commit authority differs from the barrier`; match this type
+/// rather than that text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrivateSettlementCommitAuthorityError {
+    leg_ordinal: u8,
+}
+
+impl PrivateSettlementCommitAuthorityError {
+    /// The leg whose supplied authority differs from the barrier's.
+    #[must_use]
+    pub fn leg_ordinal(&self) -> u8 {
+        self.leg_ordinal
+    }
+}
+
+impl std::fmt::Display for PrivateSettlementCommitAuthorityError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("private-settlement Commit authority differs from the barrier")
+    }
+}
+
+impl std::error::Error for PrivateSettlementCommitAuthorityError {}
+
+// Responses are in roster (or leg) order. Keep the first equally ranked cause.
+fn preferred_admission<'a>(
+    errors: impl Iterator<Item = &'a eyre::Report>,
+) -> Option<PrivateSettlementAdmissionError> {
+    preferred_refusal(
+        errors
+            .filter_map(eyre::Report::downcast_ref::<PrivateSettlementAdmissionError>)
+            .copied(),
+    )
+}
+
+fn preferred_refusal(
+    refusals: impl Iterator<Item = PrivateSettlementAdmissionError>,
+) -> Option<PrivateSettlementAdmissionError> {
+    refusals.min_by_key(|error| match error {
+        PrivateSettlementAdmissionError::UploadNotAdmissible => 0,
+        PrivateSettlementAdmissionError::SponsorQuotaExceeded => 1,
+        PrivateSettlementAdmissionError::Overloaded { .. }
+        | PrivateSettlementAdmissionError::AccountBusy { .. }
+        | PrivateSettlementAdmissionError::AdmissionPending { .. } => 2,
+    })
+}
+
+// One committee fan-out's typed admission refusals, classified once: how many members
+// refused and the preferred cause, which is `None` exactly when none refused.
+fn committee_refusals<T>(
+    responses: &[Result<T>],
+) -> (usize, Option<PrivateSettlementAdmissionError>) {
+    let refusals = responses
+        .iter()
+        .filter_map(|response| {
+            response
+                .as_ref()
+                .err()?
+                .downcast_ref::<PrivateSettlementAdmissionError>()
+                .copied()
+        })
+        .collect::<Vec<_>>();
+    (refusals.len(), preferred_refusal(refusals.into_iter()))
+}
+
+fn committee_admission<T>(responses: &[Result<T>]) -> Option<PrivateSettlementAdmissionError> {
+    committee_refusals(responses).1
+}
+
 fn private_settlement_availability_public_code_v1(
     response: &Response<Vec<u8>>,
 ) -> Option<&'static str> {
@@ -167,6 +371,11 @@ fn private_settlement_availability_public_code_v1(
         "route_unavailable",
         "unauthorized",
         "forbidden",
+        "private_settlement_overloaded",
+        "private_settlement_account_busy",
+        "private_settlement_admission_pending",
+        "private_settlement_sponsor_quota_exceeded",
+        "private_settlement_upload_not_admissible",
         "private_settlement_unavailable",
         "private_settlement_invalid_request",
         "private_settlement_phase_rejected",
@@ -220,7 +429,7 @@ fn decode_private_settlement_availability_response_v1(
 
 fn collect_private_settlement_availability_shares_v1(
     authority: &PrivateSettlementCommitteeAuthorityV1,
-    mut request: impl FnMut(usize) -> Result<PrivateSettlementAvailabilityShareResponseV1>,
+    request: impl FnMut(usize) -> Result<PrivateSettlementAvailabilityShareResponseV1>,
 ) -> Result<Vec<PrivateSettlementAvailabilityShareV1>> {
     let roster_len = PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1;
     if authority.validators.len() != roster_len {
@@ -230,8 +439,10 @@ fn collect_private_settlement_availability_shares_v1(
     }
     let mut shares = Vec::with_capacity(roster_len);
     let mut failures = Vec::with_capacity(roster_len);
-    for index in 0..roster_len {
-        let response = match request(index) {
+    let responses: [_; PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1] = std::array::from_fn(request);
+    let admission = committee_admission(&responses);
+    for (index, response) in responses.into_iter().enumerate() {
+        let response = match response {
             Ok(response) => response,
             Err(error) => {
                 let cause = error
@@ -242,14 +453,21 @@ fn collect_private_settlement_availability_shares_v1(
                 continue;
             }
         };
+        // A share verified for another roster member never counts for this
+        // endpoint's slot; its own endpoint's response is the only one counted.
         if response.share.signer != authority.validators[index] {
-            return Err(eyre!(
-                "private-settlement availability endpoint identity is substituted at roster[{index}]"
+            failures.push((
+                index,
+                PrivateSettlementAvailabilityFailureV1::SubstitutedIdentity,
             ));
+            continue;
         }
         shares.push(response.share);
     }
     if shares.len() < usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
+        if let Some(cause) = admission {
+            return Err(cause.into());
+        }
         return Err(eyre!(PrivateSettlementAvailabilityQuorumFailureV1 {
             valid_shares: shares.len(),
             failures,
@@ -324,7 +542,7 @@ fn validate_private_settlement_audit_approval_request_identity_v1(
         .ok_or_else(|| eyre!("private-settlement auditor approval identity is invalid"))?;
     if request.approval.body.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
         || &request.approval.body.network_id != network_id
-        || request.approval.body.dataspace_id != request.audit_policy.body.dataspace_id
+        || request.approval.body.route.dataspace_id != request.audit_policy.body.dataspace_id
         || request.approval.body.audit_policy_digest != request.audit_policy.policy_digest
         || request.approval.body.audit_key_epoch != request.audit_policy.body.key_epoch
         || &auditor.signing_key != auditor_signing_key
@@ -335,8 +553,7 @@ fn validate_private_settlement_audit_approval_request_identity_v1(
     }
     request
         .approval
-        .signature
-        .verify(auditor_signing_key, &request.approval.body)
+        .verify_signature(auditor_signing_key)
         .map_err(|_| eyre!("private-settlement auditor approval identity is invalid"))
 }
 
@@ -397,6 +614,15 @@ pub fn validate_private_settlement_committee_endpoints_v1(endpoints: &[Url]) -> 
         return Err(eyre!(
             "private-settlement committee endpoints must be four distinct URLs"
         ));
+    }
+    Ok(())
+}
+
+// Every leg's committee list, checked before the first request of a multi-leg call,
+// so an invalid later leg never leaves earlier committees holding material.
+fn validate_committee_endpoint_matrix_v1(committee_endpoints: &[Vec<Url>]) -> Result<()> {
+    for endpoints in committee_endpoints {
+        validate_private_settlement_committee_endpoints_v1(endpoints)?;
     }
     Ok(())
 }
@@ -556,6 +782,64 @@ fn exact_private_settlement_carrier_v1(
     Err(eyre!(
         "private-settlement bundle submission requires one direct carrier"
     ))
+}
+
+/// Transaction admission's size rule for one signed direct carrier.
+///
+/// Admission measures the canonical signed frame, not the bare wire bytes,
+/// against `max_carrier_bytes`: the governed limit for a Register, which must
+/// also cover the Finalize/Abort continuation it reserves, and the fixed
+/// cleanup frame for Finalize and Abort. The Register, Finalize and Abort
+/// builders and the durable workflow apply it to the actual signed bytes after
+/// the signer returns them, before returning or journaling them, and the
+/// workflow again before dispatch. These paths therefore return, journal or send
+/// only carriers within this size rule, which says nothing about admission's
+/// other checks.
+/// `Client::submit_private_settlement_bundle_v1` sends the carrier it is given
+/// without this check. A measurement failure is a refusal.
+fn carrier_within_admission_limit_v1(
+    transaction: &SignedTransaction,
+    wire_bytes: usize,
+    max_carrier_bytes: u64,
+) -> bool {
+    let Some(frame_bytes) = SignedTransaction::canonical_frame_len_from_wire_len_v1(wire_bytes)
+        .and_then(|bytes| u64::try_from(bytes).ok())
+    else {
+        return false;
+    };
+    let Executable::Instructions(instructions) = transaction.instructions() else {
+        return false;
+    };
+    max_carrier_bytes != 0
+        && frame_bytes <= max_carrier_bytes
+        && instructions.iter().all(|instruction| {
+            instruction
+                .as_any()
+                .downcast_ref::<RegisterAtomicPrivateSettlementPrepareV1>()
+                .is_none_or(|register| {
+                    iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
+                        transaction,
+                        &register.barrier,
+                    )
+                    .is_ok_and(|reserved| reserved <= max_carrier_bytes)
+                })
+        })
+}
+
+/// Admission's canonical-frame limit for a Finalize or Abort within the caller's allowance.
+///
+/// Admission takes cleanup under the fixed cleanup frame, never the governed Register
+/// limit; the allowance, between one byte and the V1 receipt ceiling, can only tighten it.
+fn private_settlement_cleanup_carrier_limit_v1(max_carrier_bytes: u64) -> Result<u64> {
+    let hard_max = u64::try_from(PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1)
+        .expect("private-settlement V1 carrier ceiling fits u64");
+    if !(1..=hard_max).contains(&max_carrier_bytes) {
+        return Err(eyre!(
+            "private-settlement carrier byte allowance is invalid"
+        ));
+    }
+    Ok(max_carrier_bytes
+        .min(iroha_data_model::privacy::PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1))
 }
 
 // One validator for the final manifest over the exact retained all-leg snapshot.
@@ -809,6 +1093,25 @@ fn expected_phase_body_v1(
     })
 }
 
+// The phase-body check accepts any valid roster for the leg's route. A Commit call that takes
+// a separate authority therefore compares it with the one the barrier's catalog assigns to
+// the leg before sending anything, so another roster can neither receive the registered
+// Prepare QC nor certify a Commit QC the barrier does not name.
+fn require_barrier_commit_authority_v1(
+    barrier: &PrivateSettlementPrepareBarrierV1,
+    leg_ordinal: u8,
+    authority: &PrivateSettlementCommitteeAuthorityV1,
+) -> Result<()> {
+    let assigned = barrier
+        .authority_catalog
+        .authority_for_leg(&barrier.manifest, usize::from(leg_ordinal))
+        .map_err(|_| eyre!("private-settlement authority catalog is invalid"))?;
+    if &assigned != authority {
+        return Err(PrivateSettlementCommitAuthorityError { leg_ordinal }.into());
+    }
+    Ok(())
+}
+
 fn validate_phase_vote_v1(
     vote: &PrivateSettlementPhaseVoteV1,
     expected_body: &PrivateSettlementPhaseBodyV1,
@@ -845,6 +1148,22 @@ fn validate_phase_vote_v1(
         )
         .map_err(|_| eyre!("private-settlement phase vote is invalid"))?;
     Ok(index)
+}
+
+// A certificate kept from an earlier read of one leg is checked again against that leg's
+// exact expected statement and authority before it is reused.
+fn revalidate_carried_certificate_v1(
+    manifest: &AtomicPrivateSettlementV1,
+    payload_digest: Hash,
+    authority: &PrivateSettlementCommitteeAuthorityV1,
+    phase: PrivateSettlementPhaseV1,
+    prepared_bundle_digest: Hash,
+    certificate: &PrivateSettlementPhaseCertificateV1,
+) -> Result<()> {
+    let ordinal = private_settlement_leg_ordinal_for_payload_v1(manifest, payload_digest)?;
+    let expected =
+        expected_phase_body_v1(manifest, ordinal, authority, phase, prepared_bundle_digest)?;
+    validate_phase_certificate_v1(certificate, &expected, ordinal, authority)
 }
 
 fn validate_phase_certificate_v1(
@@ -901,6 +1220,72 @@ enum PrivateSettlementPhaseRecoveryV1<'a> {
     },
 }
 
+/// What one recovery read of a leg's four-member committee established.
+///
+/// A genuine certificate proves only that its body was certified. Durable custody is the
+/// number of distinct roster members whose bound reply carries an equivalent certificate:
+/// a member signs Commit only over its own durable Prepare QC.
+#[derive(Debug)]
+struct PrivateSettlementPhaseCustodyV1 {
+    /// Canonical genuine certificate among the bound replies, if any member returned one.
+    certificate: Option<PrivateSettlementPhaseCertificateV1>,
+    /// Distinct roster members whose bound reply carries a genuine certificate.
+    holders: usize,
+    /// Distinct roster members that returned a valid bound reply, with or without one.
+    answered: usize,
+    /// Roster indices whose valid bound reply carried no Prepare certificate.
+    prepare_missing: Vec<usize>,
+    /// Preferred typed admission refusal among the failed reads.
+    admission: Option<PrivateSettlementAdmissionError>,
+    /// Distinct roster members whose read was refused with typed admission. Classified
+    /// together with `admission`, which is `None` exactly when this is zero.
+    refused: usize,
+}
+
+impl PrivateSettlementPhaseCustodyV1 {
+    /// Require three valid bound replies before the read may conclude anything.
+    fn require_answer_quorum(self) -> Result<Self> {
+        if self.answered < usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
+            if let Some(cause) = self.admission {
+                return Err(cause.into());
+            }
+            return Err(eyre!(
+                "private-settlement phase recovery requires three valid committee responses"
+            ));
+        }
+        Ok(self)
+    }
+
+    /// The recovered certificate only when three distinct members hold it durably.
+    fn quorum_certificate(self) -> Option<PrivateSettlementPhaseCertificateV1> {
+        if self.holders < usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
+            return None;
+        }
+        self.certificate
+    }
+
+    /// The read-only resume probe of one Prepare leg; it never changes a member.
+    ///
+    /// Fewer than three bound replies leave Prepare pending: a member holding only its
+    /// provisional upload answers 404 until the journal-bound promotion is repeated, and
+    /// only active continuation repeats it. A typed admission refusal is returned only
+    /// when the members that did not refuse cannot form a quorum. While three can, the
+    /// probe is pending; if active continuation's promotion, vote or handoff pass then
+    /// falls short, it returns an observed typed refusal from that pass, if any.
+    /// A certificate held by fewer than three members is pending as well: active
+    /// continuation redistributes it before Prepare completes.
+    fn into_prepare_probe(self) -> Result<Option<PrivateSettlementPhaseCertificateV1>> {
+        let quorum = usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1);
+        if self.answered < quorum {
+            if PRIVATE_SETTLEMENT_COMMITTEE_VALIDATORS_V1.saturating_sub(self.refused) >= quorum {
+                return Ok(None);
+            }
+            return self.admission.map_or(Ok(None), |cause| Err(cause.into()));
+        }
+        Ok(self.quorum_certificate())
+    }
+}
+
 fn phase_certificate_acknowledgement_is_valid_v1(
     phase: PrivateSettlementPhaseV1,
     lifecycle: PrivateSettlementLifecycleDtoV1,
@@ -915,6 +1300,43 @@ fn phase_certificate_acknowledgement_is_valid_v1(
             lifecycle == PrivateSettlementLifecycleDtoV1::CommitCertified
         }
     }
+}
+
+// One result per roster member: `Ok(false)` marks a member that was not asked
+// because it did not vote. Three exact acknowledgements from distinct
+// configured members complete the handoff, so one failed handoff cannot veto.
+// Below that, a typed admission refusal or else the first failure in roster
+// order is returned.
+//
+// An acknowledgement is unsigned and carries only public fields (bundle,
+// payload, leg, phase, lifecycle): no responder signature and no digest of the
+// stored QC. A member that already stores a quorum-equivalent QC (same phase
+// body and authority-catalog index) keeps it and acknowledges, so the signer
+// bitmap and aggregate signature it retains may differ from the posted QC.
+// Given authenticated distinct roster peers, at most one Byzantine member and
+// functioning honest storage, three acknowledgements imply that at least two
+// honest responders retained a valid certificate for the same phase body and
+// authority-catalog index at handoff. Without authenticated channels they are
+// only the coordinator's observation: an active network adversary can forge
+// them. The QC's validity rests on its three member signatures, never on this
+// count.
+fn require_phase_certificate_handoff_quorum_v1(handoffs: Vec<Result<bool>>) -> Result<()> {
+    let acknowledged = handoffs
+        .iter()
+        .filter(|handoff| matches!(handoff, Ok(true)))
+        .count();
+    if acknowledged >= usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
+        return Ok(());
+    }
+    if let Some(cause) = committee_admission(&handoffs) {
+        return Err(cause.into());
+    }
+    Err(handoffs
+        .into_iter()
+        .find_map(Result::err)
+        .unwrap_or_else(|| {
+            eyre!("private-settlement phase certificate handoff quorum is unavailable")
+        }))
 }
 
 fn aggregate_phase_votes_v1(
@@ -953,12 +1375,24 @@ fn aggregate_phase_votes_v1(
     Ok(certificate)
 }
 
-fn canonical_phase_vote_quorum_v1(
-    votes: &[PrivateSettlementPhaseVoteV1],
-) -> Result<&[PrivateSettlementPhaseVoteV1]> {
+// `votes` are distinct and roster-aligned; `substituted_roster` and `phase_rejected_roster`
+// only name the excluded or refusing endpoints in the error.
+fn canonical_phase_vote_quorum_v1<'votes>(
+    votes: &'votes [PrivateSettlementPhaseVoteV1],
+    substituted_roster: &[usize],
+    phase_rejected_roster: &[usize],
+) -> Result<&'votes [PrivateSettlementPhaseVoteV1]> {
     votes
         .get(..usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1))
-        .ok_or_else(|| eyre!("private-settlement phase quorum is unavailable"))
+        .ok_or_else(|| {
+            eyre::Report::new(PrivateSettlementPhaseQuorumError {
+                detail: PrivateSettlementPhaseQuorumDetailV1 {
+                    verified_votes: votes.len(),
+                    substituted_roster: substituted_roster.to_vec(),
+                    phase_rejected_roster: phase_rejected_roster.to_vec(),
+                },
+            })
+        })
 }
 
 fn validate_prepare_barrier_v1(barrier: &PrivateSettlementPrepareBarrierV1) -> Result<()> {
@@ -1283,13 +1717,6 @@ impl Client {
             .map_err(|_| eyre!("{context}: invalid JSON response"))
     }
 
-    fn send_private_settlement_builder_v1(
-        &self,
-        builder: DefaultRequestBuilder,
-    ) -> Result<Response<Vec<u8>>> {
-        self.send_builder(builder.max_response_bytes(PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1))
-    }
-
     /// Read the redacted APS state commitment from this exact test-network validator.
     ///
     /// The route and this method are compiled only for the feature-isolated
@@ -1308,10 +1735,11 @@ impl Client {
             &self.torii_url,
             "v1/nexus/private-settlements/test-network/state-commitment",
         );
-        let response = self.send_private_settlement_builder_v1(
-            self.operator_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .operator_signed_request(HttpMethod::GET, url.clone(), Vec::new())?
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let cache_control = response
             .headers()
             .get("cache-control")
@@ -1346,15 +1774,17 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on local binding errors, request signing/transport failure, Torii
-    /// rejection, or a malformed/substituted share.
+    /// Fails on an invalid endpoint base before any request, local binding
+    /// errors, request signing/transport failure, Torii rejection, or a
+    /// malformed/substituted share.
     pub fn request_private_settlement_availability_share_v1(
         &self,
         endpoint: &Url,
         material: &PrivateSettlementProvisionalLegMaterialV1,
     ) -> Result<PrivateSettlementAvailabilityShareResponseV1> {
+        validate_private_settlement_endpoint_v1(endpoint)?;
         let body = self.encode_private_settlement_availability_request_v1(material)?;
-        self.send_private_settlement_availability_request_v1(endpoint, material, body)
+        self.send_private_settlement_availability_request_v1(endpoint, material, &body)
     }
 
     // Encoding is independent of endpoint identity. One committee can share this exact
@@ -1382,20 +1812,29 @@ impl Client {
         &self,
         endpoint: &Url,
         material: &PrivateSettlementProvisionalLegMaterialV1,
-        body: Vec<u8>,
+        body: &[u8],
     ) -> Result<PrivateSettlementAvailabilityShareResponseV1> {
         let url = join_torii_url(
             endpoint,
             "v1/nexus/private-settlements/legs/availability-shares",
         );
         let response = self
-            .send_private_settlement_builder_v1(
-                self.account_signed_request(HttpMethod::POST, url, body)
+            .send_private_settlement_builder_v1(|| {
+                Ok(self
+                    .account_signed_request(HttpMethod::POST, url.clone(), body.to_vec())
                     .map_err(|_| eyre!(PrivateSettlementAvailabilityFailureV1::RequestSigning))?
                     .header("Content-Type", APPLICATION_JSON)
-                    .header("Accept", APPLICATION_JSON),
-            )
-            .map_err(|error| eyre!(PrivateSettlementAvailabilityFailureV1::transport(&error)))?;
+                    .header("Accept", APPLICATION_JSON))
+            })
+            .map_err(|error| {
+                if error.is::<PrivateSettlementAdmissionError>()
+                    || error.is::<PrivateSettlementAvailabilityFailureV1>()
+                {
+                    error
+                } else {
+                    eyre!(PrivateSettlementAvailabilityFailureV1::transport(&error))
+                }
+            })?;
         let decoded = decode_private_settlement_availability_response_v1(&response)?;
         validate_availability_share_v1(
             &decoded.share,
@@ -1418,13 +1857,16 @@ impl Client {
     ///
     /// Endpoints must be supplied in the same order as the authority roster.
     /// Unavailable endpoints are skipped; every accepted response must be
-    /// signed by the validator at its endpoint's roster index.
+    /// signed by the validator at its endpoint's roster index. A share signed
+    /// by another roster member is excluded and reported for its endpoint.
     ///
     /// # Errors
     ///
-    /// Fails if endpoint ordering is invalid or fewer than three exact shares
-    /// can be verified. Quorum failures include the valid-share count, required
-    /// quorum, and a bounded failure category for each failed zero-based roster index.
+    /// Fails before any request unless the endpoints are four distinct valid base
+    /// URLs, and fails if fewer than three exact shares can be verified. When
+    /// admission prevents quorum, the typed refusal is returned.
+    /// Other quorum failures include the valid-share count, required quorum and a
+    /// bounded failure category for each failed zero-based roster index.
     /// HTTP failures include status and a recognized public rejection code when
     /// available; request contents, endpoint URLs and raw error bodies are omitted.
     pub fn certify_private_settlement_leg_availability_v1(
@@ -1432,6 +1874,7 @@ impl Client {
         committee_endpoints: &[Url],
         material: &PrivateSettlementProvisionalLegMaterialV1,
     ) -> Result<PrivateSettlementSidecarAvailabilityV1> {
+        validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
         let body = self.encode_private_settlement_availability_request_v1(material)?;
         if committee_endpoints.len() != material.committee_authority.validators.len() {
             return Err(eyre!(
@@ -1442,7 +1885,7 @@ impl Client {
             self.send_private_settlement_availability_request_v1(
                 &committee_endpoints[index],
                 material,
-                body.clone(),
+                &body,
             )
         })?;
         let mut responses = responses.into_iter();
@@ -1466,8 +1909,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on sponsor/binding errors, transport rejection, or a malformed or
-    /// substituted node vote.
+    /// Fails on an invalid endpoint base before any request, sponsor/binding
+    /// errors, transport rejection, or a malformed or substituted node vote.
     pub fn request_private_settlement_prepare_vote_v1(
         &self,
         endpoint: &Url,
@@ -1475,6 +1918,7 @@ impl Client {
         payload_digest: Hash,
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<PrivateSettlementPhaseVoteResponseV1> {
+        validate_private_settlement_endpoint_v1(endpoint)?;
         manifest
             .validate()
             .map_err(|_| eyre!("private-settlement Prepare manifest is invalid"))?;
@@ -1501,11 +1945,12 @@ impl Client {
             endpoint,
             "v1/nexus/private-settlements/phases/prepare-votes",
         );
-        let response = self.send_private_settlement_builder_v1(
-            self.account_signed_request(HttpMethod::POST, url, body)?
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .account_signed_request(HttpMethod::POST, url.clone(), body.clone())?
                 .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded: PrivateSettlementPhaseVoteResponseV1 =
             Self::decode_private_settlement_response_v1(
                 &response,
@@ -1525,7 +1970,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on sponsor/binding errors, transport rejection, or a substituted acknowledgement.
+    /// Fails on an invalid endpoint base before any request, sponsor/binding
+    /// errors, transport rejection, or a substituted acknowledgement.
     pub fn persist_private_settlement_phase_certificate_v1(
         &self,
         endpoint: &Url,
@@ -1533,6 +1979,7 @@ impl Client {
         payload_digest: Hash,
         certificate: &PrivateSettlementPhaseCertificateV1,
     ) -> Result<PrivateSettlementPhaseCertificateResponseV1> {
+        validate_private_settlement_endpoint_v1(endpoint)?;
         if manifest.sponsor != self.account {
             return Err(eyre!(
                 "private-settlement phase persistence requires the manifest sponsor"
@@ -1546,11 +1993,12 @@ impl Client {
         let body = norito::json::to_vec(&request)
             .wrap_err("failed to encode private-settlement phase certificate")?;
         let url = join_torii_url(endpoint, "v1/nexus/private-settlements/phases/certificates");
-        let response = self.send_private_settlement_builder_v1(
-            self.account_signed_request(HttpMethod::POST, url, body)?
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .account_signed_request(HttpMethod::POST, url.clone(), body.clone())?
                 .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded: PrivateSettlementPhaseCertificateResponseV1 =
             Self::decode_private_settlement_response_v1(
                 &response,
@@ -1572,6 +2020,8 @@ impl Client {
         Ok(decoded)
     }
 
+    // Local binding failures are errors. Every endpoint outcome is only counted: the
+    // callers decide what the counted replies establish.
     fn recover_private_settlement_phase_certificate_v1(
         &self,
         committee_endpoints: &[Url],
@@ -1579,7 +2029,10 @@ impl Client {
         payload_digest: Hash,
         authority: &PrivateSettlementCommitteeAuthorityV1,
         recovery: PrivateSettlementPhaseRecoveryV1<'_>,
-    ) -> Result<Option<PrivateSettlementPhaseCertificateV1>> {
+    ) -> Result<PrivateSettlementPhaseCustodyV1> {
+        // Both public recovery reads come through here: no member is asked unless
+        // all four configured bases are valid and distinct.
+        validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
         let (phase, prepared_bundle_digest, expected_prepare) = match recovery {
             PrivateSettlementPhaseRecoveryV1::Prepare => (
                 PrivateSettlementPhaseV1::Prepare,
@@ -1600,13 +2053,6 @@ impl Client {
                 "private-settlement recovery endpoints must match the four-validator roster"
             ));
         }
-        for (index, endpoint) in committee_endpoints.iter().enumerate() {
-            if committee_endpoints[..index].contains(endpoint) {
-                return Err(eyre!(
-                    "private-settlement recovery endpoints must be distinct"
-                ));
-            }
-        }
         if manifest.sponsor != self.account {
             return Err(eyre!(
                 "private-settlement phase recovery requires the manifest sponsor"
@@ -1624,13 +2070,17 @@ impl Client {
         )?;
         let mut recovered: Option<PrivateSettlementPhaseCertificateV1> = None;
         let mut valid_responses = 0_usize;
+        let mut holders = 0_usize;
+        let mut prepare_missing = Vec::new();
         let responses = collect_private_settlement_committee_responses_v1(|index| {
             self.private_settlement_phase_certificates_from_v1(
                 &committee_endpoints[index],
                 payload_digest,
             )
         })?;
-        for response in responses {
+        // The refusal count and the preferred cause come from one classification.
+        let (refused, admission) = committee_refusals(&responses);
+        for (index, response) in responses.into_iter().enumerate() {
             let response = match response {
                 Ok(response) => response,
                 Err(_) => continue,
@@ -1638,6 +2088,7 @@ impl Client {
             if response.bundle_id != manifest.bundle_id || response.leg_ordinal != ordinal {
                 continue;
             }
+            let lacks_prepare = response.prepare_certificate.is_none();
             if let Some(prepare) = response.prepare_certificate.as_ref() {
                 if validate_phase_certificate_v1(
                     prepare,
@@ -1664,28 +2115,47 @@ impl Client {
                 {
                     continue;
                 }
+                // Every valid certificate certifies this exact body and catalog index, so
+                // all of them are quorum-equivalent: each reply is one distinct holder.
                 retain_canonical_phase_certificate_v1(&mut recovered, candidate);
+                holders += 1;
+            }
+            if lacks_prepare {
+                prepare_missing.push(index);
             }
             valid_responses += 1;
         }
-        if valid_responses < usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1) {
-            return Err(eyre!(
-                "private-settlement phase recovery requires three valid committee responses"
-            ));
-        }
-        Ok(recovered)
+        Ok(PrivateSettlementPhaseCustodyV1 {
+            certificate: recovered,
+            holders,
+            answered: valid_responses,
+            prepare_missing,
+            admission,
+            refused,
+        })
     }
 
-    /// Recover one exact durable Prepare QC after a coordinator restart.
+    /// Recover one exact Prepare QC whose durable custody holds on a committee quorum.
     ///
     /// At least three endpoints must answer. Quorum-equivalent certificates
     /// over the same body are ordered canonically; their signer-set encodings
-    /// do not alter the normalized complete-bundle digest.
+    /// do not alter the normalized complete-bundle digest. A genuine certificate
+    /// returned by fewer than three distinct roster members yields `None`: those
+    /// members alone cannot sign Commit, which requires each signer's own durable
+    /// Prepare QC. [`Self::recover_or_certify_private_settlement_prepare_v1`]
+    /// redistributes such a certificate.
     ///
     /// # Errors
     ///
-    /// Fails with fewer than three valid endpoint responses or without a
-    /// cryptographically valid certificate when one is returned.
+    /// Fails before any request for a client that is not the manifest sponsor
+    /// or unless the endpoints are four distinct valid committee bases, checked
+    /// locally; the caller supplies them in authenticated roster order. Then
+    /// fails only when a local request worker cannot be started or joined, or
+    /// with fewer than three valid endpoint responses, with an observed typed
+    /// admission refusal when there is one. A reply for another
+    /// bundle or leg, or one carrying a certificate that fails validation, is
+    /// excluded rather than failing the read, so one malformed reply beside
+    /// three valid ones is tolerated.
     pub fn recover_private_settlement_prepare_certificate_v1(
         &self,
         committee_endpoints: &[Url],
@@ -1693,21 +2163,34 @@ impl Client {
         payload_digest: Hash,
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<Option<PrivateSettlementPhaseCertificateV1>> {
-        self.recover_private_settlement_phase_certificate_v1(
-            committee_endpoints,
-            manifest,
-            payload_digest,
-            authority,
-            PrivateSettlementPhaseRecoveryV1::Prepare,
-        )
+        Ok(self
+            .recover_private_settlement_phase_certificate_v1(
+                committee_endpoints,
+                manifest,
+                payload_digest,
+                authority,
+                PrivateSettlementPhaseRecoveryV1::Prepare,
+            )?
+            .require_answer_quorum()?
+            .quorum_certificate())
     }
 
     /// Recover one exact durable Commit QC against an already recovered barrier.
     ///
     /// # Errors
     ///
-    /// Fails with fewer than three valid endpoint responses, malformed
-    /// evidence, or a certified statement mismatch with the barrier.
+    /// Fails before any request on an invalid barrier, with
+    /// [`PrivateSettlementCommitAuthorityError`] for an authority other than the
+    /// one the barrier's catalog assigns to this leg, for a client that is not
+    /// the manifest sponsor, or unless the endpoints are four distinct valid
+    /// committee bases, checked locally; the caller supplies them in
+    /// authenticated roster order. Then fails only when a local request worker
+    /// cannot be started or joined, or with fewer than three valid endpoint
+    /// responses, with an observed typed admission refusal when there is one.
+    /// A reply with malformed evidence, a certificate that fails
+    /// validation, or a Prepare QC whose certified statement differs from the
+    /// barrier's is excluded rather than failing the read, so one such reply
+    /// beside three valid ones is tolerated.
     pub fn recover_private_settlement_commit_certificate_v1(
         &self,
         committee_endpoints: &[Url],
@@ -1715,14 +2198,33 @@ impl Client {
         barrier: &PrivateSettlementPrepareBarrierV1,
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<Option<PrivateSettlementPhaseCertificateV1>> {
+        Ok(self
+            .commit_custody_v1(committee_endpoints, payload_digest, barrier, authority)?
+            .0
+            .require_answer_quorum()?
+            .certificate)
+    }
+
+    // One Commit recovery read of a leg's committee, with that leg's registered Prepare QC.
+    fn commit_custody_v1<'barrier>(
+        &self,
+        committee_endpoints: &[Url],
+        payload_digest: Hash,
+        barrier: &'barrier PrivateSettlementPrepareBarrierV1,
+        authority: &PrivateSettlementCommitteeAuthorityV1,
+    ) -> Result<(
+        PrivateSettlementPhaseCustodyV1,
+        &'barrier PrivateSettlementPhaseCertificateV1,
+    )> {
         validate_prepare_barrier_v1(barrier)?;
         let ordinal =
             private_settlement_leg_ordinal_for_payload_v1(&barrier.manifest, payload_digest)?;
+        require_barrier_commit_authority_v1(barrier, ordinal, authority)?;
         let expected_prepare = barrier
             .prepare_certificates
             .get(usize::from(ordinal))
             .ok_or_else(|| eyre!("private-settlement Prepare barrier is incomplete"))?;
-        self.recover_private_settlement_phase_certificate_v1(
+        let custody = self.recover_private_settlement_phase_certificate_v1(
             committee_endpoints,
             &barrier.manifest,
             payload_digest,
@@ -1731,23 +2233,30 @@ impl Client {
                 prepared_bundle_digest: barrier.prepared_bundle_digest,
                 expected_prepare,
             },
-        )
+        )?;
+        Ok((custody, expected_prepare))
     }
 
     /// Fan out to all four validators, select exactly three votes canonically,
-    /// and durably hand the QC back to every successfully staged node.
+    /// and hand the QC back to every successfully staged node, requiring three
+    /// exact acknowledgements. An acknowledgement is unsigned public status and
+    /// does not prove that the member stored the QC.
     ///
     /// Exactly four scoped requests run concurrently and all initiated requests
     /// finish before response selection or certificate handoff. Endpoint order
-    /// must exactly match the authority roster. Request failures do not count
-    /// toward quorum; an otherwise valid vote from the wrong endpoint is fatal.
+    /// must exactly match the authority roster. Request failures and an
+    /// otherwise valid vote signed by another roster member never count toward
+    /// quorum; one such endpoint cannot veto three roster-aligned votes.
     /// On rejection, later endpoints may already hold durable Prepare staging;
     /// recovery remains responsible for that staging and any interrupted QC handoff.
     ///
     /// # Errors
     ///
-    /// Fails for a non-four-node roster, fewer than three valid votes, or any
-    /// failed durable certificate handoff.
+    /// Fails before any request for a non-four-node roster or endpoints that are
+    /// not four distinct valid base URLs. Fails for fewer than three valid
+    /// roster-aligned votes ([`PrivateSettlementPhaseQuorumError`], or an
+    /// observed typed admission refusal from that pass instead), or fewer than
+    /// three exact certificate-handoff acknowledgements.
     pub fn certify_private_settlement_prepare_v1(
         &self,
         committee_endpoints: &[Url],
@@ -1769,9 +2278,13 @@ impl Client {
     ///
     /// This is the restart-safe counterpart to
     /// [`Self::certify_private_settlement_prepare_v1`]. All four recovery reads
-    /// must reach quorum before fresh votes are allowed. A certificate orphaned
-    /// by an interrupted prior handoff can be reused, while another valid
-    /// signer subset over the same body remains logically equivalent.
+    /// must reach quorum before fresh votes are allowed. A certificate that
+    /// three distinct members already report holding is returned from that
+    /// read, without new votes or handoffs. A certificate orphaned by an
+    /// interrupted prior handoff on fewer members is reused and redistributed,
+    /// while another valid signer subset over the same body remains logically
+    /// equivalent. The result is returned only after three distinct members
+    /// report the certificate durably held.
     ///
     /// # Errors
     ///
@@ -1784,18 +2297,29 @@ impl Client {
         payload_digest: Hash,
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<PrivateSettlementPhaseCertificateV1> {
-        let recovered = self.recover_private_settlement_prepare_certificate_v1(
-            committee_endpoints,
-            manifest,
-            payload_digest,
-            authority,
-        )?;
+        validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
+        let custody = self
+            .recover_private_settlement_phase_certificate_v1(
+                committee_endpoints,
+                manifest,
+                payload_digest,
+                authority,
+                PrivateSettlementPhaseRecoveryV1::Prepare,
+            )?
+            .require_answer_quorum()?;
+        // Three members already report an equivalent QC, so Prepare is complete for
+        // this leg. No vote is requested: this leg's Prepare route may be closed by now.
+        if custody.holders >= usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1)
+            && let Some(complete) = custody.certificate
+        {
+            return Ok(complete);
+        }
         self.certify_private_settlement_prepare_with_recovered_v1(
             committee_endpoints,
             manifest,
             payload_digest,
             authority,
-            recovered,
+            custody.certificate,
             true,
         )
     }
@@ -1809,6 +2333,7 @@ impl Client {
         recovered: Option<PrivateSettlementPhaseCertificateV1>,
         verify_durable_handoff: bool,
     ) -> Result<PrivateSettlementPhaseCertificateV1> {
+        validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
         if committee_endpoints.len() != authority.validators.len() {
             return Err(eyre!(
                 "private-settlement Prepare endpoints must match the four-validator roster"
@@ -1823,9 +2348,8 @@ impl Client {
             private_settlement_reserved_prepared_digest_v1(),
         )?;
         // The validated authority fixes this operation to four roster-indexed
-        // requests. Later roster members may stage before an earlier identity
-        // rejection is observed; every request is joined before that rejection
-        // returns, and no QC handoff starts until the ordered checks succeed.
+        // requests. Every request is joined before any response is checked,
+        // and no QC handoff starts until three roster-aligned votes verify.
         let responses = collect_private_settlement_committee_responses_v1(|index| {
             self.request_private_settlement_prepare_vote_v1(
                 &committee_endpoints[index],
@@ -1836,28 +2360,34 @@ impl Client {
         })?;
         let mut votes = Vec::with_capacity(authority.validators.len());
         let mut responders = Vec::with_capacity(authority.validators.len());
+        let mut substituted = Vec::new();
+        let admission = committee_admission(&responses);
         for (index, response) in responses.into_iter().enumerate() {
             let Ok(response) = response else {
                 continue;
             };
+            // A vote verified for another roster member never counts for this
+            // endpoint's slot, and its endpoint is not handed the certificate.
             if response.vote.signer != authority.validators[index] {
-                return Err(eyre!(
-                    "private-settlement Prepare endpoint identity is substituted"
-                ));
+                substituted.push(index);
+                continue;
             }
             votes.push(response.vote);
             responders.push(index);
         }
-        let selected = canonical_phase_vote_quorum_v1(&votes)?;
+        // Prepare refusals are not classified: they name no member.
+        let selected = canonical_phase_vote_quorum_v1(&votes, &substituted, &[])
+            .map_err(|error| admission.map_or(error, eyre::Report::new))?;
         let certificate = if let Some(certificate) = recovered {
             validate_phase_certificate_v1(&certificate, &body, ordinal, authority)?;
             certificate
         } else {
             aggregate_phase_votes_v1(&body, ordinal, authority, selected)?
         };
-        let persisted = collect_private_settlement_committee_responses_v1(|index| {
+        // Every staged responder is asked; three exact acknowledgements suffice.
+        let handoffs = collect_private_settlement_committee_responses_v1(|index| {
             if !responders.contains(&index) {
-                return Ok(());
+                return Ok(false);
             }
             self.persist_private_settlement_phase_certificate_v1(
                 &committee_endpoints[index],
@@ -1865,11 +2395,9 @@ impl Client {
                 payload_digest,
                 &certificate,
             )?;
-            Ok(())
+            Ok(true)
         })?;
-        for result in persisted {
-            result?;
-        }
+        require_phase_certificate_handoff_quorum_v1(handoffs)?;
         if verify_durable_handoff {
             let confirmed = self
                 .recover_private_settlement_prepare_certificate_v1(
@@ -1928,8 +2456,9 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on incomplete endpoint/authority/delta matrices or any per-leg
-    /// verification, quorum, or certificate-persistence failure.
+    /// Fails before any request on incomplete endpoint/authority/delta matrices
+    /// or any leg's invalid endpoint list, and on any per-leg verification,
+    /// quorum, or certificate-persistence failure.
     pub fn prepare_private_settlement_bundle_v1(
         &self,
         committee_endpoints: &[Vec<Url>],
@@ -1944,6 +2473,7 @@ impl Client {
             return Err(eyre!("private-settlement Prepare matrix is incomplete"));
         }
         // The whole matrix is checked before any committee is asked to stage or vote.
+        validate_committee_endpoint_matrix_v1(committee_endpoints)?;
         for (index, delta) in deltas.iter().enumerate() {
             if usize::from(delta.leg_ordinal) != index
                 || delta
@@ -1980,8 +2510,9 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on an incomplete or substituted matrix, any unavailable recovery
-    /// quorum, invalid certified statements, or a certification/handoff failure.
+    /// Fails before any request on an incomplete or substituted matrix or any
+    /// leg's invalid endpoint list, and on any unavailable recovery quorum,
+    /// invalid certified statements, or a certification/handoff failure.
     pub fn recover_or_prepare_private_settlement_bundle_v1(
         &self,
         committee_endpoints: &[Vec<Url>],
@@ -1996,6 +2527,7 @@ impl Client {
             return Err(eyre!("private-settlement Prepare matrix is incomplete"));
         }
         // The whole matrix is checked before any committee is asked to stage or vote.
+        validate_committee_endpoint_matrix_v1(committee_endpoints)?;
         for (index, delta) in deltas.iter().enumerate() {
             if usize::from(delta.leg_ordinal) != index
                 || delta
@@ -2026,8 +2558,13 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on invalid barrier material, transport rejection, or a malformed
-    /// or substituted node vote.
+    /// Fails on an invalid endpoint base before any request, invalid barrier
+    /// material, an authority other than the one the barrier's catalog assigns
+    /// to this leg ([`PrivateSettlementCommitAuthorityError`], before any
+    /// request), transport rejection, or a malformed or substituted node vote.
+    /// The member's uniform `400 private_settlement_phase_rejected` refusal
+    /// displays as `private-settlement Commit vote failed:
+    /// private_settlement_phase_rejected`.
     pub fn request_private_settlement_commit_vote_v1(
         &self,
         endpoint: &Url,
@@ -2035,6 +2572,7 @@ impl Client {
         barrier: &PrivateSettlementPrepareBarrierV1,
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<PrivateSettlementPhaseVoteResponseV1> {
+        validate_private_settlement_endpoint_v1(endpoint)?;
         validate_prepare_barrier_v1(barrier)?;
         if barrier.manifest.sponsor != self.account {
             return Err(eyre!(
@@ -2043,6 +2581,7 @@ impl Client {
         }
         let ordinal =
             private_settlement_leg_ordinal_for_payload_v1(&barrier.manifest, payload_digest)?;
+        require_barrier_commit_authority_v1(barrier, ordinal, authority)?;
         let expected = expected_phase_body_v1(
             &barrier.manifest,
             ordinal,
@@ -2057,11 +2596,15 @@ impl Client {
         let body = norito::json::to_vec(&request)
             .wrap_err("failed to encode private-settlement Commit request")?;
         let url = join_torii_url(endpoint, "v1/nexus/private-settlements/phases/commit-votes");
-        let response = self.send_private_settlement_builder_v1(
-            self.account_signed_request(HttpMethod::POST, url, body)?
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .account_signed_request(HttpMethod::POST, url.clone(), body.clone())?
                 .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+                .header("Accept", APPLICATION_JSON))
+        })?;
+        if private_settlement_phase_rejected_v1(&response) {
+            return Err(eyre::Report::new(PrivateSettlementCommitVoteRejectedV1));
+        }
         let decoded: PrivateSettlementPhaseVoteResponseV1 =
             Self::decode_private_settlement_response_v1(
                 &response,
@@ -2078,12 +2621,36 @@ impl Client {
     }
 
     /// Fan out to all four validators, select exactly three Commit votes
-    /// canonically, and durably hand the QC back to every successful responder.
+    /// canonically, and hand the QC back to every successful responder,
+    /// requiring three exact acknowledgements. An acknowledgement is unsigned
+    /// public status and does not prove that the member stored the QC.
+    ///
+    /// A Commit vote needs the member's own durable Prepare QC. As in
+    /// [`Self::recover_or_certify_private_settlement_commit_v1`], one custody
+    /// read of the committee first selects every valid bound responder that
+    /// reports no Prepare QC, and the registered barrier's certificate for this
+    /// leg is handed to it. Unlike that collector, this one sets no read
+    /// threshold: after a failed or inconclusive read it still asks every member
+    /// for a vote. The repair adds no acknowledgement threshold. A member's
+    /// failed read or repair is not reported, but a local worker that cannot be
+    /// created or joined is an error. A member whose read or repair failed may
+    /// still vote if it already holds its Prepare QC, though holding it does not
+    /// guarantee a vote, and a successful repair restores only that
+    /// prerequisite; Torii checks every other condition. Forming the QC still
+    /// takes three exact roster-aligned votes, and completing the handoff three
+    /// exact acknowledgements. Statements about individual members assume the
+    /// endpoints are in authenticated roster order.
     ///
     /// # Errors
     ///
-    /// Fails for incomplete local Prepare persistence, fewer than three exact
-    /// votes, identity substitution, or any failed Commit-QC handoff.
+    /// Fails before any request on an invalid barrier, with
+    /// [`PrivateSettlementCommitAuthorityError`] for an authority other than the
+    /// one the barrier's catalog assigns to this leg, for a client that is not
+    /// the manifest sponsor, or for endpoints that are not four distinct valid
+    /// base URLs. Fails for incomplete local Prepare persistence, fewer than three
+    /// exact roster-aligned votes ([`PrivateSettlementPhaseQuorumError`], or an
+    /// observed typed admission refusal from that pass instead), or fewer than
+    /// three exact Commit-QC handoff acknowledgements.
     pub fn certify_private_settlement_commit_v1(
         &self,
         committee_endpoints: &[Url],
@@ -2091,6 +2658,15 @@ impl Client {
         barrier: &PrivateSettlementPrepareBarrierV1,
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<PrivateSettlementPhaseCertificateV1> {
+        let (custody, registered_prepare) =
+            self.commit_custody_v1(committee_endpoints, payload_digest, barrier, authority)?;
+        self.repair_missed_prepare_handoffs_v1(
+            committee_endpoints,
+            payload_digest,
+            barrier,
+            registered_prepare,
+            &custody.prepare_missing,
+        )?;
         self.certify_private_settlement_commit_with_recovered_v1(
             committee_endpoints,
             payload_digest,
@@ -2103,10 +2679,31 @@ impl Client {
 
     /// Recover an existing Commit QC or safely create one after checking every node.
     ///
+    /// A Commit QC that three distinct members already report holding is
+    /// returned from the first read, without repair, votes or handoffs: past this
+    /// leg's Commit deadline its members refuse new votes. A QC on fewer members
+    /// is redistributed after a successful vote pass, as in
+    /// [`Self::recover_or_certify_private_settlement_prepare_v1`].
+    ///
+    /// A Commit vote needs the member's own durable Prepare QC. This collector
+    /// first requires three valid bound replies to its read. Before asking for
+    /// votes, every answering member that reports no Prepare QC (for example one
+    /// whose Prepare handoff was lost after three others acknowledged) is handed
+    /// the registered barrier's certificate for this leg. The repair adds no
+    /// acknowledgement threshold. A member's failed repair is not reported, but a
+    /// local worker that cannot be created or joined is an error; a member whose
+    /// repair failed may still vote if it already holds its Prepare QC. Torii
+    /// accepts the repair past the Prepare deadline only inside the Commit
+    /// window and only for a certificate quorum-equivalent to the leg's
+    /// registered one. Forming a new QC still takes three exact votes, and
+    /// completing the handoff three exact acknowledgements.
+    ///
     /// # Errors
     ///
-    /// Fails under the recovery or certification conditions documented by the
-    /// corresponding lower-level methods.
+    /// Fails before any request with [`PrivateSettlementCommitAuthorityError`]
+    /// for an authority other than the one the barrier's catalog assigns to this
+    /// leg, and otherwise under the recovery or certification conditions
+    /// documented by the corresponding lower-level methods.
     pub fn recover_or_certify_private_settlement_commit_v1(
         &self,
         committee_endpoints: &[Url],
@@ -2114,20 +2711,60 @@ impl Client {
         barrier: &PrivateSettlementPrepareBarrierV1,
         authority: &PrivateSettlementCommitteeAuthorityV1,
     ) -> Result<PrivateSettlementPhaseCertificateV1> {
-        let recovered = self.recover_private_settlement_commit_certificate_v1(
+        validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
+        let (custody, registered_prepare) =
+            self.commit_custody_v1(committee_endpoints, payload_digest, barrier, authority)?;
+        let custody = custody.require_answer_quorum()?;
+        if custody.holders >= usize::from(PRIVATE_SETTLEMENT_COMMITTEE_QUORUM_V1)
+            && let Some(complete) = custody.certificate
+        {
+            return Ok(complete);
+        }
+        self.repair_missed_prepare_handoffs_v1(
             committee_endpoints,
             payload_digest,
             barrier,
-            authority,
+            registered_prepare,
+            &custody.prepare_missing,
         )?;
         self.certify_private_settlement_commit_with_recovered_v1(
             committee_endpoints,
             payload_digest,
             barrier,
             authority,
-            recovered,
+            custody.certificate,
             true,
         )
+    }
+
+    // Hand the registered barrier's Prepare QC for this leg to each listed member: a valid
+    // bound responder that reported none, such as a staged member whose Prepare handoff was
+    // lost. Best effort: a failed repair is not reported and sets no acknowledgement
+    // threshold. The member still votes if it already holds the QC (a lost acknowledgement
+    // can follow a successful write), and the vote and handoff quorums decide as without it.
+    fn repair_missed_prepare_handoffs_v1(
+        &self,
+        committee_endpoints: &[Url],
+        payload_digest: Hash,
+        barrier: &PrivateSettlementPrepareBarrierV1,
+        registered_prepare: &PrivateSettlementPhaseCertificateV1,
+        missing: &[usize],
+    ) -> Result<()> {
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let _repairs = collect_private_settlement_committee_responses_v1(|index| {
+            if missing.contains(&index) {
+                self.persist_private_settlement_phase_certificate_v1(
+                    &committee_endpoints[index],
+                    &barrier.manifest,
+                    payload_digest,
+                    registered_prepare,
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     fn certify_private_settlement_commit_with_recovered_v1(
@@ -2139,6 +2776,7 @@ impl Client {
         recovered: Option<PrivateSettlementPhaseCertificateV1>,
         verify_durable_handoff: bool,
     ) -> Result<PrivateSettlementPhaseCertificateV1> {
+        validate_private_settlement_committee_endpoints_v1(committee_endpoints)?;
         if committee_endpoints.len() != authority.validators.len() {
             return Err(eyre!(
                 "private-settlement Commit endpoints must match the four-validator roster"
@@ -2155,6 +2793,7 @@ impl Client {
         )?;
         let mut votes = Vec::with_capacity(authority.validators.len());
         let mut responders = Vec::with_capacity(authority.validators.len());
+        let mut substituted = Vec::new();
         let responses = collect_private_settlement_committee_responses_v1(|index| {
             self.request_private_settlement_commit_vote_v1(
                 &committee_endpoints[index],
@@ -2163,28 +2802,39 @@ impl Client {
                 authority,
             )
         })?;
+        let admission = committee_admission(&responses);
+        let mut rejected = Vec::new();
         for (index, response) in responses.into_iter().enumerate() {
-            let Ok(response) = response else {
-                continue;
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    // Named in the error only; a refusal never counts as a vote.
+                    if error.is::<PrivateSettlementCommitVoteRejectedV1>() {
+                        rejected.push(index);
+                    }
+                    continue;
+                }
             };
+            // As for Prepare: another member's vote is excluded, never counted.
             if response.vote.signer != authority.validators[index] {
-                return Err(eyre!(
-                    "private-settlement Commit endpoint identity is substituted"
-                ));
+                substituted.push(index);
+                continue;
             }
             votes.push(response.vote);
             responders.push(index);
         }
-        let selected = canonical_phase_vote_quorum_v1(&votes)?;
+        let selected = canonical_phase_vote_quorum_v1(&votes, &substituted, &rejected)
+            .map_err(|error| admission.map_or(error, eyre::Report::new))?;
         let certificate = if let Some(certificate) = recovered {
             validate_phase_certificate_v1(&certificate, &body, ordinal, authority)?;
             certificate
         } else {
             aggregate_phase_votes_v1(&body, ordinal, authority, selected)?
         };
-        let persisted = collect_private_settlement_committee_responses_v1(|index| {
+        // Every staged responder is asked; three exact acknowledgements suffice.
+        let handoffs = collect_private_settlement_committee_responses_v1(|index| {
             if !responders.contains(&index) {
-                return Ok(());
+                return Ok(false);
             }
             self.persist_private_settlement_phase_certificate_v1(
                 &committee_endpoints[index],
@@ -2192,11 +2842,9 @@ impl Client {
                 payload_digest,
                 &certificate,
             )?;
-            Ok(())
+            Ok(true)
         })?;
-        for result in persisted {
-            result?;
-        }
+        require_phase_certificate_handoff_quorum_v1(handoffs)?;
         if verify_durable_handoff {
             let confirmed = self
                 .recover_private_settlement_commit_certificate_v1(
@@ -2223,7 +2871,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on an incomplete endpoint matrix or any per-leg Commit quorum or persistence error.
+    /// Fails before any request on an incomplete endpoint matrix or any leg's
+    /// invalid endpoint list, and on any per-leg Commit quorum or persistence error.
     pub fn commit_private_settlement_bundle_v1(
         &self,
         committee_endpoints: &[Vec<Url>],
@@ -2233,7 +2882,9 @@ impl Client {
         if committee_endpoints.len() != barrier.manifest.legs.len() {
             return Err(eyre!("private-settlement Commit matrix is incomplete"));
         }
-        // Every leg's authority resolves before any committee is asked for a Commit vote.
+        // Every leg's endpoints and authority are checked before any committee is
+        // asked for a Commit vote.
+        validate_committee_endpoint_matrix_v1(committee_endpoints)?;
         let authorities = (0..committee_endpoints.len())
             .map(|index| {
                 barrier
@@ -2260,8 +2911,9 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on an incomplete endpoint matrix or any per-leg recovery,
-    /// certification, substitution, or persistence error.
+    /// Fails before any request on an incomplete endpoint matrix or any leg's
+    /// invalid endpoint list, and on any per-leg recovery, certification,
+    /// substitution, or persistence error.
     pub fn recover_or_commit_private_settlement_bundle_v1(
         &self,
         committee_endpoints: &[Vec<Url>],
@@ -2271,7 +2923,9 @@ impl Client {
         if committee_endpoints.len() != barrier.manifest.legs.len() {
             return Err(eyre!("private-settlement Commit matrix is incomplete"));
         }
-        // Every leg's authority resolves before any committee is asked for a Commit vote.
+        // Every leg's endpoints and authority are checked before any committee is
+        // asked for a Commit vote.
+        validate_committee_endpoint_matrix_v1(committee_endpoints)?;
         let authorities = (0..committee_endpoints.len())
             .map(|index| {
                 barrier
@@ -2300,8 +2954,10 @@ impl Client {
     /// # Errors
     ///
     /// Rejects an invalid or incomplete barrier, sponsor/network/fee
-    /// substitution, signing or canonical encoding failure, and both direct
-    /// instruction and complete signed-wire size overflow.
+    /// substitution, signing or canonical encoding failure, a direct
+    /// instruction over the limit, and a signed carrier that admission would
+    /// refuse: its canonical frame or its reserved Finalize/Abort continuation
+    /// exceeds `max_carrier_bytes`.
     pub fn build_private_settlement_prepare_registration_request_v1(
         &self,
         barrier: &PrivateSettlementPrepareBarrierV1,
@@ -2354,16 +3010,13 @@ impl Client {
                 "private-settlement Prepare registration signed carrier binding is invalid"
             ));
         }
-        let signed_bytes = u64::try_from(
-            transaction
-                .encode_wire_v1()
-                .map_err(|_| {
-                    eyre!("private-settlement Prepare registration transaction encoding failed")
-                })?
-                .len(),
-        )
-        .map_err(|_| eyre!("private-settlement Prepare registration transaction is too large"))?;
-        if signed_bytes > max_carrier_bytes {
+        let wire_bytes = transaction
+            .encode_wire_v1()
+            .map_err(|_| {
+                eyre!("private-settlement Prepare registration transaction encoding failed")
+            })?
+            .len();
+        if !carrier_within_admission_limit_v1(&transaction, wire_bytes, max_carrier_bytes) {
             return Err(eyre!(
                 "private-settlement Prepare registration signed carrier exceeds the governed byte limit"
             ));
@@ -2408,29 +3061,28 @@ impl Client {
     /// manifest expiry, while the other reason classes are admissible only
     /// through expiry.
     ///
-    /// `max_carrier_bytes` must be the active governed limit obtained for the
-    /// target deployment. Both the canonical boxed abort instruction and the
-    /// complete signed transaction wire are measured before the request is
-    /// returned.
+    /// `max_carrier_bytes` is the caller's local allowance for the carrier's
+    /// canonical signed frame, as for `PrivateSettlementRequest::new`. It is not
+    /// the governed Register limit: admission takes Finalize and Abort under the
+    /// fixed cleanup frame (`PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1`)
+    /// whatever that limit is, so passing it here could refuse a cleanup that
+    /// admission accepts. The canonical boxed abort instruction, and then the
+    /// canonical frame of the actual signed transaction, are held to the fixed
+    /// cleanup frame within the allowance before the request is returned.
     ///
     /// # Errors
     ///
-    /// Rejects an invalid governed limit or manifest, sponsor/network/fee
-    /// substitution, signing or canonical encoding failure, or a carrier that
-    /// exceeds the governed byte limit.
+    /// Rejects an allowance of zero or above the V1 receipt ceiling, an invalid
+    /// manifest, sponsor/network/fee substitution, signing or canonical encoding
+    /// failure, or a carrier whose instruction or signed frame exceeds the fixed
+    /// cleanup frame within the allowance.
     pub fn build_private_settlement_abort_request_v1(
         &self,
         manifest: &AtomicPrivateSettlementV1,
         reason: PrivateSettlementAbortReasonV1,
         max_carrier_bytes: u64,
     ) -> Result<PrivateSettlementBundleSubmitRequestV1> {
-        let hard_max = u64::try_from(PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1)
-            .expect("private-settlement V1 carrier ceiling fits u64");
-        if !(1..=hard_max).contains(&max_carrier_bytes) {
-            return Err(eyre!(
-                "private-settlement governed carrier byte limit is invalid"
-            ));
-        }
+        let limit = private_settlement_cleanup_carrier_limit_v1(max_carrier_bytes)?;
         manifest
             .validate()
             .map_err(|_| eyre!("private-settlement abort manifest is invalid"))?;
@@ -2449,9 +3101,9 @@ impl Client {
                 .len(),
         )
         .map_err(|_| eyre!("private-settlement abort carrier is too large"))?;
-        if instruction_bytes > max_carrier_bytes {
+        if instruction_bytes > limit {
             return Err(eyre!(
-                "private-settlement abort carrier exceeds the governed byte limit"
+                "private-settlement abort carrier exceeds the cleanup frame within the allowance"
             ));
         }
 
@@ -2476,16 +3128,13 @@ impl Client {
                 "private-settlement abort signed carrier binding is invalid"
             ));
         }
-        let signed_bytes = u64::try_from(
-            transaction
-                .encode_wire_v1()
-                .map_err(|_| eyre!("private-settlement abort transaction encoding failed"))?
-                .len(),
-        )
-        .map_err(|_| eyre!("private-settlement abort transaction is too large"))?;
-        if signed_bytes > max_carrier_bytes {
+        let wire_bytes = transaction
+            .encode_wire_v1()
+            .map_err(|_| eyre!("private-settlement abort transaction encoding failed"))?
+            .len();
+        if !carrier_within_admission_limit_v1(&transaction, wire_bytes, limit) {
             return Err(eyre!(
-                "private-settlement abort signed carrier exceeds the governed byte limit"
+                "private-settlement abort signed carrier exceeds the cleanup frame within the allowance"
             ));
         }
         Ok(PrivateSettlementBundleSubmitRequestV1 { transaction })
@@ -2493,31 +3142,29 @@ impl Client {
 
     /// Construct the exact sponsor-signed global finalization request for one complete barrier.
     ///
-    /// `max_carrier_bytes` must be the active governed limit obtained for the
-    /// target deployment. The client deliberately does not assume the V1 hard
-    /// ceiling because a deployment may govern a lower limit. Both the boxed
-    /// finalization instruction and the complete signed transaction wire are
-    /// measured before the request is returned.
+    /// `max_carrier_bytes` is the caller's local allowance for the carrier's
+    /// canonical signed frame, as for `PrivateSettlementRequest::new`. It is not
+    /// the governed Register limit: admission takes Finalize and Abort under the
+    /// fixed cleanup frame (`PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1`)
+    /// whatever that limit is, so passing it here could refuse a cleanup that
+    /// admission accepts. The boxed finalization instruction, and then the
+    /// canonical frame of the actual signed transaction, are held to the fixed
+    /// cleanup frame within the allowance before the request is returned.
     ///
     /// # Errors
     ///
-    /// Rejects an invalid governed limit, an incomplete or substituted barrier,
-    /// any missing, duplicated, reordered, mis-bound, or unauthenticated Commit
-    /// certificate, a sponsor/network/fee mismatch, signing or encoding failure,
-    /// or a carrier that exceeds the governed byte limit.
+    /// Rejects an allowance of zero or above the V1 receipt ceiling, an
+    /// incomplete or substituted barrier, any missing, duplicated, reordered,
+    /// mis-bound, or unauthenticated Commit certificate, a sponsor/network/fee
+    /// mismatch, signing or encoding failure, or a carrier whose instruction or
+    /// signed frame exceeds the fixed cleanup frame within the allowance.
     pub fn build_private_settlement_finalization_request_v1(
         &self,
         barrier: &PrivateSettlementPrepareBarrierV1,
         commit_certificates: &[PrivateSettlementPhaseCertificateV1],
         max_carrier_bytes: u64,
     ) -> Result<PrivateSettlementBundleSubmitRequestV1> {
-        let hard_max = u64::try_from(PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1)
-            .expect("private-settlement V1 carrier ceiling fits u64");
-        if !(1..=hard_max).contains(&max_carrier_bytes) {
-            return Err(eyre!(
-                "private-settlement governed carrier byte limit is invalid"
-            ));
-        }
+        let limit = private_settlement_cleanup_carrier_limit_v1(max_carrier_bytes)?;
         validate_prepare_barrier_v1(barrier)?;
         validate_private_settlement_sponsor_context_v1(
             &barrier.manifest,
@@ -2532,9 +3179,9 @@ impl Client {
                 .map_err(|_| eyre!("private-settlement finalization carrier encoding failed"))?,
         )
         .map_err(|_| eyre!("private-settlement finalization carrier is too large"))?;
-        if instruction_bytes > max_carrier_bytes {
+        if instruction_bytes > limit {
             return Err(eyre!(
-                "private-settlement finalization carrier exceeds the governed byte limit"
+                "private-settlement finalization carrier exceeds the cleanup frame within the allowance"
             ));
         }
 
@@ -2561,16 +3208,13 @@ impl Client {
                 "private-settlement finalization signed carrier binding is invalid"
             ));
         }
-        let signed_bytes = u64::try_from(
-            transaction
-                .encode_wire_v1()
-                .map_err(|_| eyre!("private-settlement finalization transaction encoding failed"))?
-                .len(),
-        )
-        .map_err(|_| eyre!("private-settlement finalization transaction is too large"))?;
-        if signed_bytes > max_carrier_bytes {
+        let wire_bytes = transaction
+            .encode_wire_v1()
+            .map_err(|_| eyre!("private-settlement finalization transaction encoding failed"))?
+            .len();
+        if !carrier_within_admission_limit_v1(&transaction, wire_bytes, limit) {
             return Err(eyre!(
-                "private-settlement finalization signed carrier exceeds the governed byte limit"
+                "private-settlement finalization signed carrier exceeds the cleanup frame within the allowance"
             ));
         }
         Ok(PrivateSettlementBundleSubmitRequestV1 { transaction })
@@ -2593,12 +3237,14 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails under the same conditions as [`Self::upload_private_settlement_leg_v1`].
+    /// Fails on an invalid endpoint base before any request, and under the same
+    /// conditions as [`Self::upload_private_settlement_leg_v1`].
     pub fn upload_private_settlement_leg_to_v1(
         &self,
         endpoint: &Url,
         request: &PrivateSettlementLegUploadRequestV1,
     ) -> Result<PrivateSettlementLegUploadResponseV1> {
+        validate_private_settlement_endpoint_v1(endpoint)?;
         request
             .manifest
             .validate()
@@ -2620,11 +3266,12 @@ impl Client {
         let body = norito::json::to_vec(request)
             .wrap_err("failed to encode private-settlement leg upload")?;
         let url = join_torii_url(endpoint, "v1/nexus/private-settlements/legs");
-        let response = self.send_private_settlement_builder_v1(
-            self.account_signed_request(HttpMethod::POST, url, body)?
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .account_signed_request(HttpMethod::POST, url.clone(), body.clone())?
                 .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded: PrivateSettlementLegUploadResponseV1 =
             Self::decode_private_settlement_response_v1(
                 &response,
@@ -2654,8 +3301,9 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on inconsistent provisional manifests, endpoint matrices,
-    /// insufficient shares, final manifest validation, or fewer than `q = n - f`
+    /// Fails on inconsistent provisional manifests or endpoint matrices (any
+    /// leg's invalid endpoint list fails before any request), insufficient
+    /// shares, final manifest validation, or fewer than `q = n - f`
     /// exact upload acknowledgements for any leg. These acknowledgements are a
     /// transport preflight; the independent Prepare QC remains protocol authority.
     pub fn certify_and_upload_private_settlement_legs_v1(
@@ -2677,7 +3325,9 @@ impl Client {
             .manifest
             .validate_provisional()
             .map_err(|_| eyre!("private-settlement provisional manifest is invalid"))?;
-        // The whole leg set is consistent before any committee receives provisional material.
+        // The whole leg set and every leg's endpoints are checked before any
+        // committee receives provisional material.
+        validate_committee_endpoint_matrix_v1(committee_endpoints)?;
         for (index, material) in materials.iter().enumerate() {
             if material.manifest != first.manifest
                 || usize::from(material.statement.leg_ordinal) != index
@@ -2707,6 +3357,19 @@ impl Client {
         certificates: &[PrivateSettlementSidecarAvailabilityV1],
         committee_endpoints: &[Vec<Url>],
     ) -> Result<Vec<PrivateSettlementLegUploadResponseV1>> {
+        let legs = (0..materials.len()).collect::<Vec<_>>();
+        self.promote_selected_legs_v1(materials, certificates, committee_endpoints, &legs)
+    }
+
+    /// Promote only the listed legs, in the order given. The final manifest and every
+    /// leg's endpoint list are still checked over the whole bundle before any request.
+    fn promote_selected_legs_v1(
+        &self,
+        materials: &[PrivateSettlementProvisionalLegMaterialV1],
+        certificates: &[PrivateSettlementSidecarAvailabilityV1],
+        committee_endpoints: &[Vec<Url>],
+        legs: &[usize],
+    ) -> Result<Vec<PrivateSettlementLegUploadResponseV1>> {
         let final_manifest =
             private_settlement_manifest_with_availability_v1(materials, certificates)?;
         validate_private_settlement_sponsor_context_v1(
@@ -2728,9 +3391,13 @@ impl Client {
                 ));
             }
         }
+        if legs.iter().any(|leg| *leg >= materials.len()) {
+            return Err(eyre!("private-settlement promotion names no such leg"));
+        }
         // Each leg promotes to its own committee; legs overlap within the bounded leg
         // fan-out, and every started leg joins before any acknowledgement is returned.
-        let acknowledged = collect_private_settlement_legs_v1(materials.len(), |leg| {
+        let acknowledged = collect_private_settlement_legs_v1(legs.len(), |selected| {
+            let leg = legs[selected];
             let (material, certificate, endpoints) = (
                 &materials[leg],
                 &certificates[leg],
@@ -2746,8 +3413,8 @@ impl Client {
             let n = material.committee_authority.validators.len();
             let required = n - (n - 1) / 3;
             let mut promoted = 0;
-            let mut first_failure = None;
-            let mut failed = Vec::with_capacity(n);
+            let mut failures = Vec::with_capacity(n);
+            let mut rehydratable = Vec::with_capacity(n);
             let uploaded = collect_private_settlement_committee_responses_v1(|index| {
                 self.upload_private_settlement_leg_to_v1(&endpoints[index], &request)
             })?;
@@ -2758,18 +3425,22 @@ impl Client {
                         responses.push(response);
                     }
                     Err(error) => {
-                        failed.push(index);
-                        first_failure.get_or_insert(error);
+                        // Missing original material can be repaired. Admission refusals
+                        // have their own retry rules and cannot establish missing custody.
+                        if !error.is::<PrivateSettlementAdmissionError>() {
+                            rehydratable.push(index);
+                        }
+                        failures.push(error);
                     }
                 }
             }
-            if promoted < required {
+            if promoted < required && promoted + rehydratable.len() >= required {
                 // A returned replica may have missed the original provisional upload.
                 // Rehydrate only failed endpoints, with the exact original material,
                 // at most once per replica in this call. A verified new share confirms
                 // its identity/custody but is never selected into a new certificate.
                 let rehydrated = collect_private_settlement_committee_responses_v1(|index| {
-                    if !failed.contains(&index) {
+                    if !rehydratable.contains(&index) {
                         return Ok(None);
                     }
                     let endpoint = &endpoints[index];
@@ -2781,13 +3452,24 @@ impl Client {
                     self.upload_private_settlement_leg_to_v1(endpoint, &request)
                         .map(Some)
                 })?;
-                for response in rehydrated.into_iter().flatten().flatten() {
-                    promoted += 1;
-                    responses.push(response);
+                for result in rehydrated {
+                    match result {
+                        Ok(Some(response)) => {
+                            promoted += 1;
+                            responses.push(response);
+                        }
+                        Err(error) => failures.push(error),
+                        Ok(None) => {}
+                    }
                 }
             }
             if promoted < required {
-                let error = first_failure
+                if let Some(cause) = preferred_admission(failures.iter()) {
+                    return Err(cause.into());
+                }
+                let error = failures
+                    .into_iter()
+                    .next()
                     .unwrap_or_else(|| eyre!("private-settlement promotion has no quorum"));
                 return Err(error).wrap_err(format!("private-settlement promotion acknowledgements unavailable ({promoted}/{required})"));
             }
@@ -2808,10 +3490,11 @@ impl Client {
     ) -> Result<PrivateSettlementLegStatusResponseV1> {
         let path = private_settlement_resource_path_v1("legs", &payload_digest, "/status");
         let url = join_torii_url(&self.torii_url, &path);
-        let response = self.send_private_settlement_builder_v1(
-            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .account_signed_request(HttpMethod::GET, url.clone(), Vec::new())?
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded = Self::decode_private_settlement_response_v1(
             &response,
             "private-settlement leg status failed",
@@ -2828,20 +3511,23 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails on request signing/transport failure, authorization denial, or a
+    /// Fails on an invalid endpoint base before any request, request
+    /// signing/transport failure, authorization denial, or a
     /// malformed/substituted recovery response.
     pub fn private_settlement_phase_certificates_from_v1(
         &self,
         endpoint: &Url,
         payload_digest: Hash,
     ) -> Result<PrivateSettlementPhaseCertificatesResponseV1> {
+        validate_private_settlement_endpoint_v1(endpoint)?;
         let path =
             private_settlement_resource_path_v1("legs", &payload_digest, "/phase-certificates");
         let url = join_torii_url(endpoint, &path);
-        let response = self.send_private_settlement_builder_v1(
-            self.account_signed_request(HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .account_signed_request(HttpMethod::GET, url.clone(), Vec::new())?
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded = Self::decode_private_settlement_response_v1(
             &response,
             "private-settlement phase-certificate recovery failed",
@@ -2878,10 +3564,11 @@ impl Client {
     ) -> Result<PrivateSettlementCommitteeProofResponseV1> {
         let path = private_settlement_resource_path_v1("legs", &payload_digest, "/committee-proof");
         let url = join_torii_url(&self.torii_url, &path);
-        let response = self.send_private_settlement_builder_v1(
-            self.identity_signed_request(validator_key, HttpMethod::GET, url, Vec::new())?
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .identity_signed_request(validator_key, HttpMethod::GET, url.clone(), Vec::new())?
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded = Self::decode_private_settlement_response_v1(
             &response,
             "private-settlement committee proof fetch failed",
@@ -2925,11 +3612,17 @@ impl Client {
             .wrap_err("failed to encode private-settlement auditor capsule request")?;
         let path = private_settlement_resource_path_v1("legs", &payload_digest, "/audit-capsule");
         let url = join_torii_url(endpoint, &path);
-        let response = self.send_private_settlement_builder_v1(
-            self.identity_signed_request_with_signer(auditor_signer, HttpMethod::POST, url, body)?
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .identity_signed_request_with_signer(
+                    auditor_signer,
+                    HttpMethod::POST,
+                    url.clone(),
+                    body.clone(),
+                )?
                 .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded = Self::decode_private_settlement_response_v1(
             &response,
             "private-settlement auditor capsule fetch failed",
@@ -2987,6 +3680,7 @@ impl Client {
                 auditor_signer,
             )
         })?;
+        let admission = committee_admission(&responses);
         for (endpoint_index, response) in responses.into_iter().enumerate() {
             let Ok(response) = response else {
                 continue;
@@ -3013,6 +3707,7 @@ impl Client {
             });
         }
         select_private_settlement_authenticated_quorum_v1(expected_authority, candidates)
+            .map_err(|error| admission.map_or(error, eyre::Report::new))
     }
 
     /// Fetch one authority-pinned committee-quorum auditor view.
@@ -3137,11 +3832,17 @@ impl Client {
             .wrap_err("failed to encode private-settlement auditor approval")?;
         let path = private_settlement_resource_path_v1("legs", &payload_digest, "/audit-approvals");
         let url = join_torii_url(endpoint, &path);
-        let response = self.send_private_settlement_builder_v1(
-            self.identity_signed_request_with_signer(auditor_signer, HttpMethod::POST, url, body)?
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .identity_signed_request_with_signer(
+                    auditor_signer,
+                    HttpMethod::POST,
+                    url.clone(),
+                    body.clone(),
+                )?
                 .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded: PrivateSettlementAuditApprovalResponseV1 =
             Self::decode_private_settlement_response_v1(
                 &response,
@@ -3198,6 +3899,7 @@ impl Client {
                 request,
             )
         })?;
+        let admission = committee_admission(&responses);
         for (endpoint_index, response) in responses.into_iter().enumerate() {
             let Ok(response) = response else {
                 continue;
@@ -3217,6 +3919,7 @@ impl Client {
             });
         }
         select_private_settlement_authenticated_quorum_v1(expected_authority, candidates)
+            .map_err(|error| admission.map_or(error, eyre::Report::new))
     }
 
     /// Submit one approval to an authority-pinned four-validator committee.
@@ -3333,10 +4036,13 @@ impl Client {
         let body = norito::json::to_vec(request)
             .wrap_err("failed to encode private-settlement bundle carrier")?;
         let url = join_torii_url(&self.torii_url, "v1/nexus/private-settlements/bundles");
-        let response = self.send_private_settlement_builder_v1(
+        // This route forwards to ordinary transaction ingress. An HTTP refusal
+        // cannot prove the signed carrier never reached it. Its workflow owns replay.
+        let response = self.send_builder(
             self.account_signed_request(HttpMethod::POST, url, body)?
                 .header("Content-Type", APPLICATION_JSON)
-                .header("Accept", APPLICATION_JSON),
+                .header("Accept", APPLICATION_JSON)
+                .max_response_bytes(PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1),
         )?;
         let decoded: PrivateSettlementBundleSubmitResponseV1 =
             Self::decode_private_settlement_accepted_response_v1(
@@ -3360,10 +4066,11 @@ impl Client {
     ) -> Result<PrivateSettlementBundleStatusResponseV1> {
         let path = private_settlement_resource_path_v1("bundles", &bundle_id, "");
         let url = join_torii_url(&self.torii_url, &path);
-        let response = self.send_private_settlement_builder_v1(
-            self.request_without_iroha_identity_auth(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .request_without_iroha_identity_auth(HttpMethod::GET, url.clone())
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded = Self::decode_private_settlement_response_v1(
             &response,
             "private-settlement bundle status failed",
@@ -3383,10 +4090,11 @@ impl Client {
     ) -> Result<PrivateSettlementBundleReceiptResponseV1> {
         let path = private_settlement_resource_path_v1("bundles", &bundle_id, "/receipt");
         let url = join_torii_url(&self.torii_url, &path);
-        let response = self.send_private_settlement_builder_v1(
-            self.request_without_iroha_identity_auth(HttpMethod::GET, url)
-                .header("Accept", APPLICATION_JSON),
-        )?;
+        let response = self.send_private_settlement_builder_v1(|| {
+            Ok(self
+                .request_without_iroha_identity_auth(HttpMethod::GET, url.clone())
+                .header("Accept", APPLICATION_JSON))
+        })?;
         let decoded = Self::decode_private_settlement_response_v1(
             &response,
             "private-settlement bundle receipt failed",
@@ -3541,8 +4249,8 @@ mod tests {
                     &authority,
                 )
                 .expect_err("every Commit vote request is refused")
-                .to_string()
-                .contains("phase quorum is unavailable")
+                .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                .is_some_and(|error| error.verified_votes() == 0)
         );
         assert!(
             client
@@ -3551,8 +4259,8 @@ mod tests {
                     &barrier,
                 )
                 .expect_err("every leg's Commit vote requests are refused")
-                .to_string()
-                .contains("phase quorum is unavailable")
+                .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                .is_some_and(|error| error.verified_votes() == 0)
         );
         assert!(
             snapshots.lock().expect("snapshots").is_empty(),
@@ -3647,7 +4355,9 @@ mod tests {
     fn prepare_vote_fanout_preserves_quorum_rejection_and_durable_recovery() {
         // Each case uses the real request/response validation and BLS signatures
         // through the existing client-owned mock transport, without a network.
-        for case in 0..7 {
+        // Case 4 recovers a QC held by two members and redistributes it; case 7
+        // recovers one that four members hold, which completes Prepare at once.
+        for case in 0..8 {
             let client = client_with_base_url(base_url());
             let (manifest, _) = finalization_manifest_v1(&client.network_id, &client.account);
             let (authority, keys) = finalization_authority_v1(manifest.legs[0].route, 0);
@@ -3677,8 +4387,8 @@ mod tests {
                         vote.signature[0] ^= 1;
                     }
                     if case == 3 && index == 0 {
-                        // Valid cryptography from the wrong roster endpoint is fatal,
-                        // even though another request below is also unavailable.
+                        // Valid cryptography from the wrong roster endpoint is excluded;
+                        // with another request below unavailable, two aligned votes remain.
                         vote = votes[1].clone();
                     }
                     let mut response = PrivateSettlementPhaseVoteResponseV1 {
@@ -3716,6 +4426,8 @@ mod tests {
             let observed = Arc::clone(&events);
             let handed_off = Arc::new(Mutex::new(Vec::new()));
             let recorded = Arc::clone(&handed_off);
+            let handed_to = Arc::new(Mutex::new(BTreeSet::new()));
+            let stored = Arc::clone(&handed_to);
             let endpoints = committee_endpoint_fixture_v1();
             let overlap = CommitteeOverlap::default();
             let result = with_mock_http(
@@ -3747,6 +4459,7 @@ mod tests {
                             .lock()
                             .expect("handoff log")
                             .push(request.certificate);
+                        stored.lock().expect("handoff members").insert(index);
                         let mut response = ack;
                         if case == 5 && index == 2 {
                             response.lifecycle = PrivateSettlementLifecycleDtoV1::Audited;
@@ -3763,6 +4476,13 @@ mod tests {
                     if case == 6 && index >= 2 {
                         response.payload_digest = Hash::new(b"recovery-quorum-rejected");
                     }
+                    // Members 2 and 3 hold the orphaned QC only once it is handed to them.
+                    if case == 4
+                        && index >= 2
+                        && !stored.lock().expect("handoff members").contains(&index)
+                    {
+                        response.prepare_certificate = None;
+                    }
                     Ok(Response::builder()
                         .status(StatusCode::OK)
                         .header("Content-Type", APPLICATION_JSON)
@@ -3771,7 +4491,7 @@ mod tests {
                 },
                 |transport| {
                     let client = client.clone().with_test_http_transport(transport);
-                    if case == 4 || case == 6 {
+                    if case == 4 || case == 6 || case == 7 {
                         client.recover_or_certify_private_settlement_prepare_v1(
                             &endpoints,
                             &manifest,
@@ -3808,6 +4528,23 @@ mod tests {
                 assert!(handed_off.lock().expect("handoffs").is_empty());
                 continue;
             }
+            if case == 7 {
+                // Three or more members already report the QC: it is returned from the
+                // recovery read alone, without new votes or handoffs.
+                assert_eq!(result.expect("Prepare is already complete"), recovered);
+                assert_eq!(
+                    events.iter().copied().collect::<BTreeSet<_>>(),
+                    BTreeSet::from([
+                        ("recover", 0),
+                        ("recover", 1),
+                        ("recover", 2),
+                        ("recover", 3)
+                    ])
+                );
+                assert_eq!(events.len(), 4);
+                assert!(handed_off.lock().expect("handoffs").is_empty());
+                continue;
+            }
             let prefix = if case == 4 { 4 } else { 0 };
             assert_eq!(
                 events[prefix..prefix + 4]
@@ -3820,12 +4557,17 @@ mod tests {
                 BTreeSet::from([0, 1, 2, 3])
             );
             if case == 2 || case == 3 {
-                let error = result.expect_err("invalid quorum or endpoint identity must fail");
-                assert!(error.to_string().contains(if case == 2 {
-                    "phase quorum is unavailable"
-                } else {
-                    "Prepare endpoint identity is substituted"
-                }));
+                let error = result.expect_err("fewer than three aligned valid votes must fail");
+                let typed = error
+                    .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                    .expect("typed phase quorum error");
+                assert_eq!(typed.verified_votes(), 2);
+                let substituted: &[usize] = if case == 3 { &[0] } else { &[] };
+                assert_eq!(typed.substituted_roster_indices(), substituted);
+                assert_eq!(
+                    format!("{error:#}").contains("roster[0]=substituted_endpoint_identity"),
+                    case == 3
+                );
                 assert_eq!(events.len(), 4);
                 assert!(handed_off.lock().expect("handoffs").is_empty());
                 continue;
@@ -3843,16 +4585,10 @@ mod tests {
                 expected_responders.into_iter().collect::<BTreeSet<_>>()
             );
             if case == 5 {
-                assert!(
-                    result
-                        .expect_err("failed durable handoff cannot succeed")
-                        .to_string()
-                        .contains("acknowledgement is substituted")
-                );
+                // One substituted acknowledgement of four leaves three exact acknowledgements.
                 assert_eq!(events.len(), 8, "all initiated QC handoffs are joined");
-                continue;
             }
-            let certificate = result.expect("complete exact quorum and handoff");
+            let certificate = result.expect("complete exact quorum and handoff quorum");
             assert_eq!(
                 certificate.signers_bitmap,
                 if case == 1 {
@@ -3894,7 +4630,8 @@ mod tests {
 
     #[test]
     fn commit_fanout_preserves_original_qc_and_joins_failed_handoffs() {
-        for reject_handoff in [false, true] {
+        // Refuse the first zero, one or two of four handoffs.
+        for rejected_handoffs in [0, 1, 2] {
             let client = client_with_base_url(base_url());
             let (barrier, certificates) = finalization_fixture_v1(&client);
             let (authority, keys) = finalization_authority_v1(barrier.manifest.legs[0].route, 0);
@@ -3912,6 +4649,11 @@ mod tests {
             let overlap = CommitteeOverlap::default();
             let persisted = Arc::new(Mutex::new(BTreeSet::new()));
             let recorded = Arc::clone(&persisted);
+            // Member 0 alone holds the orphaned QC until it is handed out; a member that
+            // acknowledges a handoff holds it from then on. Three holders would already
+            // complete Commit, which the collector returns without votes or handoffs.
+            let holders = Arc::new(Mutex::new(BTreeSet::from([0_usize])));
+            let custody = Arc::clone(&holders);
             let original = expected.clone();
             let result = with_mock_http(
                 move |snapshot| {
@@ -3930,9 +4672,10 @@ mod tests {
                             norito::json::from_slice(&snapshot.body)?;
                         assert_eq!(request.certificate, original);
                         recorded.lock().expect("persisted roster").insert(index);
-                        if reject_handoff && index == 0 {
+                        if index < rejected_handoffs {
                             return Err(eyre!("original handoff unavailable"));
                         }
+                        custody.lock().expect("member custody").insert(index);
                         norito::json::to_vec(&PrivateSettlementPhaseCertificateResponseV1 {
                             bundle_id: recovery.bundle_id,
                             payload_digest,
@@ -3943,7 +4686,12 @@ mod tests {
                     } else {
                         assert!(snapshot.url.path().ends_with("/phase-certificates"));
                         overlap.enter("recover")?;
-                        norito::json::to_vec(&recovery)?
+                        let mut response = recovery.clone();
+                        if !custody.lock().expect("member custody").contains(&index) {
+                            response.commit_certificate = None;
+                            response.lifecycle = PrivateSettlementLifecycleDtoV1::Prepared;
+                        }
+                        norito::json::to_vec(&response)?
                     };
                     Ok(Response::builder()
                         .status(StatusCode::OK)
@@ -3966,14 +4714,802 @@ mod tests {
                 *persisted.lock().expect("all handoffs joined"),
                 BTreeSet::from([0, 1, 2, 3])
             );
-            if reject_handoff {
+            // The orphan's holder plus every member that acknowledged its handoff.
+            assert_eq!(
+                *holders.lock().expect("member custody"),
+                (0..4)
+                    .filter(|index| *index == 0 || *index >= rejected_handoffs)
+                    .collect::<BTreeSet<_>>()
+            );
+            if rejected_handoffs < 2 {
+                // Three exact acknowledgements remain, and the reread finds the QC.
+                assert_eq!(result.expect("exact original Commit QC"), expected);
+            } else {
                 assert!(
-                    format!("{:#}", result.expect_err("handoff failure must refuse"))
-                        .contains("original handoff unavailable")
+                    format!(
+                        "{:#}",
+                        result.expect_err("two refused handoffs must refuse")
+                    )
+                    .contains("original handoff unavailable")
+                );
+            }
+        }
+    }
+
+    /// How one committee endpoint answers a scripted Prepare or Commit round.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ScriptedMemberV1 {
+        /// Its own valid vote, then an exact durable acknowledgement.
+        Aligned,
+        /// Another roster member's genuine vote over the same body.
+        SignedBy(usize),
+        /// The vote request fails.
+        Unavailable,
+        /// Its own valid vote, then the certificate handoff request fails.
+        HandoffFails,
+        /// Its own valid vote, then an acknowledgement with a lifecycle the phase forbids.
+        HandoffSubstituted,
+        /// Its own valid vote, then Torii refuses the handoff with typed admission.
+        HandoffRefusedByAdmission,
+        /// Its own valid vote, then an exact acknowledgement without persisting the QC.
+        AcknowledgesWithoutPersisting,
+        /// Commit only: staged, but missed the Prepare QC handoff. It refuses to vote
+        /// Commit until handed the registered Prepare QC, which it then stores.
+        MissedPrepare,
+        /// As [`Self::MissedPrepare`], but the Prepare QC repair request fails.
+        MissedPrepareRepairFails,
+    }
+
+    /// Torii's redacted refusal of a phase request.
+    fn scripted_phase_rejected_v1() -> Result<Response<Vec<u8>>> {
+        Ok(Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header("Content-Type", APPLICATION_JSON)
+            .body(norito::json::to_vec(&ErrorEnvelope::new(
+                "private_settlement_phase_rejected",
+                "rejected",
+            ))?)?)
+    }
+
+    struct ScriptedPhaseRoundV1 {
+        result: Result<PrivateSettlementPhaseCertificateV1>,
+        body: PrivateSettlementPhaseBodyV1,
+        authority: PrivateSettlementCommitteeAuthorityV1,
+        events: Vec<(&'static str, usize)>,
+        /// The QC of the phase under test that each member holds after the round.
+        held: [Option<PrivateSettlementPhaseCertificateV1>; 4],
+    }
+
+    impl ScriptedPhaseRoundV1 {
+        fn asked(&self, step: &str) -> BTreeSet<usize> {
+            self.events
+                .iter()
+                .filter_map(|(observed, index)| (*observed == step).then_some(*index))
+                .collect()
+        }
+
+        fn count(&self, step: &str) -> usize {
+            self.events
+                .iter()
+                .filter(|(observed, _)| *observed == step)
+                .count()
+        }
+    }
+
+    /// Run one leg's real Prepare or Commit collector against scripted endpoints
+    /// that hold nothing for the phase yet.
+    fn scripted_phase_round_v1(
+        phase: PrivateSettlementPhaseV1,
+        members: [ScriptedMemberV1; 4],
+        recover: bool,
+    ) -> ScriptedPhaseRoundV1 {
+        let client = client_with_base_url(base_url());
+        scripted_phase_round_holding_v1(&client, phase, members, recover, Default::default())
+    }
+
+    /// Run one leg's real Prepare or Commit collector against scripted endpoints.
+    ///
+    /// Votes carry genuine BLS signatures and every response passes the SDK's
+    /// own per-request validation. Each member keeps its own custody, starting
+    /// from `held`: an exact handoff stores the posted QC unless the member
+    /// already stores an equivalent one, which it keeps, and its recovery read
+    /// reports only what that member stores. With `recover`, the restart-safe
+    /// variant first reads and finally rereads the leg's durable certificates.
+    /// The sponsor `client` fixes the bundle, so rounds with one client share it.
+    fn scripted_phase_round_holding_v1(
+        client: &Client,
+        phase: PrivateSettlementPhaseV1,
+        members: [ScriptedMemberV1; 4],
+        recover: bool,
+        held: [Option<PrivateSettlementPhaseCertificateV1>; 4],
+    ) -> ScriptedPhaseRoundV1 {
+        let (barrier, _) = finalization_fixture_v1(client);
+        let payload_digest = barrier.manifest.legs[0].payload_digest;
+        let (authority, keys) = finalization_authority_v1(barrier.manifest.legs[0].route, 0);
+        // In a Commit round every member already holds the leg's Prepare QC.
+        let (prepared_bundle_digest, held_prepare, lifecycle, forbidden) = match phase {
+            PrivateSettlementPhaseV1::Prepare => (
+                private_settlement_reserved_prepared_digest_v1(),
+                None,
+                PrivateSettlementLifecycleDtoV1::Prepared,
+                PrivateSettlementLifecycleDtoV1::Audited,
+            ),
+            PrivateSettlementPhaseV1::Commit => (
+                barrier.prepared_bundle_digest,
+                Some(barrier.prepare_certificates[0].clone()),
+                PrivateSettlementLifecycleDtoV1::CommitCertified,
+                PrivateSettlementLifecycleDtoV1::Prepared,
+            ),
+        };
+        let body = expected_phase_body_v1(
+            &barrier.manifest,
+            0,
+            &authority,
+            phase,
+            prepared_bundle_digest,
+        )
+        .expect("scripted phase body");
+        let votes = phase_votes_v1(&authority, &keys, &body, &[0, 1, 2, 3]);
+        let recovery = PrivateSettlementPhaseCertificatesResponseV1 {
+            bundle_id: barrier.manifest.bundle_id,
+            payload_digest,
+            leg_ordinal: 0,
+            lifecycle,
+            prepare_certificate: held_prepare,
+            commit_certificate: None,
+        };
+        let acknowledgement = PrivateSettlementPhaseCertificateResponseV1 {
+            bundle_id: barrier.manifest.bundle_id,
+            payload_digest,
+            leg_ordinal: 0,
+            phase,
+            lifecycle,
+        };
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&events);
+        let held = Arc::new(Mutex::new(held));
+        let custody = Arc::clone(&held);
+        // Members that missed the Prepare handoff and have since stored the registered QC.
+        let registered_prepare = barrier.prepare_certificates[0].clone();
+        let repaired = Arc::new(Mutex::new(BTreeSet::new()));
+        let prepare_custody = Arc::clone(&repaired);
+        let lacks_prepare = move |index: usize| {
+            matches!(
+                members[index],
+                ScriptedMemberV1::MissedPrepare | ScriptedMemberV1::MissedPrepareRepairFails
+            ) && !prepare_custody
+                .lock()
+                .expect("prepare custody")
+                .contains(&index)
+        };
+        let endpoints = committee_endpoint_fixture_v1();
+        let result = with_mock_http(
+            move |snapshot| {
+                let index = usize::from(snapshot.url.port().expect("fixture port") - 24_000);
+                let path = snapshot.url.path();
+                let body = if path.ends_with("/prepare-votes") || path.ends_with("/commit-votes") {
+                    observed.lock().expect("event log").push(("vote", index));
+                    let vote = match members[index] {
+                        ScriptedMemberV1::Unavailable => {
+                            return Err(eyre!("scripted vote unavailable"));
+                        }
+                        ScriptedMemberV1::SignedBy(signer) => votes[signer].clone(),
+                        ScriptedMemberV1::MissedPrepare
+                        | ScriptedMemberV1::MissedPrepareRepairFails
+                            if lacks_prepare(index) =>
+                        {
+                            return scripted_phase_rejected_v1();
+                        }
+                        ScriptedMemberV1::Aligned
+                        | ScriptedMemberV1::HandoffFails
+                        | ScriptedMemberV1::HandoffSubstituted
+                        | ScriptedMemberV1::HandoffRefusedByAdmission
+                        | ScriptedMemberV1::AcknowledgesWithoutPersisting
+                        | ScriptedMemberV1::MissedPrepare
+                        | ScriptedMemberV1::MissedPrepareRepairFails => votes[index].clone(),
+                    };
+                    norito::json::to_vec(&PrivateSettlementPhaseVoteResponseV1 {
+                        bundle_id: acknowledgement.bundle_id,
+                        payload_digest,
+                        leg_ordinal: 0,
+                        vote,
+                    })?
+                } else if path.ends_with("/phases/certificates") {
+                    observed.lock().expect("event log").push(("handoff", index));
+                    let posted: PrivateSettlementPhaseCertificateRequestV1 =
+                        norito::json::from_slice(&snapshot.body)?;
+                    if posted.certificate.body.phase != phase {
+                        // A Prepare QC in a Commit round repairs a staged member's
+                        // custody only as the registered certificate; no vote is made.
+                        observed
+                            .lock()
+                            .expect("event log")
+                            .push(("prepare-repair", index));
+                        if members[index] == ScriptedMemberV1::MissedPrepareRepairFails {
+                            return Err(eyre!("scripted Prepare repair unavailable"));
+                        }
+                        if posted.certificate.body.phase != PrivateSettlementPhaseV1::Prepare
+                            || !phase_certificates_are_quorum_equivalent_v1(
+                                &registered_prepare,
+                                &posted.certificate,
+                            )
+                        {
+                            return scripted_phase_rejected_v1();
+                        }
+                        repaired.lock().expect("prepare custody").insert(index);
+                        return Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .header("Content-Type", APPLICATION_JSON)
+                            .body(norito::json::to_vec(
+                                &PrivateSettlementPhaseCertificateResponseV1 {
+                                    phase: PrivateSettlementPhaseV1::Prepare,
+                                    lifecycle: PrivateSettlementLifecycleDtoV1::Prepared,
+                                    ..acknowledgement
+                                },
+                            )?)?);
+                    }
+                    let mut response = acknowledgement;
+                    match members[index] {
+                        ScriptedMemberV1::HandoffFails => {
+                            return Err(eyre!("scripted handoff unavailable"));
+                        }
+                        ScriptedMemberV1::HandoffRefusedByAdmission => {
+                            return Ok(Response::builder()
+                                .status(StatusCode::TOO_MANY_REQUESTS)
+                                .header("Content-Type", APPLICATION_JSON)
+                                .body(norito::json::to_vec(&ErrorEnvelope::new(
+                                    "private_settlement_account_busy",
+                                    "busy",
+                                ))?)?);
+                        }
+                        ScriptedMemberV1::HandoffSubstituted => response.lifecycle = forbidden,
+                        ScriptedMemberV1::AcknowledgesWithoutPersisting => {}
+                        ScriptedMemberV1::Aligned
+                        | ScriptedMemberV1::SignedBy(_)
+                        | ScriptedMemberV1::Unavailable
+                        | ScriptedMemberV1::MissedPrepare
+                        | ScriptedMemberV1::MissedPrepareRepairFails => {
+                            // As the sidecar does, a member that already stores a
+                            // quorum-equivalent QC keeps it, with its own signer
+                            // set, and acknowledges; a different statement conflicts.
+                            let mut slots = custody.lock().expect("member custody");
+                            if let Some(stored) = slots[index].as_ref() {
+                                if !phase_certificates_are_quorum_equivalent_v1(
+                                    stored,
+                                    &posted.certificate,
+                                ) {
+                                    return Err(eyre!("scripted member stores another statement"));
+                                }
+                            } else {
+                                slots[index] = Some(posted.certificate);
+                            }
+                        }
+                    }
+                    norito::json::to_vec(&response)?
+                } else {
+                    assert!(path.ends_with("/phase-certificates"));
+                    observed.lock().expect("event log").push(("recover", index));
+                    // A member reports exactly the QC it stores for this phase,
+                    // and the lifecycle that goes with it.
+                    let mut response = recovery.clone();
+                    if lacks_prepare(index) {
+                        response.prepare_certificate = None;
+                    }
+                    let stored = custody.lock().expect("member custody")[index].clone();
+                    if stored.is_none() {
+                        response.lifecycle = forbidden;
+                    }
+                    match phase {
+                        PrivateSettlementPhaseV1::Prepare => response.prepare_certificate = stored,
+                        PrivateSettlementPhaseV1::Commit => response.commit_certificate = stored,
+                    }
+                    norito::json::to_vec(&response)?
+                };
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header("Content-Type", APPLICATION_JSON)
+                    .body(body)?)
+            },
+            |transport| {
+                let client = client.clone().with_test_http_transport(transport);
+                match (phase, recover) {
+                    (PrivateSettlementPhaseV1::Prepare, false) => client
+                        .certify_private_settlement_prepare_v1(
+                            &endpoints,
+                            &barrier.manifest,
+                            payload_digest,
+                            &authority,
+                        ),
+                    (PrivateSettlementPhaseV1::Prepare, true) => client
+                        .recover_or_certify_private_settlement_prepare_v1(
+                            &endpoints,
+                            &barrier.manifest,
+                            payload_digest,
+                            &authority,
+                        ),
+                    (PrivateSettlementPhaseV1::Commit, false) => client
+                        .certify_private_settlement_commit_v1(
+                            &endpoints,
+                            payload_digest,
+                            &barrier,
+                            &authority,
+                        ),
+                    (PrivateSettlementPhaseV1::Commit, true) => client
+                        .recover_or_certify_private_settlement_commit_v1(
+                            &endpoints,
+                            payload_digest,
+                            &barrier,
+                            &authority,
+                        ),
+                }
+            },
+        );
+        let events = events.lock().expect("event log").clone();
+        let held = held.lock().expect("member custody").clone();
+        ScriptedPhaseRoundV1 {
+            result,
+            body,
+            authority,
+            events,
+            held,
+        }
+    }
+
+    // One leg collector's roster-alignment rule, with and without restart recovery.
+    fn assert_substituted_vote_is_excluded_and_never_counted_v1(phase: PrivateSettlementPhaseV1) {
+        use ScriptedMemberV1::{Aligned, SignedBy, Unavailable};
+        for recover in [false, true] {
+            // One endpoint answers with another member's genuine vote: it is excluded,
+            // never counted for its slot, and never handed the certificate.
+            for (members, bitmap, responders) in [
+                ([SignedBy(1), Aligned, Aligned, Aligned], 0b1110, [1, 2, 3]),
+                ([Aligned, Aligned, Aligned, SignedBy(0)], 0b0111, [0, 1, 2]),
+            ] {
+                let round = scripted_phase_round_v1(phase, members, recover);
+                let certificate = round.result.as_ref().unwrap_or_else(|error| {
+                    panic!("{phase:?}: one substituted endpoint vetoed the round: {error:#}")
+                });
+                validate_phase_certificate_v1(certificate, &round.body, 0, &round.authority)
+                    .expect("returned QC cryptographically validates");
+                if !recover {
+                    assert_eq!(certificate.signers_bitmap, bitmap);
+                }
+                assert_eq!(round.asked("vote"), BTreeSet::from([0, 1, 2, 3]));
+                assert_eq!(round.asked("handoff"), BTreeSet::from(responders));
+            }
+            // Fewer than three aligned votes fail closed before any handoff and name
+            // each substituted endpoint. A relayed vote never stands in for its signer.
+            for (members, substituted) in [
+                ([SignedBy(1), Aligned, Aligned, Unavailable], vec![0_usize]),
+                ([SignedBy(1), Unavailable, Aligned, Aligned], vec![0]),
+                ([SignedBy(1), SignedBy(0), Aligned, Aligned], vec![0, 1]),
+            ] {
+                let round = scripted_phase_round_v1(phase, members, recover);
+                let error = round
+                    .result
+                    .as_ref()
+                    .expect_err("two aligned votes are not a quorum");
+                let typed = error
+                    .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                    .expect("typed phase quorum error");
+                assert_eq!(typed.verified_votes(), 2);
+                assert_eq!(typed.substituted_roster_indices(), substituted.as_slice());
+                let text = format!("{error:#}");
+                for index in substituted {
+                    assert!(
+                        text.contains(&format!("roster[{index}]=substituted_endpoint_identity")),
+                        "{phase:?}: {text}"
+                    );
+                }
+                assert_eq!(round.count("handoff"), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_collector_excludes_a_substituted_vote_and_still_requires_three_aligned() {
+        assert_substituted_vote_is_excluded_and_never_counted_v1(PrivateSettlementPhaseV1::Prepare);
+    }
+
+    #[test]
+    fn commit_collector_excludes_a_substituted_vote_and_still_requires_three_aligned() {
+        assert_substituted_vote_is_excluded_and_never_counted_v1(PrivateSettlementPhaseV1::Commit);
+    }
+
+    // One leg collector's certificate-handoff threshold, with and without the reread.
+    fn assert_three_exact_handoffs_suffice_and_two_fail_closed_v1(phase: PrivateSettlementPhaseV1) {
+        use ScriptedMemberV1::{Aligned, HandoffFails, HandoffSubstituted, Unavailable};
+        for recover in [false, true] {
+            // Both Commit collectors read custody once before the votes; only the
+            // restart-safe variants reread the durable QC afterwards.
+            let reads = if recover || phase == PrivateSettlementPhaseV1::Commit {
+                4
+            } else {
+                0
+            };
+            let rereads = if recover { 4 } else { 0 };
+            // Four staged responders, one refused or substituted acknowledgement:
+            // three exact acknowledgements complete the handoff.
+            for failing in [HandoffFails, HandoffSubstituted] {
+                let round =
+                    scripted_phase_round_v1(phase, [Aligned, Aligned, failing, Aligned], recover);
+                let certificate = round.result.as_ref().unwrap_or_else(|error| {
+                    panic!("{phase:?}: one failed handoff vetoed the round: {error:#}")
+                });
+                validate_phase_certificate_v1(certificate, &round.body, 0, &round.authority)
+                    .expect("returned QC cryptographically validates");
+                assert_eq!(round.asked("handoff"), BTreeSet::from([0, 1, 2, 3]));
+                // The restart-safe variant still rereads the durable QC afterwards.
+                assert_eq!(round.count("recover"), reads + rereads);
+            }
+            // Two failed handoffs leave two durable copies: fail closed with the
+            // first failure in roster order.
+            let round = scripted_phase_round_v1(
+                phase,
+                [Aligned, HandoffFails, HandoffSubstituted, Aligned],
+                recover,
+            );
+            let error = round
+                .result
+                .as_ref()
+                .expect_err("two handoffs are not a quorum");
+            assert!(
+                format!("{error:#}").contains("scripted handoff unavailable"),
+                "{phase:?}: {error:#}"
+            );
+            assert_eq!(round.count("recover"), reads);
+            // Three voters: the fourth member is never asked and never counts, so a
+            // single failed handoff leaves only two acknowledgements.
+            let round = scripted_phase_round_v1(
+                phase,
+                [HandoffFails, Aligned, Aligned, Unavailable],
+                recover,
+            );
+            let error = round
+                .result
+                .as_ref()
+                .expect_err("two handoffs are not a quorum");
+            assert!(
+                format!("{error:#}").contains("scripted handoff unavailable"),
+                "{phase:?}: {error:#}"
+            );
+            assert_eq!(round.asked("handoff"), BTreeSet::from([0, 1, 2]));
+            assert_eq!(round.count("recover"), reads);
+        }
+    }
+
+    #[test]
+    fn prepare_handoff_needs_three_exact_acknowledgements_not_every_responder() {
+        assert_three_exact_handoffs_suffice_and_two_fail_closed_v1(
+            PrivateSettlementPhaseV1::Prepare,
+        );
+    }
+
+    #[test]
+    fn commit_handoff_needs_three_exact_acknowledgements_not_every_responder() {
+        assert_three_exact_handoffs_suffice_and_two_fail_closed_v1(
+            PrivateSettlementPhaseV1::Commit,
+        );
+    }
+
+    #[test]
+    fn phase_certificate_handoff_quorum_counts_only_exact_acknowledgements() {
+        let busy = PrivateSettlementAdmissionError::AccountBusy { retry_after: None };
+        // Three acknowledgements tolerate one unasked member or one refusal.
+        for fourth in [Ok(false), Err(eyre!("handoff refused")), Err(busy.into())] {
+            require_phase_certificate_handoff_quorum_v1(vec![Ok(true), Ok(true), fourth, Ok(true)])
+                .expect("three exact acknowledgements");
+        }
+        // An unasked member never counts as an acknowledgement.
+        let error = require_phase_certificate_handoff_quorum_v1(vec![
+            Ok(true),
+            Ok(false),
+            Ok(true),
+            Err(eyre!("handoff refused")),
+        ])
+        .expect_err("two acknowledgements are not a quorum");
+        assert_eq!(error.to_string(), "handoff refused");
+        // Below quorum a typed admission refusal is preferred, else the first failure.
+        let error = require_phase_certificate_handoff_quorum_v1(vec![
+            Err(eyre!("first refusal")),
+            Ok(true),
+            Err(busy.into()),
+            Ok(true),
+        ])
+        .expect_err("two acknowledgements are not a quorum");
+        assert_eq!(error.downcast_ref(), Some(&busy));
+        let error = require_phase_certificate_handoff_quorum_v1(vec![
+            Ok(true),
+            Err(eyre!("first refusal")),
+            Err(eyre!("second refusal")),
+            Ok(true),
+        ])
+        .expect_err("two acknowledgements are not a quorum");
+        assert_eq!(error.to_string(), "first refusal");
+        assert!(
+            require_phase_certificate_handoff_quorum_v1((0..4).map(|_| Ok(false)).collect())
+                .is_err()
+        );
+    }
+
+    // The three-versus-two handoff boundary against each member's own custody.
+    fn assert_handoff_boundary_with_member_custody_v1(phase: PrivateSettlementPhaseV1) {
+        use ScriptedMemberV1::{
+            AcknowledgesWithoutPersisting, Aligned, HandoffFails, HandoffRefusedByAdmission,
+            Unavailable,
+        };
+        let holders = |round: &ScriptedPhaseRoundV1| -> BTreeSet<usize> {
+            round
+                .held
+                .iter()
+                .enumerate()
+                .filter_map(|(index, held)| held.is_some().then_some(index))
+                .collect()
+        };
+        // Three exact acknowledgements: exactly those three members store the
+        // returned QC, and the restart-safe reread finds it in their custody.
+        for recover in [false, true] {
+            let round =
+                scripted_phase_round_v1(phase, [Aligned, Aligned, HandoffFails, Aligned], recover);
+            let certificate = round
+                .result
+                .as_ref()
+                .unwrap_or_else(|error| panic!("{phase:?}: {error:#}"));
+            assert_eq!(holders(&round), BTreeSet::from([0, 1, 3]));
+            assert!(round.held.iter().flatten().all(|held| held == certificate));
+        }
+        // Two acknowledgements fail closed although two members already store the
+        // QC. Member 1 does not vote, so that QC is signed by members 0, 2 and 3.
+        let sponsor = client_with_base_url(base_url());
+        let failed = scripted_phase_round_holding_v1(
+            &sponsor,
+            phase,
+            [Aligned, Unavailable, HandoffFails, Aligned],
+            true,
+            Default::default(),
+        );
+        failed
+            .result
+            .as_ref()
+            .expect_err("two acknowledgements are not a quorum");
+        assert_eq!(holders(&failed), BTreeSet::from([0, 3]));
+        let stored = failed.held[0].clone().expect("member 0 stores the QC");
+        assert_eq!(stored.signers_bitmap, 0b1101);
+        // A retry without recovery forms the lowest-three QC from all four votes:
+        // an equivalent QC with another signer set. Members 0 and 3 keep the QC
+        // they store and still acknowledge, so an acknowledgement does not show
+        // which encoding a member retains.
+        let regenerated = scripted_phase_round_holding_v1(
+            &sponsor,
+            phase,
+            [Aligned; 4],
+            false,
+            failed.held.clone(),
+        );
+        let fresh = regenerated
+            .result
+            .as_ref()
+            .unwrap_or_else(|error| panic!("{phase:?}: {error:#}"));
+        assert_eq!(fresh.signers_bitmap, 0b0111);
+        assert!(phase_certificates_are_quorum_equivalent_v1(fresh, &stored));
+        assert_ne!(fresh, &stored);
+        assert_eq!(
+            regenerated.held,
+            [
+                Some(stored.clone()),
+                Some(fresh.clone()),
+                Some(fresh.clone()),
+                Some(stored.clone()),
+            ]
+        );
+        // A restart that reaches every member recovers the stored QC and hands it
+        // to both members that missed it. All four votes would now select the
+        // other signer set, so returning the stored QC shows it was reused, not
+        // formed again.
+        let repaired = scripted_phase_round_holding_v1(
+            &sponsor,
+            phase,
+            [Aligned; 4],
+            true,
+            failed.held.clone(),
+        );
+        assert_eq!(
+            repaired
+                .result
+                .as_ref()
+                .unwrap_or_else(|error| panic!("{phase:?}: {error:#}")),
+            &stored
+        );
+        assert_eq!(holders(&repaired), BTreeSet::from([0, 1, 2, 3]));
+        assert!(repaired.held.iter().flatten().all(|held| held == &stored));
+        // An acknowledgement is not proof of storage: a member that acknowledges
+        // without persisting still counts, so three acknowledgements can leave two
+        // stored copies. The fresh collector returns the QC. The restart-safe
+        // reread finds it on those two, which completes Commit but not Prepare: a
+        // Commit vote needs the voter's own Prepare QC, so restart-safe Prepare
+        // completes only when three distinct members report holding it.
+        for recover in [false, true] {
+            let round = scripted_phase_round_v1(
+                phase,
+                [
+                    Aligned,
+                    AcknowledgesWithoutPersisting,
+                    Aligned,
+                    HandoffFails,
+                ],
+                recover,
+            );
+            if recover && phase == PrivateSettlementPhaseV1::Prepare {
+                let error = round
+                    .result
+                    .as_ref()
+                    .expect_err("two Prepare holders do not complete Prepare");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("recovered Prepare QC was not durable"),
+                    "{error:#}"
                 );
             } else {
-                assert_eq!(result.expect("exact original Commit QC"), expected);
+                round
+                    .result
+                    .as_ref()
+                    .unwrap_or_else(|error| panic!("{phase:?}: {error:#}"));
             }
+            assert_eq!(holders(&round), BTreeSet::from([0, 2]));
+        }
+        // Torii refusing one handoff with typed admission cannot veto three exact
+        // acknowledgements; below three the typed refusal is returned.
+        let round = scripted_phase_round_v1(
+            phase,
+            [Aligned, Aligned, HandoffRefusedByAdmission, Aligned],
+            false,
+        );
+        round
+            .result
+            .as_ref()
+            .unwrap_or_else(|error| panic!("{phase:?}: {error:#}"));
+        assert_eq!(holders(&round), BTreeSet::from([0, 1, 3]));
+        let round = scripted_phase_round_v1(
+            phase,
+            [Aligned, HandoffFails, HandoffRefusedByAdmission, Aligned],
+            false,
+        );
+        let error = round
+            .result
+            .as_ref()
+            .expect_err("two acknowledgements are not a quorum");
+        assert_eq!(
+            error.downcast_ref(),
+            Some(&PrivateSettlementAdmissionError::AccountBusy { retry_after: None }),
+            "{phase:?}: {error:#}"
+        );
+    }
+
+    #[test]
+    fn prepare_handoff_boundary_holds_against_member_custody_and_typed_admission() {
+        assert_handoff_boundary_with_member_custody_v1(PrivateSettlementPhaseV1::Prepare);
+    }
+
+    #[test]
+    fn commit_handoff_boundary_holds_against_member_custody_and_typed_admission() {
+        assert_handoff_boundary_with_member_custody_v1(PrivateSettlementPhaseV1::Commit);
+    }
+
+    // A staged member that missed its Prepare QC handoff is repaired from the registered
+    // barrier by the fresh (`recover == false`) and the restart-safe leg collector alike.
+    fn assert_commit_repairs_a_missed_prepare_handoff_v1(recover: bool) {
+        use ScriptedMemberV1::{Aligned, MissedPrepare, MissedPrepareRepairFails, Unavailable};
+        let commit = PrivateSettlementPhaseV1::Commit;
+        let holders = |round: &ScriptedPhaseRoundV1| -> BTreeSet<usize> {
+            round
+                .held
+                .iter()
+                .enumerate()
+                .filter_map(|(index, held)| held.is_some().then_some(index))
+                .collect()
+        };
+        // Member 3 staged its leg but missed the Prepare QC handoff, and member 0,
+        // which holds the Prepare QC, withholds its Commit vote. Only the repair
+        // from the registered barrier leaves three members able to vote.
+        let round = scripted_phase_round_v1(
+            commit,
+            [Unavailable, Aligned, Aligned, MissedPrepare],
+            recover,
+        );
+        let certificate = round.result.as_ref().unwrap_or_else(|error| {
+            panic!("Commit (recover: {recover}) must repair member 3's Prepare custody: {error:#}")
+        });
+        validate_phase_certificate_v1(certificate, &round.body, 0, &round.authority)
+            .expect("returned QC cryptographically validates");
+        assert_eq!(certificate.signers_bitmap, 0b1110);
+        assert_eq!(round.asked("prepare-repair"), BTreeSet::from([3]));
+        assert_eq!(holders(&round), BTreeSet::from([1, 2, 3]));
+        // The repair targets come from one custody read of the whole committee.
+        assert_eq!(round.asked("recover"), BTreeSet::from([0, 1, 2, 3]));
+        // The repair is best effort: a failed repair cannot veto three other voters,
+        assert_eq!(
+            scripted_phase_round_v1(
+                commit,
+                [Aligned, Aligned, Aligned, MissedPrepareRepairFails],
+                recover
+            )
+            .result
+            .as_ref()
+            .unwrap_or_else(|error| panic!(
+                "a failed repair vetoed Commit (recover: {recover}): {error:#}"
+            ))
+            .signers_bitmap,
+            0b0111
+        );
+        // and with a withheld vote it leaves two voters: the typed quorum error.
+        let round = scripted_phase_round_v1(
+            commit,
+            [Unavailable, Aligned, Aligned, MissedPrepareRepairFails],
+            recover,
+        );
+        let error = round
+            .result
+            .as_ref()
+            .expect_err("two Commit voters are not a quorum");
+        assert!(
+            error
+                .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                .is_some_and(|error| error.verified_votes() == 2),
+            "{error:#}"
+        );
+        assert_eq!(round.asked("prepare-repair"), BTreeSet::from([3]));
+        assert!(holders(&round).is_empty());
+    }
+
+    #[test]
+    fn commit_repairs_a_missed_prepare_handoff_before_collecting_votes() {
+        assert_commit_repairs_a_missed_prepare_handoff_v1(true);
+    }
+
+    #[test]
+    fn fresh_commit_repairs_a_missed_prepare_handoff_before_collecting_votes() {
+        assert_commit_repairs_a_missed_prepare_handoff_v1(false);
+    }
+
+    #[test]
+    fn recovery_returns_a_qc_three_members_hold_without_new_votes() {
+        use ScriptedMemberV1::Aligned;
+        for phase in [
+            PrivateSettlementPhaseV1::Prepare,
+            PrivateSettlementPhaseV1::Commit,
+        ] {
+            let sponsor = client_with_base_url(base_url());
+            let formed = scripted_phase_round_holding_v1(
+                &sponsor,
+                phase,
+                [Aligned; 4],
+                false,
+                Default::default(),
+            );
+            let stored = formed
+                .result
+                .as_ref()
+                .unwrap_or_else(|error| panic!("{phase:?}: {error:#}"))
+                .clone();
+            // Members 0, 1 and 2 hold the QC; member 3 does not.
+            let mut held = formed.held.clone();
+            held[3] = None;
+            assert_eq!(held.iter().flatten().count(), 3);
+            let resumed =
+                scripted_phase_round_holding_v1(&sponsor, phase, [Aligned; 4], true, held.clone());
+            assert_eq!(
+                resumed
+                    .result
+                    .as_ref()
+                    .unwrap_or_else(|error| panic!("{phase:?}: {error:#}")),
+                &stored
+            );
+            // One read of the committee and nothing else: past the leg's own window the
+            // members would refuse a vote or an ordinary handoff.
+            assert_eq!(resumed.count("recover"), 4, "{phase:?}");
+            assert_eq!(resumed.events.len(), 4, "{phase:?}: {:?}", resumed.events);
+            assert_eq!(resumed.held, held, "{phase:?}");
         }
     }
 
@@ -4014,24 +5550,24 @@ mod tests {
             network_id: client.network_id,
             bundle_id: material.manifest.bundle_id,
             leg_ordinal: 0,
-            dataspace_id: material.statement.route.dataspace_id,
+            route: material.statement.route,
             auditor_id: AccountId::new(auditor.public_key().clone()),
             audit_policy_digest: material.audit_policy.policy_digest,
             audit_key_epoch: material.audit_policy.body.key_epoch,
+            statement_digest: material.delta.statement_digest,
             proof_digest: Hash::new(b"structural audit fanout proof"),
             capsule_digest: material.statement.audit_capsule_digest,
             delta_digest: material.manifest.legs[0].delta_digest,
             old_root: material.delta.old_root,
             new_root: material.delta.new_root,
+            authority_digest: material.availability_body.authority_digest,
+            authority_context_height: material.manifest.authority_context_height,
             expiry_height: material.manifest.expiry_height,
         };
         let approval = PrivateSettlementAuditApprovalRequestV1 {
             audit_policy: material.audit_policy.clone(),
-            approval: PrivateSettlementAuditApprovalV1 {
-                signature: iroha_crypto::SignatureOf::try_new(auditor.private_key(), &body)
-                    .expect("signed fixture approval"),
-                body,
-            },
+            approval: PrivateSettlementAuditApprovalV1::sign(body, auditor.private_key())
+                .expect("signed fixture approval"),
         };
         let capsule = PrivateSettlementAuditorCapsuleRequestV1 {
             audit_policy: material.audit_policy.clone(),
@@ -4249,6 +5785,357 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(attempts, 0, "invalid endpoint rosters fail before I/O");
+    }
+
+    // Committee lists every fresh request must refuse before sending anything: one
+    // URL repeated in two slots, and a base that request paths cannot extend.
+    fn invalid_committee_endpoint_lists_v1() -> [(&'static str, Vec<Url>); 2] {
+        let mut repeated = committee_endpoint_fixture_v1();
+        repeated[3] = repeated[2].clone();
+        let mut malformed = committee_endpoint_fixture_v1();
+        malformed[3] =
+            Url::parse("http://127.0.0.1:24003/committee").expect("URL without a trailing slash");
+        [("repeated", repeated), ("malformed", malformed)]
+    }
+
+    // Run one call against a recording transport: the requests it sent, and its
+    // error, its success or its panic.
+    fn requests_sent_by_v1(
+        client: &Client,
+        call: impl FnOnce(&Client) -> Result<()>,
+    ) -> (usize, String) {
+        let empty = Response::builder()
+            .status(StatusCode::OK)
+            .body(Vec::new())
+            .expect("empty response");
+        requests_answered_by_v1(client, empty, call)
+    }
+
+    // As `requests_sent_by_v1`, with every request answered by `response`.
+    fn requests_answered_by_v1(
+        client: &Client,
+        response: Response<Vec<u8>>,
+        call: impl FnOnce(&Client) -> Result<()>,
+    ) -> (usize, String) {
+        let requests: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+        let outcome = with_mock_http(respond_with(&requests, response), |transport| {
+            let client = client.clone().with_test_http_transport(transport);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(&client)))
+        });
+        let outcome = match outcome {
+            Err(_) => "panicked".to_owned(),
+            Ok(Ok(())) => "succeeded".to_owned(),
+            Ok(Err(error)) => format!("{error:#}"),
+        };
+        (requests.lock().expect("request log").len(), outcome)
+    }
+
+    #[test]
+    fn fresh_collectors_refuse_an_invalid_endpoint_list_before_any_request() {
+        let client = client_with_base_url(base_url());
+        let (material, _) = availability_material_fixture_v1(&client.network_id, &client.account);
+        let (barrier, _) = finalization_fixture_v1(&client);
+        let leg = &barrier.manifest.legs[0];
+        let (authority, _) = finalization_authority_v1(leg.route, 0);
+        let mut outcomes = Vec::new();
+        for (list, endpoints) in invalid_committee_endpoint_lists_v1() {
+            outcomes.push((
+                list,
+                "availability",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .certify_private_settlement_leg_availability_v1(&endpoints, &material)
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                list,
+                "Prepare",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .certify_private_settlement_prepare_v1(
+                            &endpoints,
+                            &barrier.manifest,
+                            leg.payload_digest,
+                            &authority,
+                        )
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                list,
+                "recover or Prepare",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .recover_or_certify_private_settlement_prepare_v1(
+                            &endpoints,
+                            &barrier.manifest,
+                            leg.payload_digest,
+                            &authority,
+                        )
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                list,
+                "Commit",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .certify_private_settlement_commit_v1(
+                            &endpoints,
+                            leg.payload_digest,
+                            &barrier,
+                            &authority,
+                        )
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                list,
+                "recover or Commit",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .recover_or_certify_private_settlement_commit_v1(
+                            &endpoints,
+                            leg.payload_digest,
+                            &barrier,
+                            &authority,
+                        )
+                        .map(drop)
+                }),
+            ));
+        }
+        assert!(
+            outcomes.iter().all(|(_, _, (requests, outcome))| {
+                *requests == 0 && outcome.starts_with("private-settlement committee endpoint")
+            }),
+            "{outcomes:#?}"
+        );
+    }
+
+    #[test]
+    fn certificate_recovery_reads_refuse_an_invalid_endpoint_list_before_any_request() {
+        let client = client_with_base_url(base_url());
+        let (barrier, _) = finalization_fixture_v1(&client);
+        let leg = &barrier.manifest.legs[0];
+        let (authority, _) = finalization_authority_v1(leg.route, 0);
+        // Every member asked answers validly and stores nothing yet, so three
+        // valid bases alone would complete an empty recovery.
+        let stores_nothing = Response::builder()
+            .status(StatusCode::OK)
+            .header(http::header::CONTENT_TYPE, APPLICATION_JSON)
+            .body(
+                norito::json::to_vec(&PrivateSettlementPhaseCertificatesResponseV1 {
+                    bundle_id: barrier.manifest.bundle_id,
+                    payload_digest: leg.payload_digest,
+                    leg_ordinal: 0,
+                    lifecycle: PrivateSettlementLifecycleDtoV1::Audited,
+                    prepare_certificate: None,
+                    commit_certificate: None,
+                })
+                .expect("encode recovery response"),
+            )
+            .expect("recovery response");
+        let read = |endpoints: &[Url], phase: PrivateSettlementPhaseV1| {
+            requests_answered_by_v1(&client, stores_nothing.clone(), |client| match phase {
+                PrivateSettlementPhaseV1::Prepare => client
+                    .recover_private_settlement_prepare_certificate_v1(
+                        endpoints,
+                        &barrier.manifest,
+                        leg.payload_digest,
+                        &authority,
+                    )
+                    .map(drop),
+                PrivateSettlementPhaseV1::Commit => client
+                    .recover_private_settlement_commit_certificate_v1(
+                        endpoints,
+                        leg.payload_digest,
+                        &barrier,
+                        &authority,
+                    )
+                    .map(drop),
+            })
+        };
+        let phases = [
+            PrivateSettlementPhaseV1::Prepare,
+            PrivateSettlementPhaseV1::Commit,
+        ];
+        // The configured list reaches all four members and recovers nothing.
+        for phase in phases {
+            assert_eq!(
+                read(committee_endpoint_fixture_v1().as_slice(), phase),
+                (4, "succeeded".to_owned()),
+                "{phase:?}"
+            );
+        }
+        // Three valid bases and an invalid fourth: no member is asked.
+        let mut unsupported = committee_endpoint_fixture_v1();
+        unsupported[3] =
+            Url::parse("ftp://127.0.0.1:24003/").expect("URL with an unsupported scheme");
+        let mut outcomes = Vec::new();
+        for (list, endpoints) in invalid_committee_endpoint_lists_v1()
+            .into_iter()
+            .chain([("unsupported", unsupported)])
+        {
+            for phase in phases {
+                outcomes.push((list, phase, read(endpoints.as_slice(), phase)));
+            }
+        }
+        assert!(
+            outcomes.iter().all(|(_, _, (requests, outcome))| {
+                *requests == 0 && outcome.starts_with("private-settlement committee endpoint")
+            }),
+            "{outcomes:#?}"
+        );
+    }
+
+    #[test]
+    fn bundle_entry_points_check_every_leg_endpoint_list_before_any_request() {
+        let client = client_with_base_url(base_url());
+        let (barrier, _) = finalization_fixture_v1(&client);
+        let authorities = barrier
+            .manifest
+            .legs
+            .iter()
+            .map(|leg| finalization_authority_v1(leg.route, leg.ordinal).0)
+            .collect::<Vec<_>>();
+        let mut outcomes = Vec::new();
+        for (list, invalid) in invalid_committee_endpoint_lists_v1() {
+            // The first leg's list is valid; only the later leg's list is not.
+            let matrix = vec![committee_endpoint_fixture_v1(), invalid];
+            assert_eq!(matrix.len(), barrier.manifest.legs.len());
+            outcomes.push((
+                list,
+                "Prepare bundle",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .prepare_private_settlement_bundle_v1(
+                            &matrix,
+                            &barrier.manifest,
+                            &authorities,
+                            &barrier.deltas,
+                        )
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                list,
+                "recover or Prepare bundle",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .recover_or_prepare_private_settlement_bundle_v1(
+                            &matrix,
+                            &barrier.manifest,
+                            &authorities,
+                            &barrier.deltas,
+                        )
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                list,
+                "Commit bundle",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .commit_private_settlement_bundle_v1(&matrix, &barrier)
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                list,
+                "recover or Commit bundle",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .recover_or_commit_private_settlement_bundle_v1(&matrix, &barrier)
+                        .map(drop)
+                }),
+            ));
+        }
+        assert!(
+            outcomes.iter().all(|(_, _, (requests, outcome))| {
+                *requests == 0 && outcome.starts_with("private-settlement committee endpoint")
+            }),
+            "{outcomes:#?}"
+        );
+    }
+
+    #[test]
+    fn single_endpoint_requests_refuse_an_invalid_base_without_panicking() {
+        let client = client_with_base_url(base_url());
+        let (material, _) = availability_material_fixture_v1(&client.network_id, &client.account);
+        let (barrier, _) = finalization_fixture_v1(&client);
+        let leg = &barrier.manifest.legs[0];
+        let (authority, _) = finalization_authority_v1(leg.route, 0);
+        let mut outcomes = Vec::new();
+        for endpoint in [
+            Url::parse("http://127.0.0.1:24000/committee").expect("no trailing slash"),
+            Url::parse("http://127.0.0.1:24000/?replica=0").expect("with a query"),
+        ] {
+            outcomes.push((
+                "availability share",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .request_private_settlement_availability_share_v1(&endpoint, &material)
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                "Prepare vote",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .request_private_settlement_prepare_vote_v1(
+                            &endpoint,
+                            &barrier.manifest,
+                            leg.payload_digest,
+                            &authority,
+                        )
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                "certificate handoff",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .persist_private_settlement_phase_certificate_v1(
+                            &endpoint,
+                            &barrier.manifest,
+                            leg.payload_digest,
+                            &barrier.prepare_certificates[0],
+                        )
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                "Commit vote",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .request_private_settlement_commit_vote_v1(
+                            &endpoint,
+                            leg.payload_digest,
+                            &barrier,
+                            &authority,
+                        )
+                        .map(drop)
+                }),
+            ));
+            outcomes.push((
+                "certificate read",
+                requests_sent_by_v1(&client, |client| {
+                    client
+                        .private_settlement_phase_certificates_from_v1(
+                            &endpoint,
+                            leg.payload_digest,
+                        )
+                        .map(drop)
+                }),
+            ));
+        }
+        assert!(
+            outcomes.iter().all(|(_, (requests, outcome))| {
+                *requests == 0 && outcome == "private-settlement committee endpoint is invalid"
+            }),
+            "{outcomes:#?}"
+        );
     }
 
     #[test]
@@ -4565,7 +6452,7 @@ mod tests {
             .collect()
     }
 
-    fn finalization_fixture_v1(
+    pub(super) fn finalization_fixture_v1(
         client: &Client,
     ) -> (
         PrivateSettlementPrepareBarrierV1,
@@ -4674,6 +6561,175 @@ mod tests {
             .header(http::header::CONTENT_TYPE, APPLICATION_JSON)
             .body(norito::json::to_vec(response).expect("encode recovery fixture"))
             .expect("response build")
+    }
+
+    #[test]
+    fn a_carried_certificate_is_reused_only_for_its_exact_leg_statement() {
+        let client = client_with_base_url(base_url());
+        let (barrier, commits) = finalization_fixture_v1(&client);
+        let manifest = &barrier.manifest;
+        assert!(manifest.legs.len() >= 2);
+        let leg = &manifest.legs[0];
+        let authority = barrier
+            .authority_catalog
+            .authority_for_leg(manifest, 0)
+            .expect("fixture authority");
+        let (other, _) = finalization_authority_v1(leg.route, 1);
+        let (prepare, commit) = (
+            PrivateSettlementPhaseV1::Prepare,
+            PrivateSettlementPhaseV1::Commit,
+        );
+        let reserved = private_settlement_reserved_prepared_digest_v1();
+        let barrier_digest = barrier.prepared_bundle_digest;
+        revalidate_carried_certificate_v1(
+            manifest,
+            leg.payload_digest,
+            &authority,
+            prepare,
+            reserved,
+            &barrier.prepare_certificates[0],
+        )
+        .expect("the leg's Prepare QC");
+        revalidate_carried_certificate_v1(
+            manifest,
+            leg.payload_digest,
+            &authority,
+            commit,
+            barrier_digest,
+            &commits[0],
+        )
+        .expect("the leg's Commit QC");
+        // Another barrier, leg, roster or phase refuses the same Commit QC.
+        for (payload, roster, phase, digest) in [
+            (
+                leg.payload_digest,
+                &authority,
+                commit,
+                Hash::new(b"another barrier"),
+            ),
+            (
+                manifest.legs[1].payload_digest,
+                &authority,
+                commit,
+                barrier_digest,
+            ),
+            (leg.payload_digest, &other, commit, barrier_digest),
+            (leg.payload_digest, &authority, prepare, reserved),
+        ] {
+            assert!(
+                revalidate_carried_certificate_v1(
+                    manifest,
+                    payload,
+                    roster,
+                    phase,
+                    digest,
+                    &commits[0]
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn commit_calls_refuse_a_roster_the_barrier_does_not_assign_before_any_request() {
+        let client = client_with_base_url(base_url());
+        let (barrier, _) = finalization_fixture_v1(&client);
+        let endpoints = committee_endpoint_fixture_v1();
+        let leg = &barrier.manifest.legs[0];
+        // Another committee's internally valid roster, bound to leg 0's route: a stale or
+        // contradictory configuration. The barrier's catalog assigns leg 0 a different one.
+        let (other, _) = finalization_authority_v1(leg.route, 1);
+        assert_ne!(
+            other,
+            barrier
+                .authority_catalog
+                .authority_for_leg(&barrier.manifest, 0)
+                .expect("fixture authority")
+        );
+        expected_phase_body_v1(
+            &barrier.manifest,
+            0,
+            &other,
+            PrivateSettlementPhaseV1::Commit,
+            barrier.prepared_bundle_digest,
+        )
+        .expect("the roster's shape and route alone pass the phase-body check");
+        // Every member would answer that it misses the Prepare QC, the reply that selects
+        // it for the registered certificate's repair.
+        let response = PrivateSettlementPhaseCertificatesResponseV1 {
+            bundle_id: barrier.manifest.bundle_id,
+            payload_digest: leg.payload_digest,
+            leg_ordinal: 0,
+            lifecycle: PrivateSettlementLifecycleDtoV1::Audited,
+            prepare_certificate: None,
+            commit_certificate: None,
+        };
+        for call in [
+            "certify_private_settlement_commit_v1",
+            "recover_or_certify_private_settlement_commit_v1",
+            "recover_private_settlement_commit_certificate_v1",
+            "request_private_settlement_commit_vote_v1",
+        ] {
+            let snapshots: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+            let result = with_mock_http(
+                respond_with(&snapshots, phase_recovery_response_fixture_v1(&response)),
+                |transport| {
+                    let client = client.clone().with_test_http_transport(transport);
+                    match call {
+                        "certify_private_settlement_commit_v1" => client
+                            .certify_private_settlement_commit_v1(
+                                &endpoints,
+                                leg.payload_digest,
+                                &barrier,
+                                &other,
+                            )
+                            .map(drop),
+                        "recover_or_certify_private_settlement_commit_v1" => client
+                            .recover_or_certify_private_settlement_commit_v1(
+                                &endpoints,
+                                leg.payload_digest,
+                                &barrier,
+                                &other,
+                            )
+                            .map(drop),
+                        "recover_private_settlement_commit_certificate_v1" => client
+                            .recover_private_settlement_commit_certificate_v1(
+                                &endpoints,
+                                leg.payload_digest,
+                                &barrier,
+                                &other,
+                            )
+                            .map(drop),
+                        _ => client
+                            .request_private_settlement_commit_vote_v1(
+                                &endpoints[0],
+                                leg.payload_digest,
+                                &barrier,
+                                &other,
+                            )
+                            .map(drop),
+                    }
+                },
+            );
+            let sent = snapshots
+                .lock()
+                .expect("snapshots")
+                .iter()
+                .map(|request| request.url.path().to_owned())
+                .collect::<Vec<_>>();
+            assert!(
+                sent.is_empty(),
+                "{call} sent {} requests for a roster the barrier does not assign: {sent:?}; \
+                 result: {result:?}",
+                sent.len()
+            );
+            let error = result.expect_err("a contradictory roster is refused");
+            assert_eq!(
+                error.downcast_ref::<PrivateSettlementCommitAuthorityError>(),
+                Some(&PrivateSettlementCommitAuthorityError { leg_ordinal: 0 }),
+                "{call}: {error:#}"
+            );
+        }
     }
 
     #[test]
@@ -4815,15 +6871,113 @@ mod tests {
         assert!(aggregate_phase_votes_v1(&body, 0, &authority, &malformed).is_err());
 
         let all_four = phase_votes_v1(&authority, &keys, &body, &[0, 1, 2, 3]);
-        let selected = canonical_phase_vote_quorum_v1(&all_four)
+        let selected = canonical_phase_vote_quorum_v1(&all_four, &[], &[])
             .expect("four-endpoint fanout deterministically selects a quorum");
         assert_eq!(selected.len(), 3);
         assert_eq!(selected[0].signer, authority.validators[0]);
         assert_eq!(selected[1].signer, authority.validators[1]);
         assert_eq!(selected[2].signer, authority.validators[2]);
         assert!(
-            canonical_phase_vote_quorum_v1(&phase_votes_v1(&authority, &keys, &body, &[0, 1],))
-                .is_err()
+            canonical_phase_vote_quorum_v1(
+                &phase_votes_v1(&authority, &keys, &body, &[0, 1],),
+                &[],
+                &[]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn phase_quorum_unavailable_is_a_typed_error_with_a_stable_display() {
+        let (authority, keys, body) = phase_fixture_v1();
+        let error = canonical_phase_vote_quorum_v1(
+            &phase_votes_v1(&authority, &keys, &body, &[0, 1]),
+            &[],
+            &[],
+        )
+        .expect_err("two votes are not a quorum");
+        assert_eq!(
+            error.to_string(),
+            "private-settlement phase quorum is unavailable"
+        );
+        assert!(
+            error.downcast_ref::<&'static str>().is_none()
+                && error.downcast_ref::<String>().is_none(),
+            "callers must not have to match the display text"
+        );
+        let typed = error
+            .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+            .expect("typed phase quorum error");
+        assert_eq!(typed.verified_votes(), 2);
+        assert!(typed.substituted_roster_indices().is_empty());
+        assert!(format!("{error:#}").contains("verified_votes=2, required_quorum=3"));
+        // The match an integration harness can use on the prepared operation's cause.
+        let wrapped: std::result::Result<(), _> = Err(PrivateSettlementError::Protocol(error));
+        assert!(matches!(
+            &wrapped,
+            Err(PrivateSettlementError::Protocol(cause))
+                if cause.downcast_ref::<PrivateSettlementPhaseQuorumError>().is_some()
+                    && cause.to_string() == "private-settlement phase quorum is unavailable"
+        ));
+    }
+
+    #[test]
+    fn commit_phase_rejections_are_named_and_never_counted_as_votes() {
+        let (authority, keys, body) = phase_fixture_v1();
+        let votes = phase_votes_v1(&authority, &keys, &body, &[0, 1]);
+        let error = canonical_phase_vote_quorum_v1(&votes, &[], &[2, 3])
+            .expect_err("two votes and two refusals are not a quorum");
+        let typed = error
+            .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+            .expect("typed phase quorum error");
+        assert_eq!(typed.verified_votes(), 2);
+        assert_eq!(typed.phase_rejected_roster_indices(), &[2, 3]);
+        assert!(typed.refusals_could_complete_quorum());
+        assert!(format!("{error:#}").contains(
+            "verified_votes=2, required_quorum=3; roster[2]=phase_rejected; roster[3]=phase_rejected"
+        ));
+        assert_eq!(
+            error.to_string(),
+            "private-settlement phase quorum is unavailable"
+        );
+        // One vote and one refusal could not complete a quorum of three, nor could votes alone.
+        for (voted, refused) in [(1, &[3][..]), (2, &[][..]), (0, &[1, 2][..])] {
+            let short = canonical_phase_vote_quorum_v1(&votes[..voted], &[], refused)
+                .expect_err("not a quorum");
+            assert!(
+                !short
+                    .downcast_ref::<PrivateSettlementPhaseQuorumError>()
+                    .unwrap()
+                    .refusals_could_complete_quorum(),
+                "{voted} votes, refusals {refused:?}"
+            );
+        }
+        // Only status 400 with the recognized public code is the uniform phase rejection.
+        let reply = |status: u16, code: &str| {
+            Response::builder()
+                .status(status)
+                .header("Content-Type", APPLICATION_JSON)
+                .body(norito::json::to_vec(&ErrorEnvelope::new(code, "redacted")).unwrap())
+                .unwrap()
+        };
+        assert!(private_settlement_phase_rejected_v1(&reply(
+            400,
+            "private_settlement_phase_rejected"
+        )));
+        for (status, code) in [
+            (404, "private_settlement_phase_rejected"),
+            (400, "private_settlement_invalid_request"),
+            (404, "private_settlement_unavailable"),
+            (503, "private_settlement_overloaded"),
+        ] {
+            assert!(
+                !private_settlement_phase_rejected_v1(&reply(status, code)),
+                "{status} {code}"
+            );
+        }
+        assert_eq!(
+            PrivateSettlementCommitVoteRejectedV1.to_string(),
+            "private-settlement Commit vote failed: private_settlement_phase_rejected"
         );
     }
 
@@ -4968,6 +7122,53 @@ mod tests {
     }
 
     #[test]
+    fn prepare_registration_builder_refuses_one_byte_below_the_continuation_reservation() {
+        let client = client_with_base_url(base_url());
+        let (barrier, _) = finalization_fixture_v1(&client);
+        let unbounded = client
+            .build_private_settlement_prepare_registration_request_v1(
+                &barrier,
+                u64::try_from(PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1)
+                    .expect("hard carrier ceiling fits u64"),
+            )
+            .expect("complete Prepare barrier builds a registration request");
+        let reserved = iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
+            &unbounded.transaction,
+            &barrier,
+        )
+        .expect("admission sizes the original continuation");
+        let frame = SignedTransaction::canonical_frame_len_from_wire_len_v1(
+            unbounded
+                .transaction
+                .encode_wire_v1()
+                .expect("registration encodes")
+                .len(),
+        )
+        .expect("registration frame length fits");
+        // Admission requires both the canonical frame and the reservation to fit;
+        // the reservation is the larger of the two.
+        assert!(u64::try_from(frame).expect("frame length fits u64") < reserved);
+
+        let exact = client
+            .build_private_settlement_prepare_registration_request_v1(&barrier, reserved)
+            .expect("admission accepts a Register at its exact reservation");
+        assert_eq!(
+            iroha_data_model::nexus::private_settlement_required_continuation_bytes_v1(
+                &exact.transaction,
+                &barrier,
+            )
+            .expect("admission sizes the original continuation"),
+            reserved
+        );
+        assert!(
+            client
+                .build_private_settlement_prepare_registration_request_v1(&barrier, reserved - 1)
+                .is_err(),
+            "admission refuses a Register one byte below its reservation"
+        );
+    }
+
+    #[test]
     fn abort_builder_constructs_one_exact_fee_bound_carrier() {
         let client = client_with_base_url(base_url());
         let (barrier, _) = finalization_fixture_v1(&client);
@@ -5010,7 +7211,7 @@ mod tests {
     }
 
     #[test]
-    fn abort_builder_rejects_invalid_manifest_sponsor_and_wire_bounds() {
+    fn abort_builder_rejects_invalid_manifest_sponsor_and_frame_bounds() {
         let client = client_with_base_url(base_url());
         let (barrier, _) = finalization_fixture_v1(&client);
         let reason = PrivateSettlementAbortReasonV1::SidecarUnavailable;
@@ -5031,27 +7232,29 @@ mod tests {
         let request = client
             .build_private_settlement_abort_request_v1(&barrier.manifest, reason, hard_max)
             .expect("hard ceiling admits fixture");
-        let exact_signed_bytes = u64::try_from(
+        // Admission measures the canonical signed frame, not the bare wire.
+        let exact_signed_frame = SignedTransaction::canonical_frame_len_from_wire_len_v1(
             request
                 .transaction
                 .encode_wire_v1()
                 .expect("fixture signed abort transaction encodes")
                 .len(),
         )
-        .expect("fixture signed abort length fits u64");
+        .and_then(|frame| u64::try_from(frame).ok())
+        .expect("fixture signed abort frame length fits u64");
         client
             .build_private_settlement_abort_request_v1(
                 &barrier.manifest,
                 reason,
-                exact_signed_bytes,
+                exact_signed_frame,
             )
-            .expect("an exact signed-wire bound is inclusive");
+            .expect("an exact signed-frame bound is inclusive");
         assert!(
             client
                 .build_private_settlement_abort_request_v1(
                     &barrier.manifest,
                     reason,
-                    exact_signed_bytes - 1,
+                    exact_signed_frame - 1,
                 )
                 .is_err()
         );
@@ -5078,6 +7281,57 @@ mod tests {
                 .build_private_settlement_abort_request_v1(&substituted_sponsor, reason, hard_max,)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn cleanup_builders_hold_the_signed_frame_to_the_cleanup_frame_within_the_allowance() {
+        let client = client_with_base_url(base_url());
+        let (barrier, commits) = finalization_fixture_v1(&client);
+        let cleanup =
+            iroha_data_model::privacy::PRIVATE_SETTLEMENT_MAX_CLEANUP_TRANSACTION_BYTES_V1;
+        let abort = |allowance| {
+            client.build_private_settlement_abort_request_v1(
+                &barrier.manifest,
+                PrivateSettlementAbortReasonV1::Expired,
+                allowance,
+            )
+        };
+        let finalize = |allowance| {
+            client.build_private_settlement_finalization_request_v1(&barrier, &commits, allowance)
+        };
+        let builders: [(
+            &str,
+            &dyn Fn(u64) -> Result<PrivateSettlementBundleSubmitRequestV1>,
+        ); 2] = [("abort", &abort), ("finalize", &finalize)];
+        for (name, build) in builders {
+            let request = build(cleanup).expect("the full cleanup allowance builds the fixture");
+            let wire = request
+                .transaction
+                .encode_wire_v1()
+                .expect("the fixture cleanup encodes")
+                .len();
+            assert!(
+                carrier_within_admission_limit_v1(&request.transaction, wire, cleanup),
+                "{name}: admission's fixed cleanup frame accepts the fixture cleanup"
+            );
+            let frame = SignedTransaction::canonical_frame_len_from_wire_len_v1(wire)
+                .and_then(|frame| u64::try_from(frame).ok())
+                .expect("the fixture frame length fits u64");
+            let wire = u64::try_from(wire).expect("the fixture wire length fits u64");
+            // Admission measures the canonical frame, which is larger than the bare wire.
+            assert!(frame > wire, "{name}: the canonical frame exceeds the wire");
+            build(frame).unwrap_or_else(|error| {
+                panic!("{name}: an allowance of exactly the canonical frame is inclusive: {error}")
+            });
+            assert!(
+                build(frame - 1).is_err(),
+                "{name}: an allowance one byte below the canonical frame is refused"
+            );
+            assert!(
+                build(wire).is_err(),
+                "{name}: an allowance of the bare wire length is below the frame and is refused"
+            );
+        }
     }
 
     #[test]
@@ -5235,7 +7489,7 @@ mod tests {
     }
 
     #[test]
-    fn finalization_builder_enforces_governed_and_exact_signed_wire_bounds() {
+    fn finalization_builder_enforces_allowance_and_exact_signed_frame_bounds() {
         let client = client_with_base_url(base_url());
         let (barrier, commits) = finalization_fixture_v1(&client);
         let hard_max = u64::try_from(PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1)
@@ -5254,27 +7508,29 @@ mod tests {
         let first = client
             .build_private_settlement_finalization_request_v1(&barrier, &commits, hard_max)
             .expect("hard ceiling admits fixture");
-        let exact_signed_bytes = u64::try_from(
+        // Admission measures the canonical signed frame, not the bare wire.
+        let exact_signed_frame = SignedTransaction::canonical_frame_len_from_wire_len_v1(
             first
                 .transaction
                 .encode_wire_v1()
                 .expect("fixture signed transaction encodes")
                 .len(),
         )
-        .expect("fixture signed length fits u64");
+        .and_then(|frame| u64::try_from(frame).ok())
+        .expect("fixture signed frame length fits u64");
         client
             .build_private_settlement_finalization_request_v1(
                 &barrier,
                 &commits,
-                exact_signed_bytes,
+                exact_signed_frame,
             )
-            .expect("an exact signed-wire bound is inclusive");
+            .expect("an exact signed-frame bound is inclusive");
         assert!(
             client
                 .build_private_settlement_finalization_request_v1(
                     &barrier,
                     &commits,
-                    exact_signed_bytes - 1,
+                    exact_signed_frame - 1,
                 )
                 .is_err()
         );
@@ -5748,19 +8004,208 @@ mod tests {
     }
 
     #[test]
-    fn availability_collection_keeps_substituted_roster_identity_fatal_even_after_three_shares() {
+    fn availability_collection_excludes_substituted_roster_identities_and_names_them() {
         let (authority, keys, _) = phase_fixture_v1();
         let shares = availability_shares_v1(&authority, &keys);
-        let error = collect_private_settlement_availability_shares_v1(&authority, |index| {
-            Ok(availability_response_fixture_v1(
-                shares[if index == 3 { 0 } else { index }].clone(),
-            ))
+        // Each endpoint answers with the genuine share of the named member, or fails.
+        for (answers, expected_bitmap) in [
+            ([Some(0), Some(1), Some(2), Some(0)], Some(0b0111_u8)),
+            // roster[1]'s share arrives twice and still counts once.
+            ([Some(1), Some(1), Some(2), Some(3)], Some(0b1110)),
+            ([Some(1), Some(1), Some(2), None], None),
+            ([Some(1), Some(0), Some(2), Some(3)], None),
+        ] {
+            let result = collect_private_settlement_availability_shares_v1(&authority, |index| {
+                answers[index].map_or_else(
+                    || {
+                        Err(eyre!(PrivateSettlementAvailabilityFailureV1::Http {
+                            status: 503,
+                            public_code: None,
+                        }))
+                    },
+                    |signer: usize| Ok(availability_response_fixture_v1(shares[signer].clone())),
+                )
+            });
+            let substituted = (0..4)
+                .filter(|index| answers[*index].is_some_and(|signer| signer != *index))
+                .collect::<Vec<_>>();
+            if let Some(bitmap) = expected_bitmap {
+                let collected =
+                    result.expect("one substituted endpoint cannot veto three aligned shares");
+                assert_eq!(collected.len(), 3);
+                let certificate = aggregate_availability_shares_v1(
+                    shares[0].body,
+                    &authority,
+                    canonical_availability_share_quorum_v1(&collected).expect("exact quorum"),
+                )
+                .expect("valid exact-three certificate");
+                assert_eq!(certificate.signers_bitmap, bitmap);
+            } else {
+                let error = result.expect_err("fewer than three aligned shares fail closed");
+                let details = error
+                    .downcast_ref::<PrivateSettlementAvailabilityQuorumFailureV1>()
+                    .expect("typed bounded quorum detail");
+                assert_eq!(details.valid_shares, 2);
+                for index in &substituted {
+                    assert!(
+                        details
+                            .failures
+                            .iter()
+                            .any(|(failed, cause)| failed == index
+                                && matches!(
+                                    cause,
+                                    PrivateSettlementAvailabilityFailureV1::SubstitutedIdentity
+                                ))
+                    );
+                }
+                let text = format!("{error:#}");
+                for index in substituted {
+                    assert!(
+                        text.contains(&format!("roster[{index}]=substituted_endpoint_identity")),
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn availability_public_certifier_excludes_a_substituted_endpoint_and_certifies_three_shares() {
+        let client = client_with_base_url(base_url());
+        let (material, shares) =
+            availability_material_fixture_v1(&client.network_id, &client.account);
+        let endpoints = availability_endpoints_fixture_v1();
+        let expected = aggregate_availability_shares_v1(
+            material.availability_body,
+            &material.committee_authority,
+            &[shares[0].clone(), shares[2].clone(), shares[3].clone()],
+        )
+        .expect("expected exact-three certificate");
+        let response_endpoints = endpoints.clone();
+        let certificate = with_mock_http(
+            move |request| {
+                let index = response_endpoints
+                    .iter()
+                    .position(|endpoint| endpoint.host_str() == request.url.host_str())
+                    .expect("requested fixture endpoint");
+                // roster[1]'s endpoint relays roster[0]'s genuine share for the same body.
+                let signer = if index == 1 { 0 } else { index };
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header("Content-Type", APPLICATION_JSON)
+                    .body(norito::json::to_vec(&availability_response_fixture_v1(
+                        shares[signer].clone(),
+                    ))?)?)
+            },
+            |transport| {
+                client
+                    .clone()
+                    .with_test_http_transport(transport)
+                    .certify_private_settlement_leg_availability_v1(&endpoints, &material)
+            },
+        )
+        .expect("a substituted endpoint is excluded, not a veto");
+        assert_eq!(certificate, expected);
+        assert_eq!(certificate.signers_bitmap, 0b1101);
+    }
+
+    #[test]
+    fn admission_refusals_survive_prepare_commit_and_recovery_quorum_collection() {
+        let client = client_with_base_url(base_url());
+        let (barrier, _) = finalization_fixture_v1(&client);
+        let leg = &barrier.manifest.legs[0];
+        let (authority, _) = finalization_authority_v1(leg.route, 0);
+        let endpoints = committee_endpoint_fixture_v1();
+        let requests: SnapshotStore = Arc::new(Mutex::new(Vec::new()));
+        let response = Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header("Content-Type", APPLICATION_JSON)
+            .body(
+                norito::json::to_vec(&ErrorEnvelope::new(
+                    "private_settlement_account_busy",
+                    "busy",
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        with_mock_http(respond_with(&requests, response), |transport| {
+            let client = client.clone().with_test_http_transport(transport);
+            for error in [
+                client
+                    .certify_private_settlement_prepare_v1(
+                        &endpoints,
+                        &barrier.manifest,
+                        leg.payload_digest,
+                        &authority,
+                    )
+                    .unwrap_err(),
+                client
+                    .certify_private_settlement_commit_v1(
+                        &endpoints,
+                        leg.payload_digest,
+                        &barrier,
+                        &authority,
+                    )
+                    .unwrap_err(),
+                client
+                    .recover_private_settlement_prepare_certificate_v1(
+                        &endpoints,
+                        &barrier.manifest,
+                        leg.payload_digest,
+                        &authority,
+                    )
+                    .unwrap_err(),
+                client
+                    .recover_private_settlement_commit_certificate_v1(
+                        &endpoints,
+                        leg.payload_digest,
+                        &barrier,
+                        &authority,
+                    )
+                    .unwrap_err(),
+            ] {
+                assert_eq!(
+                    error.downcast_ref(),
+                    Some(&PrivateSettlementAdmissionError::AccountBusy { retry_after: None })
+                );
+            }
+        });
+        // Four calls of four requests each, and the fresh Commit collector's best-effort
+        // custody read of four more before its votes.
+        assert_eq!(requests.lock().unwrap().len(), 20);
+    }
+
+    #[test]
+    fn admission_refusals_surface_only_when_availability_quorum_fails() {
+        use PrivateSettlementAdmissionError::{
+            AccountBusy, SponsorQuotaExceeded, UploadNotAdmissible,
+        };
+        let (authority, keys, _) = phase_fixture_v1();
+        let shares = availability_shares_v1(&authority, &keys);
+        let busy = AccountBusy { retry_after: None };
+        let available = collect_private_settlement_availability_shares_v1(&authority, |index| {
+            if index == 2 {
+                Err(UploadNotAdmissible.into())
+            } else {
+                Ok(availability_response_fixture_v1(shares[index].clone()))
+            }
         })
-        .expect_err("wrong endpoint signer must not be tolerated as unavailable");
-        assert_eq!(
-            error.to_string(),
-            "private-settlement availability endpoint identity is substituted at roster[3]"
-        );
+        .unwrap();
+        assert_eq!(available.len(), 3);
+        for expected in [busy, SponsorQuotaExceeded, UploadNotAdmissible] {
+            let error =
+                collect_private_settlement_availability_shares_v1(
+                    &authority,
+                    |index| match index {
+                        0 => Err(eyre!("validator unavailable")),
+                        1 => Err(busy.into()),
+                        2 => Err(expected.into()),
+                        _ => Ok(availability_response_fixture_v1(shares[index].clone())),
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(error.downcast_ref(), Some(&expected));
+        }
     }
 
     #[test]

@@ -44,6 +44,15 @@ struct Source {
     proof: Option<PrivateSettlementContextsProofV1>,
     reads: AtomicUsize,
 }
+pub(crate) fn fixed_source(
+    proof: PrivateSettlementContextsProofV1,
+) -> Arc<dyn PrivateSettlementContextSource> {
+    Arc::new(Source {
+        proof: Some(proof),
+        reads: AtomicUsize::new(0),
+    })
+}
+
 impl PrivateSettlementContextSource for Source {
     fn fetch(
         &self,
@@ -135,11 +144,6 @@ pub fn context(
     let template = context_fixture(client.network_id(), client.account());
     let (material, _) = availability_material_fixture_v1(client.network_id(), client.account());
     let mut contexts = Vec::new();
-    let mut lanes = SumeragiLaneState::default();
-    let mut entries = std::collections::BTreeMap::new();
-    let mut add = |row: WorldStateSnapshotEntryV1| {
-        entries.insert((row.field_id.clone(), row.kind, row.key_hash), row);
-    };
     for leg in &material.manifest.legs {
         let mut proof = template.clone();
         let route = leg.route;
@@ -149,6 +153,25 @@ pub fn context(
         proof.pool.governance.pool_id = leg.pool_id;
         proof.pool.governance.asset_binding_commitment = leg.asset_binding_commitment;
         proof.pool.governance.audit_policy_digest = leg.audit_policy_digest;
+        contexts.push(proof);
+    }
+    bind_world_rows(&mut contexts);
+    (
+        PrivateSettlementContextsProofV1 { contexts },
+        material.manifest.proof_intent(),
+    )
+}
+
+pub(crate) fn bind_world_rows(
+    contexts: &mut [iroha_data_model::nexus::PrivateSettlementContextProofV1],
+) {
+    let mut lanes = SumeragiLaneState::default();
+    let mut entries = std::collections::BTreeMap::new();
+    let mut add = |row: WorldStateSnapshotEntryV1| {
+        entries.insert((row.field_id.clone(), row.kind, row.key_hash), row);
+    };
+    for proof in contexts.iter() {
+        let route = proof.pool.pool.route;
         let members = proof
             .committee_keys
             .iter()
@@ -174,7 +197,7 @@ pub fn context(
         });
         let key = PrivateSettlementPoolKeyV1 {
             route,
-            pool_id: leg.pool_id,
+            pool_id: proof.pool.pool.pool_id,
         };
         add(row(
             "world.private_settlement_governance",
@@ -198,13 +221,12 @@ pub fn context(
                 &original.record,
             ));
         }
-        contexts.push(proof);
     }
     add(WorldStateSnapshotEntryV1 {
         field_id: "world.parameters".into(),
         kind: WorldStateElementKindV1::Cell,
         key_hash: None,
-        value_hash: world_state_value_hash_v1(&template.parameters).unwrap(),
+        value_hash: world_state_value_hash_v1(&contexts[0].parameters).unwrap(),
     });
     add(WorldStateSnapshotEntryV1 {
         field_id: "world.sumeragi_lanes".into(),
@@ -213,14 +235,10 @@ pub fn context(
         value_hash: world_state_value_hash_v1(&lanes).unwrap(),
     });
     let entries = entries.into_values().collect::<Vec<_>>();
-    for proof in &mut contexts {
+    for proof in contexts {
         proof.lanes = lanes.clone();
         proof.pool.world.entries = entries.clone();
     }
-    (
-        PrivateSettlementContextsProofV1 { contexts },
-        material.manifest.proof_intent(),
-    )
 }
 pub fn request(
     client: &Client,
@@ -1955,7 +1973,7 @@ async fn private_onecall_larger_local_budget_reopens_original_round_after_capaci
 
 #[tokio::test(flavor = "current_thread")]
 async fn committed_padding_and_retention_refuse_before_original_wallet_effects() {
-    for insufficient_retention in [false, true] {
+    for retention_offset in [0, -1_i64, 1] {
         let mut native = NativeFinalityFixture::start("private-selected-policy-before-wallet");
         let genesis = native.verifier();
         let mut builder =
@@ -1964,7 +1982,7 @@ async fn committed_padding_and_retention_refuse_before_original_wallet_effects()
         builder.chain = native.chain_id().parse().unwrap();
         let client = builder.build().unwrap();
         let (mut proof, intent) = context(&client);
-        if !insufficient_retention {
+        if retention_offset == 0 {
             for member in &mut proof.contexts {
                 let mut policy =
                     iroha_data_model::privacy::PrivateSettlementPolicyV1::from_parameters(
@@ -1989,7 +2007,7 @@ async fn committed_padding_and_retention_refuse_before_original_wallet_effects()
             }
         }
         let mut original = request(&client, &proof, &intent);
-        if insufficient_retention {
+        if retention_offset != 0 {
             let selected = &original.0;
             original = OneCallPrivateSettlementRequest::new(
                 selected.intent.clone(),
@@ -1998,7 +2016,10 @@ async fn committed_padding_and_retention_refuse_before_original_wallet_effects()
                 selected.minimum_context_time_ms,
                 selected.endpoints.clone(),
                 selected.padding,
-                selected.retention_height - 1,
+                selected
+                    .retention_height
+                    .checked_add_signed(retention_offset)
+                    .unwrap(),
                 selected.max_carrier_bytes,
                 selected.max_artifact_bytes,
                 selected.max_total_artifact_bytes,
@@ -2032,12 +2053,21 @@ async fn committed_padding_and_retention_refuse_before_original_wallet_effects()
             genesis,
         )
         .unwrap();
-        assert!(matches!(
-            operation
-                .prepare(&PrivateSettlementRunOptions::default())
-                .await,
-            Err(OneCallPrivateSettlementError::Binding)
-        ));
+        let Err(error) = operation
+            .prepare(&PrivateSettlementRunOptions::default())
+            .await
+        else {
+            panic!("selected policy must reject before wallet access");
+        };
+        if retention_offset == 0 {
+            assert!(matches!(error, OneCallPrivateSettlementError::Binding));
+        } else {
+            assert!(matches!(
+                error,
+                OneCallPrivateSettlementError::RetentionPolicy
+            ));
+            assert_eq!(error.workflow_code(), WorkflowErrorCode::InvalidInput);
+        }
         assert_eq!(source.reads.load(Ordering::SeqCst), 1);
         assert_eq!(wallet.open.load(Ordering::SeqCst), 0);
         assert_eq!(wallet.reserve.load(Ordering::SeqCst), 0);

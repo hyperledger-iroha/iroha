@@ -6,18 +6,18 @@
 use iroha::client::{
     AccountClient, AccountWorkflowContext, FilePrivateSettlementFinality,
     MAX_PRIVATE_SETTLEMENT_FINALITY_BYTES, NativeWorkerError,
-    PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1, PrivateSettlementError, PrivateSettlementRecovery,
-    PrivateSettlementRequest, PrivateSettlementResult, PrivateSettlementRunOptions,
-    VerifiedPrivateSettlementOutcome, run_native_worker,
-    validate_private_settlement_committee_endpoints_v1,
+    PRIVATE_SETTLEMENT_RESPONSE_MAX_BYTES_V1, PrivateSettlementError, PrivateSettlementLegEvidence,
+    PrivateSettlementOperation, PrivateSettlementRecovery, PrivateSettlementRequest,
+    PrivateSettlementResult, PrivateSettlementRunOptions, VerifiedPrivateSettlementOutcome,
+    run_native_worker, validate_private_settlement_committee_endpoints_v1,
 };
 use iroha::workflow::{
     CommittedOutcome, Digest32, DispatchOutcome, DriverIdentityV1, RoundContext, RoundRecovery,
     RoundReport, RoundStatusReport, StepDescriptorV1, StepFailure, SystemWorkflowClock,
     TransactionIdentityV1, WorkflowAccount, WorkflowBindingV1, WorkflowDriver, WorkflowEngine,
     WorkflowError, WorkflowErrorCode, WorkflowFuture, WorkflowHandle, WorkflowId,
-    WorkflowJournalV1, WorkflowLedger, WorkflowPlanV1, WorkflowStorage, WorkflowStorageDurability,
-    domain_digest,
+    WorkflowJournalV1, WorkflowLedger, WorkflowPlanV1, WorkflowProgressV1, WorkflowStorage,
+    WorkflowStorageDurability, domain_digest,
 };
 use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
     AtomicPrivateSettlementAuthorizedWalletLegV1, AtomicPrivateSettlementPreparationErrorV1,
@@ -30,10 +30,11 @@ use iroha_data_model::{
     asset::AssetDefinitionId,
     block::consensus::SumeragiRootScope,
     nexus::{
-        PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1, PrivateSettlementAuditPolicyV1,
-        PrivateSettlementCapsulePaddingV1, PrivateSettlementContextRequestV1,
-        PrivateSettlementContextsProofV1, PrivateSettlementPoolGovernanceV1,
-        PrivateSettlementPoolKeyV1, PrivateSettlementProofIntentV1,
+        PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1, PrivateSettlementAbortReasonV1,
+        PrivateSettlementAuditPolicyV1, PrivateSettlementCapsulePaddingV1,
+        PrivateSettlementContextRequestV1, PrivateSettlementContextsProofV1,
+        PrivateSettlementPoolGovernanceV1, PrivateSettlementPoolKeyV1,
+        PrivateSettlementProofIntentV1,
     },
     sumeragi_finality::{
         FinalityError, FinalityReadError, SumeragiFinalityVerifier, VerifiedSumeragiBlock,
@@ -138,7 +139,7 @@ impl PrivateSettlementContextSource for AccountClient {
 /// `round` and `leg` identify one original reservation. A resumed call must reopen the same
 /// reserved notes and authorizations, never silently choose different inputs. Implementations
 /// may use their existing wallet storage; this operation never encodes these returned witnesses.
-/// Prepare and Run open policies or reserve inputs. Run and Recover both reconcile an independently
+/// Prepare and Run open policies or reserve inputs. Run, Abort and Recover reconcile an independently
 /// verified terminal outcome of the original payment, without granting new reservation or signing authority.
 pub trait PrivateSettlementWallet: Send + Sync {
     /// Reopen exact restricted governed openings for the independent asset selection.
@@ -208,6 +209,8 @@ impl OneCallPrivateSettlementRequest {
     /// The original context height is part of `intent`; Prepare and Run fetch and authenticate it.
     /// `minimum_context_time_ms` is an explicit caller freshness floor, not a latest-status
     /// assertion. Local byte limits do not replace the protocol's fixed proof/carrier limits.
+    /// Preparation checks the signed retention height against expiry plus the authenticated
+    /// sidecar retention window before opening the wallet.
     /// # Errors
     /// Invalid intent, shape, zero/oversized local budgets or mismatched reimbursement scope.
     #[allow(clippy::too_many_arguments)]
@@ -226,10 +229,12 @@ impl OneCallPrivateSettlementRequest {
         intent
             .validate()
             .map_err(|_| OneCallPrivateSettlementError::Binding)?;
+        if retention_height < intent.expiry_height {
+            return Err(OneCallPrivateSettlementError::RetentionPolicy);
+        }
         if intent.authority_context_height < 2
             || terms.len() != intent.legs.len()
             || endpoints.len() != terms.len()
-            || retention_height < intent.expiry_height
             || max_carrier_bytes == 0
             || max_carrier_bytes > PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64
             || max_artifact_bytes == 0
@@ -358,6 +363,9 @@ pub enum OneCallPrivateSettlementError {
     /// Original user intent, source, opening or persisted artifact was substituted.
     #[error("private one-call binding differs")]
     Binding,
+    /// The requested sidecar retention height cannot equal expiry plus the governed window.
+    #[error("private one-call retention height differs from the governed window")]
+    RetentionPolicy,
     /// Local proof/custody capacity is unavailable; no ledger verdict is inferred.
     #[error("private one-call local capacity unavailable")]
     Capacity,
@@ -403,12 +411,17 @@ pub enum OneCallPrivateSettlementError {
 ///
 /// Reopen with the same request, durable stores and independently pinned verifier. Recovery
 /// reauthenticates the original selected cut and verifies stored proofs; decoded completion
-/// never creates a verified settlement receipt.
+/// never creates a verified settlement receipt. Each public call that reaches a prepared
+/// settlement phase (`run`, `abort`, and a `recover` past preparation) opens the prepared
+/// operation anew; all of them share this operation's [`PrivateSettlementLegEvidence`], so such
+/// a call reuses the leg certificates an earlier one of this live operation accepted as
+/// complete for a current round. `id`, `prepare` and `prepared_request` open none.
 pub struct OneCallPrivateSettlementOperation {
     account: AccountClient,
     storage: Arc<dyn WorkflowStorage>,
     handle: WorkflowHandle,
     driver: Arc<PreparationDriver>,
+    evidence: PrivateSettlementLegEvidence,
     call: tokio::sync::Mutex<()>,
 }
 impl OneCallPrivateSettlementOperation {
@@ -480,6 +493,7 @@ impl OneCallPrivateSettlementOperation {
             storage,
             handle,
             driver,
+            evidence: PrivateSettlementLegEvidence::default(),
             call: tokio::sync::Mutex::new(()),
         })
     }
@@ -540,35 +554,50 @@ impl OneCallPrivateSettlementOperation {
     ) -> std::result::Result<PrivateSettlementResult, OneCallPrivateSettlementError> {
         let _call = self.call.lock().await;
         let (request, journal) = self.prepare_original_locked(options).await?;
-        let (verifier, options) = self.driver.settlement_handoff(options)?;
-        let result = self
-            .account
-            .private_settlement(
-                request.clone(),
-                self.storage.clone(),
-                self.driver.settlement_finality_custody()?,
-                verifier,
-            )?
-            .run(&options)
+        let (operation, options) = self.prepared_operation(&request, options)?;
+        let mut result = operation.run(&options).await?;
+        result.outcome = self
+            .reconcile_outcome(
+                journal.as_ref(),
+                request,
+                result.outcome,
+                Some(&result.progress),
+            )
             .await?;
-        let outcome = Arc::new(result.outcome);
-        if let Err(cause) = self
-            .driver
-            .reconcile_verified(journal.as_ref(), request, outcome.clone())
-            .await
-        {
-            return Err(OneCallPrivateSettlementError::ReconciliationPending(
-                Box::new(PrivateSettlementReconciliationPending::new(
-                    Arc::unwrap_or_clone(outcome),
-                    Some(result.progress),
-                    cause,
-                )),
-            ));
+        Ok(result)
+    }
+
+    /// Request a paid sponsor Abort and reconcile the original wallet with the verified outcome.
+    ///
+    /// Requires completed original preparation. The prepared operation owns the carrier choice,
+    /// signing and exact-byte retransmission. Use `Expired` at authenticated expiry for a registered
+    /// bundle, or strictly past expiry with its complete manifest and an unsigned or verifiably
+    /// rejected Register. Failed submission or a pending observation leaves every input
+    /// reserved. Reopening and calling [`Self::recover`] retries verified local cleanup.
+    /// # Errors
+    /// Incomplete preparation, conflicting carrier, unavailable finality or local wallet custody.
+    pub async fn abort(
+        &self,
+        reason: PrivateSettlementAbortReasonV1,
+        options: &PrivateSettlementRunOptions,
+    ) -> Result<PrivateSettlementResult, OneCallPrivateSettlementError> {
+        let _call = self.call.lock().await;
+        let journal = self.recover_preparation_locked(options).await?;
+        if journal.as_ref().is_none_or(|j| !j.steps[0].is_done()) {
+            return Err(OneCallPrivateSettlementError::Pending);
         }
-        Ok(PrivateSettlementResult {
-            outcome: Arc::unwrap_or_clone(outcome),
-            progress: result.progress,
-        })
+        let request = self.driver.recovered_request(journal.as_ref()).await?;
+        let (operation, options) = self.prepared_operation(&request, options)?;
+        let mut result = operation.abort(reason, &options).await?;
+        result.outcome = self
+            .reconcile_outcome(
+                journal.as_ref(),
+                request,
+                result.outcome,
+                Some(&result.progress),
+            )
+            .await?;
+        Ok(result)
     }
     /// Reopen the exact prepared form without wallet work, proving, signing or submission.
     ///
@@ -584,20 +613,7 @@ impl OneCallPrivateSettlementOperation {
         options: &PrivateSettlementRunOptions,
     ) -> std::result::Result<Option<PrivateSettlementRequest>, OneCallPrivateSettlementError> {
         let _call = self.call.lock().await;
-        if self.handle.journal_snapshot()?.is_none() {
-            return Ok(None);
-        }
-        self.driver
-            .begin_call(usize::from(options.max_finality_proof_reads))?;
-        let recovered = self
-            .handle
-            .recover(Some(self.driver.as_ref()), &options.workflow)
-            .await;
-        if let Some(error) = self.driver.take_error()? {
-            return Err(error);
-        }
-        recovered?;
-        let journal = self.handle.journal_snapshot()?;
+        let journal = self.recover_preparation_locked(options).await?;
         if journal.as_ref().is_none_or(|j| !j.steps[0].is_done()) {
             return Ok(None);
         }
@@ -614,11 +630,36 @@ impl OneCallPrivateSettlementOperation {
         options: &PrivateSettlementRunOptions,
     ) -> std::result::Result<PrivateSettlementRecovery, OneCallPrivateSettlementError> {
         let _call = self.call.lock().await;
-        if self.handle.journal_snapshot()?.is_none() {
+        let journal = self.recover_preparation_locked(options).await?;
+        if journal.as_ref().is_none_or(|j| !j.steps[0].is_done()) {
             return Ok(PrivateSettlementRecovery {
-                progress: None,
+                progress: journal.map(|j| j.progress()),
                 outcome: None,
             });
+        }
+        let request = self.driver.recovered_request(journal.as_ref()).await?;
+        let (operation, options) = self.prepared_operation(&request, options)?;
+        let mut recovered = operation.recover(&options).await?;
+        if let Some(outcome) = recovered.outcome.take() {
+            recovered.outcome = Some(
+                self.reconcile_outcome(
+                    journal.as_ref(),
+                    request,
+                    outcome,
+                    recovered.progress.as_ref(),
+                )
+                .await?,
+            );
+        }
+        Ok(recovered)
+    }
+
+    async fn recover_preparation_locked(
+        &self,
+        options: &PrivateSettlementRunOptions,
+    ) -> Result<Option<WorkflowJournalV1>, OneCallPrivateSettlementError> {
+        if self.handle.journal_snapshot()?.is_none() {
+            return Ok(None);
         }
         self.driver
             .begin_call(usize::from(options.max_finality_proof_reads))?;
@@ -630,43 +671,51 @@ impl OneCallPrivateSettlementOperation {
             return Err(error);
         }
         recovered?;
-        let journal = self.handle.journal_snapshot()?;
-        if journal.as_ref().is_none_or(|j| !j.steps[0].is_done()) {
-            return Ok(PrivateSettlementRecovery {
-                progress: journal.map(|j| j.progress()),
-                outcome: None,
-            });
-        }
-        let request = self.driver.recovered_request(journal.as_ref()).await?;
+        Ok(self.handle.journal_snapshot()?)
+    }
+
+    fn prepared_operation(
+        &self,
+        request: &PrivateSettlementRequest,
+        options: &PrivateSettlementRunOptions,
+    ) -> Result<
+        (PrivateSettlementOperation, PrivateSettlementRunOptions),
+        OneCallPrivateSettlementError,
+    > {
         let (verifier, options) = self.driver.settlement_handoff(options)?;
-        let mut recovered = self
-            .account
-            .private_settlement(
-                request.clone(),
-                self.storage.clone(),
-                self.driver.settlement_finality_custody()?,
-                verifier,
-            )?
-            .recover(&options)
-            .await?;
-        if let Some(outcome) = recovered.outcome.take() {
-            let outcome = Arc::new(outcome);
-            if let Err(cause) = self
-                .driver
-                .reconcile_verified(journal.as_ref(), request, outcome.clone())
-                .await
-            {
-                return Err(OneCallPrivateSettlementError::ReconciliationPending(
-                    Box::new(PrivateSettlementReconciliationPending::new(
-                        Arc::unwrap_or_clone(outcome),
-                        recovered.progress,
-                        cause,
-                    )),
-                ));
-            }
-            recovered.outcome = Some(Arc::unwrap_or_clone(outcome));
+        let operation = self.account.settlement_with_evidence(
+            request.clone(),
+            self.storage.clone(),
+            self.driver.settlement_finality_custody()?,
+            verifier,
+            &self.evidence,
+        )?;
+        Ok((operation, options))
+    }
+
+    async fn reconcile_outcome(
+        &self,
+        journal: Option<&WorkflowJournalV1>,
+        request: PrivateSettlementRequest,
+        outcome: VerifiedPrivateSettlementOutcome,
+        progress: Option<&WorkflowProgressV1>,
+    ) -> Result<VerifiedPrivateSettlementOutcome, OneCallPrivateSettlementError> {
+        let outcome = Arc::new(outcome);
+        let local = self
+            .driver
+            .reconcile_verified(journal, request, outcome.clone())
+            .await;
+        let outcome = Arc::unwrap_or_clone(outcome);
+        match local {
+            Ok(()) => Ok(outcome),
+            Err(cause) => Err(OneCallPrivateSettlementError::ReconciliationPending(
+                Box::new(PrivateSettlementReconciliationPending::new(
+                    outcome,
+                    progress.cloned(),
+                    cause,
+                )),
+            )),
         }
-        Ok(recovered)
     }
 }
 

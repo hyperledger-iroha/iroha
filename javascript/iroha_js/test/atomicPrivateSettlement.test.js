@@ -85,6 +85,11 @@ function roleHeaders() {
 
 function acceptingNativeVerifier(calls = undefined) {
   return {
+    privateSettlementAuditApprovalSignatureDomainV1() {
+      return new TextEncoder().encode(
+        "iroha:nexus:private-settlement:audit-approval-signature:v1\0",
+      );
+    },
     privateSettlementVerifyCommitteeProofResponseV1(...arguments_) {
       calls?.committee.push(arguments_);
     },
@@ -116,15 +121,19 @@ function auditApprovalRequest(networkId = attestationNetworkId()) {
           network_id: networkId,
           bundle_id: fixture.identifiers.bundle_json,
           leg_ordinal: 0,
-          dataspace_id: 7,
+          route: cloneJson(fixture.responses.audit_approval.committee_authority.route),
           auditor_id: "auditor-test",
           audit_policy_digest: fixture.identifiers.payload_json,
           audit_key_epoch: 1,
+          statement_digest: fixture.identifiers.payload_json,
           proof_digest: fixture.identifiers.payload_json,
           capsule_digest: fixture.identifiers.payload_json,
           delta_digest: fixture.identifiers.payload_json,
           old_root: "11".repeat(32),
           new_root: "22".repeat(32),
+          authority_digest:
+            fixture.responses.audit_approval.responder_attestation.body.authority_digest,
+          authority_context_height: 100,
           expiry_height: 200,
         },
         signature: "opaque-native-signature",
@@ -791,6 +800,19 @@ test("approval acknowledgement binds the prepared request and rejects substituti
   wrongDataspace.committee_authority.route.dataspace_id = 8;
   candidates.push(wrongDataspace);
 
+  for (const [field, replacement] of [
+    ["lane_id", 4],
+    ["lane_incarnation", fixture.identifiers.bundle_json],
+  ]) {
+    const wrongRoute = cloneJson(valid);
+    wrongRoute.committee_authority.route[field] = replacement;
+    candidates.push(wrongRoute);
+  }
+
+  const wrongAuthority = cloneJson(valid);
+  wrongAuthority.responder_attestation.body.authority_digest = fixture.identifiers.bundle_json;
+  candidates.push(wrongAuthority);
+
   const expired = cloneJson(valid);
   expired.authoritative_height = 201;
   expired.responder_attestation.body.authoritative_height = 201;
@@ -889,6 +911,44 @@ test("committee proof is network-bound and restricted routes fail closed nativel
     ),
     /restricted response verifier is unavailable/u,
   );
+  assert.equal(fetched, false);
+
+  // A module without the approval-domain export (built before approvals
+  // carried the domain), or reporting other bytes, is refused before any fetch.
+  for (const domainReport of [
+    undefined,
+    () => new TextEncoder().encode("iroha:nexus:private-settlement:audit-approval-signature:v0\0"),
+  ]) {
+    const retiredModule = acceptingNativeVerifier();
+    if (domainReport === undefined) {
+      delete retiredModule.privateSettlementAuditApprovalSignatureDomainV1;
+    } else {
+      retiredModule.privateSettlementAuditApprovalSignatureDomainV1 = domainReport;
+    }
+    const retired = new AtomicPrivateSettlementToriiClientV1("https://torii.example", {
+      networkId: attestationNetworkId(),
+      nativeVerifier: retiredModule,
+      async fetchImpl() {
+        fetched = true;
+        throw new Error("must not fetch");
+      },
+    });
+    await assert.rejects(
+      () => retired.submitAuditApproval(
+        fixture.identifiers.payload_hex,
+        auditApprovalRequest(),
+        { roleHeaderProvider: roleHeaders },
+      ),
+      /restricted response verifier is unavailable/u,
+    );
+    await assert.rejects(
+      () => retired.getCommitteeProof(
+        fixture.identifiers.payload_hex,
+        { roleHeaderProvider: roleHeaders },
+      ),
+      /restricted response verifier is unavailable/u,
+    );
+  }
   assert.equal(fetched, false);
 
   const rejecting = acceptingNativeVerifier();

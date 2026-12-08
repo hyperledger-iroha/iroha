@@ -685,6 +685,11 @@ fn derived_index_changes_do_not_create_independent_world_authority() {
         ),
         (),
     );
+    let bundle = Hash::new(b"derived lock owner");
+    block.private_settlement_lock_counts.insert(bundle, 19);
+    block
+        .private_settlement_lock_expiries
+        .insert((10, bundle), ());
     let current = WorldStateAccumulator::capture(&block).unwrap();
     assert_eq!(current.baseline_root(), parent.baseline_root());
     assert_eq!(

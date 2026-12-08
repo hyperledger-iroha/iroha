@@ -54,6 +54,14 @@ public struct AtomicPrivateSettlementNativeResponseVerifierV1:
     public static let maximumApprovalRequestBytes = 1024 * 1024
     private static let maximumPublicKeyBytes = 1024
     private static let rejectedStatus: Int32 = -507
+    /// Purpose domain that begins every approval signing preimage. A bridge built
+    /// before approvals carried it verified a bare body hash and lacks the domain
+    /// export, so ``requireAvailable()`` refuses it.
+    ///
+    /// TODO: rebuild and pin the NoritoBridge xcframework from this source;
+    /// artifacts built before the domain export fail ``requireAvailable()``.
+    static let auditApprovalSignatureDomain: [UInt8] =
+        Array("iroha:nexus:private-settlement:audit-approval-signature:v1".utf8) + [0]
 
     public init() {}
 
@@ -77,6 +85,21 @@ public struct AtomicPrivateSettlementNativeResponseVerifierV1:
             auditApproval(nil, 0, nil, 0, nil, 0, nil, 0, nil, 0),
         ]
         guard linkageProbeStatuses.allSatisfy({ $0 == Self.rejectedStatus }) else {
+            throw AtomicPrivateSettlementNativeVerifierErrorV1.bridgeUnavailable
+        }
+        guard let signatureDomain = NoritoNativeBridge.shared.resolveNativeSymbol(
+            "connect_norito_private_settlement_audit_approval_signature_domain_v1",
+            as: AuditApprovalSignatureDomainFn.self
+        ) else {
+            throw AtomicPrivateSettlementNativeVerifierErrorV1.bridgeUnavailable
+        }
+        var reported = [UInt8](repeating: 0, count: 256)
+        let reportedLength = reported.withUnsafeMutableBufferPointer { buffer in
+            signatureDomain(buffer.baseAddress, CUnsignedLong(buffer.count))
+        }
+        guard reportedLength >= 0,
+              Int(reportedLength) <= reported.count,
+              Array(reported[..<Int(reportedLength)]) == Self.auditApprovalSignatureDomain else {
             throw AtomicPrivateSettlementNativeVerifierErrorV1.bridgeUnavailable
         }
         #else
@@ -279,6 +302,10 @@ public struct AtomicPrivateSettlementNativeResponseVerifierV1:
         UnsafePointer<UInt8>?, CUnsignedLong,
         UnsafePointer<UInt8>?, CUnsignedLong,
         UnsafePointer<CChar>?, CUnsignedLong
+    ) -> Int32
+
+    private typealias AuditApprovalSignatureDomainFn = @convention(c) (
+        UnsafeMutablePointer<UInt8>?, CUnsignedLong
     ) -> Int32
     #endif
 }

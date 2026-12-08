@@ -139,7 +139,10 @@ theorem finalized_spend_persists {c a v w w' k r}
 isi "iroha.private_settlement.finalize_atomic_bundle.v1" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/private_settlement.rs::impl Execute for FinalizeAtomicPrivateSettlementV1",
     "crates/iroha_core/src/state.rs::pub(crate) fn apply_private_settlement_receipt_v1(",
+    "crates/iroha_core/src/state.rs::fn release_private_settlement_lock_v1(",
     "crates/iroha_core/src/private_settlement/global_state.rs::pub fn plan_private_settlement_receipt_v1(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::fn exact_staged_lock_keys_v1(",
+    "crates/iroha_core/src/private_settlement/global_state.rs::pub(crate) fn rebuild_private_settlement_lock_indexes_v1(",
     "crates/iroha_core/src/private_settlement/global_state.rs::fn prepare_barrier_from_receipt_v1(",
     "crates/iroha_core/src/private_settlement/protocol.rs::pub fn verify_private_settlement_receipt_v1(",
     "crates/iroha_data_model/src/nexus/private_settlement.rs::impl PrivateSettlementReceiptV1",

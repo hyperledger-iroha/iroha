@@ -131,7 +131,7 @@ impl PrivateSettlementProofProfileV1 {
     #[must_use]
     pub fn digest(self) -> Hash {
         match self {
-            Self::IvmPrivateNoteFixed2In3Out => Hash::prehashed(
+            Self::IvmPrivateNoteFixed2In3OutMaskedQuotient => Hash::prehashed(
                 Sha256::digest(PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1).into(),
             ),
         }

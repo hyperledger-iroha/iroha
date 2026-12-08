@@ -525,7 +525,8 @@ impl PrivateSettlementWitnessVaultV1 {
         let material = read_credential_file(&request.credential_path)?;
         let inspection = inspect_atomic_private_settlement_wallet_bundle_v1(&material)
             .map_err(|_| WorkerError::InvalidPrivateSettlementBundle)?;
-        let expected_profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3Out.digest();
+        let expected_profile =
+            PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient.digest();
         if request.binding.signer != inspection.wallet_id
             || !constant_time_eq(
                 &request.binding.public_intent_digest,
@@ -2431,9 +2432,10 @@ mod tests {
             network_id: [0x10; 32],
             signer: "settlement-wallet-1".to_owned(),
             protocol: ATOMIC_PRIVATE_SETTLEMENT_PROTOCOL_LABEL_V1.to_owned(),
-            profile_digest: *PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3Out
-                .digest()
-                .as_ref(),
+            profile_digest:
+                *PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient
+                    .digest()
+                    .as_ref(),
             public_intent_digest: [0x25; 32],
             nonce: [0x33; 32],
             signed_release_authority_digest: [0x44; 32],

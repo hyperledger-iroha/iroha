@@ -1963,6 +1963,18 @@ fn prepare_leg_with_private_data(
     authority_digest: Hash,
     private_data: &PrivateSettlementLegPrivateData,
 ) -> Result<PreparedLeg> {
+    let staged =
+        stage_leg_with_private_data(ordinal, governed, manifest, authority_digest, private_data)?;
+    prove_staged_leg(staged, manifest)
+}
+
+fn stage_leg_with_private_data(
+    ordinal: usize,
+    governed: GovernedLeg,
+    manifest: &AtomicPrivateSettlementV1,
+    authority_digest: Hash,
+    private_data: &PrivateSettlementLegPrivateData,
+) -> Result<StagedLeg> {
     let output_rng_seed = private_settlement_leg_private_material(
         manifest,
         &governed,
@@ -1979,7 +1991,7 @@ fn prepare_leg_with_private_data(
     );
     let mut output_rng = iroha_crypto::rng_from_seed_slice(&output_rng_seed);
     let mut capsule_rng = iroha_crypto::rng_from_seed_slice(&capsule_rng_seed);
-    prepare_leg_with_private_data_and_rngs(
+    stage_leg_with_private_data_and_rngs(
         ordinal,
         governed,
         manifest,
@@ -1999,11 +2011,45 @@ fn prepare_leg_with_private_data_and_rngs(
     output_rng: &mut impl rand::TryCryptoRng,
     capsule_rng: &mut impl rand::rand_core::TryCryptoRng,
 ) -> Result<PreparedLeg> {
+    let staged = stage_leg_with_private_data_and_rngs(
+        ordinal,
+        governed,
+        manifest,
+        authority_digest,
+        private_data,
+        output_rng,
+        capsule_rng,
+    )?;
+    prove_staged_leg(staged, manifest)
+}
+
+/// One leg after witness and capsule preparation, before its proof exists.
+///
+/// The owner bundle still holds the leg's spending witness; only
+/// [`prove_staged_leg`] consumes and wipes it.
+struct StagedLeg {
+    ordinal: usize,
+    governed: GovernedLeg,
+    wallet_id: String,
+    owner_material: Vec<u8>,
+    statement: PrivateSettlementProofStatementV1,
+    capsule: iroha_data_model::nexus::PrivateSettlementAuditCapsuleV1,
+}
+
+fn stage_leg_with_private_data_and_rngs(
+    ordinal: usize,
+    governed: GovernedLeg,
+    manifest: &AtomicPrivateSettlementV1,
+    authority_digest: Hash,
+    private_data: &PrivateSettlementLegPrivateData,
+    output_rng: &mut impl rand::TryCryptoRng,
+    capsule_rng: &mut impl rand::rand_core::TryCryptoRng,
+) -> Result<StagedLeg> {
     let witness_timing = SmokeDiagnosticSpanV1::start(
         SmokeDiagnosticPhaseV1::WitnessAndCapsulePreparation,
         Some(ordinal),
     );
-    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3Out;
+    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
     let placeholders = [
         placeholder_encrypted_output(0x11 + ordinal as u8 * 6),
         placeholder_encrypted_output(0x13 + ordinal as u8 * 6),
@@ -2338,19 +2384,68 @@ fn prepare_leg_with_private_data_and_rngs(
         &plaintext,
         &bootstrap.into_input_secrets(),
     )?;
-    let mut owner_material = owner_bundle.to_vec();
+    let owner_material = owner_bundle.to_vec();
     witness_timing.complete();
+    Ok(StagedLeg {
+        ordinal,
+        governed,
+        wallet_id,
+        owner_material,
+        statement,
+        capsule,
+    })
+}
+
+/// Prove one staged leg exactly as the happy-day client does: the wallet
+/// bundle is consumed by the production prover (with mandatory
+/// self-verification), wiped, and completed into its fixed-shape delta.
+fn prove_staged_leg(
+    staged: StagedLeg,
+    manifest: &AtomicPrivateSettlementV1,
+) -> Result<PreparedLeg> {
+    let StagedLeg {
+        ordinal,
+        governed,
+        wallet_id,
+        owner_material,
+        statement,
+        capsule,
+    } = staged;
+    let prepared = prove_staged_leg_material(
+        ordinal,
+        &wallet_id,
+        owner_material,
+        &statement,
+        &capsule,
+        &governed.policy,
+        manifest,
+    )?;
+    Ok(PreparedLeg { governed, prepared })
+}
+
+/// The proving section of [`prove_staged_leg`], shared with the component
+/// measurement, which proves staged legs read from a fixture file and so has
+/// no governed key material. The owner bundle is consumed and must be wiped.
+fn prove_staged_leg_material(
+    ordinal: usize,
+    wallet_id: &str,
+    mut owner_material: Vec<u8>,
+    statement: &PrivateSettlementProofStatementV1,
+    capsule: &iroha_data_model::nexus::PrivateSettlementAuditCapsuleV1,
+    policy: &PrivateSettlementAuditPolicyV1,
+    manifest: &AtomicPrivateSettlementV1,
+) -> Result<AtomicPrivateSettlementPreparedLegV1> {
     let proof_timing = SmokeDiagnosticSpanV1::start(
         SmokeDiagnosticPhaseV1::ProofConstructionWithSelfVerification,
         Some(ordinal),
     );
     let prepared = consume_atomic_private_settlement_wallet_bundle_v1(
         &mut owner_material,
-        &wallet_id,
+        wallet_id,
         manifest,
-        &statement,
-        &capsule,
-        &governed.policy,
+        statement,
+        capsule,
+        policy,
         *manifest.network_id.as_genesis_hash().as_ref(),
         manifest.authority_context_height,
     )?;
@@ -2363,7 +2458,7 @@ fn prepare_leg_with_private_data_and_rngs(
         SmokeDiagnosticSpanV1::start(SmokeDiagnosticPhaseV1::PreparedLegCompletion, Some(ordinal));
     let prepared = complete_atomic_private_settlement_prepared_leg_v1(prepared)?;
     completion_timing.complete();
-    Ok(PreparedLeg { governed, prepared })
+    Ok(prepared)
 }
 
 fn provisional_materials(
@@ -3454,10 +3549,10 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
     // Finish peer monitors while their runtime is still alive, including error paths.
     // Network's background Drop cleanup cannot retain exits after this runtime drops.
     let result = (|| {
-        verify_controller_readiness(&network, &runtime)?;
         let startup_deadline = startup_started
             .checked_add(network.peer_startup_timeout())
             .ok_or_else(|| eyre!("smoke startup deadline exceeds the monotonic clock range"))?;
+        verify_controller_readiness(&network, &runtime, Some(startup_deadline))?;
         let initial_inventory = smoke_process_inventory(
             &network,
             &runtime,
@@ -3889,7 +3984,7 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
                 &network,
                 &runtime,
                 shape,
-                SmokeInventoryReadinessV1::Immediate,
+                SmokeInventoryReadinessV1::FinalUntil(StatusDeadlineV1::inventory_from_now()?),
             )?;
             ensure!(
                 initial_inventory
@@ -3949,10 +4044,11 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
                     && runtime.block_on(peer.process_id()).is_none(),
                 "smoke restart target #{peer_index} did not stop"
             );
+            let restart_deadline = StatusDeadlineV1::restart_from_now()?;
             runtime
                 .block_on(async {
-                    tokio::time::timeout(
-                        FINALITY_TIMEOUT,
+                    tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(restart_deadline.at),
                         peer.start_checked(config_layers.iter(), None),
                     )
                     .await
@@ -3962,9 +4058,19 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
                 .block_on(peer.process_id())
                 .ok_or_else(|| eyre!("smoke restart target #{peer_index} did not recover"))?;
             ensure!(
-                before_pid != after_pid && peer.client().status().get().is_ok(),
+                before_pid != after_pid,
                 "smoke restart target #{peer_index} lacks a healthy replacement process"
             );
+            bounded_peer_status_v1(
+                &runtime,
+                peer,
+                peer_index,
+                ExpectedChildV1::replacement(after_pid),
+                restart_deadline,
+            )
+            .wrap_err_with(|| {
+                format!("smoke restart target #{peer_index} lacks a healthy replacement process")
+            })?;
             ensure!(
                 wait_for_identical_receipt(&network, final_manifest.bundle_id)? == receipt,
                 "smoke restart target #{peer_index} changed the finalized receipt"
@@ -4029,7 +4135,7 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
             &network,
             &runtime,
             shape,
-            SmokeInventoryReadinessV1::Immediate,
+            SmokeInventoryReadinessV1::FinalUntil(StatusDeadlineV1::inventory_from_now()?),
         )?;
         ensure!(
             initial_inventory
@@ -4131,6 +4237,1042 @@ fn atomic_private_settlement_n3_cold_one_call() -> Result<()> {
         Ok(result) => result,
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+// Measurement entry points for the BCK26 component results. They are ignored
+// test-only harnesses: each prints machine-readable lines whose format is fixed
+// by the `*_SCHEMA_V1` prefixes below and asserts nothing weaker than the
+// production calls it wraps.
+
+/// Output prefix of the three-proof component arm (one line per process).
+const COMPONENT_ARM_SCHEMA_V1: &str = "APS_COMPONENT_ARM_V1";
+/// Output prefix of the component fixture writer (one line per process).
+#[cfg(unix)]
+const COMPONENT_FIXTURE_SCHEMA_V1: &str = "APS_COMPONENT_FIXTURE_V1";
+/// Version of the staged component fixture file layout.
+#[cfg(unix)]
+const COMPONENT_FIXTURE_VERSION_V1: u8 = 1;
+/// Read bound of one staged component fixture file (three owner bundles,
+/// statements, 16 KiB capsules and policies stay far below it).
+#[cfg(unix)]
+const COMPONENT_FIXTURE_MAX_BYTES_V1: u64 = 16 * 1024 * 1024;
+/// Output prefix of the pre-proof manifest size table (one line per N).
+const MANIFEST_SIZE_SCHEMA_V1: &str = "APS_MANIFEST_SIZE_V1";
+/// Fixture heights shared by the component and manifest-size measurements.
+const MEASUREMENT_AUTHORITY_HEIGHT: u64 = 1_024;
+const MEASUREMENT_EXPIRY_HEIGHT: u64 = 2_048;
+/// The production verifier a committee validator runs for every uploaded leg
+/// (`validate_private_settlement_leg_v1` in `iroha_core::private_settlement::state`).
+const COMPONENT_VERIFIER_V1: &str = "iroha_core_privacy::privacy_engines::atomic_private_settlement::verify_atomic_private_settlement_v1";
+
+/// How the three staged proofs of one component process are scheduled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComponentArmV1 {
+    /// Legs 0, 1, 2 proved one after another on the measuring thread.
+    Serial,
+    /// One scoped thread per leg, exactly as the happy-day client proves.
+    Concurrent,
+}
+
+impl ComponentArmV1 {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "serial" => Ok(Self::Serial),
+            "concurrent" => Ok(Self::Concurrent),
+            other => Err(eyre!(
+                "APS_COMPONENT_ARM must be `serial` or `concurrent`, got {other:?}"
+            )),
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Serial => "serial",
+            Self::Concurrent => "concurrent",
+        }
+    }
+}
+
+/// The declared proving pool width: `RAYON_NUM_THREADS` as a positive integer.
+///
+/// The width is taken from the environment, not observed: nothing on this
+/// test's path builds the Rayon global pool explicitly, so Rayon's lazy
+/// default registry sizes it from this variable (see the M1 report). Like the
+/// real-process harness, the measurement refuses to run without it, and it
+/// also refuses `0`, which Rayon would replace with the host's parallelism.
+fn component_rayon_env_width_v1(configured: Option<&str>) -> Result<usize> {
+    let configured = configured
+        .ok_or_else(|| eyre!("RAYON_NUM_THREADS must be set for a component measurement"))?;
+    let width: usize = configured
+        .parse()
+        .wrap_err_with(|| format!("RAYON_NUM_THREADS={configured:?} is not a worker count"))?;
+    ensure!(
+        width > 0,
+        "RAYON_NUM_THREADS must be a positive worker count"
+    );
+    Ok(width)
+}
+
+/// Lower-case hex of one 32-byte digest.
+fn measurement_hash_hex_v1(hash: &Hash) -> String {
+    let bytes: &[u8; Hash::LENGTH] = hash.as_ref();
+    hex::encode(bytes)
+}
+
+/// Routes of the September structural-size fixture, one per participant.
+fn measurement_routes_v1(participants: usize) -> Result<Vec<PrivateSettlementRouteV1>> {
+    (0..participants)
+        .map(|ordinal| {
+            let incarnation_seed = u8::try_from(ordinal)
+                .ok()
+                .and_then(|ordinal| 0xD0_u8.checked_add(ordinal))
+                .ok_or_else(|| eyre!("measurement route ordinal {ordinal} is out of range"))?;
+            Ok(PrivateSettlementRouteV1 {
+                dataspace_id: DataSpaceId::new(u64::try_from(ordinal + 1)?),
+                lane_id: LaneId::new(u32::try_from(ordinal + 1)?),
+                lane_incarnation: hash(incarnation_seed),
+            })
+        })
+        .collect()
+}
+
+/// N=3 pre-proof manifest and governed legs for one fixture pair.
+///
+/// The network id, the routes and every seeded input are fixed by `pair`, but
+/// `governed_legs` draws each auditor encryption key from the hedged
+/// `HybridKeyPair::generate`, which mixes live OS entropy. The audit policy
+/// digests, and with them the bundle id, therefore differ on every call. A
+/// pair is staged once by [`ComponentFixtureV1::stage`] and both arms prove
+/// the fixture file it writes.
+#[cfg(unix)]
+fn component_fixture_v1(pair: u32) -> Result<(AtomicPrivateSettlementV1, Vec<GovernedLeg>)> {
+    let network_id = iroha::data_model::NetworkId::from_genesis_hash(
+        HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
+            format!("BCK26 three-proof component pair={pair}").as_bytes(),
+        )),
+    );
+    let routes = measurement_routes_v1(PARTICIPANT_COUNT)?;
+    let governed = governed_legs(
+        &routes,
+        MEASUREMENT_AUTHORITY_HEIGHT,
+        MEASUREMENT_EXPIRY_HEIGHT,
+    )?;
+    let manifest = proof_manifest(
+        network_id,
+        MEASUREMENT_AUTHORITY_HEIGHT,
+        MEASUREMENT_EXPIRY_HEIGHT,
+        &governed,
+    )?;
+    Ok((manifest, governed))
+}
+
+/// Stage every leg of the fixture with the happy-day private data and seeds.
+///
+/// The committee authority digest only enters the capsule AAD, so each leg
+/// binds a distinct deterministic non-zero digest instead of a live roster.
+/// Sealing the audit capsule encapsulates to the auditor key through the
+/// hedged hybrid KEM, so the capsule (and the statement that binds its digest)
+/// is also fresh on every call.
+#[cfg(unix)]
+fn stage_component_legs_v1(
+    pair: u32,
+    manifest: &AtomicPrivateSettlementV1,
+    governed: Vec<GovernedLeg>,
+) -> Result<Vec<StagedLeg>> {
+    governed
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, leg)| {
+            let authority_digest = Hash::new(
+                format!("BCK26 three-proof component authority pair={pair} leg={ordinal}")
+                    .as_bytes(),
+            );
+            stage_leg_with_private_data(
+                ordinal,
+                leg,
+                manifest,
+                authority_digest,
+                &default_private_settlement_leg_data(ordinal),
+            )
+        })
+        .collect()
+}
+
+/// One staged leg exactly as the prover consumes it.
+///
+/// `owner_material` is the leg's owner-only wallet bundle. Its secrets derive
+/// from the public fixture seeds, so the file holding it is a test fixture,
+/// not a wallet; it is still written owner-only.
+#[cfg(unix)]
+#[derive(norito::Encode, norito::Decode)]
+struct ComponentFixtureLegV1 {
+    ordinal: u8,
+    wallet_id: String,
+    owner_material: Vec<u8>,
+    statement: PrivateSettlementProofStatementV1,
+    capsule: iroha_data_model::nexus::PrivateSettlementAuditCapsuleV1,
+    policy: PrivateSettlementAuditPolicyV1,
+}
+
+/// The staged input of one E2 pair. The pair's fixture process stages it
+/// once and writes it to a file; each arm is a fresh process that reads that
+/// file, so both arms prove byte-identical statements, capsules and witnesses.
+#[cfg(unix)]
+#[derive(norito::Encode, norito::Decode, norito::NoritoSchema)]
+#[norito_schema(name = "integration_tests::private_component::ComponentFixtureV1")]
+struct ComponentFixtureV1 {
+    version: u8,
+    pair: u32,
+    manifest: AtomicPrivateSettlementV1,
+    legs: Vec<ComponentFixtureLegV1>,
+}
+
+#[cfg(unix)]
+impl ComponentFixtureV1 {
+    /// Stage the pair's three legs: the untimed work of the fixture process.
+    fn stage(pair: u32) -> Result<Self> {
+        let (manifest, governed) = component_fixture_v1(pair)?;
+        let legs = stage_component_legs_v1(pair, &manifest, governed)?
+            .into_iter()
+            .map(|staged| -> Result<ComponentFixtureLegV1> {
+                let StagedLeg {
+                    ordinal,
+                    governed,
+                    wallet_id,
+                    owner_material,
+                    statement,
+                    capsule,
+                } = staged;
+                Ok(ComponentFixtureLegV1 {
+                    ordinal: u8::try_from(ordinal)?,
+                    wallet_id,
+                    owner_material,
+                    statement,
+                    capsule,
+                    policy: governed.policy,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let fixture = Self {
+            version: COMPONENT_FIXTURE_VERSION_V1,
+            pair,
+            manifest,
+            legs,
+        };
+        fixture.check(pair)?;
+        Ok(fixture)
+    }
+
+    /// Fail-closed shape and binding checks, applied by the writer and by
+    /// every reader before anything is proved.
+    fn check(&self, pair: u32) -> Result<()> {
+        ensure!(
+            self.version == COMPONENT_FIXTURE_VERSION_V1,
+            "component fixture version {} is not {COMPONENT_FIXTURE_VERSION_V1}",
+            self.version
+        );
+        ensure!(
+            self.pair == pair,
+            "component fixture is for pair {}, not pair {pair}",
+            self.pair
+        );
+        self.manifest.validate()?;
+        ensure!(
+            self.manifest.authority_context_height == MEASUREMENT_AUTHORITY_HEIGHT
+                && self.manifest.expiry_height == MEASUREMENT_EXPIRY_HEIGHT,
+            "component fixture heights differ from the measurement heights"
+        );
+        ensure!(
+            self.legs.len() == PARTICIPANT_COUNT && self.manifest.legs.len() == PARTICIPANT_COUNT,
+            "component fixture must carry exactly {PARTICIPANT_COUNT} legs"
+        );
+        for (ordinal, (leg, commitment)) in self.legs.iter().zip(&self.manifest.legs).enumerate() {
+            leg.statement.validate()?;
+            leg.policy.validate()?;
+            ensure!(
+                usize::from(leg.ordinal) == ordinal
+                    && usize::from(leg.statement.leg_ordinal) == ordinal
+                    && usize::from(commitment.ordinal) == ordinal,
+                "component fixture leg {ordinal} is out of order"
+            );
+            ensure!(
+                leg.statement.network_id == self.manifest.network_id
+                    && leg.statement.bundle_id == self.manifest.bundle_id
+                    && leg.statement.route == commitment.route
+                    && leg.statement.audit_policy_digest == commitment.audit_policy_digest
+                    && leg.policy.policy_digest == commitment.audit_policy_digest,
+                "component fixture leg {ordinal} does not belong to its manifest"
+            );
+        }
+        Ok(())
+    }
+
+    /// The canonical bytes written to, and read back from, the fixture file.
+    fn encode(&self) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        Ok(zeroize::Zeroizing::new(norito::encode_canonical(self)?))
+    }
+
+    /// Decode one fixture for `pair`; only its exact canonical encoding is accepted.
+    fn decode(bytes: &[u8], pair: u32) -> Result<Self> {
+        let fixture: Self = norito::decode_canonical(bytes)?;
+        fixture.check(pair)?;
+        Ok(fixture)
+    }
+
+    /// Each leg's public statement digest, in leg order.
+    fn statement_digests(&self) -> Result<Vec<Hash>> {
+        self.legs
+            .iter()
+            .map(|leg| {
+                leg.statement
+                    .digest()
+                    .wrap_err("digest a component fixture statement")
+            })
+            .collect()
+    }
+}
+
+/// The fixture pair named by `APS_COMPONENT_PAIR` (0 is the declared warm-up).
+fn component_pair_v1(configured: Option<&str>) -> Result<u32> {
+    configured
+        .ok_or_else(|| eyre!("APS_COMPONENT_PAIR must be set"))?
+        .parse()
+        .wrap_err("APS_COMPONENT_PAIR must be a fixture index")
+}
+
+/// The fixture file named by `APS_COMPONENT_FIXTURE`, which must be absolute.
+fn component_fixture_path_v1(configured: Option<std::ffi::OsString>) -> Result<std::path::PathBuf> {
+    let path = std::path::PathBuf::from(
+        configured
+            .ok_or_else(|| eyre!("APS_COMPONENT_FIXTURE must name the pair's fixture file"))?,
+    );
+    ensure!(
+        path.is_absolute(),
+        "APS_COMPONENT_FIXTURE must be an absolute path, got {}",
+        path.display()
+    );
+    Ok(path)
+}
+
+/// Write a staged fixture to a new owner-only file; an existing file is
+/// never replaced.
+#[cfg(unix)]
+fn write_component_fixture_v1(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+
+    let mut file = std::os::unix::fs::OpenOptionsExt::mode(
+        std::fs::OpenOptions::new().write(true).create_new(true),
+        0o600,
+    )
+    .open(path)
+    .wrap_err_with(|| format!("create the component fixture {}", path.display()))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Read one pair's fixture file, require the SHA-256 the runner declared for
+/// the pair, and decode it. Untimed; any mismatch refuses the process before
+/// anything is proved, so an arm that exits 0 proved exactly that file.
+#[cfg(unix)]
+fn read_component_fixture_v1(
+    path: &std::path::Path,
+    declared_sha256: Option<&str>,
+    pair: u32,
+) -> Result<ComponentFixtureV1> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+
+    let declared =
+        declared_sha256.ok_or_else(|| eyre!("APS_COMPONENT_FIXTURE_SHA256 must be set"))?;
+    ensure!(
+        declared.len() == 64
+            && declared
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+        "APS_COMPONENT_FIXTURE_SHA256 must be 64 lower-case hex digits"
+    );
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    std::fs::File::open(path)
+        .wrap_err_with(|| format!("open the component fixture {}", path.display()))?
+        .take(COMPONENT_FIXTURE_MAX_BYTES_V1 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        u64::try_from(bytes.len())? <= COMPONENT_FIXTURE_MAX_BYTES_V1,
+        "component fixture {} exceeds {COMPONENT_FIXTURE_MAX_BYTES_V1} bytes",
+        path.display()
+    );
+    let actual = hex::encode(sha2::Sha256::digest(bytes.as_slice()));
+    ensure!(
+        actual == declared,
+        "component fixture {} has SHA-256 {actual}, not the declared {declared}",
+        path.display()
+    );
+    ComponentFixtureV1::decode(&bytes, pair)
+}
+
+/// The `APS_COMPONENT_FIXTURE_V1` line of one written fixture.
+#[cfg(unix)]
+fn component_fixture_line_v1(fixture: &ComponentFixtureV1, bytes: &[u8]) -> Result<String> {
+    use sha2::Digest as _;
+
+    let network_genesis_hash: [u8; 32] = *fixture.manifest.network_id.as_genesis_hash().as_ref();
+    let record = norito::json!({
+        "schema": COMPONENT_FIXTURE_SCHEMA_V1,
+        "pair": (u64::from(fixture.pair)),
+        "process_id": (u64::from(std::process::id())),
+        "fixture_bytes": (u64::try_from(bytes.len())?),
+        "fixture_sha256": (hex::encode(sha2::Sha256::digest(bytes))),
+        "bundle_id": (measurement_hash_hex_v1(&fixture.manifest.bundle_id)),
+        "network_genesis_hash": (hex::encode(network_genesis_hash)),
+        "leg_statement_digest": (fixture
+            .statement_digests()?
+            .iter()
+            .map(measurement_hash_hex_v1)
+            .collect::<Vec<_>>()),
+    });
+    Ok(format!(
+        "{COMPONENT_FIXTURE_SCHEMA_V1} {}",
+        norito::json::to_string(&record)?
+    ))
+}
+
+/// Stage one pair's three legs once (untimed) and write them to the new file
+/// `APS_COMPONENT_FIXTURE`; both arms of the pair prove exactly these bytes.
+#[cfg(unix)]
+fn write_three_proof_component_fixture_v1() -> Result<()> {
+    use std::io::Write as _;
+
+    let pair = component_pair_v1(std::env::var("APS_COMPONENT_PAIR").ok().as_deref())?;
+    let path = component_fixture_path_v1(std::env::var_os("APS_COMPONENT_FIXTURE"))?;
+    let fixture = ComponentFixtureV1::stage(pair)?;
+    let bytes = fixture.encode()?;
+    // What an arm decodes must be what was staged, byte for byte.
+    let decoded = ComponentFixtureV1::decode(&bytes, pair)?;
+    ensure!(
+        decoded.encode()?.as_slice() == bytes.as_slice()
+            && decoded.statement_digests()? == fixture.statement_digests()?,
+        "the component fixture does not survive its own canonical encoding"
+    );
+    write_component_fixture_v1(&path, &bytes)?;
+    let line = component_fixture_line_v1(&fixture, &bytes)?;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}")?;
+    stdout.flush()?;
+    Ok(())
+}
+
+/// Prove the fixture's legs in one arm; each result carries its own wall time.
+#[cfg(target_os = "macos")]
+fn prove_component_legs_v1(
+    arm: ComponentArmV1,
+    legs: Vec<ComponentFixtureLegV1>,
+    manifest: &AtomicPrivateSettlementV1,
+) -> Result<Vec<(AtomicPrivateSettlementPreparedLegV1, u64)>> {
+    let timed =
+        |leg: ComponentFixtureLegV1| -> Result<(AtomicPrivateSettlementPreparedLegV1, u64)> {
+            let ComponentFixtureLegV1 {
+                ordinal,
+                wallet_id,
+                owner_material,
+                statement,
+                capsule,
+                policy,
+            } = leg;
+            let started = Instant::now();
+            let prepared = prove_staged_leg_material(
+                usize::from(ordinal),
+                &wallet_id,
+                owner_material,
+                &statement,
+                &capsule,
+                &policy,
+                manifest,
+            )?;
+            Ok((prepared, u64::try_from(started.elapsed().as_nanos())?))
+        };
+    match arm {
+        ComponentArmV1::Serial => legs.into_iter().map(&timed).collect(),
+        ComponentArmV1::Concurrent => {
+            let jobs: [ComponentFixtureLegV1; 3] = legs
+                .try_into()
+                .map_err(|_| eyre!("exactly three staged legs required"))?;
+            collect_three_smoke_phase_jobs_v1(SmokeLegJobPhaseV1::Proof, jobs, |_, leg| timed(leg))
+        }
+    }
+}
+
+/// Whole-process CPU time and peak resident size at one instant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ComponentProcessUsageV1 {
+    user_ns: u64,
+    sys_ns: u64,
+    max_rss_bytes: u64,
+}
+
+impl ComponentProcessUsageV1 {
+    fn cpu_ns(self) -> Result<u64> {
+        self.user_ns
+            .checked_add(self.sys_ns)
+            .ok_or_else(|| eyre!("process CPU time overflow"))
+    }
+}
+
+/// `getrusage(RUSAGE_SELF)`: user and system time of every thread, and the
+/// process high-water resident size (`ru_maxrss` is in bytes on macOS).
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "getrusage writes one complete rusage record for this process"
+)]
+fn component_process_usage_v1() -> Result<ComponentProcessUsageV1> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: the pointer refers to one writable rusage record owned by this
+    // frame; getrusage neither retains it nor writes beyond the record.
+    let status = unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) };
+    ensure!(
+        status == 0,
+        "getrusage(RUSAGE_SELF) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: getrusage reported success, so the complete record is initialized.
+    let usage = unsafe { usage.assume_init() };
+    let nanos = |time: libc::timeval| -> Result<u64> {
+        u64::try_from(time.tv_sec)?
+            .checked_mul(1_000_000_000)
+            .and_then(|seconds| {
+                u64::try_from(time.tv_usec)
+                    .ok()?
+                    .checked_mul(1_000)
+                    .and_then(|micros| seconds.checked_add(micros))
+            })
+            .ok_or_else(|| eyre!("getrusage time is out of range"))
+    };
+    Ok(ComponentProcessUsageV1 {
+        user_ns: nanos(usage.ru_utime)?,
+        sys_ns: nanos(usage.ru_stime)?,
+        max_rss_bytes: u64::try_from(usage.ru_maxrss)?,
+    })
+}
+
+/// Public measurements of one proved leg.
+struct ComponentLegReportV1 {
+    proving_ns: u64,
+    proof_bytes: u64,
+    proof_sha256: String,
+    statement_digest: Hash,
+    verify_ns: u64,
+    verify_ok: bool,
+}
+
+/// Everything one component process reports, rendered as one schema line.
+struct ComponentArmReportV1 {
+    arm: ComponentArmV1,
+    pair: u32,
+    rayon_env_width: usize,
+    bundle_id: Hash,
+    network_genesis_hash: [u8; 32],
+    after_staging: ComponentProcessUsageV1,
+    before_proving: ComponentProcessUsageV1,
+    after_proving: ComponentProcessUsageV1,
+    after_verification: ComponentProcessUsageV1,
+    proving_wall_ns: u64,
+    legs: Vec<ComponentLegReportV1>,
+}
+
+impl ComponentArmReportV1 {
+    fn line(&self) -> Result<String> {
+        let proving_cpu_ns = self
+            .after_proving
+            .cpu_ns()?
+            .checked_sub(self.before_proving.cpu_ns()?)
+            .ok_or_else(|| eyre!("process CPU time decreased across the proving section"))?;
+        let legs = &self.legs;
+        let record = norito::json!({
+            "schema": COMPONENT_ARM_SCHEMA_V1,
+            "arm": (self.arm.label()),
+            "pair": (u64::from(self.pair)),
+            "rayon_env_width": (u64::try_from(self.rayon_env_width)?),
+            "legs": (u64::try_from(legs.len())?),
+            "debug_assertions": (cfg!(debug_assertions)),
+            "process_id": (u64::from(std::process::id())),
+            "bundle_id": (measurement_hash_hex_v1(&self.bundle_id)),
+            "network_genesis_hash": (hex::encode(self.network_genesis_hash)),
+            "authority_context_height": MEASUREMENT_AUTHORITY_HEIGHT,
+            "expiry_height": MEASUREMENT_EXPIRY_HEIGHT,
+            "peak_rss_after_staging_bytes": (self.after_staging.max_rss_bytes),
+            "peak_rss_after_proving_bytes": (self.after_proving.max_rss_bytes),
+            "peak_rss_after_verification_bytes": (self.after_verification.max_rss_bytes),
+            "cpu_user_before_ns": (self.before_proving.user_ns),
+            "cpu_sys_before_ns": (self.before_proving.sys_ns),
+            "cpu_user_after_ns": (self.after_proving.user_ns),
+            "cpu_sys_after_ns": (self.after_proving.sys_ns),
+            "proving_cpu_ns": proving_cpu_ns,
+            "proving_wall_ns": (self.proving_wall_ns),
+            "leg_proving_ns": (legs.iter().map(|leg| leg.proving_ns).collect::<Vec<_>>()),
+            "leg_proof_bytes": (legs.iter().map(|leg| leg.proof_bytes).collect::<Vec<_>>()),
+            "leg_proof_sha256": (legs.iter().map(|leg| leg.proof_sha256.clone()).collect::<Vec<_>>()),
+            "leg_statement_digest": (legs
+                .iter()
+                .map(|leg| measurement_hash_hex_v1(&leg.statement_digest))
+                .collect::<Vec<_>>()),
+            "leg_verify_ns": (legs.iter().map(|leg| leg.verify_ns).collect::<Vec<_>>()),
+            "leg_verify_ok": (legs.iter().map(|leg| leg.verify_ok).collect::<Vec<_>>()),
+            "verifier": COMPONENT_VERIFIER_V1,
+        });
+        Ok(format!(
+            "{COMPONENT_ARM_SCHEMA_V1} {}",
+            norito::json::to_string(&record)?
+        ))
+    }
+}
+
+/// Read the pair's staged fixture untimed, time only the three proofs, then
+/// verify each proof with the committee verifier and print one
+/// `APS_COMPONENT_ARM_V1` line.
+#[cfg(target_os = "macos")]
+fn run_three_proof_component_arm_v1() -> Result<()> {
+    use sha2::Digest as _;
+    use std::io::Write as _;
+
+    let arm = ComponentArmV1::parse(
+        &std::env::var("APS_COMPONENT_ARM").wrap_err("APS_COMPONENT_ARM must be set")?,
+    )?;
+    let pair = component_pair_v1(std::env::var("APS_COMPONENT_PAIR").ok().as_deref())?;
+    let rayon_env_width =
+        component_rayon_env_width_v1(std::env::var("RAYON_NUM_THREADS").ok().as_deref())?;
+    // Staging ran once in the pair's fixture process; this arm and its partner
+    // read the same file, checked against the runner's declared SHA-256.
+    let ComponentFixtureV1 {
+        manifest,
+        legs: staged,
+        ..
+    } = read_component_fixture_v1(
+        &component_fixture_path_v1(std::env::var_os("APS_COMPONENT_FIXTURE"))?,
+        std::env::var("APS_COMPONENT_FIXTURE_SHA256")
+            .ok()
+            .as_deref(),
+        pair,
+    )?;
+    let after_staging = component_process_usage_v1()?;
+
+    let before_proving = component_process_usage_v1()?;
+    let started = Instant::now();
+    let proved = prove_component_legs_v1(arm, staged, &manifest)?;
+    let proving_wall_ns = u64::try_from(started.elapsed().as_nanos())?;
+    let after_proving = component_process_usage_v1()?;
+
+    let network_genesis_hash: [u8; 32] = *manifest.network_id.as_genesis_hash().as_ref();
+    let mut legs = Vec::with_capacity(proved.len());
+    for (prepared, proving_ns) in &proved {
+        let started = Instant::now();
+        let verified =
+            iroha_core_privacy::privacy_engines::atomic_private_settlement::verify_atomic_private_settlement_v1(
+                &manifest,
+                &prepared.statement,
+                network_genesis_hash,
+                manifest.authority_context_height,
+                &prepared.proof,
+            );
+        let verify_ns = u64::try_from(started.elapsed().as_nanos())?;
+        legs.push(ComponentLegReportV1 {
+            proving_ns: *proving_ns,
+            proof_bytes: u64::try_from(prepared.proof.len())?,
+            proof_sha256: hex::encode(sha2::Sha256::digest(&prepared.proof)),
+            statement_digest: prepared.delta.statement_digest,
+            verify_ns,
+            verify_ok: verified.is_ok(),
+        });
+    }
+    let after_verification = component_process_usage_v1()?;
+
+    let report = ComponentArmReportV1 {
+        arm,
+        pair,
+        rayon_env_width,
+        bundle_id: manifest.bundle_id,
+        network_genesis_hash,
+        after_staging,
+        before_proving,
+        after_proving,
+        after_verification,
+        proving_wall_ns,
+        legs,
+    };
+    let line = report.line()?;
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}")?;
+    stdout.flush()?;
+    ensure!(
+        report.legs.len() == PARTICIPANT_COUNT,
+        "component arm proved {} legs, expected {PARTICIPANT_COUNT}",
+        report.legs.len()
+    );
+    ensure!(
+        report.legs.iter().all(|leg| leg.verify_ok),
+        "the committee verifier rejected a self-verified component proof"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "measurement: proves three N=3 legs in one arm; one process per arm and pair"]
+fn atomic_private_settlement_three_proof_component_arm() -> Result<()> {
+    let handle = thread::Builder::new()
+        .name("aps-three-proof-component-arm".to_owned())
+        .stack_size(TEST_STACK_BYTES)
+        .spawn(run_three_proof_component_arm_v1)?;
+    match handle.join() {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "measurement: stages one pair's three legs into the fixture file both arms prove"]
+fn atomic_private_settlement_three_proof_component_fixture() -> Result<()> {
+    let handle = thread::Builder::new()
+        .name("aps-three-proof-component-fixture".to_owned())
+        .stack_size(TEST_STACK_BYTES)
+        .spawn(write_three_proof_component_fixture_v1)?;
+    match handle.join() {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[test]
+#[ignore = "measurement: prints the canonical pre-proof manifest size for N = 2, 3, 4, 8, 16"]
+fn atomic_private_settlement_manifest_sizes() -> Result<()> {
+    use std::io::Write as _;
+
+    let mut stdout = std::io::stdout().lock();
+    for participants in [2_usize, 3, 4, 8, 16] {
+        let network_id = iroha::data_model::NetworkId::from_genesis_hash(
+            HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
+                format!("BCK26 structural-size sample N={participants}").as_bytes(),
+            )),
+        );
+        let routes = measurement_routes_v1(participants)?;
+        let legs = governed_legs(
+            &routes,
+            MEASUREMENT_AUTHORITY_HEIGHT,
+            MEASUREMENT_EXPIRY_HEIGHT,
+        )?;
+        let manifest = proof_manifest(
+            network_id,
+            MEASUREMENT_AUTHORITY_HEIGHT,
+            MEASUREMENT_EXPIRY_HEIGHT,
+            &legs,
+        )?;
+        manifest.validate()?;
+        ensure!(manifest.legs.len() == participants);
+        let mut audit_policy_total_bytes = 0_usize;
+        let mut pool_governance_total_bytes = 0_usize;
+        for leg in &legs {
+            audit_policy_total_bytes += norito::encode_canonical(&leg.policy)?.len();
+            pool_governance_total_bytes += norito::encode_canonical(&leg.governance)?.len();
+        }
+        let record = norito::json!({
+            "schema": MANIFEST_SIZE_SCHEMA_V1,
+            "n": (u64::try_from(participants)?),
+            "manifest_canonical_bytes": (u64::try_from(norito::encode_canonical(&manifest)?.len())?),
+            "proof_intent_canonical_bytes": (u64::try_from(
+                norito::encode_canonical(&manifest.proof_intent())?.len()
+            )?),
+            "audit_policy_total_bytes": (u64::try_from(audit_policy_total_bytes)?),
+            "pool_governance_total_bytes": (u64::try_from(pool_governance_total_bytes)?),
+            "bundle_id": (measurement_hash_hex_v1(&manifest.bundle_id)),
+        });
+        writeln!(
+            stdout,
+            "{MANIFEST_SIZE_SCHEMA_V1} {}",
+            norito::json::to_string(&record)?
+        )?;
+    }
+    stdout.flush()?;
+    Ok(())
+}
+
+#[test]
+fn component_measurement_inputs_fail_closed() {
+    assert_eq!(
+        ComponentArmV1::parse("serial").unwrap(),
+        ComponentArmV1::Serial
+    );
+    assert_eq!(
+        ComponentArmV1::parse("concurrent").unwrap(),
+        ComponentArmV1::Concurrent
+    );
+    for rejected in ["", "Serial", "parallel", "concurrent "] {
+        assert!(ComponentArmV1::parse(rejected).is_err());
+    }
+    for arm in [ComponentArmV1::Serial, ComponentArmV1::Concurrent] {
+        assert_eq!(ComponentArmV1::parse(arm.label()).unwrap(), arm);
+    }
+    assert_eq!(component_rayon_env_width_v1(Some("8")).unwrap(), 8);
+    assert_eq!(component_rayon_env_width_v1(Some("12")).unwrap(), 12);
+    for rejected in [
+        None,
+        Some("0"),
+        Some("-8"),
+        Some("eight"),
+        Some(""),
+        Some(" 8"),
+    ] {
+        assert!(
+            component_rayon_env_width_v1(rejected).is_err(),
+            "{rejected:?} must be refused"
+        );
+    }
+    assert_eq!(component_pair_v1(Some("0")).unwrap(), 0);
+    assert_eq!(component_pair_v1(Some("10")).unwrap(), 10);
+    for rejected in [None, Some(""), Some("-1"), Some("one"), Some(" 1")] {
+        assert!(
+            component_pair_v1(rejected).is_err(),
+            "{rejected:?} must be refused"
+        );
+    }
+    assert!(component_fixture_path_v1(None).is_err());
+    assert!(component_fixture_path_v1(Some("pair-001.aps-fixture".into())).is_err());
+    // An absolute path on every platform (`/fixtures/...` has no drive prefix on
+    // Windows, so it is not absolute there). The helper checks the form only and
+    // touches no file.
+    let absolute = std::env::current_dir()
+        .expect("current directory")
+        .join("pair-001.aps-fixture");
+    assert!(absolute.is_absolute());
+    assert_eq!(
+        component_fixture_path_v1(Some(absolute.clone().into())).unwrap(),
+        absolute
+    );
+}
+
+/// What E2 relies on, across what two fresh arm processes compute.
+///
+/// Staging is not reproducible (the auditor key and the capsule KEM are
+/// hedged with OS entropy), so the arms never stage: the pair's fixture
+/// process stages once and writes a file, and each arm only reads that file
+/// under the runner's declared SHA-256. Two independent reads therefore stand
+/// for the two arms; they must decode to the staged statements byte for byte.
+#[cfg(unix)]
+#[test]
+fn component_fixture_file_gives_both_arms_one_statement_and_pairs_stay_distinct() {
+    use sha2::Digest as _;
+
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let staged = ComponentFixtureV1::stage(1).expect("stage pair 1");
+    let staged_digests = staged
+        .statement_digests()
+        .expect("staged statement digests");
+    assert_eq!(staged_digests.len(), PARTICIPANT_COUNT);
+    let bytes = staged.encode().expect("encode pair 1");
+    let path = directory.path().join("pair-001.aps-fixture");
+    write_component_fixture_v1(&path, &bytes).expect("write pair 1");
+    assert!(
+        write_component_fixture_v1(&path, &bytes).is_err(),
+        "a fixture file is never replaced"
+    );
+    let declared = hex::encode(sha2::Sha256::digest(bytes.as_slice()));
+
+    let serial = read_component_fixture_v1(&path, Some(declared.as_str()), 1)
+        .expect("the serial arm reads the fixture");
+    let concurrent = read_component_fixture_v1(&path, Some(declared.as_str()), 1)
+        .expect("the concurrent arm reads the fixture");
+    for arm in [&serial, &concurrent] {
+        assert_eq!(
+            arm.encode().expect("re-encode").as_slice(),
+            bytes.as_slice()
+        );
+        assert_eq!(arm.manifest, staged.manifest);
+        assert_eq!(
+            arm.statement_digests().expect("arm statement digests"),
+            staged_digests
+        );
+        for leg in &arm.legs {
+            // The owner bundle binds exactly the statement and capsule proved.
+            let inspection = iroha_core_privacy::privacy_engines::atomic_private_settlement::inspect_atomic_private_settlement_wallet_bundle_v1(
+                &leg.owner_material,
+            )
+            .expect("owner bundle");
+            assert_eq!(inspection.wallet_id, leg.wallet_id);
+            assert_eq!(
+                inspection.statement_digest,
+                leg.statement.digest().expect("statement digest")
+            );
+            assert_eq!(
+                inspection.capsule_digest,
+                leg.capsule.digest().expect("capsule digest")
+            );
+        }
+    }
+
+    for rejected in [
+        None,
+        Some("0".repeat(64)),
+        Some(declared.to_uppercase()),
+        Some(declared[..63].to_owned()),
+    ] {
+        assert!(
+            read_component_fixture_v1(&path, rejected.as_deref(), 1).is_err(),
+            "{rejected:?} must be refused"
+        );
+    }
+    assert!(
+        read_component_fixture_v1(&path, Some(declared.as_str()), 2).is_err(),
+        "another pair's index is refused"
+    );
+    let mut changed = bytes.to_vec();
+    let last = changed.len() - 1;
+    changed[last] ^= 1;
+    let changed_path = directory.path().join("changed.aps-fixture");
+    write_component_fixture_v1(&changed_path, &changed).expect("write changed bytes");
+    assert!(
+        read_component_fixture_v1(&changed_path, Some(declared.as_str()), 1).is_err(),
+        "changed bytes are refused"
+    );
+
+    let other = ComponentFixtureV1::stage(2).expect("stage pair 2");
+    assert_ne!(other.manifest.network_id, staged.manifest.network_id);
+    assert_ne!(other.manifest.bundle_id, staged.manifest.bundle_id);
+    let other_digests = other.statement_digests().expect("pair 2 statement digests");
+    assert!(
+        other_digests
+            .iter()
+            .all(|digest| !staged_digests.contains(digest))
+    );
+    assert!(
+        ComponentFixtureV1::decode(&other.encode().expect("encode pair 2"), 1).is_err(),
+        "a pair 2 fixture is not pair 1's"
+    );
+    let line = component_fixture_line_v1(&staged, &bytes).expect("fixture line");
+    let json = line
+        .strip_prefix("APS_COMPONENT_FIXTURE_V1 ")
+        .expect("fixture schema prefix");
+    let norito::json::Value::Object(record) =
+        norito::json::parse_value(json).expect("fixture line is JSON")
+    else {
+        panic!("fixture line is not a JSON object");
+    };
+    assert_eq!(
+        record.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "bundle_id",
+            "fixture_bytes",
+            "fixture_sha256",
+            "leg_statement_digest",
+            "network_genesis_hash",
+            "pair",
+            "process_id",
+            "schema",
+        ]
+    );
+    assert_eq!(
+        record["fixture_sha256"],
+        norito::json::to_value(&declared).unwrap()
+    );
+
+    let routes = measurement_routes_v1(16).expect("sixteen measurement routes");
+    assert_eq!(routes.len(), 16);
+    assert_eq!(
+        routes
+            .iter()
+            .map(|route| route.lane_incarnation)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        16
+    );
+    assert!(measurement_routes_v1(0x31).is_err());
+}
+
+#[test]
+fn component_arm_line_has_exactly_the_declared_fields() {
+    let usage = |base: u64| ComponentProcessUsageV1 {
+        user_ns: base,
+        sys_ns: base + 1,
+        max_rss_bytes: base * 10,
+    };
+    let report = ComponentArmReportV1 {
+        arm: ComponentArmV1::Concurrent,
+        pair: 3,
+        rayon_env_width: 8,
+        bundle_id: hash(0x11),
+        network_genesis_hash: [0x22; 32],
+        after_staging: usage(1),
+        before_proving: usage(2),
+        after_proving: usage(7),
+        after_verification: usage(8),
+        proving_wall_ns: 99,
+        legs: (0..3)
+            .map(|ordinal| ComponentLegReportV1 {
+                proving_ns: 10 + ordinal,
+                proof_bytes: 1_000,
+                proof_sha256: "ab".repeat(32),
+                statement_digest: hash(0x30),
+                verify_ns: 5,
+                verify_ok: true,
+            })
+            .collect(),
+    };
+    let line = report.line().expect("render component line");
+    let json = line
+        .strip_prefix("APS_COMPONENT_ARM_V1 ")
+        .expect("schema prefix");
+    assert!(!json.contains('\n'));
+    let norito::json::Value::Object(record) =
+        norito::json::parse_value(json).expect("component line is JSON")
+    else {
+        panic!("component line is not a JSON object");
+    };
+    let keys = record.keys().map(String::as_str).collect::<Vec<_>>();
+    let mut expected = vec![
+        "schema",
+        "arm",
+        "pair",
+        "rayon_env_width",
+        "legs",
+        "debug_assertions",
+        "process_id",
+        "bundle_id",
+        "network_genesis_hash",
+        "authority_context_height",
+        "expiry_height",
+        "peak_rss_after_staging_bytes",
+        "peak_rss_after_proving_bytes",
+        "peak_rss_after_verification_bytes",
+        "cpu_user_before_ns",
+        "cpu_sys_before_ns",
+        "cpu_user_after_ns",
+        "cpu_sys_after_ns",
+        "proving_cpu_ns",
+        "proving_wall_ns",
+        "leg_proving_ns",
+        "leg_proof_bytes",
+        "leg_proof_sha256",
+        "leg_statement_digest",
+        "leg_verify_ns",
+        "leg_verify_ok",
+        "verifier",
+    ];
+    expected.sort_unstable();
+    assert_eq!(keys, expected);
+    assert_eq!(
+        record["proving_cpu_ns"],
+        norito::json::to_value(&((7_u64 + 8) - (2 + 3))).unwrap()
+    );
+    assert_eq!(
+        record["arm"],
+        norito::json::to_value(&"concurrent").unwrap()
+    );
+
+    let mut regressed = report;
+    regressed.after_proving = usage(1);
+    assert!(
+        regressed.line().is_err(),
+        "a CPU clock that runs backwards is not a measurement"
+    );
 }
 
 #[test]

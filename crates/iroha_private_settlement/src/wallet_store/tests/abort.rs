@@ -2,6 +2,90 @@
 
 use super::super::test_fixture::verified_abort;
 use super::*;
+use iroha_data_model::nexus::PrivateSettlementAbortReasonV1;
+
+#[test]
+fn expired_abort_reverified_after_interrupted_release_excludes_settlement() {
+    use super::super::test_fixture::{abort_at, abort_history, complete_for, verify_abort_history};
+    let label = "wallet-expiry-restart";
+    let root = tempfile::tempdir().unwrap();
+    let wallet = open_wallet(&root);
+    let mut fixture = complete_for(label);
+    let expiry = fixture.intent.expiry_height;
+    let round = [95; 32];
+    stage_complete(&wallet, &mut fixture);
+    claim_complete(&wallet, &fixture, round);
+    let path = wallet.directory.path().join(STATE_NAME);
+    let reserved = std::fs::read(&path).unwrap();
+    // Both alternative executions start with the exact same encrypted original reservations.
+    let settled_root = tempfile::tempdir().unwrap();
+    let settled = open_wallet(&settled_root);
+    settled
+        .directory
+        .write_atomic(STATE_NAME, &reserved, PublishMode::CreateNew)
+        .unwrap();
+    let expired = PrivateSettlementAbortReasonV1::Expired;
+    for premature in [expiry - 1, expiry] {
+        assert!(matches!(
+            abort_at(&fixture, label, premature, expired),
+            Err(iroha::client::PrivateSettlementReceiptError::BindingMismatch)
+        ));
+    }
+    // Finality succeeded but the wallet could not publish. Drop both owners at this cut.
+    let history = abort_history(&fixture, label, expiry + 1, expired);
+    let archive = root.path().join("finalized-abort.nrt");
+    std::fs::write(&archive, norito::encode_canonical(&history).unwrap()).unwrap();
+    let abort = verify_abort_history(&fixture, label, &history).unwrap();
+    let observed = (abort.transaction_hash(), abort.context_id());
+    let lock = wallet.writer().unwrap();
+    assert!(matches!(
+        wallet.release_verified_abort(round, &fixture.prepared, &abort),
+        Err(Error::Busy)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), reserved);
+    drop((lock, wallet, abort, history));
+
+    let wallet = open_wallet(&root);
+    let history: Vec<_> = norito::decode_canonical(&std::fs::read(archive).unwrap()).unwrap();
+    let abort = verify_abort_history(&fixture, label, &history).unwrap();
+    assert_eq!((abort.transaction_hash(), abort.context_id()), observed);
+    assert_eq!(abort.receipt().reason, expired);
+    let outcome = VerifiedPrivateSettlementOutcome::Aborted(abort);
+    PrivateSettlementWallet::reconcile_verified(&wallet, round, &fixture.prepared, &outcome)
+        .unwrap();
+    let released = std::fs::read(&path).unwrap();
+    assert_ne!(released, reserved);
+    assert!(
+        wallet
+            .load()
+            .unwrap()
+            .0
+            .reservations
+            .iter()
+            .all(|row| row.input_ids.is_empty()
+                && row.pending.is_none()
+                && matches!(row.completion, Some(Completion::Aborted(_))))
+    );
+    PrivateSettlementWallet::reconcile_verified(&wallet, round, &fixture.prepared, &outcome)
+        .unwrap();
+    assert!(matches!(
+        wallet.reconcile_verified(round, &fixture.prepared, &fixture.receipt),
+        Err(Error::Binding)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), released);
+
+    // Start from the same reservations on the alternative settled fixture branch.
+    settled
+        .reconcile_verified(round, &fixture.prepared, &fixture.receipt)
+        .unwrap();
+    let settled_path = settled.directory.path().join(STATE_NAME);
+    let consumed = std::fs::read(&settled_path).unwrap();
+    assert!(matches!(
+        settled.release_verified_abort(round, &fixture.prepared, outcome.abort_receipt().unwrap()),
+        Err(Error::Binding)
+    ));
+    assert_eq!(std::fs::read(&settled_path).unwrap(), consumed);
+}
 
 #[test]
 fn verified_abort_releases_all_original_legs_atomically_and_keeps_a_restart_tombstone() {

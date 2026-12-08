@@ -168,7 +168,8 @@ enum NoritoBridgeLoader {
         "connect_norito_retail_fee_assessment_decode_v1",
         "connect_norito_private_settlement_committee_proof_response_verify_v1",
         "connect_norito_private_settlement_auditor_capsule_response_verify_with_request_v1",
-        "connect_norito_private_settlement_audit_approval_response_verify_v1"
+        "connect_norito_private_settlement_audit_approval_response_verify_v1",
+        "connect_norito_private_settlement_audit_approval_signature_domain_v1"
     ] + chainDiscriminantScopeRequiredSymbols + accelerationRequiredSymbols + mldsaRequiredSymbols
 
     private typealias BridgeAbiVersionFn = @convention(c) () -> UInt32

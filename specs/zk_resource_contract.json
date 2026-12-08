@@ -16382,6 +16382,27 @@
       },
       {
         "path": "crates/iroha_config/src/parameters/defaults.rs",
+        "reason": "Node-local private-settlement admission defaults: the per-sponsor quota of unbound sidecar records and bytes, and the Torii in-flight request permits per class and per account with their parse ceiling. They bound local custody and blocking work; a refusal is a local HTTP error and never meets a transaction.",
+        "symbols": [
+          "SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR",
+          "SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR",
+          "MAX_INFLIGHT_REQUESTS",
+          "MAX_INFLIGHT_REQUESTS_LIMIT",
+          "MAX_INFLIGHT_REQUESTS_PER_ACCOUNT"
+        ],
+        "module": [
+          "pub mod nexus {"
+        ],
+        "exprs": {
+          "SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR": "32",
+          "SIDECAR_MAX_UNBOUND_BYTES_PER_SPONSOR": "12 * 1024 * 1024 * SIDECAR_MAX_UNBOUND_RECORDS_PER_SPONSOR as u64",
+          "MAX_INFLIGHT_REQUESTS": "32",
+          "MAX_INFLIGHT_REQUESTS_LIMIT": "1_024",
+          "MAX_INFLIGHT_REQUESTS_PER_ACCOUNT": "8"
+        }
+      },
+      {
+        "path": "crates/iroha_config/src/parameters/defaults.rs",
         "reason": "Local storage budgets of a Nexus node (the cap on filesystem headroom reserved from automatic storage sizing, hot WSV memory, the enforcement scan interval, the pending evidence peer-key pool) and the retry and backlog limits of its relay worker: process-local pools and schedules that the consensus-policy digest leaves out. Exhausting one defers local work.",
         "symbols": [
           "AUTO_STORAGE_HEADROOM_MAX_BYTES",
@@ -21301,7 +21322,7 @@
         ]
       },
       {
-        "reason": "The private-settlement sidecar store: the record ceiling and the hard and default maxima of retained records and bytes, and the reconciliation page size. The configured values a node applies are the listed storage.config_private_settlement_sidecar_max_records and storage.config_private_settlement_sidecar_max_total_bytes; these are the store's own ceilings on them. The proof inside a record is the listed proof.private_settlement_max_proof_bytes.",
+        "reason": "The private-settlement sidecar store: the record ceiling and the hard and default maxima of retained records and bytes, the reconciliation page size, the per-record growth reserve and the admitted-record size it leaves, and the default per-sponsor quota of unbound records and bytes. All are local custody limits; a refusal is a local admission error that never meets a transaction. The configured values a node applies are the listed storage.config_private_settlement_sidecar_max_records and storage.config_private_settlement_sidecar_max_total_bytes; these are the store's own ceilings on them. The proof inside a record is the listed proof.private_settlement_max_proof_bytes.",
         "files": [
           {
             "path": "crates/iroha_core/src/private_settlement/sidecar_store.rs",
@@ -21311,7 +21332,11 @@
               "PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_TOTAL_BYTES_V1",
               "PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_RECORDS_V1",
               "PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_TOTAL_BYTES_V1",
-              "PRIVATE_SETTLEMENT_RECONCILIATION_MAX_PAGE_RECORDS_V1"
+              "PRIVATE_SETTLEMENT_RECONCILIATION_MAX_PAGE_RECORDS_V1",
+              "PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1",
+              "PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1",
+              "PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_RECORDS_PER_SPONSOR_V1",
+              "PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_BYTES_PER_SPONSOR_V1"
             ],
             "exprs": {
               "PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1": "12 * 1024 * 1024",
@@ -21319,7 +21344,11 @@
               "PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_TOTAL_BYTES_V1": "PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 * PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1 as u64",
               "PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_RECORDS_V1": "256",
               "PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_TOTAL_BYTES_V1": "PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 * PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_RECORDS_V1 as u64",
-              "PRIVATE_SETTLEMENT_RECONCILIATION_MAX_PAGE_RECORDS_V1": "256"
+              "PRIVATE_SETTLEMENT_RECONCILIATION_MAX_PAGE_RECORDS_V1": "256",
+              "PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1": "1024 * 1024",
+              "PRIVATE_SETTLEMENT_SIDECAR_MAX_ADMITTED_RECORD_BYTES_V1": "PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 - PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1",
+              "PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_RECORDS_PER_SPONSOR_V1": "32",
+              "PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_BYTES_PER_SPONSOR_V1": "PRIVATE_SETTLEMENT_SIDECAR_MAX_RECORD_BYTES_V1 * PRIVATE_SETTLEMENT_SIDECAR_DEFAULT_MAX_UNBOUND_RECORDS_PER_SPONSOR_V1 as u64"
             }
           }
         ]
@@ -27036,7 +27065,7 @@
         ]
       },
       {
-        "reason": "The private-settlement sidecar committed namespace contains at most the configured hard record ceiling plus one promotion overlap and one private staging child. Its distinct staging namespace holds only the retained exclusive writer lock and one interrupted native temporary. These are bounded local filesystem inventory checks, not consensus validity or proof qualification. Startup scans committed records sequentially; staging cleanup retains both original objects without a descriptor per committed record.",
+        "reason": "The private-settlement sidecar root can contain the hard record ceiling, one extra record during promotion, the staging and inventory directories, and the inventory size frame. Staging holds the retained exclusive writer lock and at most one interrupted native temporary. The inventory admits at most the hard record ceiling in numbered slots. Its size and slot frames each have a 256-byte local read limit. Startup validates committed files one at a time and retains the original staging files during cleanup.",
         "files": [
           {
             "path": "crates/iroha_core/src/private_settlement/sidecar_store.rs",
@@ -27045,8 +27074,17 @@
               "SIDECAR_MAX_STAGED_FILES_V1"
             ],
             "exprs": {
-              "SIDECAR_MAX_COMMITTED_NAMES_V1": "PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1 + 2",
+              "SIDECAR_MAX_COMMITTED_NAMES_V1": "PRIVATE_SETTLEMENT_SIDECAR_HARD_MAX_RECORDS_V1 + 4",
               "SIDECAR_MAX_STAGED_FILES_V1": "1"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/private_settlement/sidecar_store/inventory.rs",
+            "symbols": [
+              "MAX_FRAME_BYTES"
+            ],
+            "exprs": {
+              "MAX_FRAME_BYTES": "256"
             }
           }
         ]
