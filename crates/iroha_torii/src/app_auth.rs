@@ -23,9 +23,15 @@
 //!   rules.
 //! - The body hash is computed over the raw request body bytes.
 //! - Freshness validation rejects stale timestamps and replayed nonces.
+//! - Nonce retention must exceed the full accepted timestamp window. A timestamp
+//!   within `max_clock_skew` either side of node time is accepted, so the same
+//!   signed request stays admissible for `2 * max_clock_skew` and `nonce_ttl`
+//!   must outlast that, including after a reconfiguration.
+//! - A saturated replay cache rejects new nonces and never evicts live ones.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    fmt,
     num::NonZeroUsize,
     sync::{Arc, Mutex, OnceLock, RwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -73,10 +79,47 @@ pub use axum::http::{Method, Uri};
 pub struct CanonicalRequestAuthConfig {
     /// Maximum allowed clock skew for signed requests.
     pub max_clock_skew: Duration,
-    /// TTL for nonces retained for replay detection.
+    /// TTL for nonces retained for replay detection; must exceed twice
+    /// `max_clock_skew`.
     pub nonce_ttl: Duration,
     /// Maximum number of nonce entries held in memory for replay detection.
     pub replay_cache_capacity: NonZeroUsize,
+}
+
+/// Nonce retention too short to cover the accepted canonical-request timestamp window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CanonicalRequestAuthConfigError;
+
+impl fmt::Display for CanonicalRequestAuthConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(
+            "canonical request nonce TTL must be greater than twice the maximum clock skew",
+        )
+    }
+}
+
+impl std::error::Error for CanonicalRequestAuthConfigError {}
+
+impl CanonicalRequestAuthConfig {
+    /// Validate that a nonce cannot expire while its signed timestamp is still accepted.
+    ///
+    /// Freshness accepts a timestamp within `max_clock_skew` either side of node
+    /// time, so the same signed request stays admissible across a window of
+    /// `2 * max_clock_skew` and must be remembered for longer than that.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `nonce_ttl` does not outlast that window.
+    pub fn validate(self) -> Result<(), CanonicalRequestAuthConfigError> {
+        let replay_window = self
+            .max_clock_skew
+            .checked_mul(2)
+            .ok_or(CanonicalRequestAuthConfigError)?;
+        if self.nonce_ttl <= replay_window {
+            return Err(CanonicalRequestAuthConfigError);
+        }
+        Ok(())
+    }
 }
 
 impl Default for CanonicalRequestAuthConfig {
@@ -110,8 +153,11 @@ struct ReplayCacheConfig {
 
 impl From<CanonicalRequestAuthConfig> for ReplayCacheConfig {
     fn from(config: CanonicalRequestAuthConfig) -> Self {
+        // `CanonicalRequestAuthConfig::validate` keeps the TTL above the skew
+        // window, so it is used as configured rather than silently clamped.
+        debug_assert!(config.validate().is_ok());
         Self {
-            ttl: config.nonce_ttl.max(Duration::from_secs(1)),
+            ttl: config.nonce_ttl,
             capacity: config.replay_cache_capacity,
         }
     }
@@ -120,8 +166,12 @@ impl From<CanonicalRequestAuthConfig> for ReplayCacheConfig {
 /// Outcome of recording a nonce in the replay cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NonceCheck {
+    /// Nonce accepted and retained for the whole freshness window.
     Fresh,
+    /// Nonce is still live in the cache.
     Replayed,
+    /// No nonce can be admitted: every slot holds a live nonce, or the retention
+    /// window is not representable on the monotonic clock.
     CacheFull,
 }
 
@@ -153,13 +203,19 @@ impl ReplayCache {
     }
 
     fn check_and_insert(&self, key: String) -> NonceCheck {
-        let now = Instant::now();
-        let (expires_at, capacity) = {
+        self.check_and_insert_at(key, Instant::now())
+    }
+
+    fn check_and_insert_at(&self, key: String, now: Instant) -> NonceCheck {
+        let (ttl, capacity) = {
             let replay_config = self
                 .config
                 .read()
                 .expect("canonical request replay cache config lock");
-            (now + replay_config.ttl, replay_config.capacity)
+            (replay_config.ttl, replay_config.capacity)
+        };
+        let Some(expires_at) = now.checked_add(ttl) else {
+            return NonceCheck::CacheFull;
         };
         let mut order = self
             .order
@@ -211,6 +267,7 @@ struct CanonicalRequestAuthRuntime {
 
 impl CanonicalRequestAuthRuntime {
     fn new(config: CanonicalRequestAuthConfig) -> Self {
+        debug_assert!(config.validate().is_ok());
         Self {
             config,
             replay_cache: Arc::new(ReplayCache::new(config)),
@@ -231,12 +288,25 @@ fn auth_runtime_snapshot() -> (CanonicalRequestAuthConfig, Arc<ReplayCache>) {
 }
 
 /// Configure app-facing canonical request freshness enforcement.
-pub fn configure(config: CanonicalRequestAuthConfig) {
+///
+/// Live nonces are kept across a reconfiguration, and the new window is
+/// rejected before it is applied if it would let a nonce expire while its
+/// request is still fresh.
+///
+/// # Errors
+///
+/// Returns an error when `nonce_ttl` does not outlast the full accepted
+/// timestamp window (`2 * max_clock_skew`).
+pub fn configure(
+    config: CanonicalRequestAuthConfig,
+) -> Result<(), CanonicalRequestAuthConfigError> {
+    config.validate()?;
     let mut guard = auth_runtime()
         .write()
         .expect("canonical request auth config lock");
     guard.config = config;
     guard.replay_cache.configure(config);
+    Ok(())
 }
 
 /// Authenticated canonical request identity.
@@ -792,14 +862,14 @@ mod tests {
         struct Guard(std::sync::MutexGuard<'static, ()>);
         impl Drop for Guard {
             fn drop(&mut self) {
-                configure(CanonicalRequestAuthConfig::default());
+                configure(CanonicalRequestAuthConfig::default()).expect("default app-auth config");
             }
         }
         let guard = TEST_LOCK
             .get_or_init(|| Mutex::new(()))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        configure(config);
+        configure(config).expect("valid app-auth test config");
         Guard(guard)
     }
 
@@ -1081,6 +1151,64 @@ mod tests {
     }
 
     #[test]
+    fn replay_cache_outlives_the_skew_window() {
+        let config = CanonicalRequestAuthConfig::default();
+        let skew_window = config.max_clock_skew * 2;
+        let cache = ReplayCache::new(config);
+        let start = Instant::now();
+
+        assert_eq!(
+            cache.check_and_insert_at("nonce".to_owned(), start),
+            NonceCheck::Fresh
+        );
+        // Still remembered at the last instant its signed timestamp is accepted.
+        assert_eq!(
+            cache.check_and_insert_at("nonce".to_owned(), start + skew_window),
+            NonceCheck::Replayed
+        );
+        // Retention is bounded: the slot is released once the TTL elapses.
+        assert_eq!(
+            cache.check_and_insert_at("nonce".to_owned(), start + config.nonce_ttl),
+            NonceCheck::Fresh
+        );
+    }
+
+    #[test]
+    fn config_rejects_nonce_retention_below_skew_window() {
+        let _guard = test_guard(CanonicalRequestAuthConfig::default());
+        CanonicalRequestAuthConfig::default()
+            .validate()
+            .expect("default app-auth config");
+
+        // A request timestamped `now - 60s` is accepted until `now + 60s`, so 120s of
+        // retention leaves the last instant of the window unprotected.
+        let too_short = CanonicalRequestAuthConfig {
+            max_clock_skew: Duration::from_secs(60),
+            nonce_ttl: Duration::from_secs(120),
+            ..CanonicalRequestAuthConfig::default()
+        };
+        assert_eq!(too_short.validate(), Err(CanonicalRequestAuthConfigError));
+        CanonicalRequestAuthConfig {
+            nonce_ttl: Duration::from_secs(121),
+            ..too_short
+        }
+        .validate()
+        .expect("retention longer than the skew window is accepted");
+
+        // A reconfiguration cannot shrink retention below the window either.
+        assert_eq!(configure(too_short), Err(CanonicalRequestAuthConfigError));
+        let (live, _) = auth_runtime_snapshot();
+        assert_eq!(
+            live.nonce_ttl,
+            CanonicalRequestAuthConfig::default().nonce_ttl
+        );
+        assert_eq!(
+            live.max_clock_skew,
+            CanonicalRequestAuthConfig::default().max_clock_skew
+        );
+    }
+
+    #[test]
     fn configure_preserves_replay_cache_entries() {
         let _guard = test_guard(CanonicalRequestAuthConfig::default());
         let account = ALICE_ID.clone();
@@ -1118,7 +1246,8 @@ mod tests {
         configure(CanonicalRequestAuthConfig {
             max_clock_skew: Duration::from_secs(120),
             ..CanonicalRequestAuthConfig::default()
-        });
+        })
+        .expect("valid reconfigured app-auth window");
         let err = verify_canonical_request(&state, &headers, &method, &uri, &[], None)
             .expect_err("replay must still fail after reconfigure");
         match err {

@@ -18,10 +18,17 @@
 //! <nonce>
 //! ```
 //!
-//! Replay protection is enforced via a bounded in-memory nonce cache.
+//! Replay protection is enforced via a bounded in-memory nonce cache. Two invariants keep it
+//! sound:
+//! - Nonce retention must exceed the full accepted timestamp window. Freshness accepts a
+//!   timestamp up to `max_clock_skew` either side of node time, so a request stays
+//!   admissible for `2 * max_clock_skew`; `nonce_ttl` must be longer than that or a nonce
+//!   could expire while its request is still fresh.
+//! - A saturated cache rejects new nonces instead of evicting live ones.
 
 use std::{
     collections::{HashSet, VecDeque},
+    fmt,
     num::NonZeroUsize,
     sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -143,8 +150,12 @@ impl IntoResponse for OperatorSignatureError {
 /// Outcome of recording a nonce in the replay cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NonceCheck {
+    /// Nonce accepted and retained for the whole freshness window.
     Fresh,
+    /// Nonce is still live in the cache.
     Replayed,
+    /// No nonce can be admitted: every slot holds a live nonce, or the retention
+    /// window is not representable on the monotonic clock.
     CacheFull,
 }
 
@@ -159,9 +170,15 @@ struct ReplayCache {
 }
 
 impl ReplayCache {
+    /// Build a cache retaining nonces for `ttl`.
+    ///
+    /// `ttl` is validated against the freshness window by
+    /// [`OperatorSignatures::new`], so it is used as configured rather than
+    /// silently clamped.
     fn new(ttl: Duration, capacity: NonZeroUsize) -> Self {
+        debug_assert!(!ttl.is_zero(), "operator nonce retention must be non-zero");
         Self {
-            ttl: ttl.max(Duration::from_secs(1)),
+            ttl,
             capacity,
             entries: DashMap::new(),
             order: Mutex::new(VecDeque::new()),
@@ -169,8 +186,13 @@ impl ReplayCache {
     }
 
     fn check_and_insert(&self, key: String) -> NonceCheck {
-        let now = Instant::now();
-        let expires_at = now + self.ttl;
+        self.check_and_insert_at(key, Instant::now())
+    }
+
+    fn check_and_insert_at(&self, key: String, now: Instant) -> NonceCheck {
+        let Some(expires_at) = now.checked_add(self.ttl) else {
+            return NonceCheck::CacheFull;
+        };
         let mut order = self
             .order
             .lock()
@@ -215,6 +237,38 @@ impl ReplayCache {
     }
 }
 
+/// Nonce retention too short to cover the accepted operator-request timestamp window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OperatorSignatureConfigError;
+
+impl fmt::Display for OperatorSignatureConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(
+            "operator signature nonce TTL must be greater than twice the maximum clock skew",
+        )
+    }
+}
+
+impl std::error::Error for OperatorSignatureConfigError {}
+
+/// Validate that an operator nonce cannot expire while its signed timestamp is still accepted.
+///
+/// Freshness accepts a timestamp within `max_clock_skew` either side of node
+/// time, so the same signed request stays admissible across a window of
+/// `2 * max_clock_skew` and must be remembered for longer than that.
+fn validate_retention(
+    config: &ToriiOperatorSignatures,
+) -> Result<(), OperatorSignatureConfigError> {
+    let replay_window = config
+        .max_clock_skew
+        .checked_mul(2)
+        .ok_or(OperatorSignatureConfigError)?;
+    if config.nonce_ttl <= replay_window {
+        return Err(OperatorSignatureConfigError);
+    }
+    Ok(())
+}
+
 /// Signature-based operator authentication state.
 pub struct OperatorSignatures {
     enabled: bool,
@@ -227,15 +281,23 @@ pub struct OperatorSignatures {
 }
 
 impl OperatorSignatures {
+    /// Build operator-signature authentication.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `nonce_ttl` does not outlast the full accepted
+    /// timestamp window (`2 * max_clock_skew`), because a nonce pruned as
+    /// expired while its request is still fresh can be replayed.
     pub fn new(
         config: ToriiOperatorSignatures,
         node_public_key: PublicKey,
         max_body_bytes: u64,
         _telemetry: crate::routing::MaybeTelemetry,
-    ) -> Self {
+    ) -> Result<Self, OperatorSignatureConfigError> {
+        validate_retention(&config)?;
         let max_body_bytes = usize::try_from(max_body_bytes).unwrap_or(usize::MAX);
         let allowed_public_keys = config.allowed_public_keys.into_iter().collect();
-        Self {
+        Ok(Self {
             enabled: config.enabled,
             allow_node_key: config.allow_node_key,
             allowed_public_keys,
@@ -243,7 +305,7 @@ impl OperatorSignatures {
             max_clock_skew: config.max_clock_skew,
             replay_cache: ReplayCache::new(config.nonce_ttl, config.replay_cache_capacity),
             max_body_bytes,
-        }
+        })
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -499,7 +561,8 @@ mod tests {
             key_pair.public_key().clone(),
             1024,
             crate::routing::MaybeTelemetry::disabled(),
-        );
+        )
+        .expect("valid operator signature config");
         let uri: crate::Uri = "/v1/configuration".parse().unwrap();
         let body = b"{}";
         let ts = OperatorSignatures::now_unix_ms();
@@ -558,6 +621,7 @@ mod tests {
             1024,
             crate::routing::MaybeTelemetry::disabled(),
         )
+        .expect("valid operator signature config")
     }
 
     fn headers_with_nonce(
@@ -650,6 +714,66 @@ mod tests {
     }
 
     #[test]
+    fn operator_signatures_reject_nonce_retention_below_skew_window() {
+        let key_pair = KeyPair::random();
+        let mut cfg = ToriiOperatorSignatures::default();
+        cfg.max_clock_skew = Duration::from_secs(60);
+        // A request timestamped `now - 60s` is accepted until `now + 60s`, so 120s of
+        // retention leaves the last instant of the window unprotected.
+        cfg.nonce_ttl = Duration::from_secs(120);
+        let err = OperatorSignatures::new(
+            cfg.clone(),
+            key_pair.public_key().clone(),
+            1024,
+            crate::routing::MaybeTelemetry::disabled(),
+        )
+        .err()
+        .expect("retention must cover the full skew window");
+        assert_eq!(err, OperatorSignatureConfigError);
+
+        cfg.nonce_ttl = Duration::from_secs(121);
+        OperatorSignatures::new(
+            cfg,
+            key_pair.public_key().clone(),
+            1024,
+            crate::routing::MaybeTelemetry::disabled(),
+        )
+        .expect("retention longer than the skew window is accepted");
+
+        // The shipped defaults must satisfy the same invariant.
+        OperatorSignatures::new(
+            ToriiOperatorSignatures::default(),
+            key_pair.public_key().clone(),
+            1024,
+            crate::routing::MaybeTelemetry::disabled(),
+        )
+        .expect("default operator signature config");
+    }
+
+    #[test]
+    fn operator_replay_cache_outlives_the_skew_window() {
+        let cfg = ToriiOperatorSignatures::default();
+        let skew_window = cfg.max_clock_skew * 2;
+        let cache = ReplayCache::new(cfg.nonce_ttl, cfg.replay_cache_capacity);
+        let start = Instant::now();
+
+        assert_eq!(
+            cache.check_and_insert_at("nonce".to_owned(), start),
+            NonceCheck::Fresh
+        );
+        // Still remembered at the last instant its signed timestamp is accepted.
+        assert_eq!(
+            cache.check_and_insert_at("nonce".to_owned(), start + skew_window),
+            NonceCheck::Replayed
+        );
+        // Retention is bounded: the slot is released once the TTL elapses.
+        assert_eq!(
+            cache.check_and_insert_at("nonce".to_owned(), start + cfg.nonce_ttl),
+            NonceCheck::Fresh
+        );
+    }
+
+    #[test]
     fn operator_signatures_accepts_valid_signature() {
         let key_pair = KeyPair::random();
         let cfg = ToriiOperatorSignatures {
@@ -665,7 +789,8 @@ mod tests {
             KeyPair::random().public_key().clone(),
             1024,
             crate::routing::MaybeTelemetry::disabled(),
-        );
+        )
+        .expect("valid operator signature config");
 
         let uri: crate::Uri = "/v1/configuration?b=2&a=1".parse().unwrap();
         let body = b"{\"foo\":1}";
@@ -691,7 +816,8 @@ mod tests {
             key_pair.public_key().clone(),
             1024,
             crate::routing::MaybeTelemetry::disabled(),
-        );
+        )
+        .expect("valid operator signature config");
         let uri: crate::Uri = iroha_torii_shared::uri::CONFIGURATION.parse().unwrap();
         let headers = signed_request_headers(&key_pair, &crate::Method::GET, &uri, &[]);
 
@@ -711,12 +837,15 @@ mod tests {
         cfg.enabled = false;
         Arc::get_mut(&mut app)
             .expect("unique app state required")
-            .operator_signatures = Arc::new(OperatorSignatures::new(
-            cfg,
-            node_public_key,
-            iroha_config::parameters::defaults::torii::MAX_CONTENT_LEN.get(),
-            telemetry,
-        ));
+            .operator_signatures = Arc::new(
+            OperatorSignatures::new(
+                cfg,
+                node_public_key,
+                iroha_config::parameters::defaults::torii::MAX_CONTENT_LEN.get(),
+                telemetry,
+            )
+            .expect("valid operator signature config"),
+        );
         assert!(!app.operator_signatures.is_enabled());
 
         let operator_layer = axum::middleware::from_fn_with_state::<

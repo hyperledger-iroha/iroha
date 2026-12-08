@@ -14736,6 +14736,10 @@ pub struct Torii {
     #[config(default = "defaults::torii::app_auth::MAX_CLOCK_SKEW_SECS")]
     pub app_auth_max_clock_skew_secs: u64,
     /// TTL for signed app-facing request nonces retained for replay detection (seconds).
+    ///
+    /// Must be greater than twice `app_auth_max_clock_skew_secs`: a signed request stays
+    /// admissible across the whole skew window, so a shorter TTL would let its nonce expire
+    /// while it can still be replayed. Torii rejects shorter values at startup.
     #[config(default = "defaults::torii::app_auth::NONCE_TTL_SECS")]
     pub app_auth_nonce_ttl_secs: u64,
     /// Maximum number of app-facing request nonces held in memory for replay detection.
@@ -15662,6 +15666,10 @@ pub struct ToriiOperatorSignatures {
     #[config(default = "defaults::torii::operator_signatures::MAX_CLOCK_SKEW_SECS")]
     pub max_clock_skew_secs: u64,
     /// TTL for operator nonces retained for replay detection (seconds).
+    ///
+    /// Must be greater than twice `max_clock_skew_secs`: a signed request stays admissible
+    /// across the whole skew window, so a shorter TTL would let its nonce expire while it can
+    /// still be replayed. Torii rejects shorter values at startup.
     #[config(default = "defaults::torii::operator_signatures::NONCE_TTL_SECS")]
     pub nonce_ttl_secs: u64,
     /// Maximum number of nonces retained for replay detection.
