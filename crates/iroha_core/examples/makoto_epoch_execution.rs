@@ -45,6 +45,26 @@ fn snapshot(chain: &CertifiedTestChain, out: &Path) -> Result<WorldStateSnapshot
             norito::codec::encode_adaptive(currency),
         )?;
     }
+    let mut keys = view
+        .consensus_keys()
+        .iter()
+        .map(|(id, entry)| (id.clone(), entry.clone()))
+        .collect::<Vec<_>>();
+    keys.sort_by_cached_key(|(id, _)| norito::codec::encode_adaptive(id));
+    fs::write(
+        out.join("election-keys.bare"),
+        norito::codec::encode_adaptive(&keys),
+    )?;
+    let mut pulses = view
+        .global_beacon_pulses()
+        .iter()
+        .map(|(_, pulse)| *pulse)
+        .collect::<Vec<_>>();
+    pulses.sort_by_key(|pulse| pulse.height);
+    fs::write(
+        out.join("election-pulses.bare"),
+        norito::codec::encode_adaptive(&pulses),
+    )?;
     if let Some(latest) = view.global_beacon_latest_pulse().get(&0) {
         fs::write(
             out.join("beacon-latest.bare"),
