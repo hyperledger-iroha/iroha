@@ -1634,6 +1634,7 @@ pub struct WsvHost {
     axt_policy_overridden: bool,
     contract_runtime_invoker: Option<AccountId>,
     contract_runtime_address: Option<ContractAddress>,
+    contract_subject_payload: Option<std::sync::Arc<[u8]>>,
     contract_runtime_entrypoint: Option<String>,
     contract_fixture_state_scope: Option<ContractAddress>,
     contract_execution_budget: iroha_allocation::AllocationBudget,
@@ -1660,6 +1661,7 @@ struct WsvHostSnapshot {
     axt_policy_overridden: bool,
     contract_runtime_invoker: Option<AccountId>,
     contract_runtime_address: Option<ContractAddress>,
+    contract_subject_payload: Option<std::sync::Arc<[u8]>>,
     contract_runtime_entrypoint: Option<String>,
     contract_fixture_state_scope: Option<ContractAddress>,
     contract_execution_budget: iroha_allocation::AllocationBudget,
@@ -1718,6 +1720,13 @@ impl WsvHost {
             | crate::syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS
             | crate::syscalls::SYSCALL_SYSVAR_BLOCK_HEIGHT
             | crate::syscalls::SYSCALL_SYSVAR_CHAIN_ID => Self::sysvar_gas(0),
+            crate::syscalls::SYSCALL_SYSVAR_CONTRACT_SUBJECT => {
+                let subject = self
+                    .contract_subject_payload
+                    .as_deref()
+                    .ok_or(VMError::Trap(VmTrap::PermissionDenied))?;
+                Self::sysvar_gas(subject.len())
+            }
             crate::syscalls::SYSCALL_SYSVAR_CONTRACT_ADDRESS => Self::sysvar_gas(
                 self.contract_runtime_address
                     .as_ref()
@@ -1757,6 +1766,7 @@ impl WsvHost {
             axt_policy_overridden: false,
             contract_runtime_invoker: None,
             contract_runtime_address: None,
+            contract_subject_payload: None,
             contract_runtime_entrypoint: None,
             contract_fixture_state_scope: None,
             contract_execution_budget: iroha_allocation::AllocationBudget::new(128 * 1024 * 1024),
@@ -1779,6 +1789,7 @@ impl WsvHost {
         self.caller = Self::materialize_subject_account(&mut self.wsv, &caller);
         self.contract_runtime_invoker = None;
         self.contract_runtime_address = None;
+        self.contract_subject_payload = None;
         self.contract_runtime_entrypoint = None;
     }
     /// Provide public inputs retrievable via `SYSCALL_GET_PUBLIC_INPUT`.
@@ -1826,6 +1837,7 @@ impl WsvHost {
             axt_policy_overridden: self.axt_policy_overridden,
             contract_runtime_invoker: self.contract_runtime_invoker.clone(),
             contract_runtime_address: self.contract_runtime_address.clone(),
+            contract_subject_payload: self.contract_subject_payload.clone(),
             contract_runtime_entrypoint: self.contract_runtime_entrypoint.clone(),
             contract_fixture_state_scope: self.contract_fixture_state_scope.clone(),
             contract_execution_budget: self.contract_execution_budget.clone(),
@@ -1851,6 +1863,7 @@ impl WsvHost {
         self.axt_policy_overridden = snapshot.axt_policy_overridden;
         self.contract_runtime_invoker = snapshot.contract_runtime_invoker.clone();
         self.contract_runtime_address = snapshot.contract_runtime_address.clone();
+        self.contract_subject_payload = snapshot.contract_subject_payload.clone();
         self.contract_runtime_entrypoint = snapshot.contract_runtime_entrypoint.clone();
         self.contract_fixture_state_scope = snapshot.contract_fixture_state_scope.clone();
         self.contract_execution_budget = snapshot.contract_execution_budget.clone();
@@ -2160,12 +2173,14 @@ impl WsvHost {
                 "contract runtime entrypoint must be a non-empty canonical selector".into(),
             );
         }
+        let subject = contract.subject_id();
+        let payload = encode_canonical_norito(&subject).map_err(|error| error.to_string())?;
         let invoker = Self::materialize_subject_account(&mut self.wsv, &invoker);
-        let contract_subject =
-            Self::materialize_subject_account(&mut self.wsv, &contract.subject_id());
+        let contract_subject = Self::materialize_subject_account(&mut self.wsv, &subject);
         self.caller = contract_subject;
         self.contract_runtime_invoker = Some(invoker);
         self.contract_runtime_address = Some(contract);
+        self.contract_subject_payload = Some(payload.into());
         self.contract_runtime_entrypoint = Some(entrypoint);
         Ok(())
     }
@@ -2174,6 +2189,7 @@ impl WsvHost {
         self.caller = Self::materialize_subject_account(&mut self.wsv, &authority);
         self.contract_runtime_invoker = None;
         self.contract_runtime_address = None;
+        self.contract_subject_payload = None;
         self.contract_runtime_entrypoint = None;
     }
     fn context_authority_subject(&self) -> AccountId {
@@ -4326,12 +4342,11 @@ impl IVMHost for WsvHost {
                 Ok(Self::sysvar_gas(payload.len()))
             }
             syscalls::SYSCALL_SYSVAR_CONTRACT_SUBJECT => {
-                let contract = self
-                    .contract_runtime_address
-                    .as_ref()
+                let payload = self
+                    .contract_subject_payload
+                    .as_deref()
                     .ok_or(VMError::Trap(VmTrap::PermissionDenied))?;
-                let payload = encode_canonical_norito(&contract.subject_id())?;
-                let pointer = Self::alloc_tlv_payload(vm, PointerType::AccountId, &payload)?;
+                let pointer = Self::alloc_tlv_payload(vm, PointerType::AccountId, payload)?;
                 vm.write_register(10, pointer)?;
                 Ok(Self::sysvar_gas(payload.len()))
             }
