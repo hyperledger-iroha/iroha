@@ -10,8 +10,8 @@ use iroha_core::{
 use iroha_data_model::block::decode_framed_signed_block;
 use iroha_sumeragi::{
     availability::{AvailableBody, verify_availability},
-    crypto::{Signer, Verifier, form_tc},
-    message::{Proposal, ProposalMessage, TimeoutVote, WireMessage},
+    crypto::{Signer, Verifier, form_qc, form_tc},
+    message::{Proposal, ProposalMessage, TimeoutVote, Vote, VoteKind, WireMessage},
     topology::Topology,
     types::Signature,
 };
@@ -21,11 +21,10 @@ use std::{fs, path::Path};
 /// The application bytes must already carry H2/view1. The prepared source can
 /// have a different author; all returned availability evidence is generated anew.
 pub(super) fn first(
-    chain: &CertifiedTestChain,
+    chain: &mut CertifiedTestChain,
     source: &AvailableBody,
     out: &Path,
 ) -> Result<(AvailableBody, Signers)> {
-    let state = chain.state().world_view();
     let instance = chain.instance();
     let height = 2;
     let decoded = decode_framed_signed_block(source.payload().as_slice())?;
@@ -37,7 +36,13 @@ pub(super) fn first(
         ),
         (height, 1)
     );
-    let slot = state.consensus_schedule().ready(height)?;
+    let (slot, window) = {
+        let state = chain.state().world_view();
+        (
+            state.consensus_schedule().ready(height)?.clone(),
+            state.parameters().sumeragi().demotion_window.get(),
+        )
+    };
     let cfg = slot.height_config()?;
     let crypto = BlsCrypto::new();
     for member in &slot.epoch.committee {
@@ -50,7 +55,7 @@ pub(super) fn first(
         &cfg.committee,
         height,
         1,
-        state.parameters().sumeragi().demotion_window.get(),
+        window,
         &[],
     );
     let verifier = Verifier::new(&crypto, &instance, &cfg.epoch.id, &cfg.committee);
@@ -170,6 +175,63 @@ pub(super) fn first(
     wrong.justify = Some(changed);
     sign(&mut wrong)?;
     fs::write(out.join("wrong-timeout.nrt"), envelope(wrong)?)?;
+    // A valid timeout with a carried PrepareQC requires a re-proposal of the
+    // locked header. The original view-one candidate is fresh and differs.
+    let alternate = chain.author_proposal(chain.proposal(None, vec![]), Default::default());
+    let mut prior = alternate.header().clone();
+    prior.proposer = topo.leader(0);
+    prior.skipped_leaders.clear();
+    let prior = chain.author_payload(prior, alternate.payload().as_slice().to_vec());
+    let locked_hash = prior.header().hash(&crypto);
+    let prior_result = chain.begin_available_proposal(prior)?.result();
+    assert_ne!(locked_hash, proposal.block_hash(&crypto));
+    let mut prepares = Vec::new();
+    for &seat in topo.round(0).set_a() {
+        let mut vote = Vote {
+            kind: VoteKind::Prepare,
+            instance,
+            epoch: cfg.epoch.id,
+            height,
+            view: 0,
+            block_hash: locked_hash,
+            result: prior_result,
+            signer: seat,
+            sig: Signature([0; 96]),
+        };
+        vote.sig = owner(seat)?
+            .sign(&vote.preimage())
+            .map_err(|e| format!("{e:?}"))?;
+        prepares.push(vote);
+    }
+    let lock = form_qc(
+        &crypto,
+        cfg.committee.n(),
+        &prepares.iter().collect::<Vec<_>>(),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    verifier.verify_qc(&lock).map_err(|e| format!("{e:?}"))?;
+    let mut locked_votes = votes;
+    locked_votes[0].high_pqc = Some(lock.clone());
+    locked_votes[0].sig = owner(locked_votes[0].signer)?
+        .sign(&locked_votes[0].preimage())
+        .map_err(|e| format!("{e:?}"))?;
+    let locked_tc = form_tc(
+        &crypto,
+        cfg.committee.n(),
+        &locked_votes.iter().collect::<Vec<_>>(),
+    )
+    .map_err(|e| format!("{e:?}"))?;
+    verifier
+        .verify_tc(&locked_tc)
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(locked_tc.high_pqc.as_ref(), Some(&lock));
+    let mut locked = proposal.clone();
+    locked.justify = Some(locked_tc);
+    sign(&mut locked)?;
+    verifier
+        .verify_proposal_signature(leader, &locked)
+        .map_err(|e| format!("{e:?}"))?;
+    fs::write(out.join("locked-timeout.nrt"), envelope(locked)?)?;
     let mut damaged = proposal;
     damaged.sig.0[0] ^= 1;
     assert!(
