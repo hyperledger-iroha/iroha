@@ -208,6 +208,31 @@ fn main() -> Result<()> {
         ],
         &[1, 130],
         &output.join("height-3"),
+    )?;
+    let fourth = output.join("height-4");
+    fs::create_dir_all(&fourth)?;
+    fs::write(fourth.join("genesis-amx.bare"), &amx)?;
+    // The transfer itself fits the payer's balance. Its retained charge does not
+    // fit the business overlay, so stock settlement must roll that overlay back.
+    let available = {
+        let view = chain.state().world_view();
+        view.assets()
+            .get(&assets[0])
+            .ok_or("missing funded payer")?
+            .0
+            .clone()
+    };
+    let transfer = available.checked_sub(&Quantity::one())?;
+    capture_height(
+        &mut chain,
+        &keys,
+        &id,
+        &[
+            vec![Transfer::asset_quantity(assets[0].clone(), transfer, accounts[1].clone()).into()],
+            vec![Log::new(iroha_data_model::Level::INFO, "settled".into()).into()],
+        ],
+        &[130, 1],
+        &fourth,
     )
 }
 
@@ -449,7 +474,12 @@ fn capture_height(
     }
     let proposal = chain.proposal(None, transactions);
     fs::write(output.join("block.nrt"), payload::encode(&proposal)?)?;
-    let mut pending = chain.begin_proposal(proposal, Default::default())?;
+    let available = chain.author_proposal(proposal, Default::default());
+    let original_header = norito::encode_canonical(available.header())?;
+    let original_availability = norito::encode_canonical(available.availability())?;
+    fs::write(output.join("core-header.nrt"), &original_header)?;
+    fs::write(output.join("availability.nrt"), &original_availability)?;
+    let mut pending = chain.begin_available_proposal(available)?;
     let dest = output.to_owned();
     pending.inspect(move |p| {
         p.witness.fastpq_originals_for_testing(
@@ -503,6 +533,12 @@ fn capture_height(
             )
         })?;
     let committed = pending.publish(Signers::Quorum)?;
+    let certificate = committed
+        .block()
+        .commit_certificate()
+        .ok_or("missing committed certificate")?;
+    assert_eq!(certificate.consensus_header(), original_header.as_slice());
+    assert_eq!(certificate.availability(), original_availability.as_slice());
     drop(pending);
     if height == 3 {
         let pure = output.join("schedule-parameter-lag");
