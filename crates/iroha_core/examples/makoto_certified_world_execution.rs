@@ -1275,6 +1275,26 @@ fn capture_assets(
                     iroha_data_model::ValidationFail::NotPermitted(reason),
                 ),
             )) if &**reason == "authority cannot burn this resource" => 138,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::Repetition(error),
+                    ),
+                ),
+            )) if *error.instruction() == iroha_data_model::isi::InstructionType::Grant
+                && matches!(error.id, iroha_data_model::id::IdBox::Permission(_)) =>
+            {
+                139
+            }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::Find(
+                            iroha_data_model::query::error::FindError::Permission(_),
+                        ),
+                    ),
+                ),
+            )) => 140,
             Err(iri) if account_metadata::missing_key(iri) => 136,
             other => {
                 return Err(

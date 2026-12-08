@@ -11,6 +11,7 @@ pub(super) enum Mode {
     NoGrants,
     Batch,
     Mixed,
+    Permissions,
 }
 impl Mode {
     pub(super) fn parse(option: Option<&str>) -> Option<Self> {
@@ -22,6 +23,7 @@ impl Mode {
             Some("--supply-definition-grants") => Some(Self::DefinitionGrants),
             Some("--supply-no-grants") => Some(Self::NoGrants),
             Some("--supply-batches") => Some(Self::Batch),
+            Some("--ledger-permissions") => Some(Self::Permissions),
             Some("--mixed-assets") => Some(Self::Mixed),
             _ => None,
         }
@@ -124,7 +126,26 @@ pub(super) fn cases(
         };
         let burn =
             |amount: u32| -> InstructionBox { Burn::asset_quantity(amount, payer.clone()).into() };
-        if mode == Mode::Mixed {
+        if mode == Mode::Permissions {
+            let token: iroha_data_model::permission::Permission =
+                iroha_executor_data_model::permission::account::CanModifyAccountMetadata {
+                    account: accounts[0].clone(),
+                }
+                .into();
+            let grant = || -> InstructionBox {
+                Grant::account_permission(token.clone(), accounts[1].clone()).into()
+            };
+            let revoke = || -> InstructionBox {
+                Revoke::account_permission(token.clone(), accounts[1].clone()).into()
+            };
+            vec![
+                ("grant", vec![vec![grant()]], vec![1]),
+                ("duplicate", vec![vec![grant()]], vec![139]),
+                ("revoke", vec![vec![revoke()]], vec![1]),
+                ("missing", vec![vec![revoke()]], vec![140]),
+                ("rollback-grant", vec![vec![grant(), grant()]], vec![139]),
+            ]
+        } else if mode == Mode::Mixed {
             let from_receiver = |amount: u32| -> InstructionBox {
                 Burn::asset_quantity(amount, receiver.clone()).into()
             };
