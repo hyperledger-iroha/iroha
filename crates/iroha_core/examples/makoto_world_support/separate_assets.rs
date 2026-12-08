@@ -10,6 +10,7 @@ pub(super) enum Mode {
     DefinitionGrants,
     NoGrants,
     Batch,
+    Mixed,
 }
 impl Mode {
     pub(super) fn parse(option: Option<&str>) -> Option<Self> {
@@ -21,6 +22,7 @@ impl Mode {
             Some("--supply-definition-grants") => Some(Self::DefinitionGrants),
             Some("--supply-no-grants") => Some(Self::NoGrants),
             Some("--supply-batches") => Some(Self::Batch),
+            Some("--mixed-assets") => Some(Self::Mixed),
             _ => None,
         }
     }
@@ -54,7 +56,10 @@ pub(super) fn genesis(
                 .into(),
         );
     }
-    if matches!(mode, Mode::Supply | Mode::Shared | Mode::Batch) {
+    if matches!(
+        mode,
+        Mode::Supply | Mode::Shared | Mode::Batch | Mode::Mixed
+    ) {
         cfg.genesis_instructions.push(
             Transfer::asset_definition(
                 AccountId::new(cfg.genesis_key.public_key().clone()),
@@ -119,7 +124,37 @@ pub(super) fn cases(
         };
         let burn =
             |amount: u32| -> InstructionBox { Burn::asset_quantity(amount, payer.clone()).into() };
-        if mode == Mode::Batch {
+        if mode == Mode::Mixed {
+            let from_receiver = |amount: u32| -> InstructionBox {
+                Burn::asset_quantity(amount, receiver.clone()).into()
+            };
+            vec![
+                (
+                    "ordered-transfers",
+                    vec![vec![
+                        transfer(60),
+                        mint(25, &payer),
+                        transfer(50),
+                        from_receiver(5),
+                        transfer(15),
+                    ]],
+                    vec![1],
+                ),
+                (
+                    "rollback-transfers",
+                    vec![vec![transfer(200), mint(5, &payer), transfer(1000)]],
+                    vec![0],
+                ),
+                (
+                    "two-transfer-sets",
+                    vec![
+                        vec![mint(10, &payer), transfer(59)],
+                        vec![transfer(1), transfer(400), burn(4)],
+                    ],
+                    vec![1, 1],
+                ),
+            ]
+        } else if mode == Mode::Batch {
             let from_receiver = |amount: u32| -> InstructionBox {
                 Burn::asset_quantity(amount, receiver.clone()).into()
             };
