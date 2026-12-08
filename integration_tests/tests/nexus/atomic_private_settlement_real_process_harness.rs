@@ -5474,6 +5474,64 @@ fn controller_readiness_status_v1(
 }
 
 #[test]
+fn controller_readiness_takes_the_startup_deadline_on_every_network_path() {
+    // D10b: the happy-day smoke (with its restart and cold one-call variants), the retained
+    // benchmark session, and the fault and leakage runs all start a network and then check
+    // controller readiness. Each must use the startup rule: the start time taken before the
+    // network starts plus that network's startup budget, with typed transient refusals
+    // retried until that deadline. No path keeps the single status read.
+    let call = ["verify_controller_readiness(", "&network, &runtime, "].concat();
+    let start = ["start_network_blocking_or_skip", "("].concat();
+    let started_at = ["let startup_started", " = Instant::now();"].concat();
+    let budget = [".checked_add(", "network.peer_startup_timeout())"].concat();
+    let mut paths = Vec::new();
+    for (name, source) in [
+        (
+            "localnet",
+            include_str!("atomic_private_settlement_localnet.rs"),
+        ),
+        (
+            "session",
+            include_str!("atomic_private_settlement_session.rs"),
+        ),
+        (
+            "release harness",
+            include_str!("atomic_private_settlement_real_process_harness.rs"),
+        ),
+    ] {
+        for (at, _) in source.match_indices(&call) {
+            let argument = &source[at + call.len()..];
+            let argument = &argument[..argument.find(')').expect("call closes")];
+            let before = &source[..at];
+            let network_start = before
+                .rfind(&start)
+                .expect("a network starts before readiness");
+            let deadline_taken = before.rfind(&started_at);
+            assert!(
+                deadline_taken.is_some_and(|taken| taken < network_start),
+                "{name}: readiness at byte {at} lacks a start time taken before its network starts"
+            );
+            assert!(
+                before[network_start..].contains(&budget),
+                "{name}: readiness at byte {at} lacks the network's startup budget"
+            );
+            paths.push((name, argument.to_owned()));
+        }
+    }
+    assert_eq!(
+        paths,
+        [
+            ("localnet", "Some(startup_deadline"),
+            ("session", "Some(startup_deadline"),
+            ("release harness", "Some(startup_deadline"),
+            ("release harness", "Some(startup_deadline"),
+        ]
+        .map(|(name, argument)| (name, argument.to_owned())),
+        "every network path checks readiness with its startup deadline"
+    );
+}
+
+#[test]
 fn controller_readiness_retries_only_typed_transient_status_before_the_startup_deadline() {
     let busy = || iroha::Error::StatusUnavailable {
         reason: Some(iroha::StatusFailureReason::StateBusy),
