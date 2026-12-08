@@ -172,6 +172,22 @@ fn main() -> Result<()> {
         .into(),
     );
     let mut chain = CertifiedTestChain::start(cfg).map_err(|e| format!("{e:?}"))?;
+    let amx = {
+        let state = chain.state();
+        let staged = state.block(chain.genesis().header());
+        iroha_core::sumeragi::genesis_meta::staged_genesis_nexus_amx_context_preimage(&staged)
+    };
+    let signed_context = &chain
+        .validated_genesis()
+        .consensus_metadata()
+        .sumeragi_context;
+    assert_eq!(
+        Hash::new(&amx),
+        Hash::prehashed(signed_context.nexus_amx_context_hash)
+    );
+    fs::write(output.join("genesis-amx.bare"), &amx)?;
+    fs::create_dir_all(output.join("height-3"))?;
+    fs::write(output.join("height-3/genesis-amx.bare"), &amx)?;
     capture_height(
         &mut chain,
         &keys,
@@ -339,6 +355,28 @@ fn capture_height(
     fs::write(output.join("opening.nrt"), pre)?;
     save_schedule(&state, &opening, &output.join("consensus-schedule.bare"))?;
     let view = state.world_view();
+    let inc = view
+        .axt_asset_incarnations()
+        .get(id)
+        .ok_or("missing selected asset incarnation")?;
+    fs::write(
+        output.join("asset-incarnation.bare"),
+        norito::codec::encode_adaptive(inc),
+    )?;
+    let nexus = state.nexus_snapshot();
+    fs::write(
+        output.join("lane-catalog.bare"),
+        norito::codec::encode_adaptive(&nexus.lane_catalog.consensus_projection()),
+    )?;
+    let primary = nexus
+        .lane_catalog
+        .lanes()
+        .first()
+        .ok_or("missing primary lane")?;
+    fs::write(
+        output.join("lane-config.bare"),
+        norito::codec::encode_adaptive(&primary.consensus_projection()),
+    )?;
     let lanes = view.sumeragi_lanes();
     fs::write(
         output.join("lane-state.bare"),
