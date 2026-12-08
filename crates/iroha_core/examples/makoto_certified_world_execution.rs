@@ -350,6 +350,147 @@ fn witness_exclusions(output: &Path, closing: &WorldStateSnapshotV1) -> Result<(
     Ok(())
 }
 
+/// At the first ordinary height the signed round carries neither a timeout nor a parent QC.
+fn fresh_proposal(
+    chain: &CertifiedTestChain,
+    body: &iroha_sumeragi::availability::AvailableBody,
+    out: &Path,
+) -> Result<iroha_sumeragi::availability::AvailableBody> {
+    use iroha_core::sumeragi::{
+        crypto::{BlsCrypto, KeyPairSigner},
+        test_chain::fixture_keys,
+    };
+    use iroha_sumeragi::{
+        crypto::{Signer, Verifier},
+        message::{Proposal, ProposalMessage, WireMessage},
+        topology::Topology,
+        types::Signature,
+    };
+
+    let view = chain.state().world_view();
+    let slot = view.consensus_schedule().ready(2)?;
+    let config = slot.height_config()?;
+    let crypto = BlsCrypto::new();
+    for row in &slot.epoch.committee {
+        crypto.admit(row.validator.public_key(), &row.proof_of_possession)?;
+    }
+    let instance = chain.instance();
+    let topology = Topology::compute(
+        &crypto,
+        &instance,
+        &config.epoch,
+        &config.committee,
+        2,
+        1,
+        view.parameters().sumeragi().demotion_window.get(),
+        &[],
+    );
+    let leader = topology.leader(0);
+    let mut header = body.header().clone();
+    let same_header = header.proposer == leader;
+    // The certified worker fixture accepts an original explicit availability proposer.
+    // A fresh round additionally requires the topology-derived proposer.
+    header.proposer = leader;
+    let authorized = if same_header {
+        body.clone()
+    } else {
+        chain.author_payload(header, body.payload().as_slice().to_vec())
+    };
+    let committee = &slot.epoch.committee;
+    let owner = fixture_keys()
+        .into_iter()
+        .find(|k| k.public_key() == committee[leader as usize].validator.public_key())
+        .ok_or("missing scheduled test owner")?;
+    let signer = KeyPairSigner::new(&owner)?;
+    let mut proposal = Proposal {
+        instance,
+        height: 2,
+        view: 0,
+        header: authorized.header().clone(),
+        justify: None,
+        parent_qc: None,
+        sig: Signature([0; 96]),
+    };
+    proposal.sig = signer
+        .sign(&proposal.signing_preimage(&crypto))
+        .map_err(|e| format!("{e:?}"))?;
+    let verifier = Verifier::new(&crypto, &instance, &config.epoch.id, &config.committee);
+    let carrier = WireMessage::Proposal(Box::new(ProposalMessage {
+        proposal: proposal.clone(),
+        availability: authorized.availability().clone(),
+    }));
+    let wire = carrier.encode()?;
+    let decoded = WireMessage::decode(&wire, wire.len())?;
+    assert_eq!(decoded, carrier);
+    verifier
+        .verify_proposal_signature(leader, &proposal)
+        .map_err(|e| format!("{e:?}"))?;
+    let mut changed = proposal.clone();
+    changed.sig.0[0] ^= 1;
+    assert!(
+        verifier
+            .verify_proposal_signature(leader, &changed)
+            .is_err()
+    );
+    assert!(
+        verifier
+            .verify_proposal_signature((leader + 1) % committee.len() as u32, &proposal)
+            .is_err()
+    );
+    let wrong_seat = (leader + 1) % committee.len() as u32;
+    let other_owner = fixture_keys()
+        .into_iter()
+        .find(|k| k.public_key() == committee[wrong_seat as usize].validator.public_key())
+        .ok_or("missing control owner")?;
+    let mut other = proposal.clone();
+    other.sig = KeyPairSigner::new(&other_owner)?
+        .sign(&proposal.signing_preimage(&crypto))
+        .map_err(|e| format!("{e:?}"))?;
+    assert!(
+        verifier
+            .verify_proposal_signature(wrong_seat, &other)
+            .is_ok()
+    );
+    assert!(verifier.verify_proposal_signature(leader, &other).is_err());
+    fs::create_dir_all(out)?;
+    fs::write(out.join("message.nrt"), wire)?;
+    fs::write(
+        out.join("core-header.nrt"),
+        norito::encode_canonical(authorized.header())?,
+    )?;
+    fs::write(
+        out.join("availability.nrt"),
+        norito::encode_canonical(authorized.availability())?,
+    )?;
+    fs::write(out.join("payload.nrt"), authorized.payload().as_slice())?;
+    fs::write(
+        out.join("signing-preimage.bin"),
+        proposal.signing_preimage(&crypto),
+    )?;
+    fs::write(
+        out.join("committee.nrt"),
+        norito::encode_canonical(committee)?,
+    )?;
+    fs::write(
+        out.join("bad-signature.nrt"),
+        WireMessage::Proposal(Box::new(ProposalMessage {
+            proposal: changed,
+            availability: authorized.availability().clone(),
+        }))
+        .encode()?,
+    )?;
+    fs::write(
+        out.join("wrong-leader.nrt"),
+        WireMessage::Proposal(Box::new(ProposalMessage {
+            proposal: other,
+            availability: authorized.availability().clone(),
+        }))
+        .encode()?,
+    )?;
+    let meta = norito::json!({"height":2u64,"view":0u64,"leader":leader,"same_certified_header":same_header});
+    fs::write(out.join("manifest.json"), norito::json::to_string(&meta)?)?;
+    Ok(authorized)
+}
 fn capture_height(
     chain: &mut CertifiedTestChain,
     keys: &[KeyPair; 2],
@@ -475,11 +616,24 @@ fn capture_height(
     let proposal = chain.proposal(None, transactions);
     fs::write(output.join("block.nrt"), payload::encode(&proposal)?)?;
     let available = chain.author_proposal(proposal, Default::default());
+    let fresh_result = if height == 2 {
+        let genuine = fresh_proposal(chain, &available, &output.join("fresh-proposal"))?;
+        let pending = chain.begin_available_proposal(genuine)?;
+        let result = pending.result();
+        fs::write(output.join("fresh-proposal/result.bin"), result.0)?;
+        drop(pending);
+        Some(result)
+    } else {
+        None
+    };
     let original_header = norito::encode_canonical(available.header())?;
     let original_availability = norito::encode_canonical(available.availability())?;
     fs::write(output.join("core-header.nrt"), &original_header)?;
     fs::write(output.join("availability.nrt"), &original_availability)?;
     let mut pending = chain.begin_available_proposal(available)?;
+    if let Some(original) = fresh_result {
+        assert_eq!(original, pending.result());
+    }
     let dest = output.to_owned();
     pending.inspect(move |p| {
         p.witness.fastpq_originals_for_testing(
