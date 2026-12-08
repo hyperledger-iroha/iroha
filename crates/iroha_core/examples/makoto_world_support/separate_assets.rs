@@ -14,6 +14,7 @@ pub(super) enum Mode {
     Permissions,
     Delegation,
     OrderedLedger,
+    RotateAssets,
 }
 impl Mode {
     pub(super) fn parse(option: Option<&str>) -> Option<Self> {
@@ -28,6 +29,7 @@ impl Mode {
             Some("--ledger-permissions") => Some(Self::Permissions),
             Some("--ledger-delegation") => Some(Self::Delegation),
             Some("--ordered-ledger") => Some(Self::OrderedLedger),
+            Some("--rotate-assets") => Some(Self::RotateAssets),
             Some("--mixed-assets") => Some(Self::Mixed),
             _ => None,
         }
@@ -35,7 +37,11 @@ impl Mode {
 }
 
 pub(super) fn business() -> Result<AssetDefinitionId> {
-    let mut uuid = [5; 16];
+    currency(5)
+}
+
+fn currency(byte: u8) -> Result<AssetDefinitionId> {
+    let mut uuid = [byte; 16];
     uuid[6] = 0x40;
     uuid[8] = 0x80;
     Ok(AssetDefinitionId::from_uuid_bytes(uuid)?)
@@ -61,6 +67,20 @@ pub(super) fn genesis(
             Mint::asset_quantity(1000u32, AssetId::new(business.clone(), accounts[0].clone()))
                 .into(),
         );
+    }
+    if mode == Mode::RotateAssets {
+        let third = currency(9).expect("fixed asset UUID");
+        cfg.genesis_instructions.push(
+            Register::asset_definition(AssetDefinition::numeric(
+                third.clone(),
+                "third",
+                AssetBalancePolicy::Global,
+                None,
+            ))
+            .into(),
+        );
+        cfg.genesis_instructions
+            .push(Mint::asset_quantity(250u32, AssetId::new(third, accounts[0].clone())).into());
     }
     if matches!(
         mode,
@@ -119,6 +139,49 @@ pub(super) fn cases(
     let accounts = keys
         .each_ref()
         .map(|k| AccountId::new(k.public_key().clone()));
+    if mode == Mode::RotateAssets {
+        let third = currency(9)?;
+        for (name, asset, sends, codes) in [
+            ("fee-transfer", fees, vec![(0usize, 1usize, 70u32)], vec![1]),
+            ("secondary-transfer", business, vec![(0, 1, 100)], vec![1]),
+            ("return-to-fees", fees, vec![(1, 0, 40)], vec![1]),
+            ("third-transfer", &third, vec![(0, 1, 77)], vec![1]),
+            ("resume-secondary", business, vec![(1, 0, 30)], vec![1]),
+            (
+                "resume-third",
+                &third,
+                vec![(1, 0, 78), (0, 1, 23)],
+                vec![0, 1],
+            ),
+        ] {
+            let signed: Vec<_> = sends
+                .into_iter()
+                .map(|(from, to, amount)| {
+                    let instruction = Transfer::asset_quantity(
+                        AssetId::new(asset.clone(), accounts[from].clone()),
+                        amount,
+                        accounts[to].clone(),
+                    );
+                    (from, vec![instruction.into()])
+                })
+                .collect();
+            let out = root.join(name);
+            fs::create_dir_all(&out)?;
+            fs::copy(root.join("genesis-amx.bare"), out.join("genesis-amx.bare"))?;
+            capture_assets(
+                chain,
+                keys,
+                asset,
+                fees,
+                signed.iter().map(|(from, batch)| (&keys[*from], batch)),
+                &codes,
+                &out,
+                Round::Fresh,
+                10_000,
+            )?;
+        }
+        return Ok(());
+    }
     if matches!(mode, Mode::Delegation | Mode::OrderedLedger) {
         let permission = |subject: usize| -> iroha_data_model::permission::Permission {
             iroha_executor_data_model::permission::account::CanModifyAccountMetadata {
