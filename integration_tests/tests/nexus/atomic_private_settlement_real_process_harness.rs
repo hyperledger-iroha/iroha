@@ -5879,6 +5879,296 @@ fn controller_readiness_request_stops_at_the_original_startup_cutoff() {
     });
 }
 
+/// Top-level arguments of every call of `call` (a name ending in `(`) in `source`, except its
+/// definition, whitespace-normalized.
+#[cfg(test)]
+fn harness_source_call_arguments(source: &str, call: &str) -> Vec<Vec<String>> {
+    let mut calls = Vec::new();
+    for (at, _) in source.match_indices(call) {
+        let before = &source[..at];
+        if before.ends_with("fn ")
+            || before
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let mut depth = 0_usize;
+        let mut arguments = vec![String::new()];
+        for c in source[at + call.len()..].chars() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' if depth == 0 => break,
+                ')' | ']' | '}' => depth -= 1,
+                ',' if depth == 0 => {
+                    arguments.push(String::new());
+                    continue;
+                }
+                _ => {}
+            }
+            arguments.last_mut().expect("one argument").push(c);
+        }
+        calls.push(
+            arguments
+                .iter()
+                .map(|argument| argument.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|argument| !argument.is_empty())
+                .collect(),
+        );
+    }
+    calls
+}
+
+/// The text of `source` from the first `from` up to the next `to`, whitespace-normalized.
+#[cfg(test)]
+fn harness_source_region(source: &str, from: &str, to: &str) -> Option<String> {
+    let start = source.find(from)?;
+    let end = start + from.len() + source[start + from.len()..].find(to)?;
+    Some(
+        source[start..end]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+#[test]
+fn status_reads_after_startup_wait_with_the_readiness_rule_until_their_deadline() {
+    // D15: the cold smoke failed when a replacement process answered its single health read
+    // with a typed busy 503. Every later status read must use the bounded status rule with an
+    // absolute deadline: restart health (smoke, cold and fault restarts) the restart deadline,
+    // taken immediately before the replacement starts and also cutting off that start; setup
+    // inventories (session start and ready record, leakage start) the original startup
+    // deadline; every other inventory `FINALITY_TIMEOUT` from its own start. No status read
+    // discards its error and no inventory keeps a single final poll. Patterns are split so
+    // this test's own text never matches them.
+    let localnet = include_str!("atomic_private_settlement_localnet.rs");
+    let session = include_str!("atomic_private_settlement_session.rs");
+    let harness = include_str!("atomic_private_settlement_real_process_harness.rs");
+    let mut missing = Vec::new();
+
+    let discarded = ["status().get()", ".is_ok()"].concat();
+    let single = ["SmokeInventoryReadinessV1::", "Immediate"].concat();
+    for (name, source) in [
+        ("localnet", localnet),
+        ("session", session),
+        ("release harness", harness),
+    ] {
+        if source.contains(&discarded) {
+            missing.push(format!("{name} discards a status error"));
+        }
+        if source.contains(&single) {
+            missing.push(format!("{name} keeps a single final inventory poll"));
+        }
+    }
+
+    // Restart health: one deadline, taken before the replacement starts, bounds its start and
+    // its health read; the PID comparison stays a separate check.
+    let acknowledgement = ["let acknowledgement = ", "FaultRestartAckV1 {"].concat();
+    for (name, body, pid_check, health) in [
+        (
+            "smoke restart loop",
+            harness_source_region(
+                localnet,
+                &["target #{peer_index} did ", "not stop\""].concat(),
+                &["target #{peer_index} changed ", "the finalized receipt\""].concat(),
+            ),
+            "before_pid != after_pid,",
+            "bounded_peer_status_v1(&runtime, peer, peer_index, restart_deadline)",
+        ),
+        (
+            "quorum-progress restart",
+            harness_source_region(
+                harness,
+                &["fn restart_quorum_", "progress_peer("].concat(),
+                &acknowledgement,
+            ),
+            "after_pid != stopped.before_pid,",
+            "bounded_peer_status_v1(runtime, &stopped.peer, stopped.peer_index, restart_deadline)",
+        ),
+        (
+            "global restart",
+            harness_source_region(
+                harness,
+                &["fn restart_peer_", "with_evidence("].concat(),
+                &acknowledgement,
+            ),
+            "after_pid != before_pid,",
+            "bounded_peer_status_v1(runtime, &peer, peer_index, restart_deadline)",
+        ),
+    ] {
+        let Some(body) = body else {
+            missing.push(format!("{name}: region not found"));
+            continue;
+        };
+        let mut at = 0;
+        for step in [
+            "let restart_deadline = StatusDeadlineV1::restart_from_now()?;",
+            "tokio::time::timeout_at( tokio::time::Instant::from_std(restart_deadline.at),",
+            "start_checked(config_layers.iter(), None)",
+            pid_check,
+            health,
+        ] {
+            match body[at..].find(step) {
+                Some(found) => at += found + step.len(),
+                None => missing.push(format!("{name}: `{step}` is missing or out of order")),
+            }
+        }
+        if body.contains(&["tokio::time::", "timeout("].concat()) {
+            missing.push(format!("{name} keeps a relative start timer"));
+        }
+        if body.contains(&["status()", ".get()"].concat()) {
+            missing.push(format!("{name} keeps a single health read"));
+        }
+    }
+
+    // The shared health read sends each request to the validator's own endpoint, cut off at
+    // the deadline, under the one bounded rule.
+    match harness_source_region(
+        harness,
+        &["fn bounded_peer_", "status_v1("].concat(),
+        "\n}\n",
+    ) {
+        Some(body) => {
+            for step in [
+                "bounded_status_v1(peer_index, deadline, |cutoff|",
+                "controller_readiness_request_until( cutoff, client.client().status().get(),",
+            ] {
+                if !body.contains(step) {
+                    missing.push(format!("peer health read lacks `{step}`"));
+                }
+            }
+        }
+        None => missing.push("the bounded peer health read is missing".to_owned()),
+    }
+
+    // Inventory health: the PID and image are read once; only the health request repeats.
+    match harness_source_region(
+        harness,
+        &["fn collect_process_", "inventory("].concat(),
+        "\n}\n",
+    ) {
+        Some(body) => {
+            for step in [
+                "health_deadline: StatusDeadlineV1,",
+                "bounded_peer_status_v1(runtime, peer, index, health_deadline)",
+            ] {
+                if !body.contains(step) {
+                    missing.push(format!("process inventory lacks `{step}`"));
+                }
+            }
+            if body.contains(&["status()", ".get()"].concat()) {
+                missing.push("process inventory keeps a single health read".to_owned());
+            }
+        }
+        None => missing.push("process inventory is missing".to_owned()),
+    }
+    // The final smoke inventory's request is cut off at the inventory deadline itself.
+    match harness_source_region(
+        harness,
+        &["fn smoke_process_", "inventory("].concat(),
+        "\n}\n",
+    ) {
+        Some(body) => {
+            for step in [
+                "SmokeInventoryReadinessV1::FinalUntil(deadline) => {",
+                "controller_readiness_request_until( deadline.at, client.client().status().get(),",
+            ] {
+                if !body.contains(step) {
+                    missing.push(format!("smoke inventory lacks `{step}`"));
+                }
+            }
+        }
+        None => missing.push("smoke inventory is missing".to_owned()),
+    }
+
+    // Every inventory names its deadline.
+    let collect = ["collect_process_", "inventory("].concat();
+    let smoke = ["smoke_process_", "inventory("].concat();
+    let last_arguments = |source: &str, call: &str| {
+        harness_source_call_arguments(source, call)
+            .into_iter()
+            .map(|arguments| arguments.last().cloned().unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    for (name, actual, expected) in [
+        (
+            "session inventories",
+            last_arguments(session, &collect),
+            vec![
+                "StatusDeadlineV1::startup(startup_deadline)",
+                "health_deadline",
+            ],
+        ),
+        (
+            "fault and leakage inventories",
+            last_arguments(harness, &collect),
+            vec![
+                "StatusDeadlineV1::inventory_from_now()?",
+                "StatusDeadlineV1::inventory_from_now()?",
+                "StatusDeadlineV1::startup(startup_deadline)",
+            ],
+        ),
+        (
+            "smoke inventories",
+            last_arguments(localnet, &smoke),
+            vec![
+                "SmokeInventoryReadinessV1::StartupUntil(startup_deadline)",
+                "SmokeInventoryReadinessV1::FinalUntil(StatusDeadlineV1::inventory_from_now()?)",
+                "SmokeInventoryReadinessV1::FinalUntil(StatusDeadlineV1::inventory_from_now()?)",
+            ],
+        ),
+    ] {
+        if actual != expected {
+            missing.push(format!("{name}: {actual:?}, expected {expected:?}"));
+        }
+    }
+
+    // The session's ready record keeps the startup deadline; its attempt inventories use the
+    // later-inventory deadline.
+    for (name, actual, expected) in [
+        (
+            "session ready-record inventories",
+            session
+                .matches(&[".startup_", "inventory("].concat())
+                .count(),
+            3,
+        ),
+        (
+            "session attempt inventories",
+            session.matches(&["owner", ".inventory("].concat()).count(),
+            2,
+        ),
+        (
+            "benchmark setup inventories",
+            harness.matches(&["owner", ".inventory("].concat()).count(),
+            2,
+        ),
+    ] {
+        if actual != expected {
+            missing.push(format!("{name}: {actual} calls, expected {expected}"));
+        }
+    }
+    for (from, step) in [
+        (
+            ["pub(super) fn ", "inventory(&self"].concat(),
+            "StatusDeadlineV1::inventory_from_now()?",
+        ),
+        (
+            ["fn startup_", "inventory(&self"].concat(),
+            "StatusDeadlineV1::startup(self.startup_deadline)",
+        ),
+    ] {
+        if !harness_source_region(session, &from, "\n    }\n")
+            .is_some_and(|body| body.contains(step))
+        {
+            missing.push(format!("`{from}` lacks `{step}`"));
+        }
+    }
+    assert!(missing.is_empty(), "{}", missing.join("\n"));
+}
+
 #[cfg(unix)]
 fn collect_process_inventory(
     network: &Network,
