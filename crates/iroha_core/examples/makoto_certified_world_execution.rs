@@ -151,7 +151,7 @@ fn configuration(
     accounts: &[AccountId; 2],
     payer: u32,
     delegate: bool,
-    business: Option<&AssetDefinitionId>,
+    business: Option<(&AssetDefinitionId, bool)>,
 ) -> Result<(CertifiedTestChain, AssetDefinitionId, [AssetId; 2])> {
     let mut cfg = TestChainConfig::new(World::new(), 1_000);
     cfg.clock_bootstrap_in_genesis = true;
@@ -204,8 +204,8 @@ fn configuration(
             .into(),
         );
     }
-    if let Some(business) = business {
-        separate_assets::genesis(&mut cfg, business, accounts);
+    if let Some((business, owned)) = business {
+        separate_assets::genesis(&mut cfg, business, accounts, owned);
     }
     let chain = CertifiedTestChain::start(cfg).map_err(|e| format!("{e:?}"))?;
     Ok((chain, id, assets))
@@ -232,12 +232,18 @@ fn main() -> Result<()> {
     } else {
         10_000
     };
-    let business = if env::args().nth(2).as_deref() == Some("--separate-assets") {
+    let supply = env::args().nth(2).as_deref() == Some("--supply-assets");
+    let business = if supply || env::args().nth(2).as_deref() == Some("--separate-assets") {
         Some(separate_assets::business()?)
     } else {
         None
     };
-    let (mut chain, id, assets) = configuration(&accounts, funded, delegate, business.as_ref())?;
+    let (mut chain, id, assets) = configuration(
+        &accounts,
+        funded,
+        delegate,
+        business.as_ref().map(|id| (id, supply)),
+    )?;
     match env::args().nth(2).as_deref() {
         Some("--issue-queue-input") => return queue::issue(output, &chain, &keys[0], &id),
         Some("--check-queue-application") => return queue::check(output, &mut chain),
@@ -274,7 +280,7 @@ fn main() -> Result<()> {
     );
     fs::write(output.join("genesis-amx.bare"), &amx)?;
     if let Some(business) = business {
-        return separate_assets::cases(&mut chain, &keys, &business, &id, output);
+        return separate_assets::cases(&mut chain, &keys, &business, &id, output, supply);
     }
     if remove {
         return account_metadata::removals(&mut chain, &keys, &id, output);

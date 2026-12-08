@@ -12,6 +12,7 @@ pub(super) fn genesis(
     cfg: &mut TestChainConfig,
     business: &AssetDefinitionId,
     accounts: &[AccountId; 2],
+    owned: bool,
 ) {
     cfg.genesis_instructions.push(
         Register::asset_definition(AssetDefinition::numeric(
@@ -25,6 +26,16 @@ pub(super) fn genesis(
     cfg.genesis_instructions.push(
         Mint::asset_quantity(1000u32, AssetId::new(business.clone(), accounts[0].clone())).into(),
     );
+    if owned {
+        cfg.genesis_instructions.push(
+            Transfer::asset_definition(
+                AccountId::new(cfg.genesis_key.public_key().clone()),
+                business.clone(),
+                accounts[0].clone(),
+            )
+            .into(),
+        );
+    }
 }
 
 pub(super) fn cases(
@@ -33,6 +44,7 @@ pub(super) fn cases(
     business: &AssetDefinitionId,
     fees: &AssetDefinitionId,
     root: &Path,
+    supply: bool,
 ) -> Result<()> {
     let accounts = keys
         .each_ref()
@@ -41,25 +53,42 @@ pub(super) fn cases(
     let transfer = |amount: u32| -> InstructionBox {
         Transfer::asset_quantity(payer.clone(), amount, accounts[1].clone()).into()
     };
-    for (name, instructions, decisions) in [
-        ("transfer", vec![vec![transfer(300)]], vec![1]),
-        (
-            "reject-and-transfer",
-            vec![vec![transfer(1001)], vec![transfer(700)]],
-            vec![0, 1],
-        ),
-        (
-            "fee-only",
-            vec![vec![
-                Log::new(
-                    iroha_data_model::Level::INFO,
-                    "separate fee original".into(),
-                )
-                .into(),
-            ]],
-            vec![1],
-        ),
-    ] {
+    let cases = if supply {
+        let receiver = AssetId::new(business.clone(), accounts[1].clone());
+        let mint = |amount: u32, target: &AssetId| -> InstructionBox {
+            Mint::asset_quantity(amount, target.clone()).into()
+        };
+        let burn =
+            |amount: u32| -> InstructionBox { Burn::asset_quantity(amount, payer.clone()).into() };
+        vec![
+            ("mint-receiver", vec![vec![mint(40, &receiver)]], vec![1]),
+            ("burn-payer", vec![vec![burn(15)]], vec![1]),
+            ("close-payer", vec![vec![burn(985)]], vec![1]),
+            ("reopen-payer", vec![vec![mint(23, &payer)]], vec![1]),
+            ("reject-burn", vec![vec![burn(24)]], vec![130]),
+        ]
+    } else {
+        vec![
+            ("transfer", vec![vec![transfer(300)]], vec![1]),
+            (
+                "reject-and-transfer",
+                vec![vec![transfer(1001)], vec![transfer(700)]],
+                vec![0, 1],
+            ),
+            (
+                "fee-only",
+                vec![vec![
+                    Log::new(
+                        iroha_data_model::Level::INFO,
+                        "separate fee original".into(),
+                    )
+                    .into(),
+                ]],
+                vec![1],
+            ),
+        ]
+    };
+    for (name, instructions, decisions) in cases {
         let out = root.join(name);
         fs::create_dir_all(&out)?;
         fs::copy(root.join("genesis-amx.bare"), out.join("genesis-amx.bare"))?;
