@@ -2,6 +2,7 @@
 //! results and physical World roots. Use `--on-chain` for a continuous, elected history:
 //! `--signed-genesis` also installs the fixture clock account in signed H1.
 //! `--missing-currency` omits the signed XOR definition and captures the normal H10 refusal.
+//! `--free-transfer` also includes a funded H2 transfer and an H3 quantity refusal with no fee.
 //! H8 installs its threshold key through the signed lifecycle instruction. The optional
 //! `--elected` component fixture instead installs a DKG between certified heights.
 mod makoto_world_support;
@@ -250,9 +251,24 @@ fn record(chain: &CertifiedTestChain, height: u64, out: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Capture {
+    SeparateDkg,
+    OnChain,
+    SignedGenesis,
+    MissingCurrency,
+    FreeTransfer,
+}
+
 /// Commit every block under its actual elected leader. Preserve the H9 opening separately
 /// so readers can independently check whether the key was installed in certified H8.
-fn elected(dest: &Path, on_chain: bool, signed_clock: bool, missing_currency: bool) -> Result<()> {
+fn elected(dest: &Path, capture: Capture) -> Result<()> {
+    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_data_model::prelude::*;
+    let on_chain = capture != Capture::SeparateDkg;
+    let signed_clock = !matches!(capture, Capture::SeparateDkg | Capture::OnChain);
+    let missing_currency = capture == Capture::MissingCurrency;
+
     use iroha_core::sumeragi::{crypto::KeyPairSigner, test_chain::fixture_keys};
     use iroha_sumeragi::{
         crypto::{Signer, Verifier},
@@ -260,7 +276,8 @@ fn elected(dest: &Path, on_chain: bool, signed_clock: bool, missing_currency: bo
         types::{ControlWitness, Signature},
     };
     let mut chain = CertifiedTestChain::npos_genesis_fixture(signed_clock);
-    if missing_currency {
+    let mut funded = None;
+    if matches!(capture, Capture::MissingCurrency | Capture::FreeTransfer) {
         use iroha_core::{state::World, sumeragi::test_chain::TestChainConfig};
         use iroha_data_model::parameter::{
             Parameter,
@@ -274,6 +291,27 @@ fn elected(dest: &Path, on_chain: bool, signed_clock: bool, missing_currency: bo
         let mut config = TestChainConfig::new(World::new(), 1_000);
         config.clock_bootstrap_in_genesis = signed_clock;
         config.consensus_mode = SumeragiConsensusMode::Npos;
+        if capture == Capture::FreeTransfer {
+            let payer = KeyPair::from_seed(vec![0xa1; 32], Algorithm::Ed25519);
+            let receiver = KeyPair::from_seed(vec![0xa2; 32], Algorithm::Ed25519);
+            let owner = AccountId::new(payer.public_key().clone());
+            let recipient = AccountId::new(receiver.public_key().clone());
+            let asset = AssetId::new(policy.xor_asset_definition_id.clone(), owner.clone());
+            config.genesis_instructions.extend([
+                Register::account(Account::new(owner)).into(),
+                Register::account(Account::new(recipient.clone())).into(),
+                Register::asset_definition(AssetDefinition::new(
+                    policy.xor_asset_definition_id.clone(),
+                    "Network XOR",
+                    iroha_primitives::numeric::NumericSpec::fractional(9),
+                    iroha_data_model::asset::AssetBalancePolicy::Global,
+                    None,
+                ))
+                .into(),
+                Mint::asset_quantity(50u32, asset.clone()).into(),
+            ]);
+            funded = Some((payer, asset, recipient));
+        }
         config.genesis_parameters.extend([
             Parameter::Sumeragi(SumeragiParameter::EpochLengthBlocks(
                 policy.epoch_length_blocks,
@@ -326,7 +364,24 @@ fn elected(dest: &Path, on_chain: bool, signed_clock: bool, missing_currency: bo
         } else {
             ControlWitness::empty()
         };
-        let transactions = if on_chain && height == 8 {
+        let transactions = if let Some((payer, asset, recipient)) = &funded
+            && matches!(height, 2 | 3)
+        {
+            let amount = if height == 2 { 7u32 } else { 100u32 };
+            let created = u64::try_from(
+                chain
+                    .committed(height - 1)
+                    .block()
+                    .header()
+                    .creation_time()
+                    .as_millis(),
+            )? + 1;
+            vec![chain.sign(
+                payer,
+                [Transfer::asset_quantity(asset.clone(), amount, recipient.clone()).into()],
+                created,
+            )]
+        } else if on_chain && height == 8 {
             vec![chain.npos_bootstrap_transaction()]
         } else {
             Vec::new()
@@ -468,10 +523,11 @@ fn main() -> Result<()> {
     let dest = Path::new(&destination);
     fs::create_dir_all(dest)?;
     match env::args().nth(2).as_deref() {
-        Some("--elected") => return elected(dest, false, false, false),
-        Some("--on-chain") => return elected(dest, true, false, false),
-        Some("--signed-genesis") => return elected(dest, true, true, false),
-        Some("--missing-currency") => return elected(dest, true, true, true),
+        Some("--elected") => return elected(dest, Capture::SeparateDkg),
+        Some("--on-chain") => return elected(dest, Capture::OnChain),
+        Some("--signed-genesis") => return elected(dest, Capture::SignedGenesis),
+        Some("--missing-currency") => return elected(dest, Capture::MissingCurrency),
+        Some("--free-transfer") => return elected(dest, Capture::FreeTransfer),
         _ => {}
     }
     let mut chain = CertifiedTestChain::npos_boundary_fixture();
