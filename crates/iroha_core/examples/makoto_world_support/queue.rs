@@ -7,6 +7,18 @@ use iroha_data_model::{
 use iroha_primitives::time::TimeSource;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+fn count() -> Result<usize> {
+    let count = env::args()
+        .nth(3)
+        .as_deref()
+        .unwrap_or("1")
+        .parse::<usize>()?;
+    if !(1..=128).contains(&count) {
+        return Err("expected 1..=128 signed inputs".into());
+    }
+    Ok(count)
+}
+
 pub(super) fn issue(
     out: &Path,
     chain: &CertifiedTestChain,
@@ -21,50 +33,105 @@ pub(super) fn issue(
         }],
         None,
     );
-    let mut tx = TransactionBuilder::new(
-        chain.network_id(),
-        AccountId::new(key.public_key().clone()),
-        payment,
-    )
-    .with_instructions([Log::new(Level::INFO, "native queue input".to_owned())]);
-    tx.set_creation_time(SystemTime::now().duration_since(UNIX_EPOCH)?);
-    tx.set_ttl(Duration::from_secs(60));
-    let original = tx.try_sign(key.private_key())?;
-    fs::write(out.join("input.nrt"), norito::encode_canonical(&original)?)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    for index in 0..count()? {
+        let mut tx = TransactionBuilder::new(
+            chain.network_id(),
+            AccountId::new(key.public_key().clone()),
+            payment.clone(),
+        )
+        .with_instructions([Log::new(Level::INFO, format!("native queue input {index}"))]);
+        tx.set_creation_time(now);
+        tx.set_ttl(Duration::from_secs(60));
+        let signed = tx.try_sign(key.private_key())?;
+        fs::write(
+            out.join(format!("input-{index}.nrt")),
+            norito::encode_canonical(&signed)?,
+        )?;
+    }
     Ok(())
 }
 
 pub(super) fn check(out: &Path, chain: &mut CertifiedTestChain) -> Result<()> {
-    let original = fs::read(out.join("block.nrt"))?;
-    let produced = decode_framed_signed_block(&original)?;
-    let input: SignedTransaction = norito::decode_canonical(&fs::read(out.join("input.nrt"))?)?;
-    let timestamp = produced.header().creation_time();
+    let refusal = env::args().nth(4).as_deref() == Some("--expect-capacity-refusal");
+    let (original, timestamp) = if refusal {
+        (None, SystemTime::now().duration_since(UNIX_EPOCH)?)
+    } else {
+        let body = fs::read(out.join("block.nrt"))?;
+        let timestamp = decode_framed_signed_block(&body)?.header().creation_time();
+        (Some(body), timestamp)
+    };
+    let inputs = (0..count()?)
+        .map(|index| -> Result<SignedTransaction> {
+            Ok(norito::decode_canonical(&fs::read(
+                out.join(format!("input-{index}.nrt")),
+            )?)?)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let (_, clock) = TimeSource::new_mock(timestamp);
-    let rebuilt = {
+    let (rebuilt, control) = {
         let world = chain.state().world_view();
+        let block = world.parameters().block();
+        let capacity = block
+            .fastpq_source()
+            .maximum_network_inputs(block.execution_output())?;
+        assert_eq!(inputs.len() > capacity as usize, refusal);
         let cadence =
             Duration::from_millis(world.consensus_schedule().ready(2)?.params.block_time_ms);
-        let accepted = AcceptedTransaction::accept_with_time_source(
-            input,
-            &chain.network_id(),
-            Duration::from_secs(1),
-            world.parameters().transaction(),
-            &CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519])?,
-            &clock,
-        )?;
-        payload::assemble(
-            chain.state(),
-            payload::Assembly {
-                parent: chain.genesis(),
-                view: 0,
-                cadence,
-                proposed_time: timestamp,
-            },
-            &[accepted],
-        )?
+        let policy = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519])?;
+        let accepted = inputs
+            .into_iter()
+            .map(|tx| {
+                AcceptedTransaction::accept_with_time_source(
+                    tx,
+                    &chain.network_id(),
+                    Duration::from_secs(1),
+                    world.parameters().transaction(),
+                    &policy,
+                    &clock,
+                )
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let assemble = |inputs: &[AcceptedTransaction<'static>]| {
+            payload::assemble(
+                chain.state(),
+                payload::Assembly {
+                    parent: chain.genesis(),
+                    view: 0,
+                    cadence,
+                    proposed_time: timestamp,
+                },
+                inputs,
+            )
+        };
+        let control = if refusal {
+            Some(assemble(&accepted[..capacity as usize])?)
+        } else {
+            None
+        };
+        (assemble(&accepted)?, control)
     };
-    assert_eq!(payload::encode(&rebuilt)?, original);
+    if let Some(original) = original {
+        assert_eq!(payload::encode(&rebuilt)?, original);
+    }
     let source = chain.author_proposal(rebuilt, Default::default());
+    if let Some(control) = control {
+        let reason = chain
+            .begin_available_proposal(source)
+            .err()
+            .ok_or("stock State worker accepted a carrier above capacity")?;
+        if !reason.contains("Ok(Some(Invalid))") || !reason.contains("TransactionValidationFailed")
+        {
+            return Err(format!("unexpected over-capacity refusal: {reason}").into());
+        }
+        // The public State worker projects the reason to TransactionValidationFailed.
+        // Execute the very same prefix at the same parent and timestamp through that worker.
+        let allowed = chain.author_proposal(control, Default::default());
+        let valid = chain.begin_available_proposal(allowed)?;
+        drop(valid);
+        println!("Rust rejected the excess input and executed the prefix at the frozen capacity");
+        return Ok(());
+    }
     let (round, signers) = super::fresh_proposal(chain, &source, &out.join("proposal"))?;
     let mut pending = chain.begin_available_proposal(round)?;
     let result = pending.result();
