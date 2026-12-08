@@ -1,0 +1,215 @@
+//! Export an in-process NPoS epoch window with the original Core headers, certified
+//! results and physical World roots. This component fixture explicitly seeds a
+//! genuine finalized DKG at H8; compare each R's parent World before chaining it.
+mod makoto_world_support;
+use iroha_core::sumeragi::crypto::BlsCrypto;
+use iroha_core::{
+    state::WorldReadOnly,
+    sumeragi::test_chain::{CertifiedTestChain, Signers},
+};
+use iroha_data_model::sumeragi_finality::{ConsensusSchedule, WorldStateSnapshotV1};
+use iroha_sumeragi::topology::Topology;
+use makoto_world_support::{changes, hex, rows};
+use mv::storage::StorageReadOnly;
+use std::{env, error::Error, fs, path::Path};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+fn snapshot(chain: &CertifiedTestChain, out: &Path) -> Result<WorldStateSnapshotV1> {
+    let state = chain.state();
+    let budget = state.ivm_execution_budget();
+    let target = state.world.try_block(&budget)?;
+    let bytes = target.with_execution_snapshot_for_testing(&budget, |s, root| {
+        assert_eq!(s.root().unwrap(), root);
+        norito::encode_canonical(s)
+    })??;
+    fs::create_dir_all(out)?;
+    fs::write(out.join("world.nrt"), &bytes)?;
+    let view = state.world_view();
+    fs::write(
+        out.join("consensus-schedule.bare"),
+        norito::codec::encode_adaptive(view.consensus_schedule()),
+    )?;
+    fs::write(
+        out.join("parameters.bare"),
+        norito::codec::encode_adaptive(view.parameters()),
+    )?;
+    if let Some(active) = view.active_global_beacon_key_session() {
+        let session = view
+            .global_beacon_key_sessions()
+            .get(&active)
+            .ok_or("missing active beacon session")?;
+        fs::write(
+            out.join("beacon-session.bare"),
+            norito::codec::encode_adaptive(session),
+        )?;
+        fs::write(out.join("beacon-key.bin"), session.session.group_public_key)?;
+        fs::write(out.join("active-session.bin"), active)?;
+    }
+    Ok(WorldStateSnapshotV1::decode_bounded_canonical(&bytes)?)
+}
+
+fn record(chain: &CertifiedTestChain, height: u64, out: &Path) -> Result<()> {
+    let block = chain.committed(height);
+    let x = &block.commitment().execution;
+    let header = block.header().ok_or("missing original Core header")?;
+    let cert = chain.commit_qc(height, block.core_hash(), block.result(), Signers::Quorum);
+    let stored = block
+        .block()
+        .commit_certificate()
+        .ok_or("missing physical Core certificate")?
+        .commit_qc();
+    assert_eq!(stored, norito::encode_canonical(&cert)?);
+    let current = &block.commitment().schedule.current;
+    fs::create_dir_all(out)?;
+    if height >= 3 {
+        let parent = chain.committed(height - 1);
+        let earlier = &parent.commitment().schedule;
+        let outcome = &block.commitment().schedule;
+        earlier.validate_successor(outcome)?;
+        let slots = ConsensusSchedule::from_owned_entries(vec![
+            earlier.next.clone(),
+            outcome.next.clone(),
+            outcome.after_next.clone(),
+        ])?;
+        let slot = slots.ready(height)?;
+        assert_eq!(slot.epoch.context_id()?, current.context_id()?);
+        let config = slot.height_config()?;
+        let history = (2..height)
+            .map(|h| {
+                chain
+                    .committed(h)
+                    .header()
+                    .expect("retained original")
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+        let topology = Topology::compute(
+            &BlsCrypto::new(),
+            &chain.instance(),
+            &config.epoch,
+            &config.committee,
+            height,
+            1,
+            chain
+                .state()
+                .world_view()
+                .parameters()
+                .sumeragi()
+                .demotion_window
+                .get(),
+            &history,
+        );
+        let round = topology.round(0);
+        let mut seats = Vec::new();
+        seats.extend_from_slice(&(topology.permutation().len() as u32).to_le_bytes());
+        for seat in topology.permutation() {
+            seats.extend_from_slice(&seat.to_le_bytes());
+        }
+        seats.extend_from_slice(&round.leader().to_le_bytes());
+        seats.extend_from_slice(&round.proxy_tail().to_le_bytes());
+        let mask = round
+            .set_a()
+            .iter()
+            .fold(0u32, |bits, seat| bits | (1u32 << seat));
+        seats.extend_from_slice(&mask.to_le_bytes());
+        fs::write(out.join("topology.bin"), seats)?;
+        fs::write(
+            out.join("certified-schedule.bare"),
+            norito::codec::encode_adaptive(&slots),
+        )?;
+    }
+    fs::write(
+        out.join("epoch.bin"),
+        current.authorization.epoch.to_le_bytes(),
+    )?;
+    fs::write(
+        out.join("epoch.bare"),
+        norito::codec::encode_adaptive(current),
+    )?;
+    fs::write(out.join("context-id.bin"), current.context_id()?)?;
+    fs::write(out.join("network.bin"), chain.network_id().as_bytes())?;
+    fs::write(out.join("instance.bin"), chain.instance().0)?;
+    fs::write(
+        out.join(format!("{height}.wire")),
+        block.block().canonical_wire()?.into_vec(),
+    )?;
+    fs::write(
+        out.join("core-header.nrt"),
+        norito::encode_canonical(header)?,
+    )?;
+    fs::write(
+        out.join("result-preimage.bin"),
+        block.certified_result().preimage()?,
+    )?;
+    fs::write(out.join("commit-qc.nrt"), stored)?;
+    fs::write(
+        out.join("schedule-outcome.nrt"),
+        norito::encode_canonical(&block.commitment().schedule)?,
+    )?;
+    fs::write(
+        out.join("voters.nrt"),
+        norito::encode_canonical(&current.committee)?,
+    )?;
+    fs::write(out.join("before.root"), x.parent_world_state_root.as_ref())?;
+    fs::write(out.join("after.root"), x.world_state_root.as_ref())?;
+    fs::write(out.join("result.bin"), block.result().0)?;
+    if let Some(pulse) = &block.commitment().beacon {
+        fs::write(out.join("pulse.nrt"), norito::encode_canonical(pulse)?)?;
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let destination = env::args_os().nth(1).ok_or("missing output directory")?;
+    let dest = Path::new(&destination);
+    fs::create_dir_all(dest)?;
+    let mut chain = CertifiedTestChain::npos_boundary_fixture();
+    assert_eq!(chain.height(), 9);
+    fs::write(
+        dest.join("genesis.wire"),
+        chain.genesis().canonical_wire()?.into_vec(),
+    )?;
+    for h in 2..=9 {
+        record(&chain, h, &dest.join(format!("height-{h}")))?;
+    }
+    let previous = chain.committed(8).commitment().execution.world_state_root;
+    let opening_h9 = chain
+        .committed(9)
+        .commitment()
+        .execution
+        .parent_world_state_root;
+    let mut before = snapshot(&chain, &dest.join("height-9"))?;
+    let mut transitions = Vec::new();
+    for height in 10..=21 {
+        if height == 19 {
+            // This later pulse reuses the already certified session. There is no
+            // fixture-side DKG insertion between H9 and H21.
+            chain.advance_to_npos_pre_boundary_fixture();
+            assert_eq!(chain.height(), height);
+        } else {
+            chain.commit(Vec::new());
+        }
+        let out = dest.join(format!("height-{height}"));
+        record(&chain, height, &out)?;
+        let after = snapshot(&chain, &out)?;
+        let block = chain.committed(height);
+        let x = &block.commitment().execution;
+        assert_eq!(x.parent_world_state_root, before.root()?);
+        assert_eq!(x.world_state_root, after.root()?);
+        transitions.push(norito::json!({
+            "height":height,"before":(hex(x.parent_world_state_root.as_ref())),
+            "after":(hex(x.world_state_root.as_ref())), "changes":(changes(&rows(&before), &rows(&after)))
+        }));
+        before = after;
+    }
+    let report = norito::json!({
+        "h8_certified_root":(hex(previous.as_ref())), "h9_execution_parent":(hex(opening_h9.as_ref())),
+        "transitions":transitions,
+    });
+    fs::write(
+        dest.join("epoch-execution.json"),
+        norito::json::to_string(&report)?,
+    )?;
+    Ok(())
+}
