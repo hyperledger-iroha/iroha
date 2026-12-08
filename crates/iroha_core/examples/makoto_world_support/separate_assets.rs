@@ -13,19 +13,23 @@ pub(super) fn genesis(
     business: &AssetDefinitionId,
     accounts: &[AccountId; 2],
     owned: bool,
+    register: bool,
 ) {
-    cfg.genesis_instructions.push(
-        Register::asset_definition(AssetDefinition::numeric(
-            business.clone(),
-            "secondary",
-            AssetBalancePolicy::Global,
-            None,
-        ))
-        .into(),
-    );
-    cfg.genesis_instructions.push(
-        Mint::asset_quantity(1000u32, AssetId::new(business.clone(), accounts[0].clone())).into(),
-    );
+    if register {
+        cfg.genesis_instructions.push(
+            Register::asset_definition(AssetDefinition::numeric(
+                business.clone(),
+                "secondary",
+                AssetBalancePolicy::Global,
+                None,
+            ))
+            .into(),
+        );
+        cfg.genesis_instructions.push(
+            Mint::asset_quantity(1000u32, AssetId::new(business.clone(), accounts[0].clone()))
+                .into(),
+        );
+    }
     if owned {
         cfg.genesis_instructions.push(
             Transfer::asset_definition(
@@ -60,13 +64,25 @@ pub(super) fn cases(
         };
         let burn =
             |amount: u32| -> InstructionBox { Burn::asset_quantity(amount, payer.clone()).into() };
-        vec![
-            ("mint-receiver", vec![vec![mint(40, &receiver)]], vec![1]),
-            ("burn-payer", vec![vec![burn(15)]], vec![1]),
-            ("close-payer", vec![vec![burn(985)]], vec![1]),
-            ("reopen-payer", vec![vec![mint(23, &payer)]], vec![1]),
-            ("reject-burn", vec![vec![burn(24)]], vec![130]),
-        ]
+        if business == fees {
+            // With the configured 153-unit charge, H4 consumes the fee custody in
+            // the business overlay. H6 leaves exactly the fee in that same holding.
+            vec![
+                ("mint-receiver", vec![vec![mint(40, &receiver)]], vec![1]),
+                ("burn-payer", vec![vec![burn(15)]], vec![1]),
+                ("rollback-burn", vec![vec![burn(9679)]], vec![130]),
+                ("mint-payer", vec![vec![mint(23, &payer)]], vec![1]),
+                ("settle-payer", vec![vec![burn(9243)]], vec![1]),
+            ]
+        } else {
+            vec![
+                ("mint-receiver", vec![vec![mint(40, &receiver)]], vec![1]),
+                ("burn-payer", vec![vec![burn(15)]], vec![1]),
+                ("close-payer", vec![vec![burn(985)]], vec![1]),
+                ("reopen-payer", vec![vec![mint(23, &payer)]], vec![1]),
+                ("reject-burn", vec![vec![burn(24)]], vec![130]),
+            ]
+        }
     } else {
         vec![
             ("transfer", vec![vec![transfer(300)]], vec![1]),

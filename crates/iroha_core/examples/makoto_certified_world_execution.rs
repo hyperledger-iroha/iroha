@@ -205,7 +205,7 @@ fn configuration(
         );
     }
     if let Some((business, owned)) = business {
-        separate_assets::genesis(&mut cfg, business, accounts, owned);
+        separate_assets::genesis(&mut cfg, business, accounts, owned, business != &id);
     }
     let chain = CertifiedTestChain::start(cfg).map_err(|e| format!("{e:?}"))?;
     Ok((chain, id, assets))
@@ -232,8 +232,15 @@ fn main() -> Result<()> {
     } else {
         10_000
     };
-    let supply = env::args().nth(2).as_deref() == Some("--supply-assets");
-    let business = if supply || env::args().nth(2).as_deref() == Some("--separate-assets") {
+    let shared = env::args().nth(2).as_deref() == Some("--shared-supply");
+    let supply = shared || env::args().nth(2).as_deref() == Some("--supply-assets");
+    let business = if shared {
+        Some(
+            iroha_config::parameters::actual::Nexus::default()
+                .fees
+                .fee_asset_id,
+        )
+    } else if supply || env::args().nth(2).as_deref() == Some("--separate-assets") {
         Some(separate_assets::business()?)
     } else {
         None
