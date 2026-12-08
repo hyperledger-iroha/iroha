@@ -287,6 +287,22 @@ fn elected(dest: &Path, on_chain: bool, signed_clock: bool, missing_currency: bo
         dest.join("genesis.wire"),
         chain.genesis().canonical_wire()?.into_vec(),
     )?;
+    let genesis_amx = {
+        let state = chain.state();
+        let staged = state.block(chain.genesis().header());
+        iroha_core::sumeragi::genesis_meta::staged_genesis_nexus_amx_context_preimage(&staged)
+    };
+    assert_eq!(
+        iroha_crypto::Hash::new(&genesis_amx),
+        iroha_crypto::Hash::prehashed(
+            chain
+                .validated_genesis()
+                .consensus_metadata()
+                .sumeragi_context
+                .nexus_amx_context_hash
+        )
+    );
+    fs::write(dest.join("genesis-amx.bare"), genesis_amx)?;
     let mut before = snapshot(&chain, &dest.join("height-1"))?;
     let mut transitions = Vec::new();
     let mut h8 = None;
