@@ -14,14 +14,12 @@ use super::{
     StatelessValidationCacheKey,
 };
 use crate::state::State;
+use indexmap::IndexMap;
 use iroha_crypto::{Algorithm, Ed25519EquationEvidence};
 use iroha_data_model::{
     NetworkId, crypto_admission_policy::CryptoAdmissionPolicyV1, transaction::SignedTransaction,
 };
-use std::{
-    collections::HashMap,
-    sync::{Arc, LazyLock, Mutex, Weak},
-};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 const SHARDS: usize = 64;
 /// Records per generation and shard. Each shard keeps its current and previous generation, so
@@ -32,13 +30,17 @@ const ENTRIES_PER_GENERATION: usize = 512;
 type LookupKey = (NetworkId, [u8; 32], [u8; 64]);
 type Record = (PreparedTransactionMetadata, Ed25519EquationEvidence);
 
+/// Generations are keyed lookups only and are never iterated. `IndexMap` keeps the crate's
+/// deterministic-order map rule (no `std` `HashMap`) while retaining what the bound needs:
+/// O(1) keyed lookup with a randomly keyed hasher, fallible reservation and allocation reuse
+/// across `clear`.
 #[derive(Default)]
 struct Shard {
     // Keeping a Weak prevents address reuse. Limit old State allocations retained by the
     // process to one per shard, even for applications running many nodes in one process.
     owner: Weak<State>,
-    current: HashMap<LookupKey, Arc<Record>>,
-    previous: HashMap<LookupKey, Arc<Record>>,
+    current: IndexMap<LookupKey, Arc<Record>>,
+    previous: IndexMap<LookupKey, Arc<Record>>,
 }
 
 impl Shard {
@@ -64,6 +66,7 @@ impl Shard {
         self.previous.clear();
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.current.len() + self.previous.len()
     }
