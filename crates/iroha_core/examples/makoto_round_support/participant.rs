@@ -1,5 +1,7 @@
 //! Drive one real voting owner from independently supplied proposals, bodies and QCs.
 //! Every released share comes from Core after the stock application worker and durable safety.
+#[path = "participant_author.rs"]
+mod author;
 use super::{CertifiedTestChain, Result, scan_applied};
 use iroha_allocation::AllocationBudget;
 use iroha_core::{
@@ -149,6 +151,7 @@ fn certificate(
     vote: &Vote,
     crypto: &BlsCrypto,
     committee: &iroha_sumeragi::types::Committee,
+    active: bool,
 ) -> Result<Qc> {
     let WireMessage::Qc(qc) = receive(stream, budget)? else {
         return Err("expected QC".into());
@@ -164,7 +167,10 @@ fn certificate(
     }
     // Independently form the exact threshold from our released share and the
     // live native votes. Feed Core only the matching, locally formed certificate.
-    let mut votes = vec![vote.clone()];
+    let mut votes = Vec::new();
+    if active {
+        votes.push(vote.clone());
+    }
     while votes.len() < committee.q() {
         let WireMessage::Vote(other) = receive(stream, budget)? else {
             return Err("expected an individual signed vote".into());
@@ -186,8 +192,8 @@ pub(super) fn run(out: &Path, chain: &mut CertifiedTestChain) -> Result<()> {
         .nth(3)
         .ok_or("missing through height")?
         .parse()?;
-    if !(2..=3).contains(&through) {
-        return Err("participant covers H2 and H3".into());
+    if !(2..=6).contains(&through) {
+        return Err("participant covers H2 through H6".into());
     }
     let seat = 3;
     let instance = chain.instance();
@@ -224,7 +230,7 @@ pub(super) fn run(out: &Path, chain: &mut CertifiedTestChain) -> Result<()> {
         };
         let verify = crypto();
         let verifier = Verifier::new(&verify, &instance, &cfg.epoch.id, &cfg.committee);
-        let leader = Topology::compute(
+        let topology = Topology::compute(
             &verify,
             &instance,
             &cfg.epoch,
@@ -232,9 +238,10 @@ pub(super) fn run(out: &Path, chain: &mut CertifiedTestChain) -> Result<()> {
             height,
             1,
             window,
-            &[],
-        )
-        .leader(0);
+            &previous,
+        );
+        let leader = topology.leader(0);
+        let active = topology.round(0).set_a().contains(&seat);
         let source = cfg.committee.get(leader).unwrap().clone();
         let signer = Arc::new(Observed {
             owner: KeyPairSigner::new(&fixture_keys()[seat as usize])?,
@@ -282,35 +289,88 @@ pub(super) fn run(out: &Path, chain: &mut CertifiedTestChain) -> Result<()> {
             100,
         )
         .map_err(|_| "core startup")?;
-        let WireMessage::Proposal(p) = receive(&mut stream, &budget)? else {
-            return Err("expected signed proposal".into());
+        let mut now = 100;
+        let body = if leader == seat {
+            let body = author::build(
+                chain,
+                &mut core,
+                &mut actions,
+                &mut now,
+                &tip,
+                &cfg,
+                seat,
+                &signer,
+                &verify,
+                &budget,
+                read(&mut stream)?,
+            )?;
+            persist(&actions, &store, &verify, key, &instance)?;
+            let proposal = actions
+                .iter()
+                .find_map(|a| match a {
+                    Action::Broadcast {
+                        msg: WireMessage::Proposal(p),
+                        ..
+                    } => Some(p),
+                    _ => None,
+                })
+                .ok_or("Core withheld authored proposal")?;
+            verifier
+                .verify_proposal_signature(leader, &proposal.proposal)
+                .map_err(|_| "invalid authored proposal")?;
+            let RecordState::Present(bytes) = store.load(&instance, key)? else {
+                return Err("missing authored custody".into());
+            };
+            let record =
+                SafetyRecord::decode(&verify, &bytes).map_err(|_| "invalid authored record")?;
+            if record.proposal_signature != Some(proposal.proposal.sig)
+                || record
+                    .proposal
+                    .as_ref()
+                    .is_none_or(|p| p.block_hash != body.hash(&verify))
+            {
+                return Err("missing signed author record".into());
+            }
+            send(
+                &mut stream,
+                &WireMessage::Proposal(proposal.clone()).encode()?,
+            )?;
+            body
+        } else {
+            let WireMessage::Proposal(p) = receive(&mut stream, &budget)? else {
+                return Err("expected signed proposal".into());
+            };
+            let header = p.proposal.header.clone();
+            verifier
+                .verify_proposal_signature(leader, &p.proposal)
+                .map_err(|_| "invalid elected proposal")?;
+            let bh = header.hash(&verify);
+            let payload =
+                PayloadBytes::from_untrusted(read(&mut stream)?).map_err(|_| "payload budget")?;
+            let admitted = AvailabilitySource::new(instance, height, bh, cfg.clone())
+                .map_err(|_| "availability source")?;
+            let body =
+                BodyRestoration::new(admitted, header.clone(), p.availability.clone(), payload)
+                    .complete(&budget, &verify)
+                    .map_err(|_| "invalid availability")?;
+            actions.extend(core.handle(
+                now + 1,
+                Event::Message {
+                    from: source.clone(),
+                    msg: WireMessage::Proposal(p),
+                },
+            ));
+            actions.extend(core.handle(
+                now + 2,
+                Event::BodyAvailable {
+                    block: body.clone(),
+                },
+            ));
+            persist(&actions, &store, &verify, key, &instance)?;
+            body
         };
-        let header = p.proposal.header.clone();
-        verifier
-            .verify_proposal_signature(leader, &p.proposal)
-            .map_err(|_| "invalid elected proposal")?;
+        let header = body.header().clone();
         let bh = header.hash(&verify);
-        let payload =
-            PayloadBytes::from_untrusted(read(&mut stream)?).map_err(|_| "payload budget")?;
-        let admitted = AvailabilitySource::new(instance, height, bh, cfg.clone())
-            .map_err(|_| "availability source")?;
-        let body = BodyRestoration::new(admitted, header.clone(), p.availability.clone(), payload)
-            .complete(&budget, &verify)
-            .map_err(|_| "invalid availability")?;
-        actions.extend(core.handle(
-            101,
-            Event::Message {
-                from: source.clone(),
-                msg: WireMessage::Proposal(p),
-            },
-        ));
-        actions.extend(core.handle(
-            102,
-            Event::BodyAvailable {
-                block: body.clone(),
-            },
-        ));
-        persist(&actions, &store, &verify, key, &instance)?;
         let req = actions
             .iter()
             .find_map(|a| match a {
@@ -341,7 +401,7 @@ pub(super) fn run(out: &Path, chain: &mut CertifiedTestChain) -> Result<()> {
             sig: Signature([0; 96]),
         };
         let actions = core.handle(
-            103,
+            now + 3,
             Event::Executed {
                 block_hash: bh,
                 req,
@@ -349,25 +409,40 @@ pub(super) fn run(out: &Path, chain: &mut CertifiedTestChain) -> Result<()> {
             },
         );
         persist(&actions, &store, &verify, key, &instance)?;
-        release(&mut stream, &signer, &verifier, &mut vote, &store, &verify)?;
-        let pqc = certificate(
-            &mut stream,
-            &budget,
-            &verifier,
-            &vote,
-            &verify,
-            &cfg.committee,
-        )?;
-        let actions = core.handle(
-            104,
-            Event::Message {
-                from: source.clone(),
-                msg: WireMessage::Qc(pqc),
-            },
-        );
-        persist(&actions, &store, &verify, key, &instance)?;
-        vote.kind = VoteKind::Commit;
-        release(&mut stream, &signer, &verifier, &mut vote, &store, &verify)?;
+        if active {
+            release(&mut stream, &signer, &verifier, &mut vote, &store, &verify)?;
+            let pqc = certificate(
+                &mut stream,
+                &budget,
+                &verifier,
+                &vote,
+                &verify,
+                &cfg.committee,
+                active,
+            )?;
+            let actions = core.handle(
+                now + 4,
+                Event::Message {
+                    from: source.clone(),
+                    msg: WireMessage::Qc(pqc),
+                },
+            );
+            persist(&actions, &store, &verify, key, &instance)?;
+            vote.kind = VoteKind::Commit;
+            release(&mut stream, &signer, &verifier, &mut vote, &store, &verify)?;
+        } else {
+            if signer
+                .signatures
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(p, _)| *p == vote.preimage())
+            {
+                return Err("unexpected inactive Prepare".into());
+            }
+            send(&mut stream, &[])?;
+            vote.kind = VoteKind::Commit;
+        }
         let qc = certificate(
             &mut stream,
             &budget,
@@ -375,9 +450,10 @@ pub(super) fn run(out: &Path, chain: &mut CertifiedTestChain) -> Result<()> {
             &vote,
             &verify,
             &cfg.committee,
+            active,
         )?;
         let actions = core.handle(
-            105,
+            now + 5,
             Event::Message {
                 from: source,
                 msg: WireMessage::Qc(qc.clone()),
