@@ -129,6 +129,7 @@ fn parameter_lag(output: &Path, source: &[ScheduledSlot], outcome: &ScheduleOutc
 
 fn configured_chain(
     accounts: &[AccountId; 2],
+    payer: u32,
 ) -> Result<(CertifiedTestChain, AssetDefinitionId, [AssetId; 2])> {
     let mut cfg = TestChainConfig::new(World::new(), 1_000);
     cfg.clock_bootstrap_in_genesis = true;
@@ -159,7 +160,7 @@ fn configured_chain(
     let assets = accounts
         .each_ref()
         .map(|a| AssetId::new(id.clone(), a.clone()));
-    for (a, q) in assets.iter().zip([10000u32, 1000]) {
+    for (a, q) in assets.iter().zip([payer, 1000]) {
         cfg.genesis_instructions
             .push(Mint::asset_quantity(q, a.clone()).into());
     }
@@ -186,7 +187,9 @@ fn main() -> Result<()> {
     let accounts = keys
         .each_ref()
         .map(|k| AccountId::new(k.public_key().clone()));
-    let (mut chain, id, assets) = configured_chain(&accounts)?;
+    let registration = env::args().nth(2).as_deref() == Some("--accounts");
+    let funded = if registration { 1_000_000 } else { 10_000 };
+    let (mut chain, id, assets) = configured_chain(&accounts, funded)?;
     let initial = iroha_core::state::State::new_for_testing(
         World::new(),
         iroha_core::kura::Kura::blank_kura_for_testing(),
@@ -217,6 +220,9 @@ fn main() -> Result<()> {
         Hash::prehashed(signed_context.nexus_amx_context_hash)
     );
     fs::write(output.join("genesis-amx.bare"), &amx)?;
+    if registration {
+        return registration_cases(&mut chain, &keys, &id, output);
+    }
     capture_height(
         &mut chain,
         &keys,
@@ -226,7 +232,12 @@ fn main() -> Result<()> {
         ]],
         &[1],
         output,
-        view_one,
+        if view_one {
+            Round::Timeout
+        } else {
+            Round::Component
+        },
+        10_000,
     )?;
     capture_successors(&mut chain, &keys, &id, output, view_one)
 }
@@ -265,7 +276,8 @@ fn capture_successors(
         ],
         &[1, 130],
         &directory(3)?,
-        opening_round,
+        Round::ordinary(opening_round),
+        10_000,
     )?;
     // Business execution fits. The fee fails on that overlay, and stock
     // settlement restores the holdings before retaining the separately charged fee.
@@ -288,7 +300,8 @@ fn capture_successors(
         ],
         &[130, 1],
         &directory(4)?,
-        opening_round,
+        Round::ordinary(opening_round),
+        10_000,
     )?;
     if opening_round {
         capture_height(
@@ -305,7 +318,8 @@ fn capture_successors(
             ]],
             &[1],
             &directory(5)?,
-            true,
+            Round::Fresh,
+            10_000,
         )?;
         capture_height(
             chain,
@@ -316,7 +330,8 @@ fn capture_successors(
             ]],
             &[1],
             &directory(6)?,
-            true,
+            Round::Fresh,
+            10_000,
         )?;
     }
     Ok(())
@@ -643,6 +658,73 @@ fn application_at_view_one(
     )?)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Round {
+    Component,
+    Fresh,
+    Timeout,
+}
+impl Round {
+    fn ordinary(fresh: bool) -> Self {
+        if fresh { Self::Fresh } else { Self::Component }
+    }
+}
+fn registration_cases(
+    chain: &mut CertifiedTestChain,
+    keys: &[KeyPair; 2],
+    id: &AssetDefinitionId,
+    root: &Path,
+) -> Result<()> {
+    use iroha_data_model::asset::ASSET_TRANSFER_CONTROL_METADATA_KEY;
+    use iroha_primitives::json::Json;
+    let [a, b, c, d] = [57u8, 58, 59, 60].map(|s| {
+        AccountId::new(
+            KeyPair::from_seed(vec![s; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        )
+    });
+    let reg = |account: &AccountId| -> InstructionBox {
+        Register::account(Account::new(account.clone())).into()
+    };
+    let mut reserved = iroha_model_base::metadata::Metadata::default();
+    reserved.insert(
+        ASSET_TRANSFER_CONTROL_METADATA_KEY.parse()?,
+        Json::new(1u32),
+    );
+    let forbidden: InstructionBox =
+        Register::account(Account::new(d.clone()).with_metadata(reserved)).into();
+    for (name, instructions, codes) in [
+        ("register", vec![vec![reg(&a)]], vec![1]),
+        (
+            "repeat-and-create",
+            vec![vec![reg(&a)], vec![reg(&b)]],
+            vec![131, 1],
+        ),
+        (
+            "atomic-rollback",
+            vec![vec![reg(&c), reg(&a)], vec![reg(&c)]],
+            vec![131, 1],
+        ),
+        ("reserved-metadata", vec![vec![forbidden]], vec![132]),
+    ] {
+        let out = root.join(name);
+        fs::create_dir_all(&out)?;
+        fs::copy(root.join("genesis-amx.bare"), out.join("genesis-amx.bare"))?;
+        capture_height(
+            chain,
+            keys,
+            id,
+            &instructions,
+            &codes,
+            &out,
+            Round::Fresh,
+            100_000,
+        )?;
+    }
+    Ok(())
+}
+
 fn capture_height(
     chain: &mut CertifiedTestChain,
     keys: &[KeyPair; 2],
@@ -650,7 +732,8 @@ fn capture_height(
     instructions: &[Vec<InstructionBox>],
     expected_codes: &[u8],
     output: &Path,
-    opening_round: bool,
+    round: Round,
+    fee_cap: u32,
 ) -> Result<()> {
     fs::create_dir_all(output)?;
     let state = chain.state().clone();
@@ -757,7 +840,7 @@ fn capture_height(
                 vec![FeeChargeLimit {
                     kind: FeeChargeKind::Nexus,
                     asset_definition_id: id.clone(),
-                    max_amount: 10000u32.into(),
+                    max_amount: fee_cap.into(),
                 }],
                 None,
             ),
@@ -769,7 +852,7 @@ fn capture_height(
         signed.verify_signature()?;
         transactions.push(signed);
     }
-    let view_one = height == 2 && opening_round;
+    let view_one = round == Round::Timeout;
     let proposal = if view_one {
         application_at_view_one(chain, parent.block(), transactions)?
     } else {
@@ -814,8 +897,8 @@ fn capture_height(
     if height >= 3 {
         application::parent_services(output, chain, &proposal)?;
     }
-    let fresh_result = if height == 2 && !opening_round {
-        let (mut fresh_chain, _, _) = configured_chain(&accounts)?;
+    let fresh_result = if height == 2 && round == Round::Component {
+        let (mut fresh_chain, _, _) = configured_chain(&accounts, 10_000)?;
         assert_eq!(fresh_chain.network_id(), chain.network_id());
         let base = fresh_chain.author_proposal(proposal.clone(), Default::default());
         let (genuine, signers) =
@@ -858,7 +941,7 @@ fn capture_height(
             norito::encode_canonical(available.header())?,
         )?;
         view_change::first(chain, &available, &output.join("fresh-proposal"))?
-    } else if opening_round {
+    } else if round == Round::Fresh {
         fresh_proposal(chain, &available, &output.join("fresh-proposal"))?
     } else {
         (available, Signers::Quorum)
@@ -1031,6 +1114,22 @@ fn capture_height(
                     ),
                 ),
             )) if &**reason == "insufficient fee custody balance" => 130,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::Repetition(error),
+                    ),
+                ),
+            )) if *error.instruction() == iroha_data_model::isi::InstructionType::Register
+                && matches!(error.id, iroha_data_model::id::IdBox::AccountId(_)) =>
+            {
+                131
+            }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::NotPermitted(reason),
+                ),
+            )) if &**reason == "account registration cannot seed reserved native metadata" => 132,
             other => {
                 return Err(
                     format!("unexpected certified result at {height}/{index}: {other:?}").into(),
