@@ -981,6 +981,13 @@ impl CertifiedTestChain {
         Self::npos_boundary_fixture_with_currency(true, false, true)
     }
 
+    /// Start from the ordinary NPoS component fixture's exact signed genesis. The caller
+    /// may author each intervening proposal with its actual elected origin and Set A.
+    #[must_use]
+    pub fn npos_genesis_fixture() -> Self {
+        Self::npos_boundary_fixture_with_currency(true, false, false)
+    }
+
     /// Build the real `NPoS` boundary fixture with an explicit genesis grant for AMX registration.
     /// The original genesis authority may then register independently authenticated private roots.
     /// DKG remains explicit proved component prestate, as in [`Self::npos_boundary_fixture`].
@@ -1115,6 +1122,15 @@ impl CertifiedTestChain {
     /// # Panics
     /// Missing `NPoS` authority or signing custody, changed fixture validators or an invalid real pulse.
     pub fn advance_to_npos_pre_boundary_fixture(&mut self) {
+        let control = self.npos_pre_boundary_control();
+        self.commit_with_control(None, Vec::new(), Signers::Quorum, control);
+    }
+
+    /// Prepare the next mandatory control under this exact fixture's retained signer custody.
+    /// Stops before execution so a caller can inspect the genuine prestate and author the
+    /// same control under its scheduled leader. Bootstrap installs an explicit proved DKG
+    /// component prestate. Subsequent calls use the existing retained original unchanged.
+    pub fn npos_pre_boundary_control(&mut self) -> iroha_sumeragi::types::ControlWitness {
         use crate::beacon::{
             GlobalThresholdBeaconPartialSignerV1 as _, GlobalThresholdBeaconPulseAggregatorV1,
             RetainedFinalizedGlobalThresholdBeaconSessionV1,
@@ -1295,9 +1311,7 @@ impl CertifiedTestChain {
             current.authorization.beacon,
             installed,
         );
-        let control = super::epoch_beacon::control::encode(Some(pulse).as_ref()).unwrap();
-        self.commit_with_control(None, Vec::new(), Signers::Quorum, control);
-        assert_eq!(self.height(), boundary - 1);
+        super::epoch_beacon::control::encode(Some(pulse).as_ref()).unwrap()
     }
 
     /// The State the chain applies to.

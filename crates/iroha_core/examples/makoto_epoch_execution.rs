@@ -34,6 +34,12 @@ fn snapshot(chain: &CertifiedTestChain, out: &Path) -> Result<WorldStateSnapshot
         out.join("parameters.bare"),
         norito::codec::encode_adaptive(view.parameters()),
     )?;
+    if let Some(latest) = view.global_beacon_latest_pulse().get(&0) {
+        fs::write(
+            out.join("beacon-latest.bare"),
+            norito::codec::encode_adaptive(latest),
+        )?;
+    }
     if let Some(active) = view.active_global_beacon_key_session() {
         let session = view
             .global_beacon_key_sessions()
@@ -53,12 +59,24 @@ fn record(chain: &CertifiedTestChain, height: u64, out: &Path) -> Result<()> {
     let block = chain.committed(height);
     let x = &block.commitment().execution;
     let header = block.header().ok_or("missing original Core header")?;
-    let cert = chain.commit_qc(height, block.core_hash(), block.result(), Signers::Quorum);
     let stored = block
         .block()
         .commit_certificate()
         .ok_or("missing physical Core certificate")?
         .commit_qc();
+    let actual: iroha_sumeragi::message::Qc = norito::decode_canonical(stored)?;
+    let signers: [u32; 3] = actual
+        .signers
+        .ones()
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| "fixture has a nonquorum certificate")?;
+    let cert = chain.commit_qc(
+        height,
+        block.core_hash(),
+        block.result(),
+        Signers::Selected(signers),
+    );
     assert_eq!(stored, norito::encode_canonical(&cert)?);
     let current = &block.commitment().schedule.current;
     fs::create_dir_all(out)?;
@@ -199,10 +217,147 @@ fn record(chain: &CertifiedTestChain, height: u64, out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Execute the same stock component history through its actual elected leaders. The H9
+/// bootstrap cut is written separately, preserving the explicit fixture-side DKG boundary.
+fn elected(dest: &Path) -> Result<()> {
+    use iroha_core::sumeragi::{crypto::KeyPairSigner, test_chain::fixture_keys};
+    use iroha_sumeragi::{
+        crypto::{Signer, Verifier},
+        message::{Proposal, ProposalMessage, WireMessage},
+        types::{ControlWitness, Signature},
+    };
+    let mut chain = CertifiedTestChain::npos_genesis_fixture();
+    fs::write(
+        dest.join("genesis.wire"),
+        chain.genesis().canonical_wire()?.into_vec(),
+    )?;
+    let mut before = snapshot(&chain, &dest.join("height-1"))?;
+    let mut transitions = Vec::new();
+    let mut h8 = None;
+    let mut h9_opening = None;
+    for height in 2..=21 {
+        let out = dest.join(format!("height-{height}"));
+        fs::create_dir_all(&out)?;
+        let control = if matches!(height, 9 | 19) {
+            let control = chain.npos_pre_boundary_control();
+            assert_eq!(chain.height(), height - 1);
+            let cut = snapshot(&chain, &dest.join(format!("height-{height}-opening")))?;
+            if height == 9 {
+                h8 = Some(before.root()?);
+                h9_opening = Some(cut.root()?);
+            } else {
+                assert_eq!(before.root()?, cut.root()?);
+            }
+            before = cut;
+            control
+        } else {
+            ControlWitness::empty()
+        };
+        let proposal = chain.proposal(None, Vec::new());
+        fs::write(out.join("block.nrt"), proposal.canonical_wire()?.into_vec())?;
+        let body = chain.author_proposal(proposal, control);
+        let view = chain.state().world_view();
+        let slot = view.consensus_schedule().ready(height)?;
+        let config = slot.height_config()?;
+        let crypto = BlsCrypto::new();
+        for row in &slot.epoch.committee {
+            crypto.admit(row.validator.public_key(), &row.proof_of_possession)?;
+        }
+        let history = (2..height)
+            .map(|h| {
+                chain
+                    .committed(h)
+                    .header()
+                    .expect("retained original")
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+        let topology = Topology::compute(
+            &crypto,
+            &chain.instance(),
+            &config.epoch,
+            &config.committee,
+            height,
+            1,
+            view.parameters().sumeragi().demotion_window.get(),
+            &history,
+        );
+        let round = topology.round(0);
+        let seat = round.leader();
+        let seats: [u32; 3] = round.set_a().try_into()?;
+        let mut header = body.header().clone();
+        header.proposer = seat;
+        let authorized = chain.author_payload(header, body.payload().as_slice().to_vec());
+        let parent_qc = if height == 2 {
+            None
+        } else {
+            Some(norito::decode_canonical(
+                chain
+                    .committed(height - 1)
+                    .block()
+                    .commit_certificate()
+                    .ok_or("missing preceding cut")?
+                    .commit_qc(),
+            )?)
+        };
+        let mut envelope = Proposal {
+            instance: chain.instance(),
+            height,
+            view: 0,
+            header: authorized.header().clone(),
+            justify: None,
+            parent_qc,
+            sig: Signature([0; 96]),
+        };
+        let key = fixture_keys()
+            .into_iter()
+            .find(|k| k.public_key() == slot.epoch.committee[seat as usize].validator.public_key())
+            .ok_or("missing elected fixture owner")?;
+        envelope.sig = KeyPairSigner::new(&key)?
+            .sign(&envelope.signing_preimage(&crypto))
+            .map_err(|e| format!("{e:?}"))?;
+        let instance = chain.instance();
+        let verifier = Verifier::new(&crypto, &instance, &config.epoch.id, &config.committee);
+        verifier
+            .verify_proposal_signature(seat, &envelope)
+            .map_err(|e| format!("{e:?}"))?;
+        let message = WireMessage::Proposal(Box::new(ProposalMessage {
+            proposal: envelope,
+            availability: authorized.availability().clone(),
+        }));
+        fs::write(out.join("proposal-message.nrt"), message.encode()?)?;
+        drop(view);
+        let mut execution = chain.begin_available_proposal(authorized)?;
+        let _committed = execution.publish(Signers::Selected(seats))?;
+        drop(execution);
+        record(&chain, height, &out)?;
+        let after = snapshot(&chain, &out)?;
+        let committed = chain.committed(height);
+        let executed = &committed.commitment().execution;
+        assert_eq!(
+            before.root()?.as_ref(),
+            executed.parent_world_state_root.as_ref()
+        );
+        assert_eq!(after.root()?.as_ref(), executed.world_state_root.as_ref());
+        transitions.push(norito::json!({"height":height,"elected":seat,"before":(hex(executed.parent_world_state_root.as_ref())),"after":(hex(executed.world_state_root.as_ref())),"changes":(changes(&rows(&before),&rows(&after)))}));
+        before = after;
+    }
+    fs::write(
+        dest.join("epoch-execution.json"),
+        norito::json::to_string(&norito::json!({
+            "h8_certified_root":(hex(h8.ok_or("no H8")?.as_ref())),"h9_execution_parent":(hex(h9_opening.ok_or("no H9 opening")?.as_ref())),"transitions":transitions
+        }))?,
+    )?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let destination = env::args_os().nth(1).ok_or("missing output directory")?;
     let dest = Path::new(&destination);
     fs::create_dir_all(dest)?;
+    if env::args().nth(2).as_deref() == Some("--elected") {
+        return elected(dest);
+    }
     let mut chain = CertifiedTestChain::npos_boundary_fixture();
     assert_eq!(chain.height(), 9);
     fs::write(
