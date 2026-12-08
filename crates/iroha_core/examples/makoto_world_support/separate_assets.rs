@@ -18,6 +18,7 @@ pub(super) enum Mode {
     MultiCurrency,
     IdentityTransfers,
     MintBudget,
+    LedgerRoles,
     TransferDelegation,
 }
 impl Mode {
@@ -33,6 +34,7 @@ impl Mode {
             Some("--ledger-permissions") => Some(Self::Permissions),
             Some("--ledger-delegation") => Some(Self::Delegation),
             Some("--ordered-ledger") => Some(Self::OrderedLedger),
+            Some("--ledger-roles") => Some(Self::LedgerRoles),
             Some("--mint-budget") => Some(Self::MintBudget),
             Some("--identity-transfers") => Some(Self::IdentityTransfers),
             Some("--multi-currency") => Some(Self::MultiCurrency),
@@ -141,13 +143,39 @@ pub(super) fn genesis(
     };
     if matches!(
         mode,
-        Mode::TransferDelegation | Mode::MultiCurrency | Mode::IdentityTransfers
+        Mode::TransferDelegation
+            | Mode::MultiCurrency
+            | Mode::IdentityTransfers
+            | Mode::LedgerRoles
     ) {
         let fee = iroha_config::parameters::actual::Nexus::default()
             .fees
             .fee_asset_id;
         cfg.genesis_instructions
             .push(Mint::asset_quantity(10_000u32, AssetId::new(fee, accounts[1].clone())).into());
+    }
+    if mode == Mode::LedgerRoles {
+        use iroha_data_model::role::Role;
+        use iroha_executor_data_model::permission::{
+            account::CanModifyAccountMetadata, asset::CanTransferAsset,
+        };
+        let issue = Role::new("issuers".parse().unwrap(), accounts[1].clone())
+            .add_permission(CanMintAssetWithDefinition {
+                asset_definition: business.clone(),
+            })
+            .add_permission(CanModifyAccountMetadata {
+                account: accounts[0].clone(),
+            });
+        let send = Role::new("operators".parse().unwrap(), accounts[0].clone()).add_permission(
+            CanTransferAsset {
+                asset: AssetId::new(business.clone(), accounts[0].clone()),
+            },
+        );
+        cfg.genesis_instructions.extend([
+            InstructionBox::from(Register::role(issue)),
+            Register::role(send).into(),
+            Grant::account_role("operators".parse().unwrap(), accounts[1].clone()).into(),
+        ]);
     }
     let permissions: Vec<iroha_data_model::permission::Permission> = match mode {
         Mode::ExactGrants => vec![
@@ -216,6 +244,67 @@ pub(super) fn cases(
          name: &str,
          signed: Vec<(usize, Vec<InstructionBox>)>,
          codes: &[u8]| { publish_asset(chain, business, name, signed, codes) };
+    if mode == Mode::LedgerRoles {
+        let holding = |i: usize| AssetId::new(business.clone(), accounts[i].clone());
+        let set = |rank: u32| -> InstructionBox {
+            SetKeyValue::account(
+                accounts[0].clone(),
+                "rank".parse().unwrap(),
+                iroha_primitives::json::Json::new(rank),
+            )
+            .into()
+        };
+        let token = || {
+            iroha_data_model::permission::Permission::from(
+                iroha_executor_data_model::permission::account::CanModifyAccountMetadata {
+                    account: accounts[0].clone(),
+                },
+            )
+        };
+        let grant =
+            || -> InstructionBox { Grant::account_permission(token(), accounts[1].clone()).into() };
+        let revoke = || -> InstructionBox {
+            Revoke::account_permission(token(), accounts[1].clone()).into()
+        };
+        publish(
+            chain,
+            "role-scope",
+            vec![
+                (
+                    1,
+                    vec![
+                        Mint::asset_quantity(17u32, holding(0)).into(),
+                        Transfer::asset_quantity(holding(0), 11u32, accounts[1].clone()).into(),
+                        set(1),
+                    ],
+                ),
+                (0, vec![Mint::asset_quantity(7u32, holding(0)).into()]),
+                (
+                    0,
+                    vec![Transfer::asset_quantity(holding(1), 1u32, accounts[0].clone()).into()],
+                ),
+            ],
+            &[1, 137, 142],
+        )?;
+        publish(
+            chain,
+            "role-overlap",
+            vec![(1, vec![grant()]), (0, vec![grant()]), (1, vec![set(2)])],
+            &[1, 139, 1],
+        )?;
+        publish(
+            chain,
+            "role-survives",
+            vec![(1, vec![revoke()]), (0, vec![revoke()]), (1, vec![set(3)])],
+            &[1, 140, 1],
+        )?;
+        return publish(
+            chain,
+            "role-rollback",
+            vec![(1, vec![set(4), grant(), grant()]), (0, vec![revoke()])],
+            &[139, 140],
+        );
+    }
     if mode == Mode::MintBudget {
         let third = currency(9)?;
         let mint = |id: &AssetDefinitionId, holder: usize, amount: u32| -> InstructionBox {
