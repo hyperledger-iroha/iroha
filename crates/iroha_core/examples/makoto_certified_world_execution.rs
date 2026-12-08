@@ -3,6 +3,8 @@
 //! executor, retain its ordered events and store the resulting executed Kura block.
 //!
 //! Run `cargo run -p iroha_core --features dev-tools,iroha-core-tests --example makoto_certified_world_execution -- OUTPUT_DIR`.
+#[path = "makoto_world_support/application.rs"]
+mod application;
 mod makoto_world_support;
 use iroha_core::{
     state::{World, WorldReadOnly},
@@ -571,6 +573,9 @@ fn capture_height(
         .collect();
     let original_slots = view.consensus_schedule().entries().to_vec();
     let params = view.parameters();
+    if height == 2 {
+        application::controls(output, &opening, params)?;
+    }
     let policy = RootFeePolicy::from_parameters(params)?.ok_or("missing governed fee policy")?;
     assert_eq!(&policy.fee_asset_id, id);
     fs::write(
