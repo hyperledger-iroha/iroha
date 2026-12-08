@@ -33968,7 +33968,8 @@ impl Torii {
         ));
         crate::app_auth::configure(crate::app_auth::CanonicalRequestAuthConfig::from(
             &config.app_api,
-        ));
+        ))
+        .unwrap_or_else(|err| panic!("invalid torii.app_api request signature config: {err}"));
         crate::data_dir::set_base_dir(config.data_dir.clone());
         #[cfg(feature = "push")]
         let (push_bridge, push_rate_limiter) = {
@@ -34249,12 +34250,15 @@ impl Torii {
             )
             .unwrap_or_else(|err| panic!("invalid torii.operator_auth configuration: {err}")),
         );
-        let operator_signatures = Arc::new(operator_signatures::OperatorSignatures::new(
-            config.operator_signatures.clone(),
-            da_receipt_signer.public_key().clone(),
-            config.max_content_len.get(),
-            telemetry.clone(),
-        ));
+        let operator_signatures = Arc::new(
+            operator_signatures::OperatorSignatures::new(
+                config.operator_signatures.clone(),
+                da_receipt_signer.public_key().clone(),
+                config.max_content_len.get(),
+                telemetry.clone(),
+            )
+            .unwrap_or_else(|err| panic!("invalid torii.operator_signatures configuration: {err}")),
+        );
 
         #[cfg(all(feature = "app_api", feature = "telemetry"))]
         let peer_telemetry_urls = config
@@ -37124,14 +37128,15 @@ pub(crate) mod tests_runtime_handlers {
         struct Guard(MutexGuard<'static, ()>);
         impl Drop for Guard {
             fn drop(&mut self) {
-                crate::app_auth::configure(crate::app_auth::CanonicalRequestAuthConfig::default());
+                crate::app_auth::configure(crate::app_auth::CanonicalRequestAuthConfig::default())
+                    .expect("default app-auth config");
             }
         }
 
         let guard = TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        crate::app_auth::configure(config);
+        crate::app_auth::configure(config).expect("valid app-auth test config");
         Guard(guard)
     }
 
@@ -38421,12 +38426,15 @@ pub(crate) mod tests_runtime_handlers {
             )
             .expect("operator auth defaults should be valid"),
         );
-        let operator_signatures = Arc::new(operator_signatures::OperatorSignatures::new(
-            iroha_config::parameters::actual::ToriiOperatorSignatures::default(),
-            da_receipt_signer.public_key().clone(),
-            defaults::torii::MAX_CONTENT_LEN.get(),
-            telemetry.clone(),
-        ));
+        let operator_signatures = Arc::new(
+            operator_signatures::OperatorSignatures::new(
+                iroha_config::parameters::actual::ToriiOperatorSignatures::default(),
+                da_receipt_signer.public_key().clone(),
+                defaults::torii::MAX_CONTENT_LEN.get(),
+                telemetry.clone(),
+            )
+            .expect("operator signature defaults should be valid"),
+        );
 
         let zk_ivm_prove_jobs = Arc::new(DashMap::new());
         let soracloud_public_inflight_total = defaults::torii::SORACLOUD_PUBLIC_MAX_INFLIGHT.get();
