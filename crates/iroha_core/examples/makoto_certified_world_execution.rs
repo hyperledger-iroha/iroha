@@ -172,6 +172,12 @@ fn main() -> Result<()> {
         .into(),
     );
     let mut chain = CertifiedTestChain::start(cfg).map_err(|e| format!("{e:?}"))?;
+    let initial = iroha_core::state::State::new_for_testing(
+        World::new(),
+        iroha_core::kura::Kura::blank_kura_for_testing(),
+        iroha_core::query::store::LiveQueryStore::start_test(),
+    );
+    fs::write(output.join("default-world.nrt"), scan_applied(&initial)?)?;
     let amx = {
         let state = chain.state();
         let staged = state.block(chain.genesis().header());
@@ -615,6 +621,36 @@ fn capture_height(
     }
     let proposal = chain.proposal(None, transactions);
     fs::write(output.join("block.nrt"), payload::encode(&proposal)?)?;
+    if height == 2 {
+        for (name, features, reason) in [
+            ("wrong-da-policy", false, "Some(DaProofPolicyMismatch)"),
+            (
+                "wrong-confidential-features",
+                true,
+                "Some(ConfidentialFeatureDigestMismatch)",
+            ),
+        ] {
+            let mut changed = proposal.clone();
+            let mut hdr = changed.header();
+            if features {
+                hdr.set_confidential_features(None);
+            } else {
+                hdr.set_da_proof_policies_hash(None);
+            }
+            changed.replace_header_for_testing(hdr);
+            fs::write(
+                output.join(format!("{name}.nrt")),
+                payload::encode(&changed)?,
+            )?;
+            match chain.begin_proposal(changed, Default::default()) {
+                Ok(_) => return Err(format!("stock worker accepted {name}").into()),
+                Err(e) => {
+                    assert!(e.ends_with(reason), "unexpected rejection for {name}: {e}");
+                    fs::write(output.join(format!("{name}.txt")), e)?;
+                }
+            }
+        }
+    }
     let available = chain.author_proposal(proposal, Default::default());
     let fresh_result = if height == 2 {
         let genuine = fresh_proposal(chain, &available, &output.join("fresh-proposal"))?;
