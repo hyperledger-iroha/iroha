@@ -18,8 +18,8 @@
 //! ([`PackedTemplates::relink`]) without unpacking anything. A builder-form
 //! wiring (`full::Wiring::default`, the tests' and tools') is packed once
 //! its last row is added instead
-//! ([`UniformCircuit::build_packed_rows_grouped_with_release`] takes the
-//! sealed form; `pack_templates` packs a built circuit).
+//! ([`UniformCircuit::build_rows_grouped`] takes the sealed form as
+//! `sealed`; `pack_templates` packs a built circuit).
 //!
 //! Nothing is recomputed and no value changes: every reader below returns
 //! the same terms in the same order as the builder form, so the relation,
@@ -825,7 +825,7 @@ pub(super) fn map_entry(stored: u32) -> Option<usize> {
 impl<F: Scalar> UniformCircuit<F> {
     /// Move a built circuit's template rows and lookup tuples into their
     /// packed form, as a packed build does midway
-    /// ([`Self::build_packed_rows_grouped_with_release`]). The circuit, its
+    /// ([`Self::build_rows_grouped`] handed sealed templates). The circuit, its
     /// relation, its proofs and its compiled program are unchanged; the
     /// arrays keep their layout and values and lose only their builder rows.
     #[cfg(test)]
