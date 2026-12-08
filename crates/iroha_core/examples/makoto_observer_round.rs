@@ -3,11 +3,14 @@
 #![allow(dead_code)]
 #[path = "makoto_peer/bootstrap.rs"]
 mod bootstrap;
+#[path = "makoto_peer/original_rows.rs"]
+mod original_rows;
 #[path = "makoto_peer_profile.rs"]
 mod profile;
 #[path = "makoto_peer/transport.rs"]
 mod transport;
 
+use iroha_allocation::AllocationBudget;
 use iroha_config::parameters::{actual, user};
 use iroha_config_base::read::ConfigReader;
 use iroha_crypto::{Algorithm, ExposedPrivateKey, KeyPair};
@@ -22,6 +25,49 @@ use iroha_sumeragi::message::{
 use std::{fs, io::Write, net::TcpListener, path::Path, time::Duration};
 use transport::{Endpoint, Result};
 
+fn acquisition(
+    directory: &Path,
+    entry: &SyncEntry,
+) -> Result<(
+    iroha_sumeragi::availability::PayloadAcquisition,
+    iroha_core::sumeragi::crypto::BlsCrypto,
+)> {
+    use iroha_sumeragi::availability::{AvailabilitySource, PayloadAcquisition};
+    let header = &entry.manifest.header;
+    let schedule: iroha_data_model::sumeragi_finality::ConsensusSchedule =
+        norito::codec::decode_adaptive(&fs::read(directory.join("consensus-schedule.bare"))?)?;
+    let slot = schedule
+        .ready(header.height)
+        .map_err(|_| "missing stock height")?;
+    let crypto = iroha_core::sumeragi::crypto::BlsCrypto::new();
+    for member in &slot.epoch.committee {
+        crypto.admit(member.validator.public_key(), &member.proof_of_possession)?;
+    }
+    let source = AvailabilitySource::new(
+        header.instance,
+        header.height,
+        entry.commit_qc.block_hash,
+        slot.height_config().map_err(|_| "invalid stock height")?,
+    )
+    .map_err(|_| "unbound stock availability source")?;
+    Ok((
+        PayloadAcquisition::new(source, entry.manifest.clone()),
+        crypto,
+    ))
+}
+
+fn certified_entry(archive: &iroha_data_model::block::SignedBlock) -> Result<SyncEntry> {
+    let cut = archive
+        .commit_certificate()
+        .ok_or("missing certified block")?;
+    Ok(SyncEntry {
+        manifest: PayloadManifest {
+            header: norito::decode_canonical(cut.consensus_header())?,
+            availability: norito::decode_canonical(cut.availability())?,
+        },
+        commit_qc: norito::decode_canonical(cut.commit_qc())?,
+    })
+}
 fn keys() -> Result<P2pIdentityKeys> {
     Ok(P2pIdentityKeys::new(
         KeyPair::random_with_algorithm(Algorithm::BlsNormal),
@@ -105,9 +151,7 @@ assume_valid = true
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let genesis = args
-        .next()
-        .ok_or("GENESIS STOCK VOTES OUTPUT [bad-signature|other-commit]")?;
+    let genesis = args.next().ok_or("GENESIS STOCK VOTES OUTPUT [MODE]")?;
     let stock = args.next().ok_or("missing stock block directory")?;
     let votes = args.next().ok_or("missing original votes")?;
     let out = args.next().ok_or("missing output directory")?;
@@ -118,7 +162,14 @@ async fn main() -> Result<()> {
     if args.next().is_some()
         || !matches!(
             control.as_deref(),
-            None | Some("bad-signature" | "other-commit")
+            None | Some(
+                "bad-signature"
+                    | "other-commit"
+                    | "rows"
+                    | "bad-row"
+                    | "chain"
+                    | "chain-unsolicited"
+            )
         )
     {
         return Err("unknown control".into());
@@ -131,16 +182,7 @@ async fn main() -> Result<()> {
     let height = stock.header().height().get();
     let archive =
         decode_framed_signed_block(&fs::read(height_dir.join(format!("{height}.wire")))?)?;
-    let cut = archive
-        .commit_certificate()
-        .ok_or("missing certified block")?;
-    let entry = SyncEntry {
-        manifest: PayloadManifest {
-            header: norito::decode_canonical(cut.consensus_header())?,
-            availability: norito::decode_canonical(cut.availability())?,
-        },
-        commit_qc: norito::decode_canonical(cut.commit_qc())?,
-    };
+    let entry = certified_entry(&archive)?;
     let instance = entry.manifest.header.instance;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr: SocketAddr = listener.local_addr()?.to_string().parse()?;
@@ -194,99 +236,201 @@ async fn main() -> Result<()> {
     service.wait_online().await?;
     println!("AUTHENTICATED");
     std::io::stdout().flush()?;
-    let invalid = control.as_deref() == Some("bad-signature");
-    let file = if invalid {
-        "bad-signature.nrt"
+    let rounds = if matches!(control.as_deref(), Some("chain" | "chain-unsolicited")) {
+        2
     } else {
-        "message.nrt"
+        1
     };
-    let proposal = fs::read(height_dir.join("fresh-proposal").join(file))?;
-    if !invalid {
-        for (from, count) in [(height, 0), (height + 1, u16::MAX)] {
-            let empty = WireMessage::SyncRequest(SyncRequest {
-                instance,
-                from_height: from,
-                max_count: count,
-                max_bytes: 0,
-            });
-            service.send(empty.encode()?, TrafficClass::Control).await?;
-        }
-    }
-    service.send(proposal, TrafficClass::Proposal).await?;
-    if !invalid {
-        for _ in 0..2 {
-            let received = service
-                .receive(&mut rx, |m| matches!(m, WireMessage::SyncResponse(_)))
-                .await?;
-            assert_eq!(
-                received,
-                WireMessage::SyncResponse(SyncResponse {
-                    instance,
-                    blocks: vec![]
-                })
-                .encode()?
-            );
-        }
-    }
-    if let Some(refused) = control {
+    let mut ctrl = service.subscribe(TrafficClass::Control)?;
+    for i in 0..rounds {
+        let (stock_dir, vote_dir, result_dir) = if i == 0 {
+            (height_dir.to_owned(), votes.to_owned(), out.to_owned())
+        } else {
+            let result = out.join("successor");
+            fs::create_dir_all(&result)?;
+            (
+                height_dir.join("fresh-height-3"),
+                votes.join("successor"),
+                result,
+            )
+        };
+        let height_dir = stock_dir.as_path();
+        let votes = vote_dir.as_path();
+        let out = result_dir.as_path();
+        let at_height = height + i;
+        let archive =
+            decode_framed_signed_block(&fs::read(height_dir.join(format!("{at_height}.wire")))?)?;
+        let entry = certified_entry(&archive)?;
+        let height = at_height;
+        let control = control.as_deref();
+        let invalid = control == Some("bad-signature");
+        let file = if invalid {
+            "bad-signature.nrt"
+        } else {
+            "message.nrt"
+        };
+        let proposal = fs::read(height_dir.join("fresh-proposal").join(file))?;
         if !invalid {
+            for (from, count) in [(height, 0), (height + 1, u16::MAX)] {
+                let empty = WireMessage::SyncRequest(SyncRequest {
+                    instance,
+                    from_height: from,
+                    max_count: count,
+                    max_bytes: 0,
+                });
+                service.send(empty.encode()?, TrafficClass::Control).await?;
+            }
+        }
+        if control != Some("chain-unsolicited") || height == 2 {
+            service.send(proposal, TrafficClass::Proposal).await?;
+        }
+        if let Some(mode @ ("rows" | "bad-row" | "chain" | "chain-unsolicited")) = control {
+            let request = service
+                .receive(&mut ctrl, |m| matches!(m, WireMessage::PayloadRequest(_)))
+                .await?;
+            let expected = WireMessage::PayloadRequest(iroha_sumeragi::message::PayloadRequest {
+                instance,
+                height,
+                block_hash: entry.commit_qc.block_hash,
+            });
+            assert_eq!(request, expected.encode()?);
+            let announced = WireMessage::PayloadManifest(entry.manifest.clone());
+            service
+                .send(announced.encode()?, announced.traffic_class())
+                .await?;
+            let mut rows = original_rows::captured(&archive)?.rows;
+            let (mut job, verifier) = acquisition(height_dir, &entry)?;
+            let budget = AllocationBudget::new(128 << 20);
+            if mode == "chain-unsolicited" {
+                // Withhold systematic rows and supply exactly k original rows per stripe.
+                let layout = iroha_sumeragi::availability::recommended_data_availability_layout();
+                let n = u32::from(layout.data_shards) + u32::from(layout.parity_shards);
+                rows.retain(|row| row.index % n >= u32::from(layout.parity_shards));
+            }
+            rows.reverse();
+            if mode == "bad-row" {
+                let mut damaged = rows[0].bytes.as_slice().to_vec();
+                damaged[0] ^= 1;
+                rows[0].bytes = iroha_sumeragi::availability::RowBytes::from_untrusted(damaged)?;
+                assert!(matches!(
+                    job.push(rows[0].clone(), &budget, &verifier),
+                    Err((_, iroha_sumeragi::availability::AcquisitionError::Row(_)))
+                ));
+                service
+                    .send(
+                        WireMessage::PayloadChunk(rows.remove(0)).encode()?,
+                        TrafficClass::Bulk,
+                    )
+                    .await?;
+            } else {
+                for (i, row) in rows.into_iter().enumerate() {
+                    assert!(
+                        job.push(row.clone(), &budget, &verifier)
+                            .map_err(|_| "stock rejected an original")?
+                    );
+                    let frame = WireMessage::PayloadChunk(row.clone()).encode()?;
+                    service.send(frame.clone(), TrafficClass::Bulk).await?;
+                    if i == 0 {
+                        assert!(
+                            !job.push(row, &budget, &verifier)
+                                .map_err(|_| "stock rejected a duplicate")?
+                        );
+                        service.send(frame, TrafficClass::Bulk).await?;
+                    }
+                }
+                let stock_body = job
+                    .complete(&budget, &verifier)
+                    .map_err(|_| "stock recovery failed")?;
+                assert_eq!(
+                    stock_body.payload().as_slice(),
+                    fs::read(height_dir.join("block.nrt"))?
+                );
+            }
+        }
+        if !invalid && control != Some("bad-row") {
+            for _ in 0..2 {
+                let received = service
+                    .receive(&mut rx, |m| matches!(m, WireMessage::SyncResponse(_)))
+                    .await?;
+                assert_eq!(
+                    received,
+                    WireMessage::SyncResponse(SyncResponse {
+                        instance,
+                        blocks: vec![]
+                    })
+                    .encode()?
+                );
+            }
+        }
+        if let Some(refused @ ("bad-row" | "other-commit" | "bad-signature")) = control {
+            if refused == "other-commit" {
+                service
+                    .send(
+                        fs::read(votes.join("other-commit-packet.nrt"))?,
+                        TrafficClass::Control,
+                    )
+                    .await?;
+            }
+            let mut peers = service.network.online_peers_receiver();
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                peers.wait_for(|set| set.iter().all(|peer| peer.id() != client_id.id())),
+            )
+            .await??;
+            assert!(rx.try_recv().is_err());
+            println!("REFUSED {refused}");
+            return Ok(());
+        }
+        for kind in ["prepare", "commit"] {
+            let mut shares = fs::read_dir(votes)?
+                .map(|x| x.map(|e| e.path()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            shares.sort();
+            for path in shares {
+                let name = path.file_name().unwrap().to_string_lossy();
+                if name
+                    .strip_prefix(&format!("{kind}-"))
+                    .and_then(|s| s.strip_suffix(".nrt"))
+                    .is_some_and(|s| s.parse::<u32>().is_ok())
+                {
+                    service.send(fs::read(path)?, TrafficClass::Control).await?;
+                }
+            }
             service
                 .send(
-                    fs::read(votes.join("other-commit-packet.nrt"))?,
+                    fs::read(votes.join(format!("{kind}-packet.nrt")))?,
                     TrafficClass::Control,
                 )
                 .await?;
-        }
-        let mut peers = service.network.online_peers_receiver();
-        tokio::time::timeout(
-            Duration::from_secs(15),
-            peers.wait_for(|set| set.iter().all(|peer| peer.id() != client_id.id())),
-        )
-        .await??;
-        assert!(rx.try_recv().is_err());
-        println!("REFUSED {refused}");
-        return Ok(());
-    }
-    for kind in ["prepare", "commit"] {
-        let mut shares = fs::read_dir(votes)?
-            .map(|x| x.map(|e| e.path()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        shares.sort();
-        for path in shares {
-            let name = path.file_name().unwrap().to_string_lossy();
-            if name
-                .strip_prefix(&format!("{kind}-"))
-                .and_then(|s| s.strip_suffix(".nrt"))
-                .is_some_and(|s| s.parse::<u32>().is_ok())
-            {
-                service.send(fs::read(path)?, TrafficClass::Control).await?;
+            if kind == "prepare" && height == 2 && control == Some("chain-unsolicited") {
+                let upcoming = height_dir.join("fresh-height-3/fresh-proposal/message.nrt");
+                service
+                    .send(fs::read(upcoming)?, TrafficClass::Proposal)
+                    .await?;
             }
         }
+        if control == Some("chain-unsolicited") && height == 2 {
+            continue;
+        }
+        let request = WireMessage::SyncRequest(SyncRequest {
+            instance,
+            from_height: height,
+            max_count: u16::MAX,
+            max_bytes: 0,
+        });
         service
-            .send(
-                fs::read(votes.join(format!("{kind}-packet.nrt")))?,
-                TrafficClass::Control,
-            )
+            .send(request.encode()?, TrafficClass::Control)
             .await?;
+        let received = service
+            .receive(&mut rx, |m| matches!(m, WireMessage::SyncResponse(_)))
+            .await?;
+        let expected = WireMessage::SyncResponse(SyncResponse {
+            instance,
+            blocks: vec![entry],
+        });
+        assert_eq!(received, expected.encode()?);
+        fs::write(out.join("response.nrt"), received)?;
+        println!("CERTIFIED {height}");
     }
-    let request = WireMessage::SyncRequest(SyncRequest {
-        instance,
-        from_height: height,
-        max_count: u16::MAX,
-        max_bytes: 0,
-    });
-    service
-        .send(request.encode()?, TrafficClass::Control)
-        .await?;
-    let received = service
-        .receive(&mut rx, |m| matches!(m, WireMessage::SyncResponse(_)))
-        .await?;
-    let expected = WireMessage::SyncResponse(SyncResponse {
-        instance,
-        blocks: vec![entry],
-    });
-    assert_eq!(received, expected.encode()?);
-    fs::write(out.join("response.nrt"), received)?;
-    println!("CERTIFIED {height}");
     Ok(())
 }
