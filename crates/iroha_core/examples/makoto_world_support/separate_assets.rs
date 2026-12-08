@@ -298,11 +298,60 @@ pub(super) fn cases(
             vec![(1, vec![revoke()]), (0, vec![revoke()]), (1, vec![set(3)])],
             &[1, 140, 1],
         )?;
-        return publish(
+        publish(
             chain,
             "role-rollback",
             vec![(1, vec![set(4), grant(), grant()]), (0, vec![revoke()])],
             &[139, 140],
+        )?;
+        let give = || -> InstructionBox {
+            Grant::account_role("operators".parse().unwrap(), accounts[1].clone()).into()
+        };
+        let take = || -> InstructionBox {
+            Revoke::account_role("operators".parse().unwrap(), accounts[1].clone()).into()
+        };
+        let send = |n: u32| -> InstructionBox {
+            Transfer::asset_quantity(holding(0), n, accounts[1].clone()).into()
+        };
+        publish(
+            chain,
+            "role-withdraw",
+            vec![(0, vec![take()]), (1, vec![send(7)]), (1, vec![set(5)])],
+            &[1, 142, 1],
+        )?;
+        publish(
+            chain,
+            "role-refusals",
+            vec![(1, vec![give()]), (0, vec![take()]), (1, vec![take()])],
+            &[149, 148, 149],
+        )?;
+        publish(
+            chain,
+            "role-restore",
+            vec![(0, vec![give()]), (1, vec![send(8)]), (1, vec![give()])],
+            &[1, 1, 147],
+        )?;
+        publish(
+            chain,
+            "role-self-withdraw",
+            vec![
+                (1, vec![take(), send(9)]),
+                (1, vec![send(10)]),
+                (1, vec![take()]),
+                (1, vec![send(11)]),
+            ],
+            &[142, 1, 1, 142],
+        )?;
+        return publish(
+            chain,
+            "role-net-zero",
+            vec![
+                (0, vec![give(), take()]),
+                (1, vec![send(12)]),
+                (0, vec![give(), give()]),
+                (1, vec![send(13)]),
+            ],
+            &[1, 142, 147, 142],
         );
     }
     if mode == Mode::MintBudget {

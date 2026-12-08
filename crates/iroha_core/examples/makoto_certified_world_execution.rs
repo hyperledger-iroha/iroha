@@ -1399,6 +1399,31 @@ fn capture_executables<'a>(
             )) => 140,
             Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::Repetition(error),
+                    ),
+                ),
+            )) if *error.instruction() == iroha_data_model::isi::InstructionType::Grant
+                && matches!(error.id, iroha_data_model::id::IdBox::RoleId(_)) =>
+            {
+                147
+            }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::Find(
+                            iroha_data_model::query::error::FindError::Role(_),
+                        ),
+                    ),
+                ),
+            )) => 148,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::NotPermitted(reason),
+                ),
+            )) if &**reason == "authority cannot grant or revoke a role it does not hold" => 149,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::NotPermitted(reason),
                 ),
             )) if matches!(
