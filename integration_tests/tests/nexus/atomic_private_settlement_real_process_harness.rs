@@ -5602,6 +5602,153 @@ fn controller_readiness_retries_only_typed_transient_status_before_the_startup_d
     assert_eq!(polls, 1);
 }
 
+/// The two refusals the startup readiness wait retries: HTTP 503 with exactly one typed
+/// `status_state_busy` or `status_deadline_elapsed` reason.
+#[cfg(test)]
+const READINESS_WAITED_OUT: [iroha::StatusFailureReason; 2] = [
+    iroha::StatusFailureReason::StateBusy,
+    iroha::StatusFailureReason::DeadlineElapsed,
+];
+
+#[cfg(test)]
+fn readiness_refusal(reason: Option<iroha::StatusFailureReason>) -> iroha::Error {
+    iroha::Error::StatusUnavailable {
+        reason,
+        retry_after: None,
+    }
+}
+
+#[test]
+fn controller_readiness_recovers_after_busy_or_deadline_elapsed_status() {
+    // Recovery: each waited-out refusal, then a successful status, is ready.
+    for reason in READINESS_WAITED_OUT {
+        let mut polls = 0;
+        controller_readiness_status_v1(2, Some(Instant::now() + Duration::from_secs(5)), |_| {
+            polls += 1;
+            if polls < 3 {
+                Err(readiness_refusal(Some(reason)))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(polls, 3, "{} is waited out", reason.code());
+    }
+}
+
+#[test]
+fn controller_readiness_fails_at_the_startup_deadline_while_status_stays_busy() {
+    // Deadline: a waited-out refusal that lasts until the deadline fails there.
+    for reason in READINESS_WAITED_OUT {
+        let mut polls = 0;
+        let error = controller_readiness_status_v1(
+            2,
+            Some(Instant::now() + Duration::from_millis(600)),
+            |_| {
+                polls += 1;
+                Err(readiness_refusal(Some(reason)))
+            },
+        )
+        .unwrap_err();
+        let error = format!("{error:?}");
+        assert!(
+            polls > 1,
+            "{} is retried before the deadline",
+            reason.code()
+        );
+        assert!(error.contains("smoke peer 2 exceeded the original startup deadline"));
+        assert!(error.contains(reason.code()));
+    }
+    // A successful status is still required before the deadline.
+    let error = controller_readiness_status_v1(
+        2,
+        Some(Instant::now() + Duration::from_millis(200)),
+        |remaining| {
+            std::thread::sleep(remaining.expect("startup budget") + Duration::from_millis(50));
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:?}")
+            .contains("smoke peer 2 became ready after the original startup deadline")
+    );
+}
+
+#[test]
+fn controller_readiness_fails_at_once_on_every_other_error() {
+    // Every other status refusal, an unclassified 503, any other HTTP answer, and a local
+    // timeout or malformed response before the deadline fail at once.
+    use iroha::StatusFailureReason as Reason;
+    let others: Vec<(&str, Box<dyn Fn() -> iroha::Error>)> = vec![
+        (
+            "status_mailbox_unavailable",
+            Box::new(|| readiness_refusal(Some(Reason::MailboxUnavailable))),
+        ),
+        (
+            "status_checkpoint_changed",
+            Box::new(|| readiness_refusal(Some(Reason::CheckpointChanged))),
+        ),
+        (
+            "status_state_unavailable",
+            Box::new(|| readiness_refusal(Some(Reason::StateUnavailable))),
+        ),
+        (
+            "status_actor_closed",
+            Box::new(|| readiness_refusal(Some(Reason::ActorClosed))),
+        ),
+        (
+            "status_journal_mismatch",
+            Box::new(|| readiness_refusal(Some(Reason::JournalMismatch))),
+        ),
+        ("unclassified 503", Box::new(|| readiness_refusal(None))),
+        (
+            "HTTP 500",
+            Box::new(|| iroha::Error::Http {
+                operation: "diagnostic.status",
+                status: 500,
+                retry_after: None,
+                body: Vec::new(),
+            }),
+        ),
+        (
+            "local timeout",
+            Box::new(|| iroha::Error::Timeout {
+                operation: "diagnostic.status",
+            }),
+        ),
+        (
+            "malformed response",
+            Box::new(|| iroha::Error::Decode {
+                operation: "diagnostic.status",
+                details: "malformed status document".to_owned(),
+            }),
+        ),
+    ];
+    for (label, error) in &others {
+        let mut polls = 0;
+        let started = Instant::now();
+        let failure = controller_readiness_status_v1(
+            2,
+            Some(Instant::now() + Duration::from_secs(5)),
+            |_| {
+                polls += 1;
+                Err(error())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(polls, 1, "{label} fails at once");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{label} is not waited out"
+        );
+        assert!(
+            format!("{failure:?}").contains("smoke peer 2 startup status failed permanently"),
+            "{label}: {failure:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 fn collect_process_inventory(
     network: &Network,
