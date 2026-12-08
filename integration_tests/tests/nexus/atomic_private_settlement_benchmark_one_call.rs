@@ -534,11 +534,14 @@ fn observe_leg(
             .client()
             .with_request_deadline(deadline)
             .private_settlement_committee_proof_v1(digest, key)?;
+        // The auditor view carries the committee authority in its `authority` field (taken
+        // from `fetched.committee_authority` above); the proof names it `committee_authority`.
+        let view_committee_authority = &view.authority;
         ensure!(
             proof.manifest == view.manifest
                 && proof.statement == view.statement
                 && proof.delta == view.delta
-                && proof.committee_authority == view.authority
+                && proof.committee_authority == *view_committee_authority
                 && proof.audit_policy == view.policy
                 && proof.availability == *cert
                 && proof.audit_capsule_digest == view.audit_capsule.digest()?
