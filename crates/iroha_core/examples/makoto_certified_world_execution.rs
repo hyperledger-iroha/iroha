@@ -1263,6 +1263,24 @@ fn capture_assets<'a>(
                     ),
                 ),
             )) => 0,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
+                            reason,
+                        ),
+                    ),
+                ),
+            )) if &**reason == "asset transfer amount must be non-zero" => 143,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::Find(
+                            iroha_data_model::query::error::FindError::Asset(_),
+                        ),
+                    ),
+                ),
+            )) => 144,
             Err(iri) if account_metadata::foreign(iri) => 133,
             Err(iri) if account_metadata::native_key(iri) => 134,
             Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(

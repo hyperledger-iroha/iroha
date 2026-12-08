@@ -213,6 +213,25 @@ pub(super) fn cases(
             ],
             &[0, 1],
         )?;
+        publish(
+            chain,
+            "self-missing",
+            vec![
+                (1, vec![send(business, 1, 1, 1)]),
+                (0, vec![send(business, 0, 1, 70)]),
+            ],
+            &[144, 1],
+        )?;
+        publish(
+            chain,
+            "self-zero",
+            vec![
+                (0, vec![send(business, 0, 1, 20), send(business, 0, 0, 0)]),
+                (1, vec![send(business, 1, 1, 0)]),
+                (0, vec![send(business, 0, 0, 7)]),
+            ],
+            &[143, 143, 1],
+        )?;
         return Ok(());
     }
     if mode == Mode::TransferDelegation {
