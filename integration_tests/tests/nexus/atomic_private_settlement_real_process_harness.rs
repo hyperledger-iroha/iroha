@@ -6169,6 +6169,146 @@ fn status_reads_after_startup_wait_with_the_readiness_rule_until_their_deadline(
     assert!(missing.is_empty(), "{}", missing.join("\n"));
 }
 
+#[cfg(test)]
+fn status_transport_refusal() -> iroha::Error {
+    iroha::Error::Transport {
+        operation: "diagnostic.status",
+        kind: iroha::TransportErrorKind::Io(std::io::ErrorKind::ConnectionRefused),
+        details: "connection refused".to_owned(),
+    }
+}
+
+#[test]
+fn restart_and_inventory_status_reads_use_the_readiness_rule_until_their_deadline() {
+    // D15: restart health (smoke, cold and fault restarts) and later inventory health (the
+    // smoke final inventories, the session's attempt inventories, the fault inventories) use
+    // the startup readiness rule until their own deadline: recovery after a waited-out
+    // refusal, expiry with the last refusal as cause, every other error at once with its
+    // cause, no late success, and an outer (identity) error returned unchanged.
+    use iroha::StatusFailureReason as Reason;
+    let classes: [(&str, fn(Instant) -> StatusDeadlineV1); 2] = [
+        ("restart", StatusDeadlineV1::restart),
+        ("inventory", StatusDeadlineV1::inventory),
+    ];
+    for (step, deadline_at) in classes {
+        for reason in READINESS_WAITED_OUT {
+            let deadline = deadline_at(Instant::now() + Duration::from_secs(5));
+            let mut cutoffs = Vec::new();
+            bounded_status_v1(6, deadline, |cutoff| {
+                cutoffs.push(cutoff);
+                Ok(if cutoffs.len() < 3 {
+                    Err(readiness_refusal(Some(reason)))
+                } else {
+                    Ok(())
+                })
+            })
+            .unwrap();
+            // Every request is cut off at the deadline itself.
+            assert_eq!(cutoffs, [deadline.at; 3], "{step}: {}", reason.code());
+        }
+        for reason in READINESS_WAITED_OUT {
+            let mut polls = 0;
+            let failure = bounded_status_v1(
+                6,
+                deadline_at(Instant::now() + Duration::from_millis(600)),
+                |_| {
+                    polls += 1;
+                    Ok(Err(readiness_refusal(Some(reason))))
+                },
+            )
+            .unwrap_err();
+            let failure = format!("{failure:?}");
+            assert!(polls > 1, "{step}: {} is retried", reason.code());
+            assert!(
+                failure.contains(&format!("smoke peer 6 exceeded the {step} deadline")),
+                "{failure}"
+            );
+            assert!(failure.contains(reason.code()), "{failure}");
+        }
+        for error in [
+            readiness_refusal(Some(Reason::MailboxUnavailable)),
+            readiness_refusal(Some(Reason::CheckpointChanged)),
+            readiness_refusal(None),
+            iroha::Error::Timeout {
+                operation: "diagnostic.status",
+            },
+            status_transport_refusal(),
+            iroha::Error::Http {
+                operation: "diagnostic.status",
+                status: 500,
+                retry_after: None,
+                body: Vec::new(),
+            },
+        ] {
+            let cause = error.to_string();
+            let mut error = Some(error);
+            let mut polls = 0;
+            let failure = bounded_status_v1(
+                6,
+                deadline_at(Instant::now() + Duration::from_secs(5)),
+                |_| {
+                    polls += 1;
+                    Ok(Err(error.take().expect("never retried")))
+                },
+            )
+            .unwrap_err();
+            let failure = format!("{failure:?}");
+            assert_eq!(polls, 1, "{step}: {cause} fails at once");
+            assert!(
+                failure.contains(&format!("smoke peer 6 {step} status failed permanently")),
+                "{failure}"
+            );
+            assert!(
+                failure.contains(&cause),
+                "{step} keeps its cause: {failure}"
+            );
+            assert!(!failure.contains("exceeded the"), "{failure}");
+        }
+        let failure = bounded_status_v1(
+            6,
+            deadline_at(Instant::now() + Duration::from_millis(200)),
+            |cutoff| {
+                thread::sleep(
+                    cutoff.saturating_duration_since(Instant::now()) + Duration::from_millis(50),
+                );
+                Ok(Ok(()))
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{failure:?}").contains(&format!(
+            "smoke peer 6 became ready after the {step} deadline"
+        )));
+        let mut polls = 0;
+        let failure = bounded_status_v1(
+            6,
+            deadline_at(Instant::now() + Duration::from_secs(5)),
+            |_| {
+                polls += 1;
+                Err(eyre!("replacement identity changed"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(polls, 1);
+        assert_eq!(failure.to_string(), "replacement identity changed");
+        assert!(
+            !format!("{failure:?}").contains("smoke peer 6"),
+            "{failure:?}"
+        );
+    }
+    // Each later deadline is `FINALITY_TIMEOUT` from the instant it is taken.
+    let before = Instant::now();
+    let restart = StatusDeadlineV1::restart_from_now().unwrap();
+    let inventory = StatusDeadlineV1::inventory_from_now().unwrap();
+    let after = Instant::now();
+    for deadline in [restart, inventory] {
+        assert!(
+            before + FINALITY_TIMEOUT <= deadline.at && deadline.at <= after + FINALITY_TIMEOUT
+        );
+    }
+    assert_eq!(restart, StatusDeadlineV1::restart(restart.at));
+    assert_eq!(inventory, StatusDeadlineV1::inventory(inventory.at));
+}
+
 #[cfg(unix)]
 fn collect_process_inventory(
     network: &Network,
@@ -6658,30 +6798,121 @@ fn smoke_inventory_identity_rejects_image_change_during_retry() {
 }
 
 #[test]
-fn smoke_inventory_final_health_check_remains_single_poll() {
-    for status_error in [
-        iroha::Error::Timeout {
-            operation: "diagnostic.status",
-        },
-        iroha::Error::StatusUnavailable {
-            reason: Some(iroha::StatusFailureReason::StateBusy),
-            retry_after: None,
-        },
-    ] {
+fn smoke_final_inventory_reads_health_with_the_bounded_status_rule() {
+    // D15 replaces the single final poll: a later smoke inventory waits out only the two typed
+    // 503 refusals until its inventory deadline. The probe gets no relative budget; its
+    // request is cut off at the deadline by the caller.
+    use iroha::StatusFailureReason as Reason;
+    let final_until = |budget: Duration| {
+        SmokeInventoryReadinessV1::FinalUntil(StatusDeadlineV1::inventory(Instant::now() + budget))
+    };
+    // Healthy: exactly one poll.
+    let mut polls = 0;
+    smoke_inventory_health_v1(8, final_until(Duration::from_secs(5)), |remaining| {
+        assert!(remaining.is_none());
+        polls += 1;
+        Ok(Ok(()))
+    })
+    .unwrap();
+    assert_eq!(polls, 1);
+    // Recovery: a waited-out refusal, then success.
+    for reason in READINESS_WAITED_OUT {
         let mut polls = 0;
-        let mut status_error = Some(status_error);
-        let error =
-            smoke_inventory_health_v1(8, SmokeInventoryReadinessV1::Immediate, |remaining| {
-                assert!(remaining.is_none());
-                polls += 1;
-                Ok(Err(status_error
-                    .take()
-                    .expect("final health must not retry")))
+        smoke_inventory_health_v1(8, final_until(Duration::from_secs(5)), |remaining| {
+            assert!(remaining.is_none());
+            polls += 1;
+            Ok(if polls == 1 {
+                Err(readiness_refusal(Some(reason)))
+            } else {
+                Ok(())
             })
-            .unwrap_err();
-        assert_eq!(polls, 1);
-        assert!(format!("{error:?}").contains("smoke peer 8 final inventory health check failed"));
+        })
+        .unwrap();
+        assert_eq!(polls, 2, "{} is waited out", reason.code());
     }
+    // Every other error fails at once after one poll and keeps its cause.
+    let others: Vec<(&str, Box<dyn Fn() -> iroha::Error>)> = vec![
+        (
+            "status_mailbox_unavailable",
+            Box::new(|| readiness_refusal(Some(Reason::MailboxUnavailable))),
+        ),
+        (
+            "status_checkpoint_changed",
+            Box::new(|| readiness_refusal(Some(Reason::CheckpointChanged))),
+        ),
+        (
+            "local timeout",
+            Box::new(|| iroha::Error::Timeout {
+                operation: "diagnostic.status",
+            }),
+        ),
+        ("transport error", Box::new(status_transport_refusal)),
+        ("unclassified 503", Box::new(|| readiness_refusal(None))),
+    ];
+    for (label, error) in &others {
+        let mut polls = 0;
+        let failure = smoke_inventory_health_v1(8, final_until(Duration::from_secs(5)), |_| {
+            polls += 1;
+            Ok(Err(error()))
+        })
+        .unwrap_err();
+        assert_eq!(polls, 1, "{label} fails at once");
+        let failure = format!("{failure:?}");
+        for expected in [
+            "smoke peer 8 final inventory health check failed".to_owned(),
+            "smoke peer 8 inventory status failed permanently".to_owned(),
+            error().to_string(),
+        ] {
+            assert!(failure.contains(&expected), "{label}: {failure}");
+        }
+        assert!(
+            !failure.contains("exceeded the inventory deadline"),
+            "{label} is not waited out: {failure}"
+        );
+    }
+    // Expiry: a refusal that lasts fails at the deadline with the last refusal as cause.
+    for reason in READINESS_WAITED_OUT {
+        let mut polls = 0;
+        let failure = smoke_inventory_health_v1(8, final_until(Duration::from_millis(600)), |_| {
+            polls += 1;
+            Ok(Err(readiness_refusal(Some(reason))))
+        })
+        .unwrap_err();
+        let failure = format!("{failure:?}");
+        assert!(
+            polls > 1,
+            "{} is retried before the deadline",
+            reason.code()
+        );
+        assert!(failure.contains("smoke peer 8 final inventory health check failed"));
+        assert!(failure.contains("smoke peer 8 exceeded the inventory deadline"));
+        assert!(failure.contains(reason.code()));
+    }
+    // A success observed at or after the deadline fails.
+    let failure = smoke_inventory_health_v1(8, final_until(Duration::from_millis(200)), |_| {
+        thread::sleep(Duration::from_millis(250));
+        Ok(Ok(()))
+    })
+    .unwrap_err();
+    assert!(
+        format!("{failure:?}").contains("smoke peer 8 became ready after the inventory deadline")
+    );
+    // An identity failure during the wait is never retried and keeps its own context.
+    let mut polls = 0;
+    let failure = smoke_inventory_health_v1(8, final_until(Duration::from_secs(5)), |_| {
+        polls += 1;
+        if polls == 1 {
+            Ok(Err(readiness_refusal(Some(Reason::StateBusy))))
+        } else {
+            Err(eyre!("smoke validator live PID changed or disappeared"))
+        }
+    })
+    .unwrap_err();
+    assert_eq!(polls, 2);
+    let failure = format!("{failure:?}");
+    assert!(failure.contains("smoke peer 8 inventory identity check failed"));
+    assert!(failure.contains("live PID changed or disappeared"));
+    assert!(!failure.contains("final inventory health check failed"));
 }
 
 #[test]
