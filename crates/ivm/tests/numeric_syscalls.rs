@@ -31,6 +31,50 @@ fn vm_for(syscall: u32, gas: u64) -> IVM {
     vm.set_host(DefaultHost::new());
     vm
 }
+
+#[test]
+fn numeric_syscall_words_and_instruction_gas_match_each_profile() {
+    use ivm::IvmProfileId;
+    use ivm_abi::baseline::encoding::wide as baseline;
+
+    let number = syscalls::SYSCALL_INT_FROM_I64;
+    for (profile, call, expected_word, halt) in [
+        (
+            IvmProfileId::BASELINE_ABI_V1,
+            baseline::encode_syscallx(number),
+            0x6201_0100,
+            baseline::encode_halt(),
+        ),
+        (
+            IvmProfileId::C10_ABI_V1,
+            encoding::wide::encode_scall(number),
+            0x6001_0100,
+            encoding::wide::encode_halt(),
+        ),
+    ] {
+        assert_eq!(call, expected_word);
+        let mut image = ProgramMetadata::default().encode_for_profile(profile, 0);
+        image.extend(call.to_le_bytes());
+        image.extend(halt.to_le_bytes());
+        for gas in [4, 1000] {
+            let mut vm = IVM::new(gas);
+            vm.load_program_for_profile(&image, profile).unwrap();
+            vm.set_register(10, 42);
+            if gas < 5 {
+                assert!(matches!(vm.run(), Err(VMError::Trap(VmTrap::OutOfGas))));
+                assert_eq!(vm.remaining_gas(), gas);
+                assert!(vm.last_staged_syscall_context().is_none());
+            } else {
+                vm.run().unwrap();
+                assert_eq!(result_int(&vm), BigInt::from_i128(42));
+                let staged = vm.last_staged_syscall_context().unwrap();
+                assert_eq!(staged.syscall(), number);
+                assert_eq!(gas - vm.remaining_gas(), 5 + staged.charged());
+            }
+        }
+    }
+}
+
 fn zk_vm_for(syscall: u32, gas: u64) -> IVM {
     let mut metadata = ProgramMetadata::default_for(1, 1, 1);
     metadata.mode = ivm_mode::ZK;
