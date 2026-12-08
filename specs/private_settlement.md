@@ -2220,10 +2220,12 @@ predeclared structural checks, each with its own verdict, and fails if the raw
 rule or any of them fails. Before it reports any structural check, each side
 must pass, on its own, the release runner's single-side validation, which the
 audit calls instead of reimplementing it: the side must hold the one canonical
-`carrier_shape` record, valid under the runner's typed layout, and the full set
-of validated per-validator inventory records with their storage groups. Two
-equally malformed or equally incomplete sides therefore fail instead of
-comparing equal.
+`carrier_shape` record, valid under the runner's typed layout, the one
+retained `carrier-block-wire.bin` row, whose length and SHA-256 the public
+`block-wire.bin` must equal (the binding the release replay applies), and the
+full set of validated per-validator inventory records with their storage
+groups. Two equally malformed or equally incomplete sides therefore fail
+instead of comparing equal.
 
 1. Carrier shape: the two validated `carrier_shape` records must be equal field
    by field. The public `block-wire.bin` of each side is read to its field
@@ -2256,15 +2258,16 @@ comparing equal.
    slots in which files and directories hold the same name, must also agree up
    to one consistent renaming over all of the validator's slots. Roles, lengths
    and multiplicities are kept, and no digest value is compared between runs.
-   The search for that renaming is bounded (10,000 refinement steps), and an
-   undecided search fails.
+   The search for that renaming is bounded (at most 10,000 search nodes per
+   validator, each refined to stability), and an undecided search fails.
 3. Settlement-state structure: in every snapshot generation, matched by
    validator and height, the `private_settlement_pools`,
    `private_settlement_outputs`, `private_settlement_staged_locks` and
    `private_settlement_receipts` subtrees are decoded with an explicit schema.
    Fixed-width fields must hold their canonical absolute width and form:
    32-byte digests with their one-element wrapper, 96-byte BLS aggregates,
-   checksummed hash literals, 64-digit tree hexes and BLS public-key strings.
+   64-digit tree hexes, and hash-literal and BLS-key syntax (no hash checksum
+   is recomputed and no BLS point is validated).
    Variable strings compare by UTF-8 length, integers by decimal length,
    variable byte lists and lists by count, and staged locks by key variant; the
    row multisets must be equal. An unknown field or lock variant, or a
@@ -2389,10 +2392,13 @@ settlement predicate and no loosened quorum threshold:
     telemetry record and failed on the typed retryable `status_state_busy`
     response of defect 10. That read now retries only the typed `StateBusy`
     status refusal, within one 120-second deadline shared by every
-    validator's read. Each request is bounded by the time remaining before
-    that deadline. A local request timeout without an HTTP answer, every other
-    named refusal and every other error propagate at once, and a sustained
-    `StateBusy` refusal fails at the deadline.
+    validator's read. Each request's timer is that deadline's absolute instant
+    (`tokio::time::timeout_at`), so time lost before a request starts does not
+    extend it; the scheduler can still observe the cutoff late, and an answer
+    observed at or after the deadline is refused. A local request timeout
+    without an HTTP answer, every other named refusal and every other error
+    propagate at once, and a sustained `StateBusy` refusal fails at the
+    deadline.
 
 Defects 1-4 were found by earlier diagnostic runs and defect 5 by reading.
 Defects 6-8 were found by three fault runs and defects 9-13 by five `left`
@@ -2592,9 +2598,10 @@ commitment and ciphertext), and its Prepare and Commit
 establish that each snapshot leaf equals a carrier value.
 
 Open limitation of the product representation, which predates the harness and
-tooling repairs described here: the state JSON writes every fixed-width privacy
-value as a list of decimal byte values
-(`crates/iroha_data_model/src/json_helpers.rs:203,218`). A nullifier is a
+tooling repairs described here: the state JSON writes each privacy digest
+newtype that uses `fixed_bytes`
+(`crates/iroha_data_model/src/privacy.rs:1181-1185`) as a list of decimal byte
+values (`crates/iroha_data_model/src/json_helpers.rs:203,218`). A nullifier is a
 stable public value derived from the spending secret, with no fresh per-spend
 randomness
 (`crates/iroha_core_privacy/src/privacy_engines/ivm_private_note/relation.rs:1049-1069`),
@@ -2661,6 +2668,11 @@ evidence.
   3. Inventory structure: passed, with no mismatch.
   4. Settlement-state structure: passed, with no mismatch in 32 snapshot
      generations and 1,808 rows.
+
+  The tools at `22775493de` reported three structural passes for runs 22/23.
+  Those checks were subsequently found incomplete. The current paired check
+  refuses their v1 carrier records, so the three passes have not been
+  re-established.
 
   The raw rule is the specified criterion, so this pair is also a failed
   differential. The three structural passes do not cancel that failure, and
@@ -2739,8 +2751,8 @@ decision. The proposal:
   is not equivalence. If conditioning on public context is claimed, what an
   observer of lengths alone can infer is reported as well.
 - Deterministic tests of exact invariants kept separate from that statistical
-  result. Neither a same-side control nor the structural passes changes either
-  historical failed verdict.
+  result. Neither a same-side control nor the structural passes changes any
+  recorded raw failure.
 
 These runs show route-loss, hold and restart behaviour on real processes for
 N=3 only. They include no persistence-cut, abort or expiry trial, no Commit
