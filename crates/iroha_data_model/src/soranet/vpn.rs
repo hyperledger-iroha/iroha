@@ -2803,7 +2803,7 @@ mod tests {
             hasher.update(&seed);
             let mut reference = hasher.finalize_xof();
             let mut prng = DeterministicPrng::new(seed);
-            for _ in 0..(3 * COVER_PRNG_WORDS_PER_BLOCK + 1) {
+            for _ in 0..=(3 * COVER_PRNG_WORDS_PER_BLOCK) {
                 let mut word = [0; 8];
                 reference.fill(&mut word);
                 assert_eq!(prng.next_below(0), 0);
