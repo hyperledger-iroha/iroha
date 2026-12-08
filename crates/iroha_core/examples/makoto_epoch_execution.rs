@@ -1,6 +1,7 @@
 //! Export an in-process NPoS epoch window with the original Core headers, certified
 //! results and physical World roots. Use `--on-chain` for a continuous, elected history:
 //! `--signed-genesis` also installs the fixture clock account in signed H1.
+//! `--missing-currency` omits the signed XOR definition and captures the normal H10 refusal.
 //! H8 installs its threshold key through the signed lifecycle instruction. The optional
 //! `--elected` component fixture instead installs a DKG between certified heights.
 mod makoto_world_support;
@@ -36,11 +37,11 @@ fn snapshot(chain: &CertifiedTestChain, out: &Path) -> Result<WorldStateSnapshot
         out.join("parameters.bare"),
         norito::codec::encode_adaptive(view.parameters()),
     )?;
-    if let Some(policy) = view.sumeragi_npos_parameters()? {
-        let currency = view
+    if let Some(policy) = view.sumeragi_npos_parameters()?
+        && let Some(currency) = view
             .asset_definitions()
             .get(&policy.xor_asset_definition_id)
-            .ok_or("missing election currency")?;
+    {
         fs::write(
             out.join("xor-definition.bare"),
             norito::codec::encode_adaptive(currency),
@@ -251,7 +252,7 @@ fn record(chain: &CertifiedTestChain, height: u64, out: &Path) -> Result<()> {
 
 /// Commit every block under its actual elected leader. Preserve the H9 opening separately
 /// so readers can independently check whether the key was installed in certified H8.
-fn elected(dest: &Path, on_chain: bool, signed_clock: bool) -> Result<()> {
+fn elected(dest: &Path, on_chain: bool, signed_clock: bool, missing_currency: bool) -> Result<()> {
     use iroha_core::sumeragi::{crypto::KeyPairSigner, test_chain::fixture_keys};
     use iroha_sumeragi::{
         crypto::{Signer, Verifier},
@@ -259,6 +260,29 @@ fn elected(dest: &Path, on_chain: bool, signed_clock: bool) -> Result<()> {
         types::{ControlWitness, Signature},
     };
     let mut chain = CertifiedTestChain::npos_genesis_fixture(signed_clock);
+    if missing_currency {
+        use iroha_core::{state::World, sumeragi::test_chain::TestChainConfig};
+        use iroha_data_model::parameter::{
+            Parameter,
+            system::{SumeragiConsensusMode, SumeragiParameter},
+        };
+        let policy = chain
+            .state()
+            .world_view()
+            .sumeragi_npos_parameters()?
+            .ok_or("absent policy")?;
+        let mut config = TestChainConfig::new(World::new(), 1_000);
+        config.clock_bootstrap_in_genesis = signed_clock;
+        config.consensus_mode = SumeragiConsensusMode::Npos;
+        config.genesis_parameters.extend([
+            Parameter::Sumeragi(SumeragiParameter::EpochLengthBlocks(
+                policy.epoch_length_blocks,
+            )),
+            Parameter::Custom(policy.into_custom_parameter()),
+        ]);
+        chain = CertifiedTestChain::start(config).map_err(|error| format!("{error:?}"))?;
+    }
+
     fs::write(
         dest.join("genesis.wire"),
         chain.genesis().canonical_wire()?.into_vec(),
@@ -365,6 +389,22 @@ fn elected(dest: &Path, on_chain: bool, signed_clock: bool) -> Result<()> {
         }));
         fs::write(out.join("proposal-message.nrt"), message.encode()?)?;
         drop(view);
+        if missing_currency && height == 10 {
+            let parent_result = chain.committed(9).result();
+            let failure = match chain.begin_available_proposal(authorized) {
+                Ok(_) => return Err("missing XOR accepted at the original boundary".into()),
+                Err(error) => error,
+            };
+            assert!(
+                failure.contains("native rejection: Some(") && failure.contains("Some(Invalid)"),
+                "{failure}"
+            );
+            assert_eq!(chain.height(), 9);
+            assert_eq!(chain.committed(9).result(), parent_result);
+            assert_eq!(snapshot(&chain, &out)?.root()?, before.root()?);
+            fs::write(out.join("refusal.txt"), failure)?;
+            return Ok(());
+        }
         let mut execution = chain.begin_available_proposal(authorized)?;
         let committed = execution.publish(Signers::Selected(seats))?;
         drop(execution);
@@ -412,9 +452,10 @@ fn main() -> Result<()> {
     let dest = Path::new(&destination);
     fs::create_dir_all(dest)?;
     match env::args().nth(2).as_deref() {
-        Some("--elected") => return elected(dest, false, false),
-        Some("--on-chain") => return elected(dest, true, false),
-        Some("--signed-genesis") => return elected(dest, true, true),
+        Some("--elected") => return elected(dest, false, false, false),
+        Some("--on-chain") => return elected(dest, true, false, false),
+        Some("--signed-genesis") => return elected(dest, true, true, false),
+        Some("--missing-currency") => return elected(dest, true, true, true),
         _ => {}
     }
     let mut chain = CertifiedTestChain::npos_boundary_fixture();
