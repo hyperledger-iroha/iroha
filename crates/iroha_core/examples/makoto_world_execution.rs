@@ -11,7 +11,7 @@ use iroha_core::{
     query::store::LiveQueryStore,
     smartcontracts::Execute,
     state::{State, World, WorldBlock, WorldReadOnly},
-    sumeragi::payload,
+    sumeragi::{commitment::event_commitment, payload},
 };
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
@@ -165,6 +165,8 @@ fn main() -> Result<()> {
         ("transfer", vec![transfer(30)], false),
         ("rollback", vec![mint(100), burn(20000)], false),
         ("zero_mint", vec![mint(0)], false),
+        ("fee_depletion", vec![log("hello")], false),
+        ("rollback_fee_depletion", vec![burn(20000)], false),
         (
             "distinct_transfer_all",
             vec![
@@ -191,7 +193,12 @@ fn main() -> Result<()> {
         let mut block = state.try_block(header)?;
         *block.world.parameters.get_mut() = parameters.clone();
         let mut seed = block.try_transaction()?;
-        for (asset, amount) in assets.iter().zip([10000u32, 1000]) {
+        let payer_quantity = match name {
+            "fee_depletion" => 16,
+            "rollback_fee_depletion" => 153,
+            _ => 10000u32,
+        };
+        for (asset, amount) in assets.iter().zip([payer_quantity, 1000]) {
             Mint::asset_quantity(amount, asset.clone()).execute(owner, &mut seed)?;
         }
         let (selected_id, selected_assets, selected_uuid) = if distinct {
@@ -201,6 +208,7 @@ fn main() -> Result<()> {
             (&id, &assets, uuid)
         };
         seed.apply();
+        let opening_events = block.execution_events_for_testing().len();
         let definition = block.world().asset_definition(selected_id)?;
         let fee_definition = block.world().asset_definition(&id)?;
         fs::write(
@@ -315,6 +323,17 @@ fn main() -> Result<()> {
         InstructionBox::from(Burn::asset_quantity(fee.clone(), assets[0].clone()))
             .execute(owner, &mut settlement)?;
         settlement.apply();
+        let events = &block.execution_events_for_testing()[opening_events..];
+        let event_root = event_commitment(events)?.map(|r| hex(r.root().as_ref()));
+        for (index, event) in events.iter().enumerate() {
+            let bare = norito::codec::encode_adaptive(event);
+            assert_eq!(Hash::new(&bare), Hash::from(HashOf::new(event)));
+            fs::write(dir.join(format!("event-{index}.bare")), bare)?;
+        }
+        fs::write(
+            dir.join("events.nrt"),
+            norito::encode_canonical(&events.to_vec())?,
+        )?;
         let mut builder = BlockBuilder::new(header);
         builder.push_transaction(tx);
         let proposal = builder.build(BlockSignatures::default());
@@ -341,6 +360,9 @@ fn main() -> Result<()> {
         let changes = changes(&opening_rows, &closing_rows);
         let manifest = norito::json!({
             "case": name,
+            "event_count": (events.len()),
+            "event_root": event_root,
+            "event_scope": "instruction_and_fee_handlers",
             "network_id": (hex(network.as_bytes())),
             "parent_iroha_hash": (hex(parent.as_ref())),
             "height": 2,

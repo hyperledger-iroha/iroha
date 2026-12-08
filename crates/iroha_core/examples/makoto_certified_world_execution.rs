@@ -7,7 +7,7 @@ mod makoto_world_support;
 use iroha_core::{
     state::{World, WorldReadOnly},
     sumeragi::{
-        commitment::event_commitment,
+        commitment::{WorldStateTransition, event_commitment, execution_commitment},
         payload,
         test_chain::{CertifiedTestChain, Signers, TestChainConfig},
     },
@@ -15,7 +15,7 @@ use iroha_core::{
 use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
     asset::AssetBalancePolicy,
-    block::consensus::RootFeePolicy,
+    block::consensus::{ExecKv, ExecWitness, RootFeePolicy},
     parameter::Parameter,
     prelude::*,
     sumeragi_finality::{
@@ -195,6 +195,72 @@ fn main() -> Result<()> {
     )
 }
 
+/// Supplemental projections use the same original result-bearing block with independent
+/// witness inputs to exercise sparse-key collisions at shared prefixes and KV selection.
+fn witness_cases(path: &Path, wire: &[u8], transition: WorldStateTransition) -> Result<()> {
+    let block = iroha_data_model::block::decode_framed_signed_block(wire)
+        .map_err(|err| format!("{err:?}"))?;
+    let row = |k: &[u8], v: &[u8]| ExecKv {
+        key: k.to_vec(),
+        value: v.to_vec(),
+    };
+    let groups = [
+        ("empty", vec![], vec![]),
+        ("reads", vec![row(b"a", b"old"), row(b"b", b"2")], vec![]),
+        ("empty_octets", vec![], vec![row(b"", b"")]),
+        (
+            "duplicates",
+            vec![],
+            vec![
+                row(b"z", b"first"),
+                row(b"a", b"first"),
+                row(b"z", b"second"),
+            ],
+        ),
+        (
+            "mixed",
+            vec![
+                row(b"incidental", b"x"),
+                row(b"a", b"old"),
+                row(b"a", b"original"),
+            ],
+            vec![row(b"a", b"new"), row(b"added", b"fresh")],
+        ),
+        (
+            "writes_only",
+            vec![row(b"missing", b"v")],
+            vec![row(b"other", b"")],
+        ),
+        (
+            "shared_prefixes",
+            vec![],
+            (0u8..35).rev().map(|n| row(&[n], &[255 - n, n])).collect(),
+        ),
+    ];
+    let mut values = Vec::new();
+    for (name, reads, writes) in groups {
+        let w = ExecWitness {
+            reads,
+            writes,
+            ..Default::default()
+        };
+        let x = execution_commitment(&w, &block, &transition)?;
+        let kv = |rows: &[ExecKv]| {
+            rows.iter()
+                .map(|item| norito::json!({"key":(hex(&item.key)), "value":(hex(&item.value))}))
+                .collect::<Vec<_>>()
+        };
+        values.push(
+            norito::json!({"case": name, "reads":(kv(&w.reads)), "writes":(kv(&w.writes)),
+            "parent_state_root":(hex(x.parent_state_root.as_ref())),
+            "post_state_root":(hex(x.post_state_root.as_ref())),
+            "ordinary_writes_root":(hex(x.ordinary_writes_root.as_ref()))}),
+        );
+    }
+    fs::write(path, norito::json::to_string(&values)?)?;
+    Ok(())
+}
+
 fn capture_height(
     chain: &mut CertifiedTestChain,
     keys: &[KeyPair; 2],
@@ -289,17 +355,20 @@ fn capture_height(
     let proposal = chain.proposal(None, transactions);
     fs::write(output.join("block.nrt"), payload::encode(&proposal)?)?;
     let mut pending = chain.begin_proposal(proposal, Default::default())?;
-    let (event_root, event_count, event_wire) = pending.inspect(|p| {
-        let events = p.state.execution_events_for_testing();
-        let root = event_commitment(events)
-            .unwrap()
-            .map(|r| hex(r.root().as_ref()));
-        (
-            root,
-            events.len(),
-            norito::encode_canonical(&events.to_vec()).unwrap(),
-        )
-    })?;
+    let (event_root, event_count, event_wire, witness_wire, executed_wire) =
+        pending.inspect(|p| {
+            let events = p.state.execution_events_for_testing();
+            let root = event_commitment(events)
+                .unwrap()
+                .map(|r| hex(r.root().as_ref()));
+            (
+                root,
+                events.len(),
+                norito::encode_canonical(&events.to_vec()).unwrap(),
+                norito::encode_canonical(p.witness.wire()).unwrap(),
+                p.block.as_ref().canonical_wire().unwrap().into_vec(),
+            )
+        })?;
     let committed = pending.publish(Signers::Quorum)?;
     drop(pending);
     if height == 3 {
@@ -319,6 +388,70 @@ fn capture_height(
             .map_or(0, |r| r.leaf_count().get()),
         event_count as u64
     );
+    assert_eq!(x.executed_block_wire_len, executed_wire.len() as u64);
+    assert_eq!(x.executed_block_wire_hash, Hash::new(&executed_wire));
+    if height == 2 {
+        witness_cases(
+            &output.join("witness-cases.json"),
+            &executed_wire,
+            WorldStateTransition {
+                parent_world_state_root: x.parent_world_state_root,
+                world_state_root: x.world_state_root,
+                event_commitment: x.event_commitment,
+            },
+        )?;
+    }
+    fs::write(output.join("executed.wire"), executed_wire)?;
+    let witness: ExecWitness = norito::decode_canonical(&witness_wire)?;
+    let kv = |values: &[ExecKv]| {
+        values
+            .iter()
+            .map(|row| norito::json!({"key": (hex(&row.key)), "value": (hex(&row.value))}))
+            .collect::<Vec<_>>()
+    };
+    let pairs = norito::json!({"reads": (kv(&witness.reads)), "writes": (kv(&witness.writes))});
+    fs::write(
+        output.join("witness.json"),
+        norito::json::to_string(&pairs)?,
+    )?;
+    fs::write(output.join("witness.nrt"), witness_wire)?;
+    let inputs = x
+        .transaction_input_commitment
+        .ok_or("missing certified input tree")?;
+    let outputs = x
+        .transaction_output_commitment
+        .ok_or("missing certified output tree")?;
+    let mut input_hashes = Vec::new();
+    for (index, entry) in committed.block().network_entrypoints().enumerate() {
+        input_hashes.push(hex(entry.hash().as_ref()));
+        fs::write(
+            output.join(format!("input-{index}.bare")),
+            norito::codec::encode_adaptive(entry),
+        )?;
+    }
+    let mut output_hashes = Vec::new();
+    for (index, row) in committed.block().execution_outputs().iter().enumerate() {
+        let bare = norito::codec::encode_adaptive(row);
+        let hash = HashOf::new(row);
+        assert_eq!(Hash::from(hash), Hash::new(&bare));
+        output_hashes.push(hex(hash.as_ref()));
+        fs::write(output.join(format!("output-{index}.bare")), bare)?;
+    }
+    assert_eq!(input_hashes.len() as u64, inputs.leaf_count().get());
+    assert_eq!(output_hashes.len() as u64, outputs.leaf_count().get());
+    let commitment = norito::json!({
+        "parent_state_root": (hex(x.parent_state_root.as_ref())),
+        "post_state_root": (hex(x.post_state_root.as_ref())),
+        "ordinary_writes_root": (hex(x.ordinary_writes_root.as_ref())),
+        "executed_wire_len": (x.executed_block_wire_len),
+        "executed_wire_hash": (hex(x.executed_block_wire_hash.as_ref())),
+        "input_root": (hex(inputs.root().as_ref())), "input_hashes": input_hashes,
+        "output_root": (hex(outputs.root().as_ref())), "output_hashes": output_hashes,
+    });
+    fs::write(
+        output.join("execution.json"),
+        norito::json::to_string(&commitment)?,
+    )?;
     let mut decisions = Vec::new();
     let mut fees = Vec::new();
     for index in 0..instructions.len() {
@@ -344,6 +477,17 @@ fn capture_height(
                 );
             }
         };
+        if let Some(receipt) = result.nexus_fee_receipt() {
+            let input = committed
+                .block()
+                .network_entrypoint_at(index)
+                .ok_or("missing receipt input")?;
+            receipt.validate_for_network_input(input, height)?;
+            fs::write(
+                output.join(format!("receipt-{index}.bare")),
+                norito::codec::encode_adaptive(receipt),
+            )?;
+        }
         decisions.push(code);
         fees.push(
             result
