@@ -5418,7 +5418,8 @@ fn leakage_operator_log_records(
 /// (`smoke_inventory_health_v1`), a typed transient status refusal such as
 /// `status_state_busy` while State is being published is retried until that deadline, and
 /// any other error fails at once, and each status request may use only the startup
-/// budget that remains. Without a deadline the single status read is final.
+/// budget that remains. Without a deadline the single status read is final. Every network
+/// path (smoke, retained session, fault, leakage) passes its startup deadline.
 fn verify_controller_readiness(
     network: &Network,
     runtime: &tokio::runtime::Runtime,

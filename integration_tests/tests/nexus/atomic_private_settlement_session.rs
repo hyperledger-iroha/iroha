@@ -880,10 +880,16 @@ impl RetainedBenchmarkNetwork {
             "atomic_private_settlement_retained_session_{}",
             request.session_id
         );
+        let startup_started = Instant::now();
         let started = sandbox::start_network_blocking_or_skip(builder, &context)?;
         let (network, runtime) = sandbox::enforce_network_start_requirement(started, &context)?
             .ok_or_else(|| eyre!("retained release network was skipped"))?;
-        verify_controller_readiness(&network, &runtime, None)?;
+        let startup_deadline = startup_started
+            .checked_add(network.peer_startup_timeout())
+            .ok_or_else(|| {
+                eyre!("retained session startup deadline exceeds the monotonic clock range")
+            })?;
+        verify_controller_readiness(&network, &runtime, Some(startup_deadline))?;
         let coordinator = CoordinatorProcessV1::start(&network.client())?;
         prepare_participant_assets(&network, shape)?;
         let activated_height = require_genesis_private_note_profile(&network.client())?;
