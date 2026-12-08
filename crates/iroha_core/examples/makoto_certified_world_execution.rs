@@ -1265,6 +1265,15 @@ fn capture_assets<'a>(
             )) => 0,
             Err(iri) if account_metadata::foreign(iri) => 133,
             Err(iri) if account_metadata::native_key(iri) => 134,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::NotPermitted(reason),
+                ),
+            )) if &**reason
+                == "Can't transfer asset: source asset owner must sign the transaction" =>
+            {
+                142
+            }
             Err(iri) if account_metadata::removal_denied(iri) => 135,
             Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(

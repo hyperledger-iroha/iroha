@@ -15,6 +15,7 @@ pub(super) enum Mode {
     Delegation,
     OrderedLedger,
     RotateAssets,
+    TransferDelegation,
 }
 impl Mode {
     pub(super) fn parse(option: Option<&str>) -> Option<Self> {
@@ -30,6 +31,7 @@ impl Mode {
             Some("--ledger-delegation") => Some(Self::Delegation),
             Some("--ordered-ledger") => Some(Self::OrderedLedger),
             Some("--rotate-assets") => Some(Self::RotateAssets),
+            Some("--transfer-delegation") => Some(Self::TransferDelegation),
             Some("--mixed-assets") => Some(Self::Mixed),
             _ => None,
         }
@@ -84,7 +86,7 @@ pub(super) fn genesis(
     }
     if matches!(
         mode,
-        Mode::Supply | Mode::Shared | Mode::Batch | Mode::Mixed
+        Mode::Supply | Mode::Shared | Mode::Batch | Mode::Mixed | Mode::TransferDelegation
     ) {
         cfg.genesis_instructions.push(
             Transfer::asset_definition(
@@ -98,6 +100,13 @@ pub(super) fn genesis(
     use iroha_executor_data_model::permission::asset::{
         CanBurnAsset, CanBurnAssetWithDefinition, CanMintAssetToAccount, CanMintAssetWithDefinition,
     };
+    if mode == Mode::TransferDelegation {
+        let fee = iroha_config::parameters::actual::Nexus::default()
+            .fees
+            .fee_asset_id;
+        cfg.genesis_instructions
+            .push(Mint::asset_quantity(10_000u32, AssetId::new(fee, accounts[1].clone())).into());
+    }
     let permissions: Vec<iroha_data_model::permission::Permission> = match mode {
         Mode::ExactGrants => vec![
             CanMintAssetToAccount {
@@ -139,6 +148,84 @@ pub(super) fn cases(
     let accounts = keys
         .each_ref()
         .map(|k| AccountId::new(k.public_key().clone()));
+    if mode == Mode::TransferDelegation {
+        use iroha_executor_data_model::permission::asset::{
+            CanTransferAsset, CanTransferAssetWithDefinition,
+        };
+        let source = AssetId::new(business.clone(), accounts[0].clone());
+        let exact: iroha_data_model::permission::Permission = CanTransferAsset {
+            asset: source.clone(),
+        }
+        .into();
+        let other: iroha_data_model::permission::Permission = CanTransferAsset {
+            asset: AssetId::new(business.clone(), accounts[1].clone()),
+        }
+        .into();
+        let family: iroha_data_model::permission::Permission = CanTransferAssetWithDefinition {
+            asset_definition: business.clone(),
+        }
+        .into();
+        let grant = |token| -> InstructionBox {
+            Grant::account_permission(token, accounts[1].clone()).into()
+        };
+        let revoke = |token| -> InstructionBox {
+            Revoke::account_permission(token, accounts[1].clone()).into()
+        };
+        let send = |amount: u32| -> InstructionBox {
+            Transfer::asset_quantity(source.clone(), amount, accounts[1].clone()).into()
+        };
+        for (name, signed, codes) in [
+            (
+                "no-transfer-grant",
+                vec![(1usize, vec![send(10)])],
+                vec![142],
+            ),
+            (
+                "exact-transfer-grant",
+                vec![(0, vec![grant(exact.clone())]), (1, vec![send(20)])],
+                vec![1, 1],
+            ),
+            (
+                "replace-transfer-grant",
+                vec![
+                    (0, vec![revoke(exact)]),
+                    (1, vec![send(30)]),
+                    (0, vec![grant(family.clone())]),
+                ],
+                vec![1, 142, 1],
+            ),
+            (
+                "definition-transfer-grant",
+                vec![(1, vec![send(40)]), (0, vec![revoke(family)])],
+                vec![1, 1],
+            ),
+            (
+                "other-transfer-grant",
+                vec![
+                    (1, vec![grant(other)]),
+                    (1, vec![send(50)]),
+                    (0, vec![send(5)]),
+                ],
+                vec![1, 142, 1],
+            ),
+        ] {
+            let out = root.join(name);
+            fs::create_dir_all(&out)?;
+            fs::copy(root.join("genesis-amx.bare"), out.join("genesis-amx.bare"))?;
+            capture_assets(
+                chain,
+                keys,
+                business,
+                fees,
+                signed.iter().map(|(signer, batch)| (&keys[*signer], batch)),
+                &codes,
+                &out,
+                Round::Fresh,
+                10_000,
+            )?;
+        }
+        return Ok(());
+    }
     if mode == Mode::RotateAssets {
         let third = currency(9)?;
         for (name, asset, sends, codes) in [
