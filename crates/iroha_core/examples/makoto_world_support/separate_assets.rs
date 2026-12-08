@@ -13,6 +13,7 @@ pub(super) enum Mode {
     Mixed,
     Permissions,
     Delegation,
+    OrderedLedger,
 }
 impl Mode {
     pub(super) fn parse(option: Option<&str>) -> Option<Self> {
@@ -26,6 +27,7 @@ impl Mode {
             Some("--supply-batches") => Some(Self::Batch),
             Some("--ledger-permissions") => Some(Self::Permissions),
             Some("--ledger-delegation") => Some(Self::Delegation),
+            Some("--ordered-ledger") => Some(Self::OrderedLedger),
             Some("--mixed-assets") => Some(Self::Mixed),
             _ => None,
         }
@@ -117,7 +119,7 @@ pub(super) fn cases(
     let accounts = keys
         .each_ref()
         .map(|k| AccountId::new(k.public_key().clone()));
-    if mode == Mode::Delegation {
+    if matches!(mode, Mode::Delegation | Mode::OrderedLedger) {
         let permission = |subject: usize| -> iroha_data_model::permission::Permission {
             iroha_executor_data_model::permission::account::CanModifyAccountMetadata {
                 account: accounts[subject].clone(),
@@ -138,45 +140,94 @@ pub(super) fn cases(
             )
             .into()
         };
-        for (name, signed, codes) in [
-            (
-                "grant-and-use",
-                vec![
-                    (1, vec![set(0, 1)]),
-                    (0, vec![grant(0, 1)]),
-                    (1, vec![set(0, 2)]),
-                ],
-                vec![133, 1, 1],
-            ),
-            (
-                "revoke-and-deny",
-                vec![
-                    (1, vec![set(0, 3)]),
-                    (0, vec![revoke(0, 1)]),
-                    (1, vec![set(0, 4)]),
-                ],
-                vec![1, 1, 133],
-            ),
-            (
-                "reciprocal-grants",
-                vec![
-                    (1, vec![grant(1, 0)]),
-                    (0, vec![grant(0, 1)]),
-                    (0, vec![set(1, 5)]),
-                    (1, vec![set(0, 6)]),
-                ],
-                vec![1, 1, 1, 1],
-            ),
-            (
-                "partial-revoke",
-                vec![
-                    (1, vec![revoke(1, 0)]),
-                    (0, vec![set(1, 7)]),
-                    (1, vec![set(0, 8)]),
-                ],
-                vec![1, 133, 1],
-            ),
-        ] {
+        let send = |source: usize, dest: usize, amount: u32| -> InstructionBox {
+            Transfer::asset_quantity(
+                AssetId::new(business.clone(), accounts[source].clone()),
+                amount,
+                accounts[dest].clone(),
+            )
+            .into()
+        };
+        let cases = if mode == Mode::OrderedLedger {
+            vec![
+                (
+                    "mixed-grant-use",
+                    vec![
+                        (
+                            0,
+                            vec![
+                                grant(0, 1),
+                                set(0, 1),
+                                send(0, 1, 40),
+                                Log::new(iroha_data_model::Level::INFO, "paid".into()).into(),
+                            ],
+                        ),
+                        (1, vec![set(0, 2), send(1, 0, 5)]),
+                    ],
+                    vec![1, 1],
+                ),
+                (
+                    "mixed-revoke-rollback",
+                    vec![
+                        (
+                            0,
+                            vec![send(0, 1, 15), revoke(0, 1), set(0, 3), revoke(0, 1)],
+                        ),
+                        (1, vec![set(0, 4), send(1, 0, 3)]),
+                    ],
+                    vec![140, 1],
+                ),
+                (
+                    "mixed-transfer-rollback",
+                    vec![
+                        (0, vec![revoke(0, 1), send(0, 1, 4)]),
+                        (1, vec![send(1, 0, 1), set(0, 5)]),
+                    ],
+                    vec![1, 133],
+                ),
+            ]
+        } else {
+            vec![
+                (
+                    "grant-and-use",
+                    vec![
+                        (1, vec![set(0, 1)]),
+                        (0, vec![grant(0, 1)]),
+                        (1, vec![set(0, 2)]),
+                    ],
+                    vec![133, 1, 1],
+                ),
+                (
+                    "revoke-and-deny",
+                    vec![
+                        (1, vec![set(0, 3)]),
+                        (0, vec![revoke(0, 1)]),
+                        (1, vec![set(0, 4)]),
+                    ],
+                    vec![1, 1, 133],
+                ),
+                (
+                    "reciprocal-grants",
+                    vec![
+                        (1, vec![grant(1, 0)]),
+                        (0, vec![grant(0, 1)]),
+                        (0, vec![set(1, 5)]),
+                        (1, vec![set(0, 6)]),
+                    ],
+                    vec![1, 1, 1, 1],
+                ),
+                (
+                    "partial-revoke",
+                    vec![
+                        (1, vec![revoke(1, 0)]),
+                        (0, vec![set(1, 7)]),
+                        (1, vec![set(0, 8)]),
+                    ],
+                    vec![1, 133, 1],
+                ),
+            ]
+        };
+        for (name, signed, codes) in cases {
             let out = root.join(name);
             fs::create_dir_all(&out)?;
             fs::copy(root.join("genesis-amx.bare"), out.join("genesis-amx.bare"))?;
