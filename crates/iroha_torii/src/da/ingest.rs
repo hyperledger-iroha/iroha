@@ -840,9 +840,34 @@ pub async fn handler_get_da_manifest(
     Ok(response)
 }
 
+/// Server-owned ceiling on both the transmitted and the canonical payload length.
+///
+/// The value is fixed by the node rather than taken from the request so that a submitted
+/// `total_size` can never size a buffer. It is checked before any decoder is constructed, so an
+/// oversized submission is refused without allocating for it.
+const MAX_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Largest zstd back-reference window (`2^26` = 64 MiB) a submitted frame may ask for.
+///
+/// This matches [`MAX_PAYLOAD_BYTES`], so every payload the node is willing to accept still
+/// decodes, while a frame header advertising a larger window is rejected before the decoder
+/// allocates the window it asks for.
+const ZSTD_WINDOW_LOG_MAX: u32 = 26;
+
 fn normalize_payload(
     request: &DaIngestRequest,
 ) -> Result<CanonicalPayload<'_>, (StatusCode, String)> {
+    // Apply the node's own ceiling before anything is allocated: both the bytes already on the
+    // wire and the canonical length the request advertises have to fit it.
+    if request.total_size > MAX_PAYLOAD_BYTES || request.payload.len() as u64 > MAX_PAYLOAD_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "payload exceeds the {} MiB DA ingest limit",
+                MAX_PAYLOAD_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
     match request.compression {
         Compression::Identity => Ok(CanonicalPayload {
             bytes: Cow::Borrowed(&request.payload),
@@ -950,10 +975,18 @@ where
 }
 
 fn decompress_zstd(payload: &[u8], expected_len: usize) -> Result<Vec<u8>, (StatusCode, String)> {
-    let decoder = ZstdDecoder::new(payload).map_err(|err| {
+    let mut decoder = ZstdDecoder::new(payload).map_err(|err| {
         (
             StatusCode::BAD_REQUEST,
             format!("failed to decompress zstd payload: {err}"),
+        )
+    })?;
+    // Bound the window as well as the output: without this a frame header can make the decoder
+    // reserve a multi-gigabyte back-reference window before a single output byte is produced.
+    decoder.window_log_max(ZSTD_WINDOW_LOG_MAX).map_err(|err| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("failed to bound zstd decoder window: {err}"),
         )
     })?;
     decompress_reader(decoder, expected_len, "zstd")
