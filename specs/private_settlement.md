@@ -2376,7 +2376,19 @@ settlement predicate and no loosened quorum threshold:
    carrier, which the protocol state machine above says Torii acknowledges.
 10. Startup controller readiness read each validator's status once and failed
     on the typed retryable `status_state_busy` response, which the harness's
-    own startup inventory retries until the startup deadline.
+    own startup inventory retries until the startup deadline. The first repair
+    covered only the fault and leakage runs. The happy-day smoke, its restart
+    and cold one-call variants and the retained benchmark session kept the
+    single read until a happy-day smoke failed on it before any settlement
+    step. Every network path now uses one rule. The deadline is the time taken
+    before the network starts plus the network's startup budget. A typed
+    transient status refusal is retried until that deadline, any other error
+    fails at once, and an answer after the deadline fails. Readiness precedes
+    every measured phase: in the smoke it lies inside the `network_startup`
+    diagnostic span, before the `end_to_end_workflow` start, and in the retained
+    session it precedes the published `ready` record and every attempt's
+    measured duration. A retry therefore lengthens only the startup span and
+    the process wall time.
 11. The leakage run located the carrier block with a signed all-dataspace
     block query from a sponsor that may not read the two restricted
     dataspaces, and Torii refused it. The block is now read from the sponsor
