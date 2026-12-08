@@ -153,6 +153,8 @@ fn record(chain: &CertifiedTestChain, height: u64, out: &Path) -> Result<()> {
     )?;
     fs::write(out.join("before.root"), x.parent_world_state_root.as_ref())?;
     fs::write(out.join("after.root"), x.world_state_root.as_ref())?;
+    fs::write(out.join("iroha-hash.bin"), block.block().hash().as_ref())?;
+    fs::write(out.join("core-hash.bin"), block.core_hash().0)?;
     fs::write(out.join("result.bin"), block.result().0)?;
     if let Some(pulse) = &block.commitment().beacon {
         fs::write(out.join("pulse.nrt"), norito::encode_canonical(pulse)?)?;
