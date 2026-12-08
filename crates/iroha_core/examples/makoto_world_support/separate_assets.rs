@@ -17,6 +17,7 @@ pub(super) enum Mode {
     RotateAssets,
     MultiCurrency,
     IdentityTransfers,
+    MintBudget,
     TransferDelegation,
 }
 impl Mode {
@@ -32,6 +33,7 @@ impl Mode {
             Some("--ledger-permissions") => Some(Self::Permissions),
             Some("--ledger-delegation") => Some(Self::Delegation),
             Some("--ordered-ledger") => Some(Self::OrderedLedger),
+            Some("--mint-budget") => Some(Self::MintBudget),
             Some("--identity-transfers") => Some(Self::IdentityTransfers),
             Some("--multi-currency") => Some(Self::MultiCurrency),
             Some("--rotate-assets") => Some(Self::RotateAssets),
@@ -60,15 +62,19 @@ pub(super) fn genesis(
     mode: Mode,
 ) {
     if mode != Mode::Shared {
-        cfg.genesis_instructions.push(
-            Register::asset_definition(AssetDefinition::numeric(
-                business.clone(),
-                "secondary",
-                AssetBalancePolicy::Global,
-                None,
-            ))
-            .into(),
+        let mut registered = AssetDefinition::numeric(
+            business.clone(),
+            "secondary",
+            AssetBalancePolicy::Global,
+            None,
         );
+        if mode == Mode::MintBudget {
+            registered = registered
+                .try_mintable_limited(3)
+                .expect("positive registration budget");
+        }
+        cfg.genesis_instructions
+            .push(Register::asset_definition(registered).into());
         cfg.genesis_instructions.push(
             Mint::asset_quantity(1000u32, AssetId::new(business.clone(), accounts[0].clone()))
                 .into(),
@@ -88,9 +94,33 @@ pub(super) fn genesis(
         cfg.genesis_instructions
             .push(Mint::asset_quantity(250u32, AssetId::new(third, accounts[0].clone())).into());
     }
+    if mode == Mode::MintBudget {
+        let third = currency(9).expect("fixed asset UUID");
+        cfg.genesis_instructions.push(
+            Register::asset_definition(
+                AssetDefinition::numeric(
+                    third.clone(),
+                    "one-shot",
+                    AssetBalancePolicy::Global,
+                    None,
+                )
+                .mintable_once(),
+            )
+            .into(),
+        );
+        cfg.genesis_instructions.push(
+            Transfer::asset_definition(
+                AccountId::new(cfg.genesis_key.public_key().clone()),
+                third,
+                accounts[0].clone(),
+            )
+            .into(),
+        );
+    }
     if matches!(
         mode,
         Mode::Supply
+            | Mode::MintBudget
             | Mode::Shared
             | Mode::Batch
             | Mode::Mixed
@@ -180,6 +210,50 @@ pub(super) fn cases(
             10_000,
         )
     };
+    if mode == Mode::MintBudget {
+        let third = currency(9)?;
+        let mint = |id: &AssetDefinitionId, holder: usize, amount: u32| -> InstructionBox {
+            Mint::asset_quantity(amount, AssetId::new(id.clone(), accounts[holder].clone())).into()
+        };
+        let burn = |id: &AssetDefinitionId, amount: u32| -> InstructionBox {
+            Burn::asset_quantity(amount, AssetId::new(id.clone(), accounts[0].clone())).into()
+        };
+        publish(
+            chain,
+            "remaining-budget",
+            vec![
+                (0, vec![mint(business, 0, 0)]),
+                (0, vec![mint(business, 1, 17)]),
+            ],
+            &[145, 1],
+        )?;
+        publish(
+            chain,
+            "budget-rollback",
+            vec![
+                (0, vec![mint(business, 0, 5), mint(business, 1, 6)]),
+                (0, vec![burn(business, 3)]),
+            ],
+            &[146, 1],
+        )?;
+        publish(
+            chain,
+            "last-issuance",
+            vec![(0, vec![mint(business, 1, 4), mint(&third, 0, 80)])],
+            &[1],
+        )?;
+        publish(
+            chain,
+            "closed-issuance",
+            vec![
+                (0, vec![mint(&third, 1, 20)]),
+                (0, vec![mint(business, 0, 11)]),
+                (0, vec![burn(&third, 4)]),
+            ],
+            &[146, 146, 1],
+        )?;
+        return Ok(());
+    }
     if mode == Mode::IdentityTransfers {
         let send = |id: &AssetDefinitionId, from: usize, to: usize, q: u32| -> InstructionBox {
             Transfer::asset_quantity(

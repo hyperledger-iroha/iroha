@@ -1281,6 +1281,24 @@ fn capture_assets<'a>(
                     ),
                 ),
             )) => 144,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
+                            reason,
+                        ),
+                    ),
+                ),
+            )) if &**reason == "asset mint amount must be non-zero" => 145,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::Mintability(
+                            iroha_data_model::isi::error::MintabilityError::MintUnmintable,
+                        ),
+                    ),
+                ),
+            )) => 146,
             Err(iri) if account_metadata::foreign(iri) => 133,
             Err(iri) if account_metadata::native_key(iri) => 134,
             Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
