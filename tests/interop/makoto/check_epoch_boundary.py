@@ -1,4 +1,4 @@
-"""Replay Rust-certified NPoS histories through disjoint committee handoffs."""
+"""Replay Rust-certified NPoS histories through committee retention and activation."""
 
 import argparse
 import json
@@ -11,10 +11,10 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def replay(binary, checkpoint, history, expected_code, expected, timeout):
-    result = subprocess.run(
-        [binary, "replay", checkpoint, history], capture_output=True, text=True, timeout=timeout
-    )
+def replay(binary, checkpoint, history, expected_code, expected, timeout, *, wire_through=None):
+    command = ([binary, "replay", checkpoint, history] if wire_through is None else
+               [binary, "replay-wire", checkpoint, history, str(wire_through)])
+    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
     if result.returncode != expected_code:
         raise AssertionError(f"exit {result.returncode} (expected {expected_code})\n"
                              f"{result.stdout}\n{result.stderr}")
@@ -30,7 +30,7 @@ def replay(binary, checkpoint, history, expected_code, expected, timeout):
     assert receipts == expected, receipts
 
 
-def check(binary, source, work, timeout, expected_committees=None):
+def check(binary, source, work, timeout, expected_committees=None, *, expect_retention=None):
     checkpoint = source / "checkpoint.json"
     archive = source / "archive"
     rust = json.loads((source / "receipts.json").read_text())
@@ -52,18 +52,43 @@ def check(binary, source, work, timeout, expected_committees=None):
     replay(binary, checkpoint, archive, 0, expected, timeout)
     print(f"Native Makoto matched each Rust receipt from H2 through H{heights[-1]}.", flush=True)
 
-    changed = work / "expired-keys"
-    shutil.copytree(archive, changed)
-    record = changed / "00000000000000000004.sync"
-    with record.open("r+b") as stream:
+    wires = work / "executed-wires"
+    wires.mkdir()
+    for height in heights:
+        shutil.copyfile(source / f"block-{height}.wire", wires / f"{height}.wire")
+    last = heights[-1]
+    replay(binary, checkpoint, wires, 0, expected, timeout, wire_through=last)
+    with (wires / f"{last}.wire").open("r+b") as stream:
+        stream.seek(-1, 2)
+        stream.truncate()
+    replay(binary, checkpoint, wires, 19, expected[:-1], timeout, wire_through=last)
+    print(f"Executed-wire replay matched through H{last} and refused a truncated H{last}.",
+          flush=True)
+
+    record = archive / "00000000000000000004.sync"
+    with record.open("rb") as stream:
         length, = struct.unpack("<I", stream.read(4))
         stream.seek(length, 1)
         response_size, = struct.unpack("<I", stream.read(4))
-        stale = (source / "old-roster-response.nrt").read_bytes()
-        assert response_size == len(stale)
-        stream.write(stale)
-    replay(binary, checkpoint, changed, 5, expected[:2], timeout)
-    print("Native Makoto rejected H4 signed by the former committee's quorum.", flush=True)
+        response_at = stream.tell()
+        certified = stream.read(response_size)
+    incumbent = (source / "old-roster-response.nrt").read_bytes()
+    assert len(certified) == response_size == len(incumbent)
+    # Both Rust signatures use the first quorum in canonical key order on the
+    # same H4 vote. Retention preserves these exact keys and signature bytes.
+    retained = certified == incumbent
+    if expect_retention is not None:
+        assert retained == expect_retention, "unexpected incumbent quorum at H4"
+    if retained:
+        print("The certified H4 matched the retained committee's signed response.", flush=True)
+    else:
+        changed = work / "expired-keys"
+        shutil.copytree(archive, changed)
+        with (changed / record.name).open("r+b") as stream:
+            stream.seek(response_at)
+            stream.write(incumbent)
+        replay(binary, checkpoint, changed, 5, expected[:2], timeout)
+        print("Native Makoto rejected H4 signed by the former committee's quorum.", flush=True)
 
     successors = [4, 7] if heights[-1] == 7 else [4]
     for height in successors:
@@ -103,13 +128,20 @@ def main():
                            cwd=ROOT, check=True)
             print(f"Checking {incumbent} to {successor} validators.", flush=True)
             check(peer, source, case, args.timeout,
-                  [(0, incumbent), (0, incumbent), (1, successor)])
+                  [(0, incumbent), (0, incumbent), (1, successor)], expect_retention=False)
         case = work / "four-seven-four"
         case.mkdir()
         source = case / "rust"
         subprocess.run([args.oracle, source, "rotate"], cwd=ROOT, check=True)
         print("Checking two consecutive activations from the signed genesis.", flush=True)
-        check(peer, source, case, args.timeout, [(0, 4), (0, 4), (1, 7), (1, 7), (1, 7), (2, 4)])
+        check(peer, source, case, args.timeout, [(0, 4), (0, 4), (1, 7), (1, 7), (1, 7), (2, 4)],
+              expect_retention=False)
+        case = work / "retained-four"
+        case.mkdir()
+        source = case / "rust"
+        subprocess.run([args.oracle, source, "retain"], cwd=ROOT, check=True)
+        print("Checking retention of the four incumbent validators.", flush=True)
+        check(peer, source, case, args.timeout, [(0, 4), (0, 4), (1, 4)], expect_retention=True)
 
 
 if __name__ == "__main__":
