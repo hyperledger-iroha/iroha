@@ -188,7 +188,7 @@ pub(super) fn cases(
             (
                 "replace-transfer-grant",
                 vec![
-                    (0, vec![revoke(exact)]),
+                    (0, vec![revoke(exact.clone())]),
                     (1, vec![send(30)]),
                     (0, vec![grant(family.clone())]),
                 ],
@@ -196,7 +196,7 @@ pub(super) fn cases(
             ),
             (
                 "definition-transfer-grant",
-                vec![(1, vec![send(40)]), (0, vec![revoke(family)])],
+                vec![(1, vec![send(40)]), (0, vec![revoke(family.clone())])],
                 vec![1, 1],
             ),
             (
@@ -207,6 +207,35 @@ pub(super) fn cases(
                     (0, vec![send(5)]),
                 ],
                 vec![1, 142, 1],
+            ),
+            (
+                "foreign-transfer-grants",
+                vec![
+                    (1, vec![grant(exact.clone())]),
+                    (1, vec![grant(family.clone())]),
+                    (1, vec![revoke(exact)]),
+                ],
+                vec![141, 141, 141],
+            ),
+            (
+                "standalone-transfer-grant",
+                vec![
+                    (0, vec![grant(family.clone())]),
+                    (
+                        1,
+                        vec![Grant::account_permission(family.clone(), accounts[0].clone()).into()],
+                    ),
+                    (1, vec![revoke(family.clone())]),
+                    (
+                        1,
+                        vec![
+                            Log::new(iroha_data_model::Level::INFO, "after renunciation".into())
+                                .into(),
+                            revoke(family),
+                        ],
+                    ),
+                ],
+                vec![1, 1, 1, 141],
             ),
         ] {
             let out = root.join(name);

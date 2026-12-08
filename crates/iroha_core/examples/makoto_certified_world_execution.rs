@@ -1313,8 +1313,12 @@ fn capture_assets<'a>(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::NotPermitted(reason),
                 ),
-            )) if &**reason
-                == "authority cannot grant or revoke permission `CanModifyAccountMetadata`" =>
+            )) if matches!(
+                &**reason,
+                "authority cannot grant or revoke permission `CanModifyAccountMetadata`"
+                    | "authority cannot grant or revoke permission `CanTransferAsset`"
+                    | "authority cannot grant or revoke permission `CanTransferAssetWithDefinition`"
+            ) =>
             {
                 141
             }
