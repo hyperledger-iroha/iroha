@@ -299,7 +299,7 @@ mod asset {
             MetadataRemoved(AssetDefinitionMetadataChanged),
             /// Mintability flag toggled.
             MintabilityChanged(AssetDefinitionId),
-            /// Mintability flipped from `Once` to `Not` on first mint with details.
+            /// The final permitted mint exhausted a one-shot or limited allowance.
             #[has_origin(mintability_changed => &mintability_changed.asset_definition)]
             MintabilityChangedDetailed(AssetDefinitionMintabilityChanged),
             #[has_origin(total_quantity_changed => &total_quantity_changed.asset_definition)]
@@ -490,7 +490,7 @@ mod asset {
             /// Id of new owning account
             pub new_owner: AccountId,
         }
-        /// Emitted together with [`AssetDefinitionEvent::MintabilityChanged`]
+        /// Emitted after the ordinary mint credit
         /// when a limited asset definition (either `Mintable::Once` or `Mintable::Limited`)
         /// exhausts its mintability budget and flips to `Mintable::Not`.
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]

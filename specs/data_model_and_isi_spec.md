@@ -135,11 +135,11 @@ Types: `Mint<O, D: Identifiable>` and `Burn<O, D: Identifiable>`, boxed as `Mint
 - Asset (Quantity) mint/burn: adjusts balances and definition’s `total_quantity`.
   - Preconditions: `Quantity` value must satisfy `AssetDefinition.spec()`; mint allowed by `mintable`:
     - `Infinitely`: always allowed.
-    - `Once`: allowed exactly once; the first mint flips `mintable` to `Not` and emits `AssetDefinitionEvent::MintabilityChanged`, plus a detailed `AssetDefinitionEvent::MintabilityChangedDetailed { asset_definition, minted_amount, authority }` for auditability.
-    - `Limited(n)`: allows `n` additional mint operations. Each successful mint decrements the counter; when it reaches zero the definition flips to `Not` and emits the same `MintabilityChanged` events as above.
+    - `Once` allows one mint.
+    - `Limited(n)` requires a positive 32-bit unsigned count on every input path, including Norito and JSON. Each successful mint consumes one operation regardless of quantity. Rolling back a transaction restores the count. Burning units preserves the count.
     - `Not`: error `MintabilityError::MintUnmintable`.
   - State changes: creates asset if missing on mint; removes asset entry if balance becomes zero on burn.
-  - Events: `AssetEvent::Added`/`AssetEvent::Removed`, `AssetDefinitionEvent::MintabilityChanged` (when `Once` or `Limited(n)` exhausts its allowance).
+  - An ordinary mint emits `TotalQuantityChanged` followed by `AssetEvent::Added`. The final permitted mint changes the policy to `Not` and appends `AssetDefinitionEvent::MintabilityChangedDetailed` with the definition, minted quantity and authority. A burn emits the supply change and `AssetEvent::Removed`.
   - Errors: `TypeError::AssetNumericSpec(Mismatch)`, `MathError::Overflow`/`NotEnoughQuantity`. Code: `core/.../isi/asset.rs`.
 
 - Trigger repetitions mint/burn: changes `action.repeats` count for a trigger.
