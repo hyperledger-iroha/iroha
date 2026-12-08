@@ -35,6 +35,16 @@ fn snapshot(chain: &CertifiedTestChain, out: &Path) -> Result<WorldStateSnapshot
         out.join("parameters.bare"),
         norito::codec::encode_adaptive(view.parameters()),
     )?;
+    if let Some(policy) = view.sumeragi_npos_parameters()? {
+        let currency = view
+            .asset_definitions()
+            .get(&policy.xor_asset_definition_id)
+            .ok_or("missing election currency")?;
+        fs::write(
+            out.join("xor-definition.bare"),
+            norito::codec::encode_adaptive(currency),
+        )?;
+    }
     if let Some(latest) = view.global_beacon_latest_pulse().get(&0) {
         fs::write(
             out.join("beacon-latest.bare"),
