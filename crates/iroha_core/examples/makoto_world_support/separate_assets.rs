@@ -15,6 +15,7 @@ pub(super) enum Mode {
     Delegation,
     OrderedLedger,
     RotateAssets,
+    MultiCurrency,
     TransferDelegation,
 }
 impl Mode {
@@ -30,6 +31,7 @@ impl Mode {
             Some("--ledger-permissions") => Some(Self::Permissions),
             Some("--ledger-delegation") => Some(Self::Delegation),
             Some("--ordered-ledger") => Some(Self::OrderedLedger),
+            Some("--multi-currency") => Some(Self::MultiCurrency),
             Some("--rotate-assets") => Some(Self::RotateAssets),
             Some("--transfer-delegation") => Some(Self::TransferDelegation),
             Some("--mixed-assets") => Some(Self::Mixed),
@@ -70,7 +72,7 @@ pub(super) fn genesis(
                 .into(),
         );
     }
-    if mode == Mode::RotateAssets {
+    if matches!(mode, Mode::RotateAssets | Mode::MultiCurrency) {
         let third = currency(9).expect("fixed asset UUID");
         cfg.genesis_instructions.push(
             Register::asset_definition(AssetDefinition::numeric(
@@ -86,7 +88,12 @@ pub(super) fn genesis(
     }
     if matches!(
         mode,
-        Mode::Supply | Mode::Shared | Mode::Batch | Mode::Mixed | Mode::TransferDelegation
+        Mode::Supply
+            | Mode::Shared
+            | Mode::Batch
+            | Mode::Mixed
+            | Mode::TransferDelegation
+            | Mode::MultiCurrency
     ) {
         cfg.genesis_instructions.push(
             Transfer::asset_definition(
@@ -100,7 +107,7 @@ pub(super) fn genesis(
     use iroha_executor_data_model::permission::asset::{
         CanBurnAsset, CanBurnAssetWithDefinition, CanMintAssetToAccount, CanMintAssetWithDefinition,
     };
-    if mode == Mode::TransferDelegation {
+    if matches!(mode, Mode::TransferDelegation | Mode::MultiCurrency) {
         let fee = iroha_config::parameters::actual::Nexus::default()
             .fees
             .fee_asset_id;
@@ -253,6 +260,93 @@ pub(super) fn cases(
                 10_000,
             )?;
         }
+        return Ok(());
+    }
+    if mode == Mode::MultiCurrency {
+        let third = currency(9)?;
+        let transfer = |id: &AssetDefinitionId, from: usize, quantity: u32| -> InstructionBox {
+            Transfer::asset_quantity(
+                AssetId::new(id.clone(), accounts[from].clone()),
+                quantity,
+                accounts[1 - from].clone(),
+            )
+            .into()
+        };
+        let mint = |quantity: u32| -> InstructionBox {
+            Mint::asset_quantity(
+                quantity,
+                AssetId::new(business.clone(), accounts[0].clone()),
+            )
+            .into()
+        };
+        let mut publish =
+            |name: &str, signed: Vec<(usize, Vec<InstructionBox>)>, codes: &[u8]| -> Result<()> {
+                let out = root.join(name);
+                fs::create_dir_all(&out)?;
+                fs::copy(root.join("genesis-amx.bare"), out.join("genesis-amx.bare"))?;
+                capture_assets(
+                    chain,
+                    keys,
+                    business,
+                    fees,
+                    signed.iter().map(|(signer, batch)| (&keys[*signer], batch)),
+                    codes,
+                    &out,
+                    Round::Fresh,
+                    10_000,
+                )
+            };
+        publish(
+            "two-currency",
+            vec![
+                (0, vec![transfer(fees, 0, 75), transfer(business, 0, 100)]),
+                (1, vec![transfer(business, 1, 11), transfer(fees, 1, 9)]),
+            ],
+            &[1, 1],
+        )?;
+        publish(
+            "cross-currency-rollback",
+            vec![
+                (
+                    0,
+                    vec![transfer(fees, 0, 33), mint(5), transfer(business, 0, 4000)],
+                ),
+                (1, vec![transfer(fees, 1, 21), transfer(business, 1, 17)]),
+            ],
+            &[0, 1],
+        )?;
+        publish(
+            "three-currency",
+            vec![
+                (
+                    0,
+                    vec![
+                        transfer(business, 0, 3),
+                        transfer(&third, 0, 50),
+                        transfer(fees, 0, 31),
+                        mint(7),
+                    ],
+                ),
+                (1, vec![transfer(&third, 1, 12), transfer(business, 1, 4)]),
+            ],
+            &[1, 1],
+        )?;
+        publish(
+            "three-currency-rollback",
+            vec![
+                (
+                    0,
+                    vec![
+                        transfer(business, 0, 9),
+                        transfer(&third, 0, 18),
+                        transfer(fees, 0, 29),
+                        transfer(&third, 0, 2000),
+                    ],
+                ),
+                (1, vec![transfer(business, 1, 2), transfer(&third, 1, 13)]),
+            ],
+            &[0, 1],
+        )?;
         return Ok(());
     }
     if mode == Mode::RotateAssets {
