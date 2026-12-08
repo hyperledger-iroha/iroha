@@ -4061,13 +4061,16 @@ fn run_n3_real_process_experiment(experiment: N3SettlementExperimentV1) -> Resul
                 before_pid != after_pid,
                 "smoke restart target #{peer_index} lacks a healthy replacement process"
             );
-            bounded_peer_status_v1(&runtime, peer, peer_index, restart_deadline).wrap_err_with(
-                || {
-                    format!(
-                        "smoke restart target #{peer_index} lacks a healthy replacement process"
-                    )
-                },
-            )?;
+            bounded_peer_status_v1(
+                &runtime,
+                peer,
+                peer_index,
+                ExpectedChildV1::replacement(after_pid),
+                restart_deadline,
+            )
+            .wrap_err_with(|| {
+                format!("smoke restart target #{peer_index} lacks a healthy replacement process")
+            })?;
             ensure!(
                 wait_for_identical_receipt(&network, final_manifest.bundle_id)? == receipt,
                 "smoke restart target #{peer_index} changed the finalized receipt"

@@ -5518,13 +5518,15 @@ fn finality_deadline_from_now() -> Result<Instant> {
         .ok_or_else(|| eyre!("status deadline exceeds the monotonic clock range"))
 }
 
-/// The one bounded status rule, behind every status read that may wait. HTTP 503 with
+/// The bounded rule for controller readiness and the D15 health reads. HTTP 503 with
 /// exactly one typed `status_state_busy` or `status_deadline_elapsed` reason is retried
 /// until `deadline.at` (`controller_readiness_waits_out_v1`); every other status error fails
 /// at once and keeps its cause; an answer observed at or after the deadline fails; and
 /// `status` receives the deadline itself as its request cutoff
 /// (`controller_readiness_request_until`). An outer error from `status` (an identity check
-/// around the request) is returned at once and never retried. Retries write nothing.
+/// around the request) is returned at once and never retried. The harness writes nothing
+/// on a retry; each refused request can still add a validator log line and change captured
+/// telemetry.
 fn bounded_status_v1(
     peer_index: usize,
     deadline: StatusDeadlineV1,
@@ -5568,22 +5570,151 @@ fn bounded_status_v1(
 }
 
 /// One validator's health with the bounded status rule: every request goes to that
-/// validator's own status endpoint and is cut off at `deadline.at`.
+/// validator's own status endpoint and is cut off at `deadline.at`, and a successful answer
+/// is accepted only while the tracked child is still `expected` (`bounded_child_status_v1`).
 fn bounded_peer_status_v1(
     runtime: &tokio::runtime::Runtime,
     peer: &NetworkPeer,
     peer_index: usize,
+    expected: ExpectedChildV1<'_>,
     deadline: StatusDeadlineV1,
 ) -> Result<()> {
     let client = peer.client();
+    bounded_child_status_v1(
+        peer_index,
+        deadline,
+        expected,
+        &mut NetworkChildV1 { runtime, peer },
+        |cutoff| {
+            runtime
+                .block_on(controller_readiness_request_until(
+                    cutoff,
+                    client.client().status().get(),
+                ))
+                .map(|_| ())
+        },
+    )
+}
+
+/// The process a successful health answer is attributed to. A peer URL can be answered by
+/// whichever process holds it, so the answer counts only while the validator's tracked child
+/// is still this one.
+struct ExpectedChildV1<'a> {
+    /// The tracked child's PID, read before the wait (a replacement's PID was already
+    /// compared with its predecessor's).
+    pid: u32,
+    /// An inventory row's launcher-bound image digest, already compared before the wait, and
+    /// the inventory's image digest function (`ExecutableInventory::sha256`).
+    launcher_image: Option<(&'a str, &'a mut dyn FnMut(&Path) -> Result<String>)>,
+}
+
+impl<'a> ExpectedChildV1<'a> {
+    /// A replacement process after a restart: same PID and a live executable.
+    fn replacement(pid: u32) -> Self {
+        Self {
+            pid,
+            launcher_image: None,
+        }
+    }
+
+    /// An inventory row: same PID, and the live image still equals the launcher-bound digest
+    /// the row records.
+    fn inventory_row(
+        pid: u32,
+        launcher_sha256: &'a str,
+        image_sha256: &'a mut dyn FnMut(&Path) -> Result<String>,
+    ) -> Self {
+        Self {
+            pid,
+            launcher_image: Some((launcher_sha256, image_sha256)),
+        }
+    }
+}
+
+/// The live state of one validator's tracked child.
+trait TrackedChildV1 {
+    /// The network still tracks the child as running.
+    fn running(&mut self) -> bool;
+    /// The tracked child's PID, cleared when its run ends.
+    fn process_id(&mut self) -> Option<u32>;
+    /// The live executable of `pid`; an error when no such process exists.
+    fn executable(&mut self, pid: u32) -> Result<PathBuf>;
+}
+
+/// The tracked child of a test-network validator.
+struct NetworkChildV1<'a> {
+    runtime: &'a tokio::runtime::Runtime,
+    peer: &'a NetworkPeer,
+}
+
+impl TrackedChildV1 for NetworkChildV1<'_> {
+    fn running(&mut self) -> bool {
+        self.peer.is_running()
+    }
+
+    fn process_id(&mut self) -> Option<u32> {
+        self.runtime.block_on(self.peer.process_id())
+    }
+
+    fn executable(&mut self, pid: u32) -> Result<PathBuf> {
+        executable_for_pid(pid)
+    }
+}
+
+/// The acceptance path of every peer health read: the bounded status rule, and after each
+/// successful answer, before it is accepted, the tracked child must still run as
+/// `expected` (`tracked_child_answered_v1`). A stopped, missing or changed child, or a
+/// changed image, is a terminal identity error: never retried and never reported as the
+/// deadline's expiry.
+fn bounded_child_status_v1(
+    peer_index: usize,
+    deadline: StatusDeadlineV1,
+    mut expected: ExpectedChildV1<'_>,
+    child: &mut impl TrackedChildV1,
+    mut request: impl FnMut(Instant) -> std::result::Result<(), iroha::Error>,
+) -> Result<()> {
     bounded_status_v1(peer_index, deadline, |cutoff| {
-        Ok(runtime
-            .block_on(controller_readiness_request_until(
-                cutoff,
-                client.client().status().get(),
-            ))
-            .map(|_| ()))
+        let status = request(cutoff);
+        if status.is_ok() {
+            tracked_child_answered_v1(peer_index, &mut expected, child)?;
+        }
+        Ok(status)
     })
+}
+
+/// The tracked child is still running with the expected PID and a live executable, and an
+/// inventory row's live image still equals its launcher-bound digest. The PID is read again
+/// after the executable check, as in `smoke_inventory_identity_v1`.
+fn tracked_child_answered_v1(
+    peer_index: usize,
+    expected: &mut ExpectedChildV1<'_>,
+    child: &mut impl TrackedChildV1,
+) -> Result<()> {
+    let pid = expected.pid;
+    ensure!(
+        child.running(),
+        "peer {peer_index} answered status, but its tracked child PID {pid} is no longer running"
+    );
+    let live = child.process_id();
+    ensure!(
+        live == Some(pid),
+        "peer {peer_index} answered status, but its tracked child PID {pid} changed or disappeared (now {live:?})"
+    );
+    let executable = child.executable(pid).wrap_err_with(|| {
+        format!("peer {peer_index} answered status, but PID {pid} has no live executable")
+    })?;
+    if let Some((launcher_sha256, image_sha256)) = expected.launcher_image.as_mut() {
+        ensure!(
+            image_sha256(&executable)? == *launcher_sha256,
+            "peer {peer_index} answered status, but PID {pid} runs an executable other than the launcher-bound image"
+        );
+    }
+    let live = child.process_id();
+    ensure!(
+        live == Some(pid),
+        "peer {peer_index} tracked child PID {pid} changed during executable verification (now {live:?})"
+    );
+    Ok(())
 }
 
 /// One startup status request, cut off at the absolute `cutoff`. A request that would start
@@ -6759,6 +6890,11 @@ fn collect_process_inventory(
         lowercase_digest(&validator_sha, &[64]),
         "validator executable digest is malformed"
     );
+    // After each successful health answer the row's live image is compared with the
+    // launcher-bound digest again; a shared image is hashed once per inventory while its file
+    // stays unchanged.
+    let mut live_images = ExecutableInventory::default();
+    let mut live_image_sha256 = |path: &Path| live_images.sha256(path);
     let coordinator_pid = coordinator.pid;
     let mut rows = vec![RealProcessInventoryRowV1 {
         role: "coordinator".to_owned(),
@@ -6782,11 +6918,18 @@ fn collect_process_inventory(
         );
         let lane = index / VALIDATORS_PER_LANE;
         // The PID and image above are read once and the row records them. Only the health
-        // request repeats, under the bounded status rule; any other error fails at once.
+        // request repeats, under the bounded status rule; any other error fails at once. A
+        // successful answer counts only while this child still runs with that PID and image.
         let health_observed = peer.is_running();
         if health_observed {
-            bounded_peer_status_v1(runtime, peer, index, health_deadline)
-                .wrap_err("process inventory is incomplete or unhealthy")?;
+            bounded_peer_status_v1(
+                runtime,
+                peer,
+                index,
+                ExpectedChildV1::inventory_row(pid, &validator_sha, &mut live_image_sha256),
+                health_deadline,
+            )
+            .wrap_err("process inventory is incomplete or unhealthy")?;
         }
         rows.push(RealProcessInventoryRowV1 {
             role: if lane == 0 {
@@ -11439,8 +11582,14 @@ fn restart_quorum_progress_peer(
         after_pid != stopped.before_pid,
         "quorum-progress restart did not produce a healthy new process"
     );
-    bounded_peer_status_v1(runtime, &stopped.peer, stopped.peer_index, restart_deadline)
-        .wrap_err("quorum-progress restart did not produce a healthy new process")?;
+    bounded_peer_status_v1(
+        runtime,
+        &stopped.peer,
+        stopped.peer_index,
+        ExpectedChildV1::replacement(after_pid),
+        restart_deadline,
+    )
+    .wrap_err("quorum-progress restart did not produce a healthy new process")?;
     let acknowledgement = FaultRestartAckV1 {
         format_version: 1,
         revision: stopped.revision,
@@ -11507,8 +11656,14 @@ fn restart_peer_with_evidence(
         after_pid != before_pid,
         "validator restart did not produce a healthy new process"
     );
-    bounded_peer_status_v1(runtime, &peer, peer_index, restart_deadline)
-        .wrap_err("validator restart did not produce a healthy new process")?;
+    bounded_peer_status_v1(
+        runtime,
+        &peer,
+        peer_index,
+        ExpectedChildV1::replacement(after_pid),
+        restart_deadline,
+    )
+    .wrap_err("validator restart did not produce a healthy new process")?;
     let acknowledgement = FaultRestartAckV1 {
         format_version: 1,
         revision,
