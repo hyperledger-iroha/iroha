@@ -6066,7 +6066,8 @@ fn status_reads_after_startup_wait_with_the_readiness_rule_until_their_deadline(
                 &["target #{peer_index} changed ", "the finalized receipt\""].concat(),
             ),
             "before_pid != after_pid,",
-            "bounded_peer_status_v1(&runtime, peer, peer_index, restart_deadline)",
+            "bounded_peer_status_v1( &runtime, peer, peer_index, \
+             ExpectedChildV1::replacement(after_pid), restart_deadline, )",
         ),
         (
             "quorum-progress restart",
@@ -6076,7 +6077,8 @@ fn status_reads_after_startup_wait_with_the_readiness_rule_until_their_deadline(
                 &acknowledgement,
             ),
             "after_pid != stopped.before_pid,",
-            "bounded_peer_status_v1(runtime, &stopped.peer, stopped.peer_index, restart_deadline)",
+            "bounded_peer_status_v1( runtime, &stopped.peer, stopped.peer_index, \
+             ExpectedChildV1::replacement(after_pid), restart_deadline, )",
         ),
         (
             "global restart",
@@ -6086,7 +6088,8 @@ fn status_reads_after_startup_wait_with_the_readiness_rule_until_their_deadline(
                 &acknowledgement,
             ),
             "after_pid != before_pid,",
-            "bounded_peer_status_v1(runtime, &peer, peer_index, restart_deadline)",
+            "bounded_peer_status_v1( runtime, &peer, peer_index, \
+             ExpectedChildV1::replacement(after_pid), restart_deadline, )",
         ),
     ] {
         let Some(body) = body else {
@@ -6115,7 +6118,9 @@ fn status_reads_after_startup_wait_with_the_readiness_rule_until_their_deadline(
     }
 
     // The shared health read sends each request to the validator's own endpoint, cut off at
-    // the deadline, under the one bounded rule.
+    // the deadline, under the one bounded rule, and accepts a successful answer only while
+    // the validator's tracked child is still the expected one (CX1aa finding 1: a peer URL
+    // can be answered by a replacement process).
     match harness_source_region(
         harness,
         &["fn bounded_peer_", "status_v1("].concat(),
@@ -6123,7 +6128,9 @@ fn status_reads_after_startup_wait_with_the_readiness_rule_until_their_deadline(
     ) {
         Some(body) => {
             for step in [
-                "bounded_status_v1(peer_index, deadline, |cutoff|",
+                "expected: ExpectedChildV1<'_>,",
+                "bounded_child_status_v1( peer_index, deadline, expected, \
+                 &mut NetworkChildV1 { runtime, peer },",
                 "controller_readiness_request_until( cutoff, client.client().status().get(),",
             ] {
                 if !body.contains(step) {
@@ -6132,6 +6139,67 @@ fn status_reads_after_startup_wait_with_the_readiness_rule_until_their_deadline(
             }
         }
         None => missing.push("the bounded peer health read is missing".to_owned()),
+    }
+    // The acceptance path checks the tracked child after every successful answer, inside the
+    // bounded rule, so a changed child is an outer (terminal) error, never a retry or expiry.
+    match harness_source_region(
+        harness,
+        &["fn bounded_child_", "status_v1("].concat(),
+        "\n}\n",
+    ) {
+        Some(body) => {
+            let step = "bounded_status_v1(peer_index, deadline, |cutoff| { \
+                        let status = request(cutoff); if status.is_ok() { \
+                        tracked_child_answered_v1(peer_index, &mut expected, child)?; } \
+                        Ok(status) })";
+            if !body.contains(step) {
+                missing.push(format!("peer health acceptance lacks `{step}`"));
+            }
+        }
+        None => missing.push("the peer health acceptance path is missing".to_owned()),
+    }
+    match harness_source_region(
+        harness,
+        &["fn tracked_child_", "answered_v1("].concat(),
+        "\n}\n",
+    ) {
+        Some(body) => {
+            let mut at = 0;
+            for step in [
+                "ensure!( child.running(),",
+                "let live = child.process_id(); ensure!( live == Some(pid),",
+                "let executable = child.executable(pid)",
+                "if let Some((launcher_sha256, image_sha256)) = expected.launcher_image.as_mut() \
+                 { ensure!( image_sha256(&executable)? == *launcher_sha256,",
+                "let live = child.process_id(); ensure!( live == Some(pid),",
+            ] {
+                match body[at..].find(step) {
+                    Some(found) => at += found + step.len(),
+                    None => missing.push(format!(
+                        "tracked child check: `{step}` is missing or out of order"
+                    )),
+                }
+            }
+        }
+        None => missing.push("the tracked child check is missing".to_owned()),
+    }
+    match harness_source_region(
+        harness,
+        &["impl TrackedChildV1 for ", "NetworkChildV1<'_> {"].concat(),
+        "\n}\n",
+    ) {
+        Some(body) => {
+            for step in [
+                "self.peer.is_running()",
+                "self.runtime.block_on(self.peer.process_id())",
+                "executable_for_pid(pid)",
+            ] {
+                if !body.contains(step) {
+                    missing.push(format!("network tracked child lacks `{step}`"));
+                }
+            }
+        }
+        None => missing.push("the network tracked child is missing".to_owned()),
     }
 
     // Inventory health: the PID and image are read once; only the health request repeats.
@@ -6143,7 +6211,11 @@ fn status_reads_after_startup_wait_with_the_readiness_rule_until_their_deadline(
         Some(body) => {
             for step in [
                 "health_deadline: StatusDeadlineV1,",
-                "bounded_peer_status_v1(runtime, peer, index, health_deadline)",
+                "let mut live_images = ExecutableInventory::default();",
+                "let mut live_image_sha256 = |path: &Path| live_images.sha256(path);",
+                "bounded_peer_status_v1( runtime, peer, index, \
+                 ExpectedChildV1::inventory_row(pid, &validator_sha, &mut live_image_sha256), \
+                 health_deadline, )",
             ] {
                 if !body.contains(step) {
                     missing.push(format!("process inventory lacks `{step}`"));
