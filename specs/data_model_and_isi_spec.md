@@ -251,7 +251,7 @@ Type: `ExecuteTrigger { trigger: TriggerId, args: Json }`.
 
 ### Upgrade and Log
 - `Upgrade { executor }`: migrates the executor using provided `Executor` bytecode, updates executor and its data model, emits `ExecutorEvent::Upgraded`. Errors: wrapped as `InvalidParameterError::SmartContract` on migration failure. Code: `core/.../isi/world.rs`.
-- `Log { level, msg }`: emits a node log with the given level; no state changes. Code: `core/.../isi/world.rs`.
+- An ordinary `Log { level, msg }` emits a node log at the requested level and preserves ledger state. The reserved retail-fee assessment marker has a transaction-local effect. It must be a canonical TRACE marker matching the pending assessment in authenticated deferred multisig execution. Acceptance consumes the pending marker before emitting the log. A malformed marker, an unmatched assessment, or a second consumption fails the instruction. [Execution rule](../crates/iroha_core/src/retail_fee.rs) and [Lean model](../formal/lean/Iroha/Isi/Kernel.lean).
 
 ### Error Model
 Common envelope: `InstructionExecutionError` with variants for evaluation errors, query failures, conversions, entity not found, repetition, mintability, math, invalid parameter, and invariant violation. Enumerations and helpers are in `crates/iroha_data_model/src/isi/mod.rs` under `pub mod error`.
