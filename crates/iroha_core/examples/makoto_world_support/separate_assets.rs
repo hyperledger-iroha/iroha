@@ -264,6 +264,7 @@ pub(super) fn cases(
     }
     if mode == Mode::MultiCurrency {
         let third = currency(9)?;
+        fs::write(root.join("third-definition-id.bin"), third.aid_bytes())?;
         let transfer = |id: &AssetDefinitionId, from: usize, quantity: u32| -> InstructionBox {
             Transfer::asset_quantity(
                 AssetId::new(id.clone(), accounts[from].clone()),
@@ -279,24 +280,28 @@ pub(super) fn cases(
             )
             .into()
         };
-        let mut publish =
-            |name: &str, signed: Vec<(usize, Vec<InstructionBox>)>, codes: &[u8]| -> Result<()> {
-                let out = root.join(name);
-                fs::create_dir_all(&out)?;
-                fs::copy(root.join("genesis-amx.bare"), out.join("genesis-amx.bare"))?;
-                capture_assets(
-                    chain,
-                    keys,
-                    business,
-                    fees,
-                    signed.iter().map(|(signer, batch)| (&keys[*signer], batch)),
-                    codes,
-                    &out,
-                    Round::Fresh,
-                    10_000,
-                )
-            };
+        let publish = |chain: &mut CertifiedTestChain,
+                       name: &str,
+                       signed: Vec<(usize, Vec<InstructionBox>)>,
+                       codes: &[u8]|
+         -> Result<()> {
+            let out = root.join(name);
+            fs::create_dir_all(&out)?;
+            fs::copy(root.join("genesis-amx.bare"), out.join("genesis-amx.bare"))?;
+            capture_assets(
+                chain,
+                keys,
+                business,
+                fees,
+                signed.iter().map(|(signer, batch)| (&keys[*signer], batch)),
+                codes,
+                &out,
+                Round::Fresh,
+                10_000,
+            )
+        };
         publish(
+            chain,
             "two-currency",
             vec![
                 (0, vec![transfer(fees, 0, 75), transfer(business, 0, 100)]),
@@ -305,6 +310,7 @@ pub(super) fn cases(
             &[1, 1],
         )?;
         publish(
+            chain,
             "cross-currency-rollback",
             vec![
                 (
@@ -316,6 +322,7 @@ pub(super) fn cases(
             &[0, 1],
         )?;
         publish(
+            chain,
             "three-currency",
             vec![
                 (
@@ -332,6 +339,7 @@ pub(super) fn cases(
             &[1, 1],
         )?;
         publish(
+            chain,
             "three-currency-rollback",
             vec![
                 (
@@ -346,6 +354,38 @@ pub(super) fn cases(
                 (1, vec![transfer(business, 1, 2), transfer(&third, 1, 13)]),
             ],
             &[0, 1],
+        )?;
+        let payer = AssetId::new(fees.clone(), accounts[0].clone());
+        let available = chain
+            .state()
+            .world_view()
+            .assets()
+            .get(&payer)
+            .ok_or("missing fee holding")?
+            .0
+            .clone();
+        let drain: InstructionBox =
+            Transfer::asset_quantity(payer.clone(), available, accounts[1].clone()).into();
+        let burn = |id: &AssetDefinitionId, owner: usize, q: u32| -> InstructionBox {
+            Burn::asset_quantity(q, AssetId::new(id.clone(), accounts[owner].clone())).into()
+        };
+        publish(
+            chain,
+            "cross-currency-fee-rollback",
+            vec![
+                (0, vec![mint(2), transfer(&third, 0, 7), drain]),
+                (1, vec![transfer(business, 1, 3), burn(&third, 1, 2)]),
+            ],
+            &[130, 1],
+        )?;
+        publish(
+            chain,
+            "cross-currency-supply",
+            vec![
+                (0, vec![mint(6), burn(fees, 0, 7), burn(&third, 0, 8)]),
+                (1, vec![transfer(&third, 1, 2), transfer(business, 1, 5)]),
+            ],
+            &[1, 1],
         )?;
         return Ok(());
     }
