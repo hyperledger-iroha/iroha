@@ -1508,9 +1508,14 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
         crypto: A::Crypto::default(),
         settlement: A::Settlement::default(),
         streaming: A::Streaming {
-            key_material: StreamingKeyMaterial::new(checked_random_keypair(
-                "minimal root streaming key fixture",
-            ))
+            // The streaming identity is Ed25519 only (`StreamingKeyMaterial::new`): a parsed node
+            // configuration always carries an Ed25519 streaming key, so the fixture names the
+            // algorithm instead of taking the default signing algorithm.
+            key_material: StreamingKeyMaterial::new(
+                KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap_or_else(|err| {
+                    panic!("minimal root streaming key fixture: Ed25519 generation failed: {err}")
+                }),
+            )
             .expect("streaming key material"),
             session_store_dir: PathBuf::from(defaults::streaming::SESSION_STORE_DIR),
             feature_bits: defaults::streaming::FEATURE_BITS,
@@ -1660,6 +1665,14 @@ mod tests {
         assert_eq!(
             cfg.torii.sorafs_por.vrf_state_path,
             por_dir.join(iroha_config::parameters::defaults::sorafs::por::VRF_STATE_FILE)
+        );
+    }
+    #[test]
+    fn minimal_root_cfg_streaming_identity_is_ed25519_whatever_the_default() {
+        let cfg = super::mk_minimal_root_cfg();
+        assert_eq!(
+            cfg.streaming.key_material.identity().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
         );
     }
     #[test]
