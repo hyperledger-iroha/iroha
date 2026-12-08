@@ -16,6 +16,7 @@ pub(super) enum Mode {
     OrderedLedger,
     RotateAssets,
     MultiCurrency,
+    IdentityTransfers,
     TransferDelegation,
 }
 impl Mode {
@@ -31,6 +32,7 @@ impl Mode {
             Some("--ledger-permissions") => Some(Self::Permissions),
             Some("--ledger-delegation") => Some(Self::Delegation),
             Some("--ordered-ledger") => Some(Self::OrderedLedger),
+            Some("--identity-transfers") => Some(Self::IdentityTransfers),
             Some("--multi-currency") => Some(Self::MultiCurrency),
             Some("--rotate-assets") => Some(Self::RotateAssets),
             Some("--transfer-delegation") => Some(Self::TransferDelegation),
@@ -107,7 +109,10 @@ pub(super) fn genesis(
     use iroha_executor_data_model::permission::asset::{
         CanBurnAsset, CanBurnAssetWithDefinition, CanMintAssetToAccount, CanMintAssetWithDefinition,
     };
-    if matches!(mode, Mode::TransferDelegation | Mode::MultiCurrency) {
+    if matches!(
+        mode,
+        Mode::TransferDelegation | Mode::MultiCurrency | Mode::IdentityTransfers
+    ) {
         let fee = iroha_config::parameters::actual::Nexus::default()
             .fees
             .fee_asset_id;
@@ -155,6 +160,61 @@ pub(super) fn cases(
     let accounts = keys
         .each_ref()
         .map(|k| AccountId::new(k.public_key().clone()));
+    let publish = |chain: &mut CertifiedTestChain,
+                   name: &str,
+                   signed: Vec<(usize, Vec<InstructionBox>)>,
+                   codes: &[u8]|
+     -> Result<()> {
+        let out = root.join(name);
+        fs::create_dir_all(&out)?;
+        fs::copy(root.join("genesis-amx.bare"), out.join("genesis-amx.bare"))?;
+        capture_assets(
+            chain,
+            keys,
+            business,
+            fees,
+            signed.iter().map(|(signer, batch)| (&keys[*signer], batch)),
+            codes,
+            &out,
+            Round::Fresh,
+            10_000,
+        )
+    };
+    if mode == Mode::IdentityTransfers {
+        let send = |id: &AssetDefinitionId, from: usize, to: usize, q: u32| -> InstructionBox {
+            Transfer::asset_quantity(
+                AssetId::new(id.clone(), accounts[from].clone()),
+                q,
+                accounts[to].clone(),
+            )
+            .into()
+        };
+        publish(
+            chain,
+            "self-partial",
+            vec![(0, vec![send(business, 0, 0, 99), send(business, 0, 1, 50)])],
+            &[1],
+        )?;
+        publish(
+            chain,
+            "self-exact",
+            vec![
+                (0, vec![send(business, 0, 0, 950)]),
+                (1, vec![send(business, 1, 1, 50)]),
+            ],
+            &[1, 1],
+        )?;
+        publish(
+            chain,
+            "self-overdraw",
+            vec![
+                (0, vec![send(business, 0, 1, 1), send(business, 0, 0, 950)]),
+                (1, vec![send(fees, 1, 1, 90), send(business, 1, 0, 50)]),
+            ],
+            &[0, 1],
+        )?;
+        return Ok(());
+    }
     if mode == Mode::TransferDelegation {
         use iroha_executor_data_model::permission::asset::{
             CanTransferAsset, CanTransferAssetWithDefinition,
@@ -279,26 +339,6 @@ pub(super) fn cases(
                 AssetId::new(business.clone(), accounts[0].clone()),
             )
             .into()
-        };
-        let publish = |chain: &mut CertifiedTestChain,
-                       name: &str,
-                       signed: Vec<(usize, Vec<InstructionBox>)>,
-                       codes: &[u8]|
-         -> Result<()> {
-            let out = root.join(name);
-            fs::create_dir_all(&out)?;
-            fs::copy(root.join("genesis-amx.bare"), out.join("genesis-amx.bare"))?;
-            capture_assets(
-                chain,
-                keys,
-                business,
-                fees,
-                signed.iter().map(|(signer, batch)| (&keys[*signer], batch)),
-                codes,
-                &out,
-                Round::Fresh,
-                10_000,
-            )
         };
         publish(
             chain,
