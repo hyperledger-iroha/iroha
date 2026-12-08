@@ -77,16 +77,11 @@ exercise the full Initial executor with the issuer capability alone.
 
 **Helper evidence** on 2026-12-02 from `isi_findings::first_direct_permission_insertion_reports_pre_existing_membership` in the shared checkout at `46bf38daa8`. The helper reported prior membership on an absent row. The boxed grant succeeded once, refused a duplicate and left one token. The grant handler discards the Boolean, so these instruction results cannot expose the helper defect. [Grant handler](../../../crates/iroha_core/src/smartcontracts/isi/account.rs#L940)
 
-The return contract on `WorldTransaction::add_account_permission` says that the Boolean
-records whether the account already had the token. With no permission row for an account,
-adding its first token returns `true`. With an existing empty row, adding the same token
-returns `false`. Both calls store the same singleton set. See
-`crates/iroha_core/src/state.rs:26934` through line 26948 and the theorem
-`Permissions.first_grant_return_counterexample` in `Iroha/Isi/Registry/PermissionTables.lean`.
+**Corrected on 2026-12-09.** The first grant now reports an absent prior membership. Revoking the final direct grant removes the empty row, restoring the original permission commitment. A storage-level regression exercises a first grant, a duplicate, partial revocation, last revocation and a missing revocation. Certified signed transactions separately check the instruction outcomes and charged fees. [Storage regression](../../../crates/iroha_core/tests/isi_findings.rs)
 
-Return `false` when creating the first row. Test the absent row, existing empty row, and
-existing row containing the requested token. The direct grant handler discards this flag,
-so this discrepancy concerns the helper’s API contract.
+The Lean model proves that the return bit equals membership before insertion for every
+prior set, and that revoking the only token leaves no direct row. The state transition
+uses the resulting membership to determine physical presence. [Permission table model](../Iroha/Isi/Registry/PermissionTables.lean)
 
 ## Domain retirement retains asset-definition aliases
 

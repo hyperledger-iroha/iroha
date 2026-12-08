@@ -237,6 +237,13 @@ it or any content bundle published after genesis remains. A root that has not
 activated it treats the name as the frozen baseline treats any unknown
 permission.
 
+The direct permission table is sparse. An account with no direct grants has no
+`world.account_permissions` row. A first grant creates its row. Revoking its last
+grant deletes the row, so a grant followed by its revocation restores the original
+permission commitment. Fees, events and transaction history retain their own
+commitments. The storage operations report whether the account held the exact
+permission before the operation.
+
 - Grant Permission to Account: adds `Permission` unless already inherent. Events: `AccountEvent::PermissionAdded`. Errors: `Repetition(Grant, Permission)` if duplicate. Code: `core/.../isi/account.rs`.
 - Revoke Permission from Account: removes if present. Events: `AccountEvent::PermissionRemoved`. Errors: `FindError::Permission` if absent. Code: `core/.../isi/account.rs`.
 - Grant Role to Account: inserts `(account, role)` mapping if absent. Events: `AccountEvent::RoleGranted`. Errors: `Repetition(Grant, RoleId)`. Code: `core/.../isi/account.rs`.

@@ -26968,28 +26968,28 @@ impl WorldTransaction<'_, '_> {
     ///
     /// Return a Boolean value indicating whether or not the  [`Account`] already had this permission.
     pub fn add_account_permission(&mut self, account: &AccountId, token: Permission) -> bool {
-        // `match` here instead of `map_or_else` to avoid cloning token into each closure
         match self.account_permissions.get_mut(account) {
+            Some(permissions) => !permissions.insert(token),
             None => {
                 self.account_permissions
                     .insert(account.clone(), BTreeSet::from([token]));
-                true
-            }
-            Some(permissions) => {
-                if permissions.contains(&token) {
-                    return true;
-                }
-                permissions.insert(token);
                 false
             }
         }
     }
-    /// Remove a [`permission`](Permission) from the [`Account`] if the account has this permission.
-    /// Return a Boolean value indicating whether the [`Account`] had this permission.
+    /// Remove a direct permission and its storage row when the set becomes empty.
+    /// Returns whether the account held the permission before this call.
     pub fn remove_account_permission(&mut self, account: &AccountId, token: &Permission) -> bool {
-        self.account_permissions
-            .get_mut(account)
-            .is_some_and(|permissions| permissions.remove(token))
+        let Some(permissions) = self.account_permissions.get_mut(account) else {
+            return false;
+        };
+        if !permissions.remove(token) {
+            return false;
+        }
+        if permissions.is_empty() {
+            self.account_permissions.remove(account.clone());
+        }
+        true
     }
     /// Remove all [`Role`]s from the [`Account`]
     pub fn remove_account_roles(&mut self, account: &AccountId) {

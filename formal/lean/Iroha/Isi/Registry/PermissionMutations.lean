@@ -97,7 +97,8 @@ def Cmd.after (c : Cmd) (w : World State) : World State :=
   match c with
   | .direct give a p =>
     if give && (w.authz.direct a).contains p then w else
-    update (setDirect w.authz a p give) (w.fam.directChanged a give)
+    let z := setDirect w.authz a p give
+    update z (w.fam.directChanged a (z.direct a))
   | .membership give a r =>
     update (setMember w.authz a r give) (w.fam.dirty (· == a))
   | .content give r p =>

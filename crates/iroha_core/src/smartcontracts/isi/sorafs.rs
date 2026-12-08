@@ -20,7 +20,7 @@ use iroha_data_model::{
         MUSUBI_MIN_HEALTHY_REPLICAS_V1, MusubiArchiveLocationKeyV1, MusubiProviderLocationKeyV1,
         MusubiReplicationOrderArchiveBindingV1, MusubiReplicationOrderLocationReferenceV1,
     },
-    permission::{Permission, Permissions},
+    permission::Permission,
     query::{
         error::{FindError, QueryExecutionFail},
         sorafs::prelude::{
@@ -1728,16 +1728,9 @@ fn grant_repair_worker_permission(
     provider_id: ProviderId,
 ) {
     let permission = Permission::from(CanOperateSorafsRepair { provider_id });
-    if let Some(perms) = state_transaction.world.account_permissions.get_mut(owner) {
-        perms.insert(permission);
-    } else {
-        let mut perms = Permissions::new();
-        perms.insert(permission);
-        state_transaction
-            .world
-            .account_permissions
-            .insert(owner.clone(), perms);
-    }
+    state_transaction
+        .world
+        .add_account_permission(owner, permission);
 }
 fn revoke_repair_worker_permission(
     state_transaction: &mut StateTransaction<'_, '_>,
@@ -1745,9 +1738,9 @@ fn revoke_repair_worker_permission(
     provider_id: ProviderId,
 ) {
     let permission = Permission::from(CanOperateSorafsRepair { provider_id });
-    if let Some(perms) = state_transaction.world.account_permissions.get_mut(owner) {
-        perms.remove(&permission);
-    }
+    state_transaction
+        .world
+        .remove_account_permission(owner, &permission);
 }
 #[allow(clippy::too_many_lines)]
 fn verify_council_envelope(
