@@ -39,13 +39,13 @@ const CONTENT_RECEIPT_HEADER: &str = "sora-content-receipt";
 /// Content-Security-Policy applied to every served bundle payload.
 ///
 /// Bundle bytes and their MIME type are chosen by whoever published the bundle,
-/// and every bundle is served from the single Torii origin, so an `.html` entry
-/// (or a `mime_overrides` entry naming `text/html`) would otherwise run script
-/// with full access to that origin. `sandbox` without `allow-same-origin` keeps
-/// documents in a unique opaque origin while still letting their own scripts,
-/// forms and downloads work.
-const CONTENT_RESPONSE_CSP: &str =
-    "sandbox allow-scripts allow-forms allow-popups allow-downloads; frame-ancestors 'none'";
+/// and every bundle is served from the single Torii origin, so a payload a
+/// browser treats as a document would otherwise run script with full access to
+/// that origin. `sandbox` without `allow-same-origin` keeps the document in a
+/// unique opaque origin, and `default-src 'none'` stops it fetching anything
+/// back from the gateway.
+const CONTENT_SECURITY_POLICY_VALUE: HeaderValue =
+    HeaderValue::from_static("sandbox; default-src 'none'");
 
 impl IntoResponse for ContentError {
     fn into_response(self) -> Response {
@@ -191,6 +191,7 @@ pub async fn handle_get_content(
 
         bytes_served = content_length;
         let etag = entry.file_hash.encode_hex::<String>();
+        let representation = content_representation_headers(&bundle.manifest, &entry);
 
         let mut response = Response::builder()
             .status(status)
@@ -209,11 +210,7 @@ pub async fn handle_get_content(
             HeaderValue::from_str(&bundle.manifest.cache.cache_control_value())
                 .unwrap_or_else(|_| HeaderValue::from_static("public, max-age=300")),
         );
-        headers_mut.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_str(&mime_for_path(&bundle.manifest, &entry))
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
-        );
+        install_content_representation_headers(headers_mut, representation);
         headers_mut.insert(
             header::CONTENT_LENGTH,
             HeaderValue::from_str(&content_length.to_string())
@@ -230,7 +227,6 @@ pub async fn handle_get_content(
         if let Some(receipt_header) = receipt_header {
             headers_mut.insert(CONTENT_RECEIPT_HEADER, receipt_header);
         }
-        apply_payload_isolation_headers(headers_mut);
 
         info!(
             bundle = %bundle_id,
@@ -612,18 +608,6 @@ fn encode_receipt_header(
         .map_err(|_| ContentError::Internal("failed to encode content receipt header".to_string()))
 }
 
-/// Deny MIME sniffing and script-origin access for a served bundle payload.
-fn apply_payload_isolation_headers(headers: &mut HeaderMap) {
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(CONTENT_RESPONSE_CSP),
-    );
-}
-
 fn mime_for_path(
     manifest: &ContentBundleManifest,
     entry: &iroha_data_model::content::ContentFileEntry,
@@ -649,6 +633,86 @@ fn mime_for_path(
         "ico" => "image/x-icon".to_string(),
         "gif" => "image/gif".to_string(),
         _ => default,
+    }
+}
+
+/// Content-Type and disposition chosen for a served bundle payload.
+#[derive(Debug, Clone)]
+struct ContentRepresentationHeaders {
+    content_type: HeaderValue,
+    force_attachment: bool,
+}
+
+/// Pick the representation headers for `entry`.
+///
+/// The publisher controls both the bytes and, through `mime_overrides`, the
+/// MIME type, so only an allowlist of passive media types is served inline.
+/// Anything else - markup, scripts, styles, SVG, wasm, unknown types - is typed
+/// `application/octet-stream` and sent as an attachment so the browser never
+/// renders it as a document on the gateway origin.
+fn content_representation_headers(
+    manifest: &ContentBundleManifest,
+    entry: &iroha_data_model::content::ContentFileEntry,
+) -> ContentRepresentationHeaders {
+    let requested = mime_for_path(manifest, entry);
+    if let Some(content_type) = canonical_inline_content_type(&requested) {
+        return ContentRepresentationHeaders {
+            content_type,
+            force_attachment: false,
+        };
+    }
+
+    ContentRepresentationHeaders {
+        content_type: HeaderValue::from_static("application/octet-stream"),
+        force_attachment: true,
+    }
+}
+
+/// Map a requested MIME type onto its canonical inline form, if it is allowlisted.
+///
+/// Parameters on the published value are dropped: the canonical spelling is
+/// returned instead, so a publisher cannot smuggle anything past the allowlist
+/// in a `charset` or other parameter.
+fn canonical_inline_content_type(content_type: &str) -> Option<HeaderValue> {
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+        .to_ascii_lowercase();
+    let canonical = match media_type.as_str() {
+        "application/json" => "application/json",
+        "image/avif" => "image/avif",
+        "image/gif" => "image/gif",
+        "image/jpeg" => "image/jpeg",
+        "image/png" => "image/png",
+        "image/webp" => "image/webp",
+        "image/x-icon" => "image/x-icon",
+        "text/plain" => "text/plain; charset=utf-8",
+        _ => return None,
+    };
+    Some(HeaderValue::from_static(canonical))
+}
+
+/// Install the representation plus the sniffing/origin guards on a response.
+fn install_content_representation_headers(
+    headers: &mut HeaderMap,
+    representation: ContentRepresentationHeaders,
+) {
+    headers.insert(header::CONTENT_TYPE, representation.content_type);
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        CONTENT_SECURITY_POLICY_VALUE,
+    );
+    if representation.force_attachment {
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
     }
 }
 
@@ -856,28 +920,96 @@ mod tests {
         );
     }
 
-    #[test]
-    fn payload_isolation_headers_block_sniffing_and_origin_access() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/html; charset=utf-8"),
-        );
-        apply_payload_isolation_headers(&mut headers);
+    fn entry_for(path: &str) -> ContentFileEntry {
+        ContentFileEntry {
+            path: path.into(),
+            offset: 0,
+            length: 4,
+            file_hash: [7; 32],
+        }
+    }
 
+    #[test]
+    fn active_content_types_are_sent_as_attachments() {
+        let manifest = sample_manifest();
+        for path in ["index.html", "app.js", "site.css", "logo.svg", "mod.wasm"] {
+            let representation = content_representation_headers(&manifest, &entry_for(path));
+            assert!(representation.force_attachment, "{path}");
+            assert_eq!(
+                representation.content_type,
+                HeaderValue::from_static("application/octet-stream"),
+                "{path}"
+            );
+
+            let mut headers = HeaderMap::new();
+            install_content_representation_headers(&mut headers, representation);
+            assert_eq!(
+                headers.get(header::CONTENT_DISPOSITION),
+                Some(&HeaderValue::from_static("attachment")),
+                "{path}"
+            );
+            assert_eq!(
+                headers.get(header::X_CONTENT_TYPE_OPTIONS),
+                Some(&HeaderValue::from_static("nosniff")),
+                "{path}"
+            );
+            assert_eq!(
+                headers.get(header::CONTENT_SECURITY_POLICY),
+                Some(&CONTENT_SECURITY_POLICY_VALUE),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowlisted_passive_content_types_stay_inline() {
+        let manifest = sample_manifest();
+        let representation = content_representation_headers(&manifest, &entry_for("logo.png"));
+        assert!(!representation.force_attachment);
         assert_eq!(
-            headers
-                .get(header::X_CONTENT_TYPE_OPTIONS)
-                .and_then(|value| value.to_str().ok()),
-            Some("nosniff")
+            representation.content_type,
+            HeaderValue::from_static("image/png")
         );
-        let csp = headers
-            .get(header::CONTENT_SECURITY_POLICY)
-            .and_then(|value| value.to_str().ok())
-            .expect("content security policy header");
-        assert!(csp.starts_with("sandbox "), "{csp}");
-        assert!(!csp.contains("allow-same-origin"), "{csp}");
-        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+
+        let mut headers = HeaderMap::new();
+        install_content_representation_headers(&mut headers, representation);
+        assert_eq!(headers.get(header::CONTENT_DISPOSITION), None);
+        assert_eq!(
+            headers.get(header::X_CONTENT_TYPE_OPTIONS),
+            Some(&HeaderValue::from_static("nosniff"))
+        );
+        assert_eq!(
+            headers.get(header::CONTENT_SECURITY_POLICY),
+            Some(&CONTENT_SECURITY_POLICY_VALUE)
+        );
+    }
+
+    #[test]
+    fn publisher_mime_override_cannot_force_an_active_content_type() {
+        let mut manifest = sample_manifest();
+        manifest
+            .mime_overrides
+            .insert("logo.png".to_string(), "text/html".to_string());
+        let representation = content_representation_headers(&manifest, &entry_for("logo.png"));
+        assert!(representation.force_attachment);
+        assert_eq!(
+            representation.content_type,
+            HeaderValue::from_static("application/octet-stream")
+        );
+    }
+
+    #[test]
+    fn inline_allowlist_canonicalises_the_published_media_type() {
+        assert_eq!(
+            canonical_inline_content_type("  IMAGE/PNG ; quality=high "),
+            Some(HeaderValue::from_static("image/png"))
+        );
+        assert_eq!(
+            canonical_inline_content_type("text/plain"),
+            Some(HeaderValue::from_static("text/plain; charset=utf-8"))
+        );
+        assert_eq!(canonical_inline_content_type("text/html"), None);
+        assert_eq!(canonical_inline_content_type("image/svg+xml"), None);
     }
 
     #[test]
@@ -1067,5 +1199,174 @@ mod tests {
     fn content_bundle_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<ContentBundleRecord>();
+    }
+
+    /// Append one ustar entry (header plus NUL-padded payload) to `out`.
+    fn push_tar_entry(out: &mut Vec<u8>, path: &str, data: &[u8]) {
+        const HEADER_LEN: usize = 512;
+        let mut header = vec![0u8; HEADER_LEN];
+        assert!(path.len() < 100, "test tar paths stay in the name field");
+        header[..path.len()].copy_from_slice(path.as_bytes());
+        let size = format!("{:011o}\0", data.len());
+        header[124..124 + size.len()].copy_from_slice(size.as_bytes());
+        header[156] = b'0';
+        out.extend_from_slice(&header);
+        out.extend_from_slice(data);
+        out.resize(
+            out.len() + (HEADER_LEN - data.len() % HEADER_LEN) % HEADER_LEN,
+            0,
+        );
+    }
+
+    /// Build a tar archive holding `entries`, terminated by the usual zero blocks.
+    fn tar_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (path, data) in entries {
+            push_tar_entry(&mut out, path, data);
+        }
+        out.resize(out.len() + 1024, 0);
+        out
+    }
+
+    /// Publish `tarball` with the node default manifest and commit it.
+    fn publish_bundle(
+        state: &std::sync::Arc<iroha_core::state::State>,
+        authority: &AccountId,
+        tarball: Vec<u8>,
+    ) {
+        use iroha_core::{smartcontracts::Execute, state::StateReadOnly};
+
+        let height = u64::try_from(state.view().height())
+            .unwrap_or(0)
+            .saturating_add(1);
+        let header = iroha_data_model::block::BlockHeader::new(
+            std::num::NonZeroU64::new(height).expect("height > 0"),
+            None,
+            None,
+            None,
+            0,
+            0,
+        );
+        let mut block = state.block(header);
+        let mut stx = block.transaction();
+        iroha_data_model::isi::content::PublishContentBundle {
+            bundle_id: Hash::new(&tarball),
+            tarball,
+            expires_at_height: None,
+            manifest: None,
+        }
+        .execute(authority, &mut stx)
+        .expect("publish content bundle");
+        stx.apply();
+        block.commit().expect("commit content bundle");
+    }
+
+    /// Serve `path` from `bundle_id` through the public handler.
+    async fn serve(
+        app: &crate::SharedAppState,
+        bundle_id: Hash,
+        path: &str,
+    ) -> axum::response::Response {
+        let bundle_hex = hex::encode(<[u8; Hash::LENGTH]>::from(bundle_id));
+        let uri: Uri = format!("/v1/content/{bundle_hex}/{path}")
+            .parse()
+            .expect("uri");
+        handle_get_content(
+            axum::extract::State(app.clone()),
+            axum::extract::Path((bundle_hex, path.to_string())),
+            ConnectInfo("127.0.0.1:4000".parse().expect("remote addr")),
+            HeaderMap::new(),
+            Method::GET,
+            uri,
+        )
+        .await
+        .expect("served content")
+    }
+
+    #[tokio::test]
+    async fn handler_sends_published_markup_as_an_isolated_attachment() {
+        let key_pair = KeyPair::random();
+        let authority = AccountId::new(key_pair.public_key().clone());
+        let app = crate::tests_runtime_handlers::mk_app_state_for_tests_with_world(
+            crate::test_utils::world_with_authority(&authority),
+        );
+
+        let markup = b"<script>alert(document.domain)</script>";
+        let png = b"\x89PNG\r\n\x1a\n";
+        let tarball = tar_archive(&[("xss.html", markup), ("logo.png", png)]);
+        let bundle_id = Hash::new(&tarball);
+        publish_bundle(&app.state, &authority, tarball);
+
+        let response = serve(&app, bundle_id, "xss.html").await;
+        let headers = response.headers();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("application/octet-stream"))
+        );
+        assert_eq!(
+            headers.get(header::CONTENT_DISPOSITION),
+            Some(&HeaderValue::from_static("attachment"))
+        );
+        assert_eq!(
+            headers.get(header::X_CONTENT_TYPE_OPTIONS),
+            Some(&HeaderValue::from_static("nosniff"))
+        );
+        assert_eq!(
+            headers.get(header::CONTENT_SECURITY_POLICY),
+            Some(&CONTENT_SECURITY_POLICY_VALUE)
+        );
+        assert_eq!(
+            headers.get(header::CONTENT_LENGTH),
+            Some(&HeaderValue::from_str(&markup.len().to_string()).expect("length header"))
+        );
+        assert_eq!(
+            headers.get(header::ACCEPT_RANGES),
+            Some(&HeaderValue::from_static("bytes"))
+        );
+        assert!(headers.get(header::ETAG).is_some());
+        assert!(headers.get(header::CACHE_CONTROL).is_some());
+        assert!(headers.get(CONTENT_RECEIPT_HEADER).is_some());
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(body.as_ref(), markup.as_slice());
+    }
+
+    #[tokio::test]
+    async fn handler_keeps_allowlisted_images_inline() {
+        let key_pair = KeyPair::random();
+        let authority = AccountId::new(key_pair.public_key().clone());
+        let app = crate::tests_runtime_handlers::mk_app_state_for_tests_with_world(
+            crate::test_utils::world_with_authority(&authority),
+        );
+
+        let png = b"\x89PNG\r\n\x1a\nnot-a-real-png";
+        let tarball = tar_archive(&[("logo.png", png)]);
+        let bundle_id = Hash::new(&tarball);
+        publish_bundle(&app.state, &authority, tarball);
+
+        let response = serve(&app, bundle_id, "logo.png").await;
+        let headers = response.headers();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE),
+            Some(&HeaderValue::from_static("image/png"))
+        );
+        assert_eq!(headers.get(header::CONTENT_DISPOSITION), None);
+        assert_eq!(
+            headers.get(header::X_CONTENT_TYPE_OPTIONS),
+            Some(&HeaderValue::from_static("nosniff"))
+        );
+        assert_eq!(
+            headers.get(header::CONTENT_SECURITY_POLICY),
+            Some(&CONTENT_SECURITY_POLICY_VALUE)
+        );
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(body.as_ref(), png.as_slice());
     }
 }
