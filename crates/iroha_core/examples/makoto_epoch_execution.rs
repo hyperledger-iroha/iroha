@@ -1,5 +1,6 @@
 //! Export an in-process NPoS epoch window with the original Core headers, certified
 //! results and physical World roots. Use `--on-chain` for a continuous, elected history:
+//! `--signed-genesis` also installs the fixture clock account in signed H1.
 //! H8 installs its threshold key through the signed lifecycle instruction. The optional
 //! `--elected` component fixture instead installs a DKG between certified heights.
 mod makoto_world_support;
@@ -250,14 +251,14 @@ fn record(chain: &CertifiedTestChain, height: u64, out: &Path) -> Result<()> {
 
 /// Commit every block under its actual elected leader. Preserve the H9 opening separately
 /// so readers can independently check whether the key was installed in certified H8.
-fn elected(dest: &Path, on_chain: bool) -> Result<()> {
+fn elected(dest: &Path, on_chain: bool, signed_clock: bool) -> Result<()> {
     use iroha_core::sumeragi::{crypto::KeyPairSigner, test_chain::fixture_keys};
     use iroha_sumeragi::{
         crypto::{Signer, Verifier},
         message::{Proposal, ProposalMessage, WireMessage},
         types::{ControlWitness, Signature},
     };
-    let mut chain = CertifiedTestChain::npos_genesis_fixture();
+    let mut chain = CertifiedTestChain::npos_genesis_fixture(signed_clock);
     fs::write(
         dest.join("genesis.wire"),
         chain.genesis().canonical_wire()?.into_vec(),
@@ -411,8 +412,9 @@ fn main() -> Result<()> {
     let dest = Path::new(&destination);
     fs::create_dir_all(dest)?;
     match env::args().nth(2).as_deref() {
-        Some("--elected") => return elected(dest, false),
-        Some("--on-chain") => return elected(dest, true),
+        Some("--elected") => return elected(dest, false, false),
+        Some("--on-chain") => return elected(dest, true, false),
+        Some("--signed-genesis") => return elected(dest, true, true),
         _ => {}
     }
     let mut chain = CertifiedTestChain::npos_boundary_fixture();

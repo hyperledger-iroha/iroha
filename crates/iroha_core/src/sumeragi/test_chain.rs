@@ -984,8 +984,10 @@ impl CertifiedTestChain {
     /// Start from the ordinary NPoS component fixture's exact signed genesis. The caller
     /// may author each intervening proposal with its actual elected origin and Set A.
     #[must_use]
-    pub fn npos_genesis_fixture() -> Self {
-        Self::npos_boundary_fixture_with_currency(true, false, false)
+    pub fn npos_genesis_fixture(clock_bootstrap_in_genesis: bool) -> Self {
+        let mut config = Self::npos_boundary_config(true, false);
+        config.clock_bootstrap_in_genesis = clock_bootstrap_in_genesis;
+        Self::start(config).expect("actual signed NPoS genesis")
     }
 
     /// Build the real `NPoS` boundary fixture with an explicit genesis grant for AMX registration.
@@ -1061,6 +1063,18 @@ impl CertifiedTestChain {
         allow_amx_registration: bool,
         advance: bool,
     ) -> Self {
+        let config = Self::npos_boundary_config(include_currency, allow_amx_registration);
+        let mut chain = Self::start(config).expect("actual signed NPoS genesis");
+        if advance {
+            chain.advance_to_npos_pre_boundary_fixture();
+        }
+        chain
+    }
+
+    fn npos_boundary_config(
+        include_currency: bool,
+        allow_amx_registration: bool,
+    ) -> TestChainConfig {
         use iroha_data_model::{
             asset::{AssetBalancePolicy, AssetDefinition},
             isi::Register,
@@ -1105,11 +1119,7 @@ impl CertifiedTestChain {
             )),
             Parameter::Custom(policy.into_custom_parameter()),
         ]);
-        let mut chain = Self::start(config).expect("actual signed NPoS genesis");
-        if advance {
-            chain.advance_to_npos_pre_boundary_fixture();
-        }
-        chain
+        config
     }
 
     /// Advance this native `NPoS` component fixture to its next real pre-boundary pulse.
