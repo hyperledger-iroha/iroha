@@ -1700,7 +1700,14 @@ mod tests {
     }
     #[test]
     fn apply_queued_in_one_block_preserves_native_chain_and_indexes() {
-        let keypair = checked_random_keypair("queued transaction signer fixture");
+        // The certified fixture chain admits only Ed25519, Secp256k1 and BLS-normal
+        // (`crypto_fixture_policy`), so the signer names its algorithm instead of taking the
+        // default signing algorithm.
+        let keypair =
+            iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+                .unwrap_or_else(|err| {
+                    panic!("queued transaction signer fixture: Ed25519 generation failed: {err}")
+                });
         let authority = AccountId::new(keypair.public_key().clone());
         let world = World::with([], [Account::new(authority.clone()).build(&authority)], []);
         let chain_id: ChainId = "chain".parse().expect("chain id");
