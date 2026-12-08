@@ -187,6 +187,16 @@ fn main() -> Result<()> {
         iroha_core::query::store::LiveQueryStore::start_test(),
     );
     fs::write(output.join("default-world.nrt"), scan_applied(&initial)?)?;
+    let policy_vec = chain
+        .genesis()
+        .da_proof_policies()
+        .unwrap()
+        .policies()
+        .to_vec();
+    fs::write(
+        output.join("lane-policies.nrt"),
+        norito::encode_canonical(&policy_vec)?,
+    )?;
     let amx = {
         let state = chain.state();
         let staged = state.block(chain.genesis().header());
@@ -201,8 +211,6 @@ fn main() -> Result<()> {
         Hash::prehashed(signed_context.nexus_amx_context_hash)
     );
     fs::write(output.join("genesis-amx.bare"), &amx)?;
-    fs::create_dir_all(output.join("height-3"))?;
-    fs::write(output.join("height-3/genesis-amx.bare"), &amx)?;
     capture_height(
         &mut chain,
         &keys,
@@ -212,42 +220,69 @@ fn main() -> Result<()> {
         ]],
         &[1],
         output,
+        false,
     )?;
+    capture_successors(&mut chain, &keys, &id, output, false)
+}
+
+fn capture_successors(
+    chain: &mut CertifiedTestChain,
+    keys: &[KeyPair; 2],
+    id: &AssetDefinitionId,
+    output: &Path,
+    opening_round: bool,
+) -> Result<()> {
+    let accounts = keys
+        .each_ref()
+        .map(|k| AccountId::new(k.public_key().clone()));
+    let payer = AssetId::new(id.clone(), accounts[0].clone());
+    let directory = |h| -> Result<_> {
+        let path = output.join(if opening_round {
+            format!("fresh-height-{h}")
+        } else {
+            format!("height-{h}")
+        });
+        fs::create_dir_all(&path)?;
+        fs::copy(
+            output.join("genesis-amx.bare"),
+            path.join("genesis-amx.bare"),
+        )?;
+        Ok(path)
+    };
     capture_height(
-        &mut chain,
-        &keys,
-        &id,
+        chain,
+        keys,
+        id,
         &[
-            vec![Transfer::asset_quantity(assets[0].clone(), 11u32, accounts[1].clone()).into()],
-            vec![Burn::asset_quantity(20_000u32, assets[0].clone()).into()],
+            vec![Transfer::asset_quantity(payer.clone(), 11u32, accounts[1].clone()).into()],
+            vec![Burn::asset_quantity(20_000u32, payer.clone()).into()],
         ],
         &[1, 130],
-        &output.join("height-3"),
+        &directory(3)?,
+        opening_round,
     )?;
-    let fourth = output.join("height-4");
-    fs::create_dir_all(&fourth)?;
-    fs::write(fourth.join("genesis-amx.bare"), &amx)?;
-    // The transfer itself fits the payer's balance. Its retained charge does not
-    // fit the business overlay, so stock settlement must roll that overlay back.
+    // Business execution fits. The fee fails on that overlay, and stock
+    // settlement restores the holdings before retaining the separately charged fee.
     let available = {
         let view = chain.state().world_view();
         view.assets()
-            .get(&assets[0])
+            .get(&payer)
             .ok_or("missing funded payer")?
             .0
             .clone()
     };
     let transfer = available.checked_sub(&Quantity::one())?;
     capture_height(
-        &mut chain,
-        &keys,
-        &id,
+        chain,
+        keys,
+        id,
         &[
-            vec![Transfer::asset_quantity(assets[0].clone(), transfer, accounts[1].clone()).into()],
+            vec![Transfer::asset_quantity(payer, transfer, accounts[1].clone()).into()],
             vec![Log::new(iroha_data_model::Level::INFO, "settled".into()).into()],
         ],
         &[130, 1],
-        &fourth,
+        &directory(4)?,
+        opening_round,
     )
 }
 
@@ -365,12 +400,13 @@ fn witness_exclusions(output: &Path, closing: &WorldStateSnapshotV1) -> Result<(
     Ok(())
 }
 
-/// At the first ordinary height the signed round carries neither a timeout nor a parent QC.
+/// Author the opening view with its topology-derived leader and exact available body.
+/// Successors attach the CommitQC from the genuinely published parent.
 fn fresh_proposal(
     chain: &CertifiedTestChain,
     body: &iroha_sumeragi::availability::AvailableBody,
     out: &Path,
-) -> Result<iroha_sumeragi::availability::AvailableBody> {
+) -> Result<(iroha_sumeragi::availability::AvailableBody, Signers)> {
     use iroha_core::sumeragi::{
         crypto::{BlsCrypto, KeyPairSigner},
         test_chain::fixture_keys,
@@ -383,24 +419,36 @@ fn fresh_proposal(
     };
 
     let view = chain.state().world_view();
-    let slot = view.consensus_schedule().ready(2)?;
+    let height = chain.height() + 1;
+    let slot = view.consensus_schedule().ready(height)?;
     let config = slot.height_config()?;
     let crypto = BlsCrypto::new();
     for row in &slot.epoch.committee {
         crypto.admit(row.validator.public_key(), &row.proof_of_possession)?;
     }
     let instance = chain.instance();
+    let mut history = Vec::new();
+    for h in 2..height {
+        let parent = chain.committed(h);
+        let certificate = parent
+            .block()
+            .commit_certificate()
+            .ok_or("missing prior Core header")?;
+        history.push(norito::decode_canonical(certificate.consensus_header())?);
+    }
     let topology = Topology::compute(
         &crypto,
         &instance,
         &config.epoch,
         &config.committee,
-        2,
+        height,
         1,
         view.parameters().sumeragi().demotion_window.get(),
-        &[],
+        &history,
     );
-    let leader = topology.leader(0);
+    let round = topology.round(0);
+    let leader = round.leader();
+    let set_a: [u32; 3] = round.set_a().try_into()?;
     let mut header = body.header().clone();
     let same_header = header.proposer == leader;
     // The certified worker fixture accepts an original explicit availability proposer.
@@ -419,11 +467,22 @@ fn fresh_proposal(
     let signer = KeyPairSigner::new(&owner)?;
     let mut proposal = Proposal {
         instance,
-        height: 2,
+        height,
         view: 0,
         header: authorized.header().clone(),
         justify: None,
-        parent_qc: None,
+        parent_qc: if height == 2 {
+            None
+        } else {
+            let parent = chain.committed(height - 1);
+            Some(norito::decode_canonical(
+                parent
+                    .block()
+                    .commit_certificate()
+                    .ok_or("missing parent Cut")?
+                    .commit_qc(),
+            )?)
+        },
         sig: Signature([0; 96]),
     };
     proposal.sig = signer
@@ -502,9 +561,9 @@ fn fresh_proposal(
         }))
         .encode()?,
     )?;
-    let meta = norito::json!({"height":2u64,"view":0u64,"leader":leader,"same_certified_header":same_header});
+    let meta = norito::json!({"height":height,"view":0u64,"leader":leader,"same_certified_header":same_header,"set_a":(set_a.to_vec())});
     fs::write(out.join("manifest.json"), norito::json::to_string(&meta)?)?;
-    Ok(authorized)
+    Ok((authorized, Signers::Selected(set_a)))
 }
 fn capture_height(
     chain: &mut CertifiedTestChain,
@@ -513,6 +572,7 @@ fn capture_height(
     instructions: &[Vec<InstructionBox>],
     expected_codes: &[u8],
     output: &Path,
+    opening_round: bool,
 ) -> Result<()> {
     fs::create_dir_all(output)?;
     let state = chain.state().clone();
@@ -633,7 +693,7 @@ fn capture_height(
     }
     let proposal = chain.proposal(None, transactions);
     fs::write(output.join("block.nrt"), payload::encode(&proposal)?)?;
-    if height == 2 {
+    {
         for (name, features, reason) in [
             ("wrong-da-policy", false, "Some(DaProofPolicyMismatch)"),
             (
@@ -657,32 +717,48 @@ fn capture_height(
             match chain.begin_proposal(changed, Default::default()) {
                 Ok(_) => return Err(format!("stock worker accepted {name}").into()),
                 Err(e) => {
-                    assert!(e.ends_with(reason), "unexpected rejection for {name}: {e}");
+                    assert!(
+                        e.ends_with(reason)
+                            || (height > 2
+                                && e.ends_with("Ok(Some(Invalid)); native rejection: None")),
+                        "unexpected rejection for {name}: {e}"
+                    );
                     fs::write(output.join(format!("{name}.txt")), e)?;
                 }
             }
         }
     }
+    if height >= 3 {
+        application::parent_services(output, chain, &proposal)?;
+    }
     let fresh_result = if height == 2 {
         let (mut fresh_chain, _, _) = configured_chain(&accounts)?;
         assert_eq!(fresh_chain.network_id(), chain.network_id());
         let base = fresh_chain.author_proposal(proposal.clone(), Default::default());
-        let genuine = fresh_proposal(&fresh_chain, &base, &output.join("fresh-proposal"))?;
+        let (genuine, signers) =
+            fresh_proposal(&fresh_chain, &base, &output.join("fresh-proposal"))?;
         let mut pending = fresh_chain.begin_available_proposal(genuine)?;
         let result = pending.result();
         fs::write(output.join("fresh-proposal/result.bin"), result.0)?;
         // The initial topology votes with seats 1, 2, and 3. Capture the stock
         // Kura block after its real publisher commits that exact certificate.
-        let published = pending.publish(Signers::LastThree)?;
+        let published = pending.publish(signers)?;
         fs::write(
             output.join("fresh-proposal/certified.wire"),
             published.block().canonical_wire()?.into_vec(),
         )?;
+        drop(pending);
+        capture_successors(&mut fresh_chain, keys, id, output, true)?;
         Some(result)
     } else {
         None
     };
     let available = chain.author_proposal(proposal, Default::default());
+    let (available, signers) = if opening_round {
+        fresh_proposal(chain, &available, &output.join("fresh-proposal"))?
+    } else {
+        (available, Signers::Quorum)
+    };
     let original_header = norito::encode_canonical(available.header())?;
     let original_availability = norito::encode_canonical(available.availability())?;
     fs::write(output.join("core-header.nrt"), &original_header)?;
@@ -743,7 +819,7 @@ fn capture_height(
                 p.block.as_ref().canonical_wire().unwrap().into_vec(),
             )
         })?;
-    let committed = pending.publish(Signers::Quorum)?;
+    let committed = pending.publish(signers)?;
     let certificate = committed
         .block()
         .commit_certificate()

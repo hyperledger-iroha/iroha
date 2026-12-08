@@ -124,6 +124,8 @@ const STATE_VIEW_BUSY_HANG_GUARD: Duration = Duration::from_secs(120);
 pub enum Signers {
     /// A quorum: the first three validators in committee order.
     Quorum,
+    /// Exact topology-derived quorum for a round in the four-validator fixture.
+    Selected([u32; 3]),
     /// All four validators: an oversized certificate for negative verification tests.
     All,
     /// Three validators other than the first ones (another valid certificate of the same block).
@@ -133,9 +135,10 @@ pub enum Signers {
 }
 
 impl Signers {
-    fn indices(self) -> &'static [u32] {
+    fn indices(&self) -> &[u32] {
         match self {
             Self::Quorum => &[0, 1, 2],
+            Self::Selected(seats) => seats,
             Self::All => &[0, 1, 2, 3],
             Self::LastThree => &[1, 2, 3],
             Self::BelowQuorum => &[0, 1],

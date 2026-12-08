@@ -87,3 +87,88 @@ pub(super) fn controls(
         .sort_by_key(|e| (e.field_id.clone(), e.kind, e.key_hash));
     save_world(&out.join("unopened-definition"), &candidate)
 }
+
+pub(super) fn parent_services(
+    out: &Path,
+    chain: &mut iroha_core::sumeragi::test_chain::CertifiedTestChain,
+    proposal: &iroha_data_model::block::SignedBlock,
+) -> Result<()> {
+    use iroha_core::sumeragi::{payload, test_chain::Signers};
+    use iroha_data_model::consensus::NposParentServiceCommitQc;
+    use iroha_sumeragi::{message::Qc, types::Hash32};
+
+    let effects = proposal
+        .npos_consensus_effects()
+        .ok_or("missing parent service original")?;
+    let original: Qc = norito::decode_canonical(
+        effects
+            .parent_service_commit_qc
+            .as_deref()
+            .ok_or("missing parent QC")?,
+    )?;
+    let mut other = chain.commit_qc(
+        original.height,
+        original.block_hash,
+        original.result,
+        Signers::LastThree,
+    );
+    if other.signers == original.signers {
+        other = chain.commit_qc(
+            original.height,
+            original.block_hash,
+            original.result,
+            Signers::Quorum,
+        );
+    }
+    assert_ne!(other.signers, original.signers);
+    let wrong = chain.commit_qc(
+        original.height,
+        original.block_hash,
+        Hash32([0x83; 32]),
+        Signers::Quorum,
+    );
+    let foreign = chain.commit_qc(
+        original.height,
+        Hash32([0x61; 32]),
+        original.result,
+        Signers::Quorum,
+    );
+    let small = chain.commit_qc(
+        original.height,
+        original.block_hash,
+        original.result,
+        Signers::BelowQuorum,
+    );
+    for (name, cert, valid) in [
+        ("other-parent-quorum", Some(other), true),
+        ("wrong-parent-result", Some(wrong), false),
+        ("wrong-parent-block", Some(foreign), false),
+        ("small-parent-quorum", Some(small), false),
+        ("missing-parent-service", None, false),
+    ] {
+        let mut changed = proposal.clone();
+        let next = if let Some(qc) = cert {
+            let mut value = effects.clone();
+            value.parent_service_commit_qc = Some(NposParentServiceCommitQc::from_untrusted(
+                norito::encode_canonical(&qc)?,
+            ));
+            Some(value)
+        } else {
+            None
+        };
+        changed.set_npos_consensus_effects(next);
+        fs::write(out.join(format!("{name}.nrt")), payload::encode(&changed)?)?;
+        match chain.begin_proposal(changed, Default::default()) {
+            Ok(executed) if valid => fs::write(
+                out.join(format!("{name}.result")),
+                hex(&executed.result().0),
+            )?,
+            Err(reason) if !valid && reason.contains("Ok(Some(Invalid))") => {
+                fs::write(out.join(format!("{name}.txt")), reason)?;
+            }
+            Ok(_) => return Err(format!("stock accepted invalid {name}").into()),
+            Err(err) => return Err(format!("stock rejected {name}: {err}").into()),
+        }
+    }
+    Ok(())
+}
