@@ -12,13 +12,16 @@ use iroha_core::{
         test_chain::{CertifiedTestChain, Signers, TestChainConfig},
     },
 };
-use iroha_crypto::{Algorithm, KeyPair};
+use iroha_crypto::{Algorithm, Hash, HashOf, KeyPair};
 use iroha_data_model::{
     asset::AssetBalancePolicy,
     block::consensus::RootFeePolicy,
     parameter::Parameter,
     prelude::*,
-    sumeragi_finality::{WorldStateElementKindV1, WorldStateSnapshotV1},
+    sumeragi_finality::{
+        ConsensusSchedule, ScheduleOutcome, ScheduledSlot, WorldStateElementKindV1,
+        WorldStateSnapshotV1,
+    },
     transaction::{FeeChargeKind, FeeChargeLimit, FeePaymentIntent},
 };
 use makoto_world_support::{changes, hex, rows};
@@ -55,6 +58,67 @@ fn save_schedule(
     fs::write(
         path,
         norito::codec::encode_bare_with_layout(schedule, norito::core::WireLayout::Compact)?,
+    )?;
+    Ok(())
+}
+
+/// Pure lag-two transition with a valid committee inherited from this chain.
+/// Only the pure schedule corpus uses these intentionally different byte limits.
+fn parameter_lag(output: &Path, source: &[ScheduledSlot], outcome: &ScheduleOutcome) -> Result<()> {
+    fs::create_dir_all(output)?;
+    let mut slots = source.to_vec();
+    for (slot, reduction) in slots.iter_mut().zip([96, 64, 32]) {
+        let ScheduledSlot::Ready(ready) = slot else {
+            return Err("pure schedule requires ready slots".into());
+        };
+        ready.params.max_block_bytes = ready
+            .params
+            .max_block_bytes
+            .checked_sub(reduction)
+            .ok_or("block limit too small")?;
+    }
+    let parent = ConsensusSchedule::from_owned_entries(slots)?;
+    let mut original = outcome.clone();
+    original.next = parent
+        .get(outcome.height + 1)
+        .ok_or("retained slot absent")?
+        .clone();
+    let successor = parent.advanced(&original)?;
+    assert!(
+        parent.advanced(outcome).is_err(),
+        "the unchanged live outcome would replace the fixture's already scheduled parameters"
+    );
+    let limits: Vec<_> = successor
+        .entries()
+        .iter()
+        .map(|s| s.params().max_block_bytes)
+        .collect();
+    assert!(limits[0] != limits[1] && limits[1] != limits[2] && limits[0] != limits[2]);
+    fs::write(
+        output.join("opening.bare"),
+        norito::codec::encode_adaptive(&parent),
+    )?;
+    fs::write(
+        output.join("closing.bare"),
+        norito::codec::encode_adaptive(&successor),
+    )?;
+    fs::write(
+        output.join("outcome.nrt"),
+        norito::encode_canonical(&original)?,
+    )?;
+    fs::write(
+        output.join("rejected-outcome.nrt"),
+        norito::encode_canonical(outcome)?,
+    )?;
+    let metadata = norito::json!({
+        "height": (outcome.height),
+        "opening_hash": (hex(iroha_data_model::sumeragi_finality::world_state_value_hash_v1(&parent)?.as_ref())),
+        "closing_hash": (hex(iroha_data_model::sumeragi_finality::world_state_value_hash_v1(&successor)?.as_ref())),
+        "max_block_bytes": limits,
+    });
+    fs::write(
+        output.join("manifest.json"),
+        norito::json::to_string(&metadata)?,
     )?;
     Ok(())
 }
@@ -108,25 +172,67 @@ fn main() -> Result<()> {
         .into(),
     );
     let mut chain = CertifiedTestChain::start(cfg).map_err(|e| format!("{e:?}"))?;
+    capture_height(
+        &mut chain,
+        &keys,
+        &id,
+        &[vec![
+            Transfer::asset_quantity(assets[0].clone(), 30u32, accounts[1].clone()).into(),
+        ]],
+        &[1],
+        output,
+    )?;
+    capture_height(
+        &mut chain,
+        &keys,
+        &id,
+        &[
+            vec![Transfer::asset_quantity(assets[0].clone(), 11u32, accounts[1].clone()).into()],
+            vec![Burn::asset_quantity(20_000u32, assets[0].clone()).into()],
+        ],
+        &[1, 130],
+        &output.join("height-3"),
+    )
+}
+
+fn capture_height(
+    chain: &mut CertifiedTestChain,
+    keys: &[KeyPair; 2],
+    id: &AssetDefinitionId,
+    instructions: &[Vec<InstructionBox>],
+    expected_codes: &[u8],
+    output: &Path,
+) -> Result<()> {
+    fs::create_dir_all(output)?;
     let state = chain.state().clone();
+    let parent = chain.committed(chain.height());
+    let height = parent.height() + 1;
+    let accounts = keys
+        .each_ref()
+        .map(|key| AccountId::new(key.public_key().clone()));
+    let assets = accounts
+        .each_ref()
+        .map(|a| AssetId::new(id.clone(), a.clone()));
     let genesis = chain.genesis().canonical_wire()?.into_vec();
     fs::write(output.join("genesis.wire"), genesis)?;
+    fs::write(
+        output.join("parent.wire"),
+        parent.block().canonical_wire()?.into_vec(),
+    )?;
     let pre = scan_applied(&state)?;
     let opening = WorldStateSnapshotV1::decode_bounded_canonical(&pre)?;
     let before = opening.root()?;
     fs::write(output.join("opening.nrt"), pre)?;
     save_schedule(&state, &opening, &output.join("consensus-schedule.bare"))?;
     let view = state.world_view();
-    assert_eq!(
-        view.assets()
-            .get(&assets[0])
-            .ok_or("missing genesis holding")?
-            .0,
-        Quantity::from(10000u32)
-    );
+    let holdings: Vec<_> = assets
+        .iter()
+        .map(|a| view.assets().get(a).map(|v| v.0.to_string()))
+        .collect();
+    let original_slots = view.consensus_schedule().entries().to_vec();
     let params = view.parameters();
     let policy = RootFeePolicy::from_parameters(params)?.ok_or("missing governed fee policy")?;
-    assert_eq!(policy.fee_asset_id, id);
+    assert_eq!(&policy.fee_asset_id, id);
     fs::write(
         output.join("parameters.bare"),
         norito::codec::encode_adaptive(params),
@@ -145,34 +251,42 @@ fn main() -> Result<()> {
         norito::codec::encode_adaptive(&ks),
     )?;
     drop(view);
-    let parent = chain.committed(1);
-    let account_rows=keys.iter().zip(["10000","1000"]).map(|(key,balance)|norito::json!({"key":(hex(key.public_key().to_bytes().1)),"balance":balance})).collect::<Vec<_>>();
-    let json = norito::json!({"parent_height":1,"parent_hash":(hex(&parent.core_hash().0)),"parent_result":(hex(&parent.result().0)),"definition":(hex(&id.aid_bytes())),"max_scale":(def.spec().scale().unwrap_or(28)),"accounts":account_rows});
+    let account_rows: Vec<_> = keys.iter().zip(&holdings).map(|(key, balance)| {
+        norito::json!({"key": (hex(key.public_key().to_bytes().1)), "balance": (balance.clone())})
+    }).collect();
+    let json = norito::json!({
+        "parent_height": (parent.height()), "parent_hash": (hex(&parent.core_hash().0)),
+        "parent_result": (hex(&parent.result().0)), "definition": (hex(&id.aid_bytes())),
+        "max_scale": (def.spec().scale().unwrap_or(28)), "accounts": account_rows,
+    });
     fs::write(output.join("opening.json"), norito::json::to_string(&json)?)?;
-    fs::write(output.join("fee-holdings.json"), b"[\"10000\",\"1000\"]")?;
-    let mut tx = TransactionBuilder::new(
-        chain.network_id(),
-        accounts[0].clone(),
-        FeePaymentIntent::authority(
-            vec![FeeChargeLimit {
-                kind: FeeChargeKind::Nexus,
-                asset_definition_id: id.clone(),
-                max_amount: 10000u32.into(),
-            }],
-            None,
-        ),
-    )
-    .with_instructions([Transfer::asset_quantity(
-        assets[0].clone(),
-        30u32,
-        accounts[1].clone(),
-    )]);
-    let created = chain.genesis().header().creation_time() + Duration::from_millis(1);
-    tx.set_creation_time(created);
-    tx.set_ttl(Duration::from_secs(60));
-    let tx = tx.sign(keys[0].private_key());
-    tx.verify_signature()?;
-    let proposal = chain.proposal(None, vec![tx]);
+    fs::write(
+        output.join("fee-holdings.json"),
+        norito::json::to_string(&holdings)?,
+    )?;
+    let created = parent.block().header().creation_time() + Duration::from_millis(1);
+    let mut transactions = Vec::new();
+    for instructions in instructions {
+        let mut tx = TransactionBuilder::new(
+            chain.network_id(),
+            accounts[0].clone(),
+            FeePaymentIntent::authority(
+                vec![FeeChargeLimit {
+                    kind: FeeChargeKind::Nexus,
+                    asset_definition_id: id.clone(),
+                    max_amount: 10000u32.into(),
+                }],
+                None,
+            ),
+        )
+        .with_instructions(instructions.clone());
+        tx.set_creation_time(created);
+        tx.set_ttl(Duration::from_secs(60));
+        let signed = tx.sign(keys[0].private_key());
+        signed.verify_signature()?;
+        transactions.push(signed);
+    }
+    let proposal = chain.proposal(None, transactions);
     fs::write(output.join("block.nrt"), payload::encode(&proposal)?)?;
     let mut pending = chain.begin_proposal(proposal, Default::default())?;
     let (event_root, event_count, event_wire) = pending.inspect(|p| {
@@ -188,6 +302,11 @@ fn main() -> Result<()> {
     })?;
     let committed = pending.publish(Signers::Quorum)?;
     drop(pending);
+    if height == 3 {
+        let pure = output.join("schedule-parameter-lag");
+        parameter_lag(&pure, &original_slots, &committed.commitment().schedule)?;
+        fs::copy(output.join("parameters.bare"), pure.join("parameters.bare"))?;
+    }
     let x = &committed.commitment().execution;
     assert_eq!(x.parent_world_state_root, before);
     assert_eq!(
@@ -200,11 +319,39 @@ fn main() -> Result<()> {
             .map_or(0, |r| r.leaf_count().get()),
         event_count as u64
     );
-    let (_, result) = committed
-        .block()
-        .network_execution_output_at(0)
-        .ok_or("missing network output")?;
-    assert!(result.result().is_ok(), "{:?}", result.result());
+    let mut decisions = Vec::new();
+    let mut fees = Vec::new();
+    for index in 0..instructions.len() {
+        let (_, row) = committed
+            .block()
+            .network_execution_output_at(index.try_into()?)
+            .ok_or("missing network output")?;
+        let result = row.result();
+        let code = match result.as_ref() {
+            Ok(_) => 1,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
+                            reason,
+                        ),
+                    ),
+                ),
+            )) if &**reason == "insufficient fee custody balance" => 130,
+            other => {
+                return Err(
+                    format!("unexpected certified result at {height}/{index}: {other:?}").into(),
+                );
+            }
+        };
+        decisions.push(code);
+        fees.push(
+            result
+                .nexus_fee_receipt()
+                .map(|receipt| receipt.fee_amount.to_string()),
+        );
+    }
+    assert_eq!(decisions, expected_codes);
     let cut = state.with_native_resource_names_snapshot_v1(
         &committed,
         &accounts[0],
@@ -222,9 +369,23 @@ fn main() -> Result<()> {
     let applied_snapshot = WorldStateSnapshotV1::decode_bounded_canonical(&applied)?;
     fs::write(output.join("closing.nrt"), cut)?;
     fs::write(output.join("applied.nrt"), applied)?;
+    let original_events: Vec<iroha_data_model::events::EventBox> =
+        norito::decode_canonical(&event_wire)?;
+    let mut leaves = Vec::with_capacity(original_events.len());
+    for (index, event) in original_events.iter().enumerate() {
+        let bare = norito::codec::encode_adaptive(event);
+        let leaf = HashOf::new(event);
+        assert_eq!(Hash::from(leaf), Hash::new(&bare));
+        fs::write(output.join(format!("event-{index}.bare")), bare)?;
+        leaves.push(norito::json!({"hash": (hex(leaf.as_ref())), "event": (format!("{event:?}"))}));
+    }
+    fs::write(
+        output.join("event-leaves.json"),
+        norito::json::to_string(&leaves)?,
+    )?;
     fs::write(output.join("events.nrt"), event_wire)?;
     fs::write(
-        output.join("2.wire"),
+        output.join(format!("{height}.wire")),
         committed.block().canonical_wire()?.into_vec(),
     )?;
     let opening_rows = rows(&opening);
@@ -234,7 +395,7 @@ fn main() -> Result<()> {
     let publication_count = publication_changes.len();
     let meta = norito::json!({
         "case": "certified_transfer",
-        "height": 2,
+        "height": height,
         "parent_time_ms": (u64::try_from(parent.block().header().creation_time().as_millis())?),
         "block_time_ms": (u64::try_from(committed.block().header().creation_time().as_millis())?),
         "network_id": (hex(chain.network_id().as_bytes())),
@@ -245,7 +406,8 @@ fn main() -> Result<()> {
         "event_root": event_root,
         "event_count": event_count,
         "result": (hex(&committed.result().0)),
-        "decisions": (vec![1u8]),
+        "decisions": decisions,
+        "fees": fees,
         "execution_changes": (changes(&opening_rows, &closing_rows)),
         "publication_changes": publication_changes,
     });
@@ -254,7 +416,7 @@ fn main() -> Result<()> {
         norito::json::to_string(&meta)?,
     )?;
     println!(
-        "Verified certified transfer at height 2, {event_count} events and {publication_count} publication writes"
+        "Verified certified execution at height {height}, {event_count} events and {publication_count} publication writes"
     );
     Ok(())
 }
