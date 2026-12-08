@@ -24,6 +24,19 @@ individual files directly from Torii.
   `X-Iroha-Timestamp-Ms`, `X-Iroha-Nonce`) for the signed account; Torii also
   rejects stale timestamps and replayed nonces. Missing/expired bundles return
   404.
+- **Payload isolation**: bundle bytes and their MIME type come from the
+  publisher, and every bundle shares the single Torii origin with the node's
+  JSON API, so the gateway never lets a payload render as a document on that
+  origin. Only an allowlist of passive media types is served inline, each with
+  its canonical type: `application/json`, `image/avif`, `image/gif`,
+  `image/jpeg`, `image/png`, `image/webp`, `image/x-icon`, and
+  `text/plain; charset=utf-8`. Every other payload - markup, scripts, styles,
+  SVG, wasm, unknown types, and anything a `mime_overrides` entry names outside
+  the allowlist - is typed `application/octet-stream` and sent with
+  `Content-Disposition: attachment`. All responses carry
+  `X-Content-Type-Options: nosniff` and
+  `Content-Security-Policy: sandbox; default-src 'none'`. Bundles that need to
+  run script in an origin of their own must be served from a separate host.
 - **CLI**: `iroha content publish --bundle <path.tar>` (or `--root <dir>`) now
   auto-generates a manifest, emits optional `--manifest-out/--bundle-out`, and
   accepts `--auth`, `--cache-max-age-secs`, `--dataspace`, `--lane`, `--immutable`,
