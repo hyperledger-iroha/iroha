@@ -274,6 +274,25 @@ impl WitnessInspection<'_> {
     pub fn wire(&self) -> &iroha_data_model::block::consensus::ExecWitness {
         self.0.wire()
     }
+    /// Visit the original invocation census and complete quantity tapes retained by this Worker.
+    /// The test consumer cannot replace an entry or retain a borrow beyond the inspection.
+    pub fn fastpq_originals_for_testing(
+        &self,
+        entries: impl FnOnce(&[iroha_data_model::fastpq::FastpqSourceExecutionEntryV1]),
+        mut statement: impl FnMut(
+            &iroha_data_model::fastpq::FastpqOrdinarySourceStatementLeafV1,
+            &iroha_data_model::fastpq::FastpqExecutionEffectsV1,
+        ),
+    ) -> Result<(), String> {
+        self.0.verify_source_binding()?;
+        entries(self.0.source_entries());
+        for i in 0..self.0.leaves().len() {
+            let original = self.0.quantity_entry(i).map_err(|e| format!("{e:?}"))?;
+            statement(original.leaf(), original.effects());
+        }
+        Ok(())
+    }
+
     /// Reconstruct and alter an offered wire, retaining the funded original separately.
     /// This test injection never lends mutable original buffers or creates authority.
     pub fn offer_reconstructed_tamper(

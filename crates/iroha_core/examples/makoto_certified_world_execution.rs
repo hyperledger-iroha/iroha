@@ -261,6 +261,54 @@ fn witness_cases(path: &Path, wire: &[u8], transition: WorldStateTransition) -> 
     Ok(())
 }
 
+/// Independently rooted portable Worlds with a populated scope exclusion. These are
+/// negative projection controls and are never presented as certified chain history.
+fn witness_exclusions(output: &Path, closing: &WorldStateSnapshotV1) -> Result<()> {
+    use iroha_data_model::sumeragi_finality::{
+        WorldStateSnapshotEntryV1, world_state_value_hash_v1,
+    };
+    let excluded = output.join("witness-exclusions");
+    fs::create_dir_all(&excluded)?;
+    let head: iroha_model_base::state_path::StatePath = "retail_fee_head_tree_v1/Root".parse()?;
+    let key = world_state_value_hash_v1(&head)?;
+    for (name, field) in [
+        ("casting", "world.parliament_attempts"),
+        ("fee-head", "world.smart_contract_state"),
+        ("lane-state", "world.sumeragi_lanes"),
+    ] {
+        let mut world = closing.clone();
+        if field == "world.sumeragi_lanes" {
+            let mut lanes = iroha_data_model::sumeragi_lanes::SumeragiLaneState::default();
+            lanes.incarnations = 1;
+            world
+                .entries
+                .iter_mut()
+                .find(|r| r.field_id == field)
+                .unwrap()
+                .value_hash = world_state_value_hash_v1(&lanes)?;
+        } else {
+            world.entries.push(WorldStateSnapshotEntryV1 {
+                field_id: field.to_owned(),
+                kind: WorldStateElementKindV1::Table,
+                key_hash: Some(key),
+                value_hash: Hash::new(b"scope-exclusion"),
+            });
+            world
+                .entries
+                .sort_by_key(|entry| (entry.field_id.clone(), entry.kind, entry.key_hash));
+        }
+        fs::write(
+            excluded.join(format!("{name}.root")),
+            hex(world.root()?.as_ref()),
+        )?;
+        fs::write(
+            excluded.join(format!("{name}.nrt")),
+            norito::encode_canonical(&world)?,
+        )?;
+    }
+    Ok(())
+}
+
 fn capture_height(
     chain: &mut CertifiedTestChain,
     keys: &[KeyPair; 2],
@@ -291,6 +339,15 @@ fn capture_height(
     fs::write(output.join("opening.nrt"), pre)?;
     save_schedule(&state, &opening, &output.join("consensus-schedule.bare"))?;
     let view = state.world_view();
+    let lanes = view.sumeragi_lanes();
+    fs::write(
+        output.join("lane-state.bare"),
+        norito::codec::encode_adaptive(lanes),
+    )?;
+    fs::write(
+        output.join("lane-state.nrt"),
+        norito::encode_canonical(lanes)?,
+    )?;
     let holdings: Vec<_> = assets
         .iter()
         .map(|a| view.assets().get(a).map(|v| v.0.to_string()))
@@ -355,6 +412,44 @@ fn capture_height(
     let proposal = chain.proposal(None, transactions);
     fs::write(output.join("block.nrt"), payload::encode(&proposal)?)?;
     let mut pending = chain.begin_proposal(proposal, Default::default())?;
+    let dest = output.to_owned();
+    pending.inspect(move |p| {
+        p.witness.fastpq_originals_for_testing(
+            |entries| {
+                for (i, entry) in entries.iter().enumerate() {
+                    fs::write(
+                        dest.join(format!("fastpq-entry-{i}.nrt")),
+                        norito::encode_canonical(entry).unwrap(),
+                    )
+                    .unwrap();
+                }
+            },
+            |leaf, effects| {
+                let i = leaf.statement_index;
+                assert_eq!(
+                    iroha_data_model::fastpq::execution_effects_digest_v1(effects)
+                        .unwrap()
+                        .as_ref(),
+                    &leaf.effects_digest
+                );
+                fs::write(
+                    dest.join(format!("fastpq-statement-{i}.nrt")),
+                    norito::encode_canonical(leaf).unwrap(),
+                )
+                .unwrap();
+                fs::write(
+                    dest.join(format!("fastpq-effects-{i}.nrt")),
+                    norito::encode_canonical(effects).unwrap(),
+                )
+                .unwrap();
+                fs::write(
+                    dest.join(format!("fastpq-effects-{i}.txt")),
+                    format!("{effects:#?}"),
+                )
+                .unwrap();
+            },
+        )
+    })??;
     let (event_root, event_count, event_wire, witness_wire, executed_wire) =
         pending.inspect(|p| {
             let events = p.state.execution_events_for_testing();
@@ -504,6 +599,9 @@ fn capture_height(
     )?;
     let closing = WorldStateSnapshotV1::decode_bounded_canonical(&cut)?;
     assert_eq!(x.world_state_root, closing.root()?);
+    if height == 2 {
+        witness_exclusions(output, &closing)?;
+    }
     save_schedule(
         &state,
         &closing,
