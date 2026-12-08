@@ -906,8 +906,12 @@ pub mod telemetry {
 ///   surrogate pairs (two `\u` sequences representing one code point) which are
 ///   combined into a single character when valid.
 /// - Leading zeros in numbers are rejected to match JSON rules.
-/// - The `Value` parser behind `parse_value`/`from_str`/`from_slice` rejects
-///   arrays/objects nested more than 128 levels deep.
+/// - Array/object nesting is capped at [`json::MAX_VALUE_NESTING_DEPTH`] (128)
+///   levels. The one budget covers `Value` parsing (`parse_value`, `from_str`,
+///   `from_slice`, `from_reader`), typed decoding (`from_json`,
+///   `from_json_fast`, `Parser::parse_array`, `MapVisitor`, `SeqVisitor`) and
+///   values skipped with `Parser::skip_value`, so deeply nested untrusted
+///   input is rejected instead of overflowing the thread stack.
 /// - Number parsing is conservative and aims for correctness over breadth for
 ///   benchmarking scenarios.
 pub mod json {
@@ -2198,7 +2202,7 @@ pub mod json {
     /// Convenience: parse a JSON `Value` from `&str` using Norito's parser.
     pub fn parse_value(s: &str) -> Result<Value, Error> {
         let mut parser = super::json::Parser::new(s);
-        let value = parse_value_internal(&mut parser, 0)?;
+        let value = parse_value_internal(&mut parser)?;
         parser.skip_ws();
         if !parser.eof() {
             let (byte, line, col) = parser.pos_meta(parser.position());
@@ -2207,16 +2211,64 @@ pub mod json {
         Ok(value)
     }
 
-    /// Maximum array/object nesting accepted by the `Value` parser.
+    /// Maximum array/object nesting accepted by Norito's JSON parser.
     ///
     /// The parser recurses once per nested container, so the depth of
     /// untrusted input (e.g. Torii request bodies) must be bounded to keep it
-    /// from overflowing the thread stack.
-    const MAX_VALUE_NESTING_DEPTH: usize = 128;
+    /// from overflowing the thread stack. The bound is shared by every text
+    /// decode path: the `Value` parser, typed decoding through
+    /// [`JsonDeserialize`], and [`Parser::skip_value`].
+    pub const MAX_VALUE_NESTING_DEPTH: usize = 128;
     const VALUE_NESTING_DEPTH_MSG: &str = "JSON nesting depth limit exceeded";
 
-    /// Parse one value; `depth` is the number of arrays/objects enclosing it.
-    fn parse_value_internal(p: &mut super::json::Parser<'_>, depth: usize) -> Result<Value, Error> {
+    /// Reject a document whose array/object nesting exceeds
+    /// [`MAX_VALUE_NESTING_DEPTH`] anywhere.
+    ///
+    /// Typed decoding dispatches through `JsonDeserialize` implementations,
+    /// including derive-generated ones that consume `{`/`[` themselves, so the
+    /// bound is applied to the whole document before the typed parser runs.
+    /// The scan is purely structural: it ignores bracket bytes inside strings
+    /// and leaves every other syntax error to the parser that follows, so it
+    /// accepts exactly what the parser used to accept minus over-deep input.
+    fn ensure_nesting_within_limit(s: &str) -> Result<(), Error> {
+        let bytes = s.as_bytes();
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (offset, byte) in bytes.iter().copied().enumerate() {
+            if in_string {
+                match byte {
+                    _ if escaped => escaped = false,
+                    b'\\' => escaped = true,
+                    b'"' => in_string = false,
+                    _ => {}
+                }
+                continue;
+            }
+            match byte {
+                b'"' => in_string = true,
+                b'[' | b'{' => {
+                    if depth >= MAX_VALUE_NESTING_DEPTH {
+                        let (byte, line, col) = pos_from_offset(s, offset);
+                        return Err(Error::WithPos {
+                            msg: VALUE_NESTING_DEPTH_MSG,
+                            byte,
+                            line,
+                            col,
+                        });
+                    }
+                    depth += 1;
+                }
+                b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse one value, charging any array/object it opens to the parser's
+    /// shared nesting budget.
+    fn parse_value_internal(p: &mut super::json::Parser<'_>) -> Result<Value, Error> {
         p.skip_ws();
         match p.peek() {
             Some(b'"') => Ok(Value::String(p.parse_string()?)),
@@ -2225,16 +2277,17 @@ pub mod json {
                 Ok(Value::Null)
             }
             Some(b't') | Some(b'f') => Ok(Value::Bool(p.parse_bool()?)),
-            Some(b'[' | b'{') if depth >= MAX_VALUE_NESTING_DEPTH => {
-                Err(p.err_here(VALUE_NESTING_DEPTH_MSG))
-            }
             Some(b'[') => {
-                let arr = parse_array_internal(p, depth)?;
-                Ok(Value::Array(arr))
+                let saved = p.enter_nesting()?;
+                let arr = parse_array_internal(p);
+                p.leave_nesting(saved);
+                Ok(Value::Array(arr?))
             }
             Some(b'{') => {
-                let map = parse_object_internal(p, depth)?;
-                Ok(Value::Object(map))
+                let saved = p.enter_nesting()?;
+                let map = parse_object_internal(p);
+                p.leave_nesting(saved);
+                Ok(Value::Object(map?))
             }
             Some(b'-') | Some(b'0'..=b'9') => parse_number_value(p),
             Some(_) => Err(p.err_unexpected_char()),
@@ -2245,10 +2298,7 @@ pub mod json {
         }
     }
 
-    fn parse_array_internal(
-        p: &mut super::json::Parser<'_>,
-        depth: usize,
-    ) -> Result<Vec<Value>, Error> {
+    fn parse_array_internal(p: &mut super::json::Parser<'_>) -> Result<Vec<Value>, Error> {
         if p.bump() != Some(b'[') {
             let (byte, line, col) = p.pos_meta(p.position());
             return Err(Error::ExpectedArrayStart { byte, line, col });
@@ -2260,7 +2310,7 @@ pub mod json {
             return Ok(arr);
         }
         loop {
-            let value = parse_value_internal(p, depth + 1)?;
+            let value = parse_value_internal(p)?;
             arr.push(value);
             p.skip_ws();
             match p.peek() {
@@ -2281,7 +2331,7 @@ pub mod json {
         Ok(arr)
     }
 
-    fn parse_object_internal(p: &mut super::json::Parser<'_>, depth: usize) -> Result<Map, Error> {
+    fn parse_object_internal(p: &mut super::json::Parser<'_>) -> Result<Map, Error> {
         if p.bump() != Some(b'{') {
             let (byte, line, col) = p.pos_meta(p.position());
             return Err(Error::ExpectedObjectStart { byte, line, col });
@@ -2301,7 +2351,7 @@ pub mod json {
                 let (byte, line, col) = p.pos_meta(p.position());
                 return Err(Error::ExpectedColon { byte, line, col });
             }
-            let value = parse_value_internal(p, depth + 1)?;
+            let value = parse_value_internal(p)?;
             map.insert(key, value);
             p.skip_ws();
             match p.peek() {
@@ -2654,6 +2704,127 @@ pub mod json {
                 assert!(from_slice::<Value>(sample.as_bytes()).is_err());
                 assert!(from_json::<Value>(&sample).is_err());
             }
+        }
+
+        #[test]
+        fn skip_value_accepts_nesting_up_to_limit() {
+            for sample in [
+                nested_arrays(MAX_VALUE_NESTING_DEPTH),
+                nested_objects(MAX_VALUE_NESTING_DEPTH),
+            ] {
+                let mut parser = Parser::new(&sample);
+                parser
+                    .skip_value()
+                    .expect("nesting at the limit should be skippable");
+                parser.skip_ws();
+                assert!(parser.eof(), "skip_value left input behind");
+                assert_eq!(parser.nesting_depth(), 0, "skip_value leaked nesting");
+            }
+        }
+
+        #[test]
+        fn skip_value_rejects_nesting_beyond_limit() {
+            for sample in [
+                nested_arrays(MAX_VALUE_NESTING_DEPTH + 1),
+                nested_objects(MAX_VALUE_NESTING_DEPTH + 1),
+                nested_arrays(100_000),
+                nested_objects(100_000),
+            ] {
+                let err = Parser::new(&sample)
+                    .skip_value()
+                    .expect_err("excess nesting should be rejected while skipping");
+                match err {
+                    Error::WithPos { msg, .. } => assert_eq!(msg, VALUE_NESTING_DEPTH_MSG),
+                    other => panic!("unexpected error variant: {other:?}"),
+                }
+            }
+        }
+
+        #[test]
+        fn typed_decode_accepts_nesting_up_to_limit() {
+            // `Vec<Value>` spends one level in `Parser::parse_array` and the
+            // rest in the `Value` parser, so both share the one budget.
+            from_json::<Vec<Value>>(&nested_arrays(MAX_VALUE_NESTING_DEPTH))
+                .expect("nesting at the limit should decode");
+            from_json::<std::collections::HashMap<String, Value>>(&nested_objects(
+                MAX_VALUE_NESTING_DEPTH,
+            ))
+            .expect("nesting at the limit should decode");
+        }
+
+        #[test]
+        fn typed_decode_rejects_nesting_beyond_limit() {
+            for depth in [MAX_VALUE_NESTING_DEPTH + 1, 100_000] {
+                let arrays = nested_arrays(depth);
+                let err = from_json::<Vec<Value>>(&arrays)
+                    .expect_err("excess nesting should be rejected while decoding");
+                match err {
+                    Error::WithPos { msg, .. } => assert_eq!(msg, VALUE_NESTING_DEPTH_MSG),
+                    other => panic!("unexpected error variant: {other:?}"),
+                }
+                let objects = nested_objects(depth);
+                assert!(
+                    from_json::<std::collections::HashMap<String, Value>>(&objects).is_err(),
+                    "excess nesting should be rejected while decoding a map"
+                );
+            }
+        }
+
+        #[test]
+        fn sibling_containers_do_not_accumulate_nesting() {
+            // Depth is restored when a container closes, so a wide but shallow
+            // document must keep parsing, skipping and decoding as before.
+            const SIBLINGS: usize = MAX_VALUE_NESTING_DEPTH * 8;
+            let arrays = format!("[{}]", vec!["[]"; SIBLINGS].join(","));
+            let entries = (0..SIBLINGS)
+                .map(|i| format!("\"k{i}\":{{}}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let objects = format!("{{{entries}}}");
+
+            for sample in [&arrays, &objects] {
+                parse_value(sample).expect("sibling containers should parse");
+                let mut parser = Parser::new(sample);
+                parser.skip_value().expect("sibling containers should skip");
+                assert_eq!(parser.nesting_depth(), 0, "skip_value leaked nesting");
+            }
+            assert_eq!(
+                from_json::<Vec<Vec<u8>>>(&arrays)
+                    .expect("sibling arrays should decode")
+                    .len(),
+                SIBLINGS
+            );
+            assert_eq!(
+                from_json::<std::collections::HashMap<String, Value>>(&objects)
+                    .expect("sibling objects should decode")
+                    .len(),
+                SIBLINGS
+            );
+        }
+
+        #[test]
+        fn nesting_limit_ignores_brackets_inside_strings() {
+            let brackets = "[".repeat(MAX_VALUE_NESTING_DEPTH * 4);
+            let sample = format!("{{\"k\":\"{brackets}\"}}");
+            assert_eq!(
+                parse_value(&sample).expect("string payload is not nesting")["k"]
+                    .as_str()
+                    .expect("string value"),
+                brackets
+            );
+            from_json::<std::collections::HashMap<String, String>>(&sample)
+                .expect("string payload is not nesting");
+            ensure_nesting_within_limit(&sample).expect("string payload is not nesting");
+        }
+
+        #[test]
+        fn nesting_limit_tolerates_escaped_quotes_in_strings() {
+            let sample = format!("[\"a\\\\\",{}]", nested_arrays(MAX_VALUE_NESTING_DEPTH - 1));
+            ensure_nesting_within_limit(&sample).expect("escape handling must not miscount");
+            parse_value(&sample).expect("nesting at the limit should parse");
+            let too_deep = format!("[\"a\\\\\",{}]", nested_arrays(MAX_VALUE_NESTING_DEPTH));
+            assert!(ensure_nesting_within_limit(&too_deep).is_err());
+            assert!(parse_value(&too_deep).is_err());
         }
     }
 
@@ -3494,10 +3665,50 @@ pub mod json {
     pub struct Parser<'a> {
         s: &'a [u8],
         i: usize,
+        /// Number of arrays/objects currently open around the cursor.
+        nesting: usize,
     }
 
     impl<'a> Parser<'a> {
         const LEADING_ZERO_MSG: &'static str = "leading zeros are not allowed in JSON numbers";
+
+        /// Charge one array/object to the shared nesting budget and return the
+        /// level to restore afterwards.
+        ///
+        /// Every path that descends into a container goes through here, so the
+        /// `Value` parser, typed decoding and [`Parser::skip_value`] all share
+        /// one [`MAX_VALUE_NESTING_DEPTH`] budget even when they interleave
+        /// (for example a `Value`-typed field of a derived struct). Returns
+        /// [`Error::WithPos`] at the offending bracket once the budget is
+        /// spent, instead of recursing until the thread stack overflows.
+        ///
+        /// Pass the returned value to [`Parser::leave_nesting`] once the
+        /// container has been consumed, on both the success and error paths.
+        #[inline]
+        pub fn enter_nesting(&mut self) -> Result<usize, Error> {
+            if self.nesting >= MAX_VALUE_NESTING_DEPTH {
+                return Err(self.err_here(VALUE_NESTING_DEPTH_MSG));
+            }
+            let saved = self.nesting;
+            self.nesting = saved + 1;
+            Ok(saved)
+        }
+
+        /// Restore the nesting level returned by [`Parser::enter_nesting`].
+        ///
+        /// Restoring the saved level rather than decrementing keeps sibling
+        /// containers from accumulating depth if an inner path leaves its own
+        /// accounting unbalanced.
+        #[inline]
+        pub fn leave_nesting(&mut self, saved: usize) {
+            self.nesting = saved;
+        }
+
+        /// Number of arrays/objects currently open around the cursor.
+        #[inline]
+        pub fn nesting_depth(&self) -> usize {
+            self.nesting
+        }
         #[inline]
         fn pos_meta(&self, pos: usize) -> (usize, usize, usize) {
             let bytes = self.s;
@@ -3559,6 +3770,7 @@ pub mod json {
             Self {
                 s: s.as_bytes(),
                 i: 0,
+                nesting: 0,
             }
         }
         /// Create a new parser starting at byte position `pos`.
@@ -3566,6 +3778,7 @@ pub mod json {
             Self {
                 s: s.as_bytes(),
                 i: pos,
+                nesting: 0,
             }
         }
         /// Current byte position in the input stream.
@@ -3874,8 +4087,19 @@ pub mod json {
             Ok(s.to_string())
         }
         /// Parse a JSON array into `Vec<T>` using `JsonDeserialize` for elements.
+        ///
+        /// The array is charged to the parser's shared nesting budget, so
+        /// typed decoding of nested sequences is bounded by
+        /// [`MAX_VALUE_NESTING_DEPTH`] exactly like the `Value` parser.
         pub fn parse_array<T: JsonDeserialize>(&mut self) -> Result<Vec<T>, Error> {
             self.skip_ws();
+            let saved = self.enter_nesting()?;
+            let result = self.parse_array_body::<T>();
+            self.leave_nesting(saved);
+            result
+        }
+
+        fn parse_array_body<T: JsonDeserialize>(&mut self) -> Result<Vec<T>, Error> {
             self.expect(b'[')?;
             let mut out = Vec::new();
             self.skip_ws();
@@ -3970,68 +4194,89 @@ pub mod json {
             Ok(())
         }
 
+        /// Skip an object, starting at its `{`, with the nesting already charged.
+        fn skip_object_body(&mut self) -> Result<(), Error> {
+            self.bump();
+            self.skip_ws();
+            if matches!(self.peek(), Some(b'}')) {
+                self.bump();
+                return Ok(());
+            }
+            loop {
+                self.skip_string()?; // key
+                self.skip_ws();
+                self.expect(b':')?;
+                self.skip_value()?; // value
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.bump();
+                        self.skip_ws();
+                        continue;
+                    }
+                    Some(b'}') => {
+                        self.bump();
+                        break;
+                    }
+                    _ => {
+                        let (byte, line, col) = self.pos_meta(self.i);
+                        return Err(Error::ExpectedCommaOrObjectEnd { byte, line, col });
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// Skip an array, starting at its `[`, with the nesting already charged.
+        fn skip_array_body(&mut self) -> Result<(), Error> {
+            self.bump();
+            self.skip_ws();
+            if matches!(self.peek(), Some(b']')) {
+                self.bump();
+                return Ok(());
+            }
+            loop {
+                self.skip_value()?;
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => {
+                        self.bump();
+                        self.skip_ws();
+                        continue;
+                    }
+                    Some(b']') => {
+                        self.bump();
+                        break;
+                    }
+                    _ => {
+                        let (byte, line, col) = self.pos_meta(self.i);
+                        return Err(Error::ExpectedCommaOrArrayEnd { byte, line, col });
+                    }
+                }
+            }
+            Ok(())
+        }
+
         /// Skip over the next JSON value (object, array, string, number, true/false/null).
+        ///
+        /// Skipped containers are charged to the same nesting budget as parsed
+        /// ones, so an unknown field holding deeply nested input (the common
+        /// shape for derive-generated decoders) is rejected with
+        /// [`Error::WithPos`] instead of recursing without bound.
         pub fn skip_value(&mut self) -> Result<(), Error> {
             self.skip_ws();
             match self.peek() {
                 Some(b'{') => {
-                    self.bump();
-                    self.skip_ws();
-                    if matches!(self.peek(), Some(b'}')) {
-                        self.bump();
-                        return Ok(());
-                    }
-                    loop {
-                        self.skip_string()?; // key
-                        self.skip_ws();
-                        self.expect(b':')?;
-                        self.skip_value()?; // value
-                        self.skip_ws();
-                        match self.peek() {
-                            Some(b',') => {
-                                self.bump();
-                                self.skip_ws();
-                                continue;
-                            }
-                            Some(b'}') => {
-                                self.bump();
-                                break;
-                            }
-                            _ => {
-                                let (byte, line, col) = self.pos_meta(self.i);
-                                return Err(Error::ExpectedCommaOrObjectEnd { byte, line, col });
-                            }
-                        }
-                    }
-                    Ok(())
+                    let saved = self.enter_nesting()?;
+                    let result = self.skip_object_body();
+                    self.leave_nesting(saved);
+                    result
                 }
                 Some(b'[') => {
-                    self.bump();
-                    self.skip_ws();
-                    if matches!(self.peek(), Some(b']')) {
-                        self.bump();
-                        return Ok(());
-                    }
-                    loop {
-                        self.skip_value()?;
-                        self.skip_ws();
-                        match self.peek() {
-                            Some(b',') => {
-                                self.bump();
-                                self.skip_ws();
-                                continue;
-                            }
-                            Some(b']') => {
-                                self.bump();
-                                break;
-                            }
-                            _ => {
-                                let (byte, line, col) = self.pos_meta(self.i);
-                                return Err(Error::ExpectedCommaOrArrayEnd { byte, line, col });
-                            }
-                        }
-                    }
-                    Ok(())
+                    let saved = self.enter_nesting()?;
+                    let result = self.skip_array_body();
+                    self.leave_nesting(saved);
+                    result
                 }
                 Some(b'"') => self.skip_string(),
                 Some(b't') | Some(b'f') => {
@@ -4936,7 +5181,7 @@ pub mod json {
 
     impl JsonDeserialize for Value {
         fn json_deserialize(p: &mut Parser<'_>) -> Result<Self, Error> {
-            parse_value_internal(p, 0)
+            parse_value_internal(p)
         }
 
         fn json_from_value(value: &Value) -> Result<Self, Error> {
@@ -8007,7 +8252,13 @@ pub mod json {
     }
 
     /// Deserialize `T` from JSON using the generic `JsonDeserialize` path.
+    ///
+    /// Rejects input nested deeper than [`MAX_VALUE_NESTING_DEPTH`] before the
+    /// typed parser runs, which bounds derive-generated decoders too: those
+    /// consume `{`/`[` directly rather than through the shared container
+    /// helpers, so a recursive type would otherwise recurse once per level.
     pub fn from_json<T: JsonDeserialize>(s: &str) -> Result<T, Error> {
+        ensure_nesting_within_limit(s)?;
         let mut p = Parser::new(s);
         p.skip_ws();
         let v = T::json_deserialize(&mut p)?;
@@ -8024,6 +8275,7 @@ pub mod json {
     where
         T: FastFromJson<'a> + JsonDeserialize,
     {
+        ensure_nesting_within_limit(s)?;
         // Tape-first path: build structural index, then invoke the type's fast parser.
         let mut w = TapeWalker::new(s);
         let mut arena = Arena::new();
@@ -8707,16 +8959,29 @@ pub mod json {
         parser: &'p mut Parser<'a>,
         finished: bool,
         value_pending: bool,
+        /// Nesting level to restore when the object is done; see
+        /// [`Parser::enter_nesting`].
+        saved_nesting: usize,
     }
 
     impl<'a, 'p> MapVisitor<'a, 'p> {
+        /// Start reading an object, charging it to the parser's shared nesting
+        /// budget.
+        ///
+        /// Errors with [`Error::WithPos`] when the object would open deeper
+        /// than [`MAX_VALUE_NESTING_DEPTH`].
         pub fn new(parser: &'p mut Parser<'a>) -> Result<Self, Error> {
             parser.skip_ws();
-            parser.expect(b'{')?;
+            let saved_nesting = parser.enter_nesting()?;
+            if let Err(err) = parser.expect(b'{') {
+                parser.leave_nesting(saved_nesting);
+                return Err(err);
+            }
             let mut visitor = Self {
                 parser,
                 finished: false,
                 value_pending: false,
+                saved_nesting,
             };
             if visitor.parser.try_consume_char(b'}')? {
                 visitor.finished = true;
@@ -8894,18 +9159,39 @@ pub mod json {
         }
     }
 
+    impl Drop for MapVisitor<'_, '_> {
+        /// Release the object's nesting charge however the visitor ends, so a
+        /// failed or abandoned read cannot leak depth into sibling values.
+        fn drop(&mut self) {
+            self.parser.leave_nesting(self.saved_nesting);
+        }
+    }
+
     pub struct SeqVisitor<'a, 'p> {
         parser: &'p mut Parser<'a>,
         finished: bool,
+        /// Nesting level to restore when the array is done; see
+        /// [`Parser::enter_nesting`].
+        saved_nesting: usize,
     }
 
     impl<'a, 'p> SeqVisitor<'a, 'p> {
+        /// Start reading an array, charging it to the parser's shared nesting
+        /// budget.
+        ///
+        /// Errors with [`Error::WithPos`] when the array would open deeper
+        /// than [`MAX_VALUE_NESTING_DEPTH`].
         pub fn new(parser: &'p mut Parser<'a>) -> Result<Self, Error> {
             parser.skip_ws();
-            parser.expect(b'[')?;
+            let saved_nesting = parser.enter_nesting()?;
+            if let Err(err) = parser.expect(b'[') {
+                parser.leave_nesting(saved_nesting);
+                return Err(err);
+            }
             let mut visitor = Self {
                 parser,
                 finished: false,
+                saved_nesting,
             };
             if visitor.parser.try_consume_char(b']')? {
                 visitor.finished = true;
@@ -8989,6 +9275,14 @@ pub mod json {
                     Err(Error::UnexpectedEof { byte, line, col })
                 }
             }
+        }
+    }
+
+    impl Drop for SeqVisitor<'_, '_> {
+        /// Release the array's nesting charge however the visitor ends, so a
+        /// failed or abandoned read cannot leak depth into sibling values.
+        fn drop(&mut self) {
+            self.parser.leave_nesting(self.saved_nesting);
         }
     }
 
