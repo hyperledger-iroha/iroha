@@ -157,6 +157,43 @@ fn record(chain: &CertifiedTestChain, height: u64, out: &Path) -> Result<()> {
     fs::write(out.join("core-hash.bin"), block.core_hash().0)?;
     fs::write(out.join("result.bin"), block.result().0)?;
     if let Some(pulse) = &block.commitment().beacon {
+        use iroha_crypto::threshold_bls::{
+            BeaconPurpose, ThresholdBlsPublicKey, ThresholdBlsSession, ThresholdBlsSignature,
+        };
+        let view = chain.state().world_view();
+        let key_record = view
+            .global_beacon_key_sessions()
+            .get(&pulse.session_id)
+            .ok_or("missing pulse session")?;
+        let config = &key_record.session.adaptive_dkg.session;
+        let session = ThresholdBlsSession::<BeaconPurpose>::new(
+            *pulse.network_id.as_bytes(),
+            pulse.session_id,
+            pulse.roster_hash,
+            config.committee_size,
+            config.threshold,
+        )?;
+        let key = ThresholdBlsPublicKey::<BeaconPurpose>::from_bytes(
+            pulse.session_id,
+            &key_record.session.group_public_key,
+        )?;
+        let signature =
+            ThresholdBlsSignature::<BeaconPurpose>::from_bytes(pulse.session_id, &pulse.signature)?;
+        let payload = iroha_core::beacon::global_threshold_beacon_pulse_payload_v1(pulse);
+        key.verify_payload(&session, &payload, &signature)?;
+        let mut changed = *pulse;
+        changed.context.parent_result[0] ^= 1;
+        let other = iroha_core::beacon::global_threshold_beacon_pulse_payload_v1(&changed);
+        assert!(key.verify_payload(&session, &other, &signature).is_err());
+        fs::write(
+            out.join("pulse-message.bin"),
+            session.signing_message(&payload)?,
+        )?;
+        fs::write(
+            out.join("changed-parent-message.bin"),
+            session.signing_message(&other)?,
+        )?;
+        fs::write(out.join("pulse-signature.bin"), pulse.signature)?;
         fs::write(out.join("pulse.nrt"), norito::encode_canonical(pulse)?)?;
     }
     Ok(())
