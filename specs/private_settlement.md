@@ -2381,14 +2381,12 @@ settlement predicate and no loosened quorum threshold:
     and cold one-call variants and the retained benchmark session kept the
     single read until a happy-day smoke failed on it before any settlement
     step. Every network path now uses one rule. The deadline is the time taken
-    before the network starts plus the network's startup budget. A typed
-    transient status refusal is retried until that deadline, any other error
-    fails at once, and an answer after the deadline fails. Readiness precedes
-    every measured phase: in the smoke it lies inside the `network_startup`
-    diagnostic span, before the `end_to_end_workflow` start, and in the retained
-    session it precedes the published `ready` record and every attempt's
-    measured duration. A retry therefore lengthens only the startup span and
-    the process wall time.
+    before the network starts plus the network's startup budget. Readiness
+    retries only HTTP 503 with exactly one status reason, `status_state_busy`
+    or `status_deadline_elapsed`. Each peer must return valid status before
+    the shared cutoff. The wait is inside startup and process wall time.
+    Workflow and session-attempt timers start later, potentially under
+    different conditions.
 11. The leakage run located the carrier block with a signed all-dataspace
     block query from a sponsor that may not read the two restricted
     dataspaces, and Torii refused it. The block is now read from the sponsor
@@ -2449,8 +2447,8 @@ Following the same review, every fault trial's balance from before its first
 Prepare registration to after finalization must fall by exactly its net carrier
 fees (two, or three in the restart trial) in addition to the per-window checks,
 the leakage needles include the printable canonical hexadecimal account string,
-and each startup readiness status request is bounded by the remaining startup
-budget.
+and each startup readiness status request is cut off at the shared startup
+cutoff itself.
 
 Repaired-harness runs on 2026-12-06 and 2026-12-07 (UTC). The test executable
 was rebuilt in release mode, with the measured build's features, from
