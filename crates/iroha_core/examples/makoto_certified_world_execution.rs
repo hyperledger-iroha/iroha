@@ -14,6 +14,8 @@ mod queue;
 mod separate_assets;
 #[path = "makoto_round_support/view_change.rs"]
 mod view_change;
+#[path = "makoto_round_support/genesis_world.rs"]
+mod genesis_world;
 use iroha_core::{
     state::{World, WorldReadOnly},
     sumeragi::{
@@ -255,6 +257,7 @@ fn main() -> Result<()> {
         iroha_core::query::store::LiveQueryStore::start_test(),
     );
     fs::write(output.join("default-world.nrt"), scan_applied(&initial)?)?;
+    genesis_world::capture(chain.state(), &output.join("genesis-originals"))?;
     let policy_vec = chain
         .genesis()
         .da_proof_policies()
