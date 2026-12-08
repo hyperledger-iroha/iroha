@@ -446,6 +446,12 @@ fn contract_subject_sysvar_returns_bound_subject_and_fails_outside_contract_scop
     )
     .expect("derive contract address");
     let subject = contract_address.subject_id();
+    let mut wsv = ivm::mock_wsv::WsvHost::new_with_subject(
+        ivm::mock_wsv::MockWorldStateView::new(),
+        authority.clone(),
+    );
+    wsv.bind_contract_runtime_context(authority.clone(), contract_address.clone(), "main".into())
+        .expect("bind the same deployed contract in both hosts");
     let mut host = CoreHost::new(authority.clone());
     host.set_contract_runtime_context(Some(ContractRuntimeExecutionContext {
         contract_address,
@@ -453,7 +459,37 @@ fn contract_subject_sysvar_returns_bound_subject_and_fails_outside_contract_scop
         contract_alias: None,
         entrypoint: "main".to_owned(),
     }));
+    let syscall = ivm_sys::SYSCALL_SYSVAR_CONTRACT_SUBJECT;
+    let expected_gas = 16 + norito::encode_canonical(&subject).unwrap().len() as u64;
+    for remaining in [expected_gas - 1, expected_gas, 100_000] {
+        let mut vm = IVM::new(remaining);
+        vm.set_gas_limit(remaining);
+        let prepared = host.prepare_syscall(syscall, vm.syscall_quote()).unwrap();
+        assert_eq!(prepared, expected_gas);
+        assert_eq!(
+            wsv.prepare_syscall(syscall, vm.syscall_quote()).unwrap(),
+            prepared
+        );
+        if remaining >= prepared {
+            let mut other = IVM::new(remaining);
+            assert_eq!(host.syscall(syscall, &mut vm).unwrap(), expected_gas);
+            assert_eq!(wsv.syscall(syscall, &mut other).unwrap(), expected_gas);
+            assert_eq!(
+                vm.validate_tlv(vm.register(10)).unwrap().payload,
+                other.validate_tlv(other.register(10)).unwrap().payload
+            );
+        }
+    }
+    wsv.clear_contract_runtime_context(authority.clone());
     let mut vm = IVM::new(100_000);
+    assert!(matches!(
+        wsv.prepare_syscall(syscall, vm.syscall_quote()),
+        Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+    ));
+    assert!(matches!(
+        wsv.syscall(syscall, &mut vm),
+        Err(ivm::VMError::Trap(VmTrap::PermissionDenied))
+    ));
     host.syscall(ivm_sys::SYSCALL_SYSVAR_CONTRACT_SUBJECT, &mut vm)
         .expect("read contract subject");
     let observed: AccountId =
