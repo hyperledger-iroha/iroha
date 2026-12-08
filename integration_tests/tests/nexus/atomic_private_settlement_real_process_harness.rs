@@ -6472,6 +6472,278 @@ fn restart_and_inventory_status_reads_use_the_readiness_rule_until_their_deadlin
     assert_eq!(inventory, StatusDeadlineV1::inventory(inventory.at));
 }
 
+/// A validator's tracked child as a test scripts it; the test changes it while a status
+/// request is in flight, as when the process exits and a replacement answers its URL.
+#[cfg(test)]
+#[derive(Default)]
+struct ScriptedChildV1 {
+    running: std::cell::Cell<bool>,
+    pid: std::cell::Cell<Option<u32>>,
+    executable: std::cell::RefCell<Option<PathBuf>>,
+    pid_after_executable: std::cell::Cell<Option<Option<u32>>>,
+    checks: std::cell::Cell<usize>,
+}
+
+#[cfg(test)]
+impl ScriptedChildV1 {
+    fn live(pid: u32, executable: &Path) -> Self {
+        let child = Self::default();
+        child.running.set(true);
+        child.pid.set(Some(pid));
+        child.executable.replace(Some(executable.to_owned()));
+        child
+    }
+}
+
+#[cfg(test)]
+impl TrackedChildV1 for &ScriptedChildV1 {
+    fn running(&mut self) -> bool {
+        self.checks.set(self.checks.get() + 1);
+        self.running.get()
+    }
+
+    fn process_id(&mut self) -> Option<u32> {
+        self.pid.get()
+    }
+
+    fn executable(&mut self, pid: u32) -> Result<PathBuf> {
+        let executable = self
+            .executable
+            .borrow()
+            .clone()
+            .ok_or_else(|| eyre!("no process with PID {pid}"))?;
+        if let Some(next) = self.pid_after_executable.take() {
+            self.pid.set(next);
+        }
+        Ok(executable)
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn health_is_accepted_only_from_the_tracked_child() {
+    // CX1aa finding 1: a peer URL can be answered by whichever process holds it. Through the
+    // acceptance path every peer health read uses (`bounded_child_status_v1`), a typed
+    // refusal followed by a successful answer counts only while the tracked child still runs
+    // with the expected PID and a live executable, and for an inventory row with the
+    // launcher-bound image. A stopped, missing or replaced child or a changed image is a
+    // terminal identity error: one more poll is never sent and it is never the deadline's
+    // expiry. A stable child is accepted after exactly one identity check.
+    type Answer<'a> = &'a dyn Fn(&ScriptedChildV1, usize, Instant) -> Option<()>;
+    fn health(
+        inventory_row: bool,
+        launcher_sha: &str,
+        child: &ScriptedChildV1,
+        reason: iroha::StatusFailureReason,
+        budget: Duration,
+        answer: Answer<'_>,
+    ) -> (Result<()>, usize) {
+        let mut verified_images = ExecutableInventory::default();
+        let mut image_sha256 = |path: &Path| verified_images.sha256(path);
+        let at = Instant::now() + budget;
+        let (expected, deadline) = if inventory_row {
+            (
+                ExpectedChildV1::inventory_row(4242, launcher_sha, &mut image_sha256),
+                StatusDeadlineV1::inventory(at),
+            )
+        } else {
+            (
+                ExpectedChildV1::replacement(4242),
+                StatusDeadlineV1::restart(at),
+            )
+        };
+        let mut polls = 0;
+        let result = bounded_child_status_v1(6, deadline, expected, &mut &*child, |cutoff| {
+            polls += 1;
+            answer(child, polls, cutoff).ok_or_else(|| readiness_refusal(Some(reason)))
+        });
+        (result, polls)
+    }
+    // A typed refusal, then a successful answer during which `change` happens.
+    fn refusal_then_success(
+        change: fn(&ScriptedChildV1, &Path),
+        other_image: PathBuf,
+    ) -> impl Fn(&ScriptedChildV1, usize, Instant) -> Option<()> {
+        move |child, poll, _| (poll > 1).then(|| change(child, &other_image))
+    }
+    fn unchanged(_: &ScriptedChildV1, _: &Path) {}
+    fn replaced(child: &ScriptedChildV1, _: &Path) {
+        child.pid.set(Some(4343));
+    }
+    fn disappeared(child: &ScriptedChildV1, _: &Path) {
+        child.pid.set(None);
+    }
+    fn stopped(child: &ScriptedChildV1, _: &Path) {
+        child.running.set(false);
+    }
+    fn without_executable(child: &ScriptedChildV1, _: &Path) {
+        *child.executable.borrow_mut() = None;
+    }
+    fn replaced_during_verification(child: &ScriptedChildV1, _: &Path) {
+        child.pid_after_executable.set(Some(Some(4343)));
+    }
+    fn other_image_loaded(child: &ScriptedChildV1, other_image: &Path) {
+        *child.executable.borrow_mut() = Some(other_image.to_owned());
+    }
+    fn late(child: &ScriptedChildV1, cutoff: Instant, replace: bool) -> Option<()> {
+        thread::sleep(cutoff.saturating_duration_since(Instant::now()) + Duration::from_millis(50));
+        if replace {
+            child.pid.set(Some(4343));
+        }
+        Some(())
+    }
+
+    let images = tempfile::tempdir().unwrap();
+    let launcher_image = images.path().join("iroha3d");
+    fs::write(&launcher_image, b"launcher-bound validator image").unwrap();
+    let other_image = images.path().join("other");
+    fs::write(&other_image, b"another executable").unwrap();
+    let launcher_sha = sha256_regular_file(&launcher_image).unwrap();
+    let budget = Duration::from_secs(5);
+    for inventory_row in [false, true] {
+        let step = if inventory_row {
+            "inventory"
+        } else {
+            "restart"
+        };
+        for reason in READINESS_WAITED_OUT {
+            // Stable child: accepted after exactly one identity check, made after the success.
+            let child = ScriptedChildV1::live(4242, &launcher_image);
+            let answer = refusal_then_success(unchanged, other_image.clone());
+            let (result, polls) = health(
+                inventory_row,
+                &launcher_sha,
+                &child,
+                reason,
+                budget,
+                &answer,
+            );
+            result.unwrap_or_else(|error| panic!("{step}: stable child refused: {error:?}"));
+            assert_eq!(
+                (polls, child.checks.get()),
+                (2, 1),
+                "{step}: {}",
+                reason.code()
+            );
+
+            let mut cases: Vec<(&str, fn(&ScriptedChildV1, &Path), &str)> = vec![
+                (
+                    "a replacement answers",
+                    replaced,
+                    "tracked child PID 4242 changed or disappeared (now Some(4343))",
+                ),
+                (
+                    "the child disappears",
+                    disappeared,
+                    "tracked child PID 4242 changed or disappeared (now None)",
+                ),
+                (
+                    "the child stops",
+                    stopped,
+                    "tracked child PID 4242 is no longer running",
+                ),
+                (
+                    "no live executable",
+                    without_executable,
+                    "PID 4242 has no live executable",
+                ),
+                (
+                    "the PID changes during executable verification",
+                    replaced_during_verification,
+                    "tracked child PID 4242 changed during executable verification",
+                ),
+            ];
+            if inventory_row {
+                cases.push((
+                    "another image",
+                    other_image_loaded,
+                    "PID 4242 runs an executable other than the launcher-bound image",
+                ));
+            }
+            for (case, change, expected) in cases {
+                let child = ScriptedChildV1::live(4242, &launcher_image);
+                let answer = refusal_then_success(change, other_image.clone());
+                let (result, polls) = health(
+                    inventory_row,
+                    &launcher_sha,
+                    &child,
+                    reason,
+                    budget,
+                    &answer,
+                );
+                let failure = format!(
+                    "{:?}",
+                    result.expect_err(&format!("{step}: accepted although {case}"))
+                );
+                assert_eq!(polls, 2, "{step}: {case}: never polled again");
+                assert!(failure.contains("peer 6 "), "{step}: {case}: {failure}");
+                assert!(failure.contains(expected), "{step}: {case}: {failure}");
+                for other in ["exceeded the", "failed permanently", "became ready after"] {
+                    assert!(!failure.contains(other), "{step}: {case}: {failure}");
+                }
+            }
+        }
+        // A restart needs a live executable, not the launcher image; an inventory row needs both.
+        let child = ScriptedChildV1::live(4242, &other_image);
+        let answer = refusal_then_success(unchanged, other_image.clone());
+        let (result, _) = health(
+            inventory_row,
+            &launcher_sha,
+            &child,
+            READINESS_WAITED_OUT[0],
+            budget,
+            &answer,
+        );
+        assert_eq!(result.is_ok(), !inventory_row, "{step}: {result:?}");
+        // A changed child observed after the deadline is still the identity error, not expiry.
+        let child = ScriptedChildV1::live(4242, &launcher_image);
+        let (result, polls) = health(
+            inventory_row,
+            &launcher_sha,
+            &child,
+            READINESS_WAITED_OUT[0],
+            Duration::from_millis(200),
+            &|child, _, cutoff| late(child, cutoff, true),
+        );
+        let failure = format!("{:?}", result.unwrap_err());
+        assert_eq!(polls, 1);
+        assert!(failure.contains("changed or disappeared"), "{failure}");
+        assert!(!failure.contains("after the"), "{failure}");
+        // A stable child answering after the deadline still fails as a late success.
+        let child = ScriptedChildV1::live(4242, &launcher_image);
+        let (result, _) = health(
+            inventory_row,
+            &launcher_sha,
+            &child,
+            READINESS_WAITED_OUT[0],
+            Duration::from_millis(200),
+            &|child, _, cutoff| late(child, cutoff, false),
+        );
+        assert!(
+            format!("{:?}", result.unwrap_err())
+                .contains(&format!("became ready after the {step} deadline"))
+        );
+    }
+    // A refusal is never followed by an identity check: only a successful answer is.
+    let child = ScriptedChildV1::live(4242, &launcher_image);
+    let mut polls = 0;
+    let failure = bounded_child_status_v1(
+        6,
+        StatusDeadlineV1::restart(Instant::now() + budget),
+        ExpectedChildV1::replacement(4242),
+        &mut &child,
+        |_| {
+            polls += 1;
+            Err(readiness_refusal(Some(
+                iroha::StatusFailureReason::MailboxUnavailable,
+            )))
+        },
+    )
+    .unwrap_err();
+    assert_eq!((polls, child.checks.get()), (1, 0));
+    assert!(format!("{failure:?}").contains("restart status failed permanently"));
+}
+
 #[cfg(unix)]
 fn collect_process_inventory(
     network: &Network,
