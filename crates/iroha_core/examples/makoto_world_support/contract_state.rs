@@ -191,6 +191,41 @@ pub(super) fn cases(
         Round::Fresh,
         100_000,
     )?;
+    {
+        let view = chain.state().world_view();
+        let subject = address.subject_id();
+        let active = view
+            .contract_subject_bindings()
+            .get(&address)
+            .ok_or("missing deployed identity")?;
+        let alias = view
+            .contract_alias_bindings()
+            .get(&address)
+            .ok_or("missing deployment alias")?;
+        assert_eq!(view.contract_aliases().get(&alias.alias), Some(&address));
+        assert!(view.accounts().get(&subject).is_some());
+        for (name, bare) in [
+            ("subject-binding", norito::codec::encode_adaptive(active)),
+            ("alias-binding", norito::codec::encode_adaptive(alias)),
+            ("subject", norito::codec::encode_adaptive(&subject)),
+            ("address", norito::codec::encode_adaptive(&address)),
+            ("owner", norito::codec::encode_adaptive(&account)),
+            (
+                "owner-account",
+                norito::codec::encode_adaptive(
+                    view.accounts().get(&account).ok_or("missing owner")?,
+                ),
+            ),
+            (
+                "subject-account",
+                norito::codec::encode_adaptive(
+                    view.accounts().get(&subject).ok_or("missing subject")?,
+                ),
+            ),
+        ] {
+            fs::write(output.join(format!("2.{name}.bare")), bare)?;
+        }
+    }
     let call = Executable::ContractCall(ContractInvocation {
         contract_address: address,
         expected_code_hash: hash,
