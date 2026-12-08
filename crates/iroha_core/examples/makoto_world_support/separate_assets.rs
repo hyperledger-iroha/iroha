@@ -9,6 +9,7 @@ pub(super) enum Mode {
     ExactGrants,
     DefinitionGrants,
     NoGrants,
+    Batch,
 }
 impl Mode {
     pub(super) fn parse(option: Option<&str>) -> Option<Self> {
@@ -19,6 +20,7 @@ impl Mode {
             Some("--supply-exact-grants") => Some(Self::ExactGrants),
             Some("--supply-definition-grants") => Some(Self::DefinitionGrants),
             Some("--supply-no-grants") => Some(Self::NoGrants),
+            Some("--supply-batches") => Some(Self::Batch),
             _ => None,
         }
     }
@@ -52,7 +54,7 @@ pub(super) fn genesis(
                 .into(),
         );
     }
-    if matches!(mode, Mode::Supply | Mode::Shared) {
+    if matches!(mode, Mode::Supply | Mode::Shared | Mode::Batch) {
         cfg.genesis_instructions.push(
             Transfer::asset_definition(
                 AccountId::new(cfg.genesis_key.public_key().clone()),
@@ -117,7 +119,36 @@ pub(super) fn cases(
         };
         let burn =
             |amount: u32| -> InstructionBox { Burn::asset_quantity(amount, payer.clone()).into() };
-        if matches!(
+        if mode == Mode::Batch {
+            let from_receiver = |amount: u32| -> InstructionBox {
+                Burn::asset_quantity(amount, receiver.clone()).into()
+            };
+            vec![
+                (
+                    "mint-burn-recreate",
+                    vec![vec![
+                        mint(80, &receiver),
+                        from_receiver(80),
+                        mint(15, &receiver),
+                        mint(35, &receiver),
+                    ]],
+                    vec![1],
+                ),
+                (
+                    "rollback-after-credit",
+                    vec![vec![mint(25, &receiver), from_receiver(76)]],
+                    vec![130],
+                ),
+                (
+                    "two-originals",
+                    vec![
+                        vec![from_receiver(50), mint(10, &payer)],
+                        vec![mint(20, &receiver), burn(5)],
+                    ],
+                    vec![1, 1],
+                ),
+            ]
+        } else if matches!(
             mode,
             Mode::ExactGrants | Mode::DefinitionGrants | Mode::NoGrants
         ) {
