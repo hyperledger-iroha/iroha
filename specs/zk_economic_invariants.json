@@ -7331,7 +7331,7 @@
    "owner": ["P.20", "P.2"],
    "path": "crates/iroha_core/src/private_settlement/state.rs",
    "symbol": ".is_some_and(|retirement| expiry_height >= retirement)",
-   "line": 534,
+   "line": 535,
    "summary": "A settlement pool policy can carry a retirement height. A bundle that expires at or after it is refused, and settlement pools have no transparent boundary, so notes of a retired pool can neither move nor leave.",
    "required": "Define how notes leave a pool whose policy is retired or replaced: a successor pool reachable by a settlement leg, or an explicit withdrawal with its own ledger invariant."
   },
