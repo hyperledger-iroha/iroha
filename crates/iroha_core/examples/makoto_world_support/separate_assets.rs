@@ -1,6 +1,29 @@
 //! Execute ordinary Global transfers while charging the separately registered network currency.
 use super::*;
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(super) enum Mode {
+    Transfer,
+    Supply,
+    Shared,
+    ExactGrants,
+    DefinitionGrants,
+    NoGrants,
+}
+impl Mode {
+    pub(super) fn parse(option: Option<&str>) -> Option<Self> {
+        match option {
+            Some("--separate-assets") => Some(Self::Transfer),
+            Some("--supply-assets") => Some(Self::Supply),
+            Some("--shared-supply") => Some(Self::Shared),
+            Some("--supply-exact-grants") => Some(Self::ExactGrants),
+            Some("--supply-definition-grants") => Some(Self::DefinitionGrants),
+            Some("--supply-no-grants") => Some(Self::NoGrants),
+            _ => None,
+        }
+    }
+}
+
 pub(super) fn business() -> Result<AssetDefinitionId> {
     let mut uuid = [5; 16];
     uuid[6] = 0x40;
@@ -12,10 +35,9 @@ pub(super) fn genesis(
     cfg: &mut TestChainConfig,
     business: &AssetDefinitionId,
     accounts: &[AccountId; 2],
-    owned: bool,
-    register: bool,
+    mode: Mode,
 ) {
-    if register {
+    if mode != Mode::Shared {
         cfg.genesis_instructions.push(
             Register::asset_definition(AssetDefinition::numeric(
                 business.clone(),
@@ -30,7 +52,7 @@ pub(super) fn genesis(
                 .into(),
         );
     }
-    if owned {
+    if matches!(mode, Mode::Supply | Mode::Shared) {
         cfg.genesis_instructions.push(
             Transfer::asset_definition(
                 AccountId::new(cfg.genesis_key.public_key().clone()),
@@ -40,6 +62,37 @@ pub(super) fn genesis(
             .into(),
         );
     }
+    use iroha_executor_data_model::permission::asset::{
+        CanBurnAsset, CanBurnAssetWithDefinition, CanMintAssetToAccount, CanMintAssetWithDefinition,
+    };
+    let permissions: Vec<iroha_data_model::permission::Permission> = match mode {
+        Mode::ExactGrants => vec![
+            CanMintAssetToAccount {
+                asset_definition: business.clone(),
+                account: accounts[1].clone(),
+            }
+            .into(),
+            CanBurnAsset {
+                asset: AssetId::new(business.clone(), accounts[1].clone()),
+            }
+            .into(),
+        ],
+        Mode::DefinitionGrants => vec![
+            CanMintAssetWithDefinition {
+                asset_definition: business.clone(),
+            }
+            .into(),
+            CanBurnAssetWithDefinition {
+                asset_definition: business.clone(),
+            }
+            .into(),
+        ],
+        _ => vec![],
+    };
+    for grant in permissions {
+        cfg.genesis_instructions
+            .push(Grant::account_permission(grant, accounts[0].clone()).into());
+    }
 }
 
 pub(super) fn cases(
@@ -48,7 +101,7 @@ pub(super) fn cases(
     business: &AssetDefinitionId,
     fees: &AssetDefinitionId,
     root: &Path,
-    supply: bool,
+    mode: Mode,
 ) -> Result<()> {
     let accounts = keys
         .each_ref()
@@ -57,14 +110,41 @@ pub(super) fn cases(
     let transfer = |amount: u32| -> InstructionBox {
         Transfer::asset_quantity(payer.clone(), amount, accounts[1].clone()).into()
     };
-    let cases = if supply {
+    let cases = if mode != Mode::Transfer {
         let receiver = AssetId::new(business.clone(), accounts[1].clone());
         let mint = |amount: u32, target: &AssetId| -> InstructionBox {
             Mint::asset_quantity(amount, target.clone()).into()
         };
         let burn =
             |amount: u32| -> InstructionBox { Burn::asset_quantity(amount, payer.clone()).into() };
-        if business == fees {
+        if matches!(
+            mode,
+            Mode::ExactGrants | Mode::DefinitionGrants | Mode::NoGrants
+        ) {
+            let granted = mode != Mode::NoGrants;
+            vec![
+                (
+                    "mint-receiver",
+                    vec![vec![mint(40, &receiver)]],
+                    vec![if granted { 1 } else { 137 }],
+                ),
+                (
+                    "mint-payer",
+                    vec![vec![mint(23, &payer)]],
+                    vec![if mode == Mode::DefinitionGrants {
+                        1
+                    } else {
+                        137
+                    }],
+                ),
+                (
+                    "burn-receiver",
+                    vec![vec![Burn::asset_quantity(15u32, receiver).into()]],
+                    vec![if granted { 1 } else { 138 }],
+                ),
+                ("burn-payer", vec![vec![burn(15)]], vec![1]),
+            ]
+        } else if business == fees {
             // With the configured 153-unit charge, H4 consumes the fee custody in
             // the business overlay. H6 leaves exactly the fee in that same holding.
             vec![

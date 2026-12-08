@@ -151,7 +151,7 @@ fn configuration(
     accounts: &[AccountId; 2],
     payer: u32,
     delegate: bool,
-    business: Option<(&AssetDefinitionId, bool)>,
+    business: Option<(&AssetDefinitionId, separate_assets::Mode)>,
 ) -> Result<(CertifiedTestChain, AssetDefinitionId, [AssetId; 2])> {
     let mut cfg = TestChainConfig::new(World::new(), 1_000);
     cfg.clock_bootstrap_in_genesis = true;
@@ -204,8 +204,8 @@ fn configuration(
             .into(),
         );
     }
-    if let Some((business, owned)) = business {
-        separate_assets::genesis(&mut cfg, business, accounts, owned, business != &id);
+    if let Some((business, mode)) = business {
+        separate_assets::genesis(&mut cfg, business, accounts, mode);
     }
     let chain = CertifiedTestChain::start(cfg).map_err(|e| format!("{e:?}"))?;
     Ok((chain, id, assets))
@@ -232,25 +232,18 @@ fn main() -> Result<()> {
     } else {
         10_000
     };
-    let shared = env::args().nth(2).as_deref() == Some("--shared-supply");
-    let supply = shared || env::args().nth(2).as_deref() == Some("--supply-assets");
-    let business = if shared {
-        Some(
+    let mode = separate_assets::Mode::parse(env::args().nth(2).as_deref());
+    let business = match mode {
+        Some(separate_assets::Mode::Shared) => Some(
             iroha_config::parameters::actual::Nexus::default()
                 .fees
                 .fee_asset_id,
-        )
-    } else if supply || env::args().nth(2).as_deref() == Some("--separate-assets") {
-        Some(separate_assets::business()?)
-    } else {
-        None
+        ),
+        Some(_) => Some(separate_assets::business()?),
+        None => None,
     };
-    let (mut chain, id, assets) = configuration(
-        &accounts,
-        funded,
-        delegate,
-        business.as_ref().map(|id| (id, supply)),
-    )?;
+    let (mut chain, id, assets) =
+        configuration(&accounts, funded, delegate, business.as_ref().zip(mode))?;
     match env::args().nth(2).as_deref() {
         Some("--issue-queue-input") => return queue::issue(output, &chain, &keys[0], &id),
         Some("--check-queue-application") => return queue::check(output, &mut chain),
@@ -286,8 +279,8 @@ fn main() -> Result<()> {
         Hash::prehashed(signed_context.nexus_amx_context_hash)
     );
     fs::write(output.join("genesis-amx.bare"), &amx)?;
-    if let Some(business) = business {
-        return separate_assets::cases(&mut chain, &keys, &business, &id, output, supply);
+    if let Some((business, mode)) = business.zip(mode) {
+        return separate_assets::cases(&mut chain, &keys, &business, &id, output, mode);
     }
     if remove {
         return account_metadata::removals(&mut chain, &keys, &id, output);
@@ -1268,6 +1261,20 @@ fn capture_assets(
             Err(iri) if account_metadata::foreign(iri) => 133,
             Err(iri) if account_metadata::native_key(iri) => 134,
             Err(iri) if account_metadata::removal_denied(iri) => 135,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::NotPermitted(reason),
+                ),
+            )) if &**reason
+                == "Can't mint an asset without owning its definition or an exact mint permission" =>
+            {
+                137
+            }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::NotPermitted(reason),
+                ),
+            )) if &**reason == "authority cannot burn this resource" => 138,
             Err(iri) if account_metadata::missing_key(iri) => 136,
             other => {
                 return Err(
