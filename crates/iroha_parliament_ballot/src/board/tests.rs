@@ -483,6 +483,186 @@ fn a_stale_opening_never_shortens_voting() {
 }
 
 #[test]
+fn public_taira_casting_window_uses_committed_time_and_keeps_quorum() {
+    use iroha_data_model::{
+        governance::{
+            anonymous_ballot::FrozenParliamentAttemptPolicyV1,
+            types::{ParliamentBody, RiskTierV1},
+        },
+        parameter::{ParliamentBallotParametersV1, ParliamentLifecycleParametersV1},
+    };
+
+    let parameters: ParliamentBallotParametersV1 = norito::json::from_str(include_str!(
+        "../../../../configs/soranexus/taira/parliament_ballot_v1.json"
+    ))
+    .expect("decode the public Taira ballot parameters");
+    let genesis: norito::json::Value = norito::json::from_str(include_str!(
+        "../../../../configs/soranexus/taira/genesis.template.json"
+    ))
+    .expect("public Taira genesis template");
+    assert_eq!(
+        genesis.get("chain").and_then(norito::json::Value::as_str),
+        Some("fc56984b-2be7-431d-840e-21514d1883f0")
+    );
+    let chain_parameters = genesis
+        .get("transactions")
+        .and_then(norito::json::Value::as_array)
+        .expect("genesis transactions")
+        .iter()
+        .filter_map(|tx| tx.get("parameters"))
+        .find(|p| p.get("custom").is_some())
+        .expect("structured chain parameters");
+    let custom = chain_parameters
+        .get("custom")
+        .expect("Taira bootstrap custom parameters");
+    let bootstrap: ParliamentBallotParametersV1 = norito::json::from_value(
+        custom
+            .get("parliament_ballot_v1")
+            .unwrap()
+            .get("payload")
+            .unwrap()
+            .clone(),
+    )
+    .expect("bootstrap ballot policy");
+    let lifecycle: ParliamentLifecycleParametersV1 = norito::json::from_str(include_str!(
+        "../../../../configs/soranexus/taira/parliament_lifecycle_v1.json"
+    ))
+    .expect("retained-chain lifecycle policy");
+    assert_eq!(
+        custom.get("parliament_lifecycle_v1").unwrap(),
+        &norito::json::to_value(
+            &lifecycle
+                .to_custom_parameter()
+                .expect("canonical lifecycle")
+        )
+        .unwrap()
+    );
+    let baseline = ParliamentLifecycleParametersV1::default();
+    assert_eq!(lifecycle.sortition, baseline.sortition);
+    assert_eq!(lifecycle.body_sizes, baseline.body_sizes);
+    assert_eq!(lifecycle.lifecycle.public_finding_window_ms, 1_800_000);
+    assert_eq!(lifecycle.lifecycle.enactment_delay_ms, 0);
+    let cadence = chain_parameters
+        .get("sumeragi")
+        .unwrap()
+        .get("block_cadence_ms")
+        .unwrap()
+        .as_u64()
+        .unwrap();
+    let fresh = bootstrap
+        .validate(cadence)
+        .expect("4-second bootstrap capacity");
+    assert_eq!(
+        (
+            fresh.opportunities,
+            fresh.ballots_per_block,
+            fresh.capacity,
+            fresh.required
+        ),
+        (449, 7, 3143, 3000)
+    );
+    let retained = parameters
+        .validate(1_000)
+        .expect("1-second retained capacity");
+    assert_eq!(
+        (
+            retained.opportunities,
+            retained.ballots_per_block,
+            retained.capacity,
+            retained.required
+        ),
+        (1799, 3, 5397, 4000)
+    );
+    let committed = parameters
+        .to_custom_parameter()
+        .expect("canonical ballot parameters");
+    assert_eq!(
+        ParliamentBallotParametersV1::from_custom_parameter(&committed).unwrap(),
+        parameters
+    );
+    assert_eq!(bootstrap.vote_notice_ms, parameters.vote_notice_ms);
+    assert_eq!(bootstrap.casting_window_ms, parameters.casting_window_ms);
+    let frozen = FrozenParliamentAttemptPolicyV1::freeze_v1(
+        &crate::test_support::pipeline(),
+        &lifecycle,
+        Some(&parameters),
+        1_000,
+        3_600,
+    )
+    .expect("freeze the retained public Taira policy at admission");
+    let seal = ledger().seal(&seated()).unwrap();
+    let mut facts = seal_facts(&seal);
+    let default_rule = facts.policy.decision_rule;
+    facts.policy = frozen
+        .ballot_policy(RiskTierV1::Standard, ParliamentBody::PolicyJury)
+        .unwrap();
+    assert_eq!(facts.policy.decision_rule, default_rule);
+    let mut board = BallotBoardV1::sealed(&seal, facts).unwrap();
+    let opening_ms = SEALED_MS + 60_000;
+    assert_eq!(board.schedule_opening(SEALED_MS).unwrap(), opening_ms);
+    assert!(!board.opening_due(opening_ms - 1));
+    board
+        .open(GovernanceAnchorV1 {
+            timestamp_ms: opening_ms,
+            ..OPENING
+        })
+        .unwrap();
+    let clock_ms = opening_ms + 90_000;
+    let established = board
+        .establish_casting_clock(OPENING_HEIGHT + 1, clock_ms)
+        .unwrap();
+    let closing_ms = clock_ms + 1_800_000;
+    assert_eq!(established.closing_ms, closing_ms);
+    let authorization = crate::test_support::prove_fixture(
+        board.context(),
+        &crate::test_support::FIXTURE_BALLOTS[AYE_0],
+    );
+    // Pinned 28-bit stamp for member 0's real proof under the retained Taira policy.
+    let ballot = canonical_bytes(&crate::test_support::envelope_of(
+        &authorization,
+        crate::test_support::offset_nonce(14_974_095),
+    ));
+    let mut before_deadline = boards(board.clone());
+    let mut at_deadline = before_deadline.clone();
+    let submit = |target: &mut BTreeMap<_, _>, timestamp_ms| {
+        execute_block_ballot_v1(
+            network_id(),
+            target,
+            &ballot,
+            height(OPENING_HEIGHT + 2),
+            timestamp_ms,
+            0,
+        )
+        .expect("native ballot admission")
+    };
+    assert!(matches!(
+        submit(&mut before_deadline, closing_ms - 1),
+        BlockBallotDecisionV1::Accepted(_)
+    ));
+    assert_eq!(
+        rejected(&submit(&mut at_deadline, closing_ms)),
+        Some(AnonymousBallotRejectionV1::OutsideCastingWindow)
+    );
+    assert_eq!(at_deadline, boards(board.clone()));
+    assert!(board.casting_open_at(OPENING_HEIGHT + 500, closing_ms - 1));
+    assert!(!board.casting_open_at(OPENING_HEIGHT + 2, closing_ms));
+    assert!(!board.closure_due(closing_ms - 1));
+    assert!(board.closure_due(closing_ms));
+    let result = board
+        .close(GovernanceAnchorV1 {
+            height: OPENING_HEIGHT + 2,
+            position: 0,
+            timestamp_ms: closing_ms,
+        })
+        .unwrap();
+    assert_eq!(result.outcome, BallotOutcomeV1::NoQuorum);
+    assert_eq!(
+        ParliamentBallotParametersV1::default().casting_window_ms,
+        86_400_000
+    );
+}
+
+#[test]
 fn ballots_execute_against_the_board_from_opening_to_closure() {
     let mut sealed = board();
     sealed
