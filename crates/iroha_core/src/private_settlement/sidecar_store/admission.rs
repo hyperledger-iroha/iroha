@@ -1595,4 +1595,184 @@ mod tests {
             );
         }
     }
+
+    /// A provisional share whose capsule is falsely labelled with another class than its
+    /// policy revision fixes is refused by the shared material check before the committed-state
+    /// entitlement, the store precheck and the proof, so no quota or capacity is reserved, no
+    /// record is written and no verdict is recorded. The capsule's ciphertext is sized for the
+    /// false class and every dependent digest and byte count is rebound, so only the class
+    /// differs. The same rebinding with the policy's own class is admitted after one precheck
+    /// and one verification, and a capsule of the policy's class sized for another class is
+    /// refused at the same boundary for its ciphertext.
+    #[test]
+    fn provisional_share_of_a_relabelled_capsule_class_reserves_and_verifies_nothing() {
+        use crate::{
+            kura::Kura,
+            private_settlement::sidecar_store::tests::{
+                other_capsule_padding, provisional_record_len, rebind_provisional_capsule,
+                relabel_capsule,
+            },
+            query::store::LiveQueryStore,
+            state::State,
+        };
+        use iroha_data_model::nexus::{
+            PrivateSettlementCapsulePaddingV1, PrivateSettlementValidationError,
+        };
+        use iroha_model_base::chain::ChainId;
+
+        let upload = aligned_upload();
+        let (world, _) = world_with_pool(&upload, upload.pool.clone());
+        let class = upload.material.audit_policy.body.capsule_padding;
+        let other = other_capsule_padding(class);
+        let rebound = |label, ciphertext_class: PrivateSettlementCapsulePaddingV1| {
+            let mut material = upload.material.clone();
+            relabel_capsule(&mut material.audit_capsule, ciphertext_class);
+            material.audit_capsule.padding = label;
+            rebind_provisional_capsule(&mut material);
+            material
+        };
+
+        // Accepted edge: the rebinding with the policy's class reproduces the upload.
+        let same = rebound(class, class);
+        assert_eq!(same, upload.material);
+        assert_eq!(admit_counting(&world, &same, Ok(()), true), (Ok(()), 1, 1));
+
+        let refused = (
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar),
+            0,
+            0,
+        );
+        let relabelled = rebound(other, other);
+        assert_eq!(
+            relabelled.audit_capsule.ciphertext.len(),
+            other.ciphertext_bytes()
+        );
+        assert_eq!(
+            relabelled.validate(),
+            Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+        );
+        assert_eq!(
+            admit_counting(&world, &relabelled, Ok(()), true),
+            refused,
+            "a relabelled class is refused before the precheck and the proof"
+        );
+        let oversized = rebound(class, other);
+        assert_eq!(
+            oversized.validate(),
+            Err(PrivateSettlementValidationError::InvalidAuditCapsuleCiphertext)
+        );
+        assert_eq!(admit_counting(&world, &oversized, Ok(()), true), refused);
+
+        // Against a store whose byte budget admits exactly one record of the upload: the
+        // refusal writes nothing and reserves nothing, so the upload still fits afterwards.
+        let total = provisional_record_len(&upload.material, 11)
+            + super::super::PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1;
+        let temp = tempfile::tempdir().expect("temporary parent");
+        let root = temp.path().join("relabelled-share");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::new(4, total).expect("bounded store config"),
+        )
+        .expect("store");
+        let files = || {
+            let mut names = std::fs::read_dir(&root)
+                .expect("store directory")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let empty = files();
+        let state = State::new_with_chain_and_network_id_for_testing(
+            world_with_pool(&upload, upload.pool.clone()).0,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+            ChainId::from("private-settlement-relabelled-share"),
+            upload.material.manifest.network_id,
+        );
+        assert_eq!(
+            admit_private_settlement_provisional_upload_v1(
+                &state.view(),
+                &store,
+                relabelled.clone(),
+                11
+            )
+            .map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+        );
+        assert_eq!(files(), empty, "a refused share writes nothing");
+        let admission = store
+            .precheck_provisional_admission_v1(&upload.material, 11)
+            .expect("the refusal reserved nothing");
+        assert_eq!(
+            publish_assumed_verified(admission, &upload.material),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+    }
+
+    /// Fresh admission refuses a self-consistent audit policy whose digest differs from the
+    /// committed governance revision of the pool, before the store precheck and the proof.
+    /// Both substitutes share the committed revision's lineage (data space, policy id, revision
+    /// and key epoch): one fixes another class, the other the same class under a fresh auditor
+    /// encryption key. Each is admitted under its own committed governance.
+    #[test]
+    fn substituted_policy_body_is_refused_before_precheck_and_proof() {
+        use crate::private_settlement::sidecar_store::tests::{
+            other_capsule_padding, sidecar_fixture_with_padding,
+        };
+        use iroha_data_model::nexus::PrivateSettlementAuditPolicyV1;
+
+        let committed = aligned_upload();
+        let (_, committed_key) = world_with_pool(&committed, committed.pool.clone());
+        let committed_policy = &committed.material.audit_policy;
+        let class = committed_policy.body.capsule_padding;
+        let lineage = |policy: &PrivateSettlementAuditPolicyV1| {
+            (
+                policy.body.dataspace_id,
+                policy.body.policy_id,
+                policy.body.revision,
+                policy.body.key_epoch,
+            )
+        };
+        for (label, substitute) in [
+            (
+                "another class",
+                aligned_upload_from(
+                    sidecar_fixture_with_padding(other_capsule_padding(class)),
+                    false,
+                ),
+            ),
+            ("the same class", aligned_upload()),
+        ] {
+            let policy = &substitute.material.audit_policy;
+            assert_eq!(lineage(policy), lineage(committed_policy), "{label}");
+            assert_ne!(
+                policy.policy_digest, committed_policy.policy_digest,
+                "{label}"
+            );
+            substitute
+                .material
+                .validate()
+                .expect("a self-consistent substitute");
+            let (mut world, key) = world_with_pool(&substitute, substitute.pool.clone());
+            assert_eq!(key, committed_key, "{label}");
+            assert_eq!(
+                admit_counting(&world, &substitute.material, Ok(()), true),
+                (Ok(()), 1, 1),
+                "{label}: admitted under its own governance"
+            );
+            world
+                .private_settlement_governance
+                .insert(key, committed.governance.clone());
+            assert_eq!(
+                admit_counting(&world, &substitute.material, Ok(()), true),
+                (
+                    Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible),
+                    0,
+                    0
+                ),
+                "{label}: refused under the committed revision"
+            );
+        }
+    }
 }

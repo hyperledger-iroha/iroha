@@ -269,6 +269,16 @@ impl PrivateSettlementPoolGovernanceExtV1 for PrivateSettlementPoolGovernancePro
 }
 
 /// Authorize one retained capsule against an exact governance projection.
+///
+/// Precondition: `view` comes from the validated durable read,
+/// `PrivateSettlementFileSidecarStoreV1::auditor_material_v1`. That read decodes the
+/// canonical record and validates its payload against the stored policy, capsule class
+/// included, before it constructs the view, and refuses a record whose capsule does not
+/// match that policy as corrupt. This function then authenticates the stored policy
+/// against the governance lineage at the original authority height, and the access policy
+/// and signer at `authoritative_height`; it does not validate the record again. A caller
+/// holding a view from any other source must validate it against the authenticated
+/// original policy before calling this.
 pub(super) fn authorize_private_settlement_auditor_view_against_governance_v1(
     governance: &PrivateSettlementPoolGovernanceProjectionV1,
     network_id: &iroha_data_model::NetworkId,
@@ -735,6 +745,15 @@ pub struct PrivateSettlementSuccessorFrontierV1 {
     pub(super) tree_size: u64,
     pub(super) leaf: Option<[u8; 32]>,
     pub(super) ommers: Vec<[u8; 32]>,
+}
+
+#[cfg(any(test, feature = "iroha-core-tests"))]
+impl PrivateSettlementSuccessorFrontierV1 {
+    /// The epoch and root this frontier commits, for fixtures outside this
+    /// module that bind a statement to a governed pool head.
+    pub(crate) const fn epoch_and_root_for_tests_v1(&self) -> (u64, PrivacyRootV1) {
+        (self.epoch, self.root)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Encode, norito::NoritoSchema)]
@@ -1234,6 +1253,26 @@ mod tests {
     use super::*;
     use crate::private_settlement::sidecar_store::tests::sidecar_fixture;
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
+
+    #[test]
+    fn successor_epoch_and_root_for_tests_are_the_frontier_fields() {
+        let pool = PrivateSettlementPoolStateV1::bootstrap(
+            route(1),
+            PrivacyPoolIdV1::new([0x11; 32]),
+            Hash::new(b"restricted pool policy"),
+            &[commitment(0x21)],
+        )
+        .expect("governed pool");
+        let successor = pool
+            .successor(&[commitment(0x41), commitment(0x42), commitment(0x43)])
+            .expect("successor frontier");
+        assert_eq!(
+            successor.epoch_and_root_for_tests_v1(),
+            (successor.epoch, successor.root)
+        );
+        assert_eq!(successor.epoch, pool.epoch() + 1);
+        assert_ne!(successor.root, pool.root());
+    }
 
     #[test]
     fn pool_state_and_governance_frames_keep_their_declared_owner_roots() {

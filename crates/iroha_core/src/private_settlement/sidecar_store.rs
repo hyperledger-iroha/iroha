@@ -4061,6 +4061,27 @@ impl DurableSidecarMutationFailureV1 {
     }
 }
 
+/// The `max_total_bytes` an empty store needs to admit `material` stored at
+/// `stored_at_height`: the record's canonical frame, measured as the
+/// provisional precheck measures it, plus the one growth reserve
+/// [`admit_new_record_v1`] charges for it. Route tests use it to place a
+/// store exactly one byte short of an upload's need.
+///
+/// # Panics
+/// If the material has no canonical frame.
+#[cfg(any(test, feature = "iroha-core-tests"))]
+#[doc(hidden)]
+pub fn private_settlement_empty_store_admission_bytes_for_tests_v1(
+    material: &PrivateSettlementProvisionalLegMaterialV1,
+    stored_at_height: u64,
+) -> u64 {
+    let candidate =
+        DurablePrivateSettlementProvisionalSidecarV1::new(material.clone(), stored_at_height);
+    u64::try_from(norito::canonical_frame_len(&candidate).expect("canonical provisional frame"))
+        .expect("frame length fits u64")
+        + PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1
+}
+
 /// Decide whether one new record of `encoded_len` bytes may enter the store.
 ///
 /// This is the only capacity gate. It runs before a new record is written
@@ -5074,8 +5095,14 @@ pub(crate) mod tests {
         min_approvals: u8,
         ordinal: u8,
     ) -> SidecarFixtureV1 {
-        let material =
-            aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(min_approvals, ordinal);
+        restricted_fixture_from(aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
+            min_approvals,
+            ordinal,
+        ))
+    }
+
+    /// The restricted sidecar fixture of one core-privacy fixture leg, stored at height 11.
+    fn restricted_fixture_from(material: ApsSidecarMaterialFixtureV1) -> SidecarFixtureV1 {
         let parts = material.sidecar;
         let sidecar = PrivateSettlementRestrictedSidecarV1 {
             manifest: parts.manifest,
@@ -5096,6 +5123,190 @@ pub(crate) mod tests {
             pool_governance: material.pool_governance,
             plaintext: material.plaintext,
         }
+    }
+
+    /// The canonical fixture leg built under a policy revision fixing `padding` and sealed in
+    /// that class. With `KiB16` it is built exactly as [`sidecar_fixture`].
+    pub fn sidecar_fixture_with_padding(
+        padding: iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1,
+    ) -> SidecarFixtureV1 {
+        restricted_fixture_from(aps_sidecar_material_fixture_with_accounts_v1(
+            1,
+            0,
+            ApsSettlementAccountsV1::with_algorithm(Algorithm::Ed25519),
+            padding,
+        ))
+    }
+
+    /// A class other than `class`, for wrong-class negatives.
+    pub(crate) fn other_capsule_padding(
+        class: iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1,
+    ) -> iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1 {
+        use iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1::{KiB16, KiB64};
+        if class == KiB64 { KiB16 } else { KiB64 }
+    }
+
+    /// Label a capsule with `class` and size its ciphertext for that class, keeping every other
+    /// byte: a correctly sized ciphertext falsely labelled when `class` is not its policy's.
+    pub(crate) fn relabel_capsule(
+        capsule: &mut PrivateSettlementAuditCapsuleV1,
+        class: iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1,
+    ) {
+        capsule.padding = class;
+        capsule.ciphertext.resize(class.ciphertext_bytes(), 0xA5);
+    }
+
+    /// Rebind everything that depends on a provisional leg's audit capsule after the capsule
+    /// changed: the statement and delta capsule digests, the delta statement digest, the
+    /// manifest leg's delta and payload digests and the availability body's payload digest and
+    /// byte count.
+    pub(crate) fn rebind_provisional_capsule(
+        material: &mut PrivateSettlementProvisionalLegMaterialV1,
+    ) {
+        let capsule_digest = material.audit_capsule.digest().expect("capsule digest");
+        material.statement.audit_capsule_digest = capsule_digest;
+        material.delta.capsule_digest = capsule_digest;
+        material.delta.statement_digest = material.statement.digest().expect("statement digest");
+        let delta_digest = material.delta.digest().expect("delta digest");
+        let payload_digest = material.payload_digest().expect("payload digest");
+        let payload_bytes = u32::try_from(
+            material
+                .sidecar_material_bytes_len()
+                .expect("material byte count"),
+        )
+        .expect("fixture material byte bound");
+        let ordinal = material.statement.leg_ordinal;
+        let leg = material
+            .manifest
+            .legs
+            .iter_mut()
+            .find(|leg| leg.ordinal == ordinal)
+            .expect("fixture leg");
+        leg.delta_digest = delta_digest;
+        leg.payload_digest = payload_digest;
+        material.availability_body.payload_digest = payload_digest;
+        material.availability_body.payload_bytes = payload_bytes;
+    }
+
+    /// As [`rebind_provisional_capsule`] for a certified leg, which also re-signs the
+    /// availability certificate by three fixture validators and names its digest in the
+    /// manifest leg.
+    pub(crate) fn rebind_certified_capsule(
+        manifest: &mut AtomicPrivateSettlementV1,
+        payload: &mut PrivateSettlementLegPayloadV1,
+        validator_keys: &[KeyPair],
+    ) {
+        let capsule_digest = payload.audit_capsule.digest().expect("capsule digest");
+        payload.statement.audit_capsule_digest = capsule_digest;
+        payload.delta.capsule_digest = capsule_digest;
+        payload.delta.statement_digest = payload.statement.digest().expect("statement digest");
+        let delta_digest = payload.delta.digest().expect("delta digest");
+        let payload_digest = payload.payload_digest().expect("payload digest");
+        payload.availability.body.payload_digest = payload_digest;
+        payload.availability.body.payload_bytes = u32::try_from(
+            payload
+                .sidecar_material_bytes_len()
+                .expect("payload byte count"),
+        )
+        .expect("fixture payload byte bound");
+        let preimage = payload
+            .availability
+            .signature_preimage()
+            .expect("availability preimage");
+        let signatures = validator_keys[..3]
+            .iter()
+            .map(|key| {
+                Signature::try_new(key.private_key(), &preimage)
+                    .expect("availability signature")
+                    .payload()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        let signature_refs = signatures.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        payload.availability.aggregate_signature =
+            iroha_crypto::bls_normal_aggregate_signatures(&signature_refs)
+                .expect("availability aggregate");
+        let ordinal = payload.statement.leg_ordinal;
+        let leg = manifest
+            .legs
+            .iter_mut()
+            .find(|leg| leg.ordinal == ordinal)
+            .expect("fixture leg");
+        leg.delta_digest = delta_digest;
+        leg.payload_digest = payload_digest;
+        leg.availability_certificate_digest =
+            payload.availability.digest().expect("availability digest");
+    }
+
+    /// `sidecar` with its capsule relabelled to `class` and every dependent binding rebound.
+    /// With the policy's own class this is `sidecar` again; with another class only the class
+    /// check refuses it.
+    pub(crate) fn relabelled_sidecar(
+        sidecar: &PrivateSettlementRestrictedSidecarV1,
+        validator_keys: &[KeyPair],
+        class: iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1,
+    ) -> PrivateSettlementRestrictedSidecarV1 {
+        let mut relabelled = sidecar.clone();
+        relabel_capsule(&mut relabelled.payload.audit_capsule, class);
+        rebind_certified_capsule(
+            &mut relabelled.manifest,
+            &mut relabelled.payload,
+            validator_keys,
+        );
+        relabelled
+    }
+
+    /// Rewrite the certified record of `digest` under the store directory `root` in place, as
+    /// a writer with access to that directory could: its capsule is relabelled to `class` and
+    /// every dependent binding rebound, the record is canonically re-encoded and the file keeps
+    /// its name. Returns the shared-boundary verdict on the rewritten leg.
+    pub(crate) fn rewrite_stored_capsule_class(
+        root: &std::path::Path,
+        digest: Hash,
+        validator_keys: &[KeyPair],
+        class: iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1,
+    ) -> Result<(), iroha_data_model::nexus::PrivateSettlementValidationError> {
+        let path = root.join(sidecar_file_name_v1(digest));
+        let bytes = fs::read(&path).expect("stored record");
+        let mut record = norito::decode_canonical::<DurablePrivateSettlementSidecarV1>(&bytes)
+            .expect("stored record decodes");
+        relabel_capsule(&mut record.sidecar.payload.audit_capsule, class);
+        rebind_certified_capsule(
+            &mut record.sidecar.manifest,
+            &mut record.sidecar.payload,
+            validator_keys,
+        );
+        fs::write(
+            &path,
+            norito::encode_canonical(&record).expect("rewritten record encodes"),
+        )
+        .expect("rewrite record");
+        record
+            .sidecar
+            .payload
+            .validate_against(&record.sidecar.manifest, &record.sidecar.policy)
+            .map(|_| ())
+    }
+
+    /// As [`rewrite_stored_capsule_class`] for the provisional record of `digest`.
+    pub(crate) fn rewrite_provisional_capsule_class(
+        root: &std::path::Path,
+        digest: Hash,
+        class: iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1,
+    ) -> Result<(), iroha_data_model::nexus::PrivateSettlementValidationError> {
+        let path = root.join(provisional_file_name_v1(digest));
+        let bytes = fs::read(&path).expect("provisional record");
+        let mut record =
+            norito::decode_canonical::<DurablePrivateSettlementProvisionalSidecarV1>(&bytes)
+                .expect("provisional record decodes");
+        relabel_capsule(&mut record.material.audit_capsule, class);
+        rebind_provisional_capsule(&mut record.material);
+        fs::write(
+            &path,
+            norito::encode_canonical(&record).expect("rewritten provisional record encodes"),
+        )
+        .expect("rewrite provisional record");
+        record.material.validate()
     }
 
     fn extend_sidecar_retention(fixture: &mut SidecarFixtureV1, retention_until_height: u64) {
@@ -7870,5 +8081,458 @@ pub(crate) mod tests {
             .expect_err("tamper must fail"),
             PrivateSettlementSidecarStoreErrorV1::Corrupt
         );
+    }
+
+    /// Certified upload refuses a capsule falsely labelled with another class than its policy
+    /// revision fixes. Its ciphertext is sized for the false class and every dependent digest,
+    /// byte count and the availability certificate are rebound, so the class check alone
+    /// differs from the stored fixture: the shared boundary names the class mismatch, the store
+    /// answers its redacted invalid-sidecar refusal, and neither `store` nor `promote` writes a
+    /// record or releases the provisional copy. The same rebinding with the policy's own class
+    /// reproduces the fixture, which promotes. A capsule labelled with the policy's class but
+    /// sized for another is a ciphertext refusal, and a capsule whose digest was not rebound a
+    /// digest refusal.
+    #[test]
+    fn certified_upload_refuses_a_capsule_relabelled_with_another_class() {
+        use iroha_data_model::nexus::PrivateSettlementValidationError;
+        let fixture = sidecar_fixture();
+        let class = fixture.sidecar.policy.body.capsule_padding;
+        let other = other_capsule_padding(class);
+        let digest = fixture.sidecar.payload_digest();
+
+        // Accepted edge: the rebinding itself changes nothing under the policy's class.
+        assert_eq!(
+            relabelled_sidecar(&fixture.sidecar, &fixture.validator_keys, class),
+            fixture.sidecar
+        );
+
+        let relabelled = relabelled_sidecar(&fixture.sidecar, &fixture.validator_keys, other);
+        assert_eq!(relabelled.payload.audit_capsule.padding, other);
+        assert_eq!(
+            relabelled.payload.audit_capsule.ciphertext.len(),
+            other.ciphertext_bytes()
+        );
+        verify_private_settlement_availability_certificate_v1(
+            &relabelled.payload.availability,
+            &relabelled.authority,
+        )
+        .expect("the rebound certificate verifies");
+        assert_eq!(
+            relabelled
+                .payload
+                .validate_against(&relabelled.manifest, &relabelled.policy)
+                .map(|_| ()),
+            Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+        );
+        assert_eq!(
+            relabelled.validate(),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+        );
+        let relabelled_digest = relabelled.payload_digest();
+        assert_ne!(relabelled_digest, digest);
+
+        // Failing controls: the policy's class with another class's ciphertext size, and the
+        // false class without the capsule digest rebound, refuse for their own reasons.
+        let mut oversized = fixture.sidecar.clone();
+        oversized
+            .payload
+            .audit_capsule
+            .ciphertext
+            .resize(other.ciphertext_bytes(), 0xA5);
+        rebind_certified_capsule(
+            &mut oversized.manifest,
+            &mut oversized.payload,
+            &fixture.validator_keys,
+        );
+        assert_eq!(
+            oversized
+                .payload
+                .validate_against(&oversized.manifest, &oversized.policy)
+                .map(|_| ()),
+            Err(PrivateSettlementValidationError::InvalidAuditCapsuleCiphertext)
+        );
+        let mut stale_digest = fixture.sidecar.clone();
+        relabel_capsule(&mut stale_digest.payload.audit_capsule, class);
+        stale_digest.payload.audit_capsule.nonce[0] ^= 1;
+        assert_eq!(
+            stale_digest
+                .payload
+                .validate_against(&stale_digest.manifest, &stale_digest.policy)
+                .map(|_| ()),
+            Err(PrivateSettlementValidationError::AuditCapsuleDigestMismatch)
+        );
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("relabelled-class-upload");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open store");
+        let files = |root: &std::path::Path| {
+            let mut names = fs::read_dir(root)
+                .expect("store directory")
+                .map(|entry| entry.expect("entry").file_name())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let empty = files(&root);
+        assert_eq!(
+            store.store(relabelled.clone()),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+        );
+        assert_eq!(files(&root), empty, "a refused upload writes nothing");
+        assert_eq!(
+            store.public_status(relabelled_digest, 12).map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::Unavailable)
+        );
+
+        // Promotion of the provisional copy: the relabelled certificate is refused and the
+        // provisional record stays; the fixture's own certificate promotes it.
+        store
+            .store_provisional_unverified_for_tests(provisional_material_fixture(&fixture), 11)
+            .expect("provisional copy");
+        let with_provisional = files(&root);
+        assert_eq!(
+            store.promote(relabelled),
+            Err(PrivateSettlementSidecarStoreErrorV1::InvalidSidecar)
+        );
+        assert_eq!(files(&root), with_provisional);
+        assert_eq!(
+            store.public_status(digest, 12).map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::Unavailable)
+        );
+        assert_eq!(
+            store.promote(fixture.sidecar.clone()),
+            Ok(PrivateSettlementSidecarStoreOutcomeV1::Stored)
+        );
+        assert_eq!(
+            store
+                .fetch_for_auditor(digest, &fixture.auditor, 12)
+                .expect("promoted leg")
+                .audit_capsule
+                .padding,
+            class
+        );
+    }
+
+    /// A stored record rewritten on disk with its capsule relabelled to another class, every
+    /// dependent binding rebound and the record canonically re-encoded under its old name, is
+    /// refused: at the next read of a running store and at restart, for certified and for
+    /// provisional records. Rewriting with the policy's own class leaves the record as it was,
+    /// and the store keeps serving it.
+    #[test]
+    fn rewritten_capsule_class_in_a_stored_record_is_refused_at_read_and_restart() {
+        use iroha_data_model::nexus::PrivateSettlementValidationError;
+        let fixture = sidecar_fixture();
+        let class = fixture.sidecar.policy.body.capsule_padding;
+        let other = other_capsule_padding(class);
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("rewritten-class-records");
+        let open = || {
+            PrivateSettlementFileSidecarStoreV1::open(
+                &root,
+                PrivateSettlementSidecarStoreConfigV1::default(),
+            )
+        };
+
+        let store = open().expect("open store");
+        store.store(fixture.sidecar.clone()).expect("store");
+        let record = fs::read(root.join(sidecar_file_name_v1(digest))).expect("record");
+        assert_eq!(
+            rewrite_stored_capsule_class(&root, digest, &fixture.validator_keys, class),
+            Ok(())
+        );
+        assert_eq!(
+            fs::read(root.join(sidecar_file_name_v1(digest))).expect("record"),
+            record,
+            "rewriting with the policy's class reproduces the record"
+        );
+        assert_eq!(
+            store
+                .fetch_for_auditor(digest, &fixture.auditor, 12)
+                .expect("unchanged record serves")
+                .audit_capsule
+                .padding,
+            class
+        );
+
+        assert_eq!(
+            rewrite_stored_capsule_class(&root, digest, &fixture.validator_keys, other),
+            Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+        );
+        assert_eq!(
+            store
+                .fetch_for_auditor(digest, &fixture.auditor, 12)
+                .map(|view| view.audit_capsule.padding),
+            Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+        );
+        assert_eq!(
+            store.public_status(digest, 12).map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+        );
+        drop(store);
+        assert_eq!(
+            open().map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+        );
+
+        // The provisional record.
+        let provisional_root = temp.path().join("rewritten-class-provisional");
+        let material = provisional_material_fixture(&fixture);
+        let provisional_digest = material.payload_digest().expect("provisional digest");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &provisional_root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open provisional store");
+        store
+            .store_provisional_unverified_for_tests(material, 11)
+            .expect("provisional record");
+        drop(store);
+        assert_eq!(
+            rewrite_provisional_capsule_class(&provisional_root, provisional_digest, class),
+            Ok(())
+        );
+        PrivateSettlementFileSidecarStoreV1::open(
+            &provisional_root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("an unchanged provisional record reopens");
+        assert_eq!(
+            rewrite_provisional_capsule_class(&provisional_root, provisional_digest, other),
+            Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+        );
+        assert_eq!(
+            PrivateSettlementFileSidecarStoreV1::open(
+                &provisional_root,
+                PrivateSettlementSidecarStoreConfigV1::default(),
+            )
+            .map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+        );
+    }
+
+    /// Historical audit reads keep the original revision's class after a rotation to a policy
+    /// of another class. A retained capsule is opened under the original policy, whose class
+    /// it carries, with the access authority of the successor; the predecessor's credentials
+    /// are stale and read nothing. The read is denied when the view presents the successor
+    /// policy as the capsule's own. A retained record rewritten with the successor's class,
+    /// every dependent binding and the availability certificate rebound, is refused as corrupt
+    /// by the validated record read, which is where the class is refused: the authorization
+    /// stage takes its view only from that read.
+    #[test]
+    fn historical_audit_read_keeps_the_original_class_after_rotation_to_another() {
+        use iroha_data_model::nexus::PrivateSettlementValidationError;
+        let mut fixture = sidecar_fixture();
+        extend_sidecar_retention(&mut fixture, 600);
+        let original_class = fixture.sidecar.policy.body.capsule_padding;
+        let successor_class = other_capsule_padding(original_class);
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path().join("class-rotated-auditor-access");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            &root,
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("open store");
+        store.store(fixture.sidecar.clone()).expect("store");
+
+        let successor_signing = KeyPair::from_seed(vec![0xD3; 32], Algorithm::Ed25519);
+        let mut successor_hybrid_rng =
+            iroha_crypto::rng_from_seed_slice(b"class-rotated auditor encryption key");
+        let successor_hybrid =
+            HybridKeyPair::generate(&mut successor_hybrid_rng).expect("successor hybrid key");
+        let mut body = make_successor_policy(
+            &fixture,
+            fixture.auditor.clone(),
+            &successor_signing,
+            &successor_hybrid,
+        )
+        .body;
+        body.capsule_padding = successor_class;
+        let successor_policy =
+            PrivateSettlementAuditPolicyV1::new(body).expect("successor policy of another class");
+        let successor_governance = successor_governance_projection(&fixture, &successor_policy);
+        let historical_view = store
+            .auditor_material_v1(digest, 500)
+            .expect("retained historical capsule");
+        assert_eq!(historical_view.policy, fixture.sidecar.policy);
+        assert_eq!(historical_view.audit_capsule.padding, original_class);
+        let authorize = |view: PrivateSettlementAuditorSidecarViewV1| {
+            authorize_private_settlement_auditor_view_against_governance_v1(
+                &successor_governance,
+                &fixture.sidecar.manifest.network_id,
+                &successor_policy,
+                successor_signing.public_key(),
+                500,
+                view,
+            )
+        };
+
+        // Permitted: the original class under the original revision, read with the
+        // successor's access authority.
+        let historical = authorize(historical_view.clone()).expect("historical read");
+        assert_eq!(historical.view.audit_capsule.padding, original_class);
+        assert_eq!(historical.view.policy.body.capsule_padding, original_class);
+        assert_eq!(historical.access_policy, successor_policy);
+        assert_eq!(
+            historical.access_policy.body.capsule_padding,
+            successor_class
+        );
+
+        // Denied: the predecessor's stale credentials, as its own access policy with its key
+        // or as its key under the successor policy.
+        for (label, access_policy, signing_key) in [
+            (
+                "predecessor policy and key",
+                &fixture.sidecar.policy,
+                fixture.signing.public_key(),
+            ),
+            (
+                "predecessor key under the successor policy",
+                &successor_policy,
+                fixture.signing.public_key(),
+            ),
+        ] {
+            assert_eq!(
+                authorize_private_settlement_auditor_view_against_governance_v1(
+                    &successor_governance,
+                    &fixture.sidecar.manifest.network_id,
+                    access_policy,
+                    signing_key,
+                    500,
+                    historical_view.clone(),
+                )
+                .map(|_| ()),
+                Err(PrivateSettlementSidecarStoreErrorV1::Unavailable),
+                "{label}"
+            );
+        }
+
+        // Denied: the successor policy presented as the capsule's own.
+        let mut successor_as_original = historical_view.clone();
+        successor_as_original.policy = successor_policy.clone();
+        assert_eq!(
+            successor_as_original
+                .audit_capsule
+                .validate_against(&successor_as_original.policy),
+            Err(PrivateSettlementValidationError::AuditCapsuleBindingMismatch)
+        );
+        assert_eq!(
+            authorize(successor_as_original).map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::Unavailable)
+        );
+
+        // Denied: the retained capsule relabelled with the successor's class. The shared
+        // check refuses it, and a record rewritten that way is refused by the read before the
+        // authorization stage, where it is never presented.
+        let mut relabelled = historical_view;
+        relabel_capsule(&mut relabelled.audit_capsule, successor_class);
+        assert_eq!(
+            relabelled
+                .audit_capsule
+                .validate_against(&relabelled.policy),
+            Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+        );
+        assert_eq!(
+            rewrite_stored_capsule_class(&root, digest, &fixture.validator_keys, successor_class),
+            Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+        );
+        assert_eq!(
+            store.auditor_material_v1(digest, 500).map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+        );
+    }
+
+    /// An approval made for a stored record is not recorded once the record's capsule class
+    /// is rewritten on disk: the read refuses the record as corrupt, the record bytes stay as
+    /// rewritten and no approval is collected. The identity rewrite records the same approval.
+    #[test]
+    fn approval_for_a_rewritten_class_record_is_not_recorded() {
+        use iroha_data_model::nexus::PrivateSettlementValidationError;
+        let fixture = sidecar_fixture();
+        let class = fixture.sidecar.policy.body.capsule_padding;
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("tempdir");
+        for (label, rewrite_class) in [("identity", class), ("other", other_capsule_padding(class))]
+        {
+            let root = temp.path().join(label);
+            let store = PrivateSettlementFileSidecarStoreV1::open(
+                &root,
+                PrivateSettlementSidecarStoreConfigV1::default(),
+            )
+            .expect("open store");
+            store.store(fixture.sidecar.clone()).expect("store");
+            let approval = audit_approval(&store, &fixture, digest, 12);
+            let rewritten =
+                rewrite_stored_capsule_class(&root, digest, &fixture.validator_keys, rewrite_class);
+            let record = fs::read(root.join(sidecar_file_name_v1(digest))).expect("record");
+            let recorded = store.record_audit_approval(digest, approval, 12);
+            if rewrite_class == class {
+                assert_eq!(rewritten, Ok(()));
+                let outcome = recorded.expect("identity rewrite records");
+                assert!(outcome.newly_recorded);
+                assert_eq!(outcome.collected, 1);
+            } else {
+                assert_eq!(
+                    rewritten,
+                    Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+                );
+                assert_eq!(
+                    recorded.map(|outcome| outcome.collected),
+                    Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+                );
+                assert_eq!(
+                    fs::read(root.join(sidecar_file_name_v1(digest))).expect("record"),
+                    record,
+                    "no approval is written into the record"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn empty_store_admission_bytes_are_the_exact_capacity_edge() {
+        let material = provisional_material_fixture(&sidecar_fixture());
+        let need = private_settlement_empty_store_admission_bytes_for_tests_v1(&material, 11);
+        assert_eq!(
+            need,
+            provisional_record_len(&material, 11)
+                + PRIVATE_SETTLEMENT_SIDECAR_GROWTH_RESERVE_BYTES_V1
+        );
+        for (budget, expected) in [
+            (need, Ok(())),
+            (
+                need - 1,
+                Err(PrivateSettlementSidecarStoreErrorV1::CapacityExceeded),
+            ),
+        ] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let store = PrivateSettlementFileSidecarStoreV1::open(
+                temp.path().join("restricted-sidecars"),
+                PrivateSettlementSidecarStoreConfigV1::new(4, budget).expect("bounded store"),
+            )
+            .expect("open empty store");
+            assert_eq!(
+                store
+                    .admit_provisional_unverified_for_tests(material.clone(), 11)
+                    .map(|_| ()),
+                expected,
+                "budget {budget} of {need}"
+            );
+            assert!(
+                !temp
+                    .path()
+                    .join("restricted-sidecars")
+                    .join(provisional_file_name_v1(
+                        material.availability_body.payload_digest
+                    ))
+                    .exists(),
+                "the precheck writes no record"
+            );
+        }
     }
 }

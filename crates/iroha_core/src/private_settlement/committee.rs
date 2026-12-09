@@ -944,4 +944,328 @@ mod tests {
             Err(PrivateSettlementCommitteeErrorV1::Rejected)
         );
     }
+
+    /// Committee Prepare stages nothing for an audited leg whose self-consistent audit policy
+    /// is not the committed revision of its pool: the substitute fixes another class under the
+    /// committed revision's lineage. The same leg prepares under its own committed governance.
+    #[test]
+    fn substituted_policy_of_another_class_prepares_nothing() {
+        use crate::private_settlement::sidecar_store::tests::{
+            other_capsule_padding, sidecar_fixture_with_padding,
+        };
+
+        let committed = align_fixture_with_governed_pool(sidecar_fixture());
+        let committed_policy = &committed.restricted.sidecar.policy;
+        let substitute = align_fixture_with_governed_pool(sidecar_fixture_with_padding(
+            other_capsule_padding(committed_policy.body.capsule_padding),
+        ));
+        let policy = &substitute.restricted.sidecar.policy;
+        assert_eq!(
+            (
+                policy.body.dataspace_id,
+                policy.body.policy_id,
+                policy.body.revision,
+                policy.body.key_epoch
+            ),
+            (
+                committed_policy.body.dataspace_id,
+                committed_policy.body.policy_id,
+                committed_policy.body.revision,
+                committed_policy.body.key_epoch
+            )
+        );
+        assert_ne!(
+            policy.body.capsule_padding,
+            committed_policy.body.capsule_padding
+        );
+        assert_ne!(policy.policy_digest, committed_policy.policy_digest);
+        assert_eq!(
+            committed.governance.validate_against_policy_at(
+                policy,
+                substitute
+                    .restricted
+                    .sidecar
+                    .manifest
+                    .authority_context_height,
+            ),
+            Err(PrivateSettlementStateErrorV1::PoolGovernance)
+        );
+        let key =
+            PrivateSettlementPoolKeyV1::new(substitute.pool.route(), substitute.pool.pool_id())
+                .expect("fixture pool key");
+        assert_eq!(
+            key,
+            PrivateSettlementPoolKeyV1::new(committed.pool.route(), committed.pool.pool_id())
+                .expect("fixture pool key")
+        );
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (store, digest) = open_and_audit(&substitute, temp.path());
+        let validator = &substitute.restricted.validator;
+        let lifecycle = |store: &PrivateSettlementFileSidecarStoreV1| {
+            store
+                .fetch_for_committee(digest, validator, 12)
+                .expect("committee view")
+                .lifecycle
+        };
+        let staged = |store: &PrivateSettlementFileSidecarStoreV1| {
+            store
+                .staged_lock_evidence_v1()
+                .expect("staged-lock evidence")
+                .counts
+                .total
+        };
+        let before = lifecycle(&store);
+        let mut world = world_with_pool(&substitute, substitute.pool.clone());
+        world
+            .private_settlement_governance
+            .insert(key, committed.governance.clone());
+        assert_eq!(
+            prepare_from_world(&substitute, &world, &store, digest, validator, 12),
+            Err(PrivateSettlementCommitteeErrorV1::Rejected)
+        );
+        assert_eq!(lifecycle(&store), before, "a refused leg stages nothing");
+        assert_eq!(staged(&store), 0);
+
+        // Control: under its own committed governance the leg prepares.
+        let world = world_with_pool(&substitute, substitute.pool.clone());
+        prepare_from_world(&substitute, &world, &store, digest, validator, 12)
+            .expect("the leg prepares under its own governance");
+        assert_eq!(
+            lifecycle(&store),
+            PrivateSettlementSidecarLifecycleV1::Prepared
+        );
+        assert!(staged(&store) > 0);
+    }
+
+    /// Committee Prepare refuses an audited record rewritten on disk with its capsule
+    /// relabelled to another class and every dependent digest and the availability certificate
+    /// rebound: the store's read refuses the record, and nothing is staged. A record rewritten
+    /// with its policy's own class is unchanged and prepares.
+    #[test]
+    fn rewritten_capsule_class_in_an_audited_record_prepares_nothing() {
+        use crate::private_settlement::sidecar_store::tests::{
+            other_capsule_padding, rewrite_stored_capsule_class,
+        };
+        use iroha_data_model::nexus::PrivateSettlementValidationError;
+
+        let fixture = align_fixture_with_governed_pool(sidecar_fixture());
+        let world = world_with_pool(&fixture, fixture.pool.clone());
+        let class = fixture.restricted.sidecar.policy.body.capsule_padding;
+        let validator = &fixture.restricted.validator;
+        let keys = &fixture.restricted.validator_keys;
+        let staged = |store: &PrivateSettlementFileSidecarStoreV1| {
+            store
+                .staged_lock_evidence_v1()
+                .expect("staged-lock evidence")
+                .counts
+                .total
+        };
+
+        let unchanged = tempfile::tempdir().expect("tempdir");
+        let (store, digest) = open_and_audit(&fixture, unchanged.path());
+        assert_eq!(
+            rewrite_stored_capsule_class(
+                &unchanged.path().join("restricted-sidecars"),
+                digest,
+                keys,
+                class
+            ),
+            Ok(())
+        );
+        prepare_from_world(&fixture, &world, &store, digest, validator, 12)
+            .expect("a record rewritten with its own class prepares");
+        assert!(staged(&store) > 0);
+
+        let rewritten = tempfile::tempdir().expect("tempdir");
+        let (store, digest) = open_and_audit(&fixture, rewritten.path());
+        assert_eq!(
+            rewrite_stored_capsule_class(
+                &rewritten.path().join("restricted-sidecars"),
+                digest,
+                keys,
+                other_capsule_padding(class)
+            ),
+            Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+        );
+        assert_eq!(
+            prepare_from_world(&fixture, &world, &store, digest, validator, 12),
+            Err(PrivateSettlementCommitteeErrorV1::Rejected)
+        );
+        assert_eq!(staged(&store), 0, "a refused leg stages nothing");
+    }
+
+    /// The committee's production Prepare entry point, `PrivateSettlementPhaseSignerV1::prepare_vote`,
+    /// signs no vote and stages nothing for an otherwise eligible audited leg whose stored record
+    /// is rewritten with its capsule relabelled to another class, every dependent binding and the
+    /// availability certificate rebound. The class is the cause at the inner boundary: the
+    /// store's phase-manifest read, the first gate after the request checks, refuses the record
+    /// as corrupt, and the outward error is the redacted `Rejected`. The correct-class twin,
+    /// rewritten with its policy's own class, passes that read and the committee-authority gate
+    /// and goes on to the native proof verifier, which refuses the fixture's opaque proof without
+    /// staging or signing. That the twin is eligible at every gate before the proof is shown on
+    /// the same state and store by the test-only proof seam, which skips only the verifier and
+    /// then stages the leg.
+    #[test]
+    fn production_prepare_vote_signs_nothing_for_a_relabelled_capsule_class() {
+        use crate::{
+            kura::Kura,
+            private_settlement::{
+                global_state::{PrivateSettlementRootKeyV1, PrivateSettlementRootProvenanceV1},
+                phase::PrivateSettlementPhaseSignerV1,
+                protocol::validate_private_settlement_committee_authority_v1,
+                sidecar_store::{
+                    PrivateSettlementSidecarStoreErrorV1,
+                    tests::{
+                        other_capsule_padding, relabelled_sidecar, rewrite_stored_capsule_class,
+                    },
+                },
+            },
+            query::store::LiveQueryStore,
+            state::State,
+            sumeragi::test_chain::install_private_settlement_committee_lane_v1,
+        };
+        use iroha_crypto::HashOf;
+        use iroha_data_model::nexus::PrivateSettlementValidationError;
+        use iroha_model_base::chain::ChainId;
+
+        const HEIGHT: u64 = 12;
+        let fixture = align_fixture_with_governed_pool(sidecar_fixture());
+        let sidecar = &fixture.restricted.sidecar;
+        let manifest = &sidecar.manifest;
+        let class = sidecar.policy.body.capsule_padding;
+        let keys = &fixture.restricted.validator_keys;
+
+        let mut world = world_with_pool(&fixture, fixture.pool.clone());
+        // State startup requires the governance origin root of every governed pool.
+        world.private_settlement_roots.insert(
+            PrivateSettlementRootKeyV1 {
+                pool: PrivateSettlementPoolKeyV1::new(fixture.pool.route(), fixture.pool.pool_id())
+                    .expect("fixture pool key"),
+                epoch: fixture.pool.epoch(),
+                root: fixture.pool.root(),
+            },
+            PrivateSettlementRootProvenanceV1::Governance {
+                governance_digest: fixture.governance.governance_digest,
+                admitted_at_height: fixture.governance.lifecycle.activation_height,
+            },
+        );
+        install_private_settlement_committee_lane_v1(&mut world, &sidecar.authority);
+        let mut state = State::new_with_chain_and_network_id_for_testing(
+            world,
+            Kura::blank_kura_for_testing(),
+            LiveQueryStore::start_test(),
+            ChainId::from("private-settlement-prepare-vote-class"),
+            manifest.network_id,
+        );
+        for height in 1..=HEIGHT {
+            state.push_block_hash_for_testing(HashOf::from_untyped_unchecked(Hash::new(
+                height.to_be_bytes(),
+            )));
+        }
+        let view = state.view();
+        assert_eq!(u64::try_from(view.height()).expect("height"), HEIGHT);
+        validate_private_settlement_committee_authority_v1(
+            &view,
+            manifest.authority_context_height,
+            &sidecar.authority,
+        )
+        .expect("the leg's committee is live at its authority context");
+        let signer = PrivateSettlementPhaseSignerV1::new(
+            keys.iter()
+                .find(|key| PeerId::from(key.public_key().clone()) == fixture.restricted.validator)
+                .expect("the fixture validator's committee key")
+                .clone(),
+        )
+        .expect("BLS committee key");
+        let staged = |store: &PrivateSettlementFileSidecarStoreV1| {
+            store
+                .staged_lock_evidence_v1()
+                .expect("staged-lock evidence")
+                .counts
+                .total
+        };
+        let rewritten_store = |rewrite_class| {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let (store, digest) = open_and_audit(&fixture, temp.path());
+            let rewritten = rewrite_stored_capsule_class(
+                &temp.path().join("restricted-sidecars"),
+                digest,
+                keys,
+                rewrite_class,
+            );
+            (temp, store, digest, rewritten)
+        };
+
+        // The wrong class: refused at the store read, redacted outward, nothing signed or staged.
+        // The request carries the manifest the rewritten record now holds.
+        let other = other_capsule_padding(class);
+        let (_wrong_root, store, digest, rewritten) = rewritten_store(other);
+        assert_eq!(
+            rewritten,
+            Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+        );
+        let relabelled_manifest = relabelled_sidecar(sidecar, keys, other).manifest;
+        relabelled_manifest
+            .validate()
+            .expect("the relabelled manifest is well formed");
+        assert_eq!(
+            store
+                .validate_phase_manifest(digest, signer.peer_id(), &relabelled_manifest, HEIGHT)
+                .map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::Corrupt)
+        );
+        assert_eq!(
+            signer
+                .prepare_vote(&view, &store, &relabelled_manifest, digest, HEIGHT)
+                .map(|_| ()),
+            Err(PrivateSettlementCommitteeErrorV1::Rejected),
+            "no vote is signed"
+        );
+        assert_eq!(staged(&store), 0, "nothing is staged");
+
+        // The twin: past the read and the committee gate to the proof verifier.
+        let (_twin_root, store, digest, rewritten) = rewritten_store(class);
+        assert_eq!(rewritten, Ok(()));
+        let lifecycle = |store: &PrivateSettlementFileSidecarStoreV1| {
+            store
+                .fetch_for_committee(digest, &fixture.restricted.validator, HEIGHT)
+                .expect("committee view")
+                .lifecycle
+        };
+        assert_eq!(
+            store
+                .validate_phase_manifest(digest, signer.peer_id(), manifest, HEIGHT)
+                .map(|(_, authority)| authority),
+            Ok(sidecar.authority.clone())
+        );
+        assert_eq!(
+            signer
+                .prepare_vote(&view, &store, manifest, digest, HEIGHT)
+                .map(|_| ()),
+            Err(PrivateSettlementCommitteeErrorV1::Rejected),
+            "the native verifier refuses the fixture's opaque proof"
+        );
+        assert_eq!(staged(&store), 0);
+        assert_eq!(
+            lifecycle(&store),
+            PrivateSettlementSidecarLifecycleV1::Audited
+        );
+        let body = prepare_private_settlement_leg_from_world_v1(
+            view.world(),
+            &store,
+            digest,
+            signer.peer_id(),
+            *manifest.network_id.as_bytes(),
+            HEIGHT,
+            validate_without_proof,
+        )
+        .expect("the twin is eligible at every gate before the proof");
+        assert_eq!(body.phase, PrivateSettlementPhaseV1::Prepare);
+        assert!(staged(&store) > 0);
+        assert_eq!(
+            lifecycle(&store),
+            PrivateSettlementSidecarLifecycleV1::Prepared
+        );
+    }
 }

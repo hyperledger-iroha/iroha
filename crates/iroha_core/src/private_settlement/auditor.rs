@@ -1132,6 +1132,231 @@ mod tests {
         );
     }
 
+    /// The online auditor neither evaluates nor approves a leg whose capsule is falsely
+    /// labelled with another class than its policy fixes, with the ciphertext sized for that
+    /// class and every dependent digest and the availability certificate rebound; nor a leg
+    /// whose self-consistent policy of another class is not the pool's committed revision.
+    /// Both are refused as an invalid view before the capsule is opened. The same rebinding
+    /// with the policy's class reproduces the stored view, which is approved, and the
+    /// substitute's leg is approved under its own governance.
+    #[test]
+    fn wrong_class_capsule_or_substituted_policy_is_rejected_before_opening() {
+        use crate::private_settlement::sidecar_store::tests::{
+            other_capsule_padding, relabelled_sidecar, sidecar_fixture_with_padding,
+        };
+        use iroha_data_model::nexus::PrivateSettlementValidationError;
+
+        let fixture = sidecar_fixture();
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("auditor-wrong-class"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("store");
+        store.store(fixture.sidecar.clone()).expect("upload");
+        let view = store
+            .fetch_for_auditor(digest, &fixture.auditor, 12)
+            .expect("auditor view");
+        let class = view.policy.body.capsule_padding;
+        let rebound_view = |class| {
+            let relabelled = relabelled_sidecar(&fixture.sidecar, &fixture.validator_keys, class);
+            let mut rebound = view.clone();
+            rebound.manifest = relabelled.manifest;
+            rebound.statement = relabelled.payload.statement;
+            rebound.delta = relabelled.payload.delta;
+            rebound.audit_capsule = relabelled.payload.audit_capsule;
+            rebound.availability = relabelled.payload.availability;
+            rebound
+        };
+        assert_eq!(rebound_view(class), view);
+
+        let relabelled = rebound_view(other_capsule_padding(class));
+        assert_eq!(
+            relabelled
+                .audit_capsule
+                .validate_against(&relabelled.policy),
+            Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch)
+        );
+        assert_eq!(
+            approve_private_settlement_leg_v1(
+                &relabelled,
+                &fixture.pool_governance,
+                12,
+                &fixture.auditor,
+                fixture.hybrid.secret(),
+                &fixture.signing,
+                &must_not_evaluate,
+            ),
+            Err(PrivateSettlementAuditorApprovalErrorV1::InvalidView)
+        );
+        let approval = approve_private_settlement_leg_v1(
+            &view,
+            &fixture.pool_governance,
+            12,
+            &fixture.auditor,
+            fixture.hybrid.secret(),
+            &fixture.signing,
+            &approve_all,
+        )
+        .expect("the stored view is approved");
+        approval
+            .verify(&view.policy, 12)
+            .expect("the approval verifies");
+
+        // A self-consistent policy of another class, same lineage, not the committed revision.
+        let substitute = sidecar_fixture_with_padding(other_capsule_padding(class));
+        let substitute_digest = substitute.sidecar.payload_digest();
+        let substitute_store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("auditor-substituted-policy"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("store");
+        substitute_store
+            .store(substitute.sidecar.clone())
+            .expect("upload");
+        let substitute_view = substitute_store
+            .fetch_for_auditor(substitute_digest, &substitute.auditor, 12)
+            .expect("auditor view");
+        assert_eq!(
+            (
+                substitute_view.policy.body.policy_id,
+                substitute_view.policy.body.revision,
+                substitute_view.policy.body.key_epoch
+            ),
+            (
+                view.policy.body.policy_id,
+                view.policy.body.revision,
+                view.policy.body.key_epoch
+            )
+        );
+        assert_ne!(
+            substitute_view.policy.policy_digest,
+            view.policy.policy_digest
+        );
+        assert_eq!(
+            approve_private_settlement_leg_v1(
+                &substitute_view,
+                &fixture.pool_governance,
+                12,
+                &substitute.auditor,
+                substitute.hybrid.secret(),
+                &substitute.signing,
+                &must_not_evaluate,
+            ),
+            Err(PrivateSettlementAuditorApprovalErrorV1::InvalidView)
+        );
+        approve_private_settlement_leg_v1(
+            &substitute_view,
+            &substitute.pool_governance,
+            12,
+            &substitute.auditor,
+            substitute.hybrid.secret(),
+            &substitute.signing,
+            &approve_all,
+        )
+        .expect("the substitute is approved under its own governance");
+    }
+
+    /// The approval path reaches plaintext only through the credential provider's capsule
+    /// opening. For a view whose capsule is relabelled to another class, with the ciphertext
+    /// sized for it and every dependent binding and the availability certificate rebound, the
+    /// provider is never asked to open the capsule, nothing is evaluated and no approval is
+    /// produced; the stored view opens exactly once and is approved.
+    #[test]
+    fn wrong_class_view_is_refused_without_opening_the_capsule() {
+        use crate::private_settlement::sidecar_store::tests::{
+            other_capsule_padding, relabelled_sidecar,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProviderV1<'a> {
+            inner: TestCredentialProviderV1<'a>,
+            opened: AtomicUsize,
+        }
+
+        impl PrivateSettlementAuditorCredentialProviderV1 for CountingProviderV1<'_> {
+            fn approval_public_key(&self) -> &PublicKey {
+                self.inner.approval_public_key()
+            }
+
+            fn capsule_public_key(&self) -> &HybridPublicKey {
+                self.inner.capsule_public_key()
+            }
+
+            fn open_capsule(
+                &self,
+                capsule: &PrivateSettlementAuditCapsuleV1,
+                policy: &PrivateSettlementAuditPolicyV1,
+                auditor_id: &AccountId,
+            ) -> Result<Zeroizing<Vec<u8>>, PrivateSettlementAuditorCredentialErrorV1> {
+                self.opened.fetch_add(1, Ordering::SeqCst);
+                self.inner.open_capsule(capsule, policy, auditor_id)
+            }
+
+            fn sign_approval(
+                &self,
+                body: &PrivateSettlementAuditApprovalBodyV1,
+            ) -> Result<Signature, PrivateSettlementAuditorCredentialErrorV1> {
+                self.inner.sign_approval(body)
+            }
+        }
+
+        let fixture = sidecar_fixture();
+        let digest = fixture.sidecar.payload_digest();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = PrivateSettlementFileSidecarStoreV1::open(
+            temp.path().join("auditor-unopened-capsule"),
+            PrivateSettlementSidecarStoreConfigV1::default(),
+        )
+        .expect("store");
+        store.store(fixture.sidecar.clone()).expect("upload");
+        let view = store
+            .fetch_for_auditor(digest, &fixture.auditor, 12)
+            .expect("auditor view");
+        let relabelled_parts = relabelled_sidecar(
+            &fixture.sidecar,
+            &fixture.validator_keys,
+            other_capsule_padding(view.policy.body.capsule_padding),
+        );
+        let mut relabelled = view.clone();
+        relabelled.manifest = relabelled_parts.manifest;
+        relabelled.statement = relabelled_parts.payload.statement;
+        relabelled.delta = relabelled_parts.payload.delta;
+        relabelled.audit_capsule = relabelled_parts.payload.audit_capsule;
+        relabelled.availability = relabelled_parts.payload.availability;
+        let provider = CountingProviderV1 {
+            inner: TestCredentialProviderV1::exact(fixture.hybrid.secret(), &fixture.signing),
+            opened: AtomicUsize::new(0),
+        };
+        assert_eq!(
+            approve_private_settlement_leg_with_provider_v1(
+                &relabelled,
+                &fixture.pool_governance,
+                12,
+                &fixture.auditor,
+                &provider,
+                &must_not_evaluate,
+            ),
+            Err(PrivateSettlementAuditorApprovalErrorV1::InvalidView)
+        );
+        assert_eq!(
+            provider.opened.load(Ordering::SeqCst),
+            0,
+            "the capsule is never opened"
+        );
+        approve_private_settlement_leg_with_provider_v1(
+            &view,
+            &fixture.pool_governance,
+            12,
+            &fixture.auditor,
+            &provider,
+            &approve_all,
+        )
+        .expect("the stored view is approved");
+        assert_eq!(provider.opened.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn valid_alternate_availability_certificate_is_rejected_before_policy() {
         let fixture = sidecar_fixture();
