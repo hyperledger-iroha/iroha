@@ -1021,6 +1021,7 @@ fn capture_executables<'a>(
     let batch_count = batches.len();
     assert_eq!(batch_count, expected_codes.len());
     for (signer, executable, gas) in batches {
+        let review = contract_state::argument_review(&executable)?;
         let mut tx = TransactionBuilder::new(
             chain.network_id(),
             AccountId::new(signer.public_key().clone()),
@@ -1034,6 +1035,9 @@ fn capture_executables<'a>(
             ),
         )
         .with_executable(executable);
+        if let Some(review) = review {
+            tx = tx.with_metadata(review);
+        }
         tx.set_creation_time(created);
         tx.set_ttl(Duration::from_secs(60));
         let signed = tx.sign(signer.private_key());
