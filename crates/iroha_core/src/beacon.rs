@@ -1984,6 +1984,11 @@ impl InMemoryGlobalThresholdBeaconPartialSignerV1 {
         Self::from_validated_share(session, share)
     }
 
+    #[cfg(all(feature = "dev-tools", feature = "iroha-core-tests"))]
+    pub(crate) fn consume_test_chain_share(self) -> zeroize::Zeroizing<[[u8; 32]; 3]> {
+        self.share.into_components_for_runtime_custody()
+    }
+
     /// Return the one-based frozen DKG signer seat without exposing key material.
     #[must_use]
     pub const fn signer_index(&self) -> u16 {

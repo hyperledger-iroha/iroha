@@ -1,6 +1,8 @@
 //! Export an in-process NPoS epoch window with the original Core headers, certified
 //! results and physical World roots. Use `--on-chain` for a continuous, elected history:
 //! `--signed-genesis` also installs the fixture clock account in signed H1.
+//! `--fixture-shares` also writes the synthetic seat files into a new private directory.
+//! `--check-shares DIR` checks independent partials against a captured signed chain.
 //! `--missing-currency` omits the signed XOR definition and captures the normal H10 refusal.
 //! `--free-transfer` also includes a funded H2 transfer and an H3 quantity refusal with no fee.
 //! H8 installs its threshold key through the signed lifecycle instruction. The optional
@@ -256,6 +258,7 @@ enum Capture {
     SeparateDkg,
     OnChain,
     SignedGenesis,
+    FixtureShares,
     MissingCurrency,
     FreeTransfer,
 }
@@ -550,6 +553,27 @@ fn elected(dest: &Path, capture: Capture) -> Result<()> {
         transitions.push(norito::json!({"height":height,"elected":seat,"before":(hex(executed.parent_world_state_root.as_ref())),"after":(hex(executed.world_state_root.as_ref())),"changes":(changes(&rows(&before),&rows(&after)))}));
         before = after;
     }
+    if capture == Capture::FixtureShares {
+        use std::{
+            io::Write,
+            os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+        };
+        let private = dest.join("fixture-shares");
+        fs::DirBuilder::new().mode(0o700).create(&private)?;
+        let shares = chain.take_fixture_beacon_shares();
+        assert_eq!(shares.len(), 4);
+        for (seat, components) in shares.iter().enumerate() {
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(private.join(format!("seat-{seat}")))?;
+            for scalar in components.iter() {
+                file.write_all(scalar)?;
+            }
+            file.sync_all()?;
+        }
+    }
     fs::write(
         dest.join("epoch-execution.json"),
         norito::json::to_string(&norito::json!({
@@ -559,11 +583,114 @@ fn elected(dest: &Path, capture: Capture) -> Result<()> {
     Ok(())
 }
 
+fn check_shares(capture: &Path, signed: &Path) -> Result<()> {
+    use iroha_core::beacon::{
+        FinalizedGlobalThresholdBeaconKeySessionRecordV1,
+        GlobalThresholdBeaconPulseAggregatorV1 as Aggregator,
+        GlobalThresholdBeaconSessionBindingV1, InMemoryGlobalThresholdBeaconPartialSignerV1,
+        validate_global_threshold_beacon_session_v1,
+    };
+    use iroha_data_model::consensus::{
+        FinalizedGlobalThresholdBeaconPulseV1 as Pulse,
+        GlobalThresholdBeaconPartialSignatureV1 as Share,
+    };
+    let fixture = CertifiedTestChain::npos_genesis_fixture(true);
+    let budget = fixture.state().ivm_execution_budget();
+    let read = |height, index| -> Result<Share> {
+        let wire = fs::read(signed.join(format!("height-{height}/partial-{index}.nrt")))?;
+        let share = norito::decode_from_bytes(&wire)?;
+        assert_eq!(norito::encode_canonical(&share)?, wire);
+        Ok(share)
+    };
+    for height in [9, 19] {
+        let at = capture.join(format!("height-{height}"));
+        let bytes = fs::read(at.join("pulse.nrt"))?;
+        let pulse: Pulse = norito::decode_from_bytes(&bytes)?;
+        let record: FinalizedGlobalThresholdBeaconKeySessionRecordV1 =
+            norito::codec::decode_bare_with_layout(
+                &fs::read(at.join("beacon-session.bare"))?,
+                norito::core::WireLayout::Compact,
+            )?;
+        let session = validate_global_threshold_beacon_session_v1(
+            &record.session,
+            &GlobalThresholdBeaconSessionBindingV1 {
+                network_id: pulse.network_id,
+                session_id: pulse.session_id,
+                roster_hash: pulse.roster_hash,
+                transcript_hash: pulse.transcript_hash,
+            },
+            &budget,
+        )?;
+        let private = zeroize::Zeroizing::new(fs::read(capture.join("fixture-shares/seat-0"))?);
+        let components = || {
+            zeroize::Zeroizing::new(std::array::from_fn(|i| {
+                private[i * 32..(i + 1) * 32].try_into().unwrap()
+            }))
+        };
+        assert!(
+            InMemoryGlobalThresholdBeaconPartialSignerV1::from_components(
+                session.clone(),
+                1,
+                components()
+            )
+            .is_ok()
+        );
+        assert!(
+            InMemoryGlobalThresholdBeaconPartialSignerV1::from_components(
+                session.clone(),
+                2,
+                components()
+            )
+            .is_err()
+        );
+        let empty = Aggregator::new(
+            session,
+            pulse.height,
+            pulse.finalized_chain_anchor,
+            pulse.context,
+        )?;
+        for index in 1..=4 {
+            let part = read(height, index)?;
+            assert_eq!(part.signer_index, index);
+            let stock: Share =
+                norito::decode_from_bytes(&fs::read(at.join(format!("partial-{index}.nrt")))?)?;
+            assert_eq!(part.signature_share, stock.signature_share);
+            let mut wrong = part;
+            wrong.signer_index = index % 4 + 1;
+            let mut altered = part;
+            altered.proof.z_s[31] ^= 1;
+            for rejected in [wrong, altered, read(28 - height, index)?] {
+                let mut trial = empty.clone();
+                assert!(trial.accept_partial(rejected).is_err());
+                assert_eq!(trial, empty);
+            }
+            for other in 1..index {
+                let mut pair = empty.clone();
+                assert!(pair.accept_partial(part)?);
+                assert!(!pair.accept_partial(stock)?);
+                assert!(pair.accept_partial(read(height, other)?)?);
+                assert_eq!(norito::encode_canonical(&pair.finalize()?)?, bytes);
+            }
+        }
+        println!(
+            "H{height}: all four Makoto shares and six independent pairs matched Rust. Wrong opening, index, response and other pulse refused."
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let destination = env::args_os().nth(1).ok_or("missing output directory")?;
     let dest = Path::new(&destination);
     fs::create_dir_all(dest)?;
     match env::args().nth(2).as_deref() {
+        Some("--fixture-shares") => return elected(dest, Capture::FixtureShares),
+        Some("--check-shares") => {
+            return check_shares(
+                dest,
+                Path::new(&env::args_os().nth(3).ok_or("missing shares directory")?),
+            );
+        }
         Some("--elected") => return elected(dest, Capture::SeparateDkg),
         Some("--on-chain") => return elected(dest, Capture::OnChain),
         Some("--signed-genesis") => return elected(dest, Capture::SignedGenesis),

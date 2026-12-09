@@ -1256,6 +1256,19 @@ impl CertifiedTestChain {
         self.npos_pre_boundary_material(2).0
     }
 
+    /// Consume only the synthetic providers built by this test chain's fixture DKG.
+    /// The signed-epoch example provisions independent local fixture validators
+    /// after the last block. Runtime share custody has no corresponding export.
+    #[cfg(all(feature = "dev-tools", feature = "iroha-core-tests"))]
+    pub fn take_fixture_beacon_shares(&mut self) -> Vec<zeroize::Zeroizing<[[u8; 32]; 3]>> {
+        self.npos_beacon_signers
+            .take()
+            .into_iter()
+            .flatten()
+            .map(|signer| signer.consume_test_chain_share())
+            .collect()
+    }
+
     /// Also return the public proof-carrying shares for an independent reducer.
     /// The four-seat fixture can exercise either its minimal quorum or every pair.
     pub fn npos_pre_boundary_material(
