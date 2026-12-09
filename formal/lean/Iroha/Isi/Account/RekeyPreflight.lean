@@ -85,10 +85,10 @@ def scan (c : Codec) (w : World State) (old new : AccountId) (home : Option Nat)
   if (Leases.labels s.bindings old).isEmpty then
     Directory.beforeAliasless ⟨w.ledger,w.authz,s.bindings⟩ s.kaigi old
   let (jobs,histories) ← Leases.plan c.lease s.leases s.bindings old new
-  let oldRole := c.role home old
-  let newRole := c.role home new
-  check (oldRole == newRole || (w.authz.rolePerms newRole).isNone)
-  return ⟨jobs,histories,ps,oldRole,newRole⟩
+  -- No role is renamed: the plan carries the same name twice, so `migrate` moves only the
+  -- account's own assignments and there is no destination role to check.
+  let role := c.role home old
+  return ⟨jobs,histories,ps,role,role⟩
 
 def exec (c : Codec) (old new : AccountId) (home : Option Nat) : Prog State Plan := do
   let w ← view

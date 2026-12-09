@@ -2,9 +2,10 @@ import Iroha.Isi.Registry.MultisigIdentity
 import Iroha.Isi.Registry.DeferredCapture
 
 /-! Native multisig proposal creation after decoded CustomInstruction selection. State holds
-the complete keyed proposal and consent bytes, native specification, role bindings and both
-runtime selections. A registered signatory and either direction of the signatory-role link
-qualify to propose. The nonce is consumed even when the canonical slot contains malformed bytes. -/
+the complete keyed proposal and consent bytes, native specification and both runtime
+selections. Only the multisig account itself and a signatory in its specification qualify to
+propose; no role confers authority. The nonce is consumed even when the canonical slot contains
+malformed bytes. -/
 
 namespace Iroha.Isi.Registry.MultisigPropose
 open Metadata
@@ -75,11 +76,11 @@ structure State where
 def spec (c : Codec) (s : State) (a : AccountId) : Row :=
   (MultisigIdentity.lookup c.identity s.names a).getD default
 
-def authorized (c : Codec) (s : State) (z : Authz) (who owner : AccountId) : Bool :=
+/-- Role tables are not consulted: the domain owner, a holder of any role and a parent
+multisig are refused unless the specification names them. -/
+def authorized (c : Codec) (s : State) (_z : Authz) (who owner : AccountId) : Bool :=
   let row := spec c s owner
-  who == owner || row.spec.members.any (fun (a,_) => a == who) ||
-    (z.roles who).contains (MultisigIdentity.role c.identity s.names row.home owner) ||
-    (z.roles owner).contains (MultisigIdentity.role c.identity s.names row.home who)
+  who == owner || row.spec.members.any (fun (a,_) => a == who)
 
 def duration (c : Codec) (s : State) (i : Args) := (i.ttl.map Subtype.val).getD (spec c s i.owner).spec.ttl
 
@@ -150,8 +151,8 @@ isi "iroha.custom" / "Propose" where
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn resolve_signatory_account(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_spec(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_home_domain(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_role_for(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn account_role_suffix(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn spec_authorizes(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn spec_contains_signatory_subject(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig_fee_proposal.rs::pub fn fee_proposal_key_is_unused",
     "crates/iroha_core/src/smartcontracts/isi/multisig_fee_proposal.rs::fn validate_registered_account_state",

@@ -130,7 +130,6 @@ isi "iroha.account.controller.replace" where
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn reconcile_multisig_transition(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_state_from_policy(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn persist_multisig_account_state(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn configure_roles(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_public_lane(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_governance(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_oracle(",

@@ -43,10 +43,10 @@ def checkConsent (c : Codec) (dec : Inputs) (s : State) (p : Proposal) : Bool :=
                      DeferredCapture.checkAt e ctx.executing ctx.height
   | none => return current ctx
 
-def qualified (c : Codec) (s : State) (z : Authz) (a owner : AccountId) :=
+/-- The account itself or a signatory of its specification; role tables are not consulted. -/
+def qualified (c : Codec) (s : State) (_z : Authz) (a owner : AccountId) :=
   let row := MultisigPropose.spec c s.proposals owner
-  a == owner || row.spec.members.any (fun (m,_) => m == a) ||
-    (z.roles a).contains (MultisigIdentity.role c.identity s.proposals.names row.home owner)
+  a == owner || row.spec.members.any (fun (m,_) => m == a)
 
 def approve (a : AccountId) (p : Proposal) : Proposal :=
   {p with approvals := (a :: p.approvals.filter (· != a)).mergeSort (fun x y => x.id ≤ y.id)}

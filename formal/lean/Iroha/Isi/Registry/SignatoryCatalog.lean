@@ -1,8 +1,8 @@
 import Iroha.Isi.Registry.SignatorySafety
 
 /-! Catalog entries for AddSignatory, RemoveSignatory and SetAccountQuorum. Controller keys, key
-ordering, account derivation and canonical encodings are inputs; role and account events are
-omitted. The authority reads project the alias tables that the identity change later writes. -/
+ordering, account derivation and canonical encodings are inputs; no role is written, and account
+events are omitted. The authority reads project the alias tables that the identity change later writes. -/
 namespace Iroha.Isi.Registry
 open Iroha.Isi.Account.Rekey
 open Iroha.Isi.Account.Rekey.Whole (Codec)
@@ -79,7 +79,6 @@ isi "iroha.instruction.v1::transparent::AddSignatory" where
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn persist_multisig_account_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn require_no_outstanding_proposals(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn materialize_missing_signatory_accounts(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn configure_roles(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn initial_accounts_share_active_lineage(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_replace_account_controller_initial("]
   model := exec

@@ -1,15 +1,20 @@
-import Iroha.Isi.Registry.MultisigRoleConfig
+import Iroha.Isi.Registry.PermissionMutations
+import Iroha.Isi.Registry.MultisigIdentity
 import Iroha.Isi.Registry.ControllerMutation
 
 /-! The existing-account branch of baseline multisig registration. A replay with a different
 home, universal identity, signatory map or quorum is rejected before touching any posting.
-A successful registration may refresh the transaction TTL. The role writes include the
-native service guard and the effective-permission cache and role epoch tables. -/
+A successful registration may refresh the transaction TTL. It writes no role: the owner of the
+home domain and every signatory must still resolve, and the role tables are unchanged. -/
 namespace Iroha.Isi.Registry.MultisigRegisterExisting
 open Metadata
 open MultisigIdentity (Row)
 open MultisigPersistence (Codecs)
-open MultisigRoleConfig (configure resolve)
+
+def members (r : MultisigIdentity.Row) := (r.spec.members.map Prod.fst).eraseDups
+
+def resolve (w : World Permissions.State) (r : MultisigIdentity.Row) : Guards :=
+  (members r).map (fun a => (w.ledger.account a,Err.notFound))
 
 structure State where
   store : MultisigPersistence.State
@@ -52,23 +57,19 @@ def persisted (c : Codecs) (s : State) (old next : Row) :=
   MultisigPersistence.image c (some old) next (MultisigPersistence.keys (some old) next)
     (MultisigPersistence.record c s.store next)
 
-def roleOwner (s : State) (r : Row) : Option AccountId :=
+/-- The owner of the home domain, which must resolve; a domainless multisig needs none. -/
+def homeOwner (s : State) (r : Row) : Option AccountId :=
   match r.home with | none => some r.account | some d => s.domains d
-
-def roles (c : Codecs) (w : World State) (r : Row) :=
-  let owner := (roleOwner w.fam r).getD r.account
-  MultisigRoleConfig.sequence (viewRoles w) (configure c.toCodecs w.fam.store.names r owner)
 
 def guards (c : Codecs) (w : World State) (r : Row) (u : Option Nat) : Guards :=
   let old := previous c w r
   let start := MultisigPersistence.record c w.fam.store r
   existingChecks c w r u ++ [(w.ledger.account r.account,.notFound),((c.encodeRow r).isSome,.malformed)] ++
     postingGuards c old r start (MultisigPersistence.keys (some old) r) ++
-    [((roleOwner w.fam r).isSome,.notFound)] ++ resolve (viewRoles w) r ++ (roles c w r).1
+    [((homeOwner w.fam r).isSome,.notFound)] ++ resolve (viewRoles w) r
 
 def after (c : Codecs) (w : World State) (r : Row) : World State :=
-  let rw := (roles c w r).2
-  {w with authz := rw.authz, fam := {w.fam with permissions := rw.fam, store := persisted c w.fam (previous c w r) r}}
+  {w with fam := {w.fam with store := persisted c w.fam (previous c w r) r}}
 
 def existing (c : Codecs) (_caller : AccountId) (r : Row) (u : Option Nat) : Prog State Unit := do
   let w ← view
@@ -80,6 +81,13 @@ def existing (c : Codecs) (_caller : AccountId) (r : Row) (u : Option Nat) : Pro
 theorem existing_ok (c a r u) (w v : World State) :
     (existing c a r u).run w = .ok ((),v) ↔ (∀ g ∈ guards c w r u, g.1 = true) ∧ v = after c w r := by
   isi_ok [existing,checks_ok,after]
+
+/-- Registration of an existing multisig leaves the role tables and the permission state as
+they were. -/
+theorem existing_writes_no_role {c a r u w v} (h : (existing c a r u).run w = .ok ((),v)) :
+    v.authz = w.authz ∧ v.fam.permissions = w.fam.permissions := by
+  obtain ⟨_,rfl⟩ := (existing_ok ..).1 h
+  exact ⟨rfl,rfl⟩
 
 theorem existing_within (c a r u) : (existing c a r u).Within Permissions.bounds := by
   exact Prog.Within.bind Prog.Within.view (fun _ => Prog.Within.bind (checks_within _)

@@ -116,8 +116,9 @@ theorem identity_ok (c target r) (w v : World Whole.State) {u : Unit} :
       · exact absurd e h
       · exact ⟨(),m,hm,rfl⟩
 
-/-- Role work after the native record was stored. -/
-def membership (c : Members.Codec) (e : Edit) (who : AccountId) (sgn : AccountId) (r : Native.Record) :
+/-- Existence checks after the native record was stored. Membership lives in the
+specification alone: no role is configured on an addition or revoked on a removal. -/
+def membership (_c : Members.Codec) (e : Edit) (_who : AccountId) (sgn : AccountId) (r : Native.Record) :
     Prog Members.State Unit :=
   match e with
   | .add _ => do
@@ -125,14 +126,12 @@ def membership (c : Members.Codec) (e : Edit) (who : AccountId) (sgn : AccountId
     let owner ← readResult (Members.domainOwner w.fam r.home r.account)
     seq (r.spec.signatories.map (fun m => Members.registerSigner owner r.account m.1))
     let m ← view
-    let owner ← readResult (Members.domainOwner m.fam r.home r.account)
-    (Roles.commit (fun v => Roles.configure c.role v owner r.account r.home
-      (r.spec.signatories.map Prod.fst))).lift Members.rolesLens
-  | .remove _ =>
-    (Roles.commit (fun v => do
-      check (v.ledger.account sgn) .notFound
-      let v ← Roles.revoke v who sgn (c.role r.home r.account)
-      Roles.revoke v who r.account (c.role r.home sgn))).lift Members.rolesLens
+    let _ ← readResult (Members.domainOwner m.fam r.home r.account)
+    let _ ← readResult (Roles.resolve ⟨m.ledger,m.authz,m.fam.roles⟩ (r.spec.signatories.map Prod.fst))
+    pure ()
+  | .remove _ => do
+    let v ← view
+    require (v.ledger.account sgn) .notFound
   | .quorum .. => pure ()
 
 def signerOf (c : Codec) : Edit → AccountId
