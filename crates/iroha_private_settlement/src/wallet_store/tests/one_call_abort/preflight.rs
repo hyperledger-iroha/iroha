@@ -289,9 +289,10 @@ impl PrivateSettlementWallet for CountingWallet {
     }
 }
 
-/// CX1al 2.5 and CX1an items 3 and 4. The request's 16 KiB class fits leg 0 (Ed25519) but not
-/// leg 1, whose ML-DSA-65 payer makes its exact authorized plaintext larger than 16,376
-/// bytes. Preflight sizes both legs, then refuses with leg 1's typed fit error before any
+/// CX1al 2.5 and CX1an items 3 and 4. Both legs' audit policies fix the 16 KiB class. It fits
+/// leg 0 (Ed25519) but not leg 1, whose ML-DSA-65 payer makes its exact authorized plaintext
+/// larger than 16,376 bytes. Preflight sizes both legs, then refuses with leg 1's typed fit
+/// error, naming the class its policy fixes, before any
 /// reservation or proof: the wallet index is unchanged, no round is bound, no prepared leg is
 /// published, and the only durable custody is round-level (the selected context, written
 /// before the first wallet call, and the preparation finality checkpoint). The journal keeps
@@ -299,7 +300,7 @@ impl PrivateSettlementWallet for CountingWallet {
 /// refuses identically: the round lease was released, and nothing new is written.
 #[tokio::test(flavor = "current_thread")]
 async fn non_fitting_last_leg_refuses_with_its_class_before_any_reservation_or_proof() {
-    use PrivateSettlementCapsulePaddingV1::{KiB16, KiB64};
+    use PrivateSettlementCapsulePaddingV1::KiB16;
     let harness = Harness::new(
         "preflight-non-fitting-last-leg",
         [
@@ -313,7 +314,7 @@ async fn non_fitting_last_leg_refuses_with_its_class_before_any_reservation_or_p
                     Algorithm::Ed25519,
                     Algorithm::Ed25519,
                 ]),
-                KiB64,
+                KiB16,
             ),
         ],
         KiB16,
@@ -330,7 +331,7 @@ async fn non_fitting_last_leg_refuses_with_its_class_before_any_reservation_or_p
         let error = operation
             .prepare(&Harness::options())
             .await
-            .expect_err("leg 1 does not fit the request's class");
+            .expect_err("leg 1 does not fit its policy's class");
         let OneCallPrivateSettlementError::Preparation(
             AtomicPrivateSettlementPreparationErrorV1::CapsuleFit(fit),
         ) = &error
@@ -375,6 +376,48 @@ async fn non_fitting_last_leg_refuses_with_its_class_before_any_reservation_or_p
             first.get_or_insert_with(|| (names.clone(), bytes.clone()));
         assert_eq!((&*first_names, &*first_bytes), (&names, &bytes));
     }
+}
+
+/// CX1an item 6, intermediate form. Until the request loses its class, a leg whose audit
+/// policy fixes a class other than the request's is refused with the generic `Binding` right
+/// after its policy is opened, before the wallet sizes or reserves any leg; nothing is bound
+/// or published.
+// TODO: the next part of this series removes the request's class and replaces this test with
+// the refusal of a committed class outside the governed mask before any wallet call.
+#[tokio::test(flavor = "current_thread")]
+async fn request_class_other_than_the_policy_class_refuses_before_sizing() {
+    use PrivateSettlementCapsulePaddingV1::{KiB16, KiB64};
+    let canonical = || {
+        (
+            ApsSettlementAccountsV1::with_algorithm(Algorithm::Ed25519),
+            KiB16,
+        )
+    };
+    let harness = Harness::new(
+        "preflight-request-class-mismatch",
+        [canonical(), canonical()],
+        KiB64,
+    );
+    let index = harness.wallet_index();
+    let wallet = harness.wallet();
+    let operation = harness.operation(wallet.clone());
+    let error = operation
+        .prepare(&Harness::options())
+        .await
+        .expect_err("the policy fixes another class");
+    assert!(
+        matches!(error, OneCallPrivateSettlementError::Binding),
+        "{error:?}"
+    );
+    assert_eq!(wallet.counts(), [1, 0, 0], "leg 0's policy only");
+    assert_eq!(harness.wallet_index(), index);
+    assert_eq!(harness.bound_rounds(), [None, None]);
+    assert!(
+        harness
+            .artifact_names()
+            .iter()
+            .all(|name| !name.ends_with(".prepared"))
+    );
 }
 
 /// CX1an items 1, 2 and 5: two fitting Ed25519 legs pass the real preflight, reservation,

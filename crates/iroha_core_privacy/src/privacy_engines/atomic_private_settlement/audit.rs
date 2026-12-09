@@ -128,8 +128,8 @@ pub enum PrivateSettlementAuditCryptoErrorV1 {
     /// Canonical Norito encoding failed or a platform length did not fit the wire.
     #[error("private-settlement audit canonical encoding failed")]
     CanonicalEncoding,
-    /// The canonical plaintext is empty or does not fit the selected padding class.
-    #[error("private-settlement audit plaintext does not fit the selected padding class")]
+    /// The canonical plaintext is empty or does not fit the padding class its audit policy fixes.
+    #[error("private-settlement audit plaintext does not fit its policy's padding class")]
     InvalidPlaintextSize,
     /// The supplied AAD commitment does not authenticate the canonical plaintext.
     #[error("private-settlement audit plaintext commitment mismatch")]
@@ -175,22 +175,24 @@ pub fn private_settlement_audit_plaintext_commitment_v1(
 
 /// Seal one canonical private leg plaintext using injected cryptographic entropy.
 ///
-/// The plaintext is encrypted once. Each governed auditor receives an
-/// independently authenticated hybrid-KEM wrapping of the same random DEK.
+/// The plaintext is encrypted once, in the padding class that the audit policy revision
+/// fixes (`capsule_padding`); the caller does not choose a class. Each governed auditor
+/// receives an independently authenticated hybrid-KEM wrapping of the same random DEK.
 ///
 /// # Errors
 ///
-/// Returns a typed failure for invalid policy/AAD, plaintext size or commitment
-/// mismatch, unavailable entropy, or a cryptographic failure.
+/// Returns a typed failure for invalid policy/AAD, a plaintext that is empty or does not
+/// fit the policy's class, a commitment mismatch, unavailable entropy, or a cryptographic
+/// failure.
 pub fn seal_private_settlement_audit_capsule_v1_with_rng<R: TryCryptoRng>(
     canonical_plaintext: &[u8],
     aad: PrivateSettlementAuditAadV1,
-    padding: PrivateSettlementCapsulePaddingV1,
     policy: &PrivateSettlementAuditPolicyV1,
     rng: &mut R,
 ) -> Result<PrivateSettlementAuditCapsuleV1, PrivateSettlementAuditCryptoErrorV1> {
     policy.validate()?;
     validate_aad_against_policy(&aad, policy)?;
+    let padding = policy.body.capsule_padding;
     if !private_settlement_capsule_plaintext_fits_v1(padding, canonical_plaintext.len()) {
         return Err(PrivateSettlementAuditCryptoErrorV1::InvalidPlaintextSize);
     }
@@ -622,7 +624,6 @@ mod tests {
         let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
             &fixture.plaintext,
             fixture.aad,
-            PrivateSettlementCapsulePaddingV1::KiB16,
             &fixture.policy,
             &mut rng,
         )
@@ -667,7 +668,6 @@ mod tests {
         let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
             &fixture.plaintext,
             fixture.aad,
-            PrivateSettlementCapsulePaddingV1::KiB16,
             &fixture.policy,
             &mut rng,
         )
@@ -694,7 +694,6 @@ mod tests {
         let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
             &fixture.plaintext,
             fixture.aad,
-            PrivateSettlementCapsulePaddingV1::KiB16,
             &fixture.policy,
             &mut rng,
         )
@@ -781,7 +780,6 @@ mod tests {
             let typed_result = seal_private_settlement_audit_capsule_v1_with_rng(
                 &fixture.plaintext,
                 fixture.aad,
-                padding,
                 &fixture.policy,
                 &mut rng,
             );
@@ -799,7 +797,6 @@ mod tests {
             let error = seal_private_settlement_audit_capsule_v1_with_rng(
                 &too_large,
                 fixture.aad,
-                padding,
                 &fixture.policy,
                 &mut rng,
             )
@@ -818,7 +815,6 @@ mod tests {
         let error = seal_private_settlement_audit_capsule_v1_with_rng(
             &[],
             fixture.aad,
-            PrivateSettlementCapsulePaddingV1::KiB4,
             &fixture.policy,
             &mut rng,
         )
@@ -829,7 +825,7 @@ mod tests {
         );
         assert_eq!(
             error.to_string(),
-            "private-settlement audit plaintext does not fit the selected padding class"
+            "private-settlement audit plaintext does not fit its policy's padding class"
         );
     }
 
@@ -914,7 +910,6 @@ mod tests {
         let sealed = seal_private_settlement_audit_capsule_v1_with_rng(
             &fixture.plaintext,
             fixture.aad,
-            PrivateSettlementCapsulePaddingV1::KiB16,
             &fixture.policy,
             &mut rng,
         )
@@ -930,7 +925,6 @@ mod tests {
                 seal_private_settlement_audit_capsule_v1_with_rng(
                     &at_capacity,
                     fixture.aad,
-                    padding,
                     &fixture.policy,
                     &mut rng,
                 )
@@ -943,7 +937,6 @@ mod tests {
                 seal_private_settlement_audit_capsule_v1_with_rng(
                     &over,
                     fixture.aad,
-                    padding,
                     &fixture.policy,
                     &mut rng,
                 )
@@ -989,10 +982,10 @@ mod tests {
     /// ML-DSA-65 accounts carries eleven public keys and four signatures in its canonical
     /// private plaintext: the three account identifiers, the payer authorization's account and
     /// signer, and each view-key authorization's account and signer. That plaintext fits none of
-    /// the 4, 16 and 64 KiB classes: sealing refuses each with the typed size error, which names
-    /// neither the class nor the size. Only the 256 KiB class seals it, and every governed
-    /// auditor opens the same bytes. The same leg with the fixture's Ed25519 accounts needs the
-    /// 16 KiB class.
+    /// the 4, 16 and 64 KiB classes: sealing under a policy revision fixing any of them refuses
+    /// it with the typed size error, which names neither the class nor the size. Only a policy
+    /// fixing the 256 KiB class seals it, and every governed auditor opens the same bytes. The
+    /// same leg with the fixture's Ed25519 accounts needs the 16 KiB class.
     #[test]
     fn ml_dsa_accounts_fit_only_the_256_kib_capsule_class() {
         use PrivateSettlementCapsulePaddingV1::{KiB4, KiB16, KiB64, KiB256};
@@ -1080,11 +1073,16 @@ mod tests {
 
         let mut rng = iroha_crypto::rng_from_seed_slice(b"ML-DSA private settlement capsule");
         for padding in [KiB4, KiB16, KiB64] {
+            // A policy revision fixing a class below 256 KiB; the AAD names that revision.
+            let smaller = fixture_with_padding(padding);
+            assert_eq!(smaller.policy.body.capsule_padding, padding);
             let error = seal_private_settlement_audit_capsule_v1_with_rng(
                 &canonical,
-                aad,
-                padding,
-                &base.policy,
+                PrivateSettlementAuditAadV1 {
+                    audit_policy_digest: smaller.policy.policy_digest,
+                    ..aad
+                },
+                &smaller.policy,
                 &mut rng,
             )
             .expect_err("a class below 256 KiB must refuse the ML-DSA leg");
@@ -1094,14 +1092,13 @@ mod tests {
             );
             assert_eq!(
                 error.to_string(),
-                "private-settlement audit plaintext does not fit the selected padding class"
+                "private-settlement audit plaintext does not fit its policy's padding class"
             );
         }
 
         let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
             &canonical,
             aad,
-            KiB256,
             &base.policy,
             &mut rng,
         )
@@ -1248,7 +1245,7 @@ mod tests {
                     };
                     assert_eq!(
                         seal_private_settlement_audit_capsule_v1_with_rng(
-                            &canonical, aad, padding, &policy, &mut rng,
+                            &canonical, aad, &policy, &mut rng,
                         )
                         .expect_err("a class that is too small refuses the leg"),
                         PrivateSettlementAuditCryptoErrorV1::InvalidPlaintextSize,
@@ -1372,11 +1369,12 @@ mod tests {
             let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
                 &fixture.plaintext,
                 fixture.aad,
-                padding,
                 &fixture.policy,
                 &mut rng,
             )
             .expect("capsule seals");
+            // The sealer takes no class: it seals in the class the policy revision fixes.
+            assert_eq!(capsule.padding, padding);
             assert_eq!(capsule.ciphertext.len(), padding.ciphertext_bytes());
             let (_dek, frame) = decrypt_padded_frame(&capsule, &fixture);
             assert_eq!(frame.len(), padding.plaintext_bytes());
@@ -1402,7 +1400,6 @@ mod tests {
         let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
             &fixture.plaintext,
             fixture.aad,
-            PrivateSettlementCapsulePaddingV1::KiB16,
             &fixture.policy,
             &mut rng,
         )
@@ -1462,7 +1459,6 @@ mod tests {
         let sealed = seal_private_settlement_audit_capsule_v1_with_rng(
             &fixture.plaintext,
             fixture.aad,
-            PrivateSettlementCapsulePaddingV1::KiB16,
             &fixture.policy,
             &mut rng,
         )
@@ -1580,7 +1576,6 @@ mod tests {
         let error = seal_private_settlement_audit_capsule_v1_with_rng(
             &fixture.plaintext,
             fixture.aad,
-            PrivateSettlementCapsulePaddingV1::KiB16,
             &fixture.policy,
             &mut FailingRng,
         )

@@ -775,10 +775,10 @@ impl<'a> LegOriginals<'a> {
     // On the original worker, in leg order, before any leg is reserved or proved: each leg's
     // selected context, then either its durable original, validated and charged once as it
     // is retained, or, when this call may prepare, its governed openings and the exact size
-    // of its original authorization against the leg's capsule class. Sizing reads the wallet
-    // but reserves nothing, binds no round and publishes nothing, so any refusal here stops
-    // the call before the first reservation of any leg. Planning stops at the first absent
-    // leg, which admission then reports exactly as before.
+    // of its original authorization against the class its audit policy fixes. Sizing reads
+    // the wallet but reserves nothing, binds no round and publishes nothing, so any refusal
+    // here stops the call before the first reservation of any leg. Planning stops at the
+    // first absent leg, which admission then reports exactly as before.
     fn preflight(
         &self,
         retained: usize,
@@ -831,6 +831,13 @@ impl<'a> LegOriginals<'a> {
                 opening.governance.body.asset_binding_salt,
                 request.intent().expiry_height,
             )?;
+            let class = opening.policy.body.capsule_padding;
+            // TODO: the request's class is a retired caller input that the next part of this
+            // series removes, together with this equality; the committed class of the selected
+            // cut, checked against the governed mask before any wallet call, replaces it.
+            if class != request.0.padding {
+                return Err(OneCallPrivateSettlementError::Binding);
+            }
             let inspection = self.wallet.preflight_authorized(
                 self.round,
                 request.intent(),
@@ -839,7 +846,7 @@ impl<'a> LegOriginals<'a> {
             )?;
             check_atomic_private_settlement_capsule_fit_v1(
                 leg.ordinal,
-                request.0.padding,
+                class,
                 inspection.plaintext_bytes,
             )
             .map_err(AtomicPrivateSettlementPreparationErrorV1::from)?;
@@ -943,7 +950,6 @@ impl<'a> LegOriginals<'a> {
                 request.intent().legs[index].ordinal,
                 &verified,
                 secrets,
-                request.0.padding,
             )?
         };
         Ok(ProvedLeg {

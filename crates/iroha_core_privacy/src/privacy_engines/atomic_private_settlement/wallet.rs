@@ -1554,15 +1554,14 @@ mod tests {
     }
 
     fn funded_wallet_case() -> FundedWalletCase {
-        funded_wallet_case_from(&sidecar_fixture(), PrivateSettlementCapsulePaddingV1::KiB16)
+        funded_wallet_case_from(&sidecar_fixture())
     }
 
-    /// Fund the fixture leg's inputs and seal its capsule in `padding`. The fixture's own payer
-    /// key signs the input authorization; with the canonical fixture and `KiB16` this is the
-    /// canonical funded case.
+    /// Fund the fixture leg's inputs and seal its capsule in the class its policy fixes. The
+    /// fixture's own payer key signs the input authorization; with the canonical fixture, whose
+    /// policy fixes `KiB16`, this is the canonical funded case.
     fn funded_wallet_case_from(
         fixture: &crate::privacy_engines::atomic_private_settlement::test_fixtures::ApsSidecarMaterialFixtureV1,
-        padding: PrivateSettlementCapsulePaddingV1,
     ) -> FundedWalletCase {
         let manifest = fixture.sidecar.manifest.clone();
         let policy = fixture.sidecar.policy.clone();
@@ -1700,7 +1699,6 @@ mod tests {
         let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
             &audit_plaintext,
             aad,
-            padding,
             &policy,
             &mut capsule_rng,
         )
@@ -1952,9 +1950,9 @@ mod tests {
     /// availability certificate is admitted against the manifest, the policy and the governed
     /// validity limits, and the governed auditor opens the capsule to a plaintext whose openings
     /// and ML-DSA signatures validate against the proved statement. The leg fits only the
-    /// 256 KiB class, so it is sealed there; the 64 KiB class refuses it with the typed size
-    /// error. The assertions are those of the Ed25519 owner-bundle test, the fixture's admission
-    /// checks and the capsule round trip.
+    /// 256 KiB class, so its policy fixes that class; a policy revision fixing the 64 KiB class
+    /// refuses it with the typed size error. The assertions are those of the Ed25519
+    /// owner-bundle test, the fixture's admission checks and the capsule round trip.
     #[test]
     fn ml_dsa_accounts_prepare_admit_verify_and_audit_open_in_the_256_kib_class() {
         use crate::privacy_engines::atomic_private_settlement::{
@@ -1995,7 +1993,7 @@ mod tests {
             policy,
             plaintext,
             inputs,
-        } = funded_wallet_case_from(&fixture, KiB256);
+        } = funded_wallet_case_from(&fixture);
 
         // The class: only 256 KiB fits the ML-DSA leg.
         let canonical_plaintext =
@@ -2003,13 +2001,20 @@ mod tests {
         assert_eq!(canonical_plaintext.len(), 72_531);
         assert_eq!(capsule.padding, KiB256);
         assert_eq!(capsule.ciphertext.len(), KiB256.ciphertext_bytes());
+        assert_eq!(policy.body.capsule_padding, KiB256);
+        // A policy revision fixing the 64 KiB class refuses the same leg.
+        let mut smaller = policy.body.clone();
+        smaller.capsule_padding = KiB64;
+        let smaller = PrivateSettlementAuditPolicyV1::new(smaller).expect("a 64 KiB revision");
         let mut refusal_rng = iroha_crypto::rng_from_seed_slice(b"ML-DSA leg below its class");
         assert_eq!(
             seal_private_settlement_audit_capsule_v1_with_rng(
                 &canonical_plaintext,
-                capsule.aad,
-                KiB64,
-                &policy,
+                PrivateSettlementAuditAadV1 {
+                    audit_policy_digest: smaller.policy_digest,
+                    ..capsule.aad
+                },
+                &smaller,
                 &mut refusal_rng,
             )
             .expect_err("the 64 KiB class refuses the ML-DSA leg"),

@@ -34,8 +34,9 @@ prepared leg and charges it once to the artifact budgets. For each other leg it
 opens the governed policy, checks it against the selected cut, and asks the wallet
 for `preflight_authorized`, which reports the exact canonical plaintext length of
 the original authorization without reserving it. A leg whose length does not fit
-its capsule class stops the call before any reservation, proof or publication on
-any leg, with a local typed error whose journal code is `ResourceLimitExceeded`.
+the capsule class its audit policy revision fixes stops the call before any
+reservation, proof or publication on any leg, with a local typed error whose
+journal code is `ResourceLimitExceeded`.
 Legs are then prepared in leg-ordered windows of at most four. For each window the
 worker reserves the sized legs in leg order and requires each reserved
 authorization to match its sizing exactly. It then constructs the reserved legs'

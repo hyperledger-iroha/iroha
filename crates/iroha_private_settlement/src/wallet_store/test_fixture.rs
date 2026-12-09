@@ -111,20 +111,27 @@ pub(super) fn original_materials(
     original_materials_with_accounts(network, height, expiry, [canonical(), canonical()])
 }
 
-/// The two original legs with leg `i` signed by `legs[i].0`. Each fixture seals its own sample
-/// capsule in `legs[i].1`, which only has to fit that leg; the one-call request chooses the
-/// class it prepares in. With the canonical Ed25519 accounts and `KiB16` for both legs this is
-/// [`original_materials`].
+/// The two original legs with leg `i` signed by `legs[i].0` under an audit policy revision
+/// fixing the capsule class `legs[i].1`. That class need not fit the leg: each core fixture is
+/// built, and seals its own sample capsule, under the largest class, which every leg fits, and
+/// that policy is then replaced here by the leg's revision, with every binding of its digest.
+/// With the canonical Ed25519 accounts and `KiB16` for both legs this is [`original_materials`].
 pub(super) fn original_materials_with_accounts(
     network: iroha_data_model::NetworkId,
     height: u64,
     expiry: u64,
     legs: [(ApsSettlementAccountsV1, PrivateSettlementCapsulePaddingV1); 2],
 ) -> (Vec<ApsSidecarMaterialFixtureV1>, AtomicPrivateSettlementV1) {
+    let classes = legs.each_ref().map(|(_, class)| *class);
     let mut originals = (0_u8..)
         .zip(legs)
-        .map(|(ordinal, (accounts, padding))| {
-            aps_sidecar_material_fixture_with_accounts_v1(1, ordinal, accounts, padding)
+        .map(|(ordinal, (accounts, _))| {
+            aps_sidecar_material_fixture_with_accounts_v1(
+                1,
+                ordinal,
+                accounts,
+                PrivateSettlementCapsulePaddingV1::KiB256,
+            )
         })
         .collect::<Vec<_>>();
     let mut manifest = originals[0].sidecar.manifest.clone();
@@ -137,6 +144,7 @@ pub(super) fn original_materials_with_accounts(
         let position = usize::from(index);
         let mut policy = original.sidecar.policy.body.clone();
         policy.activation_height = 1;
+        policy.capsule_padding = classes[position];
         original.sidecar.policy = PrivateSettlementAuditPolicyV1::new(policy).unwrap();
         let governance = &original.pool_governance.body;
         original.pool_governance = PrivateSettlementPoolGovernanceV1::from_restricted_mapping(
@@ -300,7 +308,6 @@ pub(super) fn complete_for(label: &str) -> Fixture {
                 audit_key_epoch: statement.audit_key_epoch,
                 plaintext_commitment: statement.audit_plaintext_commitment,
             },
-            PrivateSettlementCapsulePaddingV1::KiB16,
             &original.sidecar.policy,
             &mut rng,
         )

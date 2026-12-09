@@ -92,9 +92,10 @@ fn funded_context(
     (contexts, request)
 }
 
-/// Stage both original legs, signed by `legs`, in `wallet` and select their funded contexts;
-/// the one-call request prepares in `padding`. Also returns the two fixture legs, whose
-/// governed auditor credentials open the prepared capsules.
+/// Stage both original legs in `wallet`, leg `i` signed by `legs[i].0` under an audit policy
+/// fixing the class `legs[i].1`, and select their funded contexts; the one-call request names
+/// `padding`. Also returns the two fixture legs, whose governed auditor credentials open the
+/// prepared capsules.
 fn funded_context_with(
     client: &Client,
     wallet: &FilePrivateSettlementWallet,

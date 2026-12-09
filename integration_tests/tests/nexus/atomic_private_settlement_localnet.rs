@@ -2351,7 +2351,6 @@ fn stage_leg_with_private_data_and_rngs(
     let capsule = seal_private_settlement_audit_capsule_v1_with_rng(
         &canonical_plaintext,
         aad,
-        PrivateSettlementCapsulePaddingV1::KiB16,
         &governed.policy,
         capsule_rng,
     )?;

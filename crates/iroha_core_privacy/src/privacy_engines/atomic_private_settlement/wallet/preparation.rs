@@ -221,9 +221,11 @@ pub fn prepare_atomic_private_settlement_authorization_inputs_v1(
 /// frontier is rehashed, stable nullifiers and ordered outputs are checked against the exact
 /// authenticated replay tables, and original payer/view authorizations are verified by the
 /// existing relation. The draft is deliberately incomplete until actual values exist; no fake
-/// proof, ciphertext or nonzero placeholder is accepted as an authenticated artifact. A leg whose
-/// exact canonical plaintext does not fit its capsule class is refused with the local typed
-/// [`AtomicPrivateSettlementCapsuleFitErrorV1`] before any nullifier, output or proof work.
+/// proof, ciphertext or nonzero placeholder is accepted as an authenticated artifact. The
+/// capsule class is the one the leg's verified audit policy revision fixes; the caller does not
+/// choose it. A leg whose exact canonical plaintext does not fit that class is refused with the
+/// local typed [`AtomicPrivateSettlementCapsuleFitErrorV1`] before any nullifier, output or
+/// proof work.
 /// # Errors
 /// Foreign context/intent, unavailable original secrets/entropy, bad authorization or membership,
 /// replay conflict, malformed frontier, capsule class fit, fixed resource refusal or
@@ -233,7 +235,6 @@ pub fn prepare_atomic_private_settlement_leg_v1(
     ordinal: u8,
     context: &VerifiedPrivateSettlementOpeningsV1<'_, '_>,
     wallet: AtomicPrivateSettlementAuthorizedWalletLegV1,
-    padding: PrivateSettlementCapsulePaddingV1,
 ) -> Result<AtomicPrivateSettlementPreparedLegV1, AtomicPrivateSettlementPreparationErrorV1> {
     use AtomicPrivateSettlementPreparationErrorV1 as E;
     let cut = context.context().pool_cut();
@@ -257,7 +258,11 @@ pub fn prepare_atomic_private_settlement_leg_v1(
     // requires that equality and the sealer checks the encoded bytes again.
     let plaintext_bytes =
         norito::canonical_frame_len(&wallet.plaintext).map_err(|_| E::Encoding)?;
-    check_atomic_private_settlement_capsule_fit_v1(ordinal, padding, plaintext_bytes)?;
+    check_atomic_private_settlement_capsule_fit_v1(
+        ordinal,
+        policy.body.capsule_padding,
+        plaintext_bytes,
+    )?;
     let program_id = atomic_private_settlement_program_id_v1()?;
     let namespace = PrivacyRuntimeNamespaceV1::new(
         PrivacyRuntimeProtocolIdV1::IrohaIvmPrivateNoteStarkV1,
@@ -395,7 +400,6 @@ pub fn prepare_atomic_private_settlement_leg_v1(
             audit_key_epoch: policy.body.key_epoch,
             plaintext_commitment: statement.audit_plaintext_commitment,
         },
-        padding,
         policy,
         &mut rand::rngs::SysRng,
     )?;

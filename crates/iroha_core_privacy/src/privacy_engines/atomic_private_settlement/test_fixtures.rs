@@ -642,7 +642,6 @@ pub fn aps_sidecar_material_fixture_with_accounts_v1(
     let audit_capsule = seal_private_settlement_audit_capsule_v1_with_rng(
         &audit_plaintext,
         aad,
-        padding,
         &policy,
         &mut capsule_rng,
     )
