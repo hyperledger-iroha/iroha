@@ -389,7 +389,8 @@ same function.
   signature as soon as they decode them. It gains `account_id()`.
 - `AuthorityWitness` (owned) and `AuthorityWitnessRef<'_>` (borrowed) are new:
   the transaction witness of section 5.2, a controller as algorithm-tagged key
-  bytes that decoding never turns into keys. `AuthorityWitness` gains
+  bytes that decoding never turns into keys. Its `Single` variant is also the
+  key witness of signed queries and sealed commitments (sections 5.5 and 5.6). `AuthorityWitness` gains
   `account_id()` over those bytes, and `SignedTransaction::authority_witness()`
   returns the borrowed view. Consumers check a binding with
   `witness.binds(&authority)` (a controller: `authority.is_bound_to(&controller)`)
@@ -603,26 +604,54 @@ then checks `InsufficientMultisigWeight`.
 ### 5.5 Signed queries
 
 `SignedQuery` (`crates/iroha_data_model/src/query/mod.rs`) gains
-`authority_key: PublicKey` after `payload`, outside `QueryRequestWithAuthority`
-and so outside the signed bytes. Queries stay single-key only, so the witness
-type is a key, not a controller. Its JSON forms (`SignedQueryJson`,
-`SignedQueryCanonicalJson`) gain the same field. `SignedQuery::verify_signature`
-checks, in order: authority class single key (`AuthorityNotSingleKey`); key
-structurally valid for its algorithm (`InvalidSignatureMaterial`);
-`AccountId::new(authority_key) == payload.authority`
-(`AuthorityKeyMismatch`, new); the key decodes canonically
-(`InvalidSignatureMaterial`); then the signature (`InvalidSignature`).
+`authority_key: AuthorityWitness` after `payload`, outside
+`QueryRequestWithAuthority` and so outside the signed bytes. Queries stay
+single-key only: the field is the witness of section 5.2 restricted to its
+`Single` variant, and the order below refuses a `Multisig` value with a named
+error before anything else is read from it.
+
+The field is the raw witness, not a `PublicKey`, because a `PublicKey` field
+validates and decodes its key while the query is Norito-decoded, before any
+check below could run; the raw form keeps the transaction's order of
+structure, binding, then decoding (section 5.3). It is `AuthorityWitness`
+rather than a narrower single-key type because that gives a single-key witness
+one canonical encoding, Norito and JSON, wherever it appears (transactions,
+queries, sealed commitments and the Musubi release envelope), with one
+decoder, one structural check and one commitment function; a narrower type
+would give the same key a second wire form. The `Multisig` variant is not a
+second encoding of a single-key witness: it never binds a single-key ID.
+
+Its JSON forms (`SignedQueryJson`, `SignedQueryCanonicalJson`) gain the same
+field in the `AuthorityWitness` JSON form (section 10, item 10), which for a
+single key is the `PublicKey` spelling read without decoding the key.
+`SignedQuery::verify_signature` checks, in order: authority class single key
+(`AuthorityNotSingleKey`); witness variant `Single` (`AuthorityKeyMismatch`,
+new); key structurally valid for its algorithm
+(`iroha_crypto::validate_public_key_structure`; `InvalidSignatureMaterial`);
+`authority_key.account_id() == payload.authority`, decoding no key
+(`AuthorityKeyMismatch`); the key decodes canonically, which fails for an
+algorithm this build does not implement (`InvalidSignatureMaterial`); then the
+signature (`InvalidSignature`). `SignedQuery::authority_key()` returns the
+borrowed `AuthorityWitnessRef<'_>` once the class, variant, structure and
+binding checks pass; the verifier then decodes it with
+`AuthorityWitnessRef::single_public_key()`.
 
 ### 5.6 Sealed commitments
 
-`SignedSealedTransactionCommitment` gains `authority_key: PublicKey` as its
-last field. Sealed commitments stay single-key only. The commitment's
-entrypoint hash is `HashOf` of the whole entrypoint, so it includes the key,
-as it already includes the signature. Order: protocol class
-(`ProtocolAuthority`), multisig class (`UnsupportedMultisigAuthority`), key
-structure (`MalformedAuthorityWitness`), binding (`AuthorityWitnessMismatch`),
-algorithm admission and implementation, key decoding
-(`MalformedAuthorityWitness`), signature.
+`SignedSealedTransactionCommitment` gains `authority_key: AuthorityWitness` as
+its last field, restricted to the `Single` variant as in section 5.5 and for the
+same reasons. Sealed commitments stay single-key only. The commitment's
+entrypoint hash is `HashOf` of the whole entrypoint, so it includes the
+witness, as it already includes the signature. Order: protocol class
+(`ProtocolAuthority`), multisig class (`UnsupportedMultisigAuthority`), witness
+variant `Single` (`AuthorityWitnessMismatch`, as step W2), key structure
+(`MalformedAuthorityWitness`), binding
+`authority_key.account_id() == payload.authority` (`AuthorityWitnessMismatch`),
+algorithm admission and implementation (`AlgorithmNotPermitted`,
+`UnsupportedImplementation`), key decoding (`MalformedAuthorityWitness`),
+signature. `SignedSealedTransactionCommitment::authority_key()` returns the
+borrowed `AuthorityWitnessRef<'_>` once the class, variant, structure and
+binding checks pass.
 
 ### 5.7 Size limits
 
@@ -684,17 +713,20 @@ error, never a lookup.
 Normative. "Signed bytes" says whether the witness is inside the bytes the
 signature covers. Every binding failure is reported before any signature is
 verified, and never counts as evidence of signer misbehaviour (no slashing or
-penalty path is reached by a binding failure). Only the transaction witness,
-and the Musubi compact release envelope that rebuilds a transaction, use the
-raw `AuthorityWitness`; every other object carries `PublicKey`,
-`MultisigPolicy` or `AccountController`, which validate keys as they decode,
-because its verifier checks a signature immediately.
+penalty path is reached by a binding failure). The raw `AuthorityWitness` is
+used by the transaction witness, the Musubi compact release envelope that
+rebuilds a transaction, and the single-key witnesses of signed queries and
+sealed commitments (only the `Single` variant), whose orders check a key's
+structure and binding before decoding it (sections 5.5 and 5.6). Every other
+object carries `PublicKey`, `MultisigPolicy` or `AccountController`, which
+validate keys as they decode, because its verifier checks a signature
+immediately.
 
 | Object (owner file) | Witness field | Type | Position | Signed bytes | Checks, in order | Error |
 | --- | --- | --- | --- | --- | --- | --- |
 | `SignedTransaction` (`transaction/signed.rs`) | `authority_witness` | `AuthorityWitness` (section 5.2) | fourth, last | no (in the envelope hash) | section 5.3 | section 5.3 |
-| `SignedQuery` (`query/mod.rs`) | `authority_key` | `PublicKey` | after `payload` | no | section 5.5 | section 5.5 |
-| `SignedSealedTransactionCommitment` | `authority_key` | `PublicKey` | last | no (in the entrypoint hash) | section 5.6 | section 5.6 |
+| `SignedQuery` (`query/mod.rs`) | `authority_key` | `AuthorityWitness`, `Single` variant only (section 5.5) | after `payload` | no | section 5.5 | section 5.5 |
+| `SignedSealedTransactionCommitment` | `authority_key` | `AuthorityWitness`, `Single` variant only (section 5.6) | last | no (in the entrypoint hash) | section 5.6 | section 5.6 |
 | Oracle `Observation` (`oracle/mod.rs`); the same value is retained in `FeeEvidenceWindowProofV1` reference observations (`fee_evidence.rs`) and re-verified by Core (`isi/oracle.rs`), the window-proof query (`query/native_receipts.rs`) and the offline verifier (`validation_fee_rewards_evidence_verify.rs`) | `provider_key` | `PublicKey` | third, after `signature` | no (`HashOf<Observation>` covers it) | provider class single key; key canonical; `AccountId::new(provider_key) == body.provider_id`; signature over `body` | Core: the existing oracle signature error with "oracle provider key does not match the provider", without slashing; fee-evidence verifiers: "reference provider key does not match the provider" |
 | DeFi oracle attestation (`isi/oracle.rs`) | none: `signer_public_key` already present | | | | `AccountId::new(signer_public_key) == provider` replaces the comparison with the provider's controller | existing "DeFi oracle signer must match provider" error |
 | `TicketEnvelopeV1` (`soranet/ticket.rs`) | `issuer_key` | `PublicKey` | after `signature` | no (`TicketSignaturePayloadV1` unchanged) | commitment (existing); issuer class single key; `AccountId::new(issuer_key) == body.issuer_id`; signature | `TicketSignatureError::IssuerKeyMismatch` (replaces `MissingIssuerSignatory`) |
@@ -939,7 +971,7 @@ Finalizers that gain a parameter:
 
 | Export | Gains |
 | --- | --- |
-| `connect_norito_committed_transaction_query_finalize_v1` and JNI `nativeFinalizeCommittedTransactionQuery` | the authority public key (`SignedQuery.authority_key`) |
+| `connect_norito_committed_transaction_query_finalize_v1` and JNI `nativeFinalizeCommittedTransactionQuery` | the authority public key, encoded as the single-key witness `SignedQuery.authority_key` |
 | `connect_norito_connect_approval_preimage`, `connect_norito_connect_verify_approval`, `connect_norito_encode_control_mlkem768_approve_with_alg` | the account public key (section 6.4) |
 | `connect_norito_account_read_permission_multisig_finalize`, its payload-hash export and JNI `nativeFinalizeAccountReadPermissionMultisig` | the authority policy (canonical Norito `MultisigPolicy`) and the signer's public key, from which the member index is derived |
 | Python native `TransactionBuilder.build_with_signature` (`python/iroha_python/iroha_python_rs/src/lib.rs`) | the signer public key; `PyAccountId.public_key_hex` is removed |
