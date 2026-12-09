@@ -2128,6 +2128,40 @@ where
     }
     Ok(())
 }
+/// Invert the current-point denominators needed by both openings in one batch.
+///
+/// If `x_i = g * omega^i` and the next-row root is `omega^stride`, then
+/// `x_i - z * omega^stride = omega^stride * (x_{i-stride} - z)`.
+/// The prefix supplies `x_{i-stride}` for the first rows of the batch, wrapping
+/// around the coset before row zero. The caller applies the constant inverse
+/// root to the next-row numerator.
+fn deep_denominator_batch_v1(
+    rows: usize,
+    stride: usize,
+    batch: core::ops::Range<usize>,
+    lde_root: F,
+    deep_point: E,
+) -> Result<Vec<E>, ProofManagedNoteStarkErrorV1> {
+    let count = batch
+        .len()
+        .checked_add(stride)
+        .ok_or(ProofManagedNoteStarkErrorV1::Resource)?;
+    let mut inverses = Vec::new();
+    inverses
+        .try_reserve_exact(count)
+        .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
+    let first = batch
+        .start
+        .checked_sub(stride)
+        .unwrap_or_else(|| rows - (stride - batch.start));
+    let mut x = F(GOLDILOCKS_GENERATOR_V1).mul(lde_root.pow(first as u128));
+    for _ in 0..count {
+        inverses.push(E::from_base(x).sub(deep_point));
+        x = x.mul(lde_root);
+    }
+    aggregate::batch_invert_fp4_nonzero_v1(&mut inverses).map_err(map_aggregate_error_v1)?;
+    Ok(inverses)
+}
 #[allow(clippy::too_many_arguments)]
 /// Degrees combined per task when mixing column coefficients.
 const MIXED_COEFFICIENT_CHUNK_V1: usize = 1 << 8;
@@ -2194,18 +2228,19 @@ fn mixed_deep_fri_base_v1(
     {
         return Err(ProofManagedNoteStarkErrorV1::Internal);
     }
-    let native_log2 = layout
+    let trace_group = layout
         .trace_groups()
         .first()
         .filter(|_| layout.trace_groups().len() == 1)
-        .ok_or(ProofManagedNoteStarkErrorV1::InvalidProfile)?
-        .native_trace_log2;
-    let native_root =
-        goldilocks_primitive_root_v1(native_log2).map_err(map_transparent_error_v1)?;
-    let deep_next_point = deep_point.mul_base(native_root);
-    let lde_root =
-        goldilocks_primitive_root_v1(layout.common_lde_log2()).map_err(map_transparent_error_v1)?;
+        .ok_or(ProofManagedNoteStarkErrorV1::InvalidProfile)?;
+    let lde_log2 = layout.common_lde_log2();
+    let stride = trace_group
+        .next_stride(lde_log2)
+        .map_err(map_aggregate_error_v1)?;
+    let lde_root = goldilocks_primitive_root_v1(lde_log2).map_err(map_transparent_error_v1)?;
+    let inverse_native_root = lde_root.pow((rows - stride) as u128);
     // Mix the current and next trace polynomials by degree in one pass over the coefficients.
+    // Scale the next polynomial before its FFT to use the shifted inverses in the row loop.
     let mut current_coefficients = ZeroizingExtensionFieldValuesV1(Vec::new());
     let mut next_coefficients = ZeroizingExtensionFieldValuesV1(Vec::new());
     for coefficients in [&mut current_coefficients, &mut next_coefficients] {
@@ -2241,7 +2276,7 @@ fn mixed_deep_fri_base_v1(
                     next_sum.add_product(trace_mix.aux_next[column_index], value);
                 }
                 *current = current_sum.finish();
-                *next = next_sum.finish();
+                *next = next_sum.finish().mul_base(inverse_native_root);
             }
         });
     let evaluate = |coefficients: &ZeroizingExtensionFieldValuesV1| {
@@ -2283,37 +2318,22 @@ fn mixed_deep_fri_base_v1(
         .chain(deep_trace.aux_next.iter().zip(&trace_mix.aux_next))
         .fold(E::ZERO, |sum, (value, coefficient)| {
             sum.add(value.mul(*coefficient))
-        });
+        })
+        .mul_base(inverse_native_root);
     // Fallible denominator construction and inversion run one canonical batch at a time. Only the
     // now-infallible row arithmetic is parallel, preserving the earliest batch error while keeping
-    // denominator and prefix scratch bounded to one 4,096-row batch.
+    // denominator and prefix scratch bounded to one 4,096-row batch plus the next-row stride.
     try_for_each_ordered_deep_batch_v1(rows, |start, end| {
         let output = &mut result.0[start..end];
-        let denominator_count = output
-            .len()
-            .checked_mul(2)
-            .ok_or(ProofManagedNoteStarkErrorV1::Resource)?;
-        let mut inverse_denominators = Vec::new();
-        inverse_denominators
-            .try_reserve_exact(denominator_count)
-            .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-        let exponent = u128::try_from(start).map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-        let mut x = F(GOLDILOCKS_GENERATOR_V1).mul(lde_root.pow(exponent));
-        for _ in output.iter() {
-            let query_point = E::from_base(x);
-            inverse_denominators.push(query_point.sub(deep_point));
-            inverse_denominators.push(query_point.sub(deep_next_point));
-            x = x.mul(lde_root);
-        }
-        aggregate::batch_invert_fp4_nonzero_v1(&mut inverse_denominators)
-            .map_err(map_aggregate_error_v1)?;
+        let inverse_denominators =
+            deep_denominator_batch_v1(rows, stride, start..end, lde_root, deep_point)?;
         output
             .par_iter_mut()
             .enumerate()
             .for_each(|(local_index, quotient_slot)| {
                 let index = start + local_index;
-                let current_inverse = inverse_denominators[2 * local_index];
-                let next_inverse = inverse_denominators[2 * local_index + 1];
+                let current_inverse = inverse_denominators[stride + local_index];
+                let shifted_inverse = inverse_denominators[local_index];
                 let mut current = current_trace.0[index];
                 let next = next_trace.0[index];
                 for (chunk, coefficient) in composition.iter().zip(&mix.composition) {
@@ -2322,7 +2342,7 @@ fn mixed_deep_fri_base_v1(
                 *quotient_slot = current
                     .sub(current_offset)
                     .mul(current_inverse)
-                    .add(next.sub(next_offset).mul(next_inverse));
+                    .add(next.sub(next_offset).mul(shifted_inverse));
             });
         Ok(())
     })?;
@@ -4212,6 +4232,50 @@ mod tests {
         });
         assert_eq!(error, Err(ProofManagedNoteStarkErrorV1::Composition));
         assert_eq!(visited, vec![(0, batch), (batch, batch * 2)]);
+    }
+
+    #[test]
+    fn deep_denominator_batches_match_both_openings_across_coset_and_batch_boundaries() {
+        let rows = 1 << 13;
+        let stride = 1 << PROOF_MANAGED_NOTE_BLOWUP_LOG2_V1;
+        let lde_root = goldilocks_primitive_root_v1(13).expect("LDE root");
+        let native_root = goldilocks_primitive_root_v1(10).expect("native root");
+        let inverse_native_root = native_root.inv().expect("inverse native root");
+        let coset_point = |index: usize| {
+            E::from_base(F(GOLDILOCKS_GENERATOR_V1).mul(lde_root.pow(index as u128)))
+        };
+        let deep_point = E::canonical([2, 3, 5, 7]).expect("canonical DEEP point");
+        let deep_next_point = deep_point.mul_base(native_root);
+        try_for_each_ordered_deep_batch_v1(rows, |start, end| {
+            let inverses =
+                deep_denominator_batch_v1(rows, stride, start..end, lde_root, deep_point)?;
+            assert_eq!(inverses.len(), end - start + stride);
+            for (local_index, index) in (start..end).enumerate() {
+                let x = coset_point(index);
+                assert_eq!(
+                    inverses[stride + local_index].mul(x.sub(deep_point)),
+                    E::ONE,
+                    "current denominator at row {index}"
+                );
+                assert_eq!(
+                    inverses[local_index]
+                        .mul_base(inverse_native_root)
+                        .mul(x.sub(deep_next_point)),
+                    E::ONE,
+                    "next denominator at row {index}"
+                );
+            }
+            Ok(())
+        })
+        .expect("both inverses exist throughout the coset");
+
+        for point in [coset_point(1), coset_point(rows - stride)] {
+            // The second point makes the translated denominator zero at row zero.
+            assert_eq!(
+                deep_denominator_batch_v1(rows, stride, 0..stride, lde_root, point),
+                Err(ProofManagedNoteStarkErrorV1::Composition)
+            );
+        }
     }
 
     #[test]

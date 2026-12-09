@@ -233,7 +233,11 @@ predicate. Both reject at most sixteen candidates without changing transcript
 state, then absorb the complete accepted digest and advance a checked counter.
 Queries use sparse Fisher--Yates sampling with rejection from the full `2^64`
 source space and at most 256 attempts per draw. Ordered nonce intervals choose
-the smallest satisfying nonce independently of Rayon scheduling.
+the smallest satisfying nonce independently of Rayon scheduling. The prover
+prepares the fixed SHA3-384 framing and padding once per seed, then inserts
+two trial nonces into independent sponge states for each paired permutation.
+Merkle parents at one level also reuse the sponge prefix through the level
+number, then absorb each parent's index and two child digests.
 
 Private row preparation retains at most 4,096 frames and 32 MiB of complete
 framed bytes per batch. Exact length admission precedes allocation; payload
@@ -251,6 +255,27 @@ that domain for the degree-four profile. It interpolates there, and a nonzero
 coefficient beyond the committed composition chunks makes proving fail. The
 chunks are still committed on the whole evaluation domain, so proof bytes do
 not depend on this choice.
+
+For native column extension, the forward FFT uses the public coefficient count.
+Grouping degrees modulo the largest power of two within that count leaves at
+most two terms per group. Evaluating these constant or linear polynomials
+directly skips the first FFT stages over padding. In the quartic extension
+field, multiplication sums the low and high limbs for each output coefficient
+before reducing, using `w^4 = 7` and `2^96 = -1 mod p` for the Goldilocks prime.
+
+For DEEP openings, let `h` be the native trace root and `s` its stride on the
+evaluation coset. Since `x_i - zh = h(x_{i-s} - z)`, each batch supplies both
+opening denominators from one run of inverses with an `s`-row overlap. A binary
+FRI fold applies the common factor of one half after combining its even and odd
+terms. For a canonical Goldilocks residue `a`, the half is exactly
+`floor(a/2) + (a mod 2) * ((p+1)/2)`.
+
+The verifier groups the authenticated indices by their residue modulo the
+native stride. For index `i = r + ks`, the Lagrange weights are cyclic shifts:
+`L_j(x_i) = L_{j-k mod N}(x_r)`. The eightfold extension therefore needs at
+most eight weight tables for all 136 queries. When the sum of the canonical
+column deltas fits in 64 bits, their weighted dot product fits in 128 bits and
+can be reduced once. Larger sums use ordinary field arithmetic.
 
 The sole settlement profile is `IvmPrivateNoteFixed2In3OutMaskedQuotient`.
 Its public marked SHA-256 descriptor digest is
