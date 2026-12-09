@@ -56,6 +56,38 @@ signatories, quorum or controller. Old terminal history remains under the origin
 account; approvals do not migrate into a different authority policy. Nested multisig
 signatories remain unsupported, and unreachable automatic relay state is removed.
 
+## Authority
+
+Membership and authority come from the multisig's own specification. Only the multisig account
+itself and a signatory named in its specification may propose or approve. Registration,
+`AddSignatory`, `RemoveSignatory`, re-registration and controller replacement write no role on
+the multisig, its signatories or the owner of its home domain. Registration still requires the
+home domain owner and every signatory to resolve, and materializes missing signatories.
+
+Earlier releases wrote a `MULTISIG_SIGNATORY/<domain|domainless>/<suffix>` marker role on the
+role owner, the multisig and each signatory, and accepted a holder of that role, or an account
+whose role the multisig held, as a proposer or approver. Every account named as a signatory paid
+one of its 64 role assignments (`specs/role_state_bounds.md`) without consenting, so any account
+could exhaust another's role capacity by registering multisigs that name it. Three authorities
+that followed from the marker roles are removed on purpose:
+
+1. The owner of the home domain may no longer propose on, or approve (and so nudge to execution),
+   a multisig homed in its domain. The home domain affects routing only. A domain owner's control
+   over a domain's accounts never extended to spending a multisig's funds.
+2. A holder of the multisig's marker role, to whom the role owner granted it, gains nothing. The
+   role owner could otherwise let arbitrary accounts, outside the signatories the specification
+   commits to, open proposals and submit the approval that executes a proposal whose signatory
+   weight already meets the quorum.
+3. A parent multisig gains no authority over a signatory that later became a multisig through
+   controller replacement. The parent held the child's role only as a side effect of the rekey
+   moving role assignments; nested multisig signatories are otherwise unsupported.
+
+A World written by an earlier release may still hold marker roles. They stay as ordinary roles
+with no permissions in the reserved namespace. Nothing reads them for authority. The executor
+refuses to register a role in the namespace and refuses to grant an existing one, so nobody can
+create or grant more. Each assignment still counts toward its holder's 64 roles until it is
+revoked; the holder may revoke its own assignment. No migration is needed.
+
 ## Deferred runtime consent
 
 Not built. A pending occurrence executes through the current executor and bindings when its

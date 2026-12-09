@@ -8,7 +8,10 @@ __Prerequisites:__
 
 - Any account may submit the multisig registration transaction. The CLI creates a universal,
   domainless controller and does not invent a home domain. A typed instruction may supply an
-  explicit `DomainId` when domain-owned routing and role ownership are intentionally required.
+  explicit home `DomainId`. The home domain affects routing only: its owner gains no role and no
+  authority to propose or approve for the multisig.
+- Only the multisig account itself and the signatories in its specification may propose or
+  approve. Registration grants no role to anyone, and no role confers this authority.
 - Signatory accounts do not need to exist in advance. Missing signatories are materialized during
   registration and tagged with metadata `iroha:created_via = "multisig"`.
 - The CLI expects canonical I105 account literals for `--signatories`. These literals identify

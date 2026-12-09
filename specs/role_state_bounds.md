@@ -11,7 +11,9 @@ role, assignment or role-byte quota.
   Amendment checks delegation on the normalized permission and stores, compares
   and emits the submitted token. Renaming the role consumes no units.
 * An account may hold at most 64 different roles, including implicit assignments
-  and the initial assignment at registration. A multisig rekey moves the account prefix and any renamed role prefix.
+  and the initial assignment at registration. A multisig rekey moves the account prefix and
+  renames no role. Multisig registration and signatory changes write no role, so naming an
+  account as a signatory consumes none of its 64 assignments.
   Revocation releases capacity immediately. Scheduled compliance activation
   requires an available assignment at its effective height.
 
