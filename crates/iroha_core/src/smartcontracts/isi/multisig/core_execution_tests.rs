@@ -417,6 +417,7 @@ fn initial_executor_runs_multisig_flow() {
     );
     config.chain_id = ChainId::from("multisig-test-chain");
     config.genesis_key = signer1;
+    config.crypto_admission_policy = Some(multisig_fixture_crypto_policy());
     config.genesis_instructions.push(instruction.clone());
     let prepared = crate::sumeragi::test_chain::CertifiedTestChain::prepare(config)
         .expect("prepare exact signed multisig registration genesis");
@@ -548,10 +549,24 @@ fn initial_executor_runs_multisig_flow() {
 }
 
 /// Explicit ordinary component input; this does not authenticate genesis or grant publication.
+/// The shared fixture policy with ML-DSA added. These fixtures draw keys from
+/// `KeyPair::try_random`, whose default algorithm is ML-DSA-65; the shared policy admits
+/// Ed25519, secp256k1 and BLS only, so their account registrations would be refused.
+fn multisig_fixture_crypto_policy()
+-> iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1 {
+    let mut algorithms = crate::sumeragi::test_chain::crypto_fixture_policy()
+        .allowed_algorithms()
+        .to_vec();
+    algorithms.push(iroha_crypto::Algorithm::default());
+    algorithms.sort();
+    algorithms.dedup();
+    iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(algorithms)
+        .expect("canonical multisig fixture crypto policy")
+}
 fn component_world_for_multisig(mut world: World) -> World {
     world
         .set_parameter_for_testing(
-            crate::sumeragi::test_chain::crypto_fixture_policy()
+            multisig_fixture_crypto_policy()
                 .into_parameter()
                 .expect("canonical multisig component crypto policy"),
         )
@@ -589,7 +604,7 @@ fn multisig_component_fixture_authors_crypto_without_claiming_genesis() {
             .parameters()
             .require_crypto_policy()
             .unwrap(),
-        &crate::sumeragi::test_chain::crypto_fixture_policy()
+        &multisig_fixture_crypto_policy()
     );
 }
 

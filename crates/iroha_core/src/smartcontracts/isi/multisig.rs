@@ -3317,8 +3317,13 @@ mod tests {
         config.nexus = nexus;
         runtime_state_from_config(config)
     }
-    fn runtime_state_from_config(config: TestChainConfig) -> State {
+    fn runtime_state_from_config(mut config: TestChainConfig) -> State {
         use crate::sumeragi::startup;
+
+        // These fixtures sign with the default algorithm, ML-DSA-65.
+        config
+            .crypto_admission_policy
+            .get_or_insert_with(multisig_fixture_crypto_policy);
 
         let genesis_account = AccountId::new(config.genesis_key.public_key().clone());
         let consensus_mode = config.consensus_mode;
@@ -3391,7 +3396,7 @@ mod tests {
                 .view()
                 .require_crypto_policy()
                 .unwrap(),
-            &crate::sumeragi::test_chain::crypto_fixture_policy(),
+            &multisig_fixture_crypto_policy(),
         );
     }
 
@@ -8090,9 +8095,10 @@ seiyaku TriggerDispatch { permission Admin;
         let weight = u8::MAX;
         let signatory_count = (u16::MAX as usize / weight as usize) + 1;
         let mut signatories = BTreeMap::new();
-        for _ in 0..signatory_count {
-            let signer_key = checked_keypair();
-            let signer_id = new_account_id(&signer_key);
+        // Ed25519 signatories keep the 258-member specification within the JSON
+        // byte limit; ML-DSA identities would not fit.
+        for n in 0..signatory_count {
+            let signer_id = verify_ed25519_account(50_000 + u32::try_from(n).unwrap());
             account!(tx, owner_id, domain_id, signer_id, "register signatory");
             signatories.insert(signer_id, weight);
         }

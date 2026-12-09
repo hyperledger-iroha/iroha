@@ -188,6 +188,10 @@ pub struct TestChainConfig {
     pub lane_manifests: Option<Arc<LaneManifestRegistry>>,
     /// Signature algorithms admitted by the original signed genesis configuration.
     pub crypto: Option<iroha_config::parameters::actual::Crypto>,
+    /// Ordinary signing and controller policy authored into the signed genesis.
+    /// `None` selects [`crypto_fixture_policy`].
+    pub crypto_admission_policy:
+        Option<iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1>,
     /// Node-local fraud transport; admission is authored in `genesis_parameters`.
     pub fraud_monitoring: iroha_config::parameters::actual::FraudMonitoring,
     /// The node's committed lane blocks, which the chain's blocks merge.
@@ -271,6 +275,7 @@ impl TestChainConfig {
             governance: None,
             lane_manifests: None,
             crypto: None,
+            crypto_admission_policy: None,
             fraud_monitoring: iroha_config::parameters::actual::FraudMonitoring::default(),
             lane_blocks: Arc::new(crate::sumeragi::lanes::merge::NoLanes),
         }
@@ -451,6 +456,7 @@ impl CertifiedTestChain {
             governance,
             lane_manifests,
             crypto,
+            crypto_admission_policy,
             fraud_monitoring,
             lane_blocks,
         } = config;
@@ -528,7 +534,7 @@ impl CertifiedTestChain {
                     .expect("fixture authors the complete root fee policy"),
             ));
         }
-        let (genesis, manifest) = match build_genesis(
+        let (genesis, manifest) = match build_genesis_with_policy(
             &chain_id,
             &genesis_key,
             &validators,
@@ -536,6 +542,7 @@ impl CertifiedTestChain {
             genesis_parameters,
             (consensus_mode, root_scope),
             (genesis_time_ms, genesis_block_cadence_ms),
+            crypto_admission_policy.unwrap_or_else(crypto_fixture_policy),
         ) {
             Ok(genesis) => genesis,
             Err(error) => {
@@ -2708,6 +2715,33 @@ fn build_genesis(
     ),
     timing: (u64, NonZeroU64),
 ) -> Result<(SignedBlock, iroha_genesis::RawGenesisTransaction), String> {
+    build_genesis_with_policy(
+        chain_id,
+        genesis_key,
+        validators,
+        instructions,
+        parameters,
+        consensus,
+        timing,
+        crypto_fixture_policy(),
+    )
+}
+
+/// [`build_genesis`] with an explicitly authored ordinary signing policy.
+#[allow(clippy::too_many_arguments)]
+fn build_genesis_with_policy(
+    chain_id: &ChainId,
+    genesis_key: &KeyPair,
+    validators: &[(PeerId, Vec<u8>)],
+    instructions: Vec<InstructionBox>,
+    parameters: Vec<Parameter>,
+    consensus: (
+        SumeragiConsensusMode,
+        iroha_data_model::block::consensus::SumeragiRootScope,
+    ),
+    timing: (u64, NonZeroU64),
+    crypto_admission_policy: iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
+) -> Result<(SignedBlock, iroha_genesis::RawGenesisTransaction), String> {
     let (consensus_mode, root_scope) = consensus;
     let (genesis_time_ms, genesis_block_cadence_ms) = timing;
     let entries = validators
@@ -2717,7 +2751,7 @@ fn build_genesis(
     let mut context = SumeragiGenesisContextParameters::recommended();
     context.root_scope = root_scope;
     let builder =
-        GenesisBuilder::new_without_executor(chain_id.clone(), ".", crypto_fixture_policy())
+        GenesisBuilder::new_without_executor(chain_id.clone(), ".", crypto_admission_policy)
             .with_block_cadence_ms(genesis_block_cadence_ms)
             .set_topology(entries)
             .with_sumeragi_context_parameters(context);
