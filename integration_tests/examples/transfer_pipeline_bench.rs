@@ -1611,7 +1611,7 @@ fn fit(points: &[(f64, f64)]) -> (f64, f64) {
         return (mean_y, f64::NAN);
     }
     let slope = sxy / sxx;
-    (mean_y - slope * mean_x, slope)
+    (slope.mul_add(-mean_x, mean_y), slope)
 }
 
 fn run(options: Options) {
