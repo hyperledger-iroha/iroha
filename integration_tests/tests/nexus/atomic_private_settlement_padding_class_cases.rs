@@ -2300,7 +2300,7 @@ fn check_run_identity(
     scope.require(
         run.command.iter().any(|argument| argument == "--exact")
             && run.command.iter().any(|argument| argument == "--ignored")
-            && run.command.iter().any(|argument| *argument == index.test),
+            && run.command.contains(&index.test),
         "run command did not select exactly this ignored test",
     );
     scope.require(
@@ -3637,12 +3637,16 @@ fn check_pool_chain(
     };
     for context in [s0_cut, rotated_cut, s1_cut, s1_final] {
         let (row, governance) = (&context.pool.pool, &context.pool.governance);
+        // The A1 row has no `governance_digest` field. It names its governance record by
+        // `restricted_pool_policy_digest`, which `PrivateSettlementPoolCutProofV1::verify` requires
+        // to equal the record's `governance_digest`.
+        let row_governance_digest = row.restricted_pool_policy_digest;
         scope.require(
             row.route == activation.route
                 && row.pool_id == activation.pool_id
                 && governance.route == activation.route
                 && governance.pool_id == activation.pool_id
-                && governance.governance_digest == row.restricted_pool_policy_digest
+                && governance.governance_digest == row_governance_digest
                 && governance.asset_binding_commitment == activation.asset_binding_commitment,
             "a cut selects another pool or its row and governance disagree",
         );
