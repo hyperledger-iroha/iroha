@@ -1458,7 +1458,7 @@ fn capture_executables<'a>(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::IvmFault(fault),
                 ),
-            )) if contract_state::unfunded(fault)? => 180,
+            )) if contract_state::expected_fault(fault)? => contract_state::fault_code(),
             Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::InstructionFailed(

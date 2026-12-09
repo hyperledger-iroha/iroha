@@ -1,5 +1,7 @@
 //! Deploy through ordinary signed instructions, then execute against that certified World.
 use super::*;
+#[path = "contract_write.rs"]
+mod writes;
 use iroha_data_model::{
     alias_setup::ResolvedAccountAliasV1,
     isi::smart_contract_code::{
@@ -21,7 +23,10 @@ fn missing_grant() -> bool {
     env::args().nth(2).as_deref() == Some("--contract-no-grant")
 }
 pub(super) fn selected() -> bool {
-    missing_grant() || pointer() || env::args().nth(2).as_deref() == Some("--contract-state")
+    writes::selected()
+        || missing_grant()
+        || pointer()
+        || env::args().nth(2).as_deref() == Some("--contract-state")
 }
 pub(super) fn permission(cfg: &mut TestChainConfig, account: &AccountId) {
     if missing_grant() {
@@ -66,8 +71,12 @@ fn artifact(pointer: bool) -> Result<Vec<u8>> {
                 nodes: vec![EntrypointValueTypeNodeV1::Unit],
             }),
             authorization: EntrypointAuthorizationV1::Anyone,
-            read_keys: vec!["state:balance".into()],
-            write_keys: vec![],
+            read_keys: vec![format!("state:{}", writes::slot())],
+            write_keys: if writes::selected() {
+                vec![format!("state:{}", writes::slot())]
+            } else {
+                vec![]
+            },
             access_hints_complete: Some(true),
             access_hints_skipped: vec![],
             triggers: vec![],
@@ -76,7 +85,7 @@ fn artifact(pointer: bool) -> Result<Vec<u8>> {
         error_messages: vec![],
         error_types: vec![],
         states: vec![ivm::EmbeddedStateDescriptor {
-            name: "balance".into(),
+            name: writes::slot().into(),
             ty: ivm::EmbeddedStateType::Bool,
         }],
     };
@@ -88,14 +97,18 @@ fn artifact(pointer: bool) -> Result<Vec<u8>> {
     let header = code.len();
     code.extend(descriptor.encode_section());
     let payload = if pointer {
-        let name: iroha_model_base::name::Name = "balance".parse()?;
+        let name: iroha_model_base::name::Name = writes::slot().parse()?;
         ivm_abi::codec::encode_canonical_norito(&name)?
     } else {
-        let path: iroha_model_base::state_path::StatePath = "balance".parse()?;
+        let path: iroha_model_base::state_path::StatePath = writes::slot().parse()?;
         ivm_abi::codec::encode_canonical_norito(&path)?
     };
     let literal =
         ivm::pointer_abi::encode_tlv(ivm::pointer_abi::PointerType::NoritoBytes, &payload)?;
+    if writes::selected() {
+        writes::append(&mut code, header, literal)?;
+        return Ok(code);
+    }
     let pad = (4 - (code.len() - header + literal.len()) % 4) % 4;
     code.extend(b"LTLB");
     for n in [1, pad, literal.len()] {
@@ -192,6 +205,14 @@ pub(super) fn cases(
         output.join("2.artifact.bare"),
         norito::codec::encode_adaptive(&artifact_id),
     )?;
+    if writes::selected() {
+        let provenance = manifest
+            .provenance
+            .as_ref()
+            .ok_or("missing manifest provenance")?;
+        fs::write(output.join("2.signer"), provenance.signer.to_bytes().1)?;
+        fs::write(output.join("2.signature"), provenance.signature.payload())?;
+    }
     let deploy = vec![
         RegisterSmartContractBytes {
             artifact_id: artifact_id.clone(),
@@ -266,11 +287,14 @@ pub(super) fn cases(
         }
     }
     let call = Executable::ContractCall(ContractInvocation {
-        contract_address: address,
+        contract_address: address.clone(),
         expected_code_hash: hash,
         entrypoint: "run".into(),
         arguments: None,
     });
+    if writes::selected() {
+        return writes::execute(chain, keys, id, output, call, &address);
+    }
     capture_executables(
         chain,
         keys,
@@ -300,13 +324,32 @@ pub(super) fn cases(
     )
 }
 
-pub(super) fn unfunded(fault: &iroha_data_model::executor::fault::IvmFaultV1) -> Result<bool> {
+pub(super) fn fault_code() -> u8 {
+    if writes::reserved() { 182 } else { 180 }
+}
+
+pub(super) fn expected_fault(
+    fault: &iroha_data_model::executor::fault::IvmFaultV1,
+) -> Result<bool> {
     use iroha_data_model::executor::fault::*;
     // The short budget stops before NAME_DECODE in the transport variant.
     // The original direct-path guest reaches the later STATE_LEN instead.
     let pointer = pointer();
-    let pc_offset = if pointer { 4 } else { 16 };
-    Ok(fault.kind == IvmFaultKindV1::OutOfGas
+    let kind = if writes::reserved() {
+        IvmFaultKindV1::PermissionDenied
+    } else {
+        IvmFaultKindV1::OutOfGas
+    };
+    let pc_offset = if writes::reserved() {
+        16 // DEL follows the successful read of a native-owned key.
+    } else if writes::selected() {
+        writes::SET_PC
+    } else if pointer {
+        4
+    } else {
+        16
+    };
+    Ok(fault.kind == kind
         && fault.site.code_hash == ivm::contract_code_hash(&artifact(pointer)?)
         && fault.site.selector == IvmInvocationSelectorV1::Entrypoint(0)
         && fault.site.position == IvmFaultPositionV1::Execute { pc_offset })
