@@ -1580,6 +1580,17 @@ fn capture_executables<'a>(
             {
                 181
             }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::InvalidParameter(
+                            iroha_data_model::isi::error::InvalidParameterError::SmartContract(
+                                reason,
+                            ),
+                        ),
+                    ),
+                ),
+            )) if contract_state::refusal_message().as_deref() == Some(reason.as_str()) => 186,
             other => {
                 return Err(
                     format!("unexpected certified result at {height}/{index}: {other:?}").into(),

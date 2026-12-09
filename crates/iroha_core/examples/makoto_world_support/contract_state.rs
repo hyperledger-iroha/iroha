@@ -25,11 +25,34 @@ pub(super) fn pointer() -> bool {
 fn missing_grant() -> bool {
     env::args().nth(2).as_deref() == Some("--contract-no-grant")
 }
+/// `--contract-hints KIND` deploys the state-reads guest with other complete
+/// entry hints: `empty` lists and `read-only` hints on a guest that also SETs
+/// under-report its State calls, and `decoy` reads a state it does not declare.
+fn hints() -> Option<String> {
+    (env::args().nth(2).as_deref() == Some("--contract-hints"))
+        .then(|| env::args().nth(3).expect("hint kind"))
+}
+fn refused_hints() -> bool {
+    refusal_message().is_some()
+}
+/// The InvalidParameter text Rust commits for the first uncovered State call.
+pub(super) fn refusal_message() -> Option<String> {
+    let (access, number) = match hints().as_deref() {
+        Some("empty") => ("StateRead", ivm::syscalls::SYSCALL_STATE_HAS),
+        Some("read-only") => ("StateWrite", ivm::syscalls::SYSCALL_STATE_SET),
+        _ => return None,
+    };
+    Some(format!(
+        "invalid contract artifact: entrypoint `run` marks access hints complete but \
+         under-reports transitively reachable {access} syscall 0x{number:06x}"
+    ))
+}
 pub(super) fn selected() -> bool {
     typed()
         || writes::selected()
         || missing_grant()
         || pointer()
+        || hints().is_some()
         || env::args().nth(2).as_deref() == Some("--contract-state")
 }
 pub(super) fn permission(cfg: &mut TestChainConfig, account: &AccountId) {
@@ -82,6 +105,17 @@ fn slot() -> &'static str {
     }
 }
 fn artifact(pointer: bool) -> Result<Vec<u8>> {
+    Ok(artifact_with(pointer, false)?.0)
+}
+/// With `covering`, a refused hint fixture keeps hints that cover its State
+/// calls; the generator verifies that twin to sign a manifest for the refused one.
+fn artifact_with(
+    pointer: bool,
+    covering: bool,
+) -> Result<(
+    Vec<u8>,
+    Vec<iroha_data_model::smart_contract::manifest::EntrypointDescriptor>,
+)> {
     use iroha_data_model::smart_contract::{entrypoint::*, manifest::*};
     let mut descriptor = ivm::EmbeddedContractInterfaceV1 {
         events: vec![],
@@ -159,6 +193,18 @@ fn artifact(pointer: bool) -> Result<Vec<u8>> {
             descriptor.entrypoints[0].write_keys.push(hint);
         }
     }
+    let entry = &mut descriptor.entrypoints[0];
+    match hints().as_deref() {
+        Some("empty") if !covering => entry.read_keys.clear(),
+        Some("read-only") if covering => entry.write_keys = vec![format!("state:{}", slot())],
+        Some("decoy") => entry.read_keys = vec!["state:decoy".into()],
+        _ => {}
+    }
+    let entrypoints = descriptor
+        .entrypoints
+        .iter()
+        .map(ivm::EmbeddedEntrypointDescriptor::to_manifest_descriptor)
+        .collect();
     let metadata = ivm::ProgramMetadata {
         max_cycles: if typed() { typed_guest::cycles() } else { 1000 },
         ..Default::default()
@@ -177,11 +223,11 @@ fn artifact(pointer: bool) -> Result<Vec<u8>> {
         ivm::pointer_abi::encode_tlv(ivm::pointer_abi::PointerType::NoritoBytes, &payload)?;
     if typed() {
         typed_guest::append(&mut code, header, literal)?;
-        return Ok(code);
+        return Ok((code, entrypoints));
     }
     if writes::selected() {
         writes::append(&mut code, header, literal)?;
-        return Ok(code);
+        return Ok((code, entrypoints));
     }
     let pad = (4 - (code.len() - header + literal.len()) % 4) % 4;
     code.extend(b"LTLB");
@@ -214,14 +260,17 @@ fn artifact(pointer: bool) -> Result<Vec<u8>> {
         0x62000000 | ivm::syscalls::SYSCALL_STATE_LEN,
         0x20060a00,
         0x20070b00,
-        0x310c0000,
-        0x200a0c00,
-        0x200b0001,
-        0x48000100,
     ] {
         code.extend(word.to_le_bytes());
     }
-    Ok(code)
+    if hints().as_deref() == Some("read-only") {
+        // Never executed: Rust refuses the deployment for its uncovered SET.
+        code.extend((0x62000000 | ivm::syscalls::SYSCALL_STATE_SET).to_le_bytes());
+    }
+    for word in [0x310c0000_u32, 0x200a0c00, 0x200b0001, 0x48000100] {
+        code.extend(word.to_le_bytes());
+    }
+    Ok((code, entrypoints))
 }
 pub(super) fn cases(
     chain: &mut CertifiedTestChain,
@@ -251,9 +300,24 @@ pub(super) fn cases(
     let account = AccountId::new(keys[0].public_key().clone());
     let address = ContractAddress::derive(&chain.network_id(), &account, 0, DS)?;
     let alias = ContractAlias::from_components("state_probe", None, "universal")?;
-    let code = artifact(pointer)?;
-    let verified =
-        ivm::verify_contract_artifact_with_declared_profile(&code).map_err(|e| format!("{e:?}"))?;
+    let (code, entrypoints) = artifact_with(pointer, false)?;
+    let verified = if refused_hints() {
+        // Rust refuses this artifact when the deployment executes. Sign the
+        // manifest a covering twin would carry, bound to these bytes and hints.
+        let refused = ivm::verify_contract_artifact_with_declared_profile(&code)
+            .expect_err("under-reported hints must be refused");
+        assert_eq!(Some(refused.to_string()), refusal_message());
+        fs::write(output.join("2.refusal.txt"), refused.to_string())?;
+        let (twin, _) = artifact_with(pointer, true)?;
+        let mut twin = ivm::verify_contract_artifact_with_declared_profile(&twin)
+            .map_err(|e| format!("{e:?}"))?;
+        twin.code_hash = ivm::contract_code_hash(&code);
+        twin.manifest.code_hash = Some(twin.code_hash);
+        twin.manifest.entrypoints = Some(entrypoints);
+        twin
+    } else {
+        ivm::verify_contract_artifact_with_declared_profile(&code).map_err(|e| format!("{e:?}"))?
+    };
     let hash = verified.code_hash;
     let artifact_id = ContractArtifactId::new(DS, hash);
     let budget = iroha_allocation::AllocationBudget::new(10_485_760);
@@ -313,12 +377,18 @@ pub(super) fn cases(
         keys,
         id,
         &[deploy],
-        &[if missing_grant() { 181 } else { 1 }],
+        &[if missing_grant() {
+            181
+        } else if refused_hints() {
+            186
+        } else {
+            1
+        }],
         output,
         Round::Fresh,
         100_000,
     )?;
-    if missing_grant() {
+    if missing_grant() || refused_hints() {
         let view = chain.state().world_view();
         assert!(view.contract_instances().get(&address).is_none());
         assert!(view.contract_subject_bindings().get(&address).is_none());
