@@ -2541,6 +2541,110 @@ mod tests {
             material.validate().expect("final material validates");
         }
     }
+
+    /// The leg fit decision is the sealer's: every class accepts 1 byte, its capacity minus
+    /// one and its capacity, and refuses an empty plaintext, its capacity plus one and the
+    /// integer maximum. The typed refusal keeps the leg, the governed class and the exact
+    /// count for the wallet's owner; its Display names the leg and class only, and its Debug,
+    /// also through the preparation error, redacts the count.
+    #[test]
+    fn capsule_fit_check_accepts_each_capacity_and_refuses_one_byte_more() {
+        use crate::privacy_engines::atomic_private_settlement::audit::private_settlement_capsule_plaintext_capacity_v1;
+        use PrivateSettlementCapsulePaddingV1::{KiB4, KiB16, KiB64, KiB256};
+
+        for (ordinal, class) in (0_u8..).zip([KiB4, KiB16, KiB64, KiB256]) {
+            let capacity = private_settlement_capsule_plaintext_capacity_v1(class);
+            for fitting in [1, capacity - 1, capacity] {
+                assert_eq!(
+                    check_atomic_private_settlement_capsule_fit_v1(ordinal, class, fitting),
+                    Ok(())
+                );
+            }
+            for refused in [0, capacity + 1, usize::MAX] {
+                let error = check_atomic_private_settlement_capsule_fit_v1(ordinal, class, refused)
+                    .expect_err("outside the governed class");
+                assert_eq!(error.leg_ordinal(), ordinal);
+                assert_eq!(error.class(), class);
+                assert_eq!(error.plaintext_bytes(), refused);
+                let display = error.to_string();
+                let debug = format!("{error:?}");
+                assert!(display.contains(&format!("leg {ordinal} ")), "{display}");
+                assert!(display.contains(&format!("{class:?}")), "{display}");
+                assert!(debug.contains("plaintext_bytes: <redacted>"), "{debug}");
+                let wrapped = AtomicPrivateSettlementPreparationErrorV1::from(error);
+                assert!(matches!(
+                    wrapped,
+                    AtomicPrivateSettlementPreparationErrorV1::CapsuleFit(inner) if inner == error
+                ));
+                assert_eq!(wrapped.to_string(), display);
+                if refused != 0 {
+                    let count = refused.to_string();
+                    for text in [&display, &debug, &format!("{wrapped:?}")] {
+                        assert!(!text.contains(&count), "{text}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The reservation inspection carries the exact canonical length of the authorized
+    /// plaintext. Staging, reopening and the in-memory inspection agree on it, and it does not
+    /// move when the fixed-width input and output memo digests and commitments, the only
+    /// plaintext fields preparation rewrites, take other values; the fixture's outputs are
+    /// still the unprepared zero placeholders.
+    #[test]
+    fn reservation_inspection_reports_the_exact_canonical_plaintext_length() {
+        use iroha_data_model::privacy::PrivacyCommitmentV1;
+
+        let (intent, _, _, authorized) = atomic_private_settlement_reservation_fixture_v1(None);
+        let canonical = Zeroizing::new(
+            norito::encode_canonical(authorized.plaintext()).expect("canonical authorized leg"),
+        );
+        let inspection =
+            inspect_atomic_private_settlement_authorized_leg_v1(&intent, 0, &authorized)
+                .expect("authorized leg inspects");
+        assert_eq!(inspection.plaintext_bytes, canonical.len());
+        let (encoded, staged) =
+            encode_atomic_private_settlement_reservation_v1(&intent, 0, &authorized)
+                .expect("authorized leg stages");
+        assert_eq!(staged, inspection);
+        let (reopened, reinspected) =
+            decode_atomic_private_settlement_reservation_v1(encoded, &intent, 0)
+                .expect("staged leg reopens");
+        assert_eq!(reinspected, inspection);
+        assert_eq!(
+            inspect_atomic_private_settlement_authorized_leg_v1(&intent, 0, &reopened)
+                .expect("reopened leg inspects"),
+            inspection
+        );
+        assert!(
+            inspect_atomic_private_settlement_authorized_leg_v1(&intent, 1, &authorized).is_err(),
+            "another leg ordinal is refused"
+        );
+
+        let mut rewritten = authorized.plaintext().clone();
+        assert!(
+            rewritten
+                .outputs
+                .iter()
+                .all(|output| output.note.memo_digest == [0; 32]),
+            "the reservation fixture is unprepared"
+        );
+        for (seed, note) in (0xD0_u8..).zip(
+            rewritten
+                .inputs
+                .iter_mut()
+                .chain(rewritten.outputs.iter_mut().map(|output| &mut output.note)),
+        ) {
+            note.memo_digest = [seed; 32];
+            note.commitment = PrivacyCommitmentV1::new([seed.wrapping_add(0x10); 32]);
+        }
+        assert_ne!(&rewritten, authorized.plaintext());
+        assert_eq!(
+            norito::canonical_frame_len(&rewritten).expect("rewritten leg length"),
+            inspection.plaintext_bytes
+        );
+    }
 }
 
 #[path = "wallet/preparation.rs"]

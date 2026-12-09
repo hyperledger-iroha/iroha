@@ -183,6 +183,9 @@ fn preparation_code(error: &AtomicPrivateSettlementPreparationErrorV1) -> Workfl
     use AtomicPrivateSettlementPreparationErrorV1 as E;
     match error {
         E::Binding => WorkflowErrorCode::BindingMismatch,
+        // A leg's exact plaintext exceeds its governed class: a deterministic resource limit,
+        // not a transient local shortage. Only this code reaches the journal, never the count.
+        E::CapsuleFit(_) => WorkflowErrorCode::ResourceLimitExceeded,
         // These producer variants erase the original codec cause; do not guess its origin.
         E::Encoding => WorkflowErrorCode::EvidenceUnavailable,
         E::Wallet(error) => match error {
@@ -323,6 +326,62 @@ mod tests {
             assert_eq!(
                 OneCallPrivateSettlementError::WalletCustody(original).workflow_code(),
                 expected
+            );
+        }
+    }
+
+    /// A governed-class fit refusal is the deterministic `ResourceLimitExceeded`, directly and
+    /// through wallet custody, while a transient local shortage stays
+    /// `LocalResourceUnavailable`. Its Display and Debug, the only text a caller could forward,
+    /// carry the leg and class but never the private plaintext length.
+    #[test]
+    fn capsule_fit_refusal_is_a_resource_limit_distinct_from_transient_capacity() {
+        use iroha_core_privacy::privacy_engines::atomic_private_settlement::check_atomic_private_settlement_capsule_fit_v1;
+        use iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1;
+
+        let fit = check_atomic_private_settlement_capsule_fit_v1(
+            2,
+            PrivateSettlementCapsulePaddingV1::KiB4,
+            4_313,
+        )
+        .expect_err("4,313 bytes exceed the 4 KiB class");
+        assert_eq!(fit.plaintext_bytes(), 4_313);
+        let direct = OneCallPrivateSettlementError::Preparation(
+            AtomicPrivateSettlementPreparationErrorV1::CapsuleFit(fit),
+        );
+        let custody = OneCallPrivateSettlementError::WalletCustody(
+            PrivateSettlementWalletStorageError::Authorization(
+                AtomicPrivateSettlementPreparationErrorV1::CapsuleFit(fit),
+            ),
+        );
+        for error in [&direct, &custody] {
+            assert_eq!(
+                error.workflow_code(),
+                WorkflowErrorCode::ResourceLimitExceeded
+            );
+        }
+        for text in [
+            format!("{direct}"),
+            format!("{direct:?}"),
+            format!("{direct:#?}"),
+            format!("{custody}"),
+            format!("{custody:?}"),
+        ] {
+            assert!(
+                !text.contains("4313") && !text.contains("4_313") && !text.contains("4,313"),
+                "{text}"
+            );
+        }
+        assert!(format!("{direct:?}").contains("KiB4"));
+        for transient in [
+            OneCallPrivateSettlementError::Capacity,
+            OneCallPrivateSettlementError::WalletCustody(
+                PrivateSettlementWalletStorageError::Capacity,
+            ),
+        ] {
+            assert_eq!(
+                transient.workflow_code(),
+                WorkflowErrorCode::LocalResourceUnavailable
             );
         }
     }
