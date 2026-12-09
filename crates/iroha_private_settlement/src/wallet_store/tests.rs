@@ -12,6 +12,7 @@ use iroha_crypto::{Algorithm, KeyPair};
 mod abort;
 mod digest_framing;
 mod one_call_abort;
+mod withdraw;
 
 type Original = (
     PrivateSettlementProofIntentV1,

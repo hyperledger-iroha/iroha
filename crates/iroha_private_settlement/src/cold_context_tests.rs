@@ -152,6 +152,12 @@ impl PrivateSettlementWallet for RefusingWallet {
         self.reconcile.fetch_add(1, Ordering::SeqCst);
         panic!("a refused wallet opening cannot yield verified settlement")
     }
+    fn withdraw_refused(
+        &self,
+        _: &PrivateSettlementWithdrawal<'_>,
+    ) -> Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError> {
+        panic!("a refused wallet opening re-establishes no preflight refusal")
+    }
 }
 fn row<K: norito::codec::Encode, V: norito::codec::Encode>(
     field: &str,
@@ -573,6 +579,12 @@ impl PrivateSettlementWallet for HeldWallet {
         _: &VerifiedPrivateSettlementOutcome,
     ) -> Result<(), OneCallPrivateSettlementError> {
         panic!("a held wallet opening cannot yield verified settlement")
+    }
+    fn withdraw_refused(
+        &self,
+        _: &PrivateSettlementWithdrawal<'_>,
+    ) -> Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError> {
+        panic!("a held wallet opening re-establishes no preflight refusal")
     }
 }
 
@@ -1111,6 +1123,12 @@ impl PrivateSettlementWallet for ClassifiedRefusingWallet {
         _: &VerifiedPrivateSettlementOutcome,
     ) -> Result<(), OneCallPrivateSettlementError> {
         panic!("an original operational refusal cannot yield verified settlement")
+    }
+    fn withdraw_refused(
+        &self,
+        _: &PrivateSettlementWithdrawal<'_>,
+    ) -> Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError> {
+        panic!("an operational refusal re-establishes no preflight refusal")
     }
 }
 
@@ -1709,6 +1727,12 @@ impl PrivateSettlementWallet for PanicTlsWallet {
         _: &VerifiedPrivateSettlementOutcome,
     ) -> Result<(), OneCallPrivateSettlementError> {
         panic!("a panicking wallet opening cannot yield verified settlement")
+    }
+    fn withdraw_refused(
+        &self,
+        _: &PrivateSettlementWithdrawal<'_>,
+    ) -> Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError> {
+        panic!("a panicking wallet opening re-establishes no preflight refusal")
     }
 }
 

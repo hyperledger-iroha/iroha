@@ -17,14 +17,15 @@ use iroha::workflow::{
     TransactionIdentityV1, WorkflowAccount, WorkflowBindingV1, WorkflowDriver, WorkflowEngine,
     WorkflowError, WorkflowErrorCode, WorkflowFuture, WorkflowHandle, WorkflowId,
     WorkflowJournalV1, WorkflowLedger, WorkflowPlanV1, WorkflowProgressV1, WorkflowStorage,
-    WorkflowStorageDurability, domain_digest,
+    WorkflowStorageDurability, domain_digest, round_identity,
 };
 use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
     AtomicPrivateSettlementAuthorizedWalletLegV1, AtomicPrivateSettlementPreparationErrorV1,
     AtomicPrivateSettlementPreparedLegV1, AtomicPrivateSettlementProvisionalLegInputV1,
-    AtomicPrivateSettlementReservationInspectionV1,
+    AtomicPrivateSettlementReservationInspectionV1, check_atomic_private_settlement_capsule_fit_v1,
     finalize_atomic_private_settlement_provisional_bundle_v1,
-    prepare_atomic_private_settlement_leg_v1, verify_atomic_private_settlement_intent_v1,
+    inspect_atomic_private_settlement_authorized_leg_v1, prepare_atomic_private_settlement_leg_v1,
+    verify_atomic_private_settlement_intent_v1,
 };
 use iroha_crypto::Hash;
 use iroha_data_model::{
@@ -32,9 +33,10 @@ use iroha_data_model::{
     block::consensus::SumeragiRootScope,
     nexus::{
         PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1, PrivateSettlementAbortReasonV1,
-        PrivateSettlementAuditPolicyV1, PrivateSettlementContextRequestV1,
-        PrivateSettlementContextsProofV1, PrivateSettlementPoolGovernanceV1,
-        PrivateSettlementPoolKeyV1, PrivateSettlementProofIntentV1,
+        PrivateSettlementAuditPolicyV1, PrivateSettlementCapsulePaddingV1,
+        PrivateSettlementContextRequestV1, PrivateSettlementContextsProofV1,
+        PrivateSettlementPoolGovernanceV1, PrivateSettlementPoolKeyV1,
+        PrivateSettlementProofIntentV1,
     },
     sumeragi_finality::{
         FinalityError, FinalityReadError, SumeragiFinalityVerifier, VerifiedSumeragiBlock,
@@ -99,6 +101,294 @@ pub struct PrivateSettlementRestrictedOpening {
     pub governance: PrivateSettlementPoolGovernanceV1,
     /// Exact active governed auditor policy.
     pub policy: PrivateSettlementAuditPolicyV1,
+}
+/// Cause of a deterministic one-call preflight refusal before any round binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivateSettlementPreflightRefusalCause {
+    /// The original selected cut's governed mask excludes the capsule class that the leg's
+    /// authenticated audit policy fixes.
+    ExcludedClass,
+    /// The leg's exact original authorization does not fit the capsule class that its
+    /// authenticated audit policy fixes.
+    CapsuleFit,
+}
+impl PrivateSettlementPreflightRefusalCause {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::ExcludedClass => 0,
+            Self::CapsuleFit => 1,
+        }
+    }
+}
+/// The deterministic preflight refusal that a wallet re-established on its own reopened
+/// originals with [`PrivateSettlementWithdrawal::decide`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrivateSettlementWithdrawalDecision {
+    cause: PrivateSettlementPreflightRefusalCause,
+    failing_ordinal: u8,
+    class: PrivateSettlementCapsulePaddingV1,
+}
+impl PrivateSettlementWithdrawalDecision {
+    /// Why the first pass refuses.
+    #[must_use]
+    pub const fn cause(&self) -> PrivateSettlementPreflightRefusalCause {
+        self.cause
+    }
+    /// The first leg, in the first pass's order, that refuses.
+    #[must_use]
+    pub const fn failing_ordinal(&self) -> u8 {
+        self.failing_ordinal
+    }
+    /// The capsule class that the failing leg's authenticated policy fixes.
+    #[must_use]
+    pub const fn class(&self) -> PrivateSettlementCapsulePaddingV1 {
+        self.class
+    }
+}
+/// Receipt of a completed withdrawal of never-bound staged originals.
+///
+/// It records the decision and a disposition digest binding the request digest, the round,
+/// the original selected contexts, the decision and the ordered identities of the withdrawn
+/// originals. It carries no terms, opening or byte count, cannot be constructed by a caller
+/// and authorizes nothing: no API accepts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrivateSettlementWithdrawalReceipt {
+    round: Digest32,
+    decision: PrivateSettlementWithdrawalDecision,
+    disposition: Digest32,
+}
+impl PrivateSettlementWithdrawalReceipt {
+    /// The journaled round of the refused request; no wallet reservation was bound to it.
+    #[must_use]
+    pub const fn round(&self) -> Digest32 {
+        self.round
+    }
+    /// The re-established refusal.
+    #[must_use]
+    pub const fn decision(&self) -> PrivateSettlementWithdrawalDecision {
+        self.decision
+    }
+    /// Digest of the whole disposition, recorded with every withdrawn original.
+    #[must_use]
+    pub const fn disposition(&self) -> Digest32 {
+        self.disposition
+    }
+}
+/// One live withdrawal invocation of [`OneCallPrivateSettlementOperation::withdraw_refused`].
+///
+/// It exists only inside the original native worker that holds the round's proof lease,
+/// after the journal, the original selected cut, the durable selected context and every empty
+/// prepared-artifact slot were checked, and it borrows that worker's verified contexts: a
+/// caller can neither construct, clone nor keep one. It grants no release by itself. A wallet
+/// obtains a fresh receipt only from [`Self::decide`] over its own complete reopened
+/// originals, and recognizes its own earlier complete withdrawal only with [`Self::replay`].
+pub struct PrivateSettlementWithdrawal<'a> {
+    request_digest: Digest32,
+    intent: &'a PrivateSettlementProofIntentV1,
+    terms: &'a [PrivateSettlementBusinessTerms],
+    round: Digest32,
+    context_digest: Digest32,
+    contexts: &'a [iroha_data_model::nexus::VerifiedPrivateSettlementContextV1<'a>],
+}
+impl<'a> PrivateSettlementWithdrawal<'a> {
+    pub(crate) fn new(
+        request: &'a OneCallPrivateSettlementRequest,
+        round: Digest32,
+        context_digest: Digest32,
+        contexts: &'a [iroha_data_model::nexus::VerifiedPrivateSettlementContextV1<'a>],
+    ) -> Self {
+        Self {
+            request_digest: request.0.digest,
+            intent: request.intent(),
+            terms: &request.0.terms,
+            round,
+            context_digest,
+            contexts,
+        }
+    }
+    // Wallet-store tests: an invocation without verified contexts, so `decide` refuses. Only
+    // whole-intent checks that come before the decision and `replay` are reachable with it.
+    #[cfg(test)]
+    pub(crate) fn for_store_tests(
+        request_digest: Digest32,
+        intent: &'a PrivateSettlementProofIntentV1,
+        terms: &'a [PrivateSettlementBusinessTerms],
+        round: Digest32,
+        context_digest: Digest32,
+    ) -> Self {
+        Self {
+            request_digest,
+            intent,
+            terms,
+            round,
+            context_digest,
+            contexts: &[],
+        }
+    }
+    /// The refused request's public intent.
+    #[must_use]
+    pub const fn intent(&self) -> &PrivateSettlementProofIntentV1 {
+        self.intent
+    }
+    /// The refused request's business terms, one per leg in leg order.
+    #[must_use]
+    pub const fn terms(&self) -> &[PrivateSettlementBusinessTerms] {
+        self.terms
+    }
+    /// The journaled round of the refused request.
+    #[must_use]
+    pub const fn round(&self) -> Digest32 {
+        self.round
+    }
+    /// Re-establish the first pass's deterministic refusal on the caller's own complete
+    /// reopened originals and issue the receipt of their withdrawal.
+    ///
+    /// `originals` holds one `(opening, authorization, identity)` per leg in leg order; the
+    /// identity is the store's stable digest of that original, which the receipt binds. Every
+    /// leg's governed opening is authenticated against that leg's verified selected context, its
+    /// authorization against the business terms, the intent and the ordinal, and its exact
+    /// audit-plaintext length is recomputed from the authorization itself. Every leg's mask is
+    /// checked before any fit: the decision is the first leg whose authenticated class the cut's
+    /// mask excludes; if none is excluded, the first leg whose recomputed length does not fit
+    /// its class. The caller may publish the release only after this returns, and returns the
+    /// receipt only after that publication.
+    /// # Errors
+    /// A wrong leg count, any failed authentication, or `Binding` when every leg is admitted
+    /// and fits: then nothing may be released.
+    pub fn decide(
+        &self,
+        originals: &[(
+            &PrivateSettlementRestrictedOpening,
+            &AtomicPrivateSettlementAuthorizedWalletLegV1,
+            Digest32,
+        )],
+    ) -> std::result::Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError>
+    {
+        let count = self.intent.legs.len();
+        if originals.len() != count || self.terms.len() != count || self.contexts.len() != count {
+            return Err(OneCallPrivateSettlementError::Binding);
+        }
+        let mut excluded = None;
+        let mut sized = Vec::with_capacity(count);
+        for (index, (opening, authorized, _)) in originals.iter().enumerate() {
+            let ordinal = self.intent.legs[index].ordinal;
+            let terms = &self.terms[index];
+            let context = &self.contexts[index];
+            context.verify_openings(
+                &opening.governance,
+                &opening.policy,
+                &terms.asset,
+                opening.governance.body.asset_binding_salt,
+                self.intent.expiry_height,
+            )?;
+            wallet_store::check_terms(terms, authorized.plaintext())?;
+            let inspection = inspect_atomic_private_settlement_authorized_leg_v1(
+                self.intent,
+                ordinal,
+                authorized,
+            )?;
+            let class = opening.policy.body.capsule_padding;
+            if excluded.is_none() && !context.admission_limits().permits_padding(class) {
+                excluded = Some((ordinal, class));
+            }
+            sized.push((ordinal, class, inspection.plaintext_bytes));
+        }
+        let identities = originals
+            .iter()
+            .map(|(_, _, identity)| *identity)
+            .collect::<Vec<_>>();
+        if let Some((failing_ordinal, class)) = excluded {
+            return self.issue(
+                PrivateSettlementWithdrawalDecision {
+                    cause: PrivateSettlementPreflightRefusalCause::ExcludedClass,
+                    failing_ordinal,
+                    class,
+                },
+                &identities,
+            );
+        }
+        for (failing_ordinal, class, bytes) in sized {
+            if check_atomic_private_settlement_capsule_fit_v1(failing_ordinal, class, bytes)
+                .is_err()
+            {
+                return self.issue(
+                    PrivateSettlementWithdrawalDecision {
+                        cause: PrivateSettlementPreflightRefusalCause::CapsuleFit,
+                        failing_ordinal,
+                        class,
+                    },
+                    &identities,
+                );
+            }
+        }
+        Err(OneCallPrivateSettlementError::Binding)
+    }
+    // The receipt of `decision` over the ordered identities of the withdrawn originals.
+    fn issue(
+        &self,
+        decision: PrivateSettlementWithdrawalDecision,
+        originals: &[Digest32],
+    ) -> std::result::Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError>
+    {
+        if originals.len() != self.intent.legs.len()
+            || !self
+                .intent
+                .legs
+                .iter()
+                .any(|leg| leg.ordinal == decision.failing_ordinal)
+        {
+            return Err(OneCallPrivateSettlementError::Binding);
+        }
+        let ordered = originals.concat();
+        let disposition = domain_digest(
+            b"iroha:private-settlement:withdrawal-disposition:v1\0",
+            &[
+                &self.request_digest,
+                &self.round,
+                &self.context_digest,
+                &[decision.cause.tag(), decision.failing_ordinal],
+                &norito::encode_canonical(&decision.class)?,
+                &ordered,
+            ],
+        );
+        Ok(PrivateSettlementWithdrawalReceipt {
+            round: self.round,
+            decision,
+            disposition,
+        })
+    }
+    /// Recognize a complete earlier withdrawal of exactly this invocation from the redacted
+    /// parts of its receipt, as recorded identically with every withdrawn original, and the
+    /// ordered identities of those originals, one per leg in leg order; return the same receipt.
+    ///
+    /// A store calls it only with parts read from its own authenticated custody under its
+    /// exclusive lock, before reopening anything and without publishing.
+    /// # Errors
+    /// `Binding` when the identities are not one per leg, the failing ordinal is not a leg of
+    /// the intent, or the recorded disposition is not this invocation's, such as another
+    /// request's, another round's or another cut's withdrawal of the same intent.
+    pub fn replay(
+        &self,
+        cause: PrivateSettlementPreflightRefusalCause,
+        failing_ordinal: u8,
+        class: PrivateSettlementCapsulePaddingV1,
+        disposition: Digest32,
+        originals: &[Digest32],
+    ) -> std::result::Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError>
+    {
+        let receipt = self.issue(
+            PrivateSettlementWithdrawalDecision {
+                cause,
+                failing_ordinal,
+                class,
+            },
+            originals,
+        )?;
+        if receipt.disposition != disposition {
+            return Err(OneCallPrivateSettlementError::Binding);
+        }
+        Ok(receipt)
+    }
 }
 /// Untrusted context transport. Implementations enforce the existing bounded canonical
 /// context-response decoder; neither endpoint identity nor status grants state authority.
@@ -207,6 +497,30 @@ pub trait PrivateSettlementWallet: Send + Sync {
         prepared: &PrivateSettlementRequest,
         outcome: &VerifiedPrivateSettlementOutcome,
     ) -> std::result::Result<(), OneCallPrivateSettlementError>;
+    /// Withdraw the never-bound staged originals of exactly the refused intent, or recognize
+    /// this invocation's own complete earlier withdrawal.
+    ///
+    /// Only [`OneCallPrivateSettlementOperation::withdraw_refused`] supplies `withdrawal`, on
+    /// the original bounded native worker under the round's proof lease. There is no default
+    /// implementation; a store that cannot withdraw must refuse. Under the wallet's own
+    /// exclusive custody lock, and without releasing it in between, an implementation must:
+    /// find a record for every ordinal of the intent; if every record is a matching marker of an
+    /// earlier withdrawal, return [`PrivateSettlementWithdrawal::replay`]'s receipt without
+    /// publishing; otherwise require every record to be a staged original never bound to a
+    /// round nor handed out, reopen all of them from its own authenticated material, obtain the
+    /// decision only from [`PrivateSettlementWithdrawal::decide`] over that material, and
+    /// atomically publish the release of exactly those input exclusions together with markers
+    /// that retain the receipt's redacted parts and forbid staging, opening, sizing or reserving
+    /// the intent again. Any other state (missing, mixed, bound, consumed, aborted, differently
+    /// withdrawn or unreadable records) releases nothing. A retry after an uncertain local
+    /// publication must end in the same disposition.
+    /// # Errors
+    /// Any state other than the two above, failed reauthentication, a first pass that does
+    /// not refuse, unavailable custody or publication failure.
+    fn withdraw_refused(
+        &self,
+        withdrawal: &PrivateSettlementWithdrawal<'_>,
+    ) -> std::result::Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError>;
 }
 /// Immutable caller request. Private terms are held in memory; only its domain-separated
 /// digest and public round/certificate metadata enter the existing journal.
@@ -571,6 +885,47 @@ impl OneCallPrivateSettlementOperation {
         let journal = self.handle.journal_snapshot()?;
         let request = self.driver.recovered_request(journal.as_ref()).await?;
         Ok((request, journal))
+    }
+
+    /// Release the never-bound staged inputs of an original that preparation refused
+    /// deterministically before any round binding, or return the receipt of that release if it
+    /// already completed.
+    ///
+    /// Use it after [`Self::prepare`] or [`Self::run`] refused because the original selected
+    /// cut's governed mask excludes a leg's capsule class or a leg does not fit its class. It is
+    /// never invoked by preparation, run, recovery or Abort, and nothing infers it from an error.
+    /// After this operation's call lock and call budget it takes the round's proof lease and
+    /// keeps it until the native worker exits, also if the caller stops waiting; it then
+    /// requires a workflow in progress or cancelling and this request's journaled round with no
+    /// transaction, participant, transcript, custody handle or failure,
+    /// authenticates the original selected cut, reverifies the durable selected context, which
+    /// it never fetches or writes, and requires every prepared-artifact slot to be empty and
+    /// readable. The wallet then decides on its own reopened originals under its custody lock
+    /// (see [`PrivateSettlementWallet::withdraw_refused`]). Withdrawal leaves the workflow
+    /// journal unchanged. An active preparation that reaches a withdrawn original returns the
+    /// wallet's Withdrawn error. A cancelling workflow can remain pending under read-only
+    /// recovery. Withdrawal retires this intent across requests in this wallet. Its legs cannot
+    /// be staged, opened, sized or reserved again. Reusing a released input requires a new
+    /// intent, explicit authorization and independent context validation. Local withdrawal does
+    /// not certify that an input is unspent on chain.
+    /// # Errors
+    /// A held proof lease, no matching journaled round, an unavailable or unverifiable selected
+    /// context, a present or unreadable prepared artifact, unavailable finality evidence, or the
+    /// wallet's refusal. Nothing is released on any error.
+    pub async fn withdraw_refused(
+        &self,
+        options: &PrivateSettlementRunOptions,
+    ) -> std::result::Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError>
+    {
+        let _call = self.call.lock().await;
+        self.driver
+            .begin_call(usize::from(options.max_finality_proof_reads))?;
+        let handle = &self.handle;
+        self.driver
+            .withdraw_refused(round_identity(&handle.id(), 0), || {
+                handle.journal_snapshot()
+            })
+            .await
     }
 
     /// Complete or resume original local preparation and return independently verified settlement.

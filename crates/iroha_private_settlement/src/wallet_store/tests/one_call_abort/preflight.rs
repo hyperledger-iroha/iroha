@@ -1,4 +1,5 @@
-//! Preflight sizing of every leg before the first reservation, over the real file wallet.
+//! Preflight sizing of every leg before the first reservation, over the real file wallet, and
+//! the withdrawal of staged originals after a re-established deterministic preflight refusal.
 //!
 //! Contexts, governed openings, staged authorizations, wallet custody and, for fitting legs,
 //! native proofs and audit capsules are real; committee and finality responses are the parent
@@ -9,8 +10,9 @@
 
 use super::*;
 use crate::{
-    OneCallPrivateSettlementError, PrivateSettlementWallet, PrivateSettlementWalletStorageError,
-    preparation::proof_starts,
+    OneCallPrivateSettlementError, PrivateSettlementPreflightRefusalCause, PrivateSettlementWallet,
+    PrivateSettlementWalletStorageError, PrivateSettlementWithdrawal,
+    PrivateSettlementWithdrawalReceipt, preparation::proof_starts,
 };
 use iroha::client::{PrivateSettlementRequest, VerifiedPrivateSettlementOutcome};
 use iroha::workflow::{
@@ -266,8 +268,19 @@ struct CountingWallet {
     preflights: AtomicUsize,
     reserves: AtomicUsize,
     reconciles: AtomicUsize,
+    withdrawals: AtomicUsize,
     change: Mutex<Option<Change>>,
     conflict: AtomicBool,
+    // Withdrawal faults: stop before the wallet call, or lose the acknowledgement of a
+    // completed wallet publication (the receipt is kept here, never returned).
+    interrupt_withdrawal: AtomicBool,
+    lose_acknowledgement: AtomicBool,
+    lost: Mutex<Option<PrivateSettlementWithdrawalReceipt>>,
+    // A provider that reports leg 1's sizing one byte past its class's capacity.
+    oversize_leg_one: AtomicBool,
+    // Hold the next withdrawal on its native worker until the sender side signals.
+    hold_withdrawal: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    withdrawal_entered: AtomicBool,
 }
 
 impl CountingWallet {
@@ -278,8 +291,15 @@ impl CountingWallet {
             preflights: AtomicUsize::new(0),
             reserves: AtomicUsize::new(0),
             reconciles: AtomicUsize::new(0),
+            withdrawals: AtomicUsize::new(0),
             change: Mutex::new(None),
             conflict: AtomicBool::new(false),
+            interrupt_withdrawal: AtomicBool::new(false),
+            lose_acknowledgement: AtomicBool::new(false),
+            lost: Mutex::new(None),
+            oversize_leg_one: AtomicBool::new(false),
+            hold_withdrawal: Mutex::new(None),
+            withdrawal_entered: AtomicBool::new(false),
         }
     }
 
@@ -321,6 +341,11 @@ impl PrivateSettlementWallet for CountingWallet {
         {
             change.apply(&mut sized);
         }
+        if leg == 1 && self.oversize_leg_one.load(Ordering::SeqCst) {
+            sized.plaintext_bytes = private_settlement_capsule_plaintext_capacity_v1(
+                PrivateSettlementCapsulePaddingV1::KiB16,
+            ) + 1;
+        }
         Ok(sized)
     }
 
@@ -354,6 +379,30 @@ impl PrivateSettlementWallet for CountingWallet {
         self.reconciles.fetch_add(1, Ordering::SeqCst);
         // The trait method: the file wallet's inherent method of this name takes a receipt.
         PrivateSettlementWallet::reconcile_verified(&self.inner, round, prepared, outcome)
+    }
+
+    fn withdraw_refused(
+        &self,
+        withdrawal: &PrivateSettlementWithdrawal<'_>,
+    ) -> std::result::Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError>
+    {
+        self.withdrawals.fetch_add(1, Ordering::SeqCst);
+        let hold = self.hold_withdrawal.lock().unwrap().take();
+        if let Some(release) = hold {
+            self.withdrawal_entered.store(true, Ordering::SeqCst);
+            release.recv().unwrap();
+        }
+        if self.interrupt_withdrawal.swap(false, Ordering::SeqCst) {
+            // The process stops before the wallet publishes anything.
+            return Err(OneCallPrivateSettlementError::Capacity);
+        }
+        let receipt = PrivateSettlementWallet::withdraw_refused(&self.inner, withdrawal)?;
+        if self.lose_acknowledgement.swap(false, Ordering::SeqCst) {
+            // The index was replaced, but the caller never learns the outcome.
+            *self.lost.lock().unwrap() = Some(receipt);
+            return Err(OneCallPrivateSettlementError::Capacity);
+        }
+        Ok(receipt)
     }
 }
 
@@ -842,3 +891,5 @@ async fn reservation_conflict_after_successful_preflight_propagates_before_any_p
     );
     assert_eq!(harness.wallet_index(), index);
 }
+
+mod withdraw;

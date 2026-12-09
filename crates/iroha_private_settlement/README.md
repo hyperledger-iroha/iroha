@@ -106,8 +106,10 @@ through the inclusive expiry height. With the availability-complete original
 manifest and an unsigned or verifiably rejected Register, the cursor must be
 strictly past expiry. A signed Register with unknown outcome remains unresolved.
 The sponsor pays under the original fee intent. Only verified successful Abort
-execution releases inputs. Ordinary Abort requires a verified Register, a cursor
-below expiry and either an unsigned Finalize or its verified rejection. Each
+execution releases inputs bound to a round; staged inputs never bound to a round
+are released only by the withdrawal described below. Ordinary Abort requires a
+verified Register, a cursor below expiry and either an unsigned Finalize or its
+verified rejection. Each
 carrier step owns one signed identity. Explicit retransmission reuses those
 bytes. An eligible Expired child can sign its own first carrier after a previous
 ordinary Abort. Recovery waits for the active call on the same handle and can
@@ -125,6 +127,48 @@ when it is the final block and Prepare never completed. A public status or recei
 DTO supplies only a locator; native successful execution must authenticate the
 complete original manifest before local release. The immutable terminal slot
 preserves its kind and original identity across later rejected carriers.
+
+`OneCallPrivateSettlementOperation::withdraw_refused(&options)` releases the
+staged inputs of an original that preparation refused before any round binding,
+because the original cut's governed mask excludes a leg's capsule class or a
+leg's exact authorization does not fit its class. Preparation, run, recovery and
+Abort never call it, and no error, timeout or height implies it. After the
+operation's call lock and call budget, it takes the round's proof lease and
+keeps it until the native worker exits, even if the caller stops waiting. Under
+that lease it rereads the journal, which must show a workflow in progress or
+cancelling and this request's round with no transaction, participant,
+transcript, custody handle or failure. It authenticates the original cut, reverifies the durable
+selected context, which it never fetches or writes, and requires every
+prepared-artifact slot to be empty and readable. The wallet then decides under
+its own custody lock. It requires a record for every ordinal of the intent.
+If every record is a never-bound staged original, it reopens all of them and
+re-establishes the mask or fit refusal on its own material, recomputing each
+exact length. It then publishes, in one atomic step, the release of their input
+exclusions and markers that keep the receipt's redacted parts. If every record
+is a matching marker of this request, round and cut, it returns the same
+receipt without publishing; this covers a lost acknowledgement. Any other state
+releases nothing. The receipt carries the round, the cause, the failing leg,
+the class and a disposition digest, and authorizes nothing.
+
+Withdrawal leaves the workflow journal unchanged. An active preparation that
+reaches a withdrawn original returns the wallet's Withdrawn error. A cancelling
+workflow can remain pending under read-only recovery.
+
+Withdrawal retires this intent across requests in this wallet. Its legs cannot
+be staged, opened, sized or reserved again. Reusing a released input requires a
+new intent, explicit authorization and independent context validation. Local
+withdrawal does not certify that an input is unspent on chain.
+
+`PrivateSettlementWallet::withdraw_refused` has no default implementation. A
+store that cannot withdraw must refuse. Its input, `PrivateSettlementWithdrawal`,
+cannot be constructed, cloned or kept by a caller. A fresh receipt comes only
+from `PrivateSettlementWithdrawal::decide` over the store's own reopened
+originals and may be returned only after publication. A replay comes only from
+`PrivateSettlementWithdrawal::replay` over markers read from the store's own
+authenticated custody. The native session (`Prepare`, `Run`, `Prepared`,
+`Recover`, `Abort`) has no withdrawal command; native and JavaScript clients
+withdraw by opening the same wallet, journal and artifact directories through
+the Rust operation.
 
 If local reconciliation fails after a verified terminal outcome,
 `ReconciliationPending` retains that outcome, original optional carrier progress

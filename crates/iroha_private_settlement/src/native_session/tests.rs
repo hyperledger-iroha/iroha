@@ -3,8 +3,8 @@
 use super::*;
 use crate::{
     FilePrivateSettlementArtifacts, PrivateSettlementBusinessTerms, PrivateSettlementContextSource,
-    PrivateSettlementRestrictedOpening, PrivateSettlementWallet,
-    test_support::client_with_base_url,
+    PrivateSettlementRestrictedOpening, PrivateSettlementWallet, PrivateSettlementWithdrawal,
+    PrivateSettlementWithdrawalReceipt, test_support::client_with_base_url,
 };
 use iroha::workflow::{
     Digest32, FileWorkflowStorage, WorkflowFuture, WorkflowId, WorkflowStorage,
@@ -61,6 +61,12 @@ impl PrivateSettlementWallet for NoWallet {
         _: &VerifiedPrivateSettlementOutcome,
     ) -> Result<(), OneCallPrivateSettlementError> {
         panic!("session control cannot invent successful reconciliation")
+    }
+    fn withdraw_refused(
+        &self,
+        _: &PrivateSettlementWithdrawal<'_>,
+    ) -> Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError> {
+        panic!("session control cannot withdraw staged originals")
     }
 }
 struct NoSource;

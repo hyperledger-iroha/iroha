@@ -14,7 +14,8 @@ use iroha_data_model::nexus::PrivateSettlementProofIntentV1;
 use iroha_private_settlement::{
     FilePrivateSettlementWallet, MAX_PRIVATE_SETTLEMENT_WALLET_BYTES,
     OneCallPrivateSettlementError, PrivateSettlementBusinessTerms,
-    PrivateSettlementRestrictedOpening, PrivateSettlementWallet,
+    PrivateSettlementRestrictedOpening, PrivateSettlementWallet, PrivateSettlementWithdrawal,
+    PrivateSettlementWithdrawalReceipt,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -184,6 +185,13 @@ impl PrivateSettlementWallet for OriginalWallet {
         PrivateSettlementWallet::reconcile_verified(&self.custody, round, prepared, outcome)?;
         self.reconciliations.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+    fn withdraw_refused(
+        &self,
+        withdrawal: &PrivateSettlementWithdrawal<'_>,
+    ) -> std::result::Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError>
+    {
+        PrivateSettlementWallet::withdraw_refused(&self.custody, withdrawal)
     }
 }
 const WALLET_CONTINUATION_INPUT_MAX: usize = 1024 * 1024;

@@ -47,7 +47,7 @@ impl OneCallPrivateSettlementError {
 fn wallet_custody_code(error: &PrivateSettlementWalletStorageError) -> WorkflowErrorCode {
     use PrivateSettlementWalletStorageError as E;
     match error {
-        E::Binding | E::InputReserved | E::Consumed | E::Aborted => {
+        E::Binding | E::InputReserved | E::Consumed | E::Aborted | E::Withdrawn => {
             WorkflowErrorCode::BindingMismatch
         }
         E::Missing => WorkflowErrorCode::EvidenceUnavailable,
@@ -305,6 +305,7 @@ mod tests {
             (E::InputReserved, WorkflowErrorCode::BindingMismatch),
             (E::Consumed, WorkflowErrorCode::BindingMismatch),
             (E::Aborted, WorkflowErrorCode::BindingMismatch),
+            (E::Withdrawn, WorkflowErrorCode::BindingMismatch),
             (E::Missing, WorkflowErrorCode::EvidenceUnavailable),
             (E::Capacity, WorkflowErrorCode::LocalResourceUnavailable),
             (E::Busy, WorkflowErrorCode::LocalResourceUnavailable),
