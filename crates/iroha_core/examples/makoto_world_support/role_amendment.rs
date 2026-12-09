@@ -390,7 +390,7 @@ pub(super) fn scale(
                 ],
             ),
         ],
-        &[183, 1, 139],
+        &[191, 1, 139],
     )?;
     let mut fill = Vec::new();
     for i in 0..64 {

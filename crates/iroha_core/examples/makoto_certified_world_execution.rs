@@ -1340,7 +1340,7 @@ fn capture_executables<'a>(
                         ),
                     ),
                 ),
-            )) if &**reason == "role permission limit exceeded" => 183,
+            )) if &**reason == "role permission limit exceeded" => 191,
             Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::InstructionFailed(
