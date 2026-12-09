@@ -12,6 +12,11 @@ pub(super) struct Entry {
     pub(super) right: Digest,
     pub(super) value: Digest,
 }
+// Global, not thread-local: the verifier hashes the four roots on rayon workers.
+// No other test can observe it: an entry matches only at level 17, index 0, with the
+// exact context, role and the simulator's random 48-byte children. `with_fixture`
+// refuses a non-empty table, so two concurrent experiments panic instead of sharing,
+// and its guard clears the table on return and on unwind; no lock is held meanwhile.
 static INPUTS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 pub(super) fn lookup(
     context: TransparentStarkDigestContextV1,
@@ -28,7 +33,13 @@ pub(super) fn lookup(
         .lock()
         .unwrap()
         .iter()
-        .find(|e| e.context == context && e.role == role && e.level == level && e.left == left && e.right == right)
+        .find(|e| {
+            e.context == context
+                && e.role == role
+                && e.level == level
+                && e.left == left
+                && e.right == right
+        })
         .map(|e| e.value)
 }
 pub(super) fn with_fixture<R>(entries: Vec<Entry>, experiment: impl FnOnce() -> R) -> R {

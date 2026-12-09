@@ -2313,7 +2313,9 @@ pub fn privacy_outer_merkle_node_v1(
     right: PrivacyOuterDigestV1,
 ) -> Result<PrivacyOuterDigestV1, TransparentStarkErrorV1> {
     #[cfg(test)]
-    if let Some(answer) = super::apz1_rom_model::lookup(context,node_role,level,index,left,right) {
+    if let Some(answer) =
+        super::apz1_rom_model::lookup(context, node_role, level, index, left, right)
+    {
         return Ok(answer);
     }
     privacy_outer_digest_frame_v1(

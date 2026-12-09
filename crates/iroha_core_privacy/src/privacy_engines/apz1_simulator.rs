@@ -5,7 +5,6 @@ use crate::privacy_engines::transparent_stark::{
     PrivacyOuterDigestV1 as Digest, TransparentStarkDigestContextV1, privacy_outer_merkle_node_v1,
     random_goldilocks_fp4_v1, random_goldilocks_v1,
 };
-use aggregate::AggregateOpenedRowEvaluatorV1 as _;
 use rand::{SeedableRng, TryRng};
 use rand_chacha::ChaCha12Rng;
 use std::collections::{BTreeMap, BTreeSet};
@@ -113,14 +112,14 @@ pub(in crate::privacy_engines) fn simulate<A: ProofManagedNoteStarkAdapterV1>(
 ) -> (Vec<u8>, Vec<super::super::apz1_rom_model::Entry>) {
     let mut rng = ChaCha12Rng::from_seed(seed);
     let prepared = prepare_note_profile_with_fixed_v1(adapter, false).unwrap();
-    let p = prepared.protocol.parameters;
+    let params = prepared.protocol.parameters;
     let domains = &prepared.protocol.domains;
     let layout = &prepared.layout;
-    let n = layout.common_lde_size();
+    let lde_size = layout.common_lde_size();
     let lg = layout.common_lde_log2();
-    let stride = layout.composition_stride_v1(p).unwrap();
+    let stride = layout.composition_stride_v1(params).unwrap();
     assert_eq!(
-        (n, stride, p.security_lanes, p.query_count),
+        (lde_size, stride, params.security_lanes, params.query_count),
         (131072, 18294, 1, 136)
     );
     let mut transcript =
@@ -141,17 +140,27 @@ pub(in crate::privacy_engines) fn simulate<A: ProofManagedNoteStarkAdapterV1>(
     let alpha = derive_constraint_alphas_v1(&mut transcript, prepared.constraint_count).unwrap();
     let composition_roots = vec![digest(&mut rng)];
     let fri_mask_roots = vec![digest(&mut rng)];
-    aggregate::absorb_composition_roots_v1(&mut transcript, p, domains, &composition_roots)
+    aggregate::absorb_composition_roots_v1(&mut transcript, params, domains, &composition_roots)
         .unwrap();
-    aggregate::absorb_fri_mask_roots_v1(&mut transcript, p, domains, &fri_mask_roots).unwrap();
-    let z = aggregate::derive_deep_point_v1(&mut transcript, p, layout).unwrap();
-    let h = goldilocks_primitive_root_v1(prepared.trace_log2).unwrap();
-    let (bc, bn) = deep_rows(prepared.base_width, z, z.mul_base(h), &mut rng);
-    let (ac, an) = deep_rows(prepared.aux_width, z, z.mul_base(h), &mut rng);
+    aggregate::absorb_fri_mask_roots_v1(&mut transcript, params, domains, &fri_mask_roots).unwrap();
+    let deep_z = aggregate::derive_deep_point_v1(&mut transcript, params, layout).unwrap();
+    let trace_generator = goldilocks_primitive_root_v1(prepared.trace_log2).unwrap();
+    let (bc, bn) = deep_rows(
+        prepared.base_width,
+        deep_z,
+        deep_z.mul_base(trace_generator),
+        &mut rng,
+    );
+    let (ac, an) = deep_rows(
+        prepared.aux_width,
+        deep_z,
+        deep_z.mul_base(trace_generator),
+        &mut rng,
+    );
     let fixed =
         || prepare_fixed_columns_v1(adapter, prepared.trace_size, prepared.fixed_width).unwrap();
     let (_, fz) =
-        fixed_queries::query_rows_and_deep_point_v1(fixed(), prepared.trace_log2, lg, &[0], z)
+        fixed_queries::query_rows_and_deep_point_v1(fixed(), prepared.trace_log2, lg, &[0], deep_z)
             .unwrap();
     let weights = deep_point_curve_weights_v1(
         usize::from(prepared.protocol.maximum_constraint_degree) * 3 + 1,
@@ -170,20 +179,21 @@ pub(in crate::privacy_engines) fn simulate<A: ProofManagedNoteStarkAdapterV1>(
             &challenges,
         )
         .unwrap();
-        let v = residues
+        let combined = residues
             .iter()
             .zip(&alpha[0])
             .fold(E::ZERO, |s, (r, a)| s.add(a.mul_base(*r)));
-        sum = sum.add(weight.mul(v));
+        sum = sum.add(weight.mul(combined));
     }
     let cz = chunk_row(
         sum.mul(
-            z.pow(prepared.trace_size as u128)
+            deep_z
+                .pow(prepared.trace_size as u128)
                 .sub(E::ONE)
                 .inv()
                 .unwrap(),
         ),
-        z,
+        deep_z,
         stride,
         &mut rng,
     );
@@ -197,25 +207,30 @@ pub(in crate::privacy_engines) fn simulate<A: ProofManagedNoteStarkAdapterV1>(
         }],
         composition_values: vec![wire(&cz)],
     };
-    let opened_deep = aggregate::canonical_deep_trace_groups_v1(&deep, p, layout).unwrap();
-    aggregate::absorb_deep_openings_v1(&mut transcript, &deep, p, layout).unwrap();
+    let opened_deep = aggregate::canonical_deep_trace_groups_v1(&deep, params, layout).unwrap();
+    aggregate::absorb_deep_openings_v1(&mut transcript, &deep, params, layout).unwrap();
     let mixes = derive_deep_mixes_v1(
         &mut transcript,
         prepared.base_width,
         prepared.aux_width,
         4,
-        p,
+        params,
         layout,
     )
     .unwrap();
-    let coefficients = (0..layout.fri_mask_coefficient_count(p).unwrap())
+    let coefficients = (0..layout.fri_mask_coefficient_count(params).unwrap())
         .map(|_| ext(&mut rng))
         .collect::<Vec<_>>();
     let lde_root = goldilocks_primitive_root_v1(lg).unwrap();
-    let code =
-        goldilocks_fp4_evaluate_coset_v1(&coefficients, n, lde_root, F(GOLDILOCKS_GENERATOR_V1))
-            .unwrap();
-    let lane = aggregate::build_fri_lane_v1(p, domains, layout, 0, code, &mut transcript).unwrap();
+    let code = goldilocks_fp4_evaluate_coset_v1(
+        &coefficients,
+        lde_size,
+        lde_root,
+        F(GOLDILOCKS_GENERATOR_V1),
+    )
+    .unwrap();
+    let lane =
+        aggregate::build_fri_lane_v1(params, domains, layout, 0, code, &mut transcript).unwrap();
     let nonce = grind_nonce_v1(
         ctx,
         &transcript.state(),
@@ -223,7 +238,7 @@ pub(in crate::privacy_engines) fn simulate<A: ProofManagedNoteStarkAdapterV1>(
     )
     .unwrap();
     absorb_grinding_nonce_v1(&mut transcript, nonce).unwrap();
-    let indices = aggregate::query_indices_v1(&transcript, p, domains, layout).unwrap();
+    let indices = aggregate::query_indices_v1(&transcript, params, domains, layout).unwrap();
     let fixed_rows =
         fixed_queries::query_rows_v1(fixed(), prepared.trace_log2, lg, &indices).unwrap();
     let mut evaluator = NoteOpenedRowEvaluatorV1 {
@@ -235,58 +250,61 @@ pub(in crate::privacy_engines) fn simulate<A: ProofManagedNoteStarkAdapterV1>(
         alphas: &alpha,
         lde_root,
     };
-    let row_stride = n / prepared.trace_size;
+    let row_stride = lde_size / prepared.trace_size;
     let exposed: BTreeSet<_> = indices
         .iter()
-        .flat_map(|&i| [i, (i + row_stride) % n])
+        .flat_map(|&i| [i, (i + row_stride) % lde_size])
         .collect();
     let mut trace_rows = BTreeMap::new();
     let mut leaves: [BTreeMap<usize, Digest>; 4] = Default::default();
     for i in exposed {
-        let b = (0..prepared.base_width)
+        let base_row = (0..prepared.base_width)
             .map(|_| base(&mut rng))
             .collect::<Vec<_>>();
-        let a = (0..prepared.aux_width)
+        let aux_row = (0..prepared.aux_width)
             .map(|_| base(&mut rng))
             .collect::<Vec<_>>();
-        for (target, role, row) in [(0, domains.base_leaf, &b), (1, domains.aux_leaf, &a)] {
+        for (target, role, row) in [
+            (0, domains.base_leaf, &base_row),
+            (1, domains.aux_leaf, &aux_row),
+        ] {
             leaves[target].insert(
                 i,
                 aggregate::row_leaf_hash_v1(ctx, role, 0, i, row).unwrap(),
             );
         }
-        trace_rows.insert(i, (b, a));
+        trace_rows.insert(i, (base_row, aux_row));
     }
     let mut queries = Vec::new();
     let scalar = |row: &[F]| row.iter().copied().map(F::value).collect::<Vec<_>>();
-    let rounds = layout.fri_rounds(p).unwrap();
+    let rounds = layout.fri_rounds(params).unwrap();
     for &i in &indices {
-        let (b, a) = &trace_rows[&i];
-        let (bn, an) = &trace_rows[&((i + row_stride) % n)];
+        let (base_row, aux_row) = &trace_rows[&i];
+        let (bn, an) = &trace_rows[&((i + row_stride) % lde_size)];
         let trace = vec![aggregate::AggregateOpenedTraceGroupV1 {
-            base_current: b.clone(),
+            base_current: base_row.clone(),
             base_next: bn.clone(),
-            aux_current: a.clone(),
+            aux_current: aux_row.clone(),
             aux_next: an.clone(),
         }];
-        let x = E::from_base(F(GOLDILOCKS_GENERATOR_V1).mul(lde_root.pow(i as u128)));
+        let point = E::from_base(F(GOLDILOCKS_GENERATOR_V1).mul(lde_root.pow(i as u128)));
         let quotient = evaluator
             .evaluate_opened_row_v1(i, 0, &trace, &[])
             .unwrap()
             .composition;
-        let c = chunk_row(quotient, x, stride, &mut rng);
-        let d = aggregate::deep_ali_mixed_opening_v1(
-            (x, z),
+        let chunk = chunk_row(quotient, point, stride, &mut rng);
+        let mixed = aggregate::deep_ali_mixed_opening_v1(
+            (point, deep_z),
             layout,
             &trace,
             &opened_deep,
-            &c,
+            &chunk,
             &cz,
             &mixes[0],
         )
         .unwrap();
-        let offset = lane.layers[0][i].sub(d);
-        leaves[2].insert(i, aggregate::model_composition_leaf(domains, i, &c));
+        let offset = lane.layers[0][i].sub(mixed);
+        leaves[2].insert(i, aggregate::model_composition_leaf(domains, i, &chunk));
         leaves[3].insert(i, aggregate::model_offset_leaf(domains, i, offset));
         let round_values = (0..rounds)
             .map(|r| {
@@ -302,12 +320,12 @@ pub(in crate::privacy_engines) fn simulate<A: ProofManagedNoteStarkAdapterV1>(
         queries.push(aggregate::AggregateQueryProofV1 {
             index: i as u32,
             trace_groups: vec![aggregate::AggregateTraceGroupQueryV1 {
-                base_current: scalar(b),
+                base_current: scalar(base_row),
                 base_next: scalar(bn),
-                aux_current: scalar(a),
+                aux_current: scalar(aux_row),
                 aux_next: scalar(an),
             }],
-            composition_values: vec![wire(&c)],
+            composition_values: vec![wire(&chunk)],
             fri_mask_values: vec![words(offset)],
             fri_lanes: vec![aggregate::AggregateFriLaneQueryV1 {
                 rounds: round_values,
@@ -316,8 +334,9 @@ pub(in crate::privacy_engines) fn simulate<A: ProofManagedNoteStarkAdapterV1>(
     }
     let round_frontiers = (0..rounds)
         .map(|r| {
-            let selected = aggregate::fri_opening_indices_v1(&queries, p, layout, r).unwrap();
-            aggregate::canonical_multiproof_frontier_v1(&lane.trees[r], n >> r, &selected).unwrap()
+            let selected = aggregate::fri_opening_indices_v1(&queries, params, layout, r).unwrap();
+            aggregate::canonical_multiproof_frontier_v1(&lane.trees[r], lde_size >> r, &selected)
+                .unwrap()
         })
         .collect();
     let mut frontier = Vec::new();
@@ -328,15 +347,15 @@ pub(in crate::privacy_engines) fn simulate<A: ProofManagedNoteStarkAdapterV1>(
         (domains.composition_node, composition_roots[0]),
         (aggregate::model_offset_node(), fri_mask_roots[0]),
     ]) {
-        let (f, entry) = private_frontier(ctx, role, leaves, root, lg, &mut rng);
-        frontier.push(f);
+        let (nodes, entry) = private_frontier(ctx, role, leaves, root, lg, &mut rng);
+        frontier.push(nodes);
         programs.push(entry);
     }
     let mut frontiers = frontier.into_iter();
     groups[0].base_frontier = frontiers.next().unwrap();
     groups[0].aux_frontier = frontiers.next().unwrap();
     let proof = aggregate::AggregateStarkProofV1 {
-        version: p.proof_version,
+        version: params.proof_version,
         trace_groups: groups,
         composition_roots,
         composition_frontiers: vec![frontiers.next().unwrap()],
@@ -351,7 +370,7 @@ pub(in crate::privacy_engines) fn simulate<A: ProofManagedNoteStarkAdapterV1>(
         }],
     };
     (
-        aggregate::encode_proof_with_deep_v1(&proof, &deep, p, layout).unwrap(),
+        aggregate::encode_proof_with_deep_v1(&proof, &deep, params, layout).unwrap(),
         programs,
     )
 }

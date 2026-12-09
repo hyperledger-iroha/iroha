@@ -438,37 +438,59 @@ pub(super) mod tests {
         );
     }
 
-
     pub(in super::super) fn replay_simulator(
-        manifest:&PrivateSettlementProofIntentV1, statement:&PrivateSettlementProofStatementV1,
+        manifest: &PrivateSettlementProofIntentV1,
+        statement: &PrivateSettlementProofStatementV1,
     ) {
-        use crate::privacy_engines::{apz1_rom_model,proof_managed_note_stark::apz1_simulator};
-        let genesis=*manifest.network_id.as_genesis_hash().as_ref();
-        let height=manifest.authority_context_height;
-        let internal=internal_statement_v1(manifest,statement).unwrap();
-        let profile=relation_profile_v1(manifest,statement).unwrap();
-        let adapter=AtomicPrivateSettlementStarkAdapterV1::new(manifest,statement,&internal,genesis,height,profile);
-        let verify=|bytes:&[u8]|super::super::verify_atomic_private_settlement_intent_v1(manifest,statement,genesis,height,bytes);
-        let mut previous=None;
-        for seed in [19u8,91u8] {
-            let (encoded,programs)=apz1_simulator::simulate(&adapter,[seed;32]);
-            assert_eq!(encoded.len(),2_527_280);
-            assert_eq!(encoded.len(),2_527_280);
-            assert!(verify(&encoded).is_err(), "ordinary hash must reject the simulated transcript");
-            let layout=quotient_test_layout();
-            let (mut altered,deep)=aggregate::decode_proof_with_deep_v1(&encoded,SETTLEMENT_PARAMETERS_V1,&layout).unwrap();
-            let word=&mut altered.queries[0].fri_mask_values[0][0];
-            *word=u64::from(*word==0);
-            let altered=aggregate::encode_proof_with_deep_v1(&altered,&deep,SETTLEMENT_PARAMETERS_V1,&layout).unwrap();
-            apz1_rom_model::with_fixture(programs,||{
+        use crate::privacy_engines::{apz1_rom_model, proof_managed_note_stark::apz1_simulator};
+        let genesis = *manifest.network_id.as_genesis_hash().as_ref();
+        let height = manifest.authority_context_height;
+        let internal = internal_statement_v1(manifest, statement).unwrap();
+        let profile = relation_profile_v1(manifest, statement).unwrap();
+        let adapter = AtomicPrivateSettlementStarkAdapterV1::new(
+            manifest, statement, &internal, genesis, height, profile,
+        );
+        let verify = |bytes: &[u8]| {
+            super::super::verify_atomic_private_settlement_intent_v1(
+                manifest, statement, genesis, height, bytes,
+            )
+        };
+        let mut previous = None;
+        for seed in [19u8, 91u8] {
+            let (encoded, programs) = apz1_simulator::simulate(&adapter, [seed; 32]);
+            assert_eq!(encoded.len(), 2_527_280);
+            assert_eq!(encoded.len(), 2_527_280);
+            assert!(
+                verify(&encoded).is_err(),
+                "ordinary hash must reject the simulated transcript"
+            );
+            let layout = quotient_test_layout();
+            let (mut altered, deep) =
+                aggregate::decode_proof_with_deep_v1(&encoded, SETTLEMENT_PARAMETERS_V1, &layout)
+                    .unwrap();
+            let word = &mut altered.queries[0].fri_mask_values[0][0];
+            *word = u64::from(*word == 0);
+            let altered = aggregate::encode_proof_with_deep_v1(
+                &altered,
+                &deep,
+                SETTLEMENT_PARAMETERS_V1,
+                &layout,
+            )
+            .unwrap();
+            apz1_rom_model::with_fixture(programs, || {
                 verify(&encoded).expect("complete verifier in the programmed oracle");
                 assert!(verify(&altered).is_err());
             });
             assert!(verify(&encoded).is_err());
-            if let Some(prev)=previous {assert_ne!(encoded,prev);}
-            let sha256=hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&encoded));
-            eprintln!("APZ1 full verifier: public-only simulation seed={seed}, {} bytes, sha256={sha256}; model accepted, fixed hash and altered opening rejected",encoded.len());
-            previous=Some(encoded);
+            if let Some(prev) = previous {
+                assert_ne!(encoded, prev);
+            }
+            let sha256 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&encoded));
+            eprintln!(
+                "APZ1 full verifier: public-only simulation seed={seed}, {} bytes, sha256={sha256}; model accepted, fixed hash and altered opening rejected",
+                encoded.len()
+            );
+            previous = Some(encoded);
         }
     }
 
