@@ -17,6 +17,10 @@
 //! mints the [`PrivateSettlementVerifiedProvisionalUploadV1`] that the write
 //! consumes; the write repeats the binding checks under the store lock and
 //! takes over exactly that admission's reservation.
+//!
+//! The entitlement also requires the network mask in force to permit the
+//! padding class of the upload's audit policy, which committed governance
+//! authenticates by digest.
 
 use super::{
     PrivateSettlementFileSidecarStoreV1, PrivateSettlementSidecarStoreErrorV1,
@@ -33,9 +37,12 @@ use crate::{
     state::{StateView, WorldView},
 };
 use iroha_crypto::Hash;
-use iroha_data_model::nexus::{
-    PrivateSettlementNullifierKeyV1, PrivateSettlementOutputKeyV1, PrivateSettlementPoolKeyV1,
-    PrivateSettlementProvisionalLegMaterialV1,
+use iroha_data_model::{
+    nexus::{
+        PrivateSettlementNullifierKeyV1, PrivateSettlementOutputKeyV1, PrivateSettlementPoolKeyV1,
+        PrivateSettlementProvisionalLegMaterialV1,
+    },
+    privacy::PrivateSettlementPolicyV1,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -122,10 +129,11 @@ pub fn admit_private_settlement_provisional_upload_v1<'store>(
 ///
 /// Admission reads one committed view and releases it before the durable
 /// write, and a block that commits meanwhile can finalize or abort the
-/// bundle or move the head the leg extends. Called with a fresh view as the
-/// last step before the write, this repeats admission's network check and
-/// committed-state entitlement, so a block committed by then refuses the
-/// write and the share. It writes nothing and verifies no proof.
+/// bundle, move the head the leg extends, or bring into force a network mask
+/// that excludes the class of the upload's audit policy. Called with a fresh
+/// view as the last step before the write, this repeats admission's network
+/// check and committed-state entitlement, so a block committed by then
+/// refuses the write and the share. It writes nothing and verifies no proof.
 ///
 /// A block that commits after this view and before the signature is not
 /// seen: committed state is read without being ordered against block
@@ -394,6 +402,15 @@ impl PrivateSettlementFileSidecarStoreV1 {
 /// move the pool head, so the head gates alone would still admit its legs.
 /// The refusal covers new custody only; reads of custody already held use
 /// other paths.
+///
+/// The padding class of the upload's audit policy must be one the network
+/// mask in force at this view permits. Pool governance commits only the
+/// policy digest, so the class is judged after `validate_against_policy_at`
+/// has matched the material's policy body to the committed digest, which
+/// covers the class. The material's own check, run first, makes the capsule's
+/// class equal to the policy's. Governance may install a revision whose class
+/// the mask excludes; that revision entitles no new custody while the mask
+/// excludes it, and custody already held stays readable.
 fn committed_state_entitles_upload_v1(
     world: &WorldView<'_>,
     material: &PrivateSettlementProvisionalLegMaterialV1,
@@ -423,6 +440,11 @@ fn committed_state_entitles_upload_v1(
         || governance
             .validate_against_policy_at(&material.audit_policy, manifest.authority_context_height)
             .is_err()
+        || !PrivateSettlementPolicyV1::from_parameters(world.parameters.get()).is_ok_and(|policy| {
+            policy
+                .current_limits
+                .permits_padding(material.audit_policy.body.capsule_padding)
+        })
     {
         return false;
     }
@@ -1774,5 +1796,96 @@ mod tests {
                 "{label}: refused under the committed revision"
             );
         }
+    }
+
+    /// A World holding the upload's pool whose network mask in force permits only the class
+    /// of the upload's audit policy (`permitted`), or every class but it.
+    fn world_with_class_mask(upload: &AlignedUploadV1, permitted: bool) -> World {
+        use iroha_data_model::parameter::Parameter;
+        let (mut world, _) = world_with_pool(upload, upload.pool.clone());
+        let mut policy = PrivateSettlementPolicyV1::protocol_default();
+        let all = policy.current_limits.capsule_padding_classes;
+        let class = upload.material.audit_policy.body.capsule_padding;
+        let bit = (0..4_u8)
+            .map(|bit| 1_u8 << bit)
+            .find(|bit| {
+                let mut probe = policy.current_limits;
+                probe.capsule_padding_classes = *bit;
+                probe.permits_padding(class)
+            })
+            .expect("every class has one mask bit");
+        policy.current_limits.capsule_padding_classes = if permitted { bit } else { all & !bit };
+        assert_eq!(policy.current_limits.permits_padding(class), permitted);
+        world
+            .set_parameter_for_testing(Parameter::Custom(
+                policy.to_custom_parameter().expect("policy parameter"),
+            ))
+            .expect("install the network mask");
+        world
+    }
+
+    /// The class of the upload's audit policy, which committed governance authenticates by
+    /// digest, entitles no new custody while the network mask in force excludes it: fresh
+    /// admission refuses before the store precheck and the proof, and the pre-write recheck
+    /// refuses at its own view. The same material on a World whose mask permits only that
+    /// class is admitted after one precheck and one verification. Only the mask differs.
+    #[test]
+    fn policy_class_outside_the_mask_in_force_entitles_no_new_custody() {
+        use crate::{kura::Kura, query::store::LiveQueryStore, state::State};
+        use iroha_model_base::chain::ChainId;
+        let upload = aligned_upload();
+        let material = &upload.material;
+        assert_eq!(
+            material.audit_capsule.padding,
+            material.audit_policy.body.capsule_padding
+        );
+        assert_eq!(
+            admit_counting(
+                &world_with_class_mask(&upload, true),
+                material,
+                Ok(()),
+                true
+            ),
+            (Ok(()), 1, 1)
+        );
+        assert_eq!(
+            admit_counting(
+                &world_with_class_mask(&upload, false),
+                material,
+                Ok(()),
+                true
+            ),
+            (
+                Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible),
+                0,
+                0
+            ),
+            "an excluded policy class is refused before the store precheck and the proof"
+        );
+
+        // The write recheck reads the mask at its own fresh view.
+        let state_at = |world| {
+            State::new_with_chain_and_network_id_for_testing(
+                world,
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+                ChainId::from("private-settlement-upload-class-mask"),
+                material.manifest.network_id,
+            )
+        };
+        assert_eq!(
+            recheck_private_settlement_provisional_upload_v1(
+                &state_at(world_with_class_mask(&upload, true)).view(),
+                material
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            recheck_private_settlement_provisional_upload_v1(
+                &state_at(world_with_class_mask(&upload, false)).view(),
+                material
+            ),
+            Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible)
+        );
     }
 }
