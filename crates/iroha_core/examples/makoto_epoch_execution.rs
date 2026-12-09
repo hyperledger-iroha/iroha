@@ -349,7 +349,48 @@ fn elected(dest: &Path, capture: Capture) -> Result<()> {
         let out = dest.join(format!("height-{height}"));
         fs::create_dir_all(&out)?;
         let control = if matches!(height, 9 | 19) {
-            let control = chain.npos_pre_boundary_control();
+            let (control, partials, empty) = chain.npos_pre_boundary_material(4);
+            let mut complete = empty.clone();
+            for &partial in &partials {
+                assert!(complete.accept_partial(partial)?);
+            }
+            let expected = complete.finalize()?;
+            for (i, &partial) in partials.iter().enumerate() {
+                let mut one = empty.clone();
+                assert!(one.accept_partial(partial)?);
+                assert!(one.finalize().is_err());
+                assert!(!one.accept_partial(partial)?);
+                assert!(one.finalize().is_err());
+                for &other in &partials[..i] {
+                    let mut pair = one.clone();
+                    assert!(pair.accept_partial(other)?);
+                    assert_eq!(pair.finalize()?, expected);
+                }
+                fs::write(
+                    out.join(format!("partial-{}.nrt", partial.signer_index)),
+                    norito::encode_canonical(&partial)?,
+                )?;
+            }
+            let mut wrong_index = partials[0];
+            wrong_index.signer_index = partials[1].signer_index;
+            let mut wrong_response = partials[0];
+            wrong_response.proof.z_s[31] ^= 1;
+            for (name, wrong) in [
+                ("wrong-index", wrong_index),
+                ("wrong-response", wrong_response),
+            ] {
+                let mut trial = empty.clone();
+                assert!(trial.accept_partial(partials[2])?);
+                assert!(trial.accept_partial(wrong).is_err());
+                assert_eq!(trial.verified_partial_count(), 1);
+                assert!(trial.finalize().is_err());
+                assert!(trial.accept_partial(partials[0])?);
+                assert_eq!(trial.finalize()?, expected);
+                fs::write(
+                    out.join(format!("{name}.nrt")),
+                    norito::encode_canonical(&wrong)?,
+                )?;
+            }
             assert_eq!(chain.height(), height - 1);
             let cut = snapshot(&chain, &dest.join(format!("height-{height}-opening")))?;
             if height == 9 {

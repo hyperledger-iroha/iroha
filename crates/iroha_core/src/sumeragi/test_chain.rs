@@ -1253,6 +1253,20 @@ impl CertifiedTestChain {
     /// same control under its scheduled leader. Bootstrap installs an explicit proved DKG
     /// component prestate. Subsequent calls use the existing retained original unchanged.
     pub fn npos_pre_boundary_control(&mut self) -> iroha_sumeragi::types::ControlWitness {
+        self.npos_pre_boundary_material(2).0
+    }
+
+    /// Also return the public proof-carrying shares for an independent reducer.
+    /// The four-seat fixture can exercise either its minimal quorum or every pair.
+    pub fn npos_pre_boundary_material(
+        &mut self,
+        count: usize,
+    ) -> (
+        iroha_sumeragi::types::ControlWitness,
+        Vec<iroha_data_model::consensus::GlobalThresholdBeaconPartialSignatureV1>,
+        crate::beacon::GlobalThresholdBeaconPulseAggregatorV1,
+    ) {
+        assert!(matches!(count, 2 | 4));
         use crate::beacon::{
             GlobalThresholdBeaconPartialSignerV1 as _, GlobalThresholdBeaconPulseAggregatorV1,
             RetainedFinalizedGlobalThresholdBeaconSessionV1,
@@ -1366,12 +1380,22 @@ impl CertifiedTestChain {
             },
         )
         .unwrap();
-        for signer in self.npos_beacon_signers.as_ref().unwrap().iter().take(2) {
+        let empty = aggregate.clone();
+        let mut shares = Vec::new();
+        for signer in self
+            .npos_beacon_signers
+            .as_ref()
+            .unwrap()
+            .iter()
+            .take(count)
+        {
             let partial = signer
                 .sign_partial(aggregate.session(), aggregate.payload())
                 .unwrap();
-            aggregate.accept_partial(partial).unwrap();
+            assert!(aggregate.accept_partial(partial).unwrap());
+            shares.push(partial);
         }
+        assert_eq!(shares.len(), count);
         let pulse = aggregate.finalize().unwrap();
         assert_eq!(
             pulse.transcript_hash,
@@ -1389,7 +1413,11 @@ impl CertifiedTestChain {
             current.authorization.beacon,
             installed,
         );
-        super::epoch_beacon::control::encode(Some(pulse).as_ref()).unwrap()
+        (
+            super::epoch_beacon::control::encode(Some(pulse).as_ref()).unwrap(),
+            shares,
+            empty,
+        )
     }
 
     /// The State the chain applies to.
