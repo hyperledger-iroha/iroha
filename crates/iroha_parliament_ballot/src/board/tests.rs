@@ -188,6 +188,106 @@ fn freshly_generated_wallets_register_and_seal_their_own_seats() {
 }
 
 #[test]
+#[ignore = "mines a new full-difficulty admission stamp for a random wallet"]
+fn a_new_wallet_casts_one_vote_on_a_local_candidate_board() {
+    use std::{num::NonZeroUsize, sync::atomic::AtomicBool};
+
+    use iroha_data_model::{governance::anonymous_ballot::BallotChoiceV1, prelude::KeyPair};
+
+    use crate::wallet::{
+        BallotDisclosureV1, BallotPreparationOptionsV1, DisclosureStatementV1, prepare_ballot_v1,
+    };
+
+    let account_key = KeyPair::random();
+    let voter = AccountId::new(account_key.public_key().clone());
+    let mut wallet = CredentialHandleV1::generate_v1(body_context()).expect("new wallet");
+    let credential = prepare_registration_v1(&wallet, &voter, &assignment(0)).expect("register");
+    let mut ledger = RegistrationLedgerV1::new(body_context()).expect("local body");
+    ledger.register(&voter, assignment(0), &credential).unwrap();
+    let mut roster = vec![ParliamentSeatAssignmentV1 {
+        assignment_id: assignment(0),
+        member: voter,
+    }];
+    for seat in 1..SEATS {
+        ledger
+            .register(&account(), assignment(seat), &registration(seat))
+            .unwrap();
+        roster.push(ParliamentSeatAssignmentV1 {
+            assignment_id: assignment(seat),
+            member: account(),
+        });
+    }
+    let seal = ledger.seal(&seated()).unwrap();
+    let mut facts = seal_facts(&seal);
+    facts.roster_root = seal.roster_root(&roster).unwrap();
+    let mut board = BallotBoardV1::sealed(&seal, facts).unwrap();
+    board.schedule_opening(REFLECTION_MS).unwrap();
+    board.open(OPENING).unwrap();
+    let clock = board
+        .establish_casting_clock(OPENING_HEIGHT + 1, CLOCK_MS)
+        .unwrap();
+
+    let context = board.context();
+    let acknowledgement = BallotDisclosureV1::for_context_v1(context)
+        .acknowledge(&DisclosureStatementV1::ALL)
+        .unwrap();
+    let intent = wallet
+        .lock_choice_v1(context, BallotChoiceV1::Aye, &acknowledgement)
+        .unwrap();
+    wallet
+        .confirm_choice_persisted_v1(&intent.record_bytes().unwrap())
+        .unwrap();
+    let ballot = prepare_ballot_v1(
+        &wallet,
+        context,
+        &acknowledgement,
+        BallotPreparationOptionsV1 {
+            stamp_threads: NonZeroUsize::new(2).unwrap(),
+        },
+        &AtomicBool::new(false),
+    )
+    .expect("prove and stamp a fresh local ballot");
+
+    let scope = *board.scope();
+    let mut boards = boards(board);
+    let mut submit = |index| {
+        execute_block_ballot_v1(
+            network_id(),
+            &mut boards,
+            ballot.as_bytes(),
+            height(OPENING_HEIGHT + 1),
+            CLOCK_MS,
+            index,
+        )
+        .unwrap()
+    };
+    assert!(matches!(submit(0), BlockBallotDecisionV1::Accepted(_)));
+    assert_eq!(
+        rejected(&submit(1)),
+        Some(AnonymousBallotRejectionV1::DuplicateNullifier)
+    );
+    let closed = boards
+        .get_mut(&scope)
+        .unwrap()
+        .close(GovernanceAnchorV1 {
+            height: OPENING_HEIGHT + 2,
+            position: 0,
+            timestamp_ms: clock.closing_ms,
+        })
+        .unwrap();
+    assert_eq!(
+        (
+            closed.accepted_ballots,
+            closed.aye,
+            closed.nay,
+            closed.abstain
+        ),
+        (1, 1, 0, 0)
+    );
+    assert_eq!(closed.outcome, BallotOutcomeV1::NoQuorum);
+}
+
+#[test]
 fn the_ledger_verifies_registrations_and_keeps_seats_and_commitments_unique() {
     let mut ledger = RegistrationLedgerV1::new(body_context()).expect("binding body");
     assert!(ledger.is_empty());
