@@ -441,6 +441,23 @@ fn npos_localnet_registers_one_staked_validator_per_peer() {
 }
 
 #[test]
+fn localnet_genesis_admits_ml_dsa_account_keys() {
+    let (_temporary, parent) = private_parent();
+    let out_dir = parent.join("ml-dsa");
+    generate_into(&options(
+        out_dir.clone(),
+        SumeragiConsensusMode::Permissioned,
+    ));
+    let manifest = RawGenesisTransaction::from_path(out_dir.join("genesis.json"))
+        .expect("parse generated genesis");
+    assert!(
+        manifest
+            .crypto_admission_policy()
+            .allows(iroha_crypto::Algorithm::MlDsa)
+    );
+}
+
+#[test]
 fn custom_chain_discriminant_renders_prefixed_account_literals() {
     let (_temporary, parent) = private_parent();
     let out_dir = parent.join("prefixed");
