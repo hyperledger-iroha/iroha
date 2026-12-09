@@ -204,6 +204,23 @@ fn manifest_entrypoints(
 }
 
 fn shape(kind: &str) -> Result<Shape> {
+    shape_with(kind, true)
+}
+
+/// `probes` applies the MAKOTO_ARTIFACT_CYCLES and MAKOTO_ARTIFACT_STATE_READ
+/// overrides; the signed twin of a refused image is built without them.
+fn shape_with(kind: &str, probes: bool) -> Result<Shape> {
+    // `grammar-N` deploys enumerated grammar image N (MAKOTO_GRAMMAR_WIDE as
+    // when the images were written).
+    if let Some(index) = kind.strip_prefix("grammar-") {
+        let (code, entrypoints) = grammar::shape_of(index.parse()?)?;
+        return Ok(Shape {
+            code,
+            entrypoints,
+            entry: "run".to_owned(),
+            argument: None,
+        });
+    }
     let mut entries = vec![entrypoint("run", 0)];
     let mut callables = vec![callable(0)];
     let mut parts = Parts::default();
@@ -356,6 +373,19 @@ fn shape(kind: &str) -> Result<Shape> {
         }
         other => return Err(format!("unknown artifact kind {other}").into()),
     }
+    // Verifier probes: any kind can carry another max_cycles or an uncovered
+    // State read under its complete empty hints.
+    if let Ok(value) = env::var("MAKOTO_ARTIFACT_CYCLES")
+        && probes
+    {
+        parts.max_cycles = Some(value.parse()?);
+    }
+    if env::var("MAKOTO_ARTIFACT_STATE_READ").is_ok() && probes {
+        words.insert(
+            0,
+            enc::encode_syscallx(ivm_abi::syscalls::SYSCALL_STATE_GET),
+        );
+    }
     let mut descriptor = interface(entries, callables);
     if let Some(fingerprint) = fingerprint {
         descriptor.compiler_fingerprint = fingerprint.into();
@@ -383,12 +413,44 @@ fn shape(kind: &str) -> Result<Shape> {
 }
 
 /// The governed code cap for `code-cap` is one byte below its artifact.
-pub(super) fn genesis(cfg: &mut TestChainConfig) -> Result<()> {
-    if kind().as_deref() != Some("code-cap") {
+/// MAKOTO_ARTIFACT_CAP=DELTA sets the cap to the artifact length plus DELTA
+/// for any kind. With MAKOTO_ARTIFACT_CAP_BLOCK, genesis carries the value of
+/// the opposite verdict and a SetParameter block at height 2 sets the tested
+/// cap; the deployment is then captured at height 3.
+fn cap_override() -> Result<Option<(i64, bool)>> {
+    let Ok(delta) = env::var("MAKOTO_ARTIFACT_CAP") else {
+        return Ok(None);
+    };
+    Ok(Some((
+        delta.parse()?,
+        env::var("MAKOTO_ARTIFACT_CAP_BLOCK").is_ok(),
+    )))
+}
+
+pub(super) fn genesis(cfg: &mut TestChainConfig, account: &AccountId) -> Result<()> {
+    let Some(kind) = kind() else {
         return Ok(());
-    }
+    };
     use iroha_data_model::parameter::{CustomParameter, CustomParameterId};
-    let cap = shape("code-cap")?.code.len() as u64 - 1;
+    let cap = match (kind.as_str(), cap_override()?) {
+        (_, Some((delta, late))) => {
+            let length = shape(&kind)?.code.len() as i64;
+            if late {
+                cfg.genesis_instructions.push(
+                    iroha_data_model::isi::Grant::account_permission(
+                        iroha_executor_data_model::permission::parameter::CanSetParameters,
+                        account.clone(),
+                    )
+                    .into(),
+                );
+                (if delta >= 0 { length - 1 } else { length }) as u64
+            } else {
+                (length + delta) as u64
+            }
+        }
+        ("code-cap", None) => shape("code-cap")?.code.len() as u64 - 1,
+        _ => return Ok(()),
+    };
     cfg.genesis_parameters
         .push(Parameter::Custom(CustomParameter::new(
             CustomParameterId("max_contract_code_bytes".parse()?),
@@ -462,7 +524,12 @@ pub(super) fn cases(
         Ok(verified) => verified,
         Err(_) => {
             // Sign the manifest the base guest carries, bound to these bytes.
-            let base = shape("base")?;
+            // A grammar image's twin is the grammar's own base image (index 0).
+            let base = if kind.starts_with("grammar-") {
+                shape_with("grammar-0", false)?
+            } else {
+                shape_with("base", false)?
+            };
             let mut twin = ivm::verify_contract_artifact_with_declared_profile(&base.code)
                 .map_err(|e| format!("{e:?}"))?;
             twin.code_hash = ivm::contract_code_hash(&code);
@@ -500,6 +567,7 @@ pub(super) fn cases(
         output.join("2.artifact.bare"),
         norito::codec::encode_adaptive(&artifact_id),
     )?;
+    let code_length = code.len();
     let deploy: Vec<InstructionBox> = vec![
         RegisterSmartContractBytes {
             artifact_id: artifact_id.clone(),
@@ -521,6 +589,31 @@ pub(super) fn cases(
         }
         .into(),
     ];
+    let late = match cap_override()? {
+        Some((delta, true)) => {
+            use iroha_data_model::parameter::{CustomParameter, CustomParameterId};
+            let cap = (code_length as i64 + delta) as u64;
+            fs::write(output.join("cap.txt"), format!("{cap}\n"))?;
+            let set: InstructionBox =
+                iroha_data_model::isi::SetParameter::new(Parameter::Custom(CustomParameter::new(
+                    CustomParameterId("max_contract_code_bytes".parse()?),
+                    iroha_primitives::json::Json::new(cap),
+                )))
+                .into();
+            capture_height(
+                chain,
+                keys,
+                id,
+                &[vec![set]],
+                &[0],
+                output,
+                Round::Fresh,
+                100_000,
+            )?;
+            true
+        }
+        _ => false,
+    };
     // Execute the same instructions in a discarded State block to find the
     // instruction that fails. The committed rejection is recorded separately.
     let failed = {
@@ -544,16 +637,24 @@ pub(super) fn cases(
             None => "none\n".to_owned(),
         },
     )?;
+    let target = if late {
+        output.join("fresh-height-3")
+    } else {
+        output.to_path_buf()
+    };
     capture_height(
         chain,
         keys,
         id,
         &[deploy],
         &[0],
-        output,
+        &target,
         Round::Fresh,
         100_000,
     )?;
+    if late {
+        return Ok(());
+    }
     if chain
         .state()
         .world_view()

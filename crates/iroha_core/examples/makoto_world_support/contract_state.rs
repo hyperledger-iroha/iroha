@@ -66,7 +66,7 @@ pub(super) fn selected() -> bool {
         || env::args().nth(2).as_deref() == Some("--contract-state")
 }
 pub(super) fn permission(cfg: &mut TestChainConfig, account: &AccountId) {
-    artifact_kinds::genesis(cfg).expect("artifact genesis parameters");
+    artifact_kinds::genesis(cfg, account).expect("artifact genesis parameters");
     if let Some(bytes) = writes::output_bytes() {
         use iroha_data_model::parameter::SmartContractParameter;
         cfg.genesis_parameters.push(Parameter::SmartContract(

@@ -57,7 +57,7 @@ const CYCLES: [u64; 2] = [1_000_000, 1_000_001];
 const UPPER_BOUND: u64 = 1_000_000;
 const OWN: usize = 2;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 struct Image {
     flow: usize,
     op: usize,
@@ -66,6 +66,13 @@ struct Image {
     read: usize,
     write: usize,
     cycles: usize,
+    /// Verifier probes (MAKOTO_GRAMMAR_WIDE): a second State call after the
+    /// first (OPS index, 0 for none), the abort between them (0 none, 1 SCALL,
+    /// 2 SYSTEM), and the State call encoding (0 SYSTEM, 1 SCALL, 2 SCALL
+    /// with nonzero bits 8..23, also on the aborts).
+    second: usize,
+    between: usize,
+    form: usize,
 }
 
 /// Hints that name exactly the State the call touches, in its access class.
@@ -98,6 +105,7 @@ fn enumerate() -> Vec<Image> {
                         read,
                         write,
                         cycles,
+                        ..Default::default()
                     });
                 }
             }
@@ -119,6 +127,7 @@ fn enumerate() -> Vec<Image> {
                 read,
                 write,
                 cycles: 0,
+                ..Default::default()
             });
         }
     }
@@ -133,6 +142,7 @@ fn enumerate() -> Vec<Image> {
                     read,
                     write,
                     cycles: 0,
+                    ..Default::default()
                 });
             }
         }
@@ -149,12 +159,59 @@ fn enumerate() -> Vec<Image> {
                         read,
                         write,
                         cycles: 0,
+                        ..Default::default()
                     });
                 }
             }
         }
     }
+    if env::var("MAKOTO_GRAMMAR_WIDE").is_ok() {
+        // Two State calls, optionally separated by an abort, under hints that
+        // name neither, either or both states.
+        for op in 1..OPS.len() {
+            for second in 1..OPS.len() {
+                for between in 0..3 {
+                    for read in [0, 1, 2, 3, 6] {
+                        for write in [0, 1, 2, 3, 6] {
+                            push(Image {
+                                op,
+                                second,
+                                between,
+                                read,
+                                write,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // GET, SET and DEL in the short SCALL form, plain or with nonzero
+        // bits 8..23 (also on the aborts).
+        for op in [1, 6, 7] {
+            for form in [1, 2] {
+                for abort in 0..ABORTS.len() {
+                    for (read, write) in [(0, 0), covering(op), (1, 0), (0, 1)] {
+                        push(Image {
+                            op,
+                            abort,
+                            read,
+                            write,
+                            form,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
+    }
     out
+}
+
+/// The code and manifest entrypoints of enumerated image `index`.
+pub(crate) fn shape_of(index: usize) -> Result<(Vec<u8>, Vec<EntrypointDescriptor>)> {
+    let image = *enumerate().get(index).ok_or("no such grammar image")?;
+    image_bytes(&image, &literals()?)
 }
 
 /// Map calls touch `book`; every other call touches `slot`.
@@ -168,13 +225,14 @@ fn touched(op: usize) -> (&'static str, &'static str) {
 
 fn keys(choice: usize, op: usize) -> Vec<String> {
     let (own, other) = touched(op);
-    match KEYS[choice] {
+    match KEYS.get(choice).copied().unwrap_or("") {
         "empty" => vec![],
         "wild" => vec!["*".into()],
         "own" => vec![format!("state:{own}")],
         "other" => vec![format!("state:{other}")],
         "decoy" => vec!["state:decoy".into()],
         "dup" => vec![format!("state:{own}"); 2],
+        _ if choice == 6 => vec!["state:slot".into(), "state:book".into()],
         _ => unreachable!(),
     }
 }
@@ -182,20 +240,27 @@ fn keys(choice: usize, op: usize) -> Vec<String> {
 /// The optional aborts around one State call. Literal 0 is the `slot` path,
 /// 1 the `book` path and 2 a Bool record.
 fn block(image: &Image) -> Vec<u32> {
+    let junk = if image.form == 2 { 0x0012_3400 } else { 0 };
     let abort = |form: &str| match form {
-        "scall" => enc::encode_sys(SCALL, sys::SYSCALL_CONTRACT_ABORT as u8),
+        "scall" => enc::encode_sys(SCALL, sys::SYSCALL_CONTRACT_ABORT as u8) | junk,
         _ => enc::encode_syscallx(sys::SYSCALL_CONTRACT_ABORT),
     };
     let mut words = Vec::new();
     if let Some(form) = ABORTS[image.abort].strip_suffix("-before") {
         words.push(abort(form));
     }
-    let call = |number| enc::encode_syscallx(number);
-    match OPS[image.op] {
+    let call = |number: u32| {
+        if image.form != 0 && number < 256 {
+            enc::encode_sys(SCALL, number as u8) | junk
+        } else {
+            enc::encode_syscallx(number)
+        }
+    };
+    let state = |op: usize, words: &mut Vec<u32>| match OPS[op] {
         "none" => {}
         "count" | "scan" => {
             words.push(enc::encode_literal(LDLIT, 10, 1));
-            words.push(call(if OPS[image.op] == "count" {
+            words.push(call(if OPS[op] == "count" {
                 sys::SYSCALL_STATE_COUNT
             } else {
                 sys::SYSCALL_STATE_SCAN
@@ -215,6 +280,15 @@ fn block(image: &Image) -> Vec<u32> {
                 _ => sys::SYSCALL_STATE_DEL,
             }),
         ]),
+    };
+    state(image.op, &mut words);
+    if image.second != 0 {
+        match image.between {
+            1 => words.push(abort("scall")),
+            2 => words.push(abort("system")),
+            _ => {}
+        }
+        state(image.second, &mut words);
     }
     if let Some(form) = ABORTS[image.abort].strip_suffix("-after") {
         words.push(abort(form));
@@ -396,22 +470,15 @@ fn clean(text: impl std::fmt::Display) -> String {
 pub(crate) fn images(output: &Path, key: &KeyPair) -> Result<()> {
     let bound = NonZeroU64::new(UPPER_BOUND).ok_or("zero cycle bound")?;
     let literals = literals()?;
-    let base = Image {
-        flow: 0,
-        op: 0,
-        abort: 0,
-        complete: 0,
-        read: 0,
-        write: 0,
-        cycles: 0,
-    };
+    let base = Image::default();
     let twin =
         ivm::verify_contract_artifact_with_declared_profile(&image_bytes(&base, &literals)?.0)
             .map_err(|e| format!("base grammar image: {e}"))?
             .manifest;
     let mut verdicts = String::from("id\tentry\tverdict\ttext\tmanifest\n");
-    let mut coordinates =
-        String::from("id\tflow\top\tabort\tcomplete\tread\twrite\tmax_cycles\tverifier\tcycles\n");
+    let mut coordinates = String::from(
+        "id\tflow\top\tabort\tcomplete\tread\twrite\tmax_cycles\tverifier\tcycles\tsecond\tbetween\tform\n",
+    );
     for (index, image) in enumerate().iter().enumerate() {
         let id = format!("{index:05}");
         let (code, entrypoints) = image_bytes(image, &literals)?;
@@ -475,16 +542,19 @@ pub(crate) fn images(output: &Path, key: &KeyPair) -> Result<()> {
             Err(text) => text.clone(),
         };
         coordinates.push_str(&format!(
-            "{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             FLOWS[image.flow],
             OPS[image.op],
             ABORTS[image.abort],
             COMPLETE[image.complete],
-            KEYS[image.read],
-            KEYS[image.write],
+            KEYS.get(image.read).copied().unwrap_or("both"),
+            KEYS.get(image.write).copied().unwrap_or("both"),
             CYCLES[image.cycles],
             result(&verifier),
             result(&cycles),
+            OPS[image.second],
+            image.between,
+            image.form,
         ));
     }
     fs::write(output.join("verdicts.tsv"), verdicts)?;
