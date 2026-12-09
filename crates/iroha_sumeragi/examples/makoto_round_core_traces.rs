@@ -572,7 +572,8 @@ fn runs(seed: u64) -> Vec<Scenario> {
         scenarios::f33,
     ] {
         let mut sc = build(seed);
-        sc.duration = sc.duration.min(30_000);
+        // Shorter runs, but never shorter than the post-heal window the progress check needs.
+        sc.duration = sc.duration.min(sc.heal_at.max(10_000) + 20_000);
         out.push(sc);
     }
     out
@@ -597,7 +598,10 @@ fn main() {
             let (name, n) = (sc.name.clone(), sc.n);
             let verdict = match sim::run(sc) {
                 Ok(_) => "ok".to_owned(),
-                Err(report) => format!("violation {}", report.lines().next().unwrap_or("")),
+                Err(report) => {
+                    eprintln!("{report}");
+                    format!("violation {}", report.lines().next().unwrap_or(""))
+                }
             };
             let lines = SINK.with(|sink| std::mem::take(&mut sink.borrow_mut().lines));
             let mut events = 0;

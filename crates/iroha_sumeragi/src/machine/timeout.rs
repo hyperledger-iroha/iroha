@@ -215,6 +215,11 @@ impl Core {
     /// §6.7 TC handler rules 2–4 for a verified (or locally formed) TC. `justify`: it arrived
     /// as the next leader's own proposal justification.
     pub(super) fn on_verified_tc(&mut self, tc: TimeoutCert, justify: bool) {
+        // No view follows `u64::MAX`: such a TC is dropped whole, so that its `high_pqc` never
+        // raises the lock above the view. Only `q` timeouts of that very view can form it.
+        let Some(next) = tc.view.checked_add(1) else {
+            return;
+        };
         if self.high_tc.as_ref().is_none_or(|x| tc.view > x.view) {
             self.high_tc = Some(tc.clone());
         }
@@ -223,9 +228,6 @@ impl Core {
         if let Some(qc) = tc.high_pqc.clone() {
             self.on_qc(qc, PqcVia::Tc);
         }
-        let Some(next) = tc.view.checked_add(1) else {
-            return;
-        };
         if tc.view >= self.view && !self.awaiting {
             let leader = self.topo.leader(next);
             if Some(leader) != self.my_index()
