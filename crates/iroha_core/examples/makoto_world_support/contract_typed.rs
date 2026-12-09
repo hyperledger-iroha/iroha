@@ -790,7 +790,9 @@ pub(crate) fn capture_fault(output: &Path, fault: &IvmFaultV1) -> Result<u8> {
         "math-root" => Some(NumericFaultV1::NegativeSquareRoot),
         _ => None,
     };
-    if let Some(detail) = expected {
+    // With an explicit gas list the same guest may run out of gas before its fault.
+    let funded = override_cases().is_none() || fault.kind != IvmFaultKindV1::OutOfGas;
+    if let Some(detail) = expected.filter(|_| funded) {
         assert_eq!(fault.kind, IvmFaultKindV1::Numeric(detail));
     }
     let boundary = match mode().as_str() {
