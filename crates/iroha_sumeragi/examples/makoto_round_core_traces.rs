@@ -308,6 +308,7 @@ fn event(crypto: &SimCrypto, event: &Event) -> String {
         Event::ManifestRejected { .. } => "rejected".to_owned(),
         Event::PublicationRecoveryRequired { .. } => "recovery".to_owned(),
         Event::ApplyDiverged { .. } => "diverged".to_owned(),
+        Event::Work { pending } => format!("work {}", u8::from(*pending)),
     }
 }
 

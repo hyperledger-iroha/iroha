@@ -62,7 +62,8 @@
 //!   `authored <req> <height> <block>`; `body <height> <block>`; `ready <req>`;
 //!   `witness <req> <height> <view>`; `appcontrol <height>`; `recovered <req> 0|1`;
 //!   `signfailed <kind> <height> <view>`; `manifestrejected <height> <block>`;
-//!   `recovery <height>`; `diverged <height> <block> <local result>`.
+//!   `recovery <height>`; `diverged <height> <block> <local result>`; `work 0|1` (the driver's
+//!   held-work report, sampled at the anchor for load attestation).
 //! - `A <action>`: `persist <record> <sha256> <record48>` (the `SafetyRecord::encode` bytes the
 //!   driver writes, their SHA-256, and the same record with the 48-byte key);
 //!   `send <seat> <frame>`; `bcast <seat,…> <frame>`; `commit <height> <view> <block> <result>`
@@ -502,6 +503,7 @@ impl Recorder {
                 block_hash,
                 local_result,
             } => format!("diverged {height} {} {}", h(block_hash), h(local_result)),
+            Event::Work { pending } => format!("work {}", u8::from(*pending)),
         }
     }
 
