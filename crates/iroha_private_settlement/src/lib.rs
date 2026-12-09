@@ -22,6 +22,7 @@ use iroha::workflow::{
 use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
     AtomicPrivateSettlementAuthorizedWalletLegV1, AtomicPrivateSettlementPreparationErrorV1,
     AtomicPrivateSettlementPreparedLegV1, AtomicPrivateSettlementProvisionalLegInputV1,
+    AtomicPrivateSettlementReservationInspectionV1,
     finalize_atomic_private_settlement_provisional_bundle_v1,
     prepare_atomic_private_settlement_leg_v1, verify_atomic_private_settlement_intent_v1,
 };
@@ -139,8 +140,9 @@ impl PrivateSettlementContextSource for AccountClient {
 /// `round` and `leg` identify one original reservation. A resumed call must reopen the same
 /// reserved notes and authorizations, never silently choose different inputs. Implementations
 /// may use their existing wallet storage; this operation never encodes these returned witnesses.
-/// Prepare and Run open policies or reserve inputs. Run, Abort and Recover reconcile an independently
-/// verified terminal outcome of the original payment, without granting new reservation or signing authority.
+/// Prepare and Run open policies, size the original authorizations and reserve inputs. Run,
+/// Abort and Recover reconcile an independently verified terminal outcome of the original
+/// payment, without granting new reservation or signing authority.
 pub trait PrivateSettlementWallet: Send + Sync {
     /// Reopen exact restricted governed openings for the independent asset selection.
     /// # Errors
@@ -152,6 +154,30 @@ pub trait PrivateSettlementWallet: Send + Sync {
         leg: u8,
         terms: &PrivateSettlementBusinessTerms,
     ) -> std::result::Result<PrivateSettlementRestrictedOpening, OneCallPrivateSettlementError>;
+    /// Size the original authorization that [`Self::reserve_or_reopen`] would return, exactly
+    /// and without effects.
+    ///
+    /// Sizing reads the wallet. Return the native non-witness inspection
+    /// (`inspect_atomic_private_settlement_authorized_leg_v1`) of the original authorized
+    /// selection for this round, intent leg and business terms; its `plaintext_bytes` is the
+    /// exact canonical length the leg seals. Reserve nothing, bind no round, publish nothing and
+    /// prove nothing. Prepare and Run call this for every leg that still needs preparation
+    /// before the first reservation, and refuse the whole call if any leg does not fit its
+    /// governed capsule class. Under the same round lease they recompute the inspection from the
+    /// authorization actually reserved and refuse any difference before proving.
+    /// # Errors
+    /// Missing authorization, an original bound to another round or already completed,
+    /// unavailable custody, or changed terms.
+    fn preflight_authorized(
+        &self,
+        round: Digest32,
+        intent: &PrivateSettlementProofIntentV1,
+        leg: u8,
+        terms: &PrivateSettlementBusinessTerms,
+    ) -> std::result::Result<
+        AtomicPrivateSettlementReservationInspectionV1,
+        OneCallPrivateSettlementError,
+    >;
     /// Reserve or reopen the original explicitly authorized wallet inputs and output views.
     /// Called under a durable original round lease retained until native proof work exits.
     /// # Errors

@@ -101,6 +101,18 @@ impl PrivateSettlementWallet for RefusingWallet {
             "caller opening temporarily unavailable"
         )))
     }
+    fn preflight_authorized(
+        &self,
+        _: Digest32,
+        _: &PrivateSettlementProofIntentV1,
+        _: u8,
+        _: &PrivateSettlementBusinessTerms,
+    ) -> std::result::Result<
+        AtomicPrivateSettlementReservationInspectionV1,
+        OneCallPrivateSettlementError,
+    > {
+        panic!("no wallet opening means no authorization sizing")
+    }
     fn reserve_or_reopen(
         &self,
         _: Digest32,
@@ -510,6 +522,18 @@ impl PrivateSettlementWallet for HeldWallet {
         Err(OneCallPrivateSettlementError::Provider(eyre::eyre!(
             "deliberately held wallet opening"
         )))
+    }
+    fn preflight_authorized(
+        &self,
+        _: Digest32,
+        _: &PrivateSettlementProofIntentV1,
+        _: u8,
+        _: &PrivateSettlementBusinessTerms,
+    ) -> std::result::Result<
+        AtomicPrivateSettlementReservationInspectionV1,
+        OneCallPrivateSettlementError,
+    > {
+        panic!("held opening never sizes an authorization")
     }
     fn reserve_or_reopen(
         &self,
@@ -1036,6 +1060,18 @@ impl PrivateSettlementWallet for ClassifiedRefusingWallet {
     {
         self.openings.fetch_add(1, Ordering::SeqCst);
         Err(self.cause.original())
+    }
+    fn preflight_authorized(
+        &self,
+        _: Digest32,
+        _: &PrivateSettlementProofIntentV1,
+        _: u8,
+        _: &PrivateSettlementBusinessTerms,
+    ) -> std::result::Result<
+        AtomicPrivateSettlementReservationInspectionV1,
+        OneCallPrivateSettlementError,
+    > {
+        panic!("operational refusal cannot size an original authorization")
     }
     fn reserve_or_reopen(
         &self,
@@ -1623,6 +1659,18 @@ impl PrivateSettlementWallet for PanicTlsWallet {
             *slot.borrow_mut() = Some(original);
         });
         panic!("original wallet panic with retained native TLS");
+    }
+    fn preflight_authorized(
+        &self,
+        _: Digest32,
+        _: &PrivateSettlementProofIntentV1,
+        _: u8,
+        _: &PrivateSettlementBusinessTerms,
+    ) -> std::result::Result<
+        AtomicPrivateSettlementReservationInspectionV1,
+        OneCallPrivateSettlementError,
+    > {
+        panic!("panicking opening never sizes an authorization")
     }
     fn reserve_or_reopen(
         &self,

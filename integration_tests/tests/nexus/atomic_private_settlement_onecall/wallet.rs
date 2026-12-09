@@ -7,7 +7,9 @@
 use super::*;
 use iroha::client::{PrivateSettlementRequest, VerifiedPrivateSettlementOutcome};
 use iroha::workflow::Digest32;
-use iroha_core_privacy::privacy_engines::atomic_private_settlement::AtomicPrivateSettlementAuthorizedWalletLegV1;
+use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
+    AtomicPrivateSettlementAuthorizedWalletLegV1, AtomicPrivateSettlementReservationInspectionV1,
+};
 use iroha_data_model::nexus::PrivateSettlementProofIntentV1;
 use iroha_private_settlement::{
     FilePrivateSettlementWallet, MAX_PRIVATE_SETTLEMENT_WALLET_BYTES,
@@ -139,6 +141,22 @@ impl PrivateSettlementWallet for OriginalWallet {
             .stage_authorized(intent, ordinal, terms, opening, authorized)?;
         self.stages.fetch_add(1, Ordering::SeqCst);
         self.custody.open_policy(intent, ordinal, terms)
+    }
+    fn preflight_authorized(
+        &self,
+        round: Digest32,
+        intent: &PrivateSettlementProofIntentV1,
+        ordinal: u8,
+        terms: &PrivateSettlementBusinessTerms,
+    ) -> std::result::Result<
+        AtomicPrivateSettlementReservationInspectionV1,
+        OneCallPrivateSettlementError,
+    > {
+        if !self.enabled.load(Ordering::SeqCst) {
+            return Err(OneCallPrivateSettlementError::Binding);
+        }
+        self.custody
+            .preflight_authorized(round, intent, ordinal, terms)
     }
     fn reserve_or_reopen(
         &self,

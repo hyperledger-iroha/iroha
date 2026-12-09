@@ -3,6 +3,7 @@
 use super::*;
 use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
     AtomicPrivateSettlementInputSecretV1, atomic_private_settlement_reservation_fixture_v1,
+    inspect_atomic_private_settlement_authorized_leg_v1,
     prepare_atomic_private_settlement_authorization_inputs_v1,
     test_fixtures::{authorize_output_view_keys, authorize_payer_inputs},
 };
@@ -381,6 +382,114 @@ fn native_authorization_reopens_exactly_and_first_round_cannot_be_replaced() {
         std::fs::read(reopened.directory.path().join(STATE_NAME)).unwrap(),
         original_bytes
     );
+}
+
+/// Sizing reads the wallet and changes nothing else. Preflight returns the native inspection of
+/// the staged original, equal to staging's and to the reserved authorization's, including its
+/// exact canonical plaintext length. It publishes nothing and binds no round; once reservation
+/// has bound a round, another round is refused exactly as reservation refuses it. Taking the
+/// custody lock may still recover an interrupted staging write of an earlier caller, which is
+/// recovery of a prior write and leaves the published index unchanged.
+#[test]
+fn preflight_sizes_the_staged_authorization_without_binding_a_round_or_publishing() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = open_wallet(&root);
+    let (intent, terms, opening, authorized) = original();
+    let canonical_bytes = norito::encode_canonical(authorized.plaintext())
+        .unwrap()
+        .len();
+    let (_, staged) =
+        encode_atomic_private_settlement_reservation_v1(&intent, 0, &authorized).unwrap();
+    assert!(matches!(
+        wallet.preflight([71; 32], &intent, 0, &terms),
+        Err(Error::Missing)
+    ));
+    wallet
+        .stage_authorized(&intent, 0, &terms, opening, authorized)
+        .unwrap();
+    let state = wallet.directory.path().join(STATE_NAME);
+    let unbound = std::fs::read(&state).unwrap();
+    let interrupted = ".iroha-fs-713-0.tmp";
+    wallet
+        .directory
+        .write_atomic(
+            interrupted,
+            b"interrupted earlier staging write",
+            PublishMode::CreateNew,
+        )
+        .unwrap();
+
+    let sized = wallet.preflight([71; 32], &intent, 0, &terms).unwrap();
+    assert!(
+        !wallet.directory.path().join(interrupted).exists(),
+        "the custody lock's inventory recovered the earlier interrupted write"
+    );
+    assert_eq!(
+        std::fs::read(&state).unwrap(),
+        unbound,
+        "preflight publishes nothing"
+    );
+    assert_eq!(sized, staged);
+    assert_eq!(sized.plaintext_bytes, canonical_bytes);
+    assert!(
+        wallet
+            .load()
+            .unwrap()
+            .0
+            .reservations
+            .iter()
+            .all(|reservation| reservation.round.is_none()),
+        "preflight binds no round"
+    );
+    // Nothing was bound, so another round may still size the same original.
+    assert_eq!(
+        wallet.preflight([72; 32], &intent, 0, &terms).unwrap(),
+        sized
+    );
+    assert!(matches!(
+        wallet.preflight([0; 32], &intent, 0, &terms),
+        Err(Error::Binding)
+    ));
+    let mut changed = terms.clone();
+    changed.memo.push(b'!');
+    assert!(matches!(
+        wallet.preflight([71; 32], &intent, 0, &changed),
+        Err(Error::Binding)
+    ));
+    assert!(matches!(
+        wallet.preflight([71; 32], &intent, 1, &terms),
+        Err(Error::Binding | Error::Missing)
+    ));
+    assert_eq!(std::fs::read(&state).unwrap(), unbound);
+
+    // Reservation alone binds the round; its authorization inspects exactly as preflight sized.
+    let reserved = wallet.reserve([71; 32], &intent, 0, &terms).unwrap();
+    assert_eq!(
+        inspect_atomic_private_settlement_authorized_leg_v1(&intent, 0, &reserved).unwrap(),
+        sized
+    );
+    drop(reserved);
+    let bound = std::fs::read(&state).unwrap();
+    assert_ne!(bound, unbound);
+    assert_eq!(
+        wallet.preflight([71; 32], &intent, 0, &terms).unwrap(),
+        sized
+    );
+    assert!(matches!(
+        wallet.preflight([72; 32], &intent, 0, &terms),
+        Err(Error::Binding)
+    ));
+    assert_eq!(std::fs::read(&state).unwrap(), bound);
+    assert_eq!(
+        PrivateSettlementWallet::preflight_authorized(&wallet, [71; 32], &intent, 0, &terms)
+            .unwrap(),
+        sized
+    );
+    assert!(matches!(
+        PrivateSettlementWallet::preflight_authorized(&wallet, [72; 32], &intent, 0, &terms),
+        Err(OneCallPrivateSettlementError::WalletCustody(Error::Binding))
+    ));
+    assert_eq!(std::fs::read(&state).unwrap(), bound);
 }
 
 #[test]

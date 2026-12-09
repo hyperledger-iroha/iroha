@@ -10,7 +10,9 @@ use iroha::workflow::{
     Digest32, FileWorkflowStorage, WorkflowFuture, WorkflowId, WorkflowStorage,
     WorkflowStorageErrorKind,
 };
-use iroha_core_privacy::privacy_engines::atomic_private_settlement::AtomicPrivateSettlementAuthorizedWalletLegV1;
+use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
+    AtomicPrivateSettlementAuthorizedWalletLegV1, AtomicPrivateSettlementReservationInspectionV1,
+};
 use iroha_data_model::{
     nexus::{
         PrivateSettlementContextRequestV1, PrivateSettlementContextsProofV1,
@@ -30,6 +32,18 @@ impl PrivateSettlementWallet for NoWallet {
         _: &PrivateSettlementBusinessTerms,
     ) -> Result<PrivateSettlementRestrictedOpening, OneCallPrivateSettlementError> {
         panic!("session control must not open wallet")
+    }
+    fn preflight_authorized(
+        &self,
+        _: Digest32,
+        _: &PrivateSettlementProofIntentV1,
+        _: u8,
+        _: &PrivateSettlementBusinessTerms,
+    ) -> std::result::Result<
+        AtomicPrivateSettlementReservationInspectionV1,
+        OneCallPrivateSettlementError,
+    > {
+        panic!("session control must not size wallet authorizations")
     }
     fn reserve_or_reopen(
         &self,

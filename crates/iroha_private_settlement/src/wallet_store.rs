@@ -652,21 +652,64 @@ impl FilePrivateSettlementWallet {
         Ok((authorized, inspection))
     }
 
+    // The one reopen path of staging, preflight and reservation: exact terms, the governed
+    // opening, the authenticated original authorization and its native inspection.
     fn reopen(
         &self,
         reservation: &Reservation,
         intent: &PrivateSettlementProofIntentV1,
         ordinal: u8,
         terms: &PrivateSettlementBusinessTerms,
-    ) -> Result<AtomicPrivateSettlementAuthorizedWalletLegV1, Error> {
+    ) -> Result<
+        (
+            AtomicPrivateSettlementAuthorizedWalletLegV1,
+            AtomicPrivateSettlementReservationInspectionV1,
+        ),
+        Error,
+    > {
         if reservation.terms != terms_digest(terms)? {
             return Err(Error::Binding);
         }
         let opening = self.opening(reservation)?;
         check_opening(intent, ordinal, terms, &opening)?;
-        let (authorized, _) = self.authorized(reservation, intent, ordinal)?;
+        let (authorized, inspection) = self.authorized(reservation, intent, ordinal)?;
         check_terms(terms, authorized.plaintext())?;
-        Ok(authorized)
+        Ok((authorized, inspection))
+    }
+
+    /// Size the staged original authorization of one intent leg without reserving it.
+    ///
+    /// Sizing reads the wallet: the staged authorization is decrypted and decoded by the native
+    /// owner, with the same checks as a reservation (terms, governed opening, original digest,
+    /// input exclusions, signatures and, once bound, the round), and only its non-witness
+    /// inspection is returned; the decoded witnesses are wiped before this returns. Nothing is
+    /// published, no reservation is created and no round is bound. Taking the custody lock runs
+    /// its inventory, which may complete or remove an interrupted atomic staging write left by
+    /// an earlier caller; that is recovery of a prior write, not a new publication.
+    fn preflight(
+        &self,
+        round: Digest32,
+        intent: &PrivateSettlementProofIntentV1,
+        ordinal: u8,
+        terms: &PrivateSettlementBusinessTerms,
+    ) -> Result<AtomicPrivateSettlementReservationInspectionV1, Error> {
+        if round == [0; 32] {
+            return Err(Error::Binding);
+        }
+        let id = reservation_id(intent, ordinal)?;
+        let _lock = self.writer()?;
+        let (state, _) = self.load()?;
+        let index = state
+            .reservations
+            .binary_search_by_key(&id, |r| r.id)
+            .map_err(|_| Error::Missing)?;
+        let reservation = &state.reservations[index];
+        if reservation.round.is_some_and(|original| original != round) {
+            return Err(Error::Binding);
+        }
+        let (authorized, inspection) = self.reopen(reservation, intent, ordinal, terms)?;
+        drop(authorized);
+        Ok(inspection)
     }
 
     fn policy(
@@ -712,7 +755,7 @@ impl FilePrivateSettlementWallet {
         if reservation.round.is_some_and(|original| original != round) {
             return Err(Error::Binding);
         }
-        let authorized = self.reopen(reservation, intent, ordinal, terms)?;
+        let (authorized, _) = self.reopen(reservation, intent, ordinal, terms)?;
         if reservation.round.is_none() {
             reservation.round = Some(round);
             self.publish(&lock, exists, &state)?;
@@ -737,6 +780,17 @@ impl PrivateSettlementWallet for FilePrivateSettlementWallet {
         terms: &PrivateSettlementBusinessTerms,
     ) -> Result<PrivateSettlementRestrictedOpening, OneCallPrivateSettlementError> {
         self.policy(intent, leg, terms)
+            .map_err(OneCallPrivateSettlementError::WalletCustody)
+    }
+
+    fn preflight_authorized(
+        &self,
+        round: Digest32,
+        intent: &PrivateSettlementProofIntentV1,
+        leg: u8,
+        terms: &PrivateSettlementBusinessTerms,
+    ) -> Result<AtomicPrivateSettlementReservationInspectionV1, OneCallPrivateSettlementError> {
+        self.preflight(round, intent, leg, terms)
             .map_err(OneCallPrivateSettlementError::WalletCustody)
     }
 
