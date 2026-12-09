@@ -3208,14 +3208,16 @@ impl IVMHost for WsvHost {
                 Ok(crate::host::state_path_gas(path_len))
             }
             crate::syscalls::SYSCALL_STATE_SCAN => {
-                let instance = self
-                    .contract_runtime_address
-                    .as_ref()
-                    .or(self.contract_fixture_state_scope.as_ref())
-                    .map_or_else(|| "local".to_owned(), ToString::to_string);
-                let request = crate::state_scan::StateScanRequest::decode(vm, &instance)?;
-                let map = request.map().clone();
+                // Ledger scans bind and meter the physical namespace in the cursor.
+                // An unscoped diagnostic scan retains the local instance identity.
                 let namespace = self.state_namespace();
+                let instance = if namespace.is_empty() {
+                    "local"
+                } else {
+                    namespace.as_str()
+                };
+                let request = crate::state_scan::StateScanRequest::decode(vm, instance)?;
+                let map = request.map().clone();
                 let prefix = format!("{}{}/", namespace, map.as_ref());
                 let after = request
                     .after()
