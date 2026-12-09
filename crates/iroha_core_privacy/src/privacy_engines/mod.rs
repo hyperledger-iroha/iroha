@@ -309,3 +309,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod apz1_rom_model;

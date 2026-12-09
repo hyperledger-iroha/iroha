@@ -6050,3 +6050,7 @@ mod tests {
         assert_eq!(highest_finite_difference_v1(&[]), E::ZERO);
     }
 }
+
+#[cfg(test)]
+#[path = "apz1_simulator.rs"]
+pub(in crate::privacy_engines) mod apz1_simulator;

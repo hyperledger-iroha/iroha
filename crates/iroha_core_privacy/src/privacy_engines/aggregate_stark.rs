@@ -10765,3 +10765,14 @@ mod tests {
 #[cfg(test)]
 #[path = "aggregate_stark_compact_ca_geometry_tests.rs"]
 mod compact_ca_geometry_tests;
+
+#[cfg(test)]
+pub(super) fn model_composition_leaf(domains:&AggregateStarkDomainsV1,i:usize,row:&[E])->PrivacyOuterDigestV1 {
+    composition_leaf_hash_unchecked_v1(domains,0,i,row).unwrap()
+}
+#[cfg(test)]
+pub(super) fn model_offset_leaf(domains:&AggregateStarkDomainsV1,i:usize,row:E)->PrivacyOuterDigestV1 {
+    fri_mask_leaf_hash_v1(domains,0,i,row).unwrap()
+}
+#[cfg(test)]
+pub(super) fn model_offset_node()->&'static [u8] { FRI_MASK_NODE_DOMAIN_V1 }

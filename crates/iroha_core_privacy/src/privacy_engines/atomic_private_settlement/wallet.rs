@@ -1742,6 +1742,15 @@ mod tests {
         (case.manifest.proof_intent(), case.statement, witness)
     }
 
+
+    #[test]
+    #[ignore = "isolated programmable-oracle privacy experiment"]
+    fn apz1_full_transcript_model_replay() {
+        let (intent,statement,witness)=funded_quotient_proof_fixture();
+        drop(witness);
+        super::super::stark::tests::replay_simulator(&intent,&statement);
+    }
+
     #[test]
     fn apz1_masked_quotient_proofs_verify_and_reject_corrupted_or_old_splitting() {
         let (intent, statement, witness) = funded_quotient_proof_fixture();
