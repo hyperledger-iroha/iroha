@@ -28,11 +28,19 @@ advance is durable before another read, so cold retries with the original genesi
 pins progress beyond the per-call read budget. The same exclusive preparation
 lease covers reads, checkpoint publication and wallet work; corrupt or foreign
 custody fails without restarting from genesis. Checkpoint bytes count toward the
-existing artifact limits. Legs are prepared in leg-ordered windows of at most four
-on that one worker and lease. For each window the worker first checks every leg and
-makes its wallet calls in leg order, then constructs the reserved legs' proofs
-together, then validates, budgets and publishes the artifacts in leg order. Every
-prover joins before a proof is used, and the first leg in order that is absent,
+existing artifact limits. Before any leg is reserved, the worker sizes every leg
+in leg order on that one worker and lease. It reopens and validates each durable
+prepared leg and charges it once to the artifact budgets. For each other leg it
+opens the governed policy, checks it against the selected cut, and asks the wallet
+for `preflight_authorized`, which reports the exact canonical plaintext length of
+the original authorization without reserving it. A leg whose length does not fit
+its capsule class stops the call before any reservation, proof or publication on
+any leg, with a local typed error whose journal code is `ResourceLimitExceeded`.
+Legs are then prepared in leg-ordered windows of at most four. For each window the
+worker reserves the sized legs in leg order and requires each reserved
+authorization to match its sizing exactly. It then constructs the reserved legs'
+proofs together and validates, budgets and publishes the artifacts in leg order.
+Every prover joins before a proof is used. The first leg in order that is absent,
 refused or panicked decides the call after the legs before it are durable; a later
 leg of that window may already be reserved, which a retry reopens. Beyond its own
 worker an operation borrows at most three further prover threads from one
@@ -65,7 +73,11 @@ software custody for caller-supplied original authorizations. Explicit
 `stage_authorized` stores only authenticated encryption of the native witness
 codec and restricted openings, reserves active inputs across rounds, and never
 generates keys or chooses replacement notes. The same wallet supplies every
-original leg. The `run`, `abort` and `recover` methods invoke `reconcile_verified`
+original leg. Its `preflight_authorized` reads the staged authorization under
+the custody lock with the same checks as a reservation and returns only the
+non-witness inspection; it reserves nothing, binds no round and publishes
+nothing, although taking the lock may recover an interrupted earlier staging
+write. The `run`, `abort` and `recover` methods invoke `reconcile_verified`
 only after independently verified successful Finalize or Abort execution, on the
 original bounded worker and round lease. `VerifiedPrivateSettlementOutcome`
 distinguishes settlement from abortion. One atomic publication consumes all

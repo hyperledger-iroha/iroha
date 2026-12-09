@@ -20,7 +20,10 @@ use iroha::{
     workflow::FileWorkflowStorage,
 };
 use iroha_core_privacy::privacy_engines::{
-    atomic_private_settlement::atomic_private_settlement_program_id_v1,
+    atomic_private_settlement::{
+        atomic_private_settlement_program_id_v1,
+        test_fixtures::{ApsSettlementAccountsV1, ApsSidecarMaterialFixtureV1},
+    },
     proof_managed_accumulator::build_proof_managed_frontier_v1,
 };
 use iroha_crypto::{Algorithm, Hash, KeyPair};
@@ -54,6 +57,7 @@ use std::{
 
 mod committee;
 mod leg_evidence;
+mod preflight;
 mod register_limit;
 const EXPIRY: u64 = 5;
 
@@ -73,8 +77,36 @@ fn funded_context(
     PrivateSettlementContextsProofV1,
     OneCallPrivateSettlementRequest,
 ) {
+    let canonical = || {
+        (
+            ApsSettlementAccountsV1::with_algorithm(Algorithm::Ed25519),
+            PrivateSettlementCapsulePaddingV1::KiB16,
+        )
+    };
+    let (contexts, request, _) = funded_context_with(
+        client,
+        wallet,
+        [canonical(), canonical()],
+        PrivateSettlementCapsulePaddingV1::KiB16,
+    );
+    (contexts, request)
+}
+
+/// Stage both original legs, signed by `legs`, in `wallet` and select their funded contexts;
+/// the one-call request prepares in `padding`. Also returns the two fixture legs, whose
+/// governed auditor credentials open the prepared capsules.
+fn funded_context_with(
+    client: &Client,
+    wallet: &FilePrivateSettlementWallet,
+    legs: [(ApsSettlementAccountsV1, PrivateSettlementCapsulePaddingV1); 2],
+    padding: PrivateSettlementCapsulePaddingV1,
+) -> (
+    PrivateSettlementContextsProofV1,
+    OneCallPrivateSettlementRequest,
+    Vec<ApsSidecarMaterialFixtureV1>,
+) {
     let (mut originals, manifest) =
-        test_fixture::original_materials(*client.network_id(), 2, EXPIRY);
+        test_fixture::original_materials_with_accounts(*client.network_id(), 2, EXPIRY, legs);
     let intent = manifest.proof_intent();
     let mut terms = Vec::new();
     let mut contexts = Vec::new();
@@ -157,14 +189,18 @@ fn funded_context(
         contexts[0].pool.world.schema_hash,
         0,
         vec![endpoints; 2],
-        PrivateSettlementCapsulePaddingV1::KiB16,
+        padding,
         EXPIRY + window,
         PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
         32 * 1024 * 1024,
         96 * 1024 * 1024,
     )
     .unwrap();
-    (PrivateSettlementContextsProofV1 { contexts }, request)
+    (
+        PrivateSettlementContextsProofV1 { contexts },
+        request,
+        originals,
+    )
 }
 
 struct IncludedCarrier {

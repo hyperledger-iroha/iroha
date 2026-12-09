@@ -6,8 +6,9 @@ use iroha::client::Client;
 use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
     self as native,
     test_fixtures::{
-        ApsSidecarMaterialFixtureV1, aps_sidecar_material_fixture_with_threshold_and_ordinal_v1,
-        authorize_output_view_keys, authorize_payer_inputs,
+        ApsSettlementAccountsV1, ApsSidecarMaterialFixtureV1,
+        aps_sidecar_material_fixture_with_accounts_v1, authorize_output_view_keys,
+        authorize_payer_inputs,
     },
 };
 use iroha_core_privacy::privacy_engines::ivm_private_note::ivm_private_recipient_public_key_v1;
@@ -101,8 +102,30 @@ pub(super) fn original_materials(
     height: u64,
     expiry: u64,
 ) -> (Vec<ApsSidecarMaterialFixtureV1>, AtomicPrivateSettlementV1) {
-    let mut originals = (0..2)
-        .map(|ordinal| aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(1, ordinal))
+    let canonical = || {
+        (
+            ApsSettlementAccountsV1::with_algorithm(Algorithm::Ed25519),
+            PrivateSettlementCapsulePaddingV1::KiB16,
+        )
+    };
+    original_materials_with_accounts(network, height, expiry, [canonical(), canonical()])
+}
+
+/// The two original legs with leg `i` signed by `legs[i].0`. Each fixture seals its own sample
+/// capsule in `legs[i].1`, which only has to fit that leg; the one-call request chooses the
+/// class it prepares in. With the canonical Ed25519 accounts and `KiB16` for both legs this is
+/// [`original_materials`].
+pub(super) fn original_materials_with_accounts(
+    network: iroha_data_model::NetworkId,
+    height: u64,
+    expiry: u64,
+    legs: [(ApsSettlementAccountsV1, PrivateSettlementCapsulePaddingV1); 2],
+) -> (Vec<ApsSidecarMaterialFixtureV1>, AtomicPrivateSettlementV1) {
+    let mut originals = (0_u8..)
+        .zip(legs)
+        .map(|(ordinal, (accounts, padding))| {
+            aps_sidecar_material_fixture_with_accounts_v1(1, ordinal, accounts, padding)
+        })
         .collect::<Vec<_>>();
     let mut manifest = originals[0].sidecar.manifest.clone();
     manifest.network_id = network;
@@ -169,9 +192,12 @@ pub(super) fn authorize_original(
     ordinal: u8,
     original: &mut ApsSidecarMaterialFixtureV1,
 ) -> AtomicPrivateSettlementAuthorizedWalletLegV1 {
-    let payer = KeyPair::from_seed(vec![0x38; 32], Algorithm::Ed25519);
-    let recipient = KeyPair::from_seed(vec![0x39; 32], Algorithm::Ed25519);
-    let sponsor = KeyPair::from_seed(vec![0x23; 32], Algorithm::Ed25519);
+    // The leg's own signers: the canonical seeds, under the algorithms the fixture chose.
+    let ApsSettlementAccountsV1 {
+        payer,
+        recipient,
+        sponsor,
+    } = original.accounts.clone();
     let plaintext = &mut original.plaintext;
     plaintext.bundle_id = intent.bundle_id;
     let spending = Zeroizing::new([[0x81; 32], [0x82; 32]]);
