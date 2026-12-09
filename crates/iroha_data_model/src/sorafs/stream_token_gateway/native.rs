@@ -180,6 +180,36 @@ impl StreamTokenGatewayPolicyV1 {
             && self.valid_from_unix_ms <= execution_unix_ms
             && execution_unix_ms < self.valid_until_unix_ms
     }
+
+    /// Each operator with its controller, in account order
+    /// (`specs/account_id_commitment.md` section 6.2).
+    ///
+    /// TODO(account-id cutover): `operators` becomes a
+    /// `BTreeMap<AccountId, AccountController>` covered by the policy digest,
+    /// policy validation refuses an entry whose `controller.account_id()` is
+    /// not its ID (`StreamTokenGatewayAdmissionErrorV1::BindingMismatch`), and
+    /// this iterates the map. Until then each controller is the one embedded
+    /// in its ID.
+    pub fn operator_controllers(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&AccountId, &AccountController)> {
+        self.operators
+            .iter()
+            .map(|account| (account, account.controller()))
+    }
+
+    /// Each observer with its controller, in account order
+    /// (`specs/account_id_commitment.md` section 6.2).
+    ///
+    /// TODO(account-id cutover): as [`Self::operator_controllers`], for
+    /// `observers`.
+    pub fn observer_controllers(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&AccountId, &AccountController)> {
+        self.observers
+            .iter()
+            .map(|account| (account, account.controller()))
+    }
 }
 
 fn controller_keys(accounts: &BTreeSet<AccountId>) -> BTreeSet<&PublicKey> {

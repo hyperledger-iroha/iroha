@@ -1098,6 +1098,28 @@ mod account {
             Self { account }
         }
     }
+    impl AccountControllerReplaced {
+        /// The event for replacing the controller of `previous_account` with
+        /// `new_controller` (`specs/account_id_commitment.md` sections 6.10 and
+        /// 7.3): the new account is `new_controller.account_id()`.
+        ///
+        /// TODO(account-id cutover): the event drops `previous_controller`,
+        /// whose value the record of `previous_account` keeps, and this stops
+        /// filling it. Until then it is the controller embedded in
+        /// `previous_account`.
+        #[must_use]
+        pub fn new(
+            previous_account: AccountId,
+            new_controller: crate::account::AccountController,
+        ) -> Self {
+            Self {
+                account: new_controller.account_id(),
+                previous_controller: previous_account.controller().clone(),
+                previous_account,
+                new_controller,
+            }
+        }
+    }
 }
 
 impl_json_via_norito_bytes!(
@@ -2802,6 +2824,34 @@ mod event_routing_tests {
             .expect("decode domainless account event");
         assert_eq!(decoded, event);
         assert!(decoded.domain().is_none());
+    }
+}
+#[cfg(test)]
+mod account_controller_replaced_tests {
+    use super::account::AccountControllerReplaced;
+    use crate::account::{AccountController, AccountId};
+    use iroha_crypto::{Algorithm, KeyPair};
+
+    #[test]
+    fn new_derives_both_accounts_from_their_controllers() {
+        let key = |seed: u8| {
+            KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+                .public_key()
+                .clone()
+        };
+        let previous = AccountId::new(key(1));
+        let new_controller = AccountController::single(key(2));
+        let event = AccountControllerReplaced::new(previous.clone(), new_controller.clone());
+        assert_eq!(event.account, AccountId::new(key(2)));
+        assert_eq!(event.account, new_controller.account_id());
+        assert_eq!(event.previous_account, previous);
+        assert_eq!(event.previous_controller, AccountController::single(key(1)));
+        assert!(
+            event
+                .previous_account
+                .is_bound_to(&event.previous_controller)
+        );
+        assert_eq!(event.new_controller, new_controller);
     }
 }
 #[cfg(test)]

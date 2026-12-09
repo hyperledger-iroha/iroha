@@ -1,10 +1,9 @@
 #[test]
 fn sandbox_accounts_are_deterministic() {
     for (name, public, _) in SANDBOX_ACCOUNT_KEYS {
-        assert_eq!(
-            ACCOUNT[name].id.expect_single_signatory().to_string(),
-            *public
-        );
+        let public_key: iroha_crypto::PublicKey = public.parse().unwrap();
+        assert_eq!(public_key.to_string(), *public);
+        assert_eq!(ACCOUNT[name].id, AccountId::new(public_key));
     }
 }
 /// Account credentials used by the sandbox (ID and signing key).

@@ -38,15 +38,15 @@ mod tests {
     use super::*;
     use crate::test_allocations::allocations_during;
     use iroha_data_model::account::{MultisigMember, MultisigPolicy};
-    use iroha_test_samples::{ALICE_ID, BOB_ID};
+    use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_KEYPAIR};
 
     fn multisig() -> AccountId {
         AccountId::new_multisig(
             MultisigPolicy::new(
                 2,
                 vec![
-                    MultisigMember::new(ALICE_ID.expect_single_signatory().clone(), 1).unwrap(),
-                    MultisigMember::new(BOB_ID.expect_single_signatory().clone(), 2).unwrap(),
+                    MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+                    MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 2).unwrap(),
                 ],
             )
             .unwrap(),
@@ -101,7 +101,7 @@ mod tests {
 
     #[test]
     fn shared_controller_work_measures_discarded_keys_without_parsing_or_allocating() {
-        let mut key = ALICE_ID.expect_single_signatory().clone();
+        let mut key = ALICE_KEYPAIR.public_key().clone();
         key.zeroize_for_confidential_discard();
         let account = AccountId::new(key);
         let mut total = 0;

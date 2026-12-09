@@ -1680,12 +1680,11 @@ impl<'tx> AcceptedTransaction<'tx> {
     fn parsed_single_ed25519_key(
         tx: &SignedTransaction,
     ) -> Option<iroha_crypto::Ed25519ParsedPublicKey> {
-        let iroha_data_model::account::AccountController::Single(signatory) =
-            tx.authority().controller()
+        let iroha_data_model::account::AuthorityWitnessRef::Single {
+            algorithm: iroha_crypto::Algorithm::Ed25519,
+            key: public_key,
+        } = tx.authority_witness()
         else {
-            return None;
-        };
-        let Ok((iroha_crypto::Algorithm::Ed25519, public_key)) = signatory.try_to_bytes() else {
             return None;
         };
         if tx.signature().payload().payload().len() != ED25519_SIGNATURE_LENGTH {
@@ -1877,12 +1876,11 @@ impl<'tx> AcceptedTransaction<'tx> {
     }
     fn has_single_ed25519_signature(tx: &SignedTransaction) -> bool {
         matches!(
-            tx.authority().controller(),
-            iroha_data_model::account::AccountController::Single(signatory)
-                if signatory
-                    .try_to_bytes()
-                    .is_ok_and(|(algorithm, _)| algorithm == iroha_crypto::Algorithm::Ed25519)
-                    && tx.signature().payload().payload().len() == ED25519_SIGNATURE_LENGTH
+            tx.authority_witness(),
+            iroha_data_model::account::AuthorityWitnessRef::Single {
+                algorithm: iroha_crypto::Algorithm::Ed25519,
+                ..
+            } if tx.signature().payload().payload().len() == ED25519_SIGNATURE_LENGTH
         )
     }
     fn verify_signature_for_check(
@@ -1894,10 +1892,7 @@ impl<'tx> AcceptedTransaction<'tx> {
         // carries none. Refuse it before any prechecked, overridden or fast-path verdict, as
         // `SignedTransaction::verify_signature` does.
         if tx.multisig_signatures().is_some()
-            && matches!(
-                tx.authority().controller(),
-                iroha_data_model::account::AccountController::Single(_)
-            )
+            && tx.authority().class() == iroha_data_model::account::AccountClass::SingleKey
         {
             return Err(Self::signature_admission_failure(
                 tx,
@@ -1947,10 +1942,10 @@ impl<'tx> AcceptedTransaction<'tx> {
         admission_policy: &iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1,
     ) -> Result<(), AcceptTransactionFail> {
         let signature = tx.signature().clone();
-        match tx.authority().controller() {
-            iroha_data_model::account::AccountController::Single(signatory) => {
-                let algo =
-                    Self::signature_public_key_algorithm(&signature, signatory, "signatory")?;
+        match tx.authority_witness() {
+            iroha_data_model::account::AuthorityWitnessRef::Single {
+                algorithm: algo, ..
+            } => {
                 if !admission_policy.allows(algo) {
                     return Err(AcceptTransactionFail::SignatureVerification(
                         SignatureVerificationFail::new(
@@ -1965,13 +1960,9 @@ impl<'tx> AcceptedTransaction<'tx> {
                 algo.require_implementation(iroha_crypto::CryptoOperation::VerifySignature)
                     .map_err(AcceptTransactionFail::CryptoImplementationUnavailable)
             }
-            iroha_data_model::account::AccountController::Multisig(policy) => {
+            iroha_data_model::account::AuthorityWitnessRef::Multisig(policy) => {
                 for member in policy.members() {
-                    let algo = Self::signature_public_key_algorithm(
-                        &signature,
-                        member.public_key(),
-                        "multisig member",
-                    )?;
+                    let algo = member.algorithm;
                     if !admission_policy.allows(algo) {
                         return Err(AcceptTransactionFail::SignatureVerification(
                             SignatureVerificationFail::new(
@@ -2007,13 +1998,10 @@ impl<'tx> AcceptedTransaction<'tx> {
                 }
                 // Membership is decided for the complete supplied controller before local capability.
                 for member in policy.members() {
-                    Self::signature_public_key_algorithm(
-                        &signature,
-                        member.public_key(),
-                        "multisig member",
-                    )?
-                    .require_implementation(iroha_crypto::CryptoOperation::VerifySignature)
-                    .map_err(AcceptTransactionFail::CryptoImplementationUnavailable)?;
+                    member
+                        .algorithm
+                        .require_implementation(iroha_crypto::CryptoOperation::VerifySignature)
+                        .map_err(AcceptTransactionFail::CryptoImplementationUnavailable)?;
                 }
                 if let Some(bundle) = tx.multisig_signatures() {
                     for entry in &bundle.signatures {
@@ -3301,7 +3289,8 @@ impl StateBlock<'_> {
                 .metadata()
                 .get(&crate::smartcontracts::isi::multisig::spec_key())
                 .is_some();
-            let has_multisig_controller = authority.multisig_policy().is_some();
+            let has_multisig_controller =
+                authority.class() == iroha_data_model::account::AccountClass::Multisig;
             let allows_multisig_envelope_authority = match tx.instructions() {
                 Executable::Instructions(instructions) => {
                     instructions_allow_multisig_envelope_authority_with_selection(
@@ -6726,7 +6715,7 @@ pub mod tests {
         let role_id: RoleId = format!(
             "MULTISIG_SIGNATORY/{}/{}",
             domain_id,
-            authority_id.expect_single_signatory()
+            keypair.public_key()
         )
         .parse()
         .expect("static multisig role must parse");
@@ -7887,6 +7876,73 @@ pub mod tests {
                 assert_eq!(fail.code(), SignatureRejectionCode::AlgorithmNotPermitted);
             }
             other => panic!("expected AlgorithmNotPermitted rejection, got {other:?}"),
+        }
+    }
+    #[test]
+    fn signing_policy_reads_the_authority_witness_and_keeps_its_refusal_messages() {
+        let ed25519 = checked_random_tx_keypair_with_algorithm(Algorithm::Ed25519);
+        let secp256k1 = checked_random_tx_keypair_with_algorithm(Algorithm::Secp256k1);
+        let build = |authority: AccountId| {
+            TransactionBuilder::new(
+                test_network_id(),
+                authority,
+                iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, "witness signing policy".into())])
+        };
+        let single = build(AccountId::new(secp256k1.public_key().clone()))
+            .sign(secp256k1.private_key());
+        let policy = MultisigPolicy::new(
+            1,
+            vec![
+                MultisigMember::new(ed25519.public_key().clone(), 1).expect("member"),
+                MultisigMember::new(secp256k1.public_key().clone(), 1).expect("member"),
+            ],
+        )
+        .expect("policy");
+        let multisig =
+            build(AccountId::new_multisig(policy)).sign_multisig(vec![ed25519.private_key()]);
+        let both = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519, Algorithm::Secp256k1])
+            .expect("policy");
+        let ed25519_only = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).expect("policy");
+        for tx in [&single, &multisig] {
+            AcceptedTransaction::ensure_signing_allowed(tx, &both)
+                .expect("every authority algorithm is permitted");
+        }
+        for (tx, detail) in [
+            (
+                &single,
+                format!(
+                    "signing algorithm {} is not permitted by the committed crypto admission policy",
+                    Algorithm::Secp256k1
+                ),
+            ),
+            (
+                &multisig,
+                format!(
+                    "multisig member algorithm {} is not permitted by the committed crypto admission policy",
+                    Algorithm::Secp256k1
+                ),
+            ),
+        ] {
+            match AcceptedTransaction::ensure_signing_allowed(tx, &ed25519_only) {
+                Err(AcceptTransactionFail::SignatureVerification(fail)) => {
+                    assert_eq!(fail.code, SignatureRejectionCode::AlgorithmNotPermitted);
+                    assert_eq!(fail.detail, detail);
+                }
+                other => panic!("expected AlgorithmNotPermitted, got {other:?}"),
+            }
+        }
+        // Only a single Ed25519 witness with an Ed25519-length signature takes the fast path.
+        let ed25519_single = build(AccountId::new(ed25519.public_key().clone()))
+            .sign(ed25519.private_key());
+        assert!(AcceptedTransaction::has_single_ed25519_signature(
+            &ed25519_single
+        ));
+        assert!(AcceptedTransaction::parsed_single_ed25519_key(&ed25519_single).is_some());
+        for tx in [&single, &multisig] {
+            assert!(!AcceptedTransaction::has_single_ed25519_signature(tx));
+            assert!(AcceptedTransaction::parsed_single_ed25519_key(tx).is_none());
         }
     }
     #[test]

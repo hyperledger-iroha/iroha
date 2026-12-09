@@ -10,7 +10,7 @@ use super::{Digest32, RelayId};
 
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{
-    account::AccountId,
+    account::{AccountId, SignerKeyError},
     asset::{AssetDefinitionId, AssetId},
     isi::{InstructionBox, Transfer},
 };
@@ -254,6 +254,26 @@ impl RelayBandwidthProofV1 {
         SignatureOf::<RelayBandwidthProofPayloadV1>::from_signature(signature)
             .verify(verifier_public_key, &self.payload())
             .map_err(RelayBandwidthProofSignatureError::Signature)
+    }
+    /// The verifier's key, once it is bound to [`Self::verifier_id`]
+    /// (`specs/account_id_commitment.md` section 6.2).
+    ///
+    /// A verifier maps the error before it verifies the signature: until the
+    /// cutover a non-single-key class to
+    /// [`RelayBandwidthProofSignatureError::MissingVerifierSignatory`], and from
+    /// the cutover both variants to `VerifierKeyMismatch`, which replaces it.
+    ///
+    /// TODO(account-id cutover): checks the carried `verifier_key` field with
+    /// [`AccountId::bind_signer_key`]. Until then the key is the one embedded in
+    /// the verifier ID, so only the class can fail.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol verifier,
+    /// and from the cutover [`SignerKeyError::KeyMismatch`] for a key that is
+    /// not the verifier's.
+    pub fn verifier_key(&self) -> Result<&PublicKey, SignerKeyError> {
+        self.verifier_id.embedded_signer_key()
     }
     /// Returns `true` when the proof falls within the supplied epoch window.
     #[must_use]
@@ -856,6 +876,32 @@ mod tests {
         signed_bandwidth_proof()
             .verify_signature()
             .expect("checked bandwidth proof signature verifies");
+    }
+    #[test]
+    fn bandwidth_proof_verifier_key_is_the_single_key_of_the_verifier() {
+        let mut proof = signed_bandwidth_proof();
+        assert_eq!(proof.verifier_key(), Ok(sample_keypair(1).public_key()));
+        let policy = crate::account::MultisigPolicy::new(
+            1,
+            vec![
+                crate::account::MultisigMember::new(sample_keypair(1).public_key().clone(), 1)
+                    .expect("member"),
+                crate::account::MultisigMember::new(sample_keypair(2).public_key().clone(), 1)
+                    .expect("member"),
+            ],
+        )
+        .expect("policy");
+        proof.verifier_id = AccountId::new_multisig(policy);
+        assert_eq!(
+            proof.verifier_key(),
+            Err(SignerKeyError::NotSingleKey(
+                crate::account::AccountClass::Multisig
+            ))
+        );
+        assert_eq!(
+            proof.verify_signature(),
+            Err(RelayBandwidthProofSignatureError::MissingVerifierSignatory)
+        );
     }
     #[test]
     fn bandwidth_proof_try_sign_rejects_verifier_private_key_mismatch() {

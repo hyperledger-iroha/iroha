@@ -982,8 +982,11 @@ impl Execute for FundFxCorridorEscrow {
             false,
         )?;
         let escrow = fx_corridor_escrow_account(stx, &policy);
-        crate::smartcontracts::isi::domain::isi::ensure_controller_policy(
-            escrow.controller(),
+        // TODO(account-id cutover): the escrow account is a protocol account, which has no
+        // controller to check; delete this check.
+        crate::smartcontracts::isi::domain::isi::ensure_account_controller_policy(
+            &stx.world,
+            &escrow,
             stx.crypto_admission_policy().map_err(|message| {
                 iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
                     message.into(),

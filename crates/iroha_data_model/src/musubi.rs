@@ -23,7 +23,7 @@ mod text_validation;
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{
     NetworkId,
-    account::{AccountController, AccountId, MultisigMember, MultisigPolicy},
+    account::{AccountController, AccountId, MultisigMember, MultisigPolicy, SignerPolicyError},
     sorafs::{
         capacity::ProviderId,
         pin_registry::{
@@ -3166,6 +3166,27 @@ impl MusubiNamespaceDelegationV1 {
                 Ok(())
             }
         }
+    }
+    /// The owner's multisig policy, once it binds `payload.owner`
+    /// (`specs/account_id_commitment.md` section 6.2), and `None` for a
+    /// single-key owner, whose one approval key a verifier then binds with
+    /// [`AccountId::bind_signer_key`].
+    ///
+    /// After the approval-set checks a verifier maps the error to "Musubi
+    /// approval policy does not bind the account" before it verifies any
+    /// signature.
+    ///
+    /// TODO(account-id cutover): checks the carried `signer_policy` field with
+    /// [`AccountId::bind_signer_policy`]. Until then the policy is the one
+    /// embedded in the owner ID, so this never fails.
+    ///
+    /// # Errors
+    ///
+    /// From the cutover, [`SignerPolicyError`] for a protocol owner, for a
+    /// policy whose presence does not match the owner's class, and for a
+    /// policy that is not the owner's.
+    pub fn signer_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
+        self.payload.owner.embedded_signer_policy()
     }
 }
 /// Independent package governance revisions used for compare-and-set mutations.

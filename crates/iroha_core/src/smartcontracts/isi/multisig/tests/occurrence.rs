@@ -1,10 +1,18 @@
 // Occurrences are caller identities. Identical reviewed transfer contents remain reusable only
 // with a new explicit nonce; every retry of one identity retains its original state.
 fn with_occurrence_fixture(
-    run: impl FnOnce(&mut StateTransaction<'_, '_>, &AccountId, &AccountId, &AccountId, &AssetId),
+    run: impl FnOnce(
+        &mut StateTransaction<'_, '_>,
+        &AccountId,
+        &AccountId,
+        &AccountId,
+        &AssetId,
+        &KeyPair,
+    ),
 ) {
     let first = new_account_id(&checked_keypair());
-    let second = new_account_id(&checked_keypair());
+    let second_key = checked_keypair();
+    let second = new_account_id(&second_key);
     let domain = DomainId::try_new("occurrences", "universal").unwrap();
     let definition =
         AssetDefinitionId::derive_from_components(domain.clone(), "coin".parse().unwrap());
@@ -38,12 +46,12 @@ fn with_occurrence_fixture(
     Mint::asset_quantity(20_u32, asset.clone())
         .execute(&first, &mut tx)
         .unwrap();
-    run(&mut tx, &first, &second, &account, &asset);
+    run(&mut tx, &first, &second, &account, &asset, &second_key);
 }
 
 #[test]
 fn multisig_occurrence_identical_payments_execute_once_each_and_conflicting_nonce_reuse_refuses() {
-    with_occurrence_fixture(|tx, first, second, account, asset| {
+    with_occurrence_fixture(|tx, first, second, account, asset, _| {
         let inner: Vec<InstructionBox> = vec![
             iroha_data_model::isi::Transfer::asset_quantity(asset.clone(), 3_u32, first.clone())
                 .into(),
@@ -140,7 +148,7 @@ fn multisig_occurrence_identical_payments_execute_once_each_and_conflicting_nonc
 #[test]
 fn multisig_occurrence_controller_changes_require_invalidation_and_never_move_originals() {
     for operation in 0..3 {
-        with_occurrence_fixture(|tx, first, second, account, _| {
+        with_occurrence_fixture(|tx, first, _, account, _, second_key| {
             let nonce = MultisigProposalNonce::new([0x21; 32]).unwrap();
             let id = MultisigProposalId::derive(&tx.network_id, account, &nonce);
             execute_propose(
@@ -153,11 +161,8 @@ fn multisig_occurrence_controller_changes_require_invalidation_and_never_move_or
             let change = |tx: &mut StateTransaction<'_, '_>| match operation {
                 0 => AddSignatory::new(account.clone(), added.public_key().clone())
                     .execute(first, tx),
-                1 => RemoveSignatory::new(
-                    account.clone(),
-                    second.controller().single_signatory().unwrap().clone(),
-                )
-                .execute(first, tx),
+                1 => RemoveSignatory::new(account.clone(), second_key.public_key().clone())
+                    .execute(first, tx),
                 _ => SetAccountQuorum::new(account.clone(), nonzero!(1_u16)).execute(first, tx),
             };
             assert!(change(tx).is_err());
@@ -194,7 +199,7 @@ fn multisig_occurrence_controller_changes_require_invalidation_and_never_move_or
 #[test]
 fn multisig_occurrence_expired_and_canceled_history_never_reopens_or_blocks_new_nonce() {
     for expired in [false, true] {
-        with_occurrence_fixture(|tx, first, _, account, _| {
+        with_occurrence_fixture(|tx, first, _, account, _, _| {
             let nonce = MultisigProposalNonce::new([0x31; 32]).unwrap();
             let id = MultisigProposalId::derive(&tx.network_id, account, &nonce);
             let instructions = Vec::<InstructionBox>::new();
@@ -264,7 +269,7 @@ fn multisig_occurrence_expired_and_canceled_history_never_reopens_or_blocks_new_
 
 #[test]
 fn multisig_occurrence_restore_rejects_foreign_network_and_terminal_substitutions() {
-    with_occurrence_fixture(|tx, first, second, account, _| {
+    with_occurrence_fixture(|tx, first, second, account, _, _| {
         let nonce = MultisigProposalNonce::new([0x41; 32]).unwrap();
         let id = MultisigProposalId::derive(&tx.network_id, account, &nonce);
         let instructions = Vec::<InstructionBox>::new();
@@ -329,7 +334,7 @@ fn multisig_occurrence_restore_rejects_foreign_network_and_terminal_substitution
 
 #[test]
 fn multisig_occurrence_cancellation_selects_one_of_identical_pending_bodies() {
-    with_occurrence_fixture(|tx, first, second, account, _| {
+    with_occurrence_fixture(|tx, first, second, account, _, _| {
         let inner = Vec::<InstructionBox>::new();
         let hash = HashOf::new(&inner);
         let first_nonce = MultisigProposalNonce::new([0x51; 32]).unwrap();
@@ -416,7 +421,7 @@ fn multisig_occurrence_cancellation_selects_one_of_identical_pending_bodies() {
 
 #[test]
 fn multisig_occurrence_refuses_nested_cancellation_before_any_original_mutation() {
-    with_occurrence_fixture(|tx, first, _, account, _| {
+    with_occurrence_fixture(|tx, first, _, account, _, _| {
         let target_nonce = MultisigProposalNonce::new([0x61; 32]).unwrap();
         let target_id = MultisigProposalId::derive(&tx.network_id, account, &target_nonce);
         let target = Vec::<InstructionBox>::new();

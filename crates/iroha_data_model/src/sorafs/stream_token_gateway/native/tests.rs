@@ -216,6 +216,40 @@ fn distinct_account_ids_cannot_hide_shared_operator_and_observer_keys() {
 }
 
 #[test]
+fn operator_and_observer_controllers_pair_each_account_with_its_controller() {
+    let mut policy = policy();
+    let multisig_policy = MultisigPolicy::new(
+        1,
+        [3_u8, 4]
+            .iter()
+            .map(|seed| {
+                MultisigMember::new(account(*seed).expect_single_signatory().clone(), 1).unwrap()
+            })
+            .collect(),
+    )
+    .unwrap();
+    let multisig = AccountId::new_multisig(multisig_policy.clone());
+    policy.operators.insert(multisig.clone());
+
+    let operators: Vec<_> = policy.operator_controllers().collect();
+    assert_eq!(operators.len(), policy.operators.len());
+    for ((account, controller), expected) in operators.iter().zip(&policy.operators) {
+        assert_eq!(*account, expected);
+        assert!(account.is_bound_to(controller));
+        assert_eq!(&controller.account_id(), *account);
+    }
+    assert!(operators.contains(&(&multisig, &AccountController::Multisig(multisig_policy))));
+    let observers: Vec<_> = policy.observer_controllers().collect();
+    assert_eq!(
+        observers,
+        vec![(
+            &account(2),
+            &AccountController::single(account(2).expect_single_signatory().clone())
+        )]
+    );
+}
+
+#[test]
 fn policy_and_execution_roundtrip_canonical_frames_and_strict_json() {
     let original = policy();
     let frame = norito::encode_canonical(&original).expect("policy encode");

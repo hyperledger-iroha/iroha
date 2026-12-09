@@ -509,6 +509,27 @@ impl MusubiSeedIngressReceiptV1 {
             }
         }
     }
+    /// The ingress broker's multisig policy, once it binds
+    /// `payload.binding.ingress_broker` (`specs/account_id_commitment.md`
+    /// section 6.2), and `None` for a single-key broker, whose one approval key
+    /// a verifier then binds with [`AccountId::bind_signer_key`].
+    ///
+    /// After the approval-set checks a verifier maps the error to "Musubi
+    /// approval policy does not bind the account" before it verifies any
+    /// signature.
+    ///
+    /// TODO(account-id cutover): checks the carried `signer_policy` field with
+    /// [`AccountId::bind_signer_policy`]. Until then the policy is the one
+    /// embedded in the broker ID, so this never fails.
+    ///
+    /// # Errors
+    ///
+    /// From the cutover, [`SignerPolicyError`] for a protocol broker, for a
+    /// policy whose presence does not match the broker's class, and for a
+    /// policy that is not the broker's.
+    pub fn signer_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
+        self.payload.binding.ingress_broker.embedded_signer_policy()
+    }
 }
 
 impl MusubiProviderBundleVerificationBindingV1 {
@@ -708,6 +729,32 @@ impl MusubiProviderBundleVerificationAttestationV1 {
                 Ok(())
             }
         }
+    }
+    /// The completion signer's multisig policy, once it binds
+    /// `payload.binding.completion_authority.completion_signer`
+    /// (`specs/account_id_commitment.md` section 6.2), and `None` for a
+    /// single-key signer, whose one approval key a verifier then binds with
+    /// [`AccountId::bind_signer_key`].
+    ///
+    /// After the approval-set checks a verifier maps the error to "Musubi
+    /// approval policy does not bind the account" before it verifies any
+    /// signature.
+    ///
+    /// TODO(account-id cutover): checks the carried `signer_policy` field with
+    /// [`AccountId::bind_signer_policy`]. Until then the policy is the one
+    /// embedded in the completion-signer ID, so this never fails.
+    ///
+    /// # Errors
+    ///
+    /// From the cutover, [`SignerPolicyError`] for a protocol completion
+    /// signer, for a policy whose presence does not match the signer's class,
+    /// and for a policy that is not the signer's.
+    pub fn signer_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
+        self.payload
+            .binding
+            .completion_authority
+            .completion_signer
+            .embedded_signer_policy()
     }
 }
 

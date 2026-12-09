@@ -59,7 +59,7 @@ fn approve_canonical_multisig_contract_call(
     let multisig_id = tx
         .world
         .accounts_iter()
-        .find(|account| account.id().multisig_policy().is_some())
+        .find(|account| account.id().class() == AccountClass::Multisig)
         .map(|account| account.id().clone())
         .expect("registered multisig account");
     let (program, manifest) = KotodamaCompiler::new_with_options(CompilerOptions {

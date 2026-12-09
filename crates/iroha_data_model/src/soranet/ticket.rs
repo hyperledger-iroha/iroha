@@ -6,7 +6,7 @@
 //! verification) lives in the host runtime and the `iroha_zkp_halo2` crate.
 use super::Digest32;
 
-use crate::account::AccountId;
+use crate::account::{AccountId, SignerKeyError};
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use iroha_crypto::{PrivateKey, PublicKey, Signature, SignatureOf};
 use iroha_model_base::metadata::Metadata;
@@ -297,6 +297,26 @@ impl TicketEnvelopeV1 {
             .verify(issuer_public_key, &self.signature_payload())
             .map_err(TicketSignatureError::from)
     }
+    /// The issuer's key, once it is bound to `body.issuer_id`
+    /// (`specs/account_id_commitment.md` section 6.2).
+    ///
+    /// After the commitment check a verifier maps the error before it verifies
+    /// the signature: until the cutover a non-single-key class to
+    /// [`TicketSignatureError::MissingIssuerSignatory`], and from the cutover
+    /// both variants to `IssuerKeyMismatch`, which replaces it.
+    ///
+    /// TODO(account-id cutover): checks the carried `issuer_key` field with
+    /// [`AccountId::bind_signer_key`]. Until then the key is the one embedded in
+    /// the issuer ID, so only the class can fail.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol issuer, and
+    /// from the cutover [`SignerKeyError::KeyMismatch`] for a key that is not
+    /// the issuer's.
+    pub fn issuer_key(&self) -> Result<&PublicKey, SignerKeyError> {
+        self.body.issuer_id.embedded_signer_key()
+    }
     fn signature_payload(&self) -> TicketSignaturePayloadV1 {
         TicketSignaturePayloadV1 {
             body: self.body.clone(),
@@ -435,6 +455,43 @@ mod tests {
         let mut payload = signature.payload().to_vec();
         payload[..replacement_r.len()].copy_from_slice(replacement_r);
         Signature::from_bytes(&payload)
+    }
+    #[test]
+    fn issuer_key_is_the_single_key_of_the_issuer() {
+        let mut envelope = signed_sample_envelope();
+        assert_eq!(
+            envelope.issuer_key(),
+            Ok(sample_issuer_keypair().public_key())
+        );
+        assert_eq!(envelope.verify_signature(), Ok(()));
+
+        let second = KeyPair::try_from_seed(vec![0xA6; 32], Algorithm::Ed25519)
+            .expect("derive checked second issuer keypair");
+        let policy = crate::account::MultisigPolicy::new(
+            1,
+            vec![
+                crate::account::MultisigMember::new(
+                    sample_issuer_keypair().public_key().clone(),
+                    1,
+                )
+                .expect("member"),
+                crate::account::MultisigMember::new(second.public_key().clone(), 1)
+                    .expect("member"),
+            ],
+        )
+        .expect("policy");
+        envelope.body.issuer_id = AccountId::new_multisig(policy);
+        envelope.commitment = envelope.body.compute_commitment();
+        assert_eq!(
+            envelope.issuer_key(),
+            Err(SignerKeyError::NotSingleKey(
+                crate::account::AccountClass::Multisig
+            ))
+        );
+        assert_eq!(
+            envelope.verify_signature(),
+            Err(TicketSignatureError::MissingIssuerSignatory)
+        );
     }
     #[test]
     fn detects_expiration_boundaries() {

@@ -33,6 +33,7 @@ pub use prepared_decode::{AccountLiteralAdmissionError, ChargedAccount};
 mod i105_json;
 pub mod recovery;
 pub mod rekey;
+pub mod signer_binding;
 pub mod signing_key;
 pub mod witness;
 use crate::{
@@ -49,6 +50,7 @@ pub use controller::{AccountController, MultisigMember, MultisigPolicy, Multisig
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::{error::ParseError, name::Name};
 pub use protocol_domains::ProtocolDomain;
+pub use signer_binding::{SignerKeyError, SignerPolicyError};
 pub use witness::{
     AuthorityWitness, AuthorityWitnessMember, AuthorityWitnessPolicy, AuthorityWitnessPolicyRef,
     AuthorityWitnessRef, WitnessKeyError,

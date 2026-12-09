@@ -12,7 +12,10 @@ use super::{
 };
 use crate::{
     NetworkId,
-    account::{AccountClass, AccountController, AccountId, AuthorityWitnessRef, MultisigPolicy},
+    account::{
+        AccountClass, AccountController, AccountId, AuthorityWitnessRef, MultisigPolicy,
+        SignerKeyError,
+    },
     asset::AssetDefinitionId,
     block::consensus::NexusFeeReceipt,
     events::data::prelude::AssetBatchTransferOutcome,
@@ -2138,6 +2141,32 @@ impl SignedSealedTransactionCommitment {
     #[must_use]
     pub fn authority(&self) -> &AccountId {
         &self.payload.authority
+    }
+    /// The authority's key as algorithm-tagged bytes, once its structure is
+    /// checked and it is bound to [`Self::authority`]
+    /// (`specs/account_id_commitment.md` sections 5.6 and 6.2). Always
+    /// [`AuthorityWitnessRef::Single`]; no key is decoded.
+    ///
+    /// A verifier maps the error before anything else: a protocol class to
+    /// `ProtocolAuthority`, a multisig class to `UnsupportedMultisigAuthority`,
+    /// [`SignerKeyError::MalformedKey`] to `MalformedAuthorityWitness` and a
+    /// mismatch to `AuthorityWitnessMismatch`. It then admits the algorithm,
+    /// decodes the key with [`AuthorityWitnessRef::single_public_key`]
+    /// (`UnsupportedImplementation` or `MalformedAuthorityWitness`) and
+    /// verifies the signature under it.
+    ///
+    /// TODO(account-id cutover): checks the carried `authority_key` bytes with
+    /// [`AccountId::bind_signer_witness`]. Until then the view borrows the key
+    /// embedded in the authority, so only the class can fail.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol authority,
+    /// and from the cutover [`SignerKeyError::MalformedKey`] and
+    /// [`SignerKeyError::KeyMismatch`] for bytes that are not the authority's
+    /// key.
+    pub fn authority_key(&self) -> Result<AuthorityWitnessRef<'_>, SignerKeyError> {
+        self.payload.authority.embedded_signer_witness()
     }
     /// Commitment hash.
     #[inline]

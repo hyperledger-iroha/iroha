@@ -15633,6 +15633,21 @@ impl<'block, 'state> StateTransaction<'block, 'state> {
     pub fn world(&self) -> &WorldTransaction<'block, 'state> {
         &self.world
     }
+    /// The controller of `authority` as this transaction knows it, or `None`
+    /// when none is known (`specs/account_id_commitment.md` section 7.1).
+    ///
+    /// TODO(account-id cutover): when `authority` is the executing
+    /// transaction's authority, return the controller of its bound witness,
+    /// held in a transient field set where `current_tx_hash` is set; otherwise
+    /// read the record through [`WorldReadOnly::account_controller`]. Until
+    /// then the record lookup returns the controller the identifier embeds,
+    /// which is the bound witness's controller too.
+    pub fn authority_controller<'a>(
+        &'a self,
+        authority: &'a AccountId,
+    ) -> Option<&'a AccountController> {
+        self.world.account_controller(authority)
+    }
     #[cfg(any(test, feature = "iroha-core-tests"))]
     /// Returns a mutable handle to the world view; available only in test builds.
     #[inline]
@@ -17621,14 +17636,14 @@ mod stake_snapshot_tests {
             active_lane_validator_record(
                 LaneId::SINGLE,
                 &active_validator,
-                PeerId::from(active_validator.expect_single_signatory().clone()),
+                PeerId::from(active_kp.public_key().clone()),
                 1_000_u32,
             ),
         );
         let mut exited_record = lane_validator_record(
             LaneId::SINGLE,
             &exited_validator,
-            PeerId::from(exited_validator.expect_single_signatory().clone()),
+            PeerId::from(exited_kp.public_key().clone()),
             10_000_u32,
             PublicLaneValidatorStatus::Exited,
         );
@@ -17725,7 +17740,7 @@ mod stake_snapshot_tests {
             active_lane_validator_record(
                 LaneId::SINGLE,
                 &present_validator,
-                PeerId::from(present_validator.expect_single_signatory().clone()),
+                PeerId::from(present_kp.public_key().clone()),
                 1_000_u32,
             ),
         );
@@ -17734,7 +17749,7 @@ mod stake_snapshot_tests {
             active_lane_validator_record(
                 LaneId::SINGLE,
                 &missing_validator,
-                PeerId::from(missing_validator.expect_single_signatory().clone()),
+                PeerId::from(missing_kp.public_key().clone()),
                 2_000_u32,
             ),
         );
@@ -23617,6 +23632,18 @@ pub trait WorldReadOnly {
             .get(id)
             .map(|value| AccountEntry::new(id, value))
             .ok_or_else(|| FindError::Account(id.clone()))
+    }
+    /// The controller recorded for `id` (`specs/account_id_commitment.md`
+    /// section 7.1), or `None` when none is recorded.
+    ///
+    /// It does not check that the account exists; callers that need a
+    /// registered account keep their own check. Each caller maps `None` to its
+    /// own typed error.
+    ///
+    /// TODO(account-id cutover): read `world.account_controllers`. Until then
+    /// the identifier embeds its controller, which is returned for every ID.
+    fn account_controller<'a>(&'a self, id: &'a AccountId) -> Option<&'a AccountController> {
+        Some(id.controller())
     }
     /// Get `Account` and pass it to closure.
     ///

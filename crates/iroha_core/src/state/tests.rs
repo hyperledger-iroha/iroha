@@ -96,7 +96,7 @@ use iroha_primitives::{
 #[cfg(feature = "telemetry")]
 use iroha_telemetry::metrics::Metrics;
 use iroha_test_samples::{
-    ALICE_ID, ALICE_KEYPAIR, BOB_ID, SAMPLE_GENESIS_ACCOUNT_ID, gen_account_in,
+    ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, SAMPLE_GENESIS_ACCOUNT_ID, gen_account_in,
 };
 use ivm::{IVM, pointer_abi::PointerType};
 use ivm_abi::baseline::encoding;
@@ -4904,7 +4904,7 @@ state_test! { sync public_lane_staking_roundtrip_through_state_json
         PublicLaneValidatorRecord {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            peer_id: PeerId::from(ALICE_KEYPAIR.public_key().clone()),
             stake_account: validator.clone(),
             total_stake: iroha_primitives::numeric::Quantity::from(1_300_u32),
             self_stake: iroha_primitives::numeric::Quantity::from(400_u32),
@@ -4981,7 +4981,7 @@ state_test! { sync public_lane_staking_roundtrip_through_state_json
         &PublicLaneValidatorRecord {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            peer_id: PeerId::from(ALICE_KEYPAIR.public_key().clone()),
             stake_account: validator.clone(),
             total_stake: iroha_primitives::numeric::Quantity::from(1_300_u32),
             self_stake: iroha_primitives::numeric::Quantity::from(400_u32),
@@ -8994,7 +8994,7 @@ fn seed_public_lane_economic_state_with_key_and_record_lanes_for_lifecycle_test(
             PublicLaneValidatorRecord {
                 lane_id: record_lane_id,
                 validator: validator.clone(),
-                peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+                peer_id: PeerId::from(validator_keypair.public_key().clone()),
                 stake_account: validator.clone(),
                 total_stake: iroha_primitives::numeric::Quantity::from(1_000_u32),
                 self_stake: iroha_primitives::numeric::Quantity::zero(),
@@ -13905,7 +13905,7 @@ state_test! { sync lane_relay_validator_pool_uses_stake_when_no_manifest
         PublicLaneValidatorRecord {
             lane_id: LaneId::SINGLE,
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            peer_id: PeerId::from(validator_keypair.public_key().clone()),
             stake_account: validator.clone(),
             total_stake: iroha_primitives::numeric::Quantity::from(1_000_000_u32),
             self_stake: iroha_primitives::numeric::Quantity::from(1_000_000_u32),
@@ -24698,7 +24698,7 @@ state_test! { large_stack mailbox_and_receipt_restore_validates_consensus_execut
         .get(&validator_key)
         .cloned()
         .expect("receipt host validator record");
-    rebound_record.peer_id = PeerId::from(BOB_ID.expect_single_signatory().clone());
+    rebound_record.peer_id = PeerId::from(BOB_KEYPAIR.public_key().clone());
     rebound_host_world
         .public_lane_validators
         .insert(validator_key, rebound_record);
@@ -24773,7 +24773,7 @@ state_test! { large_stack mailbox_and_receipt_restore_validates_consensus_execut
         unreachable!("snapshot mailbox receipt has deterministic attribution")
     };
     host.validator_account_id = BOB_ID.clone();
-    host.peer_id = PeerId::from(BOB_ID.expect_single_signatory().clone()).to_string();
+    host.peer_id = PeerId::from(BOB_KEYPAIR.public_key().clone()).to_string();
     let tampered_host = norito::json::to_value(&snapshot_state_from_world(world_with_receipt(
         tampered_host_receipt,
     )))
@@ -31531,4 +31531,69 @@ fn governance_restore_uses_exact_retained_parameter_predecessor_without_touching
     cell.commit();
     world.rebuild_governance_read_indexes().unwrap();
     world.validate_retained_mandatory_sources().unwrap();
+}
+
+state_test! { sync account_controller_lookup_returns_the_embedded_controller_before_the_cutover
+    // TODO(account-id cutover): an unrecorded ID gives `None` and a recorded
+    // one its `world.account_controllers` entry.
+    let state = blank_test_state();
+    let header = BlockHeader::new(nonzero!(1_u64), None, None, 5, 0);
+    let mut block = state.block(header);
+    let transaction = block.transaction();
+    let policy = MultisigPolicy::new(
+        2,
+        vec![
+            MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+            MultisigMember::new(KeyPair::random().public_key().clone(), 1).unwrap(),
+        ],
+    )
+    .unwrap();
+    let multisig = AccountId::new_multisig(policy.clone());
+    // Neither account is registered: the lookup does not check existence.
+    assert!(transaction.world().account(&multisig).is_err());
+    for id in [&*ALICE_ID, &multisig] {
+        let controller = transaction
+            .world()
+            .account_controller(id)
+            .expect("the identifier embeds its controller");
+        assert!(id.is_bound_to(controller));
+        assert_eq!(transaction.authority_controller(id), Some(controller));
+    }
+    assert_eq!(
+        transaction.world().account_controller(&ALICE_ID),
+        Some(&AccountController::single(ALICE_KEYPAIR.public_key().clone()))
+    );
+    assert_eq!(
+        transaction.world().account_controller(&multisig),
+        Some(&AccountController::multisig(policy))
+    );
+}
+
+state_test! { sync manifest_validator_accounts_resolve_to_the_present_peer_their_key_binds
+    let state = blank_test_state();
+    let keypairs: Vec<_> = (0..2)
+        .map(|_| crate::state::checked_keypair_with_algorithm(Algorithm::BlsNormal))
+        .collect();
+    seed_consensus_keys_with_pops(&state, &keypairs[..1]);
+    let present = AccountId::new(keypairs[0].public_key().clone());
+    let absent = AccountId::new(keypairs[1].public_key().clone());
+    // A multisig account over the present key is not that key's account.
+    let multisig = AccountId::new_multisig(
+        MultisigPolicy::new(
+            1,
+            vec![MultisigMember::new(keypairs[0].public_key().clone(), 1).unwrap()],
+        )
+        .unwrap(),
+    );
+    let view = state.view();
+    let live = bounded_authority::live_manifest_validator_account_peers(
+        view.world(),
+        LaneId::SINGLE,
+        &[present.clone(), absent, multisig],
+        1,
+    );
+    assert_eq!(
+        live,
+        vec![(present, PeerId::new(keypairs[0].public_key().clone()))]
+    );
 }

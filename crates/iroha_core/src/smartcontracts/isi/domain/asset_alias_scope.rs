@@ -1210,8 +1210,9 @@ pub(crate) fn precheck_register_account(
                 .into(),
             ));
     }
-    ensure_controller_policy(
-        account.controller(),
+    ensure_account_controller_policy(
+        &state_transaction.world,
+        account.id(),
         state_transaction
             .crypto_admission_policy()
             .map_err(|message| {
@@ -3192,6 +3193,32 @@ pub(crate) fn ensure_controller_policy(
         ));
     }
     Ok(())
+}
+/// Check the controller of `account` against the canonical chain policy, as
+/// [`ensure_controller_policy`] does. A single-key ID names its algorithm; any other
+/// ID's controller is read from the record.
+pub(crate) fn ensure_account_controller_policy(
+    world: &impl crate::state::WorldReadOnly,
+    account: &AccountId,
+    policy: &CryptoAdmissionPolicyV1,
+) -> Result<(), InstructionExecutionError> {
+    if let Ok(algorithm) = account.single_key_algorithm() {
+        if let Some(disallowed) = algorithm_if_disallowed(algorithm, policy.allowed_algorithms()) {
+            return Err(InstructionExecutionError::InvariantViolation(
+                format!("account controller uses signing algorithm {disallowed} which is not permitted by the committed crypto admission policy").into(),
+            ));
+        }
+        return Ok(());
+    }
+    // TODO(account-id cutover): each caller's refusal from `specs/account_id_commitment.md`
+    // section 7.3 decides a multisig or protocol account without this lookup
+    // (`Register<Account>` checks the controller it carries), and an unassigned curve is
+    // refused with `UnassignedCurve`. Until then a multisig ID, or a single-key ID whose key
+    // was wiped, is checked through its controller, which keeps the malformed-key error.
+    let controller = world.account_controller(account).ok_or_else(|| {
+        InstructionExecutionError::InvariantViolation("account controller is not recorded".into())
+    })?;
+    ensure_controller_policy(controller, policy)
 }
 fn first_disallowed_algorithm(
     controller: &AccountController,

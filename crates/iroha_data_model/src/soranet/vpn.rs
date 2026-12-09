@@ -8,7 +8,11 @@
 use super::RelayId;
 
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
-use crate::{NetworkId, account::AccountId, asset::AssetDefinitionId};
+use crate::{
+    NetworkId,
+    account::{AccountId, SignerKeyError},
+    asset::AssetDefinitionId,
+};
 use blake3;
 use core::fmt;
 
@@ -1407,6 +1411,27 @@ impl VpnSignedQuoteV1 {
         signature
             .verify(public_key, &vpn_quote_signing_bytes(&self.body))
             .map_err(VpnQuoteSignatureError::Signature)
+    }
+    /// The operator's key, once it is bound to `body.operator_account_id`
+    /// (`specs/account_id_commitment.md` section 6.2).
+    ///
+    /// The section 6.2 order puts the curve check between class and binding,
+    /// so a verifier maps a non-single-key class to `MultisignatureOperator`,
+    /// checks `body.operator_account_id.curve_id() == Some(0x01)`
+    /// (`NonEd25519Operator`), and only then calls this, mapping a mismatch to
+    /// `OperatorKeyMismatch` before it verifies the signature.
+    ///
+    /// TODO(account-id cutover): checks the carried `operator_key` field with
+    /// [`AccountId::bind_signer_key`]. Until then the key is the one embedded in
+    /// the operator ID, so only the class can fail.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol operator,
+    /// and from the cutover [`SignerKeyError::KeyMismatch`] for a key that is
+    /// not the operator's.
+    pub fn operator_key(&self) -> Result<&PublicKey, SignerKeyError> {
+        self.body.operator_account_id.embedded_signer_key()
     }
 }
 fn vpn_quote_signing_bytes(body: &VpnQuoteBodyV1) -> Vec<u8> {
@@ -4046,6 +4071,49 @@ mod tests {
         assert!(matches!(
             quote.verify(),
             Err(VpnQuoteSignatureError::NonEd25519Operator)
+        ));
+    }
+    #[test]
+    fn operator_quote_operator_key_is_the_single_key_of_the_operator() {
+        let operator = checked_random_ed25519_keypair();
+        let body = sample_quote_body(
+            test_network_id(0x53),
+            [0x75; 32],
+            VpnAddressSlotV1::new(21).expect("fixture slot"),
+            AccountId::new(checked_random_public_key()),
+            AccountId::new(operator.public_key().clone()),
+            checked_random_public_key(),
+        );
+        let quote = VpnSignedQuoteV1::try_sign(body, operator.private_key())
+            .expect("Ed25519 operator signs canonical quote");
+        assert_eq!(quote.operator_key(), Ok(operator.public_key()));
+        assert_eq!(quote.body.operator_account_id.curve_id(), Some(0x01));
+        quote
+            .verify()
+            .expect("the quote verifies under the same key");
+
+        let second = checked_random_ed25519_keypair();
+        let policy = crate::account::MultisigPolicy::new(
+            1,
+            vec![
+                crate::account::MultisigMember::new(operator.public_key().clone(), 1)
+                    .expect("member"),
+                crate::account::MultisigMember::new(second.public_key().clone(), 1)
+                    .expect("member"),
+            ],
+        )
+        .expect("policy");
+        let mut multisig = quote;
+        multisig.body.operator_account_id = AccountId::new_multisig(policy);
+        assert_eq!(
+            multisig.operator_key(),
+            Err(SignerKeyError::NotSingleKey(
+                crate::account::AccountClass::Multisig
+            ))
+        );
+        assert!(matches!(
+            multisig.verify(),
+            Err(VpnQuoteSignatureError::MultisignatureOperator)
         ));
     }
     #[test]

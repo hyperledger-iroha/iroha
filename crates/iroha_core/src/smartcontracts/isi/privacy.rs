@@ -5829,8 +5829,9 @@ impl PreparedPrivacySubmissionV1 {
                         "verified ZK-AMS provisioning target account already exists",
                     ));
                 }
-                super::domain::isi::ensure_controller_policy(
-                    effect.account_id.controller(),
+                super::domain::isi::ensure_account_controller_policy(
+                    &state_transaction.world,
+                    &effect.account_id,
                     state_transaction.crypto_admission_policy().map_err(|message| iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(message.into()))?,
                 )?;
                 let item_provenance = PrivacyStateItemRecordV1::zk_ams_verified_proof(
