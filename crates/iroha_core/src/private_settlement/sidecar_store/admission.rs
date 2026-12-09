@@ -137,11 +137,16 @@ pub fn admit_private_settlement_provisional_upload_v1<'store>(
 ///
 /// A block that commits after this view and before the signature is not
 /// seen: committed state is read without being ordered against block
-/// commit. Such a share is unusable, since registration and finalization
-/// refuse a bundle with a committed receipt or abort, and its record stays
-/// charged to its own sponsor until a committed receipt that binds its exact
-/// material releases the charge or the record is pruned after its signed
-/// retention height. An abort alone does not release it.
+/// commit. A share signed after a block that finalizes or aborts the bundle
+/// is unusable, since registration and finalization refuse a bundle with a
+/// committed receipt or abort, and its record stays charged to its own
+/// sponsor until a committed receipt that binds its exact material releases
+/// the charge or the record is pruned after its signed retention height. An
+/// abort alone does not release it. After a block that moves the head the
+/// leg extends, Prepare refuses the leg. After a block that brings into
+/// force a mask excluding the class of the upload's audit policy, the share
+/// stays usable: registration, Prepare and finalization do not read the
+/// mask.
 ///
 /// # Errors
 ///

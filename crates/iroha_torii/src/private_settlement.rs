@@ -1594,7 +1594,9 @@ fn map_store_error(error: PrivateSettlementSidecarStoreErrorV1) -> Response {
         // Committed state, as this validator currently sees it, does not
         // entitle this exact leg to custody. A committed receipt or abort for
         // the bundle keeps the same bytes refused for good; a view still
-        // behind the head the leg extends can change. Not retried by the SDK.
+        // behind the head the leg extends can change, and so can a network
+        // mask in force that excludes the class of the leg's audit policy.
+        // Not retried by the SDK.
         PrivateSettlementSidecarStoreErrorV1::NotAdmissible => error_response(
             StatusCode::FORBIDDEN,
             "private_settlement_upload_not_admissible",
@@ -2359,8 +2361,10 @@ pub async fn handler_availability_share(
                 // upload holds its reservation until the write takes it over
                 // or a refusal drops it. Right before the write, a fresh
                 // committed view repeats the entitlement, so a receipt or
-                // abort committed since admission refuses the write and the
-                // share with 403.
+                // abort of the bundle, a move of the pool head the leg
+                // extends, or a network mask that excludes the class of the
+                // leg's audit policy, committed since admission, refuses the
+                // write and the share with 403.
                 signer
                     .persist_and_sign(upload, |material| {
                         let view = worker_app.state.view();
