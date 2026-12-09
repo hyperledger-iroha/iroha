@@ -994,7 +994,10 @@ impl Bench {
             .header()
             .creation_time();
         let block_time = parent_time + Duration::from_millis(CADENCE_MS);
-        let txs = self.sign_block(workload, n, block_time - Duration::from_millis(1));
+        let signed_at = block_time
+            .checked_sub(Duration::from_millis(1))
+            .expect("block time is its parent's plus the block cadence");
+        let txs = self.sign_block(workload, n, signed_at);
         let admitted_inputs = txs.clone();
         let network_id = self.chain.network_id();
         let (max_clock_drift, limits, parent) = {

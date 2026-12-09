@@ -152,7 +152,9 @@ mod tests {
             schedule: SCHEDULE,
             peers: 4,
             payments: 17,
-            start: Instant::now() - Duration::from_millis(500),
+            start: Instant::now()
+                .checked_sub(Duration::from_millis(500))
+                .unwrap(),
             deadline: Instant::now() + Duration::from_secs(10),
         };
         let (sent, acked, partial) = dispatch.run(&runtime, |peer, range| {
