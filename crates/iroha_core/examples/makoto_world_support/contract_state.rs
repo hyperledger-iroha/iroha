@@ -17,10 +17,16 @@ const DS: DataSpaceId = DataSpaceId::UNIVERSAL;
 pub(super) fn pointer() -> bool {
     env::args().nth(2).as_deref() == Some("--contract-pointer-state")
 }
+fn missing_grant() -> bool {
+    env::args().nth(2).as_deref() == Some("--contract-no-grant")
+}
 pub(super) fn selected() -> bool {
-    pointer() || env::args().nth(2).as_deref() == Some("--contract-state")
+    missing_grant() || pointer() || env::args().nth(2).as_deref() == Some("--contract-state")
 }
 pub(super) fn permission(cfg: &mut TestChainConfig, account: &AccountId) {
+    if missing_grant() {
+        return;
+    }
     let alias = ResolvedAccountAliasV1::new("state_probe@universal".parse().unwrap(), DS);
     cfg.genesis_instructions.push(
         Grant::account_permission(
@@ -212,11 +218,18 @@ pub(super) fn cases(
         keys,
         id,
         &[deploy],
-        &[1],
+        &[if missing_grant() { 181 } else { 1 }],
         output,
         Round::Fresh,
         100_000,
     )?;
+    if missing_grant() {
+        let view = chain.state().world_view();
+        assert!(view.contract_instances().get(&address).is_none());
+        assert!(view.contract_subject_bindings().get(&address).is_none());
+        assert!(view.accounts().get(&address.subject_id()).is_none());
+        return Ok(());
+    }
     {
         let view = chain.state().world_view();
         let subject = address.subject_id();

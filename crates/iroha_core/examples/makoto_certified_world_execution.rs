@@ -1459,6 +1459,19 @@ fn capture_executables<'a>(
                     iroha_data_model::ValidationFail::IvmFault(fault),
                 ),
             )) if contract_state::unfunded(fault)? => 180,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
+                            reason,
+                        ),
+                    ),
+                ),
+            )) if &**reason
+                == "authority is not permitted to manage contract alias `state_probe::universal`" =>
+            {
+                181
+            }
             other => {
                 return Err(
                     format!("unexpected certified result at {height}/{index}: {other:?}").into(),
