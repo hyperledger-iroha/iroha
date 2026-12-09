@@ -269,6 +269,14 @@ fn f04_progress_keeps_eight_heights_for_slow_rotations() {
 scenario_test!(f05_equivocating_leader, "F5", scenarios::f05);
 scenario_test!(f06_vote_withholders, "F6", scenarios::f06);
 scenario_test!(f07_adversarial_tc_composition, "F7", scenarios::f07);
+
+/// F7 at seed 6 recovers after the heal when observed for the scenario's full duration. A
+/// shortened observation of this seed reported "committed 0 heights after heal"; this pins
+/// the full-length run (Makoto round-driver traces).
+#[test]
+fn f07_seed6_full_length_progresses_after_heal() {
+    run(scenarios::f07(6)).unwrap_or_else(|report| panic!("{report}"));
+}
 scenario_test!(f08_split_brain, "F8", scenarios::f08);
 scenario_test!(f09_loss_dup_reorder, "F9", scenarios::f09);
 
