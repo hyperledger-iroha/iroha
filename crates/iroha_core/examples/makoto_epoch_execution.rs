@@ -611,16 +611,44 @@ fn check_shares(capture: &Path, signed: &Path) -> Result<()> {
                 &fs::read(at.join("beacon-session.bare"))?,
                 norito::core::WireLayout::Compact,
             )?;
-        let session = validate_global_threshold_beacon_session_v1(
-            &record.session,
-            &GlobalThresholdBeaconSessionBindingV1 {
-                network_id: pulse.network_id,
-                session_id: pulse.session_id,
-                roster_hash: pulse.roster_hash,
-                transcript_hash: pulse.transcript_hash,
-            },
-            &budget,
+        let binding = GlobalThresholdBeaconSessionBindingV1 {
+            network_id: pulse.network_id,
+            session_id: pulse.session_id,
+            roster_hash: pulse.roster_hash,
+            transcript_hash: pulse.transcript_hash,
+        };
+        let session =
+            validate_global_threshold_beacon_session_v1(&record.session, &binding, &budget)?;
+        let mut voters: Vec<iroha_data_model::sumeragi::epoch::ValidatorCommitteeMemberV1> =
+            norito::decode_from_bytes(&fs::read(at.join("voters.nrt"))?)?;
+        let roster =
+            |members: &[iroha_data_model::sumeragi::epoch::ValidatorCommitteeMemberV1]| {
+                iroha_core::beacon::global_threshold_beacon_roster_hash_iter_v1(
+                    members.iter().map(|member| &member.validator),
+                )
+            };
+        assert_eq!(roster(&voters), binding.roster_hash);
+        voters.swap(0, 1);
+        let reordered = GlobalThresholdBeaconSessionBindingV1 {
+            roster_hash: roster(&voters),
+            ..binding
+        };
+        assert!(
+            validate_global_threshold_beacon_session_v1(&record.session, &reordered, &budget)
+                .is_err()
+        );
+
+        // The signing context excludes the proposal view but binds the original
+        // parent result. The same valid share cannot serve another such parent.
+        let mut fork = pulse.context;
+        fork.parent_result[0] ^= 1;
+        let mut other = Aggregator::new(
+            session.clone(),
+            pulse.height,
+            pulse.finalized_chain_anchor,
+            fork,
         )?;
+        assert!(other.accept_partial(read(height, 3)?).is_err());
         let private = zeroize::Zeroizing::new(fs::read(capture.join("fixture-shares/seat-0"))?);
         let components = || {
             zeroize::Zeroizing::new(std::array::from_fn(|i| {
@@ -649,6 +677,30 @@ fn check_shares(capture: &Path, signed: &Path) -> Result<()> {
             pulse.finalized_chain_anchor,
             pulse.context,
         )?;
+        // Same affine negative vectors as the checked host. The smaller roots
+        // at G1 x=4 and G2 x=1+i are on the curve outside the prime subgroup.
+        let third: Share = norito::decode_from_bytes(&fs::read(at.join("partial-3.nrt"))?)?;
+        let mut outside_g1 = [0; 48];
+        outside_g1[0] = 0x80;
+        outside_g1[47] = 4;
+        let mut outside_g2 = [0; 96];
+        outside_g2[0] = 0x80;
+        outside_g2[47] = 1;
+        outside_g2[95] = 1;
+        let mut infinity_g1 = [0; 48];
+        infinity_g1[0] = 0xc0;
+        let mut infinity_g2 = [0; 96];
+        infinity_g2[0] = 0xc0;
+        for y in [infinity_g1, outside_g1, [0xff; 48]] {
+            let mut invalid = third;
+            invalid.proof.y = y;
+            assert!(empty.clone().accept_partial(invalid).is_err());
+        }
+        for x in [infinity_g2, outside_g2, [0xff; 96]] {
+            let mut invalid = third;
+            invalid.proof.x = x;
+            assert!(empty.clone().accept_partial(invalid).is_err());
+        }
         for index in 1..=4 {
             let part = read(height, index)?;
             assert_eq!(part.signer_index, index);
@@ -673,7 +725,7 @@ fn check_shares(capture: &Path, signed: &Path) -> Result<()> {
             }
         }
         println!(
-            "H{height}: all four Makoto shares and six independent pairs matched Rust. Wrong opening, index, response and other pulse refused."
+            "H{height}: all four Makoto shares and six independent pairs matched Rust. Wrong opening, index, response, invalid points, reordered roster, different parent and other pulse refused."
         );
     }
     Ok(())
