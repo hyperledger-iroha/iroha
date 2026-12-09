@@ -64,7 +64,9 @@ fn shape_of(schema: &MetaMap, metadata: &Metadata) -> String {
         Metadata::Float(FloatMode::Binary64) => "binary64".to_owned(),
         Metadata::String => "string".to_owned(),
         Metadata::Bool => "bool".to_owned(),
-        Metadata::FixedPoint(fixed) => format!("fixed({};{})", id(&fixed.base), fixed.decimal_places),
+        Metadata::FixedPoint(fixed) => {
+            format!("fixed({};{})", id(&fixed.base), fixed.decimal_places)
+        }
         Metadata::Array(array) => format!("array[{};{}]", id(&array.ty), array.len),
         Metadata::Vec(vector) => format!("vec<{}>", id(&vector.ty)),
         Metadata::Map(map) => format!("map<{},{}>", id(&map.key), id(&map.value)),
@@ -167,7 +169,8 @@ fn schema(out: &Path) {
     makoto_typed_payload_instructions!(add);
     {
         use iroha_data_model::transaction::{
-            Executable, FeePaymentIntent, TransactionPayload, signed_attachments::SignedAttachmentsV1,
+            Executable, FeePaymentIntent, TransactionPayload,
+            signed_attachments::SignedAttachmentsV1,
         };
         inventory.add_root::<TransactionPayload>("payload");
         inventory.add_root::<Executable>("executable");
@@ -248,7 +251,11 @@ fn template(out: &Path) {
     fs::write(out.join("template.wire"), &wire).unwrap();
     let network_bytes = norito::codec::encode_adaptive(&network());
     fs::write(out.join("network.bare"), network_bytes).unwrap();
-    println!("template payload {} bytes, wire {} bytes", bytes.len(), wire.len());
+    println!(
+        "template payload {} bytes, wire {} bytes",
+        bytes.len(),
+        wire.len()
+    );
 }
 
 fn compact_len(out: &mut Vec<u8>, mut value: usize) {
@@ -274,7 +281,9 @@ fn field(out: &mut Vec<u8>, bytes: &[u8]) {
 /// signature check refused, 3 the decoder panicked.
 fn decide_one(payload: &[u8]) -> (u8, String, Vec<u8>) {
     use iroha_crypto::{Hash, HashOf, SignatureOf};
-    use iroha_data_model::transaction::{SignedTransaction, TransactionPayload, TransactionSignature};
+    use iroha_data_model::transaction::{
+        SignedTransaction, TransactionPayload, TransactionSignature,
+    };
     use iroha_version::codec::DecodeVersioned as _;
     let key = signer();
     let hash = HashOf::<TransactionPayload>::from_untyped_unchecked(Hash::new(payload));
