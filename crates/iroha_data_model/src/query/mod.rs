@@ -3429,11 +3429,14 @@ impl SignedQuery {
     /// or the signature does not authenticate the complete payload.
     pub fn verify_signature(&self) -> Result<(), SignedQueryValidationError> {
         let QuerySignature(signature) = &self.signature;
+        // TODO(account-id cutover): verify the carried `authority_key`, read
+        // through `Self::authority_key`, in the section 5.5 order (class,
+        // variant, structure, binding, decoding, signature).
         let signatory = self
             .payload
             .authority
-            .try_signatory()
-            .ok_or(SignedQueryValidationError::AuthorityNotSingleKey)?;
+            .embedded_signer_key()
+            .map_err(|_| SignedQueryValidationError::AuthorityNotSingleKey)?;
         verify_query_signature_for_signer(signature, signatory, &self.payload)
     }
 }
@@ -3771,6 +3774,16 @@ mod candidate {
             signed_query
                 .verify_signature()
                 .expect("the query verifies under the same key");
+            // Another key signs a query naming the authority.
+            let other_signer = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
+                FindExecutorDataModel,
+            ))
+            .with_test_authority(ALICE_ID.clone())
+            .sign(&BOB_KEYPAIR);
+            assert_eq!(
+                other_signer.verify_signature(),
+                Err(SignedQueryValidationError::InvalidSignature)
+            );
 
             let mut payload = signed_query.payload;
             payload.authority = multisig_authority();

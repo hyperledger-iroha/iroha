@@ -2187,17 +2187,16 @@ impl SignedSealedTransactionCommitment {
     /// Returns an error if the authority is multisig or signature verification fails.
     #[inline]
     pub fn verify_signature(&self) -> Result<(), TransactionSignatureError> {
-        match self.payload.authority.controller() {
-            AccountController::Single(signatory) => verify_typed_signature_for_signer(
-                &self.signature,
-                signatory,
-                &HashOf::new(&self.payload),
-            )
-            .map_err(TransactionSignatureError::from),
-            AccountController::Multisig(_) => {
-                Err(TransactionSignatureError::UnsupportedMultisigAuthority)
-            }
-        }
+        // TODO(account-id cutover): verify the carried `authority_key`, read
+        // through `Self::authority_key`, in the section 5.6 order (class,
+        // variant, structure, binding, admission, decoding, signature).
+        let signatory = self
+            .payload
+            .authority
+            .embedded_signer_key()
+            .map_err(|_| TransactionSignatureError::UnsupportedMultisigAuthority)?;
+        verify_typed_signature_for_signer(&self.signature, signatory, &HashOf::new(&self.payload))
+            .map_err(TransactionSignatureError::from)
     }
 }
 impl core::fmt::Display for SignedSealedTransactionCommitment {

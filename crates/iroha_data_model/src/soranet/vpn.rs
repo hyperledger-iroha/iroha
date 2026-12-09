@@ -10,7 +10,7 @@ use super::RelayId;
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{
     NetworkId,
-    account::{AccountId, SignerKeyError},
+    account::{AccountClass, AccountId, SignerKeyError, curve::CurveId},
     asset::AssetDefinitionId,
 };
 use blake3;
@@ -1379,7 +1379,13 @@ impl VpnSignedQuoteV1 {
             ));
         }
         let public_key = PublicKey::from(private_key.clone());
-        if body.operator_account_id.try_signatory() != Some(&public_key) {
+        // TODO(account-id cutover): the quote also carries the bound key as
+        // `operator_key` (`specs/account_id_commitment.md` section 6.2).
+        if body
+            .operator_account_id
+            .bind_signer_key(&public_key)
+            .is_err()
+        {
             return Err(iroha_crypto::Error::Other(
                 "VPN quote operator account does not match signing private key".to_owned(),
             ));
@@ -1393,14 +1399,19 @@ impl VpnSignedQuoteV1 {
     /// Returns [`VpnQuoteSignatureError`] for multisignature or non-Ed25519
     /// operators, malformed signatures, or a failed signature check.
     pub fn verify(&self) -> Result<(), VpnQuoteSignatureError> {
-        let public_key = self
-            .body
-            .operator_account_id
-            .try_signatory()
-            .ok_or(VpnQuoteSignatureError::MultisignatureOperator)?;
-        if public_key.try_algorithm() != Ok(Algorithm::Ed25519) {
+        // Section 6.2 order: class, the clear curve byte, then the bound key.
+        let operator = &self.body.operator_account_id;
+        if operator.class() != AccountClass::SingleKey {
+            return Err(VpnQuoteSignatureError::MultisignatureOperator);
+        }
+        if operator.curve_id() != Some(CurveId::ED25519.as_u8()) {
             return Err(VpnQuoteSignatureError::NonEd25519Operator);
         }
+        // TODO(account-id cutover): a key mismatch maps to `OperatorKeyMismatch`;
+        // until then only the class can fail, and it was checked above.
+        let public_key = self
+            .operator_key()
+            .map_err(|_| VpnQuoteSignatureError::MultisignatureOperator)?;
         let signature = match iroha_crypto::ed25519_parse_signature(self.signature.payload()) {
             Ok(signature) => signature,
             Err(iroha_crypto::Error::Parse(error)) => {
@@ -4103,6 +4114,17 @@ mod tests {
             ],
         )
         .expect("policy");
+        let refused = |error: iroha_crypto::Error| {
+            matches!(
+                error,
+                iroha_crypto::Error::Other(ref message)
+                    if message == "VPN quote operator account does not match signing private key"
+            )
+        };
+        assert!(refused(
+            VpnSignedQuoteV1::try_sign(quote.body.clone(), second.private_key())
+                .expect_err("a non-operator key must not issue the quote")
+        ));
         let mut multisig = quote;
         multisig.body.operator_account_id = AccountId::new_multisig(policy);
         assert_eq!(
@@ -4114,6 +4136,11 @@ mod tests {
         assert!(matches!(
             multisig.verify(),
             Err(VpnQuoteSignatureError::MultisignatureOperator)
+        ));
+        // A multisig operator has no single signing key, even for a member's key.
+        assert!(refused(
+            VpnSignedQuoteV1::try_sign(multisig.body, operator.private_key())
+                .expect_err("a multisig operator must not issue the quote")
         ));
     }
     #[test]

@@ -457,18 +457,26 @@ impl MusubiSeedIngressReceiptV1 {
             MUSUBI_SEED_INGRESS_RECEIPT_SIGNATURE_DOMAIN_V1,
             &self.payload,
         )?;
-        match self.payload.binding.ingress_broker.controller() {
-            AccountController::Single(public_key) => {
+        // TODO(account-id cutover): the policy is the record's carried
+        // `signer_policy`, and a binding failure is reachable.
+        let signer_policy = self
+            .signer_policy()
+            .map_err(|_| ParseError::new("Musubi approval policy does not bind the account"))?;
+        match signer_policy {
+            None => {
                 let [approval] = self.approvals.as_slice() else {
                     return Err(ParseError::new(
                         "Musubi single-key ingress broker requires exactly one approval",
                     ));
                 };
-                if &approval.public_key != public_key {
-                    return Err(ParseError::new(
-                        "Musubi seed-ingress receipt approval is not a broker key",
-                    ));
-                }
+                let public_key = self
+                    .payload
+                    .binding
+                    .ingress_broker
+                    .bind_signer_key(&approval.public_key)
+                    .map_err(|_| {
+                        ParseError::new("Musubi seed-ingress receipt approval is not a broker key")
+                    })?;
                 iroha_crypto::verify_signature_borrowed(
                     &approval.signature,
                     public_key,
@@ -476,7 +484,7 @@ impl MusubiSeedIngressReceiptV1 {
                 )
                 .map_err(|_| ParseError::new("Musubi seed-ingress receipt signature failed"))
             }
-            AccountController::Multisig(policy) => {
+            Some(policy) => {
                 let mut approved_weight = 0_u32;
                 for approval in &self.approvals {
                     let Some(member) = policy
@@ -672,24 +680,29 @@ impl MusubiProviderBundleVerificationAttestationV1 {
             MUSUBI_PROVIDER_BUNDLE_ATTESTATION_SIGNATURE_DOMAIN_V1,
             &self.payload,
         )?;
-        match self
-            .payload
-            .binding
-            .completion_authority
-            .completion_signer
-            .controller()
-        {
-            AccountController::Single(public_key) => {
+        // TODO(account-id cutover): the policy is the record's carried
+        // `signer_policy`, and a binding failure is reachable.
+        let signer_policy = self
+            .signer_policy()
+            .map_err(|_| ParseError::new("Musubi approval policy does not bind the account"))?;
+        match signer_policy {
+            None => {
                 let [approval] = self.approvals.as_slice() else {
                     return Err(ParseError::new(
                         "Musubi single-key completion signer requires exactly one approval",
                     ));
                 };
-                if &approval.public_key != public_key {
-                    return Err(ParseError::new(
-                        "Musubi provider bundle approval is not a completion-signer key",
-                    ));
-                }
+                let public_key = self
+                    .payload
+                    .binding
+                    .completion_authority
+                    .completion_signer
+                    .bind_signer_key(&approval.public_key)
+                    .map_err(|_| {
+                        ParseError::new(
+                            "Musubi provider bundle approval is not a completion-signer key",
+                        )
+                    })?;
                 iroha_crypto::verify_signature_borrowed(
                     &approval.signature,
                     public_key,
@@ -697,7 +710,7 @@ impl MusubiProviderBundleVerificationAttestationV1 {
                 )
                 .map_err(|_| ParseError::new("Musubi provider bundle signature failed"))
             }
-            AccountController::Multisig(policy) => {
+            Some(policy) => {
                 let mut approved_weight = 0_u32;
                 for approval in &self.approvals {
                     let Some(member) = policy

@@ -216,6 +216,34 @@ fn distinct_account_ids_cannot_hide_shared_operator_and_observer_keys() {
 }
 
 #[test]
+fn controller_keys_are_every_single_and_member_key_of_the_controllers() {
+    let key = |seed: u8| {
+        KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone()
+    };
+    let single = account(1);
+    let multisig = AccountId::new_multisig(
+        MultisigPolicy::new(
+            1,
+            vec![
+                MultisigMember::new(key(1), 1).unwrap(),
+                MultisigMember::new(key(3), 1).unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    let mut policy = policy();
+    policy.operators = BTreeSet::from([single, multisig]);
+    let (one, three) = (key(1), key(3));
+    assert_eq!(
+        controller_keys(policy.operator_controllers()),
+        BTreeSet::from([&one, &three])
+    );
+    assert!(controller_keys(core::iter::empty()).is_empty());
+}
+
+#[test]
 fn operator_and_observer_controllers_pair_each_account_with_its_controller() {
     let mut policy = policy();
     let multisig_policy = MultisigPolicy::new(

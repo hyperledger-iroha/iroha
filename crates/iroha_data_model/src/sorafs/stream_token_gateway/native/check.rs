@@ -235,11 +235,15 @@ impl StreamTokenGatewayCheckV1 {
         use StreamTokenGatewayCheckSubjectV1 as Subject;
 
         self.floor.validate()?;
-        let operators = std::collections::BTreeSet::from([self.expected_operator.clone()]);
-        let observers = std::collections::BTreeSet::from([self.expected_observer.clone()]);
+        // TODO(account-id cutover): the controllers are the current policy's
+        // carried ones (`StreamTokenGatewayPolicyV1::operator_controllers` and
+        // `observer_controllers`); an ID no longer embeds its controller.
+        let operator = [(&self.expected_operator, self.expected_operator.controller())];
+        let observer = [(&self.expected_observer, self.expected_observer.controller())];
         if self.challenge == [0; 32]
             || self.expected_operator == self.expected_observer
-            || !super::controller_keys(&operators).is_disjoint(&super::controller_keys(&observers))
+            || !super::controller_keys(operator.into_iter())
+                .is_disjoint(&super::controller_keys(observer.into_iter()))
         {
             return Err(Error::BindingMismatch);
         }
