@@ -13241,6 +13241,10 @@ mod decode_tests {
         );
     }
     include!("private_settlement_snapshot_predecessor_tests.rs");
+    mod private_settlement_base_replay_tests {
+        use super::*;
+        include!("private_settlement_snapshot_base_replay_tests.rs");
+    }
 
     #[test]
     fn private_settlement_snapshot_roundtrip_validates_governed_pool_projection() {

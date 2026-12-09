@@ -1,0 +1,172 @@
+// A populated private-settlement governance snapshot frozen at the series base restores,
+// re-encodes byte for byte, and reproduces its governance digests and World state root.
+//
+// `tests/fixtures/private_settlement_rotated_pool_world.json` is the canonical World
+// snapshot JSON of a default World holding one governed pool after one rotation (current
+// revision 2 with prior revision 1), its pool and root rows, and the World state
+// accumulator captured from that World. It was captured at base commit 89748a4b0c by the
+// temporary printer patch `core-printer.patch`, sha256 00b99455259d4da3f7d453ecaf16bc9b3c2979ebddf1a33fa4fee49522f4a594, which was never
+// committed. The printer ran twice at the base with byte-identical output. No input used
+// live entropy: auditor signing keys came from fixed Ed25519 seeds, auditor encryption keys
+// from fixed public bytes, and every height, salt, identifier and commitment was fixed. The
+// constants below are the base values, never values rebuilt at this revision: the audit
+// policy digests were computed by base code over the base policy layout.
+//
+// Recapture rule: do not regenerate this snapshot at a later revision. Recapture it with
+// the saved printer at a new series base only if the zero-drift layout control shows a
+// World layout change at that base.
+
+const BASE_WORLD: &str =
+    include_str!("../../tests/fixtures/private_settlement_rotated_pool_world.json");
+const BASE_POOL_KEY: &str = "4e525430000011e2759b6a67ce2d302bfa33fcb3bb0d0054000000000000005548b0a0f14b4b4702310908290000000000000005042900000020290862985304ae5405874a56ad9f595928c7fe6322e2f5e78621434c536b7a7f21205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
+const BASE_GOVERNANCE_ROW: &str = "4e52543000004ed0528dd8830465dd26a968d67d2a31004a01000000000000cc1cd765c279ee86020101310908290000000000000005042900000020290862985304ae5405874a56ad9f595928c7fe6322e2f5e78621434c536b7a7f21205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a20128721545920052814ebad04402702900490a67092298e853cb5e88692bced35209d06c9a491f1a8fe2b9000acc43dd6f91a9aae7bb06e07e1a2d11740c49a2da30802000000000000001408020000000000000008f4010000000000000100201876733d3268561ecdde293f74add84888b59eac4165561cc9073b022ac8f5157201000000000000006920192ee3eee3256c80820a4145b130132473ba831c14fd1e04a09045998c8cdba90801000000000000001d0801000000000000000805000000000000000a0108f40100000000000020cf344d868e32f0b9b053938a706a4dc5005230f88f5b7c9c4b1a8d2f03479825";
+const BASE_POOL_ROW: &str = "4e525430000003bde7af1004efd7b809366cece7b60100f7000000000000002feb9b0ced8d0047020101310908290000000000000005042900000020290862985304ae5405874a56ad9f595928c7fe6322e2f5e78621434c536b7a7f21205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a201876733d3268561ecdde293f74add84888b59eac4165561cc9073b022ac8f51508010000000000000021203d324d0724df83772a6be99b7e9119f6a94be43d64fa7907e0f21447efec954a080100000000000000420140018a01a301b201c601d40103011c01ab01c5010c019301800192017a0183013c01dc01f1012701450119014b012801eb014e017601d90186014101f901130140080000000000000000";
+const BASE_ROOT_KEY: &str = "4e5254300000526440b3d77882d171e54fcd30b1d26e008000000000000000bb6143071718113b0254310908290000000000000005042900000020290862985304ae5405874a56ad9f595928c7fe6322e2f5e78621434c536b7a7f21205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a08010000000000000021203d324d0724df83772a6be99b7e9119f6a94be43d64fa7907e0f21447efec954a";
+const BASE_ROOT_PROVENANCE: &str = "4e5254300000698dc31d119750579c2eec89793b0ad6002e0000000000000027adfcad522e3f9b020000000020cf344d868e32f0b9b053938a706a4dc5005230f88f5b7c9c4b1a8d2f03479825080500000000000000";
+const BASE_HEAD_EPOCH: u64 = 1;
+const BASE_HEAD_ROOT: &str = "4e525430000028b4c5bb4e0396c057d3c4220f7fa2c7002100000000000000d7509e8f99288ecb02203d324d0724df83772a6be99b7e9119f6a94be43d64fa7907e0f21447efec954a";
+const BASE_FIRST_AUDIT_POLICY_DIGEST: &str =
+    "192ee3eee3256c80820a4145b130132473ba831c14fd1e04a09045998c8cdba9";
+const BASE_FIRST_GOVERNANCE_DIGEST: &str =
+    "cf344d868e32f0b9b053938a706a4dc5005230f88f5b7c9c4b1a8d2f03479825";
+const BASE_SECOND_AUDIT_POLICY_DIGEST: &str =
+    "9d06c9a491f1a8fe2b9000acc43dd6f91a9aae7bb06e07e1a2d11740c49a2da3";
+const BASE_SECOND_GOVERNANCE_DIGEST: &str =
+    "1876733d3268561ecdde293f74add84888b59eac4165561cc9073b022ac8f515";
+const BASE_FIRST_GOVERNANCE_RECORD: &str = "4e52543000008829e8a5acfad0a4c6796e3d3ae08249002401000000000000d7ae0a5f20a743cc0281020101310908290000000000000005042900000020290862985304ae5405874a56ad9f595928c7fe6322e2f5e78621434c536b7a7f21205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a200105010e016801ba016d019a0147019401a7015f0169013101ff01590135012f205b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b20128721545920052814ebad04402702900490a67092298e853cb5e88692bced3520192ee3eee3256c80820a4145b130132473ba831c14fd1e04a09045998c8cdba90801000000000000001d0801000000000000000805000000000000000a0108f40100000000000020cf344d868e32f0b9b053938a706a4dc5005230f88f5b7c9c4b1a8d2f03479825";
+const BASE_SECOND_GOVERNANCE_RECORD: &str = "4e52543000008829e8a5acfad0a4c6796e3d3ae08249001b01000000000000da1ffceea42506f602f8010101310908290000000000000005042900000020290862985304ae5405874a56ad9f595928c7fe6322e2f5e78621434c536b7a7f21205a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a200105010e016801ba016d019a0147019401a7015f0169013101ff01590135012f205b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b20128721545920052814ebad04402702900490a67092298e853cb5e88692bced35209d06c9a491f1a8fe2b9000acc43dd6f91a9aae7bb06e07e1a2d11740c49a2da30802000000000000001408020000000000000008f4010000000000000100201876733d3268561ecdde293f74add84888b59eac4165561cc9073b022ac8f515";
+const BASE_WORLD_ENTRIES: u64 = 808;
+const BASE_WORLD_ROOT: &str = "4d54beb08ed06e4d68d1684da754ac254581902417bb79ec4b767679a71bd369";
+
+fn hex32(hash: Hash) -> String {
+    hex::encode(<[u8; 32]>::from(hash))
+}
+
+fn frame_hex<T: norito::NoritoSerialize>(value: &T) -> String {
+    hex::encode(norito::to_bytes(value).expect("canonical frame"))
+}
+
+#[test]
+fn rotated_pool_world_from_base_replays() {
+    let ivm = IVM::new(0);
+    let restored = parse_world(
+        &iroha_allocation::AllocationBudget::new(
+            iroha_config::parameters::defaults::pipeline::IVM_EXECUTION_MAX_BYTES,
+        ),
+        SnapshotJsonMap::parse_world_fixture(BASE_WORLD).expect("parse the base World"),
+        &IvmSeed {
+            ivm: &ivm,
+            _marker: PhantomData,
+        },
+    )
+    .map_err(crate::state::deserialize::snapshot_format_error_for_test)
+    .expect("the base World restores");
+    assert_eq!(
+        json::to_json(&restored).expect("re-serialize the restored World"),
+        BASE_WORLD,
+        "the base World re-encodes byte for byte"
+    );
+
+    let governance = restored.private_settlement_governance.view();
+    let pools = restored.private_settlement_pools.view();
+    let roots = restored.private_settlement_roots.view();
+    assert_eq!(
+        (governance.len(), pools.len(), roots.len()),
+        (1, 1, 1),
+        "one governed pool, one pool row and one root row"
+    );
+    let (key, projection) = governance.iter().next().expect("governance row");
+    let (pool_key, pool) = pools.iter().next().expect("pool row");
+    let (root_key, provenance) = roots.iter().next().expect("root row");
+    assert_eq!(frame_hex(key), BASE_POOL_KEY);
+    assert_eq!(pool_key, key);
+    assert_eq!(frame_hex(projection), BASE_GOVERNANCE_ROW);
+    assert_eq!(frame_hex(pool), BASE_POOL_ROW);
+    assert_eq!(frame_hex(root_key), BASE_ROOT_KEY);
+    assert_eq!(frame_hex(provenance), BASE_ROOT_PROVENANCE);
+
+    // The restored lineage carries the base digests: revision 2 is current and
+    // revision 1 is its only prior revision, which also authorized the origin root.
+    assert_eq!(projection.lifecycle.governance_revision, 2);
+    assert_eq!(
+        hex32(projection.audit_policy_digest),
+        BASE_SECOND_AUDIT_POLICY_DIGEST
+    );
+    assert_eq!(
+        hex32(projection.governance_digest),
+        BASE_SECOND_GOVERNANCE_DIGEST
+    );
+    assert_eq!(projection.prior_revisions.len(), 1);
+    let prior = projection.prior_revisions[0];
+    assert_eq!(prior.lifecycle.governance_revision, 1);
+    assert_eq!(
+        hex32(prior.audit_policy_digest),
+        BASE_FIRST_AUDIT_POLICY_DIGEST
+    );
+    assert_eq!(hex32(prior.governance_digest), BASE_FIRST_GOVERNANCE_DIGEST);
+    assert_eq!(
+        pool.restricted_pool_policy_digest,
+        projection.governance_digest
+    );
+    assert!(matches!(
+        provenance,
+        PrivateSettlementRootProvenanceV1::Governance {
+            governance_digest,
+            admitted_at_height: 5,
+        } if *governance_digest == prior.governance_digest
+    ));
+    let (head_epoch, head_root) = restored
+        .view()
+        .private_settlement_pool_head_v1(key.route, key.pool_id)
+        .expect("restored pool head");
+    assert_eq!(head_epoch, BASE_HEAD_EPOCH);
+    assert_eq!(frame_hex(&head_root), BASE_HEAD_ROOT);
+    drop((governance, pools, roots));
+
+    // The restricted records behind both revisions still self-authenticate: their
+    // governance digests recompute to the base values bound in the restored lineage.
+    for (record, digest) in [
+        (BASE_FIRST_GOVERNANCE_RECORD, BASE_FIRST_GOVERNANCE_DIGEST),
+        (BASE_SECOND_GOVERNANCE_RECORD, BASE_SECOND_GOVERNANCE_DIGEST),
+    ] {
+        let bytes = hex::decode(record).expect("base record hex");
+        let decoded: iroha_data_model::nexus::PrivateSettlementPoolGovernanceV1 =
+            norito::decode_from_bytes(&bytes).expect("the base restricted record decodes");
+        decoded
+            .validate()
+            .expect("the base restricted record self-authenticates");
+        assert_eq!(
+            hex32(
+                decoded
+                    .computed_governance_digest()
+                    .expect("recompute the governance digest")
+            ),
+            digest
+        );
+        assert_eq!(
+            norito::to_bytes(&decoded).expect("re-encode the base record"),
+            bytes,
+            "the base restricted record re-encodes byte for byte"
+        );
+    }
+
+    // Recompute the complete World state root from the restored rows.
+    let block = restored.block();
+    let captured = crate::state::world_projection::WorldStateAccumulator::capture(&block)
+        .expect("cold capture of the restored World");
+    assert_eq!(
+        &captured,
+        block.state_accumulator.get(),
+        "the base accumulator still describes the restored World"
+    );
+    assert_eq!(captured.entries(), BASE_WORLD_ENTRIES);
+    assert_eq!(
+        hex32(
+            captured
+                .root(block.runtime_selection.get())
+                .expect("World root under the stored selection")
+        ),
+        BASE_WORLD_ROOT,
+        "the World state root of the base snapshot is unchanged"
+    );
+}
