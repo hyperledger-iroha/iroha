@@ -340,6 +340,11 @@ path = "examples/makoto_certified_world_execution.rs"
 required-features = ["dev-tools", "iroha-core-tests"]
 
 [[example]]
+name = "makoto_epoch_execution"
+path = "examples/makoto_epoch_execution.rs"
+required-features = ["dev-tools", "iroha-core-tests"]
+
+[[example]]
 name = "apply_blocks"
 harness = false
 path = "benches/blocks/apply_blocks_oneshot.rs"

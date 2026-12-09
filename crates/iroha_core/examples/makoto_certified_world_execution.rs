@@ -150,7 +150,7 @@ fn chain_with_metadata_permission(
     payer: u32,
     delegate: bool,
 ) -> Result<(CertifiedTestChain, AssetDefinitionId, [AssetId; 2])> {
-    configuration(accounts, payer, delegate, None)
+    configuration(accounts, payer, delegate, None, false)
 }
 
 fn configuration(
@@ -158,8 +158,15 @@ fn configuration(
     payer: u32,
     delegate: bool,
     business: Option<(&AssetDefinitionId, separate_assets::Mode)>,
+    seed: bool,
 ) -> Result<(CertifiedTestChain, AssetDefinitionId, [AssetId; 2])> {
     let mut cfg = TestChainConfig::new(World::new(), 1_000);
+    if contract_state::seeded() && seed {
+        // Derive the same address as the unseeded signed genesis, then open the
+        // chain over populated durable rows. The worker certifies all successors.
+        let (initial, _, _) = configuration(accounts, payer, delegate, business, false)?;
+        contract_state::seed(&mut cfg.world, &accounts[0], &initial)?;
+    }
     cfg.clock_bootstrap_in_genesis = true;
     let mut nexus = iroha_config::parameters::actual::Nexus::default();
     let id = nexus.fees.fee_asset_id.clone();
@@ -261,8 +268,13 @@ fn main() -> Result<()> {
         Some(_) => Some(separate_assets::business()?),
         None => None,
     };
-    let (mut chain, id, assets) =
-        configuration(&accounts, funded, delegate, business.as_ref().zip(mode))?;
+    let (mut chain, id, assets) = configuration(
+        &accounts,
+        funded,
+        delegate,
+        business.as_ref().zip(mode),
+        true,
+    )?;
     match env::args().nth(2).as_deref() {
         Some("--participant") => return participant::run(output, &mut chain),
         Some("--issue-queue-input") => return queue::issue(output, &chain, &keys[0], &id),
@@ -1541,6 +1553,11 @@ fn capture_executables<'a>(
                 141
             }
             Err(iri) if account_metadata::missing_key(iri) => 136,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::IvmFault(fault),
+                ),
+            )) if contract_state::typed() => contract_state::capture_fault(output, fault)?,
             Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::IvmFault(fault),

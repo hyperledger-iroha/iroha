@@ -1,5 +1,7 @@
 //! An authenticated scalar write followed by reads of the staged value.
 use super::*;
+#[path = "contract_limits.rs"]
+mod limits;
 use ivm_abi::state_value::{
     StateValueAtomV1, StateValueKindV1, StateValueNodeV1, StateValueRecordV1, StateValueSchemaV1,
     state_value_schema_hash_v1,
@@ -8,8 +10,24 @@ use ivm_abi::state_value::{
 pub(super) fn selected() -> bool {
     matches!(
         env::args().nth(2).as_deref(),
-        Some("--contract-state-write" | "--contract-state-clear" | "--contract-state-reserved")
+        Some(
+            "--contract-state-write"
+                | "--contract-state-clear"
+                | "--contract-state-reserved"
+                | "--contract-output-exact"
+                | "--contract-output-short"
+        )
     )
+}
+pub(super) fn output_bytes() -> Option<NonZeroU64> {
+    match env::args().nth(2).as_deref() {
+        Some("--contract-output-exact") => NonZeroU64::new(227),
+        Some("--contract-output-short") => NonZeroU64::new(226),
+        _ => None,
+    }
+}
+pub(super) fn output_refused() -> bool {
+    output_bytes().map(NonZeroU64::get) == Some(226)
 }
 pub(super) fn reserved() -> bool {
     env::args().nth(2).as_deref() == Some("--contract-state-reserved")
@@ -122,7 +140,10 @@ pub(super) fn execute(
         output.join("state-path.bare"),
         norito::codec::encode_adaptive(&path),
     )?;
-    let calls = if reserved() {
+    if !reserved() && output_bytes().is_none() {
+        limits::capture(chain, &keys[0], address, output)?;
+    }
+    let calls = if reserved() || output_refused() {
         vec![(3, 2_000, fault_code())]
     } else {
         vec![(3, 2_000, 1), (4, 2_000, 1), (5, 220, fault_code())]
@@ -143,7 +164,7 @@ pub(super) fn execute(
         fs::write(dir.join("call-limit.txt"), gas.to_string())?;
         let view = chain.state().world_view();
         let actual = view.smart_contract_state().get(&path);
-        if clear() || reserved() {
+        if clear() || reserved() || output_refused() {
             assert!(actual.is_none());
         } else {
             let value = actual.ok_or("missing published scalar")?;
