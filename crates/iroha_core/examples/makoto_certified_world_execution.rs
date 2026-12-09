@@ -9,6 +9,8 @@ mod account_metadata;
 mod application;
 #[path = "makoto_world_support/contract_state.rs"]
 mod contract_state;
+#[path = "makoto_world_support/genesis_anchor.rs"]
+mod genesis_anchor;
 #[path = "makoto_round_support/genesis_world.rs"]
 mod genesis_world;
 mod makoto_world_support;
@@ -286,6 +288,9 @@ fn main() -> Result<()> {
         business.as_ref().zip(mode),
         true,
     )?;
+    if let Some(folder) = genesis_anchor::directory() {
+        return genesis_anchor::write(&chain, &folder);
+    }
     match env::args().nth(2).as_deref() {
         Some("--participant") => return participant::run(output, &mut chain),
         Some("--issue-queue-input") => return queue::issue(output, &chain, &keys[0], &id),
