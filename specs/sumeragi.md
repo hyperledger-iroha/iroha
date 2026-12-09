@@ -5152,17 +5152,68 @@ of `handle` with arbitrary events (no panic, O-MEM holds).
    holder-forwarding strategy or larger-committee parity tuning. The recommended `d = 4, p = 2`
    describes erasure geometry; it alone is not a validator-fault bandwidth guarantee.
 8. **Epoch length** of AMX-participating instances (handoff cadence for light clients, §11.7).
-9. **Idle leaders within the first `f` views.** A header naming at most `f` skipped leaders is
-   demotion evidence (§2.1), so work that first arrives within the first `f` views of an idle
-   height still demotes those views' honest leaders, and whoever times that work chooses them
-   (at `n = 4` with the defaults, work arriving about 7.2–10.2 s into an idle height demotes `L(h, 0)`). Committed data
-   cannot separate this from a crash of the same leaders under load. Separating them needs a
-   signed load statement: each timeout would sign `load = the first view since whose check
-   point the signer continuously held includable work` (a §3.3 preimage change, TC entries
-   grouped by `(hq, load)`), and a fresh header would record only the views at or after the
-   `(f + 1)`-th smallest `load` of its justifying TC, nothing when fewer than `f + 1` entries
-   carry one. Every TC holds at least `f + 1` honest entries, so faulty signers can neither
-   exempt a loaded view nor implicate an idle one. Adopt?
+9. **Load-attested demotion (design; awaiting a decision on requirement (b)).** The evidence
+   test of §2.1 cannot separate work arriving within the first `f` views of an idle height from
+   a crash of those views' leaders, so whoever times that work can still demote up to `f` chosen
+   honest leaders per window. Signed load statements in timeouts separate them; the design and
+   what it can and cannot guarantee follow. Nothing below is implemented.
+   - *Attested quantity.* For height `h`, member `i` keeps `load_i ∈ Bitmap(n)` over canonical
+     indices: bit `m` is set when, at `i`'s check point of some view `x` of `h` with
+     `L(h, x) = m`, `i` held work. The check point of `x` is `i`'s anchor `t_enter(x) + P(x)`,
+     the instant a leader with work proposes (§6.10, §9.1). The bitmap only gains bits within a
+     height and is cleared on entering a height. A timeout for view `w` carries the bitmap as of
+     `w`'s end, so it covers views `0 … w`.
+   - *Holds work.* The driver sends `Event::Work { pending }` whenever its queue changes between
+     holding no includable transaction and holding one, where includable is the predicate a build
+     request applies (a nonempty `BuiltPayload` would be returned); a gossiped transaction counts
+     from its local admission. The reducer samples the last report at each check point. The
+     payload retry interval and `IdleWait` do not affect it; a check point the node did not
+     reach (it was down, or entered the height later) sets nothing.
+   - *Restart.* `RecordedTimeout` gains `load`, so a re-sent timeout is byte-identical
+     (sign-once) and a restarted node resumes the bitmap of its last timeout at the current
+     height. A bit becomes durable only with the next timeout; one set after it is lost by a
+     restart, and check points missed while down set nothing, so a restarted member never
+     attests work it cannot show and counts as not holding work for those views.
+   - *Preimage.* `tmo_preimage = TAG_SIG ‖ 0x04 ‖ I ‖ E ‖ be64(h) ‖ be64(v) ‖ enc(hq) ‖
+     bitmap(load)`, `bitmap` being the canonical signer-bitmap encoding of `n` bits used by QCs
+     (§3.3); the `iroha_crypto` allowlist accepts exactly these lengths. Two timeouts of one
+     `(I, h, v, signer)` with different `(hq, load)` are a `TimeoutEquivocation`.
+   - *TC.* `TcEntry { signer, hq, load }`; the aggregate signature is grouped by `(hq, load)`,
+     each group verified against its own preimage. Exactly `q` entries, as before.
+   - *Header rule.* A fresh header at view `v ≥ 1` justified by `TC(v−1)` has
+     `skipped_leaders = [L(h, x) for x in 0..min(v, a_h) if c(L(h, x)) ≥ f + 1]`, where `c(m)` is
+     the number of entries of `TC(v−1)` with bit `m`; validators recompute it from the carried
+     TC (`Defect::SkippedLeaders`). Re-proposals keep their header.
+   - *Composition with the evidence test.* Replaced, not kept: an adversary able to add one
+     marginal leader (below) could push a header past `f` names and so discard a loaded failure
+     in it. `D_h` again ranks every member named in the window's headers.
+   - *Theorems.* With `n = 3f + 1`, `q = n − f`, at most `f` faulty members, and `H_m` the honest
+     members that held work at a check point of a failed view of `m` and signed a timeout of
+     `TC(v−1)`'s view:
+     (a) `H_m = ∅` ⇒ `m` is not recorded: only faulty entries set bit `m`, at most `f`
+     (`LoadAttestation.idle_count`). Proved.
+     (b′) `|H_m| ≥ 2f + 1` ⇒ `m` is recorded: the TC omits `f` members, so it carries at least
+     `|H_m| − f ≥ f + 1` of them (`loaded_count`, `recorded_of_quorum_holders`). Proved. Under
+     gossiped load every live honest member holds work, so a crashed or withholding leader is
+     recorded (P4 holds).
+     (b) as asked, with `|H_m| ≥ f + 1`, cannot hold together with (a) under any rule over
+     committed data: at `n = 4` a run where faulty member 0 sets bit 1 and nobody honest holds
+     work, and a run where faulty leader 1 withholds, honest 0 and 3 hold work and the aggregator
+     omits 3, commit the same entries (`no_rule_for_f_plus_one_holders`). Proved. The
+     aggregator chooses which `q` timeouts a TC carries; carrying more timeouts or letting
+     voters check their own queue does not help, since a faulty proposer omits them and
+     local-queue voting breaks F35 liveness.
+     (c) A faulty minority cannot add `m` when `H_m = ∅` (by (a)) nor remove it when
+     `|H_m| ≥ 2f + 1` (by (b′)); for `1 ≤ |H_m| ≤ 2f` it decides. After GST with transactions
+     reaching every honest member within `Δ_g` where `Δ_g + 3Δ < T(0)`, an honest leader's view
+     fails only when `H_m = ∅`, so this marginal band concerns faulty leaders and gossip failures
+     (F35) only (argued, not proved).
+     (d) Agreement: `skipped_leaders` is a function of the committed justifying TC and `D_h` of
+     committed headers. (e) Safety: `load` enters no voting rule; liveness: an honest proposer's
+     header always passes validation; F35 records a workless honest leader only when `f + 1`
+     TC entries attest work, never more than today. (d) and (e) to be proved with the
+     implementation.
+   Decision needed: adopt (b′) (`2f + 1` holders) as the guarantee, or keep the evidence test.
 
 ## 16. Keyed State commitment (application layer)
 
