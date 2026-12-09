@@ -21,7 +21,7 @@ pub(super) fn kind() -> Option<String> {
 }
 
 /// Store a Unit result through the frame pointer and return through r1.
-const UNIT_RETURN: [u32; 4] = [0x310c0000, 0x200a0c00, 0x200b0001, 0x48000100];
+pub(super) const UNIT_RETURN: [u32; 4] = [0x310c0000, 0x200a0c00, 0x200b0001, 0x48000100];
 const RETURN: u32 = 0x48000100;
 const fn addi(rd: u8, rs: u8, imm: i8) -> u32 {
     enc::encode_ri(ADDI, rd, rs, imm)
@@ -37,7 +37,7 @@ struct Shape {
     argument: Option<Vec<u8>>,
 }
 
-fn entrypoint(name: &str, pc: u64) -> ivm::EmbeddedEntrypointDescriptor {
+pub(super) fn entrypoint(name: &str, pc: u64) -> ivm::EmbeddedEntrypointDescriptor {
     ivm::EmbeddedEntrypointDescriptor {
         name: name.into(),
         kind: EntryPointKind::Kotoage,
@@ -57,7 +57,7 @@ fn entrypoint(name: &str, pc: u64) -> ivm::EmbeddedEntrypointDescriptor {
     }
 }
 
-fn callable(pc: u64) -> EmbeddedCallableV1 {
+pub(super) fn callable(pc: u64) -> EmbeddedCallableV1 {
     EmbeddedCallableV1 {
         entry_pc: pc,
         frame_bytes: 0,

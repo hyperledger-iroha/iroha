@@ -2,6 +2,8 @@
 use super::*;
 #[path = "contract_artifact.rs"]
 mod artifact_kinds;
+#[path = "contract_edges.rs"]
+mod edges;
 #[path = "contract_typed.rs"]
 mod typed_guest;
 #[path = "contract_write.rs"]
@@ -20,7 +22,7 @@ use iroha_executor_data_model::permission::account::{
 };
 use iroha_model_base::topology::DataSpaceId;
 use std::num::NonZeroU64;
-pub(super) use typed_guest::{argument_review, capture_fault, seed, seeded, typed};
+pub(super) use typed_guest::{argument_review, capture_fault, typed};
 const DS: DataSpaceId = DataSpaceId::UNIVERSAL;
 pub(super) fn pointer() -> bool {
     env::args().nth(2).as_deref() == Some("--contract-pointer-state")
@@ -59,6 +61,7 @@ pub(super) fn artifact_mode() -> bool {
 pub(super) fn selected() -> bool {
     typed()
         || artifact_mode()
+        || edges::selected()
         || writes::selected()
         || missing_grant()
         || pointer()
@@ -67,6 +70,7 @@ pub(super) fn selected() -> bool {
 }
 pub(super) fn permission(cfg: &mut TestChainConfig, account: &AccountId) {
     artifact_kinds::genesis(cfg).expect("artifact genesis parameters");
+    edges::genesis(cfg);
     if let Some(bytes) = writes::output_bytes() {
         use iroha_data_model::parameter::SmartContractParameter;
         cfg.genesis_parameters.push(Parameter::SmartContract(
@@ -113,6 +117,62 @@ pub(super) fn permission(cfg: &mut TestChainConfig, account: &AccountId) {
         .into(),
     );
 }
+pub(super) fn seeded() -> bool {
+    typed_guest::seeded() || edges::seeded()
+}
+pub(super) fn seed(
+    world: &mut World,
+    owner: &AccountId,
+    initial: &CertifiedTestChain,
+) -> Result<()> {
+    if edges::selected() {
+        edges::seed(world, owner, initial)
+    } else {
+        typed_guest::seed(world, owner, initial)
+    }
+}
+/// `abort-tail` and `abort-call` deploy the same bytes; only `abort-call` calls it.
+fn abort_tail() -> bool {
+    matches!(hints().as_deref(), Some("abort-tail" | "abort-call"))
+}
+/// Captures that record the decision Rust commits instead of asserting one.
+pub(super) fn recorded() -> bool {
+    artifact_mode()
+        || edges::selected()
+        || typed_guest::recorded()
+        || hints().as_deref() == Some("abort-call")
+}
+/// Record a committed rejection; outside artifact captures also keep its IVM fault.
+pub(super) fn recorded_decision(
+    output: &Path,
+    height: impl std::fmt::Display,
+    index: usize,
+    rejection: iroha_data_model::block::execution_output::TransactionRejectionRef<'_>,
+) -> Result<u8> {
+    use iroha_data_model::{
+        ValidationFail, block::execution_output::TransactionRejectionRef as R,
+        transaction::error::TransactionRejectionReason as T,
+    };
+    if !artifact_mode()
+        && let R::Baseline(T::Validation(ValidationFail::IvmFault(fault))) = rejection
+    {
+        fs::write(
+            output.join(format!("fault-{index}.bare")),
+            norito::codec::encode_adaptive(fault),
+        )?;
+    }
+    artifact_decision(output, height, rejection)
+}
+/// Outside artifact captures, a recorded capture writes each decision code.
+pub(super) fn record_code(output: &Path, index: usize, code: u8) -> Result<()> {
+    if recorded() && !artifact_mode() {
+        fs::write(
+            output.join(format!("decision-{index}.txt")),
+            code.to_string(),
+        )?;
+    }
+    Ok(())
+}
 fn slot() -> &'static str {
     if typed() && typed_guest::native_slot() {
         "multisig"
@@ -133,6 +193,9 @@ fn artifact_with(
     Vec<iroha_data_model::smart_contract::manifest::EntrypointDescriptor>,
 )> {
     use iroha_data_model::smart_contract::{entrypoint::*, manifest::*};
+    if edges::selected() {
+        return edges::artifact();
+    }
     let mut descriptor = ivm::EmbeddedContractInterfaceV1 {
         events: vec![],
         enum_types: vec![],
@@ -304,7 +367,7 @@ fn artifact_with(
         // Never executed: Rust refuses the deployment for its uncovered SET.
         code.extend((0x62000000 | ivm::syscalls::SYSCALL_STATE_SET).to_le_bytes());
     }
-    if hints().as_deref() == Some("abort-tail") {
+    if abort_tail() {
         // CONTRACT_ABORT ends reachability; the SET after it is unreachable.
         code.extend((0x60000000 | ivm::syscalls::SYSCALL_CONTRACT_ABORT).to_le_bytes());
         code.extend((0x62000000 | ivm::syscalls::SYSCALL_STATE_SET).to_le_bytes());
@@ -463,6 +526,9 @@ pub(super) fn cases(
     });
     if typed() {
         return typed_guest::execute(chain, keys, id, output, call, &address);
+    }
+    if edges::selected() {
+        return edges::execute(chain, keys, id, output, call, &address);
     }
     if writes::selected() {
         return writes::execute(chain, keys, id, output, call, &address);

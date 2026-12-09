@@ -4,6 +4,8 @@
 //! write and scan run twice (optional successful first budget). remove-gas
 //! first requires paid exhaustion at every supplied budget, then removes the
 //! retained scalar in a funded successor. gas and scan-gas require exhaustion.
+//! batch-argument sends the argument guest as Batches whose calls carry
+//! different arguments and records the decisions Rust commits.
 use super::*;
 use iroha_data_model::executor::fault::{
     IvmFaultKindV1, IvmFaultPositionV1, IvmFaultV1, NumericFaultV1, PointerAbiFaultV1,
@@ -66,8 +68,14 @@ fn override_cases() -> Option<Vec<(u64, u8)>> {
     )
 }
 pub(super) fn argument_guest() -> bool {
-    typed() && mode() == "argument"
+    typed() && matches!(mode().as_str(), "argument" | "batch-argument")
 }
+/// Modes whose decisions are recorded rather than asserted.
+pub(super) fn recorded() -> bool {
+    typed() && mode() == "batch-argument"
+}
+/// The argument of each call of the `batch-argument` Batch at `index`.
+const BATCH_ARGUMENTS: [[bool; 2]; 3] = [[true, false], [false, true], [true, true]];
 pub(super) fn argument_schema()
 -> iroha_data_model::smart_contract::entrypoint::EntrypointArgumentSchemaV1 {
     use iroha_data_model::smart_contract::entrypoint::*;
@@ -252,7 +260,7 @@ fn number(ty: &Ty, text: &str) -> Result<Vec<u8>> {
         _ => return Err("expected number".into()),
     })
 }
-fn record(ty: &Ty, first: bool) -> Result<Vec<u8>> {
+pub(super) fn record(ty: &Ty, first: bool) -> Result<Vec<u8>> {
     let leaf = |kind, p| (Node::Leaf(kind), Atom::Pointer(p));
     let (node, atom) = match ty {
         Ty::Int => leaf(Kind::Int, number(ty, if first { "42" } else { "-987" })?),
@@ -875,6 +883,7 @@ pub(super) fn execute(
                 vec![(200_000, 1), (200_000, 1)]
             }
             "argument" => vec![(200_000, 1), (200_000, 183)],
+            "batch-argument" => vec![(200_000, 183), (200_000, 183), (200_000, 1)],
             "map-write" => vec![(200_000, 1), (10, 180)],
             "block-calls" | "block-rollback" => vec![(200_000, 1), (200_000, 1)],
             // The first call inserts both slots for 499 gas. The second call has the
@@ -922,7 +931,26 @@ pub(super) fn execute(
         let height = index + 3;
         let dir = output.join(format!("fresh-height-{height}"));
         let mut call = call.clone();
-        if argument_guest() {
+        if mode() == "batch-argument" {
+            use iroha_data_model::transaction::ExecutableBatchItem;
+            let Executable::ContractCall(invocation) = call else {
+                unreachable!()
+            };
+            let items = BATCH_ARGUMENTS[index]
+                .into_iter()
+                .map(|flag| {
+                    let mut item = invocation.clone();
+                    item.arguments = Some(argument(flag)?.try_into()?);
+                    Ok(ExecutableBatchItem::ContractCall(item))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            call = Executable::Batch(items.into());
+            fs::create_dir_all(&dir)?;
+            fs::write(
+                dir.join("arguments.txt"),
+                format!("{:?}\n", BATCH_ARGUMENTS[index]),
+            )?;
+        } else if argument_guest() {
             let Executable::ContractCall(invocation) = &mut call else {
                 unreachable!()
             };

@@ -223,6 +223,13 @@ fn configuration(
     if contract_state::selected() {
         contract_state::permission(&mut cfg, &accounts[0]);
     }
+    if refused_block() {
+        cfg.genesis_parameters.push(Parameter::Transaction(
+            iroha_data_model::parameter::TransactionParameter::MaxInstructions(
+                std::num::NonZeroU64::new(3).ok_or("instruction limit")?,
+            ),
+        ));
+    }
     let chain = if env::args().nth(2).as_deref() == Some("--participant") {
         let prepared = CertifiedTestChain::prepare(cfg).map_err(|e| format!("{e:?}"))?;
         CertifiedTestChain::from_prepared_with_time_source(
@@ -321,6 +328,9 @@ fn main() -> Result<()> {
     }
     if contract {
         return contract_state::cases(&mut chain, &keys, &id, output, contract_state::pointer());
+    }
+    if refused_block() {
+        return refused_cases(&mut chain, &keys, &id, output);
     }
     if remove {
         return account_metadata::removals(&mut chain, &keys, &id, output);
@@ -727,6 +737,175 @@ fn fresh_proposal(
     fs::write(out.join("manifest.json"), norito::json::to_string(&meta)?)?;
     Ok((authorized, Signers::Selected(set_a)))
 }
+/// `--refused-block`: height 2 is an ordinary transfer; the follower block at height 3
+/// carries one correctly signed transaction of four instructions under a governed
+/// limit of three, assembled without admission and signed by the scheduled leader.
+/// Its twin over the same parent carries three instructions and commits.
+fn refused_block() -> bool {
+    env::args().nth(2).as_deref() == Some("--refused-block")
+}
+fn refused_cases(
+    chain: &mut CertifiedTestChain,
+    keys: &[KeyPair; 2],
+    id: &AssetDefinitionId,
+    output: &Path,
+) -> Result<()> {
+    let installed = tracing::subscriber::set_global_default(Warnings).is_ok();
+    assert!(installed, "another subscriber owns the validation log");
+    let accounts = keys
+        .each_ref()
+        .map(|k| AccountId::new(k.public_key().clone()));
+    let payer = AssetId::new(id.clone(), accounts[0].clone());
+    let transfer = |amount: u32| -> InstructionBox {
+        Transfer::asset_quantity(payer.clone(), amount, accounts[1].clone()).into()
+    };
+    capture_height(
+        chain,
+        keys,
+        id,
+        &[vec![transfer(30)]],
+        &[1],
+        output,
+        Round::Fresh,
+        10_000,
+    )?;
+    for (name, count, code) in [("fresh-height-3", 4, 0), ("twin-height-3", 3, 1)] {
+        let dir = output.join(name);
+        fs::create_dir_all(&dir)?;
+        fs::copy(
+            output.join("genesis-amx.bare"),
+            dir.join("genesis-amx.bare"),
+        )?;
+        UNCHECKED.store(count == 4, std::sync::atomic::Ordering::Relaxed);
+        capture_height(
+            chain,
+            keys,
+            id,
+            &[(0..count).map(|_| transfer(1)).collect()],
+            &[code],
+            &dir,
+            Round::Fresh,
+            10_000,
+        )?;
+    }
+    UNCHECKED.store(false, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+/// The next proposal is assembled without admission and only validated.
+static UNCHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Assemble the proposal from transactions accepted unchecked, recording the
+/// refusal the admission check would have returned in `admission.txt`.
+fn unchecked_proposal(
+    chain: &CertifiedTestChain,
+    parent: &SignedBlock,
+    transactions: Vec<SignedTransaction>,
+    out: &Path,
+) -> Result<SignedBlock> {
+    use iroha_core::tx::AcceptedTransaction;
+    use iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1;
+    use iroha_primitives::time::TimeSource;
+    let view = chain.state().world_view();
+    let slot = view.consensus_schedule().ready(chain.height() + 1)?;
+    let cadence = Duration::from_millis(slot.params.block_time_ms);
+    let block_time = transactions
+        .iter()
+        .map(|tx| tx.creation_time() + Duration::from_millis(1))
+        .fold(parent.header().creation_time() + cadence, Duration::max);
+    let (_, now) = TimeSource::new_mock(block_time);
+    let policy = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519, Algorithm::Secp256k1])?;
+    let mut admission = String::new();
+    for tx in &transactions {
+        admission += &match AcceptedTransaction::accept_with_time_source(
+            tx.clone(),
+            &chain.network_id(),
+            Duration::from_secs(1),
+            view.parameters().transaction(),
+            &policy,
+            &now,
+        ) {
+            Ok(_) => "accepted\n".to_owned(),
+            Err(error) => format!("{error:?}\n{error}\n"),
+        };
+    }
+    fs::write(out.join("admission.txt"), admission)?;
+    drop(view);
+    let accepted: Vec<_> = transactions
+        .into_iter()
+        .map(|tx| AcceptedTransaction::new_unchecked(std::borrow::Cow::Owned(tx)))
+        .collect();
+    let proposal = payload::assemble(
+        chain.state(),
+        payload::Assembly {
+            parent,
+            view: 0,
+            cadence,
+            proposed_time: Duration::ZERO,
+        },
+        &accepted,
+    )?;
+    assert_eq!(proposal.header().creation_time(), block_time);
+    Ok(proposal)
+}
+/// Run the stock validation of the leader-signed source and record its verdict and
+/// the reason its block validation logs.
+fn refused_validation(
+    chain: &mut CertifiedTestChain,
+    available: iroha_sumeragi::availability::AvailableBody,
+    out: &Path,
+) -> Result<()> {
+    let warnings = || {
+        WARNINGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    warnings().clear();
+    let outcome = chain.begin_available_proposal(available).map(drop);
+    let logged = std::mem::take(&mut *warnings());
+    let Err(error) = outcome else {
+        return Err("the stock worker executed the refused block".into());
+    };
+    let reasons: Vec<_> = logged
+        .iter()
+        .filter(|line| line.contains("block is invalid"))
+        .cloned()
+        .collect();
+    fs::write(
+        out.join("validation.txt"),
+        format!("{error}\n{}\n", reasons.join("\n")),
+    )?;
+    fs::write(out.join("validation-log.txt"), logged.join("\n") + "\n")?;
+    Ok(())
+}
+static WARNINGS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Collects the target and fields of every warning or error event.
+struct Warnings;
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event() && *metadata.level() <= tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                use std::fmt::Write;
+                let _ = write!(self.0, " {}={value:?}", field.name());
+            }
+        }
+        let mut fields = Fields(event.metadata().target().to_owned());
+        event.record(&mut fields);
+        WARNINGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(fields.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
 fn application_at_view_one(
     chain: &CertifiedTestChain,
     parent: &SignedBlock,
@@ -905,6 +1084,7 @@ fn capture_executables<'a>(
     let state = chain.state().clone();
     let parent = chain.committed(chain.height());
     let height = parent.height() + 1;
+    let refused = UNCHECKED.load(std::sync::atomic::Ordering::Relaxed);
     let accounts = keys
         .each_ref()
         .map(|key| AccountId::new(key.public_key().clone()));
@@ -1051,11 +1231,13 @@ fn capture_executables<'a>(
     let view_one = round == Round::Timeout;
     let proposal = if view_one {
         application_at_view_one(chain, parent.block(), transactions)?
+    } else if refused {
+        unchecked_proposal(chain, parent.block(), transactions, output)?
     } else {
         chain.proposal(None, transactions)
     };
     fs::write(output.join("block.nrt"), payload::encode(&proposal)?)?;
-    if !view_one {
+    if !view_one && !refused {
         for (name, features, reason) in [
             ("wrong-da-policy", false, "Some(DaProofPolicyMismatch)"),
             (
@@ -1090,7 +1272,7 @@ fn capture_executables<'a>(
             }
         }
     }
-    if height >= 3 {
+    if height >= 3 && !refused {
         application::parent_services(output, chain, &proposal)?;
     }
     let fresh_result = if height == 2 && round == Round::Component {
@@ -1146,6 +1328,9 @@ fn capture_executables<'a>(
     let original_availability = norito::encode_canonical(available.availability())?;
     fs::write(output.join("core-header.nrt"), &original_header)?;
     fs::write(output.join("availability.nrt"), &original_availability)?;
+    if refused {
+        return refused_validation(chain, available, output);
+    }
     let mut pending = chain.begin_available_proposal(available)?;
     if let Some(original) = fresh_result {
         assert_eq!(original, pending.result());
@@ -1301,8 +1486,8 @@ fn capture_executables<'a>(
         let result = row.result();
         let code = match result.as_ref() {
             Ok(_) => 1,
-            Err(rejection) if contract_state::artifact_mode() => {
-                contract_state::artifact_decision(output, height, rejection)?
+            Err(rejection) if contract_state::recorded() => {
+                contract_state::recorded_decision(output, height, index, rejection)?
             }
             Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
@@ -1619,6 +1804,7 @@ fn capture_executables<'a>(
                 norito::codec::encode_adaptive(receipt),
             )?;
         }
+        contract_state::record_code(output, index, code)?;
         decisions.push(code);
         fees.push(
             result
@@ -1626,8 +1812,8 @@ fn capture_executables<'a>(
                 .map(|receipt| receipt.fee_amount.to_string()),
         );
     }
-    // An artifact-shape capture records the committed decisions instead.
-    if !contract_state::artifact_mode() {
+    // An artifact-shape or edge capture records the committed decisions instead.
+    if !contract_state::recorded() {
         assert_eq!(decisions, expected_codes);
     }
     let cut = state.with_native_resource_names_snapshot_v1(
