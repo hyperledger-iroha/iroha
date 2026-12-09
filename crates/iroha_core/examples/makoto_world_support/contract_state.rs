@@ -6,7 +6,7 @@ mod artifact_kinds;
 mod typed_guest;
 #[path = "contract_write.rs"]
 mod writes;
-pub(super) use artifact_kinds::decision as artifact_decision;
+pub(super) use artifact_kinds::{decision as artifact_decision, images as grammar_images};
 use iroha_data_model::{
     alias_setup::ResolvedAccountAliasV1,
     isi::smart_contract_code::{

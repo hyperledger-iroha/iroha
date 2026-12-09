@@ -5,6 +5,9 @@
 //! committed rejection (`2.refusal.txt`), its gas and the decision. An
 //! admitted deployment is followed by one call of its entrypoint at height 3.
 use super::*;
+#[path = "contract_grammar.rs"]
+mod grammar;
+pub(crate) use grammar::images;
 use iroha_data_model::smart_contract::{entrypoint::*, manifest::*};
 use ivm::call::{CallSchemaV1, EmbeddedCallableV1};
 use ivm_abi::baseline::{

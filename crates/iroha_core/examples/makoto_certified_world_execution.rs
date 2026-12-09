@@ -245,6 +245,10 @@ fn main() -> Result<()> {
     }
     let view_one = env::args().nth(2).as_deref() == Some("--view-change");
     let keys = [42u8, 43].map(|seed| KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519));
+    // Offline: enumerate contract images and record Rust's verifier verdicts.
+    if env::args().nth(2).as_deref() == Some("--grammar-images") {
+        return contract_state::grammar_images(output, &keys[0]);
+    }
     let accounts = keys
         .each_ref()
         .map(|k| AccountId::new(k.public_key().clone()));
