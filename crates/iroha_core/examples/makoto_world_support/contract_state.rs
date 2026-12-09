@@ -39,6 +39,22 @@ pub(super) fn permission(cfg: &mut TestChainConfig, account: &AccountId) {
             SmartContractParameter::MaxOutputBytes(bytes),
         ));
     }
+    // A typed capture can also set either governed output ceiling explicitly.
+    for (name, bytes) in [
+        ("MAKOTO_OUTPUT_BYTES", true),
+        ("MAKOTO_OUTPUT_ITEMS", false),
+    ] {
+        let Some(value) = typed_guest::override_limit(name) else {
+            continue;
+        };
+        use iroha_data_model::parameter::SmartContractParameter;
+        cfg.genesis_parameters
+            .push(Parameter::SmartContract(if bytes {
+                SmartContractParameter::MaxOutputBytes(value)
+            } else {
+                SmartContractParameter::MaxOutputItems(value)
+            }));
+    }
     if let Some(items) = typed_guest::item_limit() {
         cfg.genesis_parameters.push(Parameter::SmartContract(
             iroha_data_model::parameter::SmartContractParameter::MaxOutputItems(items),

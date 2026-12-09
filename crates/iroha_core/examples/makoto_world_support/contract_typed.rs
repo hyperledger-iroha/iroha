@@ -41,6 +41,30 @@ pub(super) fn item_limit() -> Option<NonZeroU64> {
     }
     None
 }
+/// A governed output ceiling for a typed capture, from the named environment variable.
+pub(super) fn override_limit(name: &str) -> Option<NonZeroU64> {
+    if !typed() {
+        return None;
+    }
+    let raw = env::var(name).ok()?;
+    Some(NonZeroU64::new(raw.parse().expect("output limit integer")).expect("nonzero limit"))
+}
+/// `MAKOTO_CASES=GAS:DECISION,...` replaces the mode's signed gas limits and expected
+/// decisions, one transaction per height from three.
+fn override_cases() -> Option<Vec<(u64, u8)>> {
+    let raw = env::var("MAKOTO_CASES").ok()?;
+    Some(
+        raw.split(',')
+            .map(|pair| {
+                let (gas, decision) = pair.split_once(':').expect("GAS:DECISION");
+                (
+                    gas.parse().expect("gas integer"),
+                    decision.parse().expect("decision integer"),
+                )
+            })
+            .collect(),
+    )
+}
 pub(super) fn argument_guest() -> bool {
     typed() && mode() == "argument"
 }
@@ -559,6 +583,14 @@ pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result
     let mut words = vec![];
     if !general_names().is_empty() {
         append_general(&mut words, &mut literals, &ty)?;
+    } else if mode == "del-only" {
+        // The deletion is the first syscall, so its reservation faults at PC 4.
+        words.extend([
+            0x340a0000,
+            call(SYSCALL_STATE_DEL),
+            0x340a0000,
+            call(SYSCALL_STATE_COUNT),
+        ]);
     } else if native_slot() {
         words.extend([0x340a0000, call(SYSCALL_STATE_HAS)]);
     } else if map_write() {
@@ -620,6 +652,9 @@ pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result
         };
         literals.push(encode_tlv(Ptr::NoritoBytes, &first)?);
         literals.push(encode_tlv(Ptr::NoritoBytes, &record(&ty, false)?)?);
+        if mode == "del-first" {
+            words.extend([0x340a0000, call(SYSCALL_STATE_DEL)]);
+        }
         // Select the replacement only when the predecessor contained this exact slot.
         words.extend([
             0x340a0000,
@@ -646,6 +681,31 @@ pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result
         }
         if mode == "divide-word" {
             words.push(0x14080000); // DIV r8,r0,r0
+        }
+        if mode == "set-twice" {
+            // Replace the slot a second time after the first SET has succeeded.
+            words.extend([0x340a0000, 0x340b0002, call(SYSCALL_STATE_SET)]);
+        }
+        // r9 = i64::MIN for the signed-overflow traps; r13 = -1 for their divisor.
+        let minimum = [0x20090001u32, 0x200d003f, 0x0609090d];
+        match mode.as_str() {
+            "arith-divu" => words.push(0x15080000), // DIVU r8,r0,r0
+            "arith-rem" => words.push(0x16080000),  // REM r8,r0,r0
+            "arith-remu" => words.push(0x17080000), // REMU r8,r0,r0
+            "arith-divceil" => words.push(0x28080000),
+            "arith-abs" => {
+                words.extend(minimum);
+                words.push(0x27080900); // ABS r8,r9
+            }
+            "arith-divmin" => {
+                words.extend(minimum);
+                words.extend([0x200d00ff, 0x1408090d]); // DIV r8,r9,-1
+            }
+            "arith-remmin" => {
+                words.extend(minimum);
+                words.extend([0x200d00ff, 0x1608090d]); // REM r8,r9,-1
+            }
+            _ => {}
         }
         if matches!(mode.as_str(), "clear" | "remove" | "remove-gas") {
             words.extend([
@@ -751,7 +811,8 @@ pub(crate) fn capture_fault(output: &Path, fault: &IvmFaultV1) -> Result<u8> {
         "multi-contract-abort" => Some((IvmFaultKindV1::NoritoInvalid, 104)),
         _ => None,
     };
-    if let Some((kind, pc_offset)) = boundary {
+    // An explicit gas list can stop the same guest earlier than its funded fault site.
+    if let Some((kind, pc_offset)) = boundary.filter(|_| override_cases().is_none()) {
         assert_eq!(fault.kind, kind);
         assert_eq!(
             fault.site.position,
@@ -791,54 +852,63 @@ pub(super) fn execute(
             norito::codec::encode_adaptive(value),
         )?;
     }
-    let mut cases = match mode().as_str() {
-        "items" | "items-get" | "batch-items" => {
-            let decision = if item_limit().unwrap().get() == 1 {
-                184
-            } else {
-                1
-            };
-            if mode() == "batch-items" {
-                vec![(200_000, decision)]
-            } else {
-                vec![(200_000, decision), (200_000, decision)]
+    let overridden = override_cases();
+    let mut cases = if let Some(cases) = overridden.clone() {
+        cases
+    } else {
+        match mode().as_str() {
+            "items" | "items-get" | "batch-items" => {
+                let decision = if item_limit().unwrap().get() == 1 {
+                    184
+                } else {
+                    1
+                };
+                if mode() == "batch-items" {
+                    vec![(200_000, decision)]
+                } else {
+                    vec![(200_000, decision), (200_000, decision)]
+                }
             }
+            "multi-slots" | "multi-delete" | "multi-large-open" | "multi-hints" => {
+                vec![(200_000, 1), (200_000, 1)]
+            }
+            "argument" => vec![(200_000, 1), (200_000, 183)],
+            "map-write" => vec![(200_000, 1), (10, 180)],
+            "block-calls" | "block-rollback" => vec![(200_000, 1), (200_000, 1)],
+            // The first call inserts both slots for 499 gas. The second call has the
+            // remaining 501 of the signed limit and runs out before its replacement
+            // completes, so Rust must discard the first call's writes as well.
+            "batch-fail" => vec![(1_000, 180), (200_000, 1)],
+            "multi-large-set" | "multi-fee-read" => vec![(200_000, 1)],
+            "multi-hints-gas" => vec![(498, 180)],
+            "multi-foreign-get"
+            | "multi-cycle"
+            | "multi-contract-abort"
+            | "multi-malformed-open" => {
+                vec![(200_000, 183)]
+            }
+            "write" | "arithmetic" | "scan" | "count" | "empty" | "full-page" => {
+                let budget = env::args()
+                    .nth(5)
+                    .map(|s| s.parse())
+                    .transpose()?
+                    .unwrap_or(200_000);
+                vec![(budget, 1), (200_000, 1)]
+            }
+            "clear" | "remove" => vec![(200_000, 1)],
+            "native" => vec![(200_000, 182)],
+            "wrong" | "bad-record" | "bad-path" | "zero-limit" | "bad-cursor" | "wrong-scope"
+            | "bad-limit" | "divide" | "pointer" | "cycle" | "abort" | "bad-result"
+            | "no-result" => {
+                vec![(200_000, 183)]
+            }
+            "gas" | "scan-gas" | "remove-gas" => env::args()
+                .skip(5)
+                .map(|s| Ok((s.parse()?, 180)))
+                .collect::<Result<Vec<_>>>()?,
+            other if other.starts_with("math-") || other == "divide-word" => vec![(200_000, 183)],
+            _ => return Err("unknown typed fixture mode".into()),
         }
-        "multi-slots" | "multi-delete" | "multi-large-open" | "multi-hints" => {
-            vec![(200_000, 1), (200_000, 1)]
-        }
-        "argument" => vec![(200_000, 1), (200_000, 183)],
-        "map-write" => vec![(200_000, 1), (10, 180)],
-        "block-calls" | "block-rollback" => vec![(200_000, 1), (200_000, 1)],
-        // The first call inserts both slots for 499 gas. The second call has the
-        // remaining 501 of the signed limit and runs out before its replacement
-        // completes, so Rust must discard the first call's writes as well.
-        "batch-fail" => vec![(1_000, 180), (200_000, 1)],
-        "multi-large-set" | "multi-fee-read" => vec![(200_000, 1)],
-        "multi-hints-gas" => vec![(498, 180)],
-        "multi-foreign-get" | "multi-cycle" | "multi-contract-abort" | "multi-malformed-open" => {
-            vec![(200_000, 183)]
-        }
-        "write" | "arithmetic" | "scan" | "count" | "empty" | "full-page" => {
-            let budget = env::args()
-                .nth(5)
-                .map(|s| s.parse())
-                .transpose()?
-                .unwrap_or(200_000);
-            vec![(budget, 1), (200_000, 1)]
-        }
-        "clear" | "remove" => vec![(200_000, 1)],
-        "native" => vec![(200_000, 182)],
-        "wrong" | "bad-record" | "bad-path" | "zero-limit" | "bad-cursor" | "wrong-scope"
-        | "bad-limit" | "divide" | "pointer" | "cycle" | "abort" | "bad-result" | "no-result" => {
-            vec![(200_000, 183)]
-        }
-        "gas" | "scan-gas" | "remove-gas" => env::args()
-            .skip(5)
-            .map(|s| Ok((s.parse()?, 180)))
-            .collect::<Result<Vec<_>>>()?,
-        other if other.starts_with("math-") || other == "divide-word" => vec![(200_000, 183)],
-        _ => return Err("unknown typed fixture mode".into()),
     };
     if cases.is_empty() {
         return Err("supply gas limits".into());
@@ -956,6 +1026,14 @@ pub(super) fn execute(
                 dir.join(format!("closing-state-{}.bare", hex(hash.as_ref()))),
                 norito::codec::encode_adaptive(stored),
             )?;
+        } else if overridden.is_some() && !map() {
+            // Explicit cases record whatever the stock World retains for the slot.
+            if let Some(value) = view.smart_contract_state().get(&path) {
+                fs::write(
+                    dir.join("closing-state.bare"),
+                    norito::codec::encode_adaptive(value),
+                )?;
+            }
         } else if !map() {
             let actual = view.smart_contract_state().get(&path);
             if decision == 1 && matches!(mode().as_str(), "write" | "arithmetic") {
