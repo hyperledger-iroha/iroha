@@ -156,7 +156,7 @@ fn invalid_payloads(algorithm: Algorithm, payload: &[u8]) -> Vec<Vec<u8>> {
             );
             cases.push(vec![0xff; 33]);
         }
-        Algorithm::MlDsa | Algorithm::MlDsa87 => {}
+        Algorithm::MlDsa | Algorithm::MlDsa87 | Algorithm::AigisSig2Sm3 => {}
         #[cfg(feature = "bls")]
         Algorithm::BlsNormal | Algorithm::BlsSmall => {
             let mut identity = vec![0; payload.len()];

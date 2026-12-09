@@ -84,21 +84,21 @@ fn receive_round(
         status.view
     ));
 
-    let [a, b, c, d, e, f] = peers;
+    let [p0, p1, p2, p3, p4, p5] = peers;
     let signed_vote =
         |claimed, signing, result| sign_for_block(vals, kind, claimed, signing, BLOCK, result);
-    let first = signed_vote(a, a, 1);
-    let conflict = signed_vote(a, a, 2);
+    let first = signed_vote(p0, p0, 1);
+    let conflict = signed_vote(p0, p0, 2);
     let inputs = [
         first,
         first,
-        signed_vote(b, a, 1),
-        signed_vote(f, f, 2),
+        signed_vote(p1, p0, 1),
+        signed_vote(p5, p5, 2),
         conflict,
-        signed_vote(b, b, 1),
-        signed_vote(c, c, 1),
-        signed_vote(d, d, 1),
-        signed_vote(e, e, 1),
+        signed_vote(p1, p1, 1),
+        signed_vote(p2, p2, 1),
+        signed_vote(p3, p3, 1),
+        signed_vote(p4, p4, 1),
     ];
     let mut first_packet = None;
     for (step, input) in inputs.into_iter().enumerate() {
@@ -161,7 +161,7 @@ fn receive_round(
                         (BLOCK, Hash32([1; 32]))
                     );
                     let signers: Vec<_> = decoded.signers.ones().collect();
-                    assert_eq!(signers, [a, b, c, d, e]);
+                    assert_eq!(signers, [p0, p1, p2, p3, p4]);
                     assert_eq!(signers.len(), vals.committee.q());
                     let indices = signers
                         .iter()
