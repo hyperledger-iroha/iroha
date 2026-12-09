@@ -60,9 +60,9 @@ function pinRows() {
     transfers: native.transfers.length, evmTransfers: native.transfers.filter((row) => row.log).length,
     voids: native.voids.length, voidLogs: native.voids.reduce((sum, row) => sum + row.logs.length, 0),
   }, {
-    directions: 6, evmDirections: 4, refusals: 33, treeLeaves: 512, treeRoots: 18,
+    directions: 8, evmDirections: 4, refusals: 33, treeLeaves: 512, treeRoots: 18,
     treePaths: 665, negatives: 6, examples: 3, historyLeaves: 40, historyRoots: 40,
-    historyPaths: 820, transfers: 3, evmTransfers: 2, voids: 2, voidLogs: 4,
+    historyPaths: 820, transfers: 4, evmTransfers: 2, voids: 2, voidLogs: 4,
   });
   for (const row of tree.trees) assert.equal(row.paths.length, row.count, `all ${row.count} tree positions`);
   for (const row of history.sizes) assert.equal(row.paths.length, row.size, `all ${row.size} history positions`);

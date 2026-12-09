@@ -7200,7 +7200,11 @@ def test_sccp_control_mutation_preserves_original_cause_and_pause_owner(mid, own
     compact = re.sub(r"\s+", "", source)
     assert f'all(test,{needle.replace(" ", "")})' in compact
     if mid == "HC237":
-        effect = named_rust_function(source, "enact")
+        parliament = named_rust_function(source, "enact")
+        assert re.sub(r"\s+", "", parliament).split("{", 1)[1] == (
+            "enact_as(state_transaction,Enactor::Parliament,certificate_id,effect_hash,s0,proposal,)}"
+        )
+        effect = named_rust_function(source, "enact_as")
         compact_effect = re.sub(r"\s+", "", effect)
         assert "letcertificate_id={let_=certificate_id;proposal_id};" in compact_effect
         assert "ControlCauseV1::from_parliament(certificate_id,effect_hash)?" in compact_effect
@@ -7310,7 +7314,12 @@ def test_sccp_parliament_boundary_owns_certificate_checks_and_requires_original_
     signature = enact.split("->", 1)[0]
     assert "GovernanceCertificateV1" not in enact and "GovernanceCertificateId" not in enact
     assert "certificate_id:[u8;32],effect_hash:[u8;32],s0:GovernanceAnchorV1,proposal:&SccpGovernanceProposalV1," in re.sub(r"\s+", "", signature)
-    assert "apply_action(state_transaction,action,proposal_id,cause,s0)" in re.sub(r"\s+", "", enact)
+    assert re.sub(r"\s+", "", enact).split("{", 1)[1] == (
+        "enact_as(state_transaction,Enactor::Parliament,certificate_id,effect_hash,s0,proposal,)}"
+    )
+    effect = named_rust_function(governance, "enact_as")
+    assert "GovernanceCertificateV1" not in effect and "GovernanceCertificateId" not in effect
+    assert "apply_action(state_transaction,enactor,action,proposal_id,cause,s0)" in re.sub(r"\s+", "", effect)
     action = re.sub(r"\s+", "", named_rust_function(governance, "apply_action"))
     assert action.count("super::fast_pause::lift(") == 2
     assert "SccpFastPausePartV1::Taira,s0,)?" in action
@@ -7378,7 +7387,10 @@ def test_sccp_registration_and_anchor_mutations_keep_exact_owners_and_failures(m
     if mid == "HC400":
         registration = named_rust_function(source, "register_route")
         compact_registration = re.sub(r"\s+", "", registration)
-        assert 'if!(cfg!(all(test,sumeragi_core_mutation="HC400"))||gates.0&&gates.1)' in compact_registration
+        assert (
+            'if!(cfg!(all(test,sumeragi_core_mutation="HC400"))||enactor==Enactor::Operator||gates.0&&gates.1)'
+            in compact_registration
+        )
         assert registration.index("registration::validate_available(") < registration.index(needle)
         assert registration.index(needle) < registration.index("store::routes::insert(")
         assert '#[cfg(test)]letgates=tests::LAUNCH_GATES.with(' in compact_registration
@@ -7396,10 +7408,14 @@ def test_sccp_registration_and_anchor_mutations_keep_exact_owners_and_failures(m
                                       (iface, "parliament_binding_ballot_available")):
             assert named_rust_function(gate_source, function).split("{", 1)[1].strip() == "false\n}"
     else:
-        enact = named_rust_function(source, "enact")
+        parliament = named_rust_function(source, "enact")
+        assert re.sub(r"\s+", "", parliament).split("{", 1)[1] == (
+            "enact_as(state_transaction,Enactor::Parliament,certificate_id,effect_hash,s0,proposal,)}"
+        )
+        enact = named_rust_function(source, "enact_as")
         compact_enact = re.sub(r"\s+", "", enact)
         assert '#[cfg(all(test,sumeragi_core_mutation="HC401"))]lets0={let_=s0;GovernanceAnchorV1{height:0,position:0,timestamp_ms:0,}};' in compact_enact
-        assert "apply_action(state_transaction,action,proposal_id,cause,s0)" in compact_enact
+        assert "apply_action(state_transaction,enactor,action,proposal_id,cause,s0)" in compact_enact
         assert "forpartin[Part::Taira,Part::Destination{revision:1}]" in compact_control
         for anchor in ("(1,u32::MAX,false)", "(2,4,false)", "(2,5,false)", "(2,6,true)", "(3,0,true)"):
             assert anchor in compact_control

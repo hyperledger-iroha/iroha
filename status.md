@@ -282,6 +282,9 @@ When last read (2026-11-09, height 12565) its selection was `f4f73c12…`, the r
 SoraFS selection; the binary each unit runs awaits the deployment owner's confirmation.
 Units 1-3 keep SoraFS data on `/data`. Stopping one unit takes the others' network time
 unhealthy and blocks writes for about 25 minutes. Idle chains create no empty blocks.
+On 2026-12-09 the owner approved a fresh genesis for Taira at the
+[account ID commitment](specs/account_id_commitment.md) cutover, which is not yet implemented;
+this chain's history will then be kept only as evidence.
 
 Its World held 122,025 entries at height 12563. Complete-World reads and proofs carry every
 entry, so `MAX_WORLD_STATE_SNAPSHOT_ENTRIES_V1` is now 262,144. Nodes and readers built before

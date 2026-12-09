@@ -39,6 +39,11 @@ pub(super) fn permission(cfg: &mut TestChainConfig, account: &AccountId) {
             SmartContractParameter::MaxOutputBytes(bytes),
         ));
     }
+    if let Some(items) = typed_guest::item_limit() {
+        cfg.genesis_parameters.push(Parameter::SmartContract(
+            iroha_data_model::parameter::SmartContractParameter::MaxOutputItems(items),
+        ));
+    }
     if missing_grant() {
         return;
     }
@@ -62,7 +67,7 @@ fn slot() -> &'static str {
 }
 fn artifact(pointer: bool) -> Result<Vec<u8>> {
     use iroha_data_model::smart_contract::{entrypoint::*, manifest::*};
-    let descriptor = ivm::EmbeddedContractInterfaceV1 {
+    let mut descriptor = ivm::EmbeddedContractInterfaceV1 {
         events: vec![],
         enum_types: vec![],
         permissions: vec![],
@@ -110,8 +115,20 @@ fn artifact(pointer: bool) -> Result<Vec<u8>> {
             },
         }],
     };
+    if typed_guest::item_limit().is_some() {
+        descriptor.states.push(ivm::EmbeddedStateDescriptor {
+            name: "reserve".into(),
+            ty: typed_guest::declaration()?,
+        });
+        descriptor.entrypoints[0]
+            .read_keys
+            .push("state:reserve".into());
+        descriptor.entrypoints[0]
+            .write_keys
+            .push("state:reserve".into());
+    }
     let metadata = ivm::ProgramMetadata {
-        max_cycles: 1000,
+        max_cycles: if typed() { typed_guest::cycles() } else { 1000 },
         ..Default::default()
     };
     let mut code = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);

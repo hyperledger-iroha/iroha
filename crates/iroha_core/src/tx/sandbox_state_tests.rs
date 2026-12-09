@@ -17,7 +17,8 @@ pub struct Credential {
 }
 /// Credentials of the special genesis account used to bootstrap state.
 pub static GENESIS_ACCOUNT: LazyLock<Credential> = LazyLock::new(|| {
-    let (id, key_pair) = gen_account_in(GENESIS_DOMAIN_ID.name());
+    // Ed25519, which the signed test genesis admits; the default ML-DSA is not admitted.
+    let (id, key_pair) = gen_ed25519_account();
     Credential {
         id,
         key: key_pair.into_parts().1,

@@ -386,6 +386,22 @@ fn det_r4_tc_high_pqc_locks_only() {
     );
 }
 
+/// §6.7: no view follows `u64::MAX`, so a TC of that view is dropped whole: `high_tc` and the
+/// lock stay as they were and the lock never rises above the view (as in Makoto `round_core`).
+#[test]
+fn tc_of_the_last_view_is_dropped_whole() {
+    let mut h = H::new(4, pick::set_a(0));
+    let b = h.block(u64::MAX, b"B");
+    let pqc = h.qc_q(VoteKind::Prepare, u64::MAX, &b);
+    let o = h.others(3, &[]);
+    let tc = h.tc(u64::MAX, &[(o[0], Some(pqc)), (o[1], None), (o[2], None)]);
+    let out = h.deliver(o[0], WireMessage::Tc(Box::new(tc)));
+    assert!(votes(&out).is_empty());
+    assert_eq!(h.core.high_pqc, None, "no lock from a TC of the last view");
+    assert!(h.core.high_tc.is_none());
+    assert_eq!(h.core.view, 0);
+}
+
 #[test]
 fn view_change_keeps_the_locked_execution() {
     let mut h = H::new(4, pick::set_b(0));

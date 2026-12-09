@@ -61,8 +61,9 @@ fn install_fixture_policy(state: &State, algorithms: Vec<Algorithm>) {
     .expect("publish fixture policy");
     parameters.commit();
 }
+/// Ed25519, which the batching fixtures assume; the default algorithm is ML-DSA.
 fn checked_random_keypair() -> KeyPair {
-    KeyPair::try_random().expect("generate checked admission batching keypair")
+    checked_random_keypair_with_algorithm(Algorithm::Ed25519)
 }
 fn checked_random_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
     KeyPair::try_random_with_algorithm(algorithm)

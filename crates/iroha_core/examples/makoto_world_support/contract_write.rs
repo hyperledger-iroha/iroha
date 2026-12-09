@@ -14,6 +14,7 @@ pub(super) fn selected() -> bool {
             "--contract-state-write"
                 | "--contract-state-clear"
                 | "--contract-state-reserved"
+                | "--contract-output-above"
                 | "--contract-output-exact"
                 | "--contract-output-short"
         )
@@ -21,6 +22,7 @@ pub(super) fn selected() -> bool {
 }
 pub(super) fn output_bytes() -> Option<NonZeroU64> {
     match env::args().nth(2).as_deref() {
+        Some("--contract-output-above") => NonZeroU64::new(228),
         Some("--contract-output-exact") => NonZeroU64::new(227),
         Some("--contract-output-short") => NonZeroU64::new(226),
         _ => None,

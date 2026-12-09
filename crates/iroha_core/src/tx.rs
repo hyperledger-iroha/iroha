@@ -1890,6 +1890,20 @@ impl<'tx> AcceptedTransaction<'tx> {
         signature_check: SignatureCheck,
         prepared: Option<&PreparedTransactionMetadata>,
     ) -> Result<(), AcceptTransactionFail> {
+        // A bundle lies outside the signed payload and its hash, and a single-key authority
+        // carries none. Refuse it before any prechecked, overridden or fast-path verdict, as
+        // `SignedTransaction::verify_signature` does.
+        if tx.multisig_signatures().is_some()
+            && matches!(
+                tx.authority().controller(),
+                iroha_data_model::account::AccountController::Single(_)
+            )
+        {
+            return Err(Self::signature_admission_failure(
+                tx,
+                &TransactionSignatureError::UnexpectedMultisigSignatures,
+            ));
+        }
         match signature_check {
             SignatureCheck::Override(result) => {
                 return result.map_err(|error| Self::signature_admission_failure(tx, &error));
@@ -5744,7 +5758,6 @@ pub mod tests {
     use iroha_executor_data_model::isi::multisig::{
         DEFAULT_MULTISIG_TTL_MS, MultisigApprove, MultisigRegister, MultisigSpec,
     };
-    use iroha_genesis::GENESIS_DOMAIN_ID;
     use iroha_logger::Level;
     use iroha_model_base::chain::ChainId;
     use iroha_model_base::domain::DomainId;
@@ -5792,8 +5805,14 @@ pub mod tests {
     fn checked_fixture_keypair(seed: Vec<u8>, algorithm: Algorithm) -> KeyPair {
         KeyPair::try_from_seed(seed, algorithm).expect("test fixture key derivation should succeed")
     }
+    /// Ed25519, which [`transaction_fixture_policy`] admits; the default ML-DSA is not admitted.
     fn checked_random_tx_keypair() -> KeyPair {
-        KeyPair::try_random().expect("transaction fixture key generation should succeed")
+        checked_random_tx_keypair_with_algorithm(Algorithm::Ed25519)
+    }
+    /// An account [`transaction_fixture_policy`] admits and the single-Ed25519 paths accept.
+    fn gen_ed25519_account() -> (AccountId, KeyPair) {
+        let keypair = checked_random_tx_keypair();
+        (AccountId::new(keypair.public_key().clone()), keypair)
     }
     fn checked_random_tx_keypair_with_algorithm(algorithm: Algorithm) -> KeyPair {
         KeyPair::try_random_with_algorithm(algorithm)
@@ -5808,7 +5827,7 @@ pub mod tests {
     fn tx_fixture_key_generation_preserves_algorithms() {
         assert_eq!(
             checked_random_tx_keypair().public_key().algorithm(),
-            Algorithm::default()
+            Algorithm::Ed25519
         );
         for algorithm in [Algorithm::Ed25519, Algorithm::Secp256k1] {
             assert_eq!(
@@ -5833,7 +5852,7 @@ pub mod tests {
         Account::new(account_id.clone())
     }
     fn world_with_authority(domain: &str) -> (World, AccountId, KeyPair) {
-        let (authority_id, key_pair) = gen_account_in(domain);
+        let (authority_id, key_pair) = gen_ed25519_account();
         let domain_id = DomainId::try_new(domain, "universal").expect("domain id");
         let domain = Domain::new(domain_id.clone()).build(&authority_id);
         let account = new_account_in_domain(&authority_id, &domain_id).build(&authority_id);
@@ -6386,7 +6405,7 @@ pub mod tests {
     }
     #[test]
     fn multisig_authority_rejected_with_stable_code() {
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (authority, keypair) = gen_ed25519_account();
         let mut builder = TransactionBuilder::new(
             test_network_id(),
             authority.clone(),
@@ -6700,7 +6719,7 @@ pub mod tests {
         use iroha_model_base::domain::DomainId;
         let chain: ChainId = "multisig-role-only".parse().unwrap();
         let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
-        let (authority_id, keypair) = gen_account_in("wonderland");
+        let (authority_id, keypair) = gen_ed25519_account();
         let domain = Domain::new(domain_id.clone()).build(&authority_id);
         let account = new_account_in_domain(&authority_id, &domain_id).build(&authority_id);
         let mut world = World::with([domain], [account], []);
@@ -6963,9 +6982,9 @@ pub mod tests {
     #[test]
     fn lane_validator_gating_ignores_non_governance_transactions() {
         let chain: ChainId = "lane-validator-gating-plain-transfer".parse().unwrap();
-        let (authority, authority_keypair) = gen_account_in("wonderland");
-        let (validator_a, _) = gen_account_in("wonderland");
-        let (validator_b, _) = gen_account_in("wonderland");
+        let (authority, authority_keypair) = gen_ed25519_account();
+        let (validator_a, _) = gen_ed25519_account();
+        let (validator_b, _) = gen_ed25519_account();
         let domain_id = DomainId::try_new("wonderland", "universal").expect("domain id");
         let domain = Domain::new(domain_id.clone()).build(&authority);
         let authority_account = new_account_in_domain(&authority, &domain_id).build(&authority);
@@ -7505,7 +7524,7 @@ pub mod tests {
     #[test]
     fn missing_authority_rejected_for_non_multisig_transaction() {
         let chain: ChainId = "missing-authority-regular".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (authority, keypair) = gen_ed25519_account();
         let world = World::new();
         let mut config = crate::sumeragi::test_chain::TestChainConfig::new(world, 1_000);
         config.chain_id = chain;
@@ -7591,7 +7610,7 @@ pub mod tests {
     #[test]
     fn missing_authority_self_register_allows_transaction() {
         let chain: ChainId = "missing-authority-self-register".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (authority, keypair) = gen_ed25519_account();
         let world = World::new();
         let mut config = crate::sumeragi::test_chain::TestChainConfig::new(world, 1_000);
         config.chain_id = chain;
@@ -7644,7 +7663,7 @@ pub mod tests {
     #[test]
     fn existing_authority_self_register_rejects_repetition_without_mutation() {
         let chain: ChainId = "existing-authority-self-register".parse().unwrap();
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (authority, keypair) = gen_ed25519_account();
         let existing = Account::new(authority.clone()).build(&authority);
         let world = World::with([], [existing], []);
         let mut config = crate::sumeragi::test_chain::TestChainConfig::new(world, 1_000);
@@ -7713,7 +7732,7 @@ pub mod tests {
     #[test]
     fn missing_authority_multisig_approve_reaches_instruction_validation() {
         let chain: ChainId = "missing-authority-multisig-approve".parse().unwrap();
-        let (missing_authority, keypair) = gen_account_in("wonderland");
+        let (missing_authority, keypair) = gen_ed25519_account();
         let multisig_account = AccountId::new(checked_random_tx_keypair().public_key().clone());
         let instructions_hash = HashOf::new(&Vec::<InstructionBox>::new());
         let world = World::new();
@@ -8100,7 +8119,7 @@ pub mod tests {
     }
     #[test]
     fn accepted_transaction_caches_hashes_and_encoded_length() {
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (authority, keypair) = gen_ed25519_account();
         let instruction = Log::new(Level::INFO, "cache".into());
         let signed = TransactionBuilder::new(
             test_network_id(),
@@ -8151,7 +8170,7 @@ pub mod tests {
     }
     #[test]
     fn single_ed25519_fast_path_requires_ed25519_key_and_signature_shape() {
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (authority, keypair) = gen_ed25519_account();
         let signed = TransactionBuilder::new(
             test_network_id(),
             authority,
@@ -8255,7 +8274,7 @@ pub mod tests {
     }
     #[test]
     fn accept_with_canonical_signed_bytes_reuses_payload_cache() {
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (authority, keypair) = gen_ed25519_account();
         // This test exercises live ingress, so creation must use its network clock.
         let time_source = TimeSource::new_fixed(super::current_unix_time());
         let signed = TransactionBuilder::new_with_time_source(
@@ -8299,7 +8318,7 @@ pub mod tests {
     }
     #[test]
     fn decoded_versioned_signed_transaction_prepares_exact_length_from_payload() {
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (authority, keypair) = gen_ed25519_account();
         // This test exercises live ingress, so creation must use its network clock.
         let time_source = TimeSource::new_fixed(super::current_unix_time());
         let signed = TransactionBuilder::new_with_time_source(
@@ -8470,7 +8489,7 @@ pub mod tests {
     }
     #[test]
     fn decoded_versioned_signed_transaction_owned_supports_ed25519_prechecked_accept() {
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (authority, keypair) = gen_ed25519_account();
         // This test exercises live ingress, so creation must use its network clock.
         let time_source = TimeSource::new_fixed(super::current_unix_time());
         let signed = TransactionBuilder::new_with_time_source(
@@ -8583,6 +8602,132 @@ pub mod tests {
         );
     }
     #[test]
+    fn every_signature_path_rejects_multisig_bundle_on_single_authority() {
+        let (authority, keypair) = gen_ed25519_account();
+        let honest = TransactionBuilder::new(
+            test_network_id(),
+            authority,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions([Log::new(Level::INFO, "relayed single-key intent".into())])
+        .sign(keypair.private_key());
+        // A relay cannot sign as the authority, but the bundle lies outside the signed
+        // payload and its hash, so it can attach its own entry to the copy it forwards first.
+        let relay = checked_random_tx_keypair();
+        let mut relayed = honest.clone();
+        relayed.set_multisig_signatures(
+            iroha_data_model::transaction::signed::MultisigSignatures::new(vec![
+                iroha_data_model::transaction::signed::MultisigSignature::new(
+                    relay.public_key().clone(),
+                    checked_signature_of(relay.private_key(), honest.payload()),
+                ),
+            ]),
+        );
+        assert_eq!(relayed.hash(), honest.hash());
+        assert_eq!(
+            relayed.verify_signature(),
+            Err(TransactionSignatureError::UnexpectedMultisigSignatures)
+        );
+        // The bundle does not change the fast-path shape; the admission check refuses it.
+        assert!(AcceptedTransaction::has_single_ed25519_signature(&relayed));
+        assert!(AcceptedTransaction::parsed_single_ed25519_key(&relayed).is_some());
+        assert!(AcceptedTransaction::has_single_ed25519_signature(&honest));
+        assert!(AcceptedTransaction::parsed_single_ed25519_key(&honest).is_some());
+        let crypto = transaction_fixture_policy();
+        let now = honest.creation_time();
+        let network = test_network_id();
+        let limits = TransactionParameters::default();
+        let assert_unexpected_bundle =
+            |result: Result<(), AcceptTransactionFail>, path: &str| match result.expect_err(path) {
+                AcceptTransactionFail::SignatureVerification(failure) => {
+                    assert_eq!(failure.code(), SignatureRejectionCode::MalformedSignature);
+                    assert_eq!(
+                        failure.detail,
+                        TransactionSignatureError::UnexpectedMultisigSignatures.to_string(),
+                        "{path}"
+                    );
+                }
+                other => panic!("{path} returned an unrelated rejection: {other:?}"),
+            };
+        let validate = |tx: &SignedTransaction, path: &str| {
+            let prepared = AcceptedTransaction::prepare_signed_metadata(tx);
+            match path {
+                "batch signature override" => {
+                    AcceptedTransaction::validate_with_now_with_signature_result_and_prepared_metadata(
+                        tx,
+                        &network,
+                        Duration::ZERO,
+                        limits,
+                        &crypto,
+                        now,
+                        Some(Ok(())),
+                        &prepared,
+                    )
+                }
+                "single Ed25519 precheck" => {
+                    AcceptedTransaction::validate_with_now_after_single_ed25519_precheck_and_prepared_metadata(
+                        tx,
+                        &network,
+                        Duration::ZERO,
+                        limits,
+                        &crypto,
+                        now,
+                        &prepared,
+                    )
+                }
+                "prepared verification" => {
+                    AcceptedTransaction::validate_with_now_and_prepared_metadata(
+                        tx,
+                        &network,
+                        Duration::ZERO,
+                        limits,
+                        &crypto,
+                        now,
+                        &prepared,
+                    )
+                }
+                "unprepared verification" => AcceptedTransaction::validate_with_now(
+                    tx,
+                    &network,
+                    Duration::ZERO,
+                    limits,
+                    &crypto,
+                    now,
+                ),
+                other => panic!("unknown signature path {other}"),
+            }
+        };
+        for path in [
+            "batch signature override",
+            "single Ed25519 precheck",
+            "prepared verification",
+            "unprepared verification",
+        ] {
+            validate(&honest, path)
+                .unwrap_or_else(|error| panic!("{path} refused the honest copy: {error:?}"));
+            assert_unexpected_bundle(validate(&relayed, path), path);
+        }
+        // Torii ingress decodes the relayed envelope and takes its batch-precheck path.
+        let decoded = DecodedVersionedSignedTransaction::decode_versioned_owned(
+            <SignedTransaction as iroha_version::codec::EncodeVersioned>::encode_versioned(
+                &relayed,
+            ),
+        )
+        .expect("decoding does not refuse a bundle on a single-key authority");
+        assert!(decoded.single_ed25519_precheck_parts().is_some());
+        assert_unexpected_bundle(
+            decoded
+                .into_accepted_after_single_ed25519_precheck(
+                    &network,
+                    Duration::ZERO,
+                    limits,
+                    &crypto,
+                )
+                .map(drop),
+            "Torii decoded precheck",
+        );
+    }
+    #[test]
     fn decoded_versioned_signed_transaction_rejects_malformed_payloads() {
         let (authority, keypair) = gen_account_in("wonderland");
         let signed = TransactionBuilder::new(
@@ -8602,7 +8747,7 @@ pub mod tests {
         assert!(DecodedVersionedSignedTransaction::decode_versioned(&versioned).is_err());
     }
     fn accepted_hash_carriers() -> [TransactionEntrypoint; 3] {
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (authority, keypair) = gen_ed25519_account();
         let mut builder = TransactionBuilder::new(
             test_network_id(),
             authority.clone(),
@@ -8757,7 +8902,7 @@ pub mod tests {
 
     #[test]
     fn accepted_transaction_entrypoint_encoded_lengths_match_norito_frames() {
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (authority, keypair) = gen_ed25519_account();
         let signed = TransactionBuilder::new(
             test_network_id(),
             authority.clone(),
@@ -9086,7 +9231,7 @@ pub mod tests {
     }
     #[test]
     fn accept_with_time_source_uses_mock_clock() {
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (authority, keypair) = gen_ed25519_account();
         let (handle, time_source) = TimeSource::new_mock(Duration::from_secs(5));
         let mut builder = TransactionBuilder::new_with_time_source(
             test_network_id(),
@@ -9230,8 +9375,8 @@ pub mod tests {
     }
     #[test]
     fn borrowed_entrypoint_signature_precheck_skips_only_the_signature() {
-        let (authority, keypair) = gen_account_in("wonderland");
-        let (impostor_id, impostor) = gen_account_in("wonderland");
+        let (authority, keypair) = gen_ed25519_account();
+        let (impostor_id, impostor) = gen_ed25519_account();
         let build = |signer_id: &AccountId, signer: &KeyPair| {
             let mut builder = TransactionBuilder::new(
                 test_network_id(),
@@ -9734,7 +9879,7 @@ pub mod tests {
     }
     #[test]
     fn durable_replay_validation_does_not_reapply_live_nts_policy() {
-        let (authority, keypair) = gen_account_in("wonderland");
+        let (authority, keypair) = gen_ed25519_account();
         let trigger_id: iroha_data_model::trigger::TriggerId =
             "nts-replay-trigger".parse().expect("trigger id");
         let tx = TransactionBuilder::new(
@@ -11209,7 +11354,7 @@ pub mod tests {
         use iroha_data_model::transaction::{Executable, TransactionBuilder};
         use std::time::Duration;
         // Build a valid signed transaction with an oversized IVM bytecode blob
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (authority_id, kp) = gen_ed25519_account();
         // Limit bytecode size to 1024 bytes for this test
         let default_limits = TransactionParameters::default();
         let limits = TransactionParameters::with_max_signatures(
@@ -11250,7 +11395,7 @@ pub mod tests {
         use iroha_data_model::transaction::{Executable, TransactionBuilder};
         use std::time::Duration;
         const BYTECODE_LIMIT: u64 = 1021;
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (authority_id, kp) = gen_ed25519_account();
         // Use an exact bytecode-size limit that can be represented by the 49-byte baseline
         // metadata header plus a valid literal-prefix alignment.
         let default_limits = TransactionParameters::default();
@@ -11296,7 +11441,7 @@ pub mod tests {
     fn ivm_missing_gas_bound_rejected_at_admission() {
         use iroha_data_model::transaction::{Executable, TransactionBuilder};
         use std::time::Duration;
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (authority_id, kp) = gen_ed25519_account();
         let prog = minimal_ivm_program(1);
         let tx = TransactionBuilder::new(
             test_network_id(),
@@ -11356,7 +11501,7 @@ pub mod tests {
     fn ivm_proved_missing_gas_bound_rejected_at_admission() {
         use iroha_data_model::transaction::{Executable, IvmProved, TransactionBuilder};
         use std::time::Duration;
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (authority_id, kp) = gen_ed25519_account();
         let prog = minimal_ivm_program(1);
         let tx = TransactionBuilder::new(
             test_network_id(),
@@ -11400,7 +11545,7 @@ pub mod tests {
             Executable, TransactionBuilder, executable::ContractInvocation,
         };
         use std::time::Duration;
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (authority_id, kp) = gen_ed25519_account();
         let tx = TransactionBuilder::new(
             test_network_id(),
             authority_id.clone(),
@@ -11441,7 +11586,7 @@ pub mod tests {
     }
     #[test]
     fn mixed_batch_missing_gas_bound_rejected_at_admission() {
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (authority_id, kp) = gen_ed25519_account();
         let call = ContractInvocation {
             contract_address: "irohac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjq3qexfh"
                 .parse()
@@ -11483,7 +11628,7 @@ pub mod tests {
     }
     #[test]
     fn empty_executable_batch_rejected_at_admission() {
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (authority_id, kp) = gen_ed25519_account();
         let tx = TransactionBuilder::new(
             test_network_id(),
             authority_id,
@@ -11509,7 +11654,7 @@ pub mod tests {
     #[test]
     fn transaction_size_limit_enforced() {
         use std::time::Duration;
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (authority_id, kp) = gen_ed25519_account();
         let mut metadata = Metadata::default();
         metadata.insert(
             "blob".parse().expect("metadata key"),
@@ -11601,7 +11746,7 @@ pub mod tests {
     }
     #[test]
     fn signed_attachment_admission_preserves_original_local_cause_and_same_source_retry() {
-        let (authority, key) = gen_account_in("wonderland");
+        let (authority, key) = gen_ed25519_account();
         let tx = TransactionBuilder::new(
             test_network_id(),
             authority,
@@ -11667,7 +11812,7 @@ pub mod tests {
 
     #[test]
     fn advisory_transaction_proof_cannot_authorize_admission_or_execution() {
-        let (authority, key) = gen_account_in("wonderland");
+        let (authority, key) = gen_ed25519_account();
         let source = TransactionBuilder::new(
             test_network_id(),
             authority,
@@ -11712,7 +11857,7 @@ pub mod tests {
             IvmProved, SignedAttachmentPlanV1, SignedAttachmentsV1,
             signed_attachments::PlannedActionV1,
         };
-        let (authority, key) = gen_account_in("wonderland");
+        let (authority, key) = gen_ed25519_account();
         let mut plan = SignedAttachmentPlanV1::new();
         plan.push_action(
             PlannedActionV1::ivm_proved_execution(&carrier_attachment(
@@ -11824,7 +11969,7 @@ pub mod tests {
             PlannedActionV1, PlannedAttachmentV1, SignedAttachmentOccurrenceV1,
             SignedAttachmentPlanV1, SignedAttachmentsV1,
         };
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (authority_id, kp) = gen_ed25519_account();
         let limits = TransactionParameters::default();
         let builder = || {
             TransactionBuilder::new(
@@ -12052,7 +12197,7 @@ pub mod tests {
     #[test]
     fn ceiling_sized_carrier_passes_size_checks_but_requires_an_authoritative_route() {
         use iroha_data_model::transaction::signed_attachments::SIGNED_ATTACHMENT_OCCURRENCE_MAX_BYTES_V1;
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (authority_id, kp) = gen_ed25519_account();
         let signed_with = |attachment: &ProofAttachment| {
             TransactionBuilder::new(
                 test_network_id(),
@@ -12143,7 +12288,7 @@ pub mod tests {
             ActionRoleV1, AttachmentKindV1, AttachmentRoleV1, PlannedActionV1, PlannedAttachmentV1,
             SIGNED_ATTACHMENT_OCCURRENCE_MAX_BYTES_V1, SignedAttachmentPlanV1,
         };
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (authority_id, kp) = gen_ed25519_account();
         let defaults = TransactionParameters::default();
         let log = || Log::new(Level::INFO, "ceiling".to_owned());
         let log_wire_id = iroha_data_model::isi::instruction_wire_id(&InstructionBox::from(log()))
@@ -12205,7 +12350,7 @@ pub mod tests {
     #[test]
     fn attachments_decompressed_limit_enforced() {
         use std::time::Duration;
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (authority_id, kp) = gen_ed25519_account();
         let proof = ProofBox::new("halo2/ipa".into(), vec![0u8; 192]);
         let vk_id = VerifyingKeyId::new("halo2/ipa", "vk_limit");
         let attachment = ProofAttachment::new_ref("halo2/ipa".into(), proof, vk_id);
@@ -12250,7 +12395,7 @@ pub mod tests {
     #[test]
     fn malformed_proof_attachments_rejected_at_transaction_admission() {
         use std::time::Duration;
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (authority_id, kp) = gen_ed25519_account();
         let crypto_cfg = transaction_fixture_policy();
         let limits = TransactionParameters::default();
         let mut zero_vk_commitment = ProofAttachment::new_ref(
@@ -12365,7 +12510,7 @@ pub mod tests {
         use iroha_data_model::isi::Log;
         use iroha_logger::Level;
         use std::time::Duration;
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (authority_id, kp) = gen_ed25519_account();
         let tx = TransactionBuilder::new(
             test_network_id(),
             authority_id.clone(),
@@ -12409,7 +12554,7 @@ pub mod tests {
         use iroha_data_model::isi::Log;
         use iroha_logger::Level;
         use std::time::Duration;
-        let (authority_id, kp) = gen_account_in("wonderland");
+        let (authority_id, kp) = gen_ed25519_account();
         let tx = TransactionBuilder::new(
             test_network_id(),
             authority_id.clone(),
@@ -12626,8 +12771,8 @@ pub mod tests {
     #[test]
     fn signature_verification_result_reports_invalid_signature() {
         use std::time::Duration;
-        let (authority_id, kp) = gen_account_in("wonderland");
-        let (other_id, _other_kp) = gen_account_in("underland");
+        let (authority_id, kp) = gen_ed25519_account();
+        let (other_id, _other_kp) = gen_ed25519_account();
         let tx = TransactionBuilder::new(
             test_network_id(),
             authority_id,
@@ -15300,9 +15445,9 @@ pub mod tests {
     #[test]
     fn faucet_claim_marker_is_authority_scoped_and_consumed_once() {
         let chain: ChainId = "faucet-claim-consumed-once".parse().expect("chain id");
-        let (faucet, faucet_keypair) = gen_account_in("faucet");
-        let (other, other_keypair) = gen_account_in("other-faucet");
-        let (recipient, _) = gen_account_in("faucet-recipient");
+        let (faucet, faucet_keypair) = gen_ed25519_account();
+        let (other, other_keypair) = gen_ed25519_account();
+        let (recipient, _) = gen_ed25519_account();
         let (domain, definition_id, definition) = faucet_test_asset_definition(&faucet);
         let original_chain = || {
             let world = World::with_assets(

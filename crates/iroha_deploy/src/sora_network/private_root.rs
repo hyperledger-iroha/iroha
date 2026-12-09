@@ -779,6 +779,7 @@ fn private_genesis(
             iroha_crypto::Algorithm::Ed25519,
             iroha_crypto::Algorithm::Secp256k1,
             iroha_crypto::Algorithm::BlsNormal,
+            iroha_crypto::Algorithm::MlDsa,
         ])
         .expect("explicit canonical genesis producer policy"),
     )
@@ -985,6 +986,12 @@ mod tests {
             spec.scope()
         );
         assert_eq!(manifest.chain_discriminant(), 753);
+        assert!(
+            manifest
+                .crypto_admission_policy()
+                .allows(iroha_crypto::Algorithm::default()),
+            "private roots must admit the default SDK signing algorithm"
+        );
         assert_ne!(
             actual.stake_asset_id,
             iroha_config::parameters::defaults::nexus::fees::fee_asset_id()

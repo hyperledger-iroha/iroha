@@ -5,7 +5,9 @@
 //! first requires paid exhaustion at every supplied budget, then removes the
 //! retained scalar in a funded successor. gas and scan-gas require exhaustion.
 use super::*;
-use iroha_data_model::executor::fault::{IvmFaultKindV1, IvmFaultV1};
+use iroha_data_model::executor::fault::{
+    IvmFaultKindV1, IvmFaultPositionV1, IvmFaultV1, NumericFaultV1, PointerAbiFaultV1,
+};
 use iroha_model_base::state_path::StatePath;
 use iroha_primitives::{
     numeric::Quantity,
@@ -26,6 +28,18 @@ pub(crate) fn typed() -> bool {
 }
 fn mode() -> String {
     env::args().nth(4).unwrap_or_default()
+}
+pub(super) fn item_limit() -> Option<NonZeroU64> {
+    if typed() && mode() == "items" {
+        let raw = env::args().nth(5).expect("item limit");
+        let limit = raw.parse().expect("item limit integer");
+        assert!((1..=3).contains(&limit));
+        return NonZeroU64::new(limit);
+    }
+    None
+}
+pub(super) fn cycles() -> u64 {
+    if mode() == "cycle" { 14 } else { 1000 }
 }
 pub(super) fn native_slot() -> bool {
     mode() == "native"
@@ -239,6 +253,82 @@ fn arithmetic(
     words.push(0x200c0600);
     Ok(())
 }
+/// Exercise each reachable numeric rejection with canonical typed operands.
+fn numeric_rejection(words: &mut Vec<u32>, literals: &mut Vec<Vec<u8>>, mode: &str) -> Result<()> {
+    let tiny = format!("0.{}1", "0".repeat(27));
+    let large = format!("1{}", "0".repeat(100));
+    let (call, left, right) = match mode {
+        "math-mantissa" => (
+            SYSCALL_DECIMAL_MUL,
+            number(&Ty::Decimal, &large)?,
+            number(&Ty::Decimal, &large)?,
+        ),
+        "math-scale" => (
+            SYSCALL_DECIMAL_MUL,
+            number(&Ty::Decimal, &tiny)?,
+            number(&Ty::Decimal, "0.1")?,
+        ),
+        "math-repeat" => (
+            SYSCALL_DECIMAL_DIV_EXACT,
+            number(&Ty::Decimal, "1")?,
+            number(&Ty::Decimal, "3")?,
+        ),
+        "math-exact-scale" => (
+            SYSCALL_DECIMAL_DIV_EXACT,
+            number(&Ty::Decimal, &tiny)?,
+            number(&Ty::Decimal, "2")?,
+        ),
+        "math-bad-scale" | "math-rounding" => (
+            SYSCALL_DECIMAL_DIV_ROUND,
+            number(&Ty::Decimal, "4")?,
+            number(&Ty::Decimal, "2")?,
+        ),
+        "math-inexact" => (
+            SYSCALL_DECIMAL_TO_INT_EXACT,
+            number(&Ty::Decimal, "0.5")?,
+            vec![],
+        ),
+        "math-negative-quantity" => (SYSCALL_QUANTITY_FROM_INT, number(&Ty::Int, "-1")?, vec![]),
+        "math-underflow" => (
+            SYSCALL_QUANTITY_SUB,
+            number(&Ty::Quantity, "1")?,
+            number(&Ty::Quantity, "2")?,
+        ),
+        "math-mode" | "math-reserved" | "math-address" => (
+            SYSCALL_INT_ADD,
+            number(&Ty::Int, "1")?,
+            number(&Ty::Int, "2")?,
+        ),
+        "math-root" => (SYSCALL_INT_ISQRT, number(&Ty::Int, "-1")?, vec![]),
+        _ => return Err("unknown numeric rejection".into()),
+    };
+    literals.push(left);
+    words.extend([
+        0x20060c00, 0x340a0003, 0x200b0000, 0x200c0000, 0x200d0000, 0x200e0000, 0x200f0000,
+    ]);
+    if !right.is_empty() {
+        literals.push(right);
+        words.push(0x340b0004);
+    }
+    match mode {
+        "math-bad-scale" | "math-rounding" => {
+            literals.push(number(
+                &Ty::Int,
+                if mode == "math-rounding" { "2" } else { "29" },
+            )?);
+            words.push(0x340c0005);
+            if mode == "math-rounding" {
+                words.push(0x200d0007);
+            }
+        }
+        "math-mode" => words.push(0x200e0002),
+        "math-reserved" => words.push(0x200c0001),
+        "math-address" => words.push(0x200a0000),
+        _ => {}
+    }
+    words.extend([0x62000000 | call, 0x200c0600]);
+    Ok(())
+}
 pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result<()> {
     let ty = scalar()?;
     let mode = mode();
@@ -250,7 +340,30 @@ pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result
     };
     let mut literals = vec![path];
     let mut words = vec![];
-    if native_slot() {
+    if item_limit().is_some() {
+        let reserve: StatePath = "reserve".parse()?;
+        literals.push(encode_tlv(
+            Ptr::NoritoBytes,
+            &norito::encode_canonical(&reserve)?,
+        )?);
+        literals.push(encode_tlv(Ptr::NoritoBytes, &record(&ty, true)?)?);
+        literals.push(encode_tlv(Ptr::NoritoBytes, &record(&ty, false)?)?);
+        for slot in 0..2 {
+            // The exact predecessor presence selects insert or replacement.
+            words.extend([
+                0x340a0000 | slot,
+                call(SYSCALL_STATE_HAS),
+                0x20080a00,
+                0x340a0000 | slot,
+                0x340b0002,
+                0x34090003,
+                0x0209090b,
+                0x10090908,
+                0x010b0b09,
+                call(SYSCALL_STATE_SET),
+            ]);
+        }
+    } else if native_slot() {
         words.extend([0x340a0000, call(SYSCALL_STATE_HAS)]);
     } else if map() {
         // Preserve the protected result pointer while r12 carries the page limit.
@@ -325,8 +438,13 @@ pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result
             0x340a0000,
             call(SYSCALL_STATE_COUNT),
         ]);
-        if matches!(ty, Ty::Int | Ty::Decimal) {
+        if mode.starts_with("math-") {
+            numeric_rejection(&mut words, &mut literals, &mode)?;
+        } else if matches!(ty, Ty::Int | Ty::Decimal) {
             arithmetic(&mut words, &mut literals, &ty, &mode)?;
+        }
+        if mode == "divide-word" {
+            words.push(0x14080000); // DIV r8,r0,r0
         }
         if matches!(mode.as_str(), "clear" | "remove" | "remove-gas") {
             words.extend([
@@ -337,7 +455,16 @@ pub(super) fn append(code: &mut Vec<u8>, header: usize, path: Vec<u8>) -> Result
             ]);
         }
     }
-    words.extend([0x310c0000, 0x200a0c00, 0x200b0001, 0x48000100]);
+    if mode == "abort" {
+        words.push(call(SYSCALL_ABORT));
+    }
+    if mode == "bad-result" {
+        // Write a well-formed result table containing an invalid Unit word.
+        words.extend([0x20080001, 0x310c0800]);
+    } else if mode != "no-result" {
+        words.push(0x310c0000);
+    }
+    words.extend([0x200a0c00, 0x200b0001, 0x48000100]);
     let size = literals.iter().map(Vec::len).sum::<usize>();
     let pad = (4 - (code.len() - header + size) % 4) % 4;
     code.extend(b"LTLB");
@@ -364,9 +491,48 @@ pub(crate) fn capture_fault(output: &Path, fault: &IvmFaultV1) -> Result<u8> {
         norito::codec::encode_adaptive(fault),
     )?;
     fs::write(output.join("fault.txt"), format!("{fault:?}"))?;
+    let expected = match mode().as_str() {
+        "math-mantissa" => Some(NumericFaultV1::MantissaOverflow),
+        "math-scale" => Some(NumericFaultV1::ScaleOverflow),
+        "math-repeat" => Some(NumericFaultV1::RepeatingDecimal),
+        "math-exact-scale" => Some(NumericFaultV1::ExactDivisionScaleOverflow),
+        "math-bad-scale" => Some(NumericFaultV1::InvalidScale),
+        "math-inexact" => Some(NumericFaultV1::InexactConversion),
+        "math-negative-quantity" => Some(NumericFaultV1::NegativeQuantity),
+        "math-underflow" => Some(NumericFaultV1::QuantityUnderflow),
+        "math-rounding" => Some(NumericFaultV1::InvalidRoundingMode),
+        "math-mode" => Some(NumericFaultV1::InvalidFailureMode),
+        "math-reserved" => Some(NumericFaultV1::ReservedRegisterNonZero),
+        "math-root" => Some(NumericFaultV1::NegativeSquareRoot),
+        _ => None,
+    };
+    if let Some(detail) = expected {
+        assert_eq!(fault.kind, IvmFaultKindV1::Numeric(detail));
+    }
+    let boundary = match mode().as_str() {
+        "cycle" => Some((IvmFaultKindV1::ExceededMaxCycles, 56)),
+        "abort" => Some((IvmFaultKindV1::AssertionFailed, 68)),
+        "no-result" => Some((IvmFaultKindV1::AssertionFailed, 72)),
+        "bad-result" => Some((IvmFaultKindV1::DecodeError, 80)),
+        "math-address" => Some((
+            IvmFaultKindV1::PointerAbi(PointerAbiFaultV1::InvalidAddress),
+            100,
+        )),
+        "divide-word" => Some((IvmFaultKindV1::AssertionFailed, 64)),
+        "items" => Some((IvmFaultKindV1::HostOutputItemsExceeded, 76)),
+        _ => None,
+    };
+    if let Some((kind, pc_offset)) = boundary {
+        assert_eq!(fault.kind, kind);
+        assert_eq!(
+            fault.site.position,
+            IvmFaultPositionV1::Execute { pc_offset }
+        );
+    }
     Ok(match fault.kind {
         IvmFaultKindV1::OutOfGas => 180,
         IvmFaultKindV1::PermissionDenied => 182,
+        IvmFaultKindV1::HostOutputItemsExceeded => 184,
         _ => 183,
     })
 }
@@ -397,6 +563,14 @@ pub(super) fn execute(
         )?;
     }
     let mut cases = match mode().as_str() {
+        "items" => {
+            let decision = if item_limit().unwrap().get() == 1 {
+                184
+            } else {
+                1
+            };
+            vec![(200_000, decision), (200_000, decision)]
+        }
         "write" | "arithmetic" | "scan" | "count" | "empty" | "full-page" => {
             let budget = env::args()
                 .nth(5)
@@ -408,13 +582,14 @@ pub(super) fn execute(
         "clear" | "remove" => vec![(200_000, 1)],
         "native" => vec![(200_000, 182)],
         "wrong" | "bad-record" | "bad-path" | "zero-limit" | "bad-cursor" | "wrong-scope"
-        | "bad-limit" | "divide" | "pointer" => {
+        | "bad-limit" | "divide" | "pointer" | "cycle" | "abort" | "bad-result" | "no-result" => {
             vec![(200_000, 183)]
         }
         "gas" | "scan-gas" | "remove-gas" => env::args()
             .skip(5)
             .map(|s| Ok((s.parse()?, 180)))
             .collect::<Result<Vec<_>>>()?,
+        other if other.starts_with("math-") || other == "divide-word" => vec![(200_000, 183)],
         _ => return Err("unknown typed fixture mode".into()),
     };
     if cases.is_empty() {
@@ -448,7 +623,25 @@ pub(super) fn execute(
             dir.join("closing-keys.bare"),
             norito::codec::encode_adaptive(&closing),
         )?;
-        if !map() {
+        if item_limit().is_some() {
+            let values = view.smart_contract_state();
+            for key in ["balance", "reserve"] {
+                let path = ivm::mock_wsv::contract_state_path(address, &key.parse()?)?;
+                let actual = values.get(&path);
+                if decision == 1 {
+                    let record = actual.ok_or("missing published output slot")?;
+                    assert_eq!(record, &self::record(&scalar()?, index == 0)?);
+                    let hash =
+                        iroha_data_model::sumeragi_finality::world_state_value_hash_v1(&path)?;
+                    fs::write(
+                        dir.join(format!("closing-state-{}.bare", hex(hash.as_ref()))),
+                        norito::codec::encode_adaptive(record),
+                    )?;
+                } else {
+                    assert!(actual.is_none());
+                }
+            }
+        } else if !map() {
             let actual = view.smart_contract_state().get(&path);
             if decision == 1 && matches!(mode().as_str(), "write" | "arithmetic") {
                 let value = actual.ok_or("missing typed scalar")?;

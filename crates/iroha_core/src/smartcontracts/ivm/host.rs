@@ -4272,6 +4272,52 @@ impl<QS: Default + QueryStateAccess> CoreHostImpl<'_, '_, QS> {
         });
         self.current_entrypoint_authorization = Some(authorization);
     }
+    /// Reference-harness binding of a deployed runtime context without a ledger lookup.
+    ///
+    /// Production execution binds through
+    /// [`Self::bind_authorized_deployed_contract_runtime_context`], which first resolves the
+    /// live identity, alias, subject, lifecycle and permission. Differential harnesses that run
+    /// generated artifacts use this hook to install the same in-memory context for an
+    /// `Anyone` entrypoint at lifecycle revision zero. Every state, output and event syscall
+    /// then executes the unchanged production handlers.
+    #[cfg(feature = "iroha-core-tests")]
+    pub fn bind_contract_runtime_context_for_reference(
+        &mut self,
+        contract_subject: AccountId,
+        contract_address: ContractAddress,
+        entrypoint: &str,
+        code_hash: Hash,
+    ) {
+        let identity = crate::smartcontracts::code::BoundContractIdentity {
+            lifecycle_revision: 0,
+            contract_address,
+            contract_alias: None,
+            contract_alias_binding: None,
+            code_hash,
+        };
+        let authorization = ContractEntrypointAuthorizationSnapshot::new(
+            self.authority.clone(),
+            entrypoint.to_owned(),
+            iroha_data_model::smart_contract::manifest::EntrypointAuthorizationV1::Anyone,
+            &identity,
+        );
+        self.bind_contract_runtime_context(contract_subject, authorization);
+    }
+    /// Reference-harness view of the contract emissions retained by the last run, in queue order.
+    ///
+    /// The queue is left intact. Callers inspect it only after a successful protected return.
+    #[cfg(feature = "iroha-core-tests")]
+    pub fn contract_emissions_for_reference(
+        &self,
+    ) -> Vec<iroha_data_model::smart_contract::event::ContractEmissionV1> {
+        self.queued
+            .iter()
+            .filter_map(|effect| match &effect.payload {
+                QueuedEffectPayload::Emission(emission) => Some(emission.value.clone()),
+                _ => None,
+            })
+            .collect()
+    }
     fn clear_contract_runtime_binding(&mut self) {
         self.execution_class = HostExecutionClass::Generic;
         self.current_contract_runtime_context = None;
