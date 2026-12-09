@@ -6,7 +6,8 @@
 //! named by `APS_QUALIFICATION_RECEIPT_DIR`: a canonical JSON index (`receipt.json`) and
 //! restricted canonical-Norito records. The records hold encrypted capsules, statements,
 //! deltas and complete World hash snapshots, never plaintext, secret keys, openings, paths or
-//! proof bytes; the index holds only digests, sizes, heights and verifier names.
+//! proof bytes; the index holds only digests, sizes, heights, verifier names and the canonical
+//! temporary and network directories the case observed at launch.
 //! `aps_qualification_receipt_check` re-checks a retained directory against the run wrapper's
 //! record without starting peers.
 #![cfg(unix)]
@@ -94,6 +95,12 @@ const COMMIT_ENV: &str = "APS_QUALIFICATION_COMMIT";
 const OTHER_RECEIPT_DIR_ENV: &str = "APS_QUALIFICATION_OTHER_RECEIPT_DIR";
 /// A retained mixed-class run, whose settlement the rotation self-test substitutes (N12).
 const MIXED_RECEIPT_DIR_ENV: &str = "APS_QUALIFICATION_MIXED_RECEIPT_DIR";
+/// The test network's override of the base it creates network directories under
+/// (`iroha_test_network`'s `TEMPDIR_IN_ENV`); without it the base is TMPDIR.
+const NETWORK_TMP_DIR_ENV: &str = "TEST_NETWORK_TMP_DIR";
+/// Name prefix of every network directory the test network creates
+/// (`iroha_test_network`'s `TEMPDIR_PREFIX`).
+const NETWORK_DIR_PREFIX: &str = "irohad_test_network_";
 const RECEIPT_FILE: &str = "receipt.json";
 const RECEIPT_VERSION: u8 = 1;
 const RUN_RECORD_VERSION: u8 = 1;
@@ -540,6 +547,20 @@ struct QualificationNetworkV1 {
     network_id: String,
 }
 
+/// The temporary directories of one run as the case observed them right after its network
+/// started, as canonical paths. The case records what it sees; the governed rule on these
+/// paths lives in the checker (`check_run_identity`).
+#[derive(Clone, Debug, PartialEq, Eq, norito::JsonSerialize, norito::JsonDeserialize)]
+#[norito(deny_unknown_fields)]
+struct QualificationLaunchV1 {
+    /// Canonical `std::env::temp_dir()` of the test process (TMPDIR).
+    tmpdir: String,
+    /// Canonical `TEST_NETWORK_TMP_DIR`; `None` (JSON `null`) when the variable is unset.
+    network_tmp_dir: Option<String>,
+    /// Canonical `Network::env_dir()`: the network directory the harness actually created.
+    network_dir: String,
+}
+
 /// Public index of one qualification run.
 #[derive(Clone, Debug, PartialEq, Eq, norito::JsonSerialize, norito::JsonDeserialize)]
 #[norito(deny_unknown_fields)]
@@ -551,6 +572,7 @@ struct QualificationReceiptV1 {
     test_binary_sha256: String,
     validator_binary_sha256: String,
     network: QualificationNetworkV1,
+    launch: QualificationLaunchV1,
     settlements: Vec<QualificationSettlementIndexV1>,
     rotation: Option<QualificationRotationIndexV1>,
     historical_read: Option<QualificationHistoricalReadIndexV1>,
@@ -565,6 +587,8 @@ struct QualificationRunRecordV1 {
     test: String,
     commit: String,
     tree_clean: bool,
+    /// The physical path the wrapper exported as TMPDIR (its `realpath`, no trailing slash).
+    tmpdir: String,
     test_binary_sha256_before: String,
     validator_binary_sha256_before: String,
     test_binary_sha256_after: String,
@@ -585,6 +609,7 @@ struct QualificationIdentityV1 {
     test_binary_sha256: String,
     validator_binary_sha256: String,
     network: QualificationNetworkV1,
+    launch: QualificationLaunchV1,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -765,6 +790,21 @@ fn is_utc_stamp(text: &str) -> bool {
             19 => *byte == b'Z',
             _ => byte.is_ascii_digit(),
         })
+}
+
+/// Whether `network_dir` names a network directory the harness created directly under `base`:
+/// exactly `<base>/irohad_test_network_<suffix>`, compared as strings, so both paths must be in
+/// the same canonical form (absolute, no trailing slash).
+fn is_network_dir_under(base: &str, network_dir: &str) -> bool {
+    Path::new(base).is_absolute()
+        && network_dir
+            .strip_prefix(base)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|name| {
+                name.len() > NETWORK_DIR_PREFIX.len()
+                    && name.starts_with(NETWORK_DIR_PREFIX)
+                    && !name.contains('/')
+            })
 }
 
 /// Full libtest name of a test function in this module.
@@ -1463,13 +1503,14 @@ fn qualification_receipt_root() -> Result<PathBuf> {
     Ok(root)
 }
 
-/// Identity of `test_binary` at `commit` on `network`, for the receipt.
+/// Identity of `test_binary` at `commit` on `network` launched in `launch`, for the receipt.
 fn identity_of(
     function: &str,
     commit: String,
     test_binary: &Path,
     validator_binary_sha256: String,
     network: QualificationNetworkV1,
+    launch: QualificationLaunchV1,
 ) -> Result<QualificationIdentityV1> {
     ensure!(is_commit_hex(&commit), "malformed qualification commit");
     ensure!(
@@ -1486,6 +1527,7 @@ fn identity_of(
         test_binary_sha256: sha256_regular_file(test_binary)?,
         validator_binary_sha256,
         network,
+        launch,
     })
 }
 
@@ -1494,6 +1536,7 @@ fn qualification_identity(
     function: &str,
     validator_binary_sha256: String,
     network: QualificationNetworkV1,
+    launch: QualificationLaunchV1,
 ) -> Result<QualificationIdentityV1> {
     let commit = std::env::var(COMMIT_ENV).wrap_err("missing APS_QUALIFICATION_COMMIT")?;
     identity_of(
@@ -1502,6 +1545,46 @@ fn qualification_identity(
         &std::env::current_exe()?,
         validator_binary_sha256,
         network,
+        launch,
+    )
+}
+
+/// The launch directories in canonical form. Refuses unless `network_dir` is a network
+/// directory the harness created directly under its effective base: `network_tmp_dir` when
+/// set, otherwise `tmpdir` (`iroha_test_network`'s `generate_and_keep_temp_dir`).
+fn launch_record(
+    tmpdir: &Path,
+    network_tmp_dir: Option<&Path>,
+    network_dir: &Path,
+) -> Result<QualificationLaunchV1> {
+    let canonical = |path: &Path| -> Result<String> {
+        fs::canonicalize(path)
+            .wrap_err_with(|| format!("canonicalize launch path {}", path.display()))?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| eyre!("launch path is not UTF-8"))
+    };
+    let launch = QualificationLaunchV1 {
+        tmpdir: canonical(tmpdir)?,
+        network_tmp_dir: network_tmp_dir.map(canonical).transpose()?,
+        network_dir: canonical(network_dir)?,
+    };
+    let base = launch.network_tmp_dir.as_deref().unwrap_or(&launch.tmpdir);
+    ensure!(
+        is_network_dir_under(base, &launch.network_dir),
+        "network directory {} is not a {NETWORK_DIR_PREFIX}* directory directly under its base {base}",
+        launch.network_dir
+    );
+    Ok(launch)
+}
+
+/// Where this process's TMPDIR, `TEST_NETWORK_TMP_DIR` and the live network's directory are.
+fn observed_launch(network: &Network) -> Result<QualificationLaunchV1> {
+    let network_tmp_dir = std::env::var_os(NETWORK_TMP_DIR_ENV).map(PathBuf::from);
+    launch_record(
+        &std::env::temp_dir(),
+        network_tmp_dir.as_deref(),
+        network.env_dir(),
     )
 }
 
@@ -1928,6 +2011,7 @@ fn write_qualification_receipt(
         test_binary_sha256: identity.test_binary_sha256.clone(),
         validator_binary_sha256: identity.validator_binary_sha256.clone(),
         network: identity.network.clone(),
+        launch: identity.launch.clone(),
         settlements,
         rotation,
         historical_read,
@@ -2187,6 +2271,20 @@ fn check_run_identity(
         "run record names another commit",
     );
     scope.require(run.tree_clean, "run was not built from a clean tree");
+    // The governed launch: the TMPDIR the wrapper bound is the one the case saw, nothing moved
+    // the network directories off it, and the harness created this run's network there.
+    scope.require(
+        run.tmpdir == index.launch.tmpdir,
+        "run record names another TMPDIR than the case observed",
+    );
+    scope.require(
+        index.launch.network_tmp_dir.is_none(),
+        "TEST_NETWORK_TMP_DIR was set for the run",
+    );
+    scope.require(
+        is_network_dir_under(&index.launch.tmpdir, &index.launch.network_dir),
+        "the network directory is not an irohad_test_network_* directory directly under TMPDIR",
+    );
     scope.require(
         is_sha256_hex(&index.test_binary_sha256)
             && run.test_binary_sha256_before == index.test_binary_sha256
@@ -3907,6 +4005,42 @@ fn checker_identity(function: &str) -> Result<CheckerIdentityV1> {
     })
 }
 
+/// The check binds itself to the receipt: it must run at the receipt's commit and be the very
+/// test executable that wrote the receipt. Fails as `run_identity`.
+fn check_checker_binding(outcome: &mut CheckOutcome, checker: &CheckerIdentityV1, root: &Path) {
+    let index = match load_index(root) {
+        Ok(index) => index,
+        Err(error) => {
+            outcome.fail(
+                CheckCode::RunIdentity,
+                None,
+                None,
+                format!("receipt index unreadable for the checker binding: {error:#}"),
+            );
+            return;
+        }
+    };
+    let mut scope = Scope::new(outcome, CheckCode::RunIdentity);
+    scope.require(
+        checker.commit == index.commit,
+        "the check runs at another commit than the receipt binds",
+    );
+    scope.require(
+        checker.test_binary_sha256 == index.test_binary_sha256,
+        "the check runs another test executable than the one that wrote the receipt",
+    );
+}
+
+/// What a check entry point enforces: the receipt against its run record, then, once that
+/// passes, the check's own identity against the receipt (so every failure keeps one stage).
+fn check_receipt_as(checker: &CheckerIdentityV1, root: &Path, run_record: &Path) -> CheckOutcome {
+    let mut outcome = check_qualification_receipt(root, Some(run_record));
+    if outcome.passed() {
+        check_checker_binding(&mut outcome, checker, root);
+    }
+    outcome
+}
+
 fn check_report_line(checker: CheckerIdentityV1, outcome: &CheckOutcome) -> Result<String> {
     let report = CheckReportV1 {
         receipt_sha256: outcome.receipt_sha256.clone(),
@@ -4556,13 +4690,14 @@ fn expected_code(
 }
 
 /// Apply every applicable mutation to a fresh copy and check that each copy is refused with
-/// exactly its expected stage code, after the original passes.
+/// exactly its expected stage code, after the original passes, checker binding included.
 fn run_mutation_self_test(
     root: &Path,
     run_record: &Path,
+    checker: &CheckerIdentityV1,
     sources: MutationSources<'_>,
 ) -> Result<(bool, Vec<SelfTestRowV1>)> {
-    let original = check_qualification_receipt(root, Some(run_record));
+    let original = check_receipt_as(checker, root, run_record);
     ensure!(
         original.passed(),
         "original receipt does not pass: {}",
@@ -4676,14 +4811,16 @@ fn start_qualification_network(
     Ok((network, runtime, started_at))
 }
 
-/// Readiness, participant assets, the private-note profile and the case identity, in the
-/// happy-day order.
+/// The launch directories as observed right after the network started, then readiness,
+/// participant assets, the private-note profile and the case identity, in the happy-day order.
 fn setup_case(
     network: &Network,
     runtime: &tokio::runtime::Runtime,
     function: &str,
     started_at: Instant,
 ) -> Result<CaseSetup> {
+    // Before any client work: where the harness actually created this network's directory.
+    let launch = observed_launch(network)?;
     let shape = qualification_shape()?;
     let deadline = started_at
         .checked_add(network.peer_startup_timeout())
@@ -4696,6 +4833,7 @@ fn setup_case(
         function,
         validator_binary_sha256(network, runtime)?,
         qualification_network(network)?,
+        launch,
     )?;
     let routes = routes_from_network(network, shape)?;
     ensure!(
@@ -6088,7 +6226,7 @@ fn aps_qualification_receipt_check() -> Result<()> {
     let run_record =
         PathBuf::from(std::env::var(RUN_RECORD_ENV).wrap_err("missing run record path")?);
     let checker = checker_identity(CHECK_TEST_FN)?;
-    let outcome = check_qualification_receipt(&root, Some(&run_record));
+    let outcome = check_receipt_as(&checker, &root, &run_record);
     println!("{}", check_report_line(checker, &outcome)?);
     ensure!(
         outcome.passed(),
@@ -6128,7 +6266,7 @@ fn aps_qualification_receipt_mutation_self_test() -> Result<()> {
             settlement: 0,
         }),
     };
-    let (all_refused, rows) = run_mutation_self_test(&root, &run_record, sources)?;
+    let (all_refused, rows) = run_mutation_self_test(&root, &run_record, &checker, sources)?;
     let report = SelfTestReportV1 {
         receipt_sha256: Some(sha256_hex(&read_owner_only_file(
             &root.join(RECEIPT_FILE),
@@ -6835,7 +6973,27 @@ fn fixture_identity(case: &str, network: &FixtureNetwork) -> Result<Qualificatio
         test_binary_sha256: sha256_hex(b"fixture test executable"),
         validator_binary_sha256: sha256_hex(b"fixture validator executable"),
         network: network.record()?,
+        launch: fixture_launch(),
     })
+}
+
+/// A governed launch: TMPDIR bound, no override, the network directly under TMPDIR.
+fn fixture_launch() -> QualificationLaunchV1 {
+    QualificationLaunchV1 {
+        tmpdir: "/fixture/tmp".to_owned(),
+        network_tmp_dir: None,
+        network_dir: format!("/fixture/tmp/{NETWORK_DIR_PREFIX}fixture"),
+    }
+}
+
+/// The identity of a check run by the executable that wrote `root`, at its commit.
+fn fixture_checker(root: &Path, function: &str) -> CheckerIdentityV1 {
+    let index = load_index(root).expect("fixture index");
+    CheckerIdentityV1 {
+        commit: index.commit,
+        test_binary_sha256: index.test_binary_sha256,
+        test: qualification_test_name(function),
+    }
 }
 
 fn fixture_run_record(
@@ -6847,6 +7005,7 @@ fn fixture_run_record(
         test: identity.test.clone(),
         commit: identity.commit.clone(),
         tree_clean: true,
+        tmpdir: identity.launch.tmpdir.clone(),
         test_binary_sha256_before: identity.test_binary_sha256.clone(),
         validator_binary_sha256_before: identity.validator_binary_sha256.clone(),
         test_binary_sha256_after: identity.test_binary_sha256.clone(),
@@ -7279,6 +7438,7 @@ impl RotationFixture {
             test_binary_sha256: identity.test_binary_sha256,
             validator_binary_sha256: identity.validator_binary_sha256,
             network: identity.network,
+            launch: identity.launch,
             settlements: vec![write_settlement_records(&root, 1, &second)?],
             rotation: None,
             historical_read: None,
@@ -7478,14 +7638,23 @@ fn identity_binds_the_named_executable_and_a_well_formed_commit() {
         &binary,
         validator.clone(),
         network.clone(),
+        fixture_launch(),
     )
     .expect("identity");
     assert_eq!(identity.test_binary_sha256, sha256_hex(b"executable bytes"));
     assert_eq!(identity.validator_binary_sha256, validator);
     assert_eq!(identity.test, qualification_test_name(CHECK_TEST_FN));
     assert_eq!(identity.network, network);
+    assert_eq!(identity.launch, fixture_launch());
     let identity_with = |commit: String, validator: String, network: QualificationNetworkV1| {
-        identity_of(CHECK_TEST_FN, commit, &binary, validator, network)
+        identity_of(
+            CHECK_TEST_FN,
+            commit,
+            &binary,
+            validator,
+            network,
+            fixture_launch(),
+        )
     };
     assert!(identity_with("C".repeat(40), validator.clone(), network.clone()).is_err());
     assert!(identity_with("c".repeat(40), "x".repeat(64), network.clone()).is_err());
@@ -7758,6 +7927,236 @@ fn record_check_without_a_run_record_skips_only_run_identity() {
     assert!(check_qualification_receipt(&copy.root, None).passed());
     let outcome = check_qualification_receipt(&copy.root, Some(&copy.run_record));
     assert!(refused_with(&outcome, CheckCode::RunIdentity));
+}
+
+/// Two directories standing in for TMPDIR and its override. Each holds a harness-named network
+/// directory and a foreign one; TMPDIR's network directory holds a nested harness-named one.
+struct LaunchDirs {
+    _tmpdir: tempfile::TempDir,
+    _other: tempfile::TempDir,
+    tmpdir: PathBuf,
+    other: PathBuf,
+}
+
+fn launch_dirs() -> LaunchDirs {
+    let tmpdir = tempfile::tempdir().expect("TMPDIR stand-in");
+    let other = tempfile::tempdir().expect("override stand-in");
+    for base in [tmpdir.path(), other.path()] {
+        fs::create_dir(base.join(format!("{NETWORK_DIR_PREFIX}a"))).expect("network directory");
+        fs::create_dir(base.join("foreign")).expect("foreign directory");
+    }
+    fs::create_dir(
+        tmpdir
+            .path()
+            .join(format!("{NETWORK_DIR_PREFIX}a"))
+            .join(format!("{NETWORK_DIR_PREFIX}b")),
+    )
+    .expect("nested network directory");
+    LaunchDirs {
+        tmpdir: tmpdir.path().to_path_buf(),
+        other: other.path().to_path_buf(),
+        _tmpdir: tmpdir,
+        _other: other,
+    }
+}
+
+fn canonical_string(path: &Path) -> String {
+    fs::canonicalize(path)
+        .expect("canonical path")
+        .into_os_string()
+        .into_string()
+        .expect("UTF-8 path")
+}
+
+#[test]
+fn network_dir_rule_is_an_exact_direct_child_string() {
+    let child = format!("/base/{NETWORK_DIR_PREFIX}x");
+    assert!(is_network_dir_under("/base", &child));
+    assert!(!is_network_dir_under("/base/", &child));
+    assert!(!is_network_dir_under(
+        "base",
+        &format!("base/{NETWORK_DIR_PREFIX}x")
+    ));
+    assert!(!is_network_dir_under(
+        "/base",
+        &format!("/base/{NETWORK_DIR_PREFIX}")
+    ));
+    assert!(!is_network_dir_under(
+        "/base",
+        &format!("/base/{NETWORK_DIR_PREFIX}x/")
+    ));
+    assert!(!is_network_dir_under(
+        "/base",
+        &format!("/base/a/{NETWORK_DIR_PREFIX}x")
+    ));
+    assert!(!is_network_dir_under(
+        "/base",
+        &format!("/base2/{NETWORK_DIR_PREFIX}x")
+    ));
+    assert!(!is_network_dir_under("/base", "/base/foreign"));
+    // A path prefix alone admits nested paths; the rule refuses a network directory inside one.
+    assert!(!is_network_dir_under(
+        "/base",
+        &format!("/base/{NETWORK_DIR_PREFIX}x/{NETWORK_DIR_PREFIX}y")
+    ));
+}
+
+#[test]
+fn launch_record_accepts_a_harness_child_of_tmpdir_or_of_its_override() {
+    let dirs = launch_dirs();
+    let network = format!("{NETWORK_DIR_PREFIX}a");
+    let launch = launch_record(&dirs.tmpdir, None, &dirs.tmpdir.join(&network))
+        .expect("a network directory under TMPDIR");
+    assert_eq!(
+        launch,
+        QualificationLaunchV1 {
+            tmpdir: canonical_string(&dirs.tmpdir),
+            network_tmp_dir: None,
+            network_dir: canonical_string(&dirs.tmpdir.join(&network)),
+        }
+    );
+    let launch = launch_record(&dirs.tmpdir, Some(&dirs.other), &dirs.other.join(&network))
+        .expect("a network directory under the override");
+    assert_eq!(launch.network_tmp_dir, Some(canonical_string(&dirs.other)));
+    let json = String::from_utf8(canonical_harness_json_bytes(&fixture_launch()).expect("JSON"))
+        .expect("UTF-8 JSON");
+    assert!(json.contains("\"network_tmp_dir\":null"), "{json}");
+}
+
+#[test]
+fn launch_record_refuses_a_network_directory_outside_its_base() {
+    let dirs = launch_dirs();
+    let network = format!("{NETWORK_DIR_PREFIX}a");
+    assert!(launch_record(&dirs.tmpdir, None, &dirs.other.join(&network)).is_err());
+    let nested = dirs
+        .tmpdir
+        .join(&network)
+        .join(format!("{NETWORK_DIR_PREFIX}b"));
+    assert!(launch_record(&dirs.tmpdir, None, &nested).is_err());
+}
+
+#[test]
+fn launch_record_refuses_a_directory_without_the_harness_prefix() {
+    let dirs = launch_dirs();
+    assert!(launch_record(&dirs.tmpdir, None, &dirs.tmpdir.join("foreign")).is_err());
+}
+
+#[test]
+fn launch_record_refuses_tmpdir_as_the_base_when_the_override_is_set() {
+    let dirs = launch_dirs();
+    let under_tmpdir = dirs.tmpdir.join(format!("{NETWORK_DIR_PREFIX}a"));
+    assert!(launch_record(&dirs.tmpdir, Some(&dirs.other), &under_tmpdir).is_err());
+}
+
+/// The check of a copy of the governed mixed fixture after `change` rewrote the copy's run
+/// record or index (the run record's receipt digest is restated).
+fn launch_changed_outcome(
+    change: impl FnOnce(&ReceiptCopy, &mut QualificationReceiptV1) -> Result<()>,
+) -> CheckOutcome {
+    let receipt = mixed_fixture_receipt(0x10).expect("fixture receipt");
+    let copy = copy_receipt(&receipt.root, &receipt.run_record).expect("copy");
+    let mut index = load_index(&copy.root).expect("fixture index");
+    change(&copy, &mut index).expect("change");
+    store_index(&copy, &index).expect("restated index");
+    check_qualification_receipt(&copy.root, Some(&copy.run_record))
+}
+
+#[test]
+fn run_identity_refuses_a_run_record_with_another_tmpdir() {
+    let unchanged = launch_changed_outcome(|_, _| Ok(()));
+    assert!(
+        unchanged.passed(),
+        "{}",
+        describe_failures(&unchanged.failures)
+    );
+    let outcome = launch_changed_outcome(|copy, _| {
+        let mut run: QualificationRunRecordV1 = norito::json::from_slice(
+            &read_bounded_regular_file(&copy.run_record, MAX_INDEX_BYTES)?,
+        )?;
+        run.tmpdir = "/fixture/other-tmp".to_owned();
+        fs::write(&copy.run_record, canonical_harness_json_bytes(&run)?)?;
+        Ok(())
+    });
+    assert!(
+        refused_with(&outcome, CheckCode::RunIdentity),
+        "{}",
+        describe_failures(&outcome.failures)
+    );
+}
+
+#[test]
+fn run_identity_refuses_a_network_base_moved_by_the_override() {
+    let outcome = launch_changed_outcome(|_, index| {
+        index.launch.network_tmp_dir = Some(index.launch.tmpdir.clone());
+        Ok(())
+    });
+    assert!(
+        refused_with(&outcome, CheckCode::RunIdentity),
+        "{}",
+        describe_failures(&outcome.failures)
+    );
+}
+
+#[test]
+fn run_identity_refuses_a_network_directory_outside_tmpdir() {
+    let outcome = launch_changed_outcome(|_, index| {
+        index.launch.network_dir = format!("/fixture/elsewhere/{NETWORK_DIR_PREFIX}fixture");
+        Ok(())
+    });
+    assert!(
+        refused_with(&outcome, CheckCode::RunIdentity),
+        "{}",
+        describe_failures(&outcome.failures)
+    );
+}
+
+#[test]
+fn run_identity_refuses_a_network_directory_nested_below_tmpdir() {
+    let outcome = launch_changed_outcome(|_, index| {
+        index.launch.network_dir = format!(
+            "{}/{NETWORK_DIR_PREFIX}fixture/{NETWORK_DIR_PREFIX}nested",
+            index.launch.tmpdir
+        );
+        Ok(())
+    });
+    assert!(
+        refused_with(&outcome, CheckCode::RunIdentity),
+        "{}",
+        describe_failures(&outcome.failures)
+    );
+}
+
+#[test]
+fn check_refuses_a_checker_at_another_commit() {
+    let receipt = mixed_fixture_receipt(0x10).expect("fixture receipt");
+    let matching = fixture_checker(&receipt.root, CHECK_TEST_FN);
+    let passed = check_receipt_as(&matching, &receipt.root, &receipt.run_record);
+    assert!(passed.passed(), "{}", describe_failures(&passed.failures));
+    let other = CheckerIdentityV1 {
+        commit: "2".repeat(40),
+        ..matching
+    };
+    let outcome = check_receipt_as(&other, &receipt.root, &receipt.run_record);
+    assert!(
+        refused_with(&outcome, CheckCode::RunIdentity),
+        "{}",
+        describe_failures(&outcome.failures)
+    );
+}
+
+#[test]
+fn check_refuses_a_checker_of_another_test_executable() {
+    let receipt = mixed_fixture_receipt(0x10).expect("fixture receipt");
+    let other = CheckerIdentityV1 {
+        test_binary_sha256: sha256_hex(b"another checker executable"),
+        ..fixture_checker(&receipt.root, CHECK_TEST_FN)
+    };
+    let outcome = check_receipt_as(&other, &receipt.root, &receipt.run_record);
+    assert!(
+        refused_with(&outcome, CheckCode::RunIdentity),
+        "{}",
+        describe_failures(&outcome.failures)
+    );
 }
 
 #[test]
@@ -8100,6 +8499,7 @@ fn mutation_self_test_refuses_every_mutation_of_both_cases() {
     let (all_refused, rows) = run_mutation_self_test(
         &mixed.root,
         &mixed.run_record,
+        &fixture_checker(&mixed.root, SELF_TEST_FN),
         MutationSources {
             other_run: Some(&other_mixed.root),
             ..MutationSources::default()
@@ -8148,8 +8548,13 @@ fn mutation_self_test_refuses_every_mutation_of_both_cases() {
         expected_code(Mutation::FreshPoolSubstitute, &index, sources).expect("N12 code"),
         CheckCode::RevisionBinding
     );
-    let (all_refused, rows) = run_mutation_self_test(&rotation.root, &rotation.run_record, sources)
-        .expect("rotation self-test");
+    let (all_refused, rows) = run_mutation_self_test(
+        &rotation.root,
+        &rotation.run_record,
+        &fixture_checker(&rotation.root, SELF_TEST_FN),
+        sources,
+    )
+    .expect("rotation self-test");
     assert!(all_refused, "rotation: {:?}", failed(&rows));
     assert_eq!(rows.len(), Mutation::ALL.len());
 }
