@@ -268,3 +268,7 @@ required-features = ["norito/compression"]
 [[example]]
 name = "makoto_epoch_boundary"
 required-features = ["test-fixtures", "transparent_api"]
+
+[[example]]
+name = "makoto_typed_payload_corpus"
+required-features = ["transparent_api"]
