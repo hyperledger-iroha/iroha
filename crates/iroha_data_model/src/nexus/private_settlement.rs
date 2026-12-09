@@ -2325,6 +2325,12 @@ pub struct PrivateSettlementAuditPolicyBodyV1 {
     pub retirement_height: Option<u64>,
     /// Required distinct approval count; defaults operationally to one.
     pub min_approvals: u8,
+    /// Padding class of every audit capsule sealed under this policy revision.
+    ///
+    /// It is fixed per authenticated revision so that, for admitted legs, the
+    /// capsule size does not depend on private inputs. There is no default:
+    /// every policy names its class.
+    pub capsule_padding: PrivateSettlementCapsulePaddingV1,
     /// Strictly ordered authorized auditors.
     pub auditors: Vec<PrivateSettlementAuditorV1>,
 }
@@ -2968,7 +2974,7 @@ pub struct PrivateSettlementAuditCapsuleV1 {
     pub version: u8,
     /// Exact public authenticated data.
     pub aad: PrivateSettlementAuditAadV1,
-    /// Fixed padding class.
+    /// Padding class; equal to the class of the policy revision named in `aad`.
     pub padding: PrivateSettlementCapsulePaddingV1,
     /// XChaCha20-Poly1305 nonce used for the capsule payload.
     #[norito(json = "crate::json_helpers::fixed_bytes")]
@@ -2998,9 +3004,14 @@ impl PrivateSettlementAuditCapsuleV1 {
 
     /// Validate padding, authenticated-data fields, and recipient wrapping shape.
     ///
+    /// The capsule's padding class must equal the class fixed by the policy
+    /// revision named in its authenticated data.
+    ///
     /// # Errors
     ///
-    /// Returns a typed error for a malformed or policy-inconsistent capsule.
+    /// Returns a typed error for a malformed or policy-inconsistent capsule,
+    /// including [`PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch`]
+    /// when the class differs from the policy's.
     pub fn validate_against(
         &self,
         policy: &PrivateSettlementAuditPolicyV1,
@@ -3022,6 +3033,9 @@ impl PrivateSettlementAuditCapsuleV1 {
             || hash_is_zero(&self.aad.plaintext_commitment)
         {
             return Err(PrivateSettlementValidationError::AuditCapsuleBindingMismatch);
+        }
+        if self.padding != policy.body.capsule_padding {
+            return Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch);
         }
         if self.nonce.iter().all(|byte| *byte == 0)
             || self.ciphertext.len() != self.padding.ciphertext_bytes()

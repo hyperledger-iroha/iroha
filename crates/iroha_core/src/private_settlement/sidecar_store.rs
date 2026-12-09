@@ -5157,6 +5157,7 @@ pub(crate) mod tests {
                 - 100,
             retirement_height: None,
             min_approvals: 1,
+            capsule_padding: fixture.sidecar.policy.body.capsule_padding,
             auditors: vec![PrivateSettlementAuditorV1 {
                 auditor_id,
                 signing_key: signing.public_key().clone(),

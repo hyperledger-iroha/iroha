@@ -1326,6 +1326,7 @@ fn governed_legs_with_asset_definitions(
                 activation_height: authority_context_height,
                 retirement_height: Some(expiry_height + 1),
                 min_approvals: 1,
+                capsule_padding: PrivateSettlementCapsulePaddingV1::KiB16,
                 auditors: vec![PrivateSettlementAuditorV1 {
                     auditor_id,
                     signing_key: auditor_signing.public_key().clone(),

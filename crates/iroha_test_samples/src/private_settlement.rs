@@ -247,6 +247,7 @@ pub fn availability_material_fixture_v1(
         activation_height: 5,
         retirement_height: None,
         min_approvals: 1,
+        capsule_padding: PrivateSettlementCapsulePaddingV1::KiB4,
         auditors: vec![PrivateSettlementAuditorV1 {
             auditor_id: auditor_id.clone(),
             signing_key: auditor.public_key().clone(),

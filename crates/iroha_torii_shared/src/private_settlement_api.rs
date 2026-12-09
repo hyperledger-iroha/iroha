@@ -1422,6 +1422,7 @@ mod tests {
             activation_height: 15,
             retirement_height: Some(500),
             min_approvals: 1,
+            capsule_padding: historical_policy.body.capsule_padding,
             auditors: vec![PrivateSettlementAuditorV1 {
                 auditor_id: stable_auditor_id,
                 signing_key: signing.public_key().clone(),
@@ -1459,6 +1460,7 @@ mod tests {
                 activation_height: 5,
                 retirement_height: Some(20),
                 min_approvals: 1,
+                capsule_padding: PrivateSettlementCapsulePaddingV1::KiB4,
                 auditors: vec![PrivateSettlementAuditorV1 {
                     auditor_id: auditor_id.clone(),
                     signing_key: auditor_signing.public_key().clone(),

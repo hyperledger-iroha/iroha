@@ -477,7 +477,13 @@ mod tests {
         Hash::new([seed])
     }
 
+    /// The capsule fixture under a policy fixing the `KiB16` class.
     fn fixture() -> Fixture {
+        fixture_with_padding(PrivateSettlementCapsulePaddingV1::KiB16)
+    }
+
+    /// The capsule fixture under a policy fixing `capsule_padding`; the AAD names that policy.
+    fn fixture_with_padding(capsule_padding: PrivateSettlementCapsulePaddingV1) -> Fixture {
         let typed_plaintext = sidecar_fixture().plaintext;
         let mut rows = Vec::new();
         for index in 0_u8..2 {
@@ -508,6 +514,7 @@ mod tests {
             activation_height: 10,
             retirement_height: Some(1_000),
             min_approvals: 1,
+            capsule_padding,
             auditors: rows.into_iter().map(|(auditor, _)| auditor).collect(),
         })
         .expect("valid auditor policy");
@@ -682,7 +689,6 @@ mod tests {
 
     #[test]
     fn padding_classes_enforce_exact_plaintext_bounds() {
-        let fixture = fixture();
         for (index, padding) in [
             PrivateSettlementCapsulePaddingV1::KiB4,
             PrivateSettlementCapsulePaddingV1::KiB16,
@@ -692,6 +698,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let fixture = fixture_with_padding(padding);
             let maximum = maximum_plaintext_bytes(padding);
             let mut rng = iroha_crypto::rng_from_seed_slice(&[
                 0x91 + u8::try_from(index).expect("audit fixture index")
@@ -731,6 +738,7 @@ mod tests {
             assert!(!display.contains(&maximum.to_string()));
         }
 
+        let fixture = fixture_with_padding(PrivateSettlementCapsulePaddingV1::KiB4);
         let mut rng = iroha_crypto::rng_from_seed_slice(b"empty private settlement capsule");
         let error = seal_private_settlement_audit_capsule_v1_with_rng(
             &[],
@@ -767,7 +775,7 @@ mod tests {
                 .into_iter()
                 .find(|padding| length <= maximum_plaintext_bytes(*padding))
         };
-        let base = fixture();
+        let base = fixture_with_padding(KiB256);
         let ed25519_bytes = base.plaintext.len();
         assert_eq!(smallest_class(ed25519_bytes), Some(KiB16));
 
@@ -900,9 +908,10 @@ mod tests {
     /// every byte of a public key and of a signature separately, so each costs about two bytes.
     ///
     /// Every length below is pinned: this test fails if the plaintext layout, the encoding, or a
-    /// key or signature width changes. Each leg is a complete valid fixture leg of its bundle.
-    /// Sealing refuses every class below the smallest that fits with the typed size error and
-    /// seals every class from it upward; the governed auditor opens the same bytes. The capsule
+    /// key or signature width changes. Under a policy revision fixing a class below the smallest
+    /// that fits, sealing refuses the leg with the typed size error; under one fixing that class
+    /// or a larger one, the leg is a complete valid fixture leg of its bundle, its capsule is
+    /// valid against the policy, and the governed auditor opens the same bytes. The capsule
     /// of the canonical Ed25519 leg under one Ed25519 auditor is the 18,025-byte `KiB16` capsule
     /// that the real-process happy-day harness measures (`capsule_norito_bytes`).
     #[test]
@@ -1001,40 +1010,66 @@ mod tests {
             );
             let canonical =
                 norito::encode_canonical(&material.plaintext).expect("canonical roster leg");
-            let policy = &material.sidecar.policy;
-            let aad = material.sidecar.payload.audit_capsule.aad;
-            assert_eq!(
-                aad.plaintext_commitment,
-                private_settlement_audit_plaintext_commitment_v1(&canonical)
-                    .expect("plaintext commitment")
-            );
             let mut rng = iroha_crypto::rng_from_seed_slice(b"roster capsule classes");
             let mut smallest = None;
             for padding in classes {
-                let sealed = seal_private_settlement_audit_capsule_v1_with_rng(
-                    &canonical, aad, padding, policy, &mut rng,
-                );
                 if canonical.len() > maximum_plaintext_bytes(padding) {
+                    // A policy revision fixing a class that is too small: sealing refuses the leg.
+                    let mut body = material.sidecar.policy.body.clone();
+                    body.capsule_padding = padding;
+                    let policy = PrivateSettlementAuditPolicyV1::new(body)
+                        .expect("a policy revision of the smaller class");
+                    let aad = PrivateSettlementAuditAadV1 {
+                        audit_policy_digest: policy.policy_digest,
+                        ..material.sidecar.payload.audit_capsule.aad
+                    };
                     assert_eq!(
-                        sealed.expect_err("a class that is too small refuses the leg"),
+                        seal_private_settlement_audit_capsule_v1_with_rng(
+                            &canonical, aad, padding, &policy, &mut rng,
+                        )
+                        .expect_err("a class that is too small refuses the leg"),
                         PrivateSettlementAuditCryptoErrorV1::InvalidPlaintextSize,
                         "{roster:?} in {padding:?}"
                     );
                     continue;
                 }
-                let capsule = sealed.expect("a class that fits seals the leg");
+                // A class that fits: the complete fixture leg under a policy revision fixing
+                // that class. The class changes the policy digest that the plaintext references,
+                // not the plaintext's length.
+                let leg = aps_sidecar_material_fixture_with_accounts_v1(
+                    1,
+                    0,
+                    ApsSettlementAccountsV1::with_algorithms(roster),
+                    padding,
+                );
+                let leg_plaintext =
+                    norito::encode_canonical(&leg.plaintext).expect("canonical roster leg");
+                assert_eq!(
+                    leg_plaintext.len(),
+                    canonical.len(),
+                    "{roster:?} in {padding:?}"
+                );
+                let policy = &leg.sidecar.policy;
+                assert_eq!(policy.body.capsule_padding, padding);
+                let capsule = &leg.sidecar.payload.audit_capsule;
+                assert_eq!(
+                    capsule.aad.plaintext_commitment,
+                    private_settlement_audit_plaintext_commitment_v1(&leg_plaintext)
+                        .expect("plaintext commitment")
+                );
+                assert_eq!(capsule.padding, padding);
                 assert_eq!(capsule.ciphertext.len(), padding.ciphertext_bytes());
                 capsule.validate_against(policy).expect("wire is valid");
                 let opened = open_private_settlement_audit_capsule_v1(
-                    &capsule,
+                    capsule,
                     policy,
-                    &material.auditor,
-                    material.hybrid.secret(),
+                    &leg.auditor,
+                    leg.hybrid.secret(),
                 )
                 .expect("the governed auditor opens the capsule");
-                assert_eq!(opened.as_slice(), canonical.as_slice());
+                assert_eq!(opened.as_slice(), leg_plaintext.as_slice());
                 if smallest.is_none() {
-                    let capsule_bytes = norito::encode_canonical(&capsule)
+                    let capsule_bytes = norito::encode_canonical(capsule)
                         .expect("capsule encodes")
                         .len();
                     smallest = Some((padding, capsule_bytes));
@@ -1090,7 +1125,6 @@ mod tests {
 
     #[test]
     fn sealed_frame_has_canonical_zero_inactive_tail_and_fixed_class_length() {
-        let fixture = fixture();
         assert_eq!(
             [
                 PrivateSettlementCapsulePaddingV1::KiB4.ciphertext_bytes(),
@@ -1107,6 +1141,7 @@ mod tests {
             PrivateSettlementCapsulePaddingV1::KiB64,
             PrivateSettlementCapsulePaddingV1::KiB256,
         ] {
+            let fixture = fixture_with_padding(padding);
             if fixture.plaintext.len() > maximum_plaintext_bytes(padding) {
                 continue;
             }

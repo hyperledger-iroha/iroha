@@ -332,7 +332,17 @@ pub fn measured_receipt(count: usize) -> PrivateSettlementReceiptV1 {
     }
 }
 
+/// The fixture policy names the `KiB4` class of the fixture capsule in
+/// `unbound_leg_payload`.
 pub(super) fn policy(dataspace: DataSpaceId) -> (PrivateSettlementAuditPolicyV1, Vec<KeyPair>) {
+    policy_with_padding(dataspace, PrivateSettlementCapsulePaddingV1::KiB4)
+}
+
+/// The fixture policy of [`policy`], fixing `capsule_padding` instead.
+fn policy_with_padding(
+    dataspace: DataSpaceId,
+    capsule_padding: PrivateSettlementCapsulePaddingV1,
+) -> (PrivateSettlementAuditPolicyV1, Vec<KeyPair>) {
     let signing_keys = vec![
         KeyPair::from_seed(vec![0x61; 32], Algorithm::Ed25519),
         KeyPair::from_seed(vec![0x62; 32], Algorithm::Ed25519),
@@ -359,6 +369,7 @@ pub(super) fn policy(dataspace: DataSpaceId) -> (PrivateSettlementAuditPolicyV1,
         activation_height: 5,
         retirement_height: Some(500),
         min_approvals: 1,
+        capsule_padding,
         auditors,
     };
     (
@@ -1468,6 +1479,175 @@ fn audit_policy_requires_canonical_distinct_purpose_keys() {
     assert_eq!(
         duplicate.validate(),
         Err(PrivateSettlementValidationError::DuplicateAuditorKey)
+    );
+}
+
+const ALL_CAPSULE_PADDINGS: [PrivateSettlementCapsulePaddingV1; 4] = [
+    PrivateSettlementCapsulePaddingV1::KiB4,
+    PrivateSettlementCapsulePaddingV1::KiB16,
+    PrivateSettlementCapsulePaddingV1::KiB64,
+    PrivateSettlementCapsulePaddingV1::KiB256,
+];
+
+/// A capsule of class `padding` that passes every check of
+/// `PrivateSettlementAuditCapsuleV1::validate_against(policy)` other than the
+/// class check: its AAD names `policy`, its nonce and ciphertext are nonzero,
+/// its ciphertext is sized for `padding`, and it wraps for the whole roster.
+fn well_formed_capsule(
+    policy: &PrivateSettlementAuditPolicyV1,
+    padding: PrivateSettlementCapsulePaddingV1,
+) -> PrivateSettlementAuditCapsuleV1 {
+    PrivateSettlementAuditCapsuleV1 {
+        version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+        aad: PrivateSettlementAuditAadV1 {
+            network_id: network(1),
+            bundle_id: hash(0xB1),
+            leg_ordinal: 0,
+            route: route(policy.body.dataspace_id.as_u64()),
+            authority_digest: hash(0xD1),
+            authority_context_height: 10,
+            audit_policy_digest: policy.policy_digest,
+            audit_key_epoch: policy.body.key_epoch,
+            plaintext_commitment: hash(0xC1),
+        },
+        padding,
+        nonce: [0x5C; PRIVATE_SETTLEMENT_XCHACHA_NONCE_BYTES_V1],
+        ciphertext: vec![0xA5; padding.ciphertext_bytes()],
+        wrapped_deks: policy
+            .body
+            .auditors
+            .iter()
+            .map(|auditor| PrivateSettlementWrappedDekV1 {
+                auditor_id: auditor.auditor_id.clone(),
+                ephemeral_x25519: [0x11; 32],
+                ml_kem_ciphertext: vec![0x22; PRIVATE_SETTLEMENT_ML_KEM_768_CIPHERTEXT_BYTES_V1],
+                nonce: [0x33; PRIVATE_SETTLEMENT_XCHACHA_NONCE_BYTES_V1],
+                wrapped_dek: vec![0x44; PRIVATE_SETTLEMENT_WRAPPED_DEK_BYTES_V1],
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn audit_policy_class_is_a_mandatory_field_of_the_digested_body() {
+    use PrivateSettlementCapsulePaddingV1::{KiB4, KiB16};
+
+    let (kib16, _) = policy_with_padding(DataSpaceId::new(1), KiB16);
+    assert_eq!(kib16.body.capsule_padding, KiB16);
+
+    // Two revisions equal in every field but the class have different digests,
+    // each recomputed from its own body. The fixture's auditor encryption keys
+    // are freshly generated, so the second revision is derived from the first.
+    let mut only_class_differs = kib16.body.clone();
+    only_class_differs.capsule_padding = KiB4;
+    let kib4 = PrivateSettlementAuditPolicyV1::new(only_class_differs)
+        .expect("a revision differing only in its class is valid");
+    assert_eq!(kib4.body.capsule_padding, KiB4);
+    assert_ne!(kib4.policy_digest, kib16.policy_digest);
+    assert_eq!(
+        kib4.policy_digest,
+        kib4.body
+            .computed_policy_digest()
+            .expect("policy digest recomputes")
+    );
+    assert_eq!(
+        kib16.policy_digest,
+        kib16
+            .body
+            .computed_policy_digest()
+            .expect("policy digest recomputes")
+    );
+
+    // Changing the class without re-deriving the digest is refused.
+    let mut relabelled = kib4.clone();
+    relabelled.body.capsule_padding = KiB16;
+    assert_eq!(
+        relabelled.validate(),
+        Err(PrivateSettlementValidationError::AuditPolicyDigestMismatch)
+    );
+
+    // Every class round-trips through canonical Norito and JSON.
+    for padding in ALL_CAPSULE_PADDINGS {
+        let (policy, _) = policy_with_padding(DataSpaceId::new(1), padding);
+        policy.validate().expect("policy of every class is valid");
+        let encoded = norito::encode_canonical(&policy).expect("policy encodes");
+        let decoded = norito::decode_canonical::<PrivateSettlementAuditPolicyV1>(&encoded)
+            .expect("policy decodes canonically");
+        assert_eq!(decoded, policy);
+        assert_eq!(decoded.body.capsule_padding, padding);
+        let json = norito::json::to_json(&policy).expect("policy JSON encodes");
+        let decoded_json: PrivateSettlementAuditPolicyV1 =
+            norito::json::from_json(&json).expect("policy JSON decodes");
+        assert_eq!(decoded_json, policy);
+    }
+
+    // There is no default class: a body without one does not decode.
+    let value = norito::json::to_value(&kib16.body).expect("policy body JSON value");
+    let mut omitted = value.clone();
+    assert!(
+        omitted
+            .as_object_mut()
+            .expect("policy body is a JSON object")
+            .remove("capsule_padding")
+            .is_some()
+    );
+    assert!(norito::json::from_value::<PrivateSettlementAuditPolicyBodyV1>(omitted).is_err());
+    assert_eq!(
+        norito::json::from_value::<PrivateSettlementAuditPolicyBodyV1>(value)
+            .expect("complete policy body decodes"),
+        kib16.body
+    );
+}
+
+#[test]
+fn audit_capsule_class_must_equal_the_class_of_its_policy_revision() {
+    use PrivateSettlementCapsulePaddingV1::{KiB4, KiB16};
+
+    let class_mismatch = Err(PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch);
+    for policy_class in ALL_CAPSULE_PADDINGS {
+        let (policy, _) = policy_with_padding(DataSpaceId::new(1), policy_class);
+        // Accepted edge: the policy's class, sized for it.
+        well_formed_capsule(&policy, policy_class)
+            .validate_against(&policy)
+            .expect("a capsule of the policy's class is accepted");
+        for other in ALL_CAPSULE_PADDINGS
+            .into_iter()
+            .filter(|class| *class != policy_class)
+        {
+            // Correctly sized for another class.
+            assert_eq!(
+                well_formed_capsule(&policy, other).validate_against(&policy),
+                class_mismatch
+            );
+            // Sized for the policy's class, but labelled with another.
+            let mut relabelled = well_formed_capsule(&policy, policy_class);
+            relabelled.padding = other;
+            assert_eq!(relabelled.validate_against(&policy), class_mismatch);
+            // Labelled with the policy's class, but sized for another: the
+            // ciphertext-length refusal, not the class refusal.
+            let mut missized = well_formed_capsule(&policy, policy_class);
+            missized.ciphertext = vec![0xA5; other.ciphertext_bytes()];
+            assert_eq!(
+                missized.validate_against(&policy),
+                Err(PrivateSettlementValidationError::InvalidAuditCapsuleCiphertext)
+            );
+        }
+    }
+
+    // A capsule naming another revision's digest is a binding refusal even
+    // when its class is the one the validating policy fixes.
+    let (kib4, _) = policy_with_padding(DataSpaceId::new(1), KiB4);
+    let (kib16, _) = policy_with_padding(DataSpaceId::new(1), KiB16);
+    assert_eq!(
+        well_formed_capsule(&kib4, KiB16).validate_against(&kib16),
+        Err(PrivateSettlementValidationError::AuditCapsuleBindingMismatch)
+    );
+    // The recipient-roster check still applies to a capsule of the right class.
+    let mut missing_recipient = well_formed_capsule(&kib16, KiB16);
+    missing_recipient.wrapped_deks.pop();
+    assert_eq!(
+        missing_recipient.validate_against(&kib16),
+        Err(PrivateSettlementValidationError::AuditCapsuleRecipientMismatch)
     );
 }
 

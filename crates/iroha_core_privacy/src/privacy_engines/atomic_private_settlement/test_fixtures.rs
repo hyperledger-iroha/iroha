@@ -298,9 +298,9 @@ pub fn aps_sidecar_material_fixture_with_threshold_and_ordinal_v1(
     )
 }
 
-/// Build one valid fixture leg for the given payer, recipient and sponsor keys, sealing its
-/// capsule in `padding`. With the canonical Ed25519 accounts and `KiB16` this is exactly the
-/// canonical fixture.
+/// Build one valid fixture leg for the given payer, recipient and sponsor keys under a policy
+/// whose class is `padding`, sealing its capsule in that class. With the canonical Ed25519
+/// accounts and `KiB16` this is exactly the canonical fixture.
 #[doc(hidden)]
 pub fn aps_sidecar_material_fixture_with_accounts_v1(
     min_approvals: u8,
@@ -355,6 +355,7 @@ pub fn aps_sidecar_material_fixture_with_accounts_v1(
         activation_height: 5,
         retirement_height: Some(500),
         min_approvals,
+        capsule_padding: padding,
         auditors: governed_auditors,
     })
     .expect("policy");
