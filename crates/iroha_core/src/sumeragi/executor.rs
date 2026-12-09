@@ -276,6 +276,7 @@ impl WitnessInspection<'_> {
     }
     /// Borrow the retained owner itself, for the production checks that take it.
     /// An offered tamper stays visible through it: the owner hashes offered bytes afresh.
+    #[cfg(test)]
     pub(crate) fn captured(&self) -> &crate::state::CapturedExecWitness {
         self.0
     }
