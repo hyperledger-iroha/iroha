@@ -30755,6 +30755,431 @@ seiyaku GovernanceLifecycle { permission CanEnactGovernance;
             Unregister::role(id).execute(&ALICE_ID, &mut stx).unwrap();
             create().execute(&ALICE_ID, &mut stx).unwrap();
         });
+        // Independent checks of the local role bounds and the derived member index.
+        mod verify_role_state_bounds {
+            use super::*;
+            use crate::state::WorldReadOnly as _;
+            use iroha_primitives::json::Json as VerifyJson;
+
+            const ROLE_UNITS: usize = 65_536;
+
+            fn units(token: &Permission) -> usize {
+                64 + 2 * (token.name().len() + token.payload().get().len())
+            }
+            fn limit(error: &InstructionExecutionError) -> String {
+                match error {
+                    InstructionExecutionError::InvariantViolation(reason) => reason.to_string(),
+                    other => panic!("expected a limit rejection, got {other:?}"),
+                }
+            }
+            fn role(name: &str) -> RoleId {
+                name.parse().unwrap()
+            }
+            fn account(seed: u8) -> AccountId {
+                AccountId::new(
+                    KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+                        .public_key()
+                        .clone(),
+                )
+            }
+            fn held(stx: &StateTransaction<'_, '_>, account: &AccountId) -> Vec<RoleId> {
+                stx.world.account_roles_iter(account).cloned().collect()
+            }
+            fn assert_index(stx: &StateTransaction<'_, '_>) {
+                let canonical: Vec<(RoleId, AccountId)> = stx
+                    .world
+                    .account_roles
+                    .iter()
+                    .map(|(key, ())| (key.id.clone(), key.account.clone()))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let derived: Vec<(RoleId, AccountId)> = stx
+                    .world
+                    .accounts_by_role
+                    .iter()
+                    .map(|(key, ())| key.clone())
+                    .collect();
+                assert_eq!(canonical, derived, "member index diverged from assignments");
+            }
+            fn assert_members_match_scan(stx: &StateTransaction<'_, '_>, roles: &[RoleId]) {
+                for id in roles {
+                    let scan: Vec<AccountId> = stx
+                        .world
+                        .account_roles
+                        .iter()
+                        .filter(|(key, ())| &key.id == id)
+                        .map(|(key, ())| key.account.clone())
+                        .collect();
+                    assert_eq!(stx.accounts_with_role(id), scan, "members of {id}");
+                }
+            }
+
+            world_test!(verify_multibyte_text_and_single_oversized_token {
+                component_state_transaction!(state, block, state_block, stx);
+                bootstrap_alice_account(&mut stx);
+                // "é" is two UTF-8 bytes. Each "😀" is charged as stored: four
+                // bytes raw or twelve if canonical JSON escapes it.
+                let text = |k: usize, r: usize| {
+                    Permission::new(
+                        "é".into(),
+                        VerifyJson::new(format!("{}{}", "😀".repeat(k), "x".repeat(r))),
+                    )
+                };
+                let per = text(1, 0).payload().get().len() - text(0, 0).payload().get().len();
+                assert!(per == 4 || per == 12, "stored {}", text(1, 0).payload().get());
+                assert_eq!(units(&text(0, 0)), 64 + 2 * (2 + 2));
+                let room = (ROLE_UNITS - units(&text(0, 0))) / 2;
+                let (k, r) = (room / per, room % per);
+                let exact = text(k, r);
+                let beyond = text(k, r + 1);
+                assert_eq!(units(&exact), ROLE_UNITS);
+                assert_eq!(units(&beyond), ROLE_UNITS + 2);
+                let smile = |over: bool| if over { beyond.clone() } else { exact.clone() };
+                let id = role("multibyte");
+                let register =
+                    |over| Register::role(Role::new(id.clone(), ALICE_ID.clone()).add_permission(smile(over)));
+                let over = register(true).execute(&ALICE_ID, &mut stx).unwrap_err();
+                assert_eq!(limit(&over), "role permission limit exceeded");
+                assert!(stx.world.roles.get(&id).is_none());
+                assert!(held(&stx, &ALICE_ID).is_empty());
+                register(false).execute(&ALICE_ID, &mut stx).unwrap();
+                assert_eq!(held(&stx, &ALICE_ID), vec![id.clone()]);
+                let null = Permission::new("p".into(), VerifyJson::new(()));
+                let over = Grant::role_permission(null, id.clone())
+                    .execute(&ALICE_ID, &mut stx)
+                    .unwrap_err();
+                assert_eq!(limit(&over), "role permission limit exceeded");
+                // One token that alone exceeds the bound is refused by an empty role.
+                let empty = role("empty");
+                Register::role(Role::new(empty.clone(), ALICE_ID.clone()))
+                    .execute(&ALICE_ID, &mut stx)
+                    .unwrap();
+                let over = Grant::role_permission(smile(true), empty.clone())
+                    .execute(&ALICE_ID, &mut stx)
+                    .unwrap_err();
+                assert_eq!(limit(&over), "role permission limit exceeded");
+                Grant::role_permission(smile(false), empty.clone())
+                    .execute(&ALICE_ID, &mut stx)
+                    .unwrap();
+                // Escapes are charged as stored, not as decoded text.
+                let escaped = Permission::new("p".into(), VerifyJson::new("\"\u{1}"));
+                let stored = escaped.payload().get().len();
+                assert!(stored > 5, "stored {}", escaped.payload().get());
+                assert_eq!(units(&escaped), 64 + 2 * (1 + stored));
+                assert_index(&stx);
+            });
+
+            world_test!(verify_role_units_at_equality_and_one_byte_over {
+                component_state_transaction!(state, block, state_block, stx);
+                bootstrap_alice_account(&mut stx);
+                let token = |name: &str, n: usize| {
+                    Permission::new(name.into(), VerifyJson::new("x".repeat(n)))
+                };
+                let (a, b) = (16_000, 16_698);
+                assert_eq!(units(&token("p", a)) + units(&token("q", b)), ROLE_UNITS);
+                let id = role("pair");
+                let pair = |b: usize| {
+                    Role::new(id.clone(), ALICE_ID.clone())
+                        .add_permission(token("p", a))
+                        .add_permission(token("q", b))
+                };
+                let over = Register::role(pair(b + 1)).execute(&ALICE_ID, &mut stx).unwrap_err();
+                assert_eq!(limit(&over), "role permission limit exceeded");
+                assert!(stx.world.roles.get(&id).is_none());
+                Register::role(pair(b)).execute(&ALICE_ID, &mut stx).unwrap();
+                // A held token is a repetition even when the role is full.
+                let duplicate = Grant::role_permission(token("q", b), id.clone())
+                    .execute(&ALICE_ID, &mut stx)
+                    .unwrap_err();
+                assert!(
+                    matches!(duplicate, InstructionExecutionError::Repetition(_)),
+                    "{duplicate:?}"
+                );
+                Revoke::role_permission(token("q", b), id.clone())
+                    .execute(&ALICE_ID, &mut stx)
+                    .unwrap();
+                let over = Grant::role_permission(token("q", b + 1), id.clone())
+                    .execute(&ALICE_ID, &mut stx)
+                    .unwrap_err();
+                assert_eq!(limit(&over), "role permission limit exceeded");
+                assert_eq!(stx.world.roles.get(&id).unwrap().permissions().count(), 1);
+                Grant::role_permission(token("q", b), id.clone())
+                    .execute(&ALICE_ID, &mut stx)
+                    .unwrap();
+                // Three tokens at equality, and the same set one byte over.
+                let (c, d, e) = (10_000, 10_000, 32_698 - 20_000 - 35);
+                assert_eq!(
+                    units(&token("p", c)) + units(&token("q", d)) + units(&token("r", e)),
+                    ROLE_UNITS
+                );
+                let three = role("three");
+                let triple = |e: usize| {
+                    Role::new(three.clone(), ALICE_ID.clone())
+                        .add_permission(token("p", c))
+                        .add_permission(token("q", d))
+                        .add_permission(token("r", e))
+                };
+                let over = Register::role(triple(e + 1)).execute(&ALICE_ID, &mut stx).unwrap_err();
+                assert_eq!(limit(&over), "role permission limit exceeded");
+                Register::role(triple(e)).execute(&ALICE_ID, &mut stx).unwrap();
+                assert_index(&stx);
+            });
+
+            world_test!(verify_account_role_slots_duplicates_regrant_and_rollback {
+                let state = component_state_with_crypto_policy(blank_state());
+                let header = new_dummy_block();
+                let mut state_block = state.block(header.as_ref().header());
+                let bob = account(91);
+                let carol = account(92);
+                let slots: Vec<RoleId> = (0..66).map(|i| role(&format!("slot{i}"))).collect();
+                {
+                    let mut stx = state_block.transaction();
+                    bootstrap_alice_account(&mut stx);
+                    for id in [&bob, &carol] {
+                        Register::account(NewAccount::new(id.clone()))
+                            .execute(&ALICE_ID, &mut stx)
+                            .unwrap();
+                    }
+                    for (i, id) in slots.iter().enumerate() {
+                        let owner = if i < 63 { &bob } else { &carol };
+                        Register::role(Role::new(id.clone(), owner.clone()))
+                            .execute(&ALICE_ID, &mut stx)
+                            .unwrap();
+                    }
+                    assert_eq!(held(&stx, &bob).len(), 63);
+                    // The 64th membership fits, the 65th does not.
+                    Grant::account_role(slots[63].clone(), bob.clone())
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap();
+                    let over = Grant::account_role(slots[64].clone(), bob.clone())
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap_err();
+                    assert_eq!(limit(&over), "account role limit exceeded");
+                    // A held role is a repetition at the limit, not a limit failure.
+                    let duplicate = Grant::account_role(slots[63].clone(), bob.clone())
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap_err();
+                    assert!(
+                        matches!(duplicate, InstructionExecutionError::Repetition(_)),
+                        "{duplicate:?}"
+                    );
+                    // A registration whose initial owner is full stores nothing.
+                    let fresh = role("fresh");
+                    let over = Register::role(Role::new(fresh.clone(), bob.clone()))
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap_err();
+                    assert_eq!(limit(&over), "account role limit exceeded");
+                    assert!(stx.world.roles.get(&fresh).is_none());
+                    // Revoke and re-grant inside one transaction.
+                    Revoke::account_role(slots[0].clone(), bob.clone())
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap();
+                    Grant::account_role(slots[64].clone(), bob.clone())
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap();
+                    assert_eq!(held(&stx, &bob).len(), 64);
+                    assert_index(&stx);
+                    stx.apply();
+                }
+                {
+                    // A transaction that fails after freeing and refilling a slot.
+                    let mut stx = state_block.transaction();
+                    Revoke::account_role(slots[1].clone(), bob.clone())
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap();
+                    Grant::account_role(slots[65].clone(), bob.clone())
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap();
+                    assert!(
+                        Grant::account_role(slots[65].clone(), bob.clone())
+                            .execute(&ALICE_ID, &mut stx)
+                            .is_err()
+                    );
+                    assert_members_match_scan(&stx, &slots);
+                }
+                {
+                    let mut stx = state_block.transaction();
+                    let roles = held(&stx, &bob);
+                    assert_eq!(roles.len(), 64);
+                    assert!(roles.contains(&slots[1]) && !roles.contains(&slots[65]));
+                    assert_index(&stx);
+                    assert_members_match_scan(&stx, &slots);
+                    let over = Grant::account_role(slots[65].clone(), bob.clone())
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap_err();
+                    assert_eq!(limit(&over), "account role limit exceeded");
+                    // Deleting a held role releases the member's slot at once.
+                    Unregister::role(slots[2].clone())
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap();
+                    Grant::account_role(slots[65].clone(), bob.clone())
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap();
+                    // Removing the last member keeps an empty role that can be deleted and recreated.
+                    // Unregister<Account> needs a committed staking policy this
+                    // component state lacks; it clears memberships through this
+                    // helper (domain/asset_alias_scope.rs), which is exercised here.
+                    assert_eq!(stx.accounts_with_role(&slots[3]), vec![bob.clone()]);
+                    stx.world.remove_account_roles(&bob);
+                    assert!(stx.accounts_with_role(&slots[3]).is_empty());
+                    assert!(stx.world.roles.get(&slots[3]).is_some());
+                    assert!(held(&stx, &bob).is_empty());
+                    assert_index(&stx);
+                    Unregister::role(slots[3].clone())
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap();
+                    Register::role(Role::new(slots[3].clone(), bob.clone()))
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap();
+                    Grant::account_role(slots[3].clone(), carol.clone())
+                        .execute(&ALICE_ID, &mut stx)
+                        .unwrap();
+                    assert_eq!(stx.accounts_with_role(&slots[3]).len(), 2);
+                    assert_members_match_scan(&stx, &slots);
+                    assert_index(&stx);
+                }
+            });
+
+            // Signed genesis runs the same handlers, so state beyond either bound
+            // cannot be installed at height 1: the genesis output is rejected.
+            fn start_with(
+                instructions: impl FnOnce(&AccountId) -> Vec<InstructionBox>,
+            ) -> Result<(), String> {
+                let mut config = crate::sumeragi::test_chain::TestChainConfig::new(World::new(), 0);
+                let genesis = AccountId::new(config.genesis_key.public_key().clone());
+                config.genesis_instructions.extend(instructions(&genesis));
+                crate::sumeragi::test_chain::CertifiedTestChain::start(config)
+                    .map(|_| ())
+                    .map_err(|failure| format!("{failure:?}"))
+            }
+            #[test]
+            fn verify_genesis_cannot_install_state_beyond_either_bound() {
+                let slots = |n: usize| {
+                    move |genesis: &AccountId| -> Vec<InstructionBox> {
+                        (0..n)
+                            .map(|i| {
+                                Register::role(Role::new(role(&format!("g{i}")), genesis.clone()))
+                                    .into()
+                            })
+                            .collect()
+                    }
+                };
+                start_with(slots(64)).expect("64 genesis memberships fit");
+                let error = start_with(slots(65)).expect_err("65 genesis memberships");
+                assert!(error.contains("account role limit exceeded"), "{error}");
+                // Seeds are distinct account-scoped tokens: the Initial executor
+                // keeps them as submitted, and each costs well over 200 units.
+                let seeds = |n: u16| {
+                    move |genesis: &AccountId| -> Vec<InstructionBox> {
+                        let role = (0..n).fold(Role::new(role("big"), genesis.clone()), |r, i| {
+                            let mut seed = vec![7u8; 32];
+                            seed[..2].copy_from_slice(&i.to_le_bytes());
+                            let key = KeyPair::from_seed(seed, Algorithm::Ed25519);
+                            r.add_permission(
+                                iroha_executor_data_model::permission::account::CanModifyAccountMetadata {
+                                    account: AccountId::new(key.public_key().clone()),
+                                },
+                            )
+                        });
+                        vec![Register::role(role).into()]
+                    }
+                };
+                start_with(seeds(100)).expect("100 seeds fit one role");
+                let error = start_with(seeds(400)).expect_err("oversized genesis role");
+                assert!(error.contains("role permission limit exceeded"), "{error}");
+            }
+
+            world_test!(verify_member_index_matches_scan_under_random_instruction_histories {
+                let state = component_state_with_crypto_policy(blank_state());
+                let accounts: Vec<AccountId> = (0..5).map(|i| account(120 + i)).collect();
+                let roles: Vec<RoleId> = (0..6).map(|i| role(&format!("rnd{i}"))).collect();
+                let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+                let mut next = move |n: usize| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    usize::try_from(seed % n as u64).unwrap()
+                };
+                let header = new_dummy_block();
+                let mut state_block = state.block(header.as_ref().header());
+                {
+                    let mut stx = state_block.transaction();
+                    bootstrap_alice_account(&mut stx);
+                    for id in &accounts {
+                        Register::account(NewAccount::new(id.clone()))
+                            .execute(&ALICE_ID, &mut stx)
+                            .unwrap();
+                    }
+                    stx.apply();
+                }
+                let mut succeeded = [0usize; 7];
+                let mut discarded = 0;
+                for step in 0..400 {
+                    let mut stx = state_block.transaction();
+                    let mut ok = true;
+                    for _ in 0..1 + next(3) {
+                        let a = accounts[next(accounts.len())].clone();
+                        let r = roles[next(roles.len())].clone();
+                        let kind = next(7);
+                        let result = match kind {
+                            0 | 1 => Grant::account_role(r, a).execute(&ALICE_ID, &mut stx),
+                            2 => Revoke::account_role(r, a).execute(&ALICE_ID, &mut stx),
+                            3 => Register::role(Role::new(r, a)).execute(&ALICE_ID, &mut stx),
+                            4 => Unregister::role(r).execute(&ALICE_ID, &mut stx),
+                            // The membership cleanup of account removal; the
+                            // handler itself needs a staking policy absent here.
+                            5 => {
+                                stx.world.remove_account_roles(&a);
+                                Ok(())
+                            }
+                            _ => {
+                                let domain = DomainId::try_new(&format!("vd{step}"), "universal")
+                                    .unwrap();
+                                seed_domain_name_lease_tx(&mut stx.world, &ALICE_ID, &domain);
+                                Register::domain(Domain::new(domain.clone()))
+                                    .execute(&ALICE_ID, &mut stx)
+                                    .and_then(|()| {
+                                        Unregister::domain(domain).execute(&ALICE_ID, &mut stx)
+                                    })
+                            }
+                        };
+                        if result.is_ok() {
+                            succeeded[kind] += 1;
+                        }
+                        ok &= result.is_ok();
+                        assert_index(&stx);
+                        assert_members_match_scan(&stx, &roles);
+                    }
+                    if ok && next(3) != 0 {
+                        stx.apply();
+                    } else {
+                        discarded += 1;
+                        drop(stx);
+                    }
+                    let check = state_block.transaction();
+                    assert_index(&check);
+                    assert_members_match_scan(&check, &roles);
+                }
+                assert!(succeeded.iter().all(|&n| n > 0), "{succeeded:?}");
+                assert!(discarded > 0);
+                state_block.commit_world_overlay_for_testing().unwrap();
+                let view = state.view();
+                let canonical: BTreeSet<(RoleId, AccountId)> = view
+                    .world
+                    .account_roles
+                    .iter()
+                    .map(|(key, ())| (key.id.clone(), key.account.clone()))
+                    .collect();
+                let derived: Vec<(RoleId, AccountId)> = view
+                    .world
+                    .accounts_by_role
+                    .iter()
+                    .map(|(key, ())| key.clone())
+                    .collect();
+                assert_eq!(canonical.into_iter().collect::<Vec<_>>(), derived);
+            });
+        }
         world_test!(register_role_auto_grants_owner {
             component_state_transaction!(state, block, state_block, stx);
             // Bootstrap a domain and the Alice account

@@ -468,3 +468,295 @@ pub(super) fn scale(
     )?;
     publish(chain, "scale-restart", vec![(0, vec![send])], &[1])
 }
+
+/// Verifier-owned genesis for the bound edge chain: role managers, removal of
+/// the resource account and of the genesis domain, and one role whose only
+/// token names that domain, so removal prunes it and frees its units.
+pub(super) fn verify_genesis(
+    cfg: &mut TestChainConfig,
+    accounts: &[AccountId; 2],
+) -> Vec<Permission> {
+    use iroha_executor_data_model::permission::{
+        account::CanUnregisterAccount, domain::CanUnregisterDomain, role::CanManageRoles,
+    };
+    let domain = CanUnregisterDomain {
+        domain: DomainId::parse_fully_qualified("genesis.universal").unwrap(),
+    };
+    cfg.genesis_instructions.push(
+        Register::role(
+            Role::new("dom".parse().unwrap(), accounts[0].clone()).add_permission(domain.clone()),
+        )
+        .into(),
+    );
+    vec![
+        CanManageRoles.into(),
+        CanUnregisterAccount {
+            account: resource_account(),
+        }
+        .into(),
+        domain.into(),
+    ]
+}
+
+/// Verifier-owned edges of the role bounds: multibyte JSON at equality and
+/// one byte over, split tokens, normalized seeds, the 64th and
+/// 65th role, repetition at the limit, revoke and grant in one transaction,
+/// rollback, removal of a last member, re-creation and domain pruning.
+pub(super) fn verify(
+    chain: &mut CertifiedTestChain,
+    accounts: &[AccountId; 2],
+    business: &AssetDefinitionId,
+    publish: impl Fn(
+        &mut CertifiedTestChain,
+        &str,
+        Vec<(usize, Vec<InstructionBox>)>,
+        &[u8],
+    ) -> Result<()>,
+) -> Result<()> {
+    use iroha_data_model::isi::Unregister;
+    use iroha_executor_data_model::permission::domain::CanUnregisterDomain;
+    let asset = AssetId::new(business.clone(), accounts[0].clone());
+    let send: InstructionBox =
+        Transfer::asset_quantity(asset.clone(), 1u32, accounts[1].clone()).into();
+    let create = |name: &str, owner: &AccountId| -> InstructionBox {
+        Register::role(Role::new(name.parse().unwrap(), owner.clone())).into()
+    };
+    let add = |name: &str, member: &AccountId| -> InstructionBox {
+        Grant::account_role(name.parse().unwrap(), member.clone()).into()
+    };
+    let take = |name: &str, member: &AccountId| -> InstructionBox {
+        Revoke::account_role(name.parse().unwrap(), member.clone()).into()
+    };
+    let drop_role =
+        |name: &str| -> InstructionBox { Unregister::role(name.parse().unwrap()).into() };
+    let units = |p: &Permission| 64 + 2 * (p.name().len() + p.payload().get().len());
+    let base = extra(&asset, "").payload().get().len();
+    // A transfer token whose stored JSON is exactly `target` bytes.
+    let sized = |unit: &str, fill: &str, target: usize| -> Permission {
+        let per = extra(&asset, unit).payload().get().len() - base;
+        assert_eq!(extra(&asset, fill).payload().get().len() - base, 1);
+        let n = (target - base) / per;
+        let pad = unit.repeat(n) + &fill.repeat(target - base - n * per);
+        let token = extra(&asset, &pad);
+        assert_eq!(token.payload().get().len(), target);
+        token
+    };
+    let json_for = |u: usize| (u - 64) / 2 - "CanTransferAsset".len();
+    let exact = json_for(65_536);
+    let resource = resource_account();
+    let account =
+        |id: &AccountId| -> InstructionBox { Register::account(Account::new(id.clone())).into() };
+
+    publish(
+        chain,
+        "verify-open",
+        vec![(0, vec![send.clone(), create("wide", &accounts[0])])],
+        &[1],
+    )?;
+    let emoji = sized("\u{1F600}", "x", exact);
+    assert_eq!(units(&emoji), 65_536);
+    publish(
+        chain,
+        "verify-utf8",
+        vec![
+            (0, vec![grant("wide", sized("\u{e9}", "x", exact + 1))]),
+            (0, vec![grant("wide", emoji)]),
+            (0, vec![grant("wide", sized("\"", "x", base + 1))]),
+        ],
+        &[191, 1, 191],
+    )?;
+    // Three-byte characters at equality; replacing the token by one a byte
+    // larger rolls back; a repeat is a duplicate. Escaped extras are charged
+    // as stored in Rust (unit tests), but Makoto declines escaped transfer
+    // extras as unsupported, so they stay out of this chain.
+    let full = sized("\u{20ac}", "x", exact);
+    publish(
+        chain,
+        "verify-replace",
+        vec![
+            (
+                0,
+                vec![create("rep", &accounts[0]), grant("rep", full.clone())],
+            ),
+            (
+                0,
+                vec![
+                    revoke("rep", full.clone()),
+                    grant("rep", sized("\u{20ac}", "y", exact + 1)),
+                ],
+            ),
+            (0, vec![grant("rep", full)]),
+        ],
+        &[1, 191, 139],
+    )?;
+    let parts = [
+        sized("a", "a", 10_000),
+        sized("b", "b", 10_000),
+        sized("c", "c", 32_624 - 20_000),
+    ];
+    assert_eq!(parts.iter().map(units).sum::<usize>(), 65_536);
+    publish(
+        chain,
+        "verify-split",
+        vec![
+            (
+                0,
+                vec![
+                    create("split", &accounts[0]),
+                    grant("split", parts[0].clone()),
+                    grant("split", parts[1].clone()),
+                    grant("split", parts[2].clone()),
+                ],
+            ),
+            (
+                0,
+                vec![
+                    revoke("split", parts[2].clone()),
+                    grant("split", sized("d", "d", 12_625)),
+                ],
+            ),
+            (
+                0,
+                vec![
+                    revoke("split", parts[2].clone()),
+                    grant("split", sized("d", "d", 12_624)),
+                ],
+            ),
+        ],
+        &[1, 191, 1],
+    )?;
+    // Register seeds are normalized: two raw spellings far over the bound
+    // collapse into one small typed token. A raw grant of either is refused.
+    let seeded = Role::new("seeded".parse().unwrap(), accounts[0].clone())
+        .add_permission(extra(&asset, &"x".repeat(33_000)))
+        .add_permission(extra(&asset, &"y".repeat(33_000)));
+    publish(
+        chain,
+        "verify-seeds",
+        vec![
+            (0, vec![Register::role(seeded).into()]),
+            (0, vec![grant("seeded", extra(&asset, &"x".repeat(33_000)))]),
+        ],
+        &[1, 191],
+    )?;
+
+    let mut fill: Vec<InstructionBox> = (0..60)
+        .map(|i| create(&format!("r{i}"), &accounts[1]))
+        .collect();
+    fill.extend((0..6).map(|i| create(&format!("h{i}"), &accounts[0])));
+    fill.extend((0..4).map(|i| add(&format!("h{i}"), &accounts[1])));
+    publish(chain, "verify-fill", vec![(0, fill)], &[1])?;
+    publish(
+        chain,
+        "verify-full",
+        vec![
+            (0, vec![add("h4", &accounts[1])]),
+            (0, vec![add("h0", &accounts[1])]),
+            (0, vec![create("late", &accounts[1])]),
+            (0, vec![take("h0", &accounts[1]), add("h4", &accounts[1])]),
+            (0, vec![take("h2", &accounts[1]), add("h2", &accounts[1])]),
+            (
+                0,
+                vec![
+                    take("h1", &accounts[1]),
+                    add("h5", &accounts[1]),
+                    add("h2", &accounts[1]),
+                ],
+            ),
+            (0, vec![add("h5", &accounts[1])]),
+            (0, vec![drop_role("r0"), add("h5", &accounts[1])]),
+            (0, vec![create("late", &accounts[0])]),
+        ],
+        &[184, 147, 184, 1, 1, 147, 184, 1, 1],
+    )?;
+
+    publish(
+        chain,
+        "verify-solo",
+        vec![(
+            0,
+            vec![
+                account(&resource),
+                create("solo", &resource),
+                create("pair", &accounts[0]),
+                add("pair", &resource),
+            ],
+        )],
+        &[1],
+    )?;
+    publish(
+        chain,
+        "verify-remove",
+        vec![(0, vec![Unregister::account(resource.clone()).into()])],
+        &[1],
+    )?;
+    publish(
+        chain,
+        "verify-orphan",
+        vec![
+            (0, vec![account(&resource)]),
+            (0, vec![add("solo", &resource)]),
+            (0, vec![create("solo", &accounts[0])]),
+            (
+                0,
+                vec![
+                    drop_role("solo"),
+                    create("solo", &accounts[0]),
+                    add("solo", &resource),
+                ],
+            ),
+        ],
+        &[1, 149, 152, 1],
+    )?;
+    publish(
+        chain,
+        "verify-drop",
+        vec![(0, vec![drop_role("pair")])],
+        &[1],
+    )?;
+    publish(
+        chain,
+        "verify-again",
+        vec![(0, vec![create("pair", &resource)])],
+        &[1],
+    )?;
+
+    // After the domain token is pruned, exactly the freed room is usable.
+    let pruned: Permission = CanUnregisterDomain {
+        domain: DomainId::parse_fully_qualified("genesis.universal")?,
+    }
+    .into();
+    let small = sized("s", "s", base + 40);
+    assert!(units(&pruned) <= units(&small));
+    let big = sized("t", "t", json_for(65_536 - units(&small)));
+    assert_eq!(units(&big) + units(&small), 65_536);
+    publish(
+        chain,
+        "verify-domain-full",
+        vec![
+            (0, vec![grant("dom", big)]),
+            (0, vec![grant("dom", small.clone())]),
+        ],
+        &[1, 191],
+    )?;
+    let genesis_domain = DomainId::parse_fully_qualified("genesis.universal")?;
+    publish(
+        chain,
+        "verify-domain-drop",
+        vec![(
+            0,
+            vec![send.clone(), Unregister::domain(genesis_domain).into()],
+        )],
+        &[1],
+    )?;
+    publish(
+        chain,
+        "verify-domain-freed",
+        vec![
+            (0, vec![grant("dom", small)]),
+            (0, vec![grant("dom", sized("u", "u", base + 1))]),
+        ],
+        &[1, 191],
+    )?;
+    publish(chain, "verify-restart", vec![(0, vec![send])], &[1])
+}

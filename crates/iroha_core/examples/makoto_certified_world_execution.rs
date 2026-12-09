@@ -253,7 +253,10 @@ fn main() -> Result<()> {
     let remove = env::args().nth(2).as_deref() == Some("--remove-metadata");
     let delegate = remove || env::args().nth(2).as_deref() == Some("--metadata-grant");
     let contract = contract_state::selected();
-    let funded = if env::args().nth(2).as_deref() == Some("--role-scale") {
+    let funded = if matches!(
+        env::args().nth(2).as_deref(),
+        Some("--role-scale" | "--role-verify")
+    ) {
         100_000_000
     } else if registration
         || metadata

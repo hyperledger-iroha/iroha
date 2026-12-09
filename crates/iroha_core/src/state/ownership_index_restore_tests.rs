@@ -379,3 +379,118 @@ fn role_members_follow_rollback_restore_and_tip_replacement() {
         vec![&bob]
     );
 }
+
+// Independent check: the derived role index equals the reversed canonical
+// relation inside transactions, after rollback, commit, tip replacement and
+// snapshot restoration followed by replacement, over random histories.
+macro_rules! role_pairs {
+    ($world:expr) => {{
+        let world = &$world;
+        let canonical: BTreeSet<(RoleId, AccountId)> = world
+            .account_roles
+            .iter()
+            .map(|(key, ())| (key.id.clone(), key.account.clone()))
+            .collect();
+        let derived: Vec<(RoleId, AccountId)> = world
+            .accounts_by_role
+            .iter()
+            .map(|(key, ())| key.clone())
+            .collect();
+        assert_eq!(
+            canonical.iter().cloned().collect::<Vec<_>>(),
+            derived,
+            "derived role index diverged"
+        );
+        canonical
+    }};
+}
+
+fn restart_roles(world: &World) -> World {
+    let mut result = World::new();
+    result.account_roles = restored(&world.account_roles);
+    result.rebuild_role_members();
+    result
+}
+
+#[test]
+fn verify_role_members_follow_random_rollback_replacement_and_restore() {
+    let accounts: Vec<AccountId> = (1..=5u8)
+        .map(|i| {
+            AccountId::new(
+                iroha_crypto::KeyPair::from_seed(vec![i; 32], iroha_crypto::Algorithm::Ed25519)
+                    .public_key()
+                    .clone(),
+            )
+        })
+        .collect();
+    let roles: Vec<RoleId> = (0..4).map(|i| format!("vr{i}").parse().unwrap()).collect();
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        usize::try_from(seed % n as u64).unwrap()
+    };
+    let mut live = World::new();
+    // Images of committed blocks; only the tip can be replaced.
+    let mut committed = vec![role_pairs!(live.view())];
+    let (mut replaced, mut restarts, mut dropped) = (0, 0, 0);
+    for _ in 0..300 {
+        let replace = committed.len() > 1 && next(4) == 0;
+        let mut block = if replace {
+            replaced += 1;
+            committed.pop();
+            live.block_and_revert()
+        } else {
+            live.block()
+        };
+        let mut expected = committed.last().unwrap().clone();
+        assert_eq!(role_pairs!(block), expected);
+        for _ in 0..next(5) {
+            let mut tx = block.transaction_without_telemetry(LaneConfig::default(), 0);
+            let mut staged = expected.clone();
+            for _ in 0..1 + next(4) {
+                let account = accounts[next(accounts.len())].clone();
+                let id = roles[next(roles.len())].clone();
+                match next(4) {
+                    0 | 1 => {
+                        tx.insert_role_assignment(RoleIdWithOwner::new(
+                            account.clone(),
+                            id.clone(),
+                        ));
+                        staged.insert((id, account));
+                    }
+                    2 => {
+                        tx.remove_role_assignment(RoleIdWithOwner::new(
+                            account.clone(),
+                            id.clone(),
+                        ));
+                        staged.remove(&(id, account));
+                    }
+                    _ => {
+                        tx.remove_account_roles(&account);
+                        staged.retain(|(_, member)| member != &account);
+                    }
+                }
+                assert_eq!(role_pairs!(tx), staged);
+            }
+            if next(3) == 0 {
+                dropped += 1;
+                drop(tx);
+            } else {
+                tx.apply();
+                expected = staged;
+            }
+            assert_eq!(role_pairs!(block), expected);
+        }
+        block.commit();
+        committed.push(expected.clone());
+        assert_eq!(role_pairs!(live.view()), expected);
+        if next(5) == 0 {
+            restarts += 1;
+            live = restart_roles(&live);
+            assert_eq!(role_pairs!(live.view()), expected);
+        }
+    }
+    assert!(replaced > 10 && restarts > 10 && dropped > 10);
+}

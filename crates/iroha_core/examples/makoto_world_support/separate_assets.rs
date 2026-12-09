@@ -29,6 +29,7 @@ pub(super) enum Mode {
     EntryLimit,
     BookLimit,
     RoleScale,
+    RoleVerify,
     Resources,
     RoleLifecycle,
     SupplyDelegation,
@@ -53,6 +54,7 @@ impl Mode {
             Some("--role-entry-limit") => Some(Self::EntryLimit),
             Some("--resources") => Some(Self::Resources),
             Some("--role-scale") => Some(Self::RoleScale),
+            Some("--role-verify") => Some(Self::RoleVerify),
             Some("--role-book-limit") => Some(Self::BookLimit),
             Some("--ledger-roles") => Some(Self::LedgerRoles),
             Some("--mint-budget") => Some(Self::MintBudget),
@@ -218,6 +220,7 @@ pub(super) fn genesis(
             | Mode::Amendments
             | Mode::EntryLimit
             | Mode::RoleScale
+            | Mode::RoleVerify
             | Mode::BookLimit
             | Mode::Resources
             | Mode::RoleLifecycle
@@ -244,6 +247,7 @@ pub(super) fn genesis(
             | Mode::Amendments
             | Mode::EntryLimit
             | Mode::RoleScale
+            | Mode::RoleVerify
             | Mode::BookLimit
             | Mode::RoleLifecycle
             | Mode::LedgerRoles
@@ -288,6 +292,7 @@ pub(super) fn genesis(
     let permissions: Vec<iroha_data_model::permission::Permission> = match mode {
         Mode::Resources => resource_genesis(cfg, business, accounts),
         Mode::RoleScale => vec![iroha_executor_data_model::permission::role::CanManageRoles.into()],
+        Mode::RoleVerify => role_amendment::verify_genesis(cfg, accounts),
         Mode::Amendments => vec![iroha_executor_data_model::permission::smart_contract::CanGrantSmartContractCodeManagement.into()],
         Mode::RoleLifecycle => {
             use iroha_data_model::role::Role;
@@ -356,7 +361,7 @@ pub(super) fn cases(
             codes,
             &out,
             Round::Fresh,
-            if mode == Mode::RoleScale {
+            if matches!(mode, Mode::RoleScale | Mode::RoleVerify) {
                 2_000_000
             } else if mode == Mode::Resources {
                 100_000
@@ -509,6 +514,9 @@ pub(super) fn cases(
     }
     if mode == Mode::RoleScale {
         return role_amendment::scale(chain, &accounts, business, publish);
+    }
+    if mode == Mode::RoleVerify {
+        return role_amendment::verify(chain, &accounts, business, publish);
     }
     if matches!(mode, Mode::Amendments | Mode::EntryLimit | Mode::BookLimit) {
         return role_amendment::cases(chain, &accounts, business, root, mode, publish);

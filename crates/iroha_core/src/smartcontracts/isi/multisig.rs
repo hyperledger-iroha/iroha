@@ -3446,6 +3446,131 @@ mod tests {
             transaction_ttl_ms: NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS).unwrap(),
         }
     }
+    // Independent checks of how the per-account role limit meets multisig roles.
+    // The crypto fixture policy admits Ed25519, not the default ML-DSA.
+    fn verify_ed25519_account(n: u32) -> AccountId {
+        let mut seed = vec![0x5a; 32];
+        seed[..4].copy_from_slice(&n.to_le_bytes());
+        AccountId::new(
+            KeyPair::from_seed(seed, Algorithm::Ed25519)
+                .public_key()
+                .clone(),
+        )
+    }
+    fn verify_register_domainless(
+        tx: &mut StateTransaction<'_, '_>,
+        authority: &AccountId,
+        signatories: impl IntoIterator<Item = AccountId>,
+    ) -> Result<AccountId, ValidationFail> {
+        let spec = spec(signatories.into_iter().map(|id| (id, 1)).collect(), 1);
+        let id = AccountId::new_multisig(multisig_policy_from_spec(&spec).expect("policy"));
+        execute_register(tx, authority, MultisigRegister::new(id.clone(), None, spec))?;
+        Ok(id)
+    }
+    #[test]
+    fn verify_multisig_with_sixty_four_signatories_exceeds_its_own_role_slots() {
+        tx!(state, block, tx, World::new(), "verify-multisig-role-slots");
+        let domain_id: DomainId = DomainId::try_new("acme", "universal").unwrap();
+        let owner_id = verify_ed25519_account(0);
+        domain!(tx, owner_id, domain_id, "domain registration");
+        account!(tx, owner_id, domain_id, owner_id, "register owner");
+        let signers = |base: u32, n: u32| {
+            (base..base + n)
+                .map(verify_ed25519_account)
+                .collect::<Vec<_>>()
+        };
+        let accepted = verify_register_domainless(&mut tx, &owner_id, signers(100, 63))
+            .expect("63 signatories fit");
+        assert_eq!(tx.world.account_roles_iter(&accepted).count(), 64);
+        let error = verify_register_domainless(&mut tx, &owner_id, signers(200, 64))
+            .expect_err("1 multisig role + 64 signatory roles exceed 64 slots");
+        assert!(
+            format!("{error:?}").contains("account role limit exceeded"),
+            "{error:?}"
+        );
+    }
+    #[test]
+    fn verify_unsolicited_multisig_memberships_exhaust_a_signatory() {
+        tx!(
+            state,
+            block,
+            tx,
+            World::new(),
+            "verify-multisig-slot-griefing"
+        );
+        let domain_id: DomainId = DomainId::try_new("acme", "universal").unwrap();
+        let attacker = verify_ed25519_account(1);
+        domain!(tx, attacker, domain_id, "domain registration");
+        account!(tx, attacker, domain_id, attacker, "register attacker");
+        let victim = verify_ed25519_account(2);
+        account!(tx, attacker, domain_id, victim, "register victim");
+        let mut registered: u32 = 0;
+        let error = loop {
+            let filler = verify_ed25519_account(1000 + registered);
+            match verify_register_domainless(&mut tx, &attacker, [victim.clone(), filler]) {
+                Ok(_) => registered += 1,
+                Err(error) => break error,
+            }
+            assert!(registered <= 64, "the limit never applied");
+        };
+        assert!(
+            format!("{error:?}").contains("account role limit exceeded"),
+            "{error:?}"
+        );
+        // One shared signatory role plus 63 multisig roles fill the victim.
+        assert_eq!(registered, 63);
+        assert_eq!(tx.world.account_roles_iter(&victim).count(), 64);
+        // No one can now grant the victim a role, without the victim's involvement.
+        let legit: RoleId = "legit".parse().unwrap();
+        let error = Register::role(Role::new(legit, victim.clone()))
+            .execute(&attacker, &mut tx)
+            .expect_err("victim slots are exhausted");
+        assert!(
+            format!("{error:?}").contains("account role limit exceeded"),
+            "{error:?}"
+        );
+    }
+    #[test]
+    fn verify_domain_owner_holds_every_multisig_marker_role_of_its_domain() {
+        tx!(
+            state,
+            block,
+            tx,
+            World::new(),
+            "verify-multisig-domain-owner-slots"
+        );
+        let domain_id: DomainId = DomainId::try_new("acme", "universal").unwrap();
+        let owner_id = verify_ed25519_account(3);
+        domain!(tx, owner_id, domain_id, "domain registration");
+        account!(tx, owner_id, domain_id, owner_id, "register owner");
+        let before = tx.world.account_roles_iter(&owner_id).count();
+        let mut registered: u32 = 0;
+        let error = loop {
+            let signatory = verify_ed25519_account(2_000 + registered);
+            let spec = spec(BTreeMap::from([(signatory, 1)]), 1);
+            let id = AccountId::new_multisig(multisig_policy_from_spec(&spec).expect("policy"));
+            match execute_register(
+                &mut tx,
+                &owner_id,
+                MultisigRegister::new(id, Some(domain_id.clone()), spec),
+            ) {
+                Ok(()) => registered += 1,
+                Err(error) => break error,
+            }
+            assert!(registered <= 64, "the limit never applied");
+        };
+        assert!(
+            format!("{error:?}").contains("account role limit exceeded"),
+            "{error:?}"
+        );
+        // The domain owner receives the multisig role and the new signatory's
+        // role of every registration homed in its domain.
+        assert_eq!(tx.world.account_roles_iter(&owner_id).count(), 64);
+        assert!(
+            registered <= 32,
+            "{registered} one-signatory multisigs fit after {before} prior roles"
+        );
+    }
     struct FiRegistrationAliasFixture {
         config: TestChainConfig,
         signer1: KeyPair,
