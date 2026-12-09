@@ -213,7 +213,7 @@ fn configuration(
     if let Some((business, mode)) = business {
         separate_assets::genesis(&mut cfg, business, accounts, mode);
     }
-    if env::args().nth(2).as_deref() == Some("--contract-state") {
+    if contract_state::selected() {
         contract_state::permission(&mut cfg, &accounts[0]);
     }
     let chain = if env::args().nth(2).as_deref() == Some("--participant") {
@@ -245,7 +245,7 @@ fn main() -> Result<()> {
     let metadata = env::args().nth(2).as_deref() == Some("--account-metadata");
     let remove = env::args().nth(2).as_deref() == Some("--remove-metadata");
     let delegate = remove || env::args().nth(2).as_deref() == Some("--metadata-grant");
-    let contract = env::args().nth(2).as_deref() == Some("--contract-state");
+    let contract = contract_state::selected();
     let funded = if registration || metadata || delegate || contract {
         1_000_000
     } else {
@@ -304,7 +304,7 @@ fn main() -> Result<()> {
         return separate_assets::cases(&mut chain, &keys, &business, &id, output, mode);
     }
     if contract {
-        return contract_state::cases(&mut chain, &keys, &id, output);
+        return contract_state::cases(&mut chain, &keys, &id, output, contract_state::pointer());
     }
     if remove {
         return account_metadata::removals(&mut chain, &keys, &id, output);
@@ -1458,7 +1458,7 @@ fn capture_executables<'a>(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::IvmFault(fault),
                 ),
-            )) if contract_state::length_unfunded(fault)? => 180,
+            )) if contract_state::unfunded(fault)? => 180,
             other => {
                 return Err(
                     format!("unexpected certified result at {height}/{index}: {other:?}").into(),

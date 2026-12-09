@@ -14,6 +14,12 @@ use iroha_executor_data_model::permission::account::{
 use iroha_model_base::topology::DataSpaceId;
 use std::num::NonZeroU64;
 const DS: DataSpaceId = DataSpaceId::UNIVERSAL;
+pub(super) fn pointer() -> bool {
+    env::args().nth(2).as_deref() == Some("--contract-pointer-state")
+}
+pub(super) fn selected() -> bool {
+    pointer() || env::args().nth(2).as_deref() == Some("--contract-state")
+}
 pub(super) fn permission(cfg: &mut TestChainConfig, account: &AccountId) {
     let alias = ResolvedAccountAliasV1::new("state_probe@universal".parse().unwrap(), DS);
     cfg.genesis_instructions.push(
@@ -26,7 +32,7 @@ pub(super) fn permission(cfg: &mut TestChainConfig, account: &AccountId) {
         .into(),
     );
 }
-fn artifact() -> Result<Vec<u8>> {
+fn artifact(pointer: bool) -> Result<Vec<u8>> {
     use iroha_data_model::smart_contract::{entrypoint::*, manifest::*};
     let descriptor = ivm::EmbeddedContractInterfaceV1 {
         events: vec![],
@@ -75,8 +81,13 @@ fn artifact() -> Result<Vec<u8>> {
     let mut code = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
     let header = code.len();
     code.extend(descriptor.encode_section());
-    let path: iroha_model_base::state_path::StatePath = "balance".parse()?;
-    let payload = ivm_abi::codec::encode_canonical_norito(&path)?;
+    let payload = if pointer {
+        let name: iroha_model_base::name::Name = "balance".parse()?;
+        ivm_abi::codec::encode_canonical_norito(&name)?
+    } else {
+        let path: iroha_model_base::state_path::StatePath = "balance".parse()?;
+        ivm_abi::codec::encode_canonical_norito(&path)?
+    };
     let literal =
         ivm::pointer_abi::encode_tlv(ivm::pointer_abi::PointerType::NoritoBytes, &payload)?;
     let pad = (4 - (code.len() - header + literal.len()) % 4) % 4;
@@ -87,12 +98,26 @@ fn artifact() -> Result<Vec<u8>> {
     code.extend(24u64.to_le_bytes());
     code.extend(literal);
     code.resize(code.len() + pad, 0);
+    code.extend(0x340a0000_u32.to_le_bytes());
+    if pointer {
+        // Only the original Name is embedded. Both reads consume the StatePath
+        // obtained by transporting the typed Name through a nested envelope.
+        for word in [
+            0x62000000 | ivm::syscalls::SYSCALL_NAME_DECODE,
+            0x62000000 | ivm::syscalls::SYSCALL_POINTER_TO_NORITO,
+            0x200b0000 | ivm::pointer_abi::PointerType::Name as u32,
+            0x62000000 | ivm::syscalls::SYSCALL_POINTER_FROM_NORITO,
+            0x62000000 | ivm::syscalls::SYSCALL_STATE_PATH_FROM_NAME,
+            0x20080a00, // save the path in r8
+        ] {
+            code.extend(word.to_le_bytes());
+        }
+    }
     // Preserve HAS in r5, LEN in r6 and the second presence result in r7 before returning Unit.
     for word in [
-        0x340a0000,
         0x62000000 | ivm::syscalls::SYSCALL_STATE_HAS,
         0x20050a00,
-        0x340a0000,
+        if pointer { 0x200a0800 } else { 0x340a0000 },
         0x62000000 | ivm::syscalls::SYSCALL_STATE_LEN,
         0x20060a00,
         0x20070b00,
@@ -110,6 +135,7 @@ pub(super) fn cases(
     keys: &[KeyPair; 2],
     id: &AssetDefinitionId,
     output: &Path,
+    pointer: bool,
 ) -> Result<()> {
     {
         let view = chain.state().world_view();
@@ -132,7 +158,7 @@ pub(super) fn cases(
     let account = AccountId::new(keys[0].public_key().clone());
     let address = ContractAddress::derive(&chain.network_id(), &account, 0, DS)?;
     let alias = ContractAlias::from_components("state_probe", None, "universal")?;
-    let code = artifact()?;
+    let code = artifact(pointer)?;
     let verified =
         ivm::verify_contract_artifact_with_declared_profile(&code).map_err(|e| format!("{e:?}"))?;
     let hash = verified.code_hash;
@@ -237,7 +263,12 @@ pub(super) fn cases(
         keys,
         id,
         id,
-        [(&keys[0], call.clone(), NonZeroU64::new(1000))].into_iter(),
+        [(
+            &keys[0],
+            call.clone(),
+            NonZeroU64::new(if pointer { 80_000 } else { 1000 }),
+        )]
+        .into_iter(),
         &[1],
         &output.join("fresh-height-3"),
         Round::Fresh,
@@ -256,12 +287,14 @@ pub(super) fn cases(
     )
 }
 
-pub(super) fn length_unfunded(
-    fault: &iroha_data_model::executor::fault::IvmFaultV1,
-) -> Result<bool> {
+pub(super) fn unfunded(fault: &iroha_data_model::executor::fault::IvmFaultV1) -> Result<bool> {
     use iroha_data_model::executor::fault::*;
+    // The short budget stops before NAME_DECODE in the transport variant.
+    // The original direct-path guest reaches the later STATE_LEN instead.
+    let pointer = pointer();
+    let pc_offset = if pointer { 4 } else { 16 };
     Ok(fault.kind == IvmFaultKindV1::OutOfGas
-        && fault.site.code_hash == ivm::contract_code_hash(&artifact()?)
+        && fault.site.code_hash == ivm::contract_code_hash(&artifact(pointer)?)
         && fault.site.selector == IvmInvocationSelectorV1::Entrypoint(0)
-        && fault.site.position == IvmFaultPositionV1::Execute { pc_offset: 16 })
+        && fault.site.position == IvmFaultPositionV1::Execute { pc_offset })
 }
