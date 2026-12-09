@@ -140,11 +140,14 @@ its own artifacts. Schema 4 retains source-budget records only as authenticated
 history; candidate source files have no line-count limits.
 
 For the one-time promotion from main commit
-`fbe677b98ed309808074ec5a0a8a16de2a0c2286`, a reachable single-parent snapshot
-can carry the lineage through an exact `Iroha-Source-Commit` Git trailer. The
-full source commit must descend from the pinned lock anchor and have the same
-complete Git tree as the snapshot. Full-history checkouts must retain the
-source commit locally. The historical ancestry checks still apply.
+`fbe677b98ed309808074ec5a0a8a16de2a0c2286`, put the retained source commit ID in
+the single `Iroha-Source-Commit` trailer at the end of the squash commit message.
+The guard verifies the complete tree at the first-parent promotion commit and
+requires the retained source to descend from the pinned lock anchor. The
+pre-merge GitHub checkout must match the PR tip tree. Unsigned development
+OpenAPI metadata may use the same squash proof when its generator is an
+ancestor of the retained source. Full-history checkouts need the retained
+objects locally.
 
 The anchor's OpenPGP issuer fingerprint is structural metadata bound by the
 pinned commit object. No trusted public key is part of this contract, so the

@@ -22,11 +22,13 @@ fi
 
 REFLECTION_PATTERN='java[.]lang[.]reflect|kotlin[.]reflect|Class[.]forName[[:space:]]*[(]|ReflectiveOperationException|[.]getDeclared(Method|Constructor|Field)[[:space:]]*[(]|[.]get(Method|Constructor|Field)[[:space:]]*[(]'
 
-if rg -n \
-  --glob '*.kt' \
-  --glob '*.java' \
-  "$REFLECTION_PATTERN" \
-  "${EXISTING_ROOTS[@]}"; then
+if command -v rg >/dev/null 2>&1; then
+  scanner=(rg -n --glob '*.kt' --glob '*.java')
+else
+  scanner=(grep -rInE --include='*.kt' --include='*.java')
+fi
+
+if "${scanner[@]}" -- "$REFLECTION_PATTERN" "${EXISTING_ROOTS[@]}"; then
   echo "Reflection is forbidden in Kotlin SDK production sources." >&2
   exit 1
 else

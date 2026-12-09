@@ -667,10 +667,12 @@ The checked-in allowlist is intentionally empty. Signed mode requires the
 root/latest/current release artifacts to be signed.
 This gate always requires a clean checkout and clean mutable release
 provenance (the manifest retains its V2 generator_* field names).
-generator_commit must resolve to a real ancestor of HEAD, and
+generator_commit must resolve to a real ancestor of HEAD. For the unsigned
+development manifests from the one-time main promotion, the exact squash tree
+must match a retained source commit with the generator in its ancestry.
 generator_source_sha256_hex must match the canonical release-input inventory at
-both that pinned commit and the output-bearing HEAD. --allow-unsigned relaxes
-only the detached-signature requirement; it never permits generator_dirty.
+the pinned generator and the output-bearing HEAD. --allow-unsigned permits
+missing detached signatures and still requires clean generator provenance.
 EOF
 }
 

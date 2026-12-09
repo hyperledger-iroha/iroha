@@ -382,8 +382,8 @@ def run_fixture_git(root: Path, *args: str, payload: bytes | None = None) -> str
 
 def promotion_fixture(
     root: Path, monkeypatch: pytest.MonkeyPatch, case: str
-) -> tuple[Any, str, str]:
-    """Create a promotion as the second parent of a synthetic GitHub merge."""
+) -> tuple[Any, str, str, str, str]:
+    """Create real squash, descendant, and GitHub checkout graphs."""
     run_fixture_git(root, "init", "-q", "--object-format=sha1")
     empty_tree = run_fixture_git(root, "mktree", payload=b"")
     blob = run_fixture_git(root, "hash-object", "-w", "--stdin", payload=b"checkout content\n")
@@ -419,30 +419,40 @@ def promotion_fixture(
     parents = (foreign_source,) if case == "foreign-parent" else (base,)
     snapshot = commit(empty_tree if case == "changed-tree" else source_tree, parents, message)
     main_tip = commit(empty_tree, (base,), "Another main descendant")
-    head = commit(source_tree, (main_tip, snapshot), "Synthetic GitHub merge")
+    if case == "unrelated-side-parent":
+        head = commit(source_tree, (main_tip, snapshot), "Merge from unrelated main")
+    elif case == "valid-descendant":
+        head = commit(empty_tree, (snapshot,), "Later main change")
+    else:
+        tip = commit(source_tree, (snapshot,), "Metadata-only PR tip")
+        wrapper_tree = empty_tree if case == "changed-wrapper-tree" else source_tree
+        head = commit(wrapper_tree, (base, tip), "Synthetic GitHub merge")
 
     monkeypatch.setattr(MODULE, "MAIN_PROMOTION_PARENT", base)
     store = MODULE.GitObjectStore(root)
     assert not store.is_ancestor(anchor, head)
-    return store, anchor, head
+    return store, anchor, head, snapshot, foreign_source
 
 
 def test_exact_tree_snapshot_behind_synthetic_merge_preserves_lineage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store, anchor, head = promotion_fixture(tmp_path, monkeypatch, "valid")
+    store, anchor, head, _, _ = promotion_fixture(tmp_path, monkeypatch, "valid")
 
     assert MODULE.verify_main_promotion_lineage(store, anchor, head)
 
 
 @pytest.mark.parametrize(
     "case",
-    ["changed-tree", "foreign", "foreign-parent", "abbreviated", "duplicated", "body"],
+    [
+        "changed-tree", "foreign", "foreign-parent", "abbreviated", "duplicated",
+        "body", "changed-wrapper-tree", "unrelated-side-parent",
+    ],
 )
 def test_unproven_snapshot_cannot_supply_lineage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    store, anchor, head = promotion_fixture(tmp_path, monkeypatch, case)
+    store, anchor, head, _, _ = promotion_fixture(tmp_path, monkeypatch, case)
 
     assert not MODULE.verify_main_promotion_lineage(store, anchor, head)
 
@@ -451,10 +461,31 @@ def test_unproven_snapshot_cannot_supply_lineage(
 def test_promotion_source_requires_a_local_commit_object(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, message: str
 ) -> None:
-    store, anchor, head = promotion_fixture(tmp_path, monkeypatch, case)
+    store, anchor, head, _, _ = promotion_fixture(tmp_path, monkeypatch, case)
 
     with pytest.raises(MODULE.ProvenanceError, match=message):
         MODULE.verify_main_promotion_lineage(store, anchor, head)
+
+
+def test_openapi_generator_must_descend_through_exact_squash_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, anchor, head, squash, foreign = promotion_fixture(
+        tmp_path, monkeypatch, "valid-descendant",
+    )
+
+    source = MODULE.main_promotion_source(store, anchor, squash, generator=anchor)
+    assert source is not None
+    assert MODULE.main_promotion_source(store, anchor, head, generator=anchor) == source
+    assert MODULE.main_promotion_source(store, anchor, head, generator=foreign) is None
+
+
+def test_openapi_squash_proof_cannot_use_a_pre_merge_wrapper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, anchor, head, _, _ = promotion_fixture(tmp_path, monkeypatch, "valid")
+
+    assert MODULE.main_promotion_source(store, anchor, head, generator=anchor) is None
 
 
 def test_historical_rust_count_mutation_is_rejected(

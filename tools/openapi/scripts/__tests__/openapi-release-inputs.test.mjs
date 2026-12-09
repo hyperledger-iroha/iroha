@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {execFile} from 'node:child_process';
+import childProcess, {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {
   chmod,
@@ -12,6 +12,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
+import {syncBuiltinESMExports} from 'node:module';
 import {tmpdir} from 'node:os';
 import test from 'node:test';
 import {dirname, join, resolve} from 'node:path';
@@ -45,7 +46,8 @@ import {
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(testDir, '..', '..', '..', '..');
-const execFileAsync = promisify(execFile);
+const originalExecFile = execFile;
+const execFileAsync = promisify(originalExecFile);
 const SOURCE_DIGEST = '33'.repeat(32);
 const GENERATED_UNIX_MS = 1_700_000_000_000;
 
@@ -82,6 +84,7 @@ function validationEvidence(overrides = {}) {
         : rootManifest.generator_commit,
     generatorCommitIsAncestor:
       overrides.generatorCommitIsAncestor ?? true,
+    promotionSourceCommit: overrides.promotionSourceCommit,
     expectedGeneratedUnixMs:
       overrides.expectedGeneratedUnixMs ?? GENERATED_UNIX_MS,
     pinnedSourceSha256Hex:
@@ -677,6 +680,66 @@ test('ancestor-pinned provenance accepts a real matching source pin', () => {
       generatorSourceSha256Hex: SOURCE_DIGEST,
     },
   );
+});
+
+test('only unsigned promotion manifests can use a verified source witness', () => {
+  const promotion = {
+    generatorCommitIsAncestor: false,
+    promotionSourceCommit: '44'.repeat(20),
+  };
+  const validation = (override) => validatePinnedOpenApiProvenance(
+    validationEvidence({...promotion, ...override}),
+  );
+  assert.equal(validation().generatorCommit, '11'.repeat(20));
+  for (const promotionSourceCommit of ['44', '0'.repeat(40), `${'44'.repeat(20)}\n`]) {
+    assert.throws(() => validation({promotionSourceCommit}), /not an ancestor/i);
+  }
+  const signed = cleanManifest();
+  signed.artifact.signature = {algorithm: 'ed25519'};
+  assert.throws(() => validation({rootManifest: signed}), /not an ancestor/i);
+  assert.throws(() => validation({currentManifest: signed}), /not an ancestor/i);
+  assert.throws(() => validation({resolvedGeneratorCommit: null}), /full Git commit/i);
+  assert.throws(
+    () => validation({expectedGeneratedUnixMs: GENERATED_UNIX_MS + 1}),
+    /must equal pinned generator commit time/i,
+  );
+  assert.throws(() => validation({headSourceSha256Hex: '55'.repeat(32)}), /current generator inputs/i);
+});
+
+test('unsigned promotion consults and rechecks the isolated repository proof', async (context) => {
+  const root = await makeReleaseVerifierRepository(context);
+  const source = await fixtureGitText(root, ['rev-parse', 'HEAD']);
+  const generator = await fixtureGitText(root, ['rev-parse', 'HEAD^']);
+  const tree = await fixtureGitText(root, ['rev-parse', 'HEAD^{tree}']);
+  const squash = await fixtureGitText(root, ['commit-tree', tree, '-m', 'fixture squash']);
+  await fixtureGit(root, ['checkout', '--quiet', '--detach', squash]);
+
+  const calls = [];
+  context.mock.method(childProcess, 'execFile', (command, args, options, callback) => {
+    if (command !== 'python3') {
+      return originalExecFile(command, args, options, callback);
+    }
+    calls.push({args, environment: options.env});
+    queueMicrotask(() => callback(null, `${source}\n`));
+    return undefined;
+  });
+  syncBuiltinESMExports();
+  context.after(() => {
+    context.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  const summary = await verifyOpenApiReleaseInputs({repoRoot: root});
+  assert.equal(summary.generator_commit, generator);
+  assert.equal(calls.length, 2);
+  for (const {args, environment} of calls) {
+    assert.deepEqual(args, [
+      '-I', '-S', '-B', join(repoRoot, 'scripts', 'check_build_efficiency_provenance.py'),
+      '--root', root, '--promotion-generator', generator, '--promotion-head', squash,
+    ]);
+    assert.equal(environment.GIT_NO_LAZY_FETCH, '1');
+    assert.equal(environment.GIT_NO_REPLACE_OBJECTS, '1');
+  }
 });
 
 test('ancestor-pinned provenance binds the exact source commit timestamp', () => {

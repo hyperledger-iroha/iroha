@@ -86,6 +86,7 @@ fn algorithms() -> &'static [Algorithm] {
         Algorithm::Secp256k1,
         Algorithm::MlDsa,
         Algorithm::MlDsa87,
+        Algorithm::AigisSig2Sm3,
         #[cfg(feature = "bls")]
         Algorithm::BlsNormal,
         #[cfg(feature = "bls")]
@@ -105,6 +106,14 @@ fn algorithms() -> &'static [Algorithm] {
     ]
 }
 fn key(algorithm: Algorithm) -> PublicKey {
+    #[cfg(not(feature = "pqc"))]
+    if algorithm == Algorithm::AigisSig2Sm3 {
+        return PublicKey::from_bytes(
+            algorithm,
+            &[0x5b; iroha_crypto::AIGIS_SIG2_PUBLIC_KEY_BYTES],
+        )
+        .unwrap();
+    }
     #[cfg(not(feature = "pqc"))]
     if algorithm == Algorithm::MlDsa87 {
         return PublicKey::from_bytes(algorithm, &[0x5b; 2592]).unwrap();
@@ -157,6 +166,11 @@ fn invalid_payloads(algorithm: Algorithm, payload: &[u8]) -> Vec<Vec<u8>> {
             cases.push(vec![0xff; 33]);
         }
         Algorithm::MlDsa | Algorithm::MlDsa87 => {}
+        Algorithm::AigisSig2Sm3 => {
+            let mut out_of_range = payload.to_vec();
+            out_of_range[iroha_crypto::AIGIS_SIG2_PUBLIC_KEY_BYTES - 1] = 237;
+            cases.push(out_of_range);
+        }
         #[cfg(feature = "bls")]
         Algorithm::BlsNormal | Algorithm::BlsSmall => {
             let mut identity = vec![0; payload.len()];

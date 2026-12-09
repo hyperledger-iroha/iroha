@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import os
+import shutil
 import subprocess
 
 import pytest
@@ -11,17 +12,38 @@ GUARD = Path(__file__).resolve().parents[1] / "check_kotlin_no_reflection.sh"
 
 
 @pytest.mark.parametrize("module", ["core-jvm", "client-android", "kagemusha-wallet-android", "tools"])
-def test_every_production_module_rejects_reflective_discovery(tmp_path: Path, module: str) -> None:
+@pytest.mark.parametrize("extension", ["kt", "java"])
+@pytest.mark.parametrize("grep_only", [False, True])
+def test_every_production_module_rejects_reflective_discovery(
+    tmp_path: Path, module: str, extension: str, grep_only: bool
+) -> None:
     subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
-    source = tmp_path / "kotlin" / module / "src/main/kotlin/Probe.kt"
+    bash = shutil.which("bash")
+    assert bash is not None
+    environment = os.environ.copy()
+    if grep_only:
+        commands = tmp_path / "commands"
+        commands.mkdir()
+        for name in ("git", "grep"):
+            command = shutil.which(name)
+            assert command is not None
+            (commands / name).symlink_to(Path(command).resolve())
+        environment["PATH"] = str(commands)
+
+    source = tmp_path / "kotlin" / module / "src" / "main" / extension / f"Probe.{extension}"
     source.parent.mkdir(parents=True)
-    source.write_text('fun discover() = Class.forName("example.Provider")\n', encoding="utf-8")
-    rejected = subprocess.run(["bash", str(GUARD)], cwd=tmp_path, capture_output=True, text=True)
+    source.write_text('Class.forName("example.Provider")\n', encoding="utf-8")
+    rejected = subprocess.run(
+        [bash, str(GUARD)], cwd=tmp_path, env=environment, capture_output=True, text=True,
+    )
     assert rejected.returncode == 1
     assert "Reflection is forbidden" in rejected.stderr
 
-    source.write_text('fun configured(value: String) = value\n', encoding="utf-8")
-    accepted = subprocess.run(["bash", str(GUARD)], cwd=tmp_path, capture_output=True, text=True)
+    source.rename(source.with_suffix(".txt"))
+    source.write_text("final class Probe {}\n", encoding="utf-8")
+    accepted = subprocess.run(
+        [bash, str(GUARD)], cwd=tmp_path, env=environment, capture_output=True, text=True,
+    )
     assert accepted.returncode == 0, accepted.stdout + accepted.stderr
 
 

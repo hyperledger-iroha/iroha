@@ -115,11 +115,16 @@ jobs:
         working-directory: ${{ github.workspace }}
         env:
           CARGO_NET_OFFLINE: "false"
-        run: cargo fetch --locked
+        run: >-
+          env
+          CARGO_HOME="${RUNNER_TEMP}/iroha-numeric-v1-native-cargo-home"
+          RUSTC="${IROHA_PRIVACY_AUTHENTICATED_RUSTC_PATH}"
+          "${IROHA_PRIVACY_REAL_CARGO}" fetch --locked
       - name: Build and publish the authenticated V3 native binding
         run: >-
           env
           PATH="${IROHA_PRIVACY_REAL_CARGO%/cargo}:${PATH}"
+          CARGO_HOME="${RUNNER_TEMP}/iroha-numeric-v1-native-cargo-home"
           CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target"
           IROHA_JS_CARGO_PATH="${IROHA_PRIVACY_REAL_CARGO}"
           RUSTC="${IROHA_PRIVACY_AUTHENTICATED_RUSTC_PATH}"
@@ -203,76 +208,27 @@ jobs:
   swift:
     runs-on: macos-15
     timeout-minutes: 360
-    env:
-      MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT: "1"
-      MOBILE_SDK_WALLET_RUNTIME_AUTHORITY: ${{ vars.MOBILE_SDK_WALLET_RUNTIME_AUTHORITY }}
-      MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX: ${{ vars.MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX }}
-    defaults:
-      run:
-        working-directory: IrohaSwift
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
-      - name: Bind the canonical mobile Python
-        shell: bash
-        run: |
-          mobile_python="$(python3 -I -S -B -c 'import pathlib,sys; print(pathlib.Path(sys.executable).resolve(strict=True))')"
-          [[ "$("$mobile_python" -I -S -B -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')" == "3.12" ]]
-          echo "MOBILE_SDK_PYTHON_BINARY=$mobile_python" >> "$GITHUB_ENV"
-      - name: Materialize the authenticated external Apple Cargo lock
-        working-directory: ${{ github.workspace }}
-        shell: bash
-        run: |
-          umask 077
-          source ci/privacy_sdk_cargo_lockfile.sh
-          lock_dir="$RUNNER_TEMP/iroha-mobile-apple-lock"
-          mkdir -m 0700 "$lock_dir"
-          lock_dir="$("$MOBILE_SDK_PYTHON_BINARY" -I -S -B -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$lock_dir")"
-          release_lock="$lock_dir/Cargo.lock"
-          workspace_lock_state="present:$(privacy_sdk_file_seal "$GITHUB_WORKSPACE/Cargo.lock" "$MOBILE_SDK_PYTHON_BINARY")"
-          privacy_sdk_materialize_canonical_cargo_lock \
-            "$GITHUB_WORKSPACE" "$release_lock" "$workspace_lock_state" \
-            "$MOBILE_SDK_PYTHON_BINARY"
-          release_lock="$(IROHA_PRIVACY_CARGO_LOCKFILE_PATH="$release_lock" \
-            privacy_sdk_resolve_cargo_lockfile "$GITHUB_WORKSPACE" "$MOBILE_SDK_PYTHON_BINARY")"
-          echo "IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH=$release_lock" >> "$GITHUB_ENV"
-      - name: Prepare the same-source Apple bridge build
-        working-directory: ${{ github.workspace }}
+      - name: Install the pinned macOS host Rust toolchain
         run: |
           rust_toolchain=1.99.1-aarch64-apple-darwin
           rustup toolchain install "$rust_toolchain" --profile minimal --no-self-update
-          rustup target add --toolchain "$rust_toolchain" \
-            aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios aarch64-apple-darwin x86_64-apple-darwin
-          CARGO_NET_OFFLINE=false cargo "+$rust_toolchain" fetch --locked
-          umask 077
-          build_root="$(mktemp -d "$RUNNER_TEMP/iroha-numeric-apple.XXXXXXXX")"
-          build_root="$(cd "$build_root" && pwd -P)"
-          mkdir "$build_root/artifacts" "$build_root/build" "$build_root/cargo"
-          {
-            echo "CARGO_BUILD_JOBS=1"
-            echo "CARGO_INCREMENTAL=0"
-            echo "CARGO_NET_OFFLINE=true"
-            echo "CARGO_TARGET_DIR=$build_root/cargo"
-            echo "RUSTC=$(rustup which --toolchain "$rust_toolchain" rustc)"
-            echo "RUSTDOC=$(rustup which --toolchain "$rust_toolchain" rustdoc)"
-            echo "MOBILE_SDK_APPLE_ARTIFACT_DIR=$build_root/artifacts"
-            echo "NORITO_BRIDGE_OUT_DIR=$build_root/artifacts"
-            echo "NORITO_BRIDGE_BUILD_DIR=$build_root/build"
-            echo "NUMERIC_SWIFT_SCRATCH_DIR=$build_root/swift"
-            echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)"
-          } >> "$GITHUB_ENV"
-      - name: Build the ABI-33 Swift bridge from the current checkout
-        working-directory: ${{ github.workspace }}
-        run: scripts/build_norito_xcframework.sh --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
-      - name: Authenticate the external ABI-33 Swift bridge
-        working-directory: ${{ github.workspace }}
-        run: scripts/check_mobile_sdk_artifacts.sh --apple-only --lockfile-path "$IROHA_PRIVACY_RELEASE_CARGO_LOCKFILE_PATH"
-      - name: Verify Swift Numeric V1, quantity builders, and manifest policies
-        run: |
-          swift test --scratch-path "$NUMERIC_SWIFT_SCRATCH_DIR" \
-            --filter 'NumericV1Tests|TransactionEncoderValidationTests|ToriiQuantityReadbackTests|testContractManifestDynamicAccessHints|ToriiClientTests/testContractCallBoundaryConsumesSharedRustArgumentRecordFixture'
+      - name: Build the host ABI-33 bridge and run the Swift Debug suite
+        run: python3.12 scripts/test_swift_local.py --jobs 2
+      - name: Retain failed Swift component test logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: swift-numeric-v1-component-logs
+          path: |
+            target/qualification/swift-local-*/*.log
+            target/qualification/swift-local-*/capture/cargo.stderr.log
+          if-no-files-found: ignore
+          retention-days: 7
 
   python:
     runs-on: ubuntu-latest
