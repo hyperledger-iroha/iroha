@@ -19,7 +19,8 @@
 //!   with its key with a defective justification: at height 1 none (even machines) or the TC
 //!   with a forged aggregate signature (odd machines), at height 8 a genuine TC of height 1. No
 //!   simulator strategy forges a justification, so this example rewrites them at the honest
-//!   ingress; the fake signature scheme lets anyone compute the leader's signature.
+//!   ingress; the fake signature scheme lets anyone compute the leader's signature, and with
+//!   `--bls` the adversary signs with the Byzantine leader's own secret key.
 //! - `E-old-tc`, n = 4: the proposals of (2, 0) and (2, 1) are dropped. A replica that holds
 //!   TC(2, 1) is replayed TC(2, 0) and TC(2, 1), and at height 3 both again.
 //! - `F-crash-in-view-change`, n = 4: the proposals of (2, 0) and (4, 0) are dropped. At height 2
@@ -37,8 +38,12 @@
 //! local clock (the simulator's 1 000 000 ms base plus the global time). Header lines:
 //! - `T <scenario> <seed> <n> <f> <q> <seat> <machine>`.
 //! - `I <instance> <genesis height> <demotion window>`.
+//! - `Y bls`, with `--bls` only: the world ran with production cryptography (below).
 //! - `K <seat> <key> <key48>`: every seat's key, and the 48-byte key `key ‖ SHA-256(key)[..16]`
-//!   that replaces it in the `record48` encodings.
+//!   that replaces it in the `record48` encodings. With `--bls`:
+//!   `K <seat> <key> <key> <proof of possession>`, the 48-byte BLS-normal key twice (the
+//!   `record48` encodings are then the records themselves) and its 96-byte Iroha
+//!   proof of possession (`iroha_crypto::bls_normal_pop_prove`), which admits it.
 //! - `P <from height> <name>=<value> …`: the chain and local parameters that drive the
 //!   pacemaker, the derived `t_req` and `t_max_eff`, and the pacemaker constants.
 //! - `H <height> <epoch> <epoch context>` for every height the replica entered.
@@ -81,7 +86,183 @@
 //!   after the call; the lock is `<view>:<block>:<result>`; the timeout view is that of the last
 //!   record written or restored at the current height. `Z -` while crashed.
 //!
-//! Usage: `makoto_round_driver_traces <out-dir> [seeds] [first-seed] [scenario letters]`.
+//! `--bls` (anywhere on the command line) runs the same scenarios with production cryptography
+//! instead of the simulator's fake scheme ([`bls`]): every key of the world is a BLS-normal key
+//! derived from the world's key seed, every signature is a consensus-suite signature, every
+//! aggregate and verification is the consensus suite's, and the chain hash is the Iroha hash,
+//! exactly as the production node signs, aggregates, verifies and hashes. The record checksums,
+//! block hashes, leader permutations and frames of such traces are therefore production bytes.
+//!
+//! Usage: `makoto_round_driver_traces [--bls] <out-dir> [seeds] [first-seed] [scenario letters]`.
+
+mod bls {
+    //! Production consensus cryptography for the simulated world.
+    //!
+    //! [`BlsScheme`] mirrors `iroha_core::sumeragi::crypto` (`BlsCrypto`, `KeyPairSigner`,
+    //! `core_key`) call for call over the same `iroha_crypto` functions; `iroha_core` itself is
+    //! not a dependency of this crate. The correspondence:
+    //! - `hash_chunks`: `iroha_crypto::Hash::new_from_chunks` (`BlsCrypto::hash_chunks`).
+    //! - `verify`: an admitted key through `bls::consensus::verify` over
+    //!   `ConsensusDigest::from_preimage`, any other through `bls::consensus::verify_public_key`
+    //!   (`BlsCrypto::verify`, `verify_individual`).
+    //! - `aggregate`: `bls::consensus::aggregate`, a refusal as `AggregationError::Refused`
+    //!   (`aggregate_signatures`).
+    //! - `verify_aggregate`, `verify_aggregate_multi`: fail closed unless every key is admitted
+    //!   (and every group's preimage is allowlisted), then
+    //!   `bls::consensus::verify_fast_aggregate_iter` and `verify_aggregate_multi_iter`: the path
+    //!   of a `BlsCrypto::new()` node crypto, which holds no request-funded aggregate scratch
+    //!   (`AggregateInput::prepare`, `AggregateGroups::prepare`).
+    //! - Keys: the raw 48-byte payload of a BLS-normal `KeyPair::from_seed` key (`core_key`),
+    //!   admitted once with its proof of possession through
+    //!   `BlsNormalPopVerifiedKey::from_owned_uncached` (`BlsCrypto::admit`). The production
+    //!   height schedule admits every committee key before its configuration reaches a core;
+    //!   here every key is admitted when the world derives it.
+    //! - Signing: `bls::consensus::sign_preimage`, a refusal as `SigningError::Refused`
+    //!   (`KeyPairSigner::sign`).
+    //!
+    //! The node's crypto is shared by its cores behind an `RwLock`; the simulated world is single
+    //! threaded, so a `RefCell` holds the admitted keys here. Nothing else differs.
+
+    use std::{cell::RefCell, collections::BTreeMap};
+
+    use iroha_crypto::{
+        Algorithm, BlsNormalPopVerifiedKey, Hash, KeyPair, PrivateKey, bls::consensus,
+        bls::consensus::ConsensusDigest, bls_normal_pop_prove,
+    };
+    use iroha_sumeragi::{
+        crypto::{AggregationError, Crypto, SigningError},
+        sim::crypto::Scheme,
+        types::{AggregateSignature, Hash32, PublicKey, Signature},
+    };
+
+    /// One derived key: its secret key, proof of possession and admitted credential.
+    struct Entry {
+        private: PrivateKey,
+        pop: Vec<u8>,
+        admitted: BlsNormalPopVerifiedKey,
+    }
+
+    /// Production BLS-normal consensus cryptography with every key the world derived.
+    #[derive(Default)]
+    pub struct BlsScheme {
+        keys: RefCell<BTreeMap<PublicKey, Entry>>,
+    }
+
+    impl BlsScheme {
+        /// The proof of possession of a derived key.
+        pub fn pop(&self, key: &PublicKey) -> Option<Vec<u8>> {
+            self.keys.borrow().get(key).map(|entry| entry.pop.clone())
+        }
+    }
+
+    impl Crypto for BlsScheme {
+        fn hash_chunks(&self, chunks: &[&[u8]]) -> Hash32 {
+            Hash32(Hash::new_from_chunks(chunks).into())
+        }
+
+        fn verify(&self, pk: &PublicKey, msg: &[u8], sig: &Signature) -> bool {
+            let keys = self.keys.borrow();
+            match keys.get(pk) {
+                Some(entry) => ConsensusDigest::from_preimage(msg)
+                    .is_some_and(|digest| consensus::verify(&entry.admitted, &digest, &sig.0)),
+                None => {
+                    let Some(digest) = ConsensusDigest::from_preimage(msg) else {
+                        return false;
+                    };
+                    let Ok(key) = <&[u8; 48]>::try_from(pk.as_bytes()) else {
+                        return false;
+                    };
+                    consensus::verify_public_key(key, &digest, &sig.0)
+                }
+            }
+        }
+
+        fn aggregate(&self, sigs: &[Signature]) -> Result<AggregateSignature, AggregationError> {
+            consensus::aggregate(sigs.iter().map(|sig| &sig.0))
+                .map(AggregateSignature)
+                .map_err(|_| AggregationError::Refused)
+        }
+
+        fn verify_aggregate(
+            &self,
+            pks: &[&PublicKey],
+            msg: &[u8],
+            agg: &AggregateSignature,
+        ) -> bool {
+            let Some(digest) = ConsensusDigest::from_preimage(msg) else {
+                return false;
+            };
+            let keys = self.keys.borrow();
+            let lookup = |key: &PublicKey| keys.get(key).map(|entry| &entry.admitted);
+            if pks.iter().any(|key| lookup(key).is_none()) {
+                return false;
+            }
+            consensus::verify_fast_aggregate_iter(
+                pks.iter().filter_map(|key| lookup(key)),
+                &digest,
+                &agg.0,
+            )
+        }
+
+        fn verify_aggregate_multi(
+            &self,
+            groups: &[(Vec<&PublicKey>, Vec<u8>)],
+            agg: &AggregateSignature,
+        ) -> bool {
+            let keys = self.keys.borrow();
+            let lookup = |key: &PublicKey| keys.get(key).map(|entry| &entry.admitted);
+            if groups.iter().any(|(keys, message)| {
+                ConsensusDigest::from_preimage(message).is_none()
+                    || keys.iter().any(|key| lookup(key).is_none())
+            }) {
+                return false;
+            }
+            consensus::verify_aggregate_multi_iter(
+                groups.iter().filter_map(|(keys, message)| {
+                    ConsensusDigest::from_preimage(message)
+                        .map(|digest| (keys.iter().filter_map(move |key| lookup(key)), digest))
+                }),
+                &agg.0,
+            )
+        }
+    }
+
+    impl Scheme for BlsScheme {
+        fn derive(&self, seed: &[u8; 32]) -> PublicKey {
+            let pair = KeyPair::from_seed(seed.to_vec(), Algorithm::BlsNormal);
+            let (algorithm, payload) = pair
+                .public_key()
+                .try_to_bytes()
+                .expect("a derived key encodes");
+            assert_eq!(algorithm, Algorithm::BlsNormal, "a BLS-normal key");
+            let key = PublicKey::new(payload.to_vec()).expect("a 48-byte consensus key");
+            let mut keys = self.keys.borrow_mut();
+            if !keys.contains_key(&key) {
+                let pop = bls_normal_pop_prove(pair.private_key()).expect("a BLS-normal PoP");
+                let admitted =
+                    BlsNormalPopVerifiedKey::from_owned_uncached(pair.public_key().clone(), &pop)
+                        .unwrap_or_else(|_| panic!("the proof of possession admits its key"));
+                keys.insert(
+                    key.clone(),
+                    Entry {
+                        private: pair.private_key().clone(),
+                        pop,
+                        admitted,
+                    },
+                );
+            }
+            key
+        }
+
+        fn sign(&self, key: &PublicKey, preimage: &[u8]) -> Result<Signature, SigningError> {
+            let keys = self.keys.borrow();
+            let entry = keys.get(key).ok_or(SigningError::Refused)?;
+            consensus::sign_preimage(&entry.private, preimage)
+                .map(Signature)
+                .map_err(|_| SigningError::Refused)
+        }
+    }
+}
 
 use std::{
     cell::RefCell,
@@ -181,6 +362,24 @@ struct Sink {
 
 thread_local! {
     static SINK: RefCell<Sink> = RefCell::new(Sink::default());
+    /// The production cryptography of the world, with `--bls`.
+    static BLS: RefCell<Option<Rc<bls::BlsScheme>>> = const { RefCell::new(None) };
+}
+
+/// The installed production cryptography, if any.
+fn bls_scheme() -> Option<Rc<bls::BlsScheme>> {
+    BLS.with(|slot| slot.borrow().clone())
+}
+
+/// The signature of `key` over `preimage` in the world's scheme: the fake signature anyone can
+/// compute, or a production signature with the key's own secret key.
+fn sign_as(key: &PublicKey, preimage: &[u8]) -> Signature {
+    match sim::crypto::scheme() {
+        Some(scheme) => scheme
+            .sign(key, preimage)
+            .expect("the adversary holds the key"),
+        None => fake_sig(key, preimage),
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -203,8 +402,12 @@ fn opt<T: ToString>(value: Option<T>) -> String {
     value.map_or_else(|| "-".to_owned(), |v| v.to_string())
 }
 
-/// `key ‖ SHA-256(key)[..16]`: the 48-byte stand-in of a 32-byte simulator key.
+/// `key ‖ SHA-256(key)[..16]`: the 48-byte stand-in of a 32-byte simulator key; a 48-byte key
+/// stands for itself.
 fn key48(key: &PublicKey) -> PublicKey {
+    if key.as_bytes().len() == 48 {
+        return key.clone();
+    }
     let mut raw = key.as_bytes().to_vec();
     raw.extend_from_slice(&Sha256::digest(key.as_bytes())[..16]);
     PublicKey::new(raw).expect("48-byte key")
@@ -724,7 +927,7 @@ impl Recorder {
             }
         };
         carrier.proposal.justify = justify;
-        carrier.proposal.sig = fake_sig(&key, &carrier.proposal.signing_preimage(&self.crypto));
+        carrier.proposal.sig = sign_as(&key, &carrier.proposal.signing_preimage(&self.crypto));
         let msg = WireMessage::Proposal(carrier);
         self.rewritten += 1;
         self.notes.push((msg.encode().unwrap_or_default(), note));
@@ -816,10 +1019,20 @@ impl Recorder {
             self.genesis,
             self.window
         );
+        let scheme = bls_scheme();
+        if scheme.is_some() {
+            let _ = writeln!(out, "Y bls");
+        }
         for (seat, key) in committee.members().iter().enumerate() {
+            let pop = scheme.as_ref().map_or_else(String::new, |s| {
+                format!(
+                    " {}",
+                    s.pop(key).map_or_else(|| "-".to_owned(), |p| hex(&p))
+                )
+            });
             let _ = writeln!(
                 out,
-                "K {seat} {} {}",
+                "K {seat} {} {}{pop}",
                 hex(key.as_bytes()),
                 hex(key48(key).as_bytes())
             );
@@ -1336,12 +1549,21 @@ fn runs(seed: u64) -> Vec<Run> {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    let with_bls = all.iter().any(|a| a == "--bls");
+    let mut args = all.into_iter().filter(|a| a != "--bls");
     let dir = PathBuf::from(args.next().expect("output directory"));
     let seeds: u64 = args.next().map_or(1, |s| s.parse().expect("seed count"));
     let first: u64 = args.next().map_or(1, |s| s.parse().expect("first seed"));
     let only: String = args.next().unwrap_or_else(|| "ABCDEFG".to_owned());
     fs::create_dir_all(&dir).expect("create output directory");
+    if with_bls {
+        // Before any scenario is built: scenarios derive their keys and leaders on creation.
+        let scheme = Rc::new(bls::BlsScheme::default());
+        BLS.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&scheme)));
+        let scheme: Rc<dyn sim::crypto::Scheme> = scheme;
+        sim::crypto::install_scheme(Some(scheme));
+    }
     for seed in first..first + seeds {
         for run in runs(seed) {
             if !only.contains(run.letter) {
@@ -1416,9 +1638,10 @@ fn main() {
                 })
                 .collect();
             println!(
-                "{name} seed {seed} n {n}: {} traces, {events} events, {records} records, \
+                "{name} seed {seed} n {n}{}: {} traces, {events} events, {records} records, \
                  {} rounds above view 0 [{}], commits above view 0 [{}], top height {}, \
                  dropped {dropped}, rewritten {rewritten}, replayed {replays}, {verdict}",
+                if with_bls { " bls" } else { "" },
                 recorders.len(),
                 rounds.len(),
                 above.join(" "),

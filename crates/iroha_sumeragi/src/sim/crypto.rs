@@ -11,9 +11,14 @@
 //!   increasing views. Signatures that never left their node before it crashed are retracted
 //!   (O2 guarantees nothing depends on them), so only signatures that may have influenced
 //!   others are compared across restarts.
+//!
+//! A [`Scheme`] installed for the current thread ([`install_scheme`]) replaces the fake
+//! scheme everywhere in the world at once: the keys the world derives, every signer, the
+//! chain hash and every verification and aggregate (a differential harness runs the
+//! scenarios with production cryptography this way). Without one the fake scheme applies.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
@@ -25,6 +30,54 @@ use crate::{
     testing::{FakeCrypto, fake_sig},
     types::{AggregateSignature, Hash32, PublicKey, Signature},
 };
+
+/// A signature scheme that replaces the fake one for a whole simulated world: its [`Crypto`]
+/// is the chain hash and the verifier of every core, oracle and adversary, and it holds the
+/// secret key of every key it derived.
+pub trait Scheme: Crypto {
+    /// The public key derived from the world's 32-byte key seed (the fake scheme uses the seed
+    /// itself as the key).
+    fn derive(&self, seed: &[u8; 32]) -> PublicKey;
+    /// Sign `preimage` with the secret key of `key`, which [`Scheme::derive`] returned.
+    ///
+    /// # Errors
+    /// The scheme refuses the preimage or does not hold the key.
+    fn sign(&self, key: &PublicKey, preimage: &[u8]) -> Result<Signature, SigningError>;
+}
+
+thread_local! {
+    static SCHEME: RefCell<Option<Rc<dyn Scheme>>> = const { RefCell::new(None) };
+}
+
+/// Install `scheme` for the worlds run on this thread from now on (`None`: the fake scheme);
+/// returns the previous one. Install it before a scenario is built: scenarios derive keys and
+/// leaders when they are constructed.
+pub fn install_scheme(scheme: Option<Rc<dyn Scheme>>) -> Option<Rc<dyn Scheme>> {
+    SCHEME.with(|slot| slot.replace(scheme))
+}
+
+/// The scheme installed on this thread, if any.
+pub fn scheme() -> Option<Rc<dyn Scheme>> {
+    SCHEME.with(|slot| slot.borrow().clone())
+}
+
+/// The world's key of a 32-byte key seed under the installed scheme.
+pub fn derive_key(seed: [u8; 32]) -> PublicKey {
+    match scheme() {
+        Some(scheme) => scheme.derive(&seed),
+        None => PublicKey::new(seed.to_vec()).unwrap_or_else(|_| unreachable!("32-byte key")),
+    }
+}
+
+/// Whether `sig` is the signature of `key` over `preimage` under the installed scheme. Both
+/// schemes are deterministic and unique (BLS: one valid signature per key and message), so this
+/// attributes a signature without the signer's log.
+pub fn signed_by(key: &PublicKey, preimage: &[u8], sig: &Signature) -> bool {
+    match scheme() {
+        Some(scheme) => scheme.verify(key, preimage, sig),
+        None => fake_sig(key, preimage) == *sig,
+    }
+}
 
 /// Fingerprint of `(key, preimage)` (deterministic `SipHash` with fixed keys).
 pub fn fingerprint(key: &PublicKey, preimage: &[u8]) -> u64 {
@@ -334,19 +387,27 @@ impl Signer for SimSigner {
     }
 
     fn sign(&self, preimage: &[u8]) -> Result<Signature, SigningError> {
+        // A refused signature was never produced: it is not logged.
+        let signature = match scheme() {
+            Some(scheme) => scheme.sign(&self.key, preimage)?,
+            None => fake_sig(&self.key, preimage),
+        };
         self.log
             .lock()
             .expect("signing log")
             .record(&self.key, self.machine, preimage);
-        Ok(fake_sig(&self.key, preimage))
+        Ok(signature)
     }
 }
 
-/// Aggregate the fake signatures of `parts` (same arithmetic as [`FakeCrypto`]).
+/// Aggregate the signatures of `parts` (same arithmetic as [`FakeCrypto`], or the installed
+/// scheme's).
 pub fn aggregate(sigs: &[Signature]) -> AggregateSignature {
-    FakeCrypto::new()
-        .aggregate(sigs)
-        .expect("fixture aggregation succeeds")
+    match scheme() {
+        Some(scheme) => scheme.aggregate(sigs),
+        None => FakeCrypto::new().aggregate(sigs),
+    }
+    .expect("fixture aggregation succeeds")
 }
 
 /// The fake scheme with a pairing counter (virtual CPU cost, §13.1).
@@ -375,21 +436,33 @@ impl SimCrypto {
 
 impl Crypto for SimCrypto {
     fn hash_chunks(&self, chunks: &[&[u8]]) -> Hash32 {
-        self.inner.hash_chunks(chunks)
+        match scheme() {
+            Some(scheme) => scheme.hash_chunks(chunks),
+            None => self.inner.hash_chunks(chunks),
+        }
     }
 
     fn verify(&self, pk: &PublicKey, msg: &[u8], sig: &Signature) -> bool {
         self.charge(2);
-        self.inner.verify(pk, msg, sig)
+        match scheme() {
+            Some(scheme) => scheme.verify(pk, msg, sig),
+            None => self.inner.verify(pk, msg, sig),
+        }
     }
 
     fn aggregate(&self, sigs: &[Signature]) -> Result<AggregateSignature, AggregationError> {
-        self.inner.aggregate(sigs)
+        match scheme() {
+            Some(scheme) => scheme.aggregate(sigs),
+            None => self.inner.aggregate(sigs),
+        }
     }
 
     fn verify_aggregate(&self, pks: &[&PublicKey], msg: &[u8], agg: &AggregateSignature) -> bool {
         self.charge(2);
-        self.inner.verify_aggregate(pks, msg, agg)
+        match scheme() {
+            Some(scheme) => scheme.verify_aggregate(pks, msg, agg),
+            None => self.inner.verify_aggregate(pks, msg, agg),
+        }
     }
 
     fn verify_aggregate_multi(
@@ -398,7 +471,10 @@ impl Crypto for SimCrypto {
         agg: &AggregateSignature,
     ) -> bool {
         self.charge(groups.len().saturating_add(1));
-        self.inner.verify_aggregate_multi(groups, agg)
+        match scheme() {
+            Some(scheme) => scheme.verify_aggregate_multi(groups, agg),
+            None => self.inner.verify_aggregate_multi(groups, agg),
+        }
     }
 }
 
@@ -599,5 +675,114 @@ mod tests {
         assert!(c.verify_aggregate_multi(&[(vec![&k], b"m".to_vec())], &agg));
         assert_eq!(c.pairings(), 6);
         assert_eq!(aggregate(&[sig]), agg);
+    }
+
+    /// A scheme distinguishable from the fake one: reversed keys, signatures over a tagged
+    /// preimage, a tagged hash, and one refused preimage.
+    struct Tagged {
+        refuse: Vec<u8>,
+    }
+
+    fn tagged(msg: &[u8]) -> Vec<u8> {
+        [b"tagged/".as_slice(), msg].concat()
+    }
+
+    impl Crypto for Tagged {
+        fn hash_chunks(&self, chunks: &[&[u8]]) -> Hash32 {
+            let mut all = vec![b"tagged/".as_slice()];
+            all.extend_from_slice(chunks);
+            FakeCrypto::new().hash_chunks(&all)
+        }
+
+        fn verify(&self, pk: &PublicKey, msg: &[u8], sig: &Signature) -> bool {
+            fake_sig(pk, &tagged(msg)) == *sig
+        }
+
+        fn aggregate(&self, sigs: &[Signature]) -> Result<AggregateSignature, AggregationError> {
+            FakeCrypto::new().aggregate(sigs)
+        }
+
+        fn verify_aggregate(
+            &self,
+            pks: &[&PublicKey],
+            msg: &[u8],
+            agg: &AggregateSignature,
+        ) -> bool {
+            FakeCrypto::new().verify_aggregate(pks, &tagged(msg), agg)
+        }
+
+        fn verify_aggregate_multi(
+            &self,
+            groups: &[(Vec<&PublicKey>, Vec<u8>)],
+            agg: &AggregateSignature,
+        ) -> bool {
+            let groups: Vec<_> = groups
+                .iter()
+                .map(|(pks, msg)| (pks.clone(), tagged(msg)))
+                .collect();
+            FakeCrypto::new().verify_aggregate_multi(&groups, agg)
+        }
+    }
+
+    impl Scheme for Tagged {
+        fn derive(&self, seed: &[u8; 32]) -> PublicKey {
+            let mut key = *seed;
+            key.reverse();
+            PublicKey::new(key.to_vec()).unwrap()
+        }
+
+        fn sign(&self, key: &PublicKey, preimage: &[u8]) -> Result<Signature, SigningError> {
+            if preimage == self.refuse.as_slice() {
+                return Err(SigningError::Refused);
+            }
+            Ok(fake_sig(key, &tagged(preimage)))
+        }
+    }
+
+    #[test]
+    fn installed_scheme_replaces_the_fake_one() {
+        let i = Hash32([1; 32]);
+        let epoch = &crate::testing::TEST_EPOCH.id;
+        let prep = |bh: u8| {
+            preimage::vote_preimage(VoteKind::Prepare, &i, epoch, 5, 2, &Hash32([bh; 32]), &i)
+        };
+        let mut seed = [0u8; 32];
+        seed[0] = 7;
+        let k = key(3);
+        // The fake scheme without one.
+        assert_eq!(derive_key(seed).as_bytes(), seed.as_slice());
+        assert!(signed_by(&k, b"m", &fake_sig(&k, b"m")));
+        assert!(!signed_by(&k, b"n", &fake_sig(&k, b"m")));
+
+        let previous = install_scheme(Some(Rc::new(Tagged { refuse: prep(2) })));
+        assert!(previous.is_none());
+        let mut reversed = seed;
+        reversed.reverse();
+        assert_eq!(derive_key(seed).as_bytes(), reversed.as_slice());
+        let log: SharedLog = std::sync::Arc::default();
+        let x = SimSigner::new(k.clone(), Some(0), std::sync::Arc::clone(&log));
+        let sig = x.sign(&prep(1)).expect("the scheme signs");
+        assert_eq!(sig, fake_sig(&k, &tagged(&prep(1))));
+        assert!(log.lock().expect("signing log").was_signed(&k, &prep(1)));
+        // A refused signature is not logged.
+        assert_eq!(x.sign(&prep(2)), Err(SigningError::Refused));
+        assert!(!log.lock().expect("signing log").was_signed(&k, &prep(2)));
+        assert!(signed_by(&k, &prep(1), &sig));
+        assert!(!signed_by(&k, &prep(1), &fake_sig(&k, &prep(1))));
+        let c = SimCrypto::new();
+        assert!(c.verify(&k, &prep(1), &sig));
+        assert!(!c.verify(&k, &prep(1), &fake_sig(&k, &prep(1))));
+        assert_eq!(c.pairings(), 4);
+        assert_eq!(
+            c.hash(b"abc"),
+            FakeCrypto::new().hash_chunks(&[b"tagged/", b"abc"])
+        );
+        let agg = aggregate(&[sig]);
+        assert!(c.verify_aggregate(&[&k], &prep(1), &agg));
+        assert!(c.verify_aggregate_multi(&[(vec![&k], prep(1))], &agg));
+        assert!(!FakeCrypto::new().verify_aggregate(&[&k], &prep(1), &agg));
+
+        assert!(install_scheme(None).is_some());
+        assert_eq!(derive_key(seed).as_bytes(), seed.as_slice());
     }
 }

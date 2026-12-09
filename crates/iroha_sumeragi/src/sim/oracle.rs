@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    crypto::{SigSlot, SimSigner, aggregate, parse_preimage},
+    crypto::{SigSlot, SimSigner, aggregate, parse_preimage, signed_by},
     driver::{decode_txs, encode_tx, reference_exec},
     host::BacklogBound,
     scenario::Perf,
@@ -23,7 +23,6 @@ use crate::{
     },
     preimage::{self, KIND_COMMIT, KIND_ECHO, KIND_PREPARE, KIND_PROPOSAL, KIND_TIMEOUT},
     safety::SafetyRecord,
-    testing::fake_sig,
     topology::Topology,
     types::{Bitmap, ChainParams, Hash32, Millis, PublicKey},
 };
@@ -1301,7 +1300,7 @@ impl World {
             .committee(p.height)
             .members()
             .iter()
-            .find(|k| fake_sig(k, &msg) == p.sig)
+            .find(|k| signed_by(k, &msg, &p.sig))
             .cloned()
     }
 
@@ -1417,7 +1416,7 @@ impl World {
         if !own.is_empty() {
             let msg = p.signing_preimage(&self.hasher);
             for (key, _) in own {
-                if fake_sig(&key, &msg) == p.sig {
+                if signed_by(&key, &msg, &p.sig) {
                     out.push((key, msg.clone()));
                 }
             }

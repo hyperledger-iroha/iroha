@@ -37,6 +37,9 @@ sha2 = { version = "0.11.1", default-features = false, features = ["alloc"], opt
 
 [dev-dependencies]
 sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
+# Production consensus cryptography (BLS-normal keys, the consensus signing suite and the Iroha
+# hash) for the examples that record reference traces with real keys. The core never uses it.
+iroha_crypto = { workspace = true, default-features = false, features = ["consensus"] }
 
 # sha2's AArch64 SHA instructions retain runtime detection and a portable fallback.
 # Its assembly dependency rejects Windows, which keeps the ordinary portable backend.

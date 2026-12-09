@@ -395,13 +395,13 @@ fn fresh_id(rng: &mut Rng) -> StoreId {
     (StoreId::from(rng.next_u64()) << 64) | StoreId::from(rng.next_u64())
 }
 
-/// Derive a 32-byte fake key.
+/// Derive a key: the 32-byte fake key, or the installed scheme's key of that seed.
 fn derive_key(seed: u64, machine: usize, slot: usize) -> PublicKey {
     let mut input = b"sumeragi-sim-key".to_vec();
     input.extend_from_slice(&seed.to_be_bytes());
     input.extend_from_slice(&u64::try_from(machine).unwrap_or(0).to_be_bytes());
     input.extend_from_slice(&u64::try_from(slot).unwrap_or(0).to_be_bytes());
-    PublicKey::new(sha256(&input).to_vec()).unwrap_or_else(|_| unreachable!("32-byte key"))
+    super::crypto::derive_key(sha256(&input))
 }
 
 fn derive_hash(tag: &[u8], seed: u64, index: usize) -> Hash32 {
