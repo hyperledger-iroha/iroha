@@ -638,16 +638,16 @@ mod tests {
         for block_start in (0..inputs).step_by(4_096) {
             let block_end = (block_start + 4_096).min(inputs);
             let built: Vec<_> = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..workers)
-                    .map(|worker| {
-                        scope.spawn(move || {
-                            (block_start + worker..block_end)
-                                .step_by(workers)
-                                .map(|index| (index, gossip_input(index)))
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                    .collect();
+                // Every helper is spawned before any is joined.
+                let mut handles = Vec::with_capacity(workers);
+                for worker in 0..workers {
+                    handles.push(scope.spawn(move || {
+                        (block_start + worker..block_end)
+                            .step_by(workers)
+                            .map(|index| (index, gossip_input(index)))
+                            .collect::<Vec<_>>()
+                    }));
+                }
                 let mut built: Vec<_> = handles
                     .into_iter()
                     .flat_map(|handle| handle.join().unwrap())
