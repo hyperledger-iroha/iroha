@@ -341,15 +341,45 @@ fn decide(input: &Path, output: &Path) {
     );
 }
 
+/// Decode every candidate (expected admitted) `rounds` times in a row as admission
+/// does, without verifying the signature: the timing counterpart of the Makoto
+/// checker's mode 3. Prints the number of successful decodes and the elapsed time.
+fn bench(input: &Path, rounds: usize) {
+    use iroha_data_model::transaction::SignedTransaction;
+    use iroha_version::codec::DecodeVersioned as _;
+    let data = fs::read(input).unwrap();
+    let mut wires = Vec::new();
+    let mut at = 0;
+    while at < data.len() {
+        let n = read_u32(&data, &mut at);
+        let (_, _, bare) = decide_one(&data[at..at + n]);
+        at += n;
+        let mut wire = vec![1u8];
+        wire.extend_from_slice(&bare);
+        wires.push(wire);
+    }
+    let started = std::time::Instant::now();
+    let mut decoded = 0usize;
+    for wire in &wires {
+        for _ in 0..rounds {
+            if SignedTransaction::decode_all_versioned(std::hint::black_box(wire)).is_ok() {
+                decoded += 1;
+            }
+        }
+    }
+    println!("{decoded} {}", started.elapsed().as_nanos());
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("schema") => schema(Path::new(&args[2])),
         Some("template") => template(Path::new(&args[2])),
         Some("decide") => decide(Path::new(&args[2]), Path::new(&args[3])),
+        Some("bench") => bench(Path::new(&args[2]), args[3].parse().unwrap()),
         _ => {
             eprintln!(
-                "usage: makoto_typed_payload_corpus schema <out-dir> | template <out-dir> | decide <candidates> <verdicts>"
+                "usage: makoto_typed_payload_corpus schema <out-dir> | template <out-dir> | decide <candidates> <verdicts> | bench <candidates> <rounds>"
             );
             std::process::exit(2);
         }
