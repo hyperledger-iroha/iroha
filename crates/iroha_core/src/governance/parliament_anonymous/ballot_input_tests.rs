@@ -231,9 +231,21 @@ fn torii_opening_files() -> [(&'static str, Vec<u8>); 4] {
     )
     .unwrap();
     let target = StampTargetV1::for_ballot(&choice, board.context().context()).unwrap();
-    // Mined from zero against the signed-origin proof. All 28 work bits are checked again.
-    let nonce = AdmissionNonceV1::new(nonce(53_752_413));
-    assert!(target.accepts(&nonce));
+    // Keep the public nonce beside the generated files so it can be re-mined and
+    // checked with the same test binary after a signed fixture input changes.
+    let offset = std::fs::read_to_string(torii_opening_directory().join("stamp-offset.txt"))
+        .expect("Torii opening stamp offset")
+        .trim()
+        .parse::<u64>()
+        .expect("decimal Torii opening stamp offset");
+    let nonce = AdmissionNonceV1::new(nonce(offset));
+    assert_eq!(target.difficulty_bits(), 28);
+    assert!(
+        target.accepts(&nonce),
+        "Torii opening payload_digest={} difficulty_bits={} offset={offset}",
+        hex::encode(target.payload_digest().as_bytes()),
+        target.difficulty_bits()
+    );
     [
         (
             "attempt.nrt",
