@@ -1477,8 +1477,49 @@ fn capture_executables<'a>(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::NotPermitted(reason),
                 ),
+            )) if reason.contains("CanTransferAsset")
+                && reason.contains("Invalid permission payload") =>
+            {
+                169
+            }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::NotPermitted(reason),
+                ),
             )) if &**reason
-                == "authority cannot grant or revoke role permission `CanModifyAccountMetadata`" =>
+                == "CanGrantSmartContractCodeManagement is only granted or revoked in genesis" =>
+            {
+                165
+            }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::NotPermitted(reason),
+                ),
+            )) if &**reason
+                == "granting or revoking CanManageSmartContractCode requires CanGrantSmartContractCodeManagement" =>
+            {
+                166
+            }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::NotPermitted(reason),
+                ),
+            )) if &**reason
+                == "AMX debit approval requires a direct owner-issued account permission" =>
+            {
+                167
+            }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::NotPermitted(reason),
+                ),
+            )) if matches!(
+                &**reason,
+                "authority cannot grant or revoke role permission `CanModifyAccountMetadata`"
+                    | "authority cannot grant or revoke role permission `CanTransferAsset`"
+                    | "authority cannot grant or revoke role permission `CanRegisterDomain`"
+                    | "authority cannot grant or revoke role permission `CanMintAssetWithDefinition`"
+            ) =>
             {
                 151
             }

@@ -1890,6 +1890,27 @@ impl CertifiedTestChain {
         }
     }
 
+    /// Built-in names probed by cross-implementation Initial executor fixtures.
+    pub fn initial_permission_names() -> &'static [&'static str] {
+        crate::executor::INITIAL_EXECUTOR_PERMISSION_NAMES
+    }
+
+    /// Install a historical role original, including sparse epochs that a fresh
+    /// registration would stamp. Use only in a detached fixture after certification.
+    pub fn install_role_original(
+        tx: &mut crate::state::StateTransaction<'_, '_>,
+        role: iroha_data_model::role::Role,
+    ) {
+        use iroha_data_model::Identifiable as _;
+        tx.world.roles.insert(role.id().clone(), role);
+    }
+
+    /// Project a single original with the same sparse-epoch rule as a statement.
+    pub fn single_role_permission_root(role: &iroha_data_model::role::Role) -> [u8; 32] {
+        use iroha_data_model::Identifiable as _;
+        crate::fastpq::permission_table_root([(role.id(), role)])
+    }
+
     /// Test setup outside consensus: run `edit` on a transaction of an overlay for the next
     /// height at block time `time_ms` and publish only its World changes (no block, no height).
     /// The next [`Self::commit_at`] at `time_ms` commits the block the edited World is read at;

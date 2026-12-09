@@ -1,6 +1,9 @@
 //! Execute ordinary Global transfers while charging the separately registered network currency.
 use super::*;
 
+#[path = "role_amendment.rs"]
+mod role_amendment;
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 pub(super) enum Mode {
     Transfer,
@@ -19,6 +22,9 @@ pub(super) enum Mode {
     IdentityTransfers,
     MintBudget,
     LedgerRoles,
+    Amendments,
+    EntryLimit,
+    BookLimit,
     RoleLifecycle,
     SupplyDelegation,
     TransferDelegation,
@@ -38,6 +44,9 @@ impl Mode {
             Some("--ordered-ledger") => Some(Self::OrderedLedger),
             Some("--supply-delegation") => Some(Self::SupplyDelegation),
             Some("--role-lifecycle") => Some(Self::RoleLifecycle),
+            Some("--role-amendments") => Some(Self::Amendments),
+            Some("--role-entry-limit") => Some(Self::EntryLimit),
+            Some("--role-book-limit") => Some(Self::BookLimit),
             Some("--ledger-roles") => Some(Self::LedgerRoles),
             Some("--mint-budget") => Some(Self::MintBudget),
             Some("--identity-transfers") => Some(Self::IdentityTransfers),
@@ -86,7 +95,10 @@ pub(super) fn genesis(
                 .into(),
         );
     }
-    if matches!(mode, Mode::RotateAssets | Mode::MultiCurrency) {
+    if matches!(
+        mode,
+        Mode::RotateAssets | Mode::MultiCurrency | Mode::Amendments
+    ) {
         let third = currency(9).expect("fixed asset UUID");
         cfg.genesis_instructions.push(
             Register::asset_definition(AssetDefinition::numeric(
@@ -131,6 +143,9 @@ pub(super) fn genesis(
             | Mode::Shared
             | Mode::Batch
             | Mode::Mixed
+            | Mode::Amendments
+            | Mode::EntryLimit
+            | Mode::BookLimit
             | Mode::RoleLifecycle
             | Mode::TransferDelegation
             | Mode::MultiCurrency
@@ -152,6 +167,9 @@ pub(super) fn genesis(
         Mode::TransferDelegation
             | Mode::MultiCurrency
             | Mode::IdentityTransfers
+            | Mode::Amendments
+            | Mode::EntryLimit
+            | Mode::BookLimit
             | Mode::RoleLifecycle
             | Mode::LedgerRoles
             | Mode::SupplyDelegation
@@ -161,6 +179,13 @@ pub(super) fn genesis(
             .fee_asset_id;
         cfg.genesis_instructions
             .push(Mint::asset_quantity(10_000u32, AssetId::new(fee, accounts[1].clone())).into());
+    }
+    if matches!(mode, Mode::Amendments | Mode::EntryLimit | Mode::BookLimit) {
+        for name in ["alpha", "bravo", "gamma"] {
+            let role =
+                iroha_data_model::role::Role::new(name.parse().unwrap(), accounts[0].clone());
+            cfg.genesis_instructions.push(Register::role(role).into());
+        }
     }
     if mode == Mode::LedgerRoles {
         use iroha_data_model::role::Role;
@@ -186,6 +211,7 @@ pub(super) fn genesis(
         ]);
     }
     let permissions: Vec<iroha_data_model::permission::Permission> = match mode {
+        Mode::Amendments => vec![iroha_executor_data_model::permission::smart_contract::CanGrantSmartContractCodeManagement.into()],
         Mode::RoleLifecycle => {
             use iroha_data_model::role::Role;
             use iroha_executor_data_model::permission::role::CanManageRoles;
@@ -261,6 +287,9 @@ pub(super) fn cases(
          name: &str,
          signed: Vec<(usize, Vec<InstructionBox>)>,
          codes: &[u8]| { publish_asset(chain, business, name, signed, codes) };
+    if matches!(mode, Mode::Amendments | Mode::EntryLimit | Mode::BookLimit) {
+        return role_amendment::cases(chain, &accounts, business, root, mode, publish);
+    }
     if mode == Mode::RoleLifecycle {
         use iroha_data_model::{isi::Unregister, permission::Permission, role::Role};
         use iroha_executor_data_model::permission::{
