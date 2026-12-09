@@ -5738,6 +5738,7 @@
    "crates/iroha_crypto/tests/ordered_digest_allocation_custody.rs": ["iroha-hash"],
    "crates/iroha_crypto/tests/packed_signature_alignment.rs": ["iroha-hash"],
    "crates/iroha_crypto/tests/public_key_allocation_custody.rs": ["iroha-hash", "sm3"],
+   "crates/iroha_crypto/tests/public_key_decode_failure_custody.rs": ["sm3"],
    "crates/iroha_crypto/tests/schema_identity.rs": ["iroha-hash"],
    "crates/iroha_crypto/tests/sm2_annex_d_example.rs": ["sm3"],
    "crates/iroha_crypto/tests/sm2_fixture_vectors.rs": ["sm3"],

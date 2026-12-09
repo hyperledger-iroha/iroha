@@ -86,6 +86,8 @@ fn algorithms() -> &'static [Algorithm] {
         Algorithm::Secp256k1,
         Algorithm::MlDsa,
         Algorithm::MlDsa87,
+        #[cfg(feature = "pqc")]
+        Algorithm::AigisSig2Sm3,
         #[cfg(feature = "bls")]
         Algorithm::BlsNormal,
         #[cfg(feature = "bls")]
@@ -157,6 +159,13 @@ fn invalid_payloads(algorithm: Algorithm, payload: &[u8]) -> Vec<Vec<u8>> {
             cases.push(vec![0xff; 33]);
         }
         Algorithm::MlDsa | Algorithm::MlDsa87 => {}
+        Algorithm::AigisSig2Sm3 => {
+            // Every byte after the seed is a coefficient, at most 236.
+            let mut coefficient_over_bound = payload.to_vec();
+            *coefficient_over_bound.last_mut().unwrap() = 237;
+            cases.push(coefficient_over_bound);
+            cases.push(vec![0xff; payload.len()]);
+        }
         #[cfg(feature = "bls")]
         Algorithm::BlsNormal | Algorithm::BlsSmall => {
             let mut identity = vec![0; payload.len()];
