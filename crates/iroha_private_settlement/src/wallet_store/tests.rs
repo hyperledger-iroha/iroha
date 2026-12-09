@@ -10,6 +10,7 @@ use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
 use iroha_crypto::{Algorithm, KeyPair};
 
 mod abort;
+mod digest_framing;
 mod one_call_abort;
 
 type Original = (

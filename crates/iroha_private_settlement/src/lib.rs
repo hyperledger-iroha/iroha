@@ -329,7 +329,8 @@ impl OneCallPrivateSettlementRequest {
     /// to opt into an exact schema pin. Foreign anchors remain exact by default.
     /// Each proof still authenticates its selected schema against its certified height.
     /// An exact single-schema pin retains the original SDK digest. An expanded policy binds
-    /// the sorted family to that original digest, independently of setter order/history.
+    /// the sorted, deduplicated family to that original digest under its own schema-set
+    /// domain, independently of setter order/history.
     /// # Errors
     /// Empty/oversized family, missing original anchor, or an already shared request.
     pub fn with_world_schemas(
@@ -350,8 +351,10 @@ impl OneCallPrivateSettlementRequest {
         } else {
             let encoded =
                 norito::encode_canonical(&(request.exact_schema_digest, schemas.clone()))?;
+            // The expanded form has its own domain (CX1az Q2): the exact request and the
+            // schema-set binding are distinct identities independently of tuple schema hashes.
             domain_digest(
-                b"iroha:private-settlement:one-call-request:v1\0",
+                b"iroha:private-settlement:one-call-request-schema-set:v1\0",
                 &[&encoded],
             )
         };

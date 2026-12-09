@@ -845,6 +845,8 @@ fn aad(reservation: &Reservation, purpose: &str) -> Result<Vec<u8>, Error> {
     ))?)
 }
 
+// Hash the complete canonical reservation frame followed by the complete canonical opening frame.
+// The expected type, layout and declared payload length determine each boundary.
 fn original_digest(material: &[u8], opening: &[u8]) -> Digest32 {
     domain_digest(
         b"iroha:private-settlement:wallet-original:v1\0",
@@ -882,6 +884,8 @@ fn plaintext_terms_digest(
     )
 }
 
+// Hash six complete canonical frames in order: asset, payer, recipient, amount, reimbursement
+// and memo. Preserve the frame header and canonical padding of each field.
 fn terms_digest_values(
     asset: &iroha_data_model::asset::AssetDefinitionId,
     payer: &iroha_data_model::account::AccountId,

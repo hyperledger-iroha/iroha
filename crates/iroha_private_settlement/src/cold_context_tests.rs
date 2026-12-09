@@ -2320,6 +2320,94 @@ fn ironwood_exact_schema_resumes_original_digest_independently_of_policy_setter_
     }
 }
 
+/// CX1az Q2: the exact request digest and the expanded schema-set digest have distinct
+/// domains. Each is pinned against an independently assembled preimage: the exact digest under
+/// the unchanged request domain, and the expanded digest under its own domain over the sorted,
+/// deduplicated family. The expanded digest differs from the same preimage under the request
+/// domain.
+#[test]
+fn ironwood_expanded_schema_family_digest_has_its_own_domain() {
+    let client = client_with_base_url(&"http://context.invalid/".parse().unwrap());
+    let (proof, intent) = context(&client);
+    let original = request(&client, &proof, &intent);
+    let anchor = original.0.schema;
+    let business = original
+        .0
+        .terms
+        .iter()
+        .map(|t| {
+            let memo: Digest32 = *Hash::new(
+                [
+                    b"iroha:private-settlement:business-memo:v1\0".as_slice(),
+                    t.memo.as_slice(),
+                ]
+                .concat(),
+            )
+            .as_ref();
+            (
+                t.asset.clone(),
+                t.payer.clone(),
+                t.recipient.clone(),
+                t.amount,
+                t.reimbursement,
+                memo,
+            )
+        })
+        .collect::<Vec<_>>();
+    let encoded = norito::encode_canonical(&(
+        original.0.intent.clone(),
+        business,
+        anchor,
+        original.0.minimum_context_time_ms,
+        original.0.retention_height,
+    ))
+    .unwrap();
+    let exact: Digest32 = *Hash::new(
+        [
+            b"iroha:private-settlement:one-call-request:v1\0".as_slice(),
+            encoded.as_slice(),
+        ]
+        .concat(),
+    )
+    .as_ref();
+    assert_eq!(original.0.exact_schema_digest, exact);
+    assert_eq!(
+        request(&client, &proof, &intent)
+            .with_world_schemas(vec![anchor])
+            .unwrap()
+            .0
+            .digest,
+        exact
+    );
+
+    let successor = Hash::new(b"qualified successor schema");
+    let expanded = request(&client, &proof, &intent)
+        .with_world_schemas(vec![successor, anchor, successor])
+        .unwrap();
+    let mut family = vec![anchor, successor];
+    family.sort_unstable();
+    assert_eq!(expanded.0.schemas, family);
+    let encoded = norito::encode_canonical(&(exact, family)).unwrap();
+    let schema_set: Digest32 = *Hash::new(
+        [
+            b"iroha:private-settlement:one-call-request-schema-set:v1\0".as_slice(),
+            encoded.as_slice(),
+        ]
+        .concat(),
+    )
+    .as_ref();
+    assert_eq!(expanded.0.digest, schema_set);
+    let shared_domain: Digest32 = *Hash::new(
+        [
+            b"iroha:private-settlement:one-call-request:v1\0".as_slice(),
+            encoded.as_slice(),
+        ]
+        .concat(),
+    )
+    .as_ref();
+    assert_ne!(expanded.0.digest, shared_domain);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn ironwood_onecall_default_native_family_accepts_successor_cut_through_preparation_driver() {
     let family = iroha_data_model::sumeragi_finality::native_world_schema_family_v1();
