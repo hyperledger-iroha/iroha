@@ -382,12 +382,10 @@ impl N3SdkFlow {
     pub(super) fn availability_manifest(&self) -> Result<AtomicPrivateSettlementV1> {
         Ok(self.public()?.manifest)
     }
-    // TODO: only the standalone padding-class cases read this; it is unused until they land.
     /// Sidecar digests of the original prepared material, in leg order.
     pub(super) fn original_sidecar_digests(&self) -> Result<Vec<Hash>> {
         Ok(self.public()?.sidecar_digests)
     }
-    // TODO: only the standalone padding-class cases read this; it is unused until they land.
     /// Audit capsule digests of the original prepared material, in leg order.
     ///
     /// Only the warm flow holds the producer's materials; the cold report carries no capsule.
