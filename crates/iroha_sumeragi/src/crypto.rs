@@ -1864,6 +1864,72 @@ mod tests {
         assert_eq!(verifier(&v).verify_tc(&formed), Ok(()));
     }
 
+    /// The verification work a TC demands before its aggregate is rejected (§3.4). The sender
+    /// chooses the view and, with load attestations, up to `q` distinct `loaded_since ≤ view`,
+    /// so a TC whose entries carry no `hq` (no PrepareQC needed) reaches `q + 1` message groups
+    /// (one hash to G2 and one pairing each); the same TC without attestations has one group.
+    /// A forged aggregate is rejected only after all of them.
+    #[test]
+    fn adv_la_forged_tc_reaches_q_plus_one_groups_without_a_prepare_qc() {
+        struct Counting<'a> {
+            inner: &'a dyn Crypto,
+            groups: std::cell::Cell<usize>,
+        }
+        impl Crypto for Counting<'_> {
+            fn hash_chunks(&self, chunks: &[&[u8]]) -> Hash32 {
+                self.inner.hash_chunks(chunks)
+            }
+            fn verify(&self, pk: &PublicKey, msg: &[u8], sig: &Signature) -> bool {
+                self.inner.verify(pk, msg, sig)
+            }
+            fn aggregate(
+                &self,
+                sigs: &[Signature],
+            ) -> Result<AggregateSignature, AggregationError> {
+                self.inner.aggregate(sigs)
+            }
+            fn verify_aggregate(
+                &self,
+                pks: &[&PublicKey],
+                msg: &[u8],
+                agg: &AggregateSignature,
+            ) -> bool {
+                self.inner.verify_aggregate(pks, msg, agg)
+            }
+            fn verify_aggregate_multi(
+                &self,
+                groups: &[(Vec<&PublicKey>, Vec<u8>)],
+                agg: &AggregateSignature,
+            ) -> bool {
+                self.groups.set(self.groups.get() + groups.len());
+                self.inner.verify_aggregate_multi(groups, agg)
+            }
+        }
+        let v = validators(31);
+        let q = v.committee.q();
+        assert_eq!(q, 21);
+        for (attest, expected) in [(false, 1), (true, q + 1)] {
+            let entries: Vec<(ValidatorIndex, Option<Qc>, Option<u64>)> = (0..q)
+                .map(|i| {
+                    let i = ValidatorIndex::try_from(i).unwrap();
+                    (i, None, attest.then_some(u64::from(i)))
+                })
+                .collect();
+            let mut tc = v.tc_with_loads(&I, 3, 1_000_000, &entries);
+            let counting = Counting {
+                inner: &v.crypto,
+                groups: std::cell::Cell::new(0),
+            };
+            let verifier =
+                Verifier::new(&counting, &I, &crate::testing::TEST_EPOCH.id, &v.committee);
+            assert_eq!(verifier.verify_tc(&tc), Ok(()));
+            assert_eq!(counting.groups.replace(0), expected, "attest: {attest}");
+            tc.agg_sig = AggregateSignature([7; SIGNATURE_LEN]);
+            assert_eq!(verifier.verify_tc(&tc), Err(CertError::BadSignature));
+            assert_eq!(counting.groups.get(), expected, "forged, attest: {attest}");
+        }
+    }
+
     /// The timeout and its load attestation are one inseparable aggregate (§2.1): neither a
     /// relay nor an aggregator can strip an attestation from a vote or a TC entry, or attach
     /// one the signer did not sign.

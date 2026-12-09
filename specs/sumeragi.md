@@ -280,7 +280,11 @@ Let `C = C_h` (canonical order, length `n`, with `f`, `q` of `C_h`).
    member holds work at every anchor from its view on (work leaves a queue only with a commit,
    and after GST an honest member reaches every anchor of the views it times out), so its run
    covers the leader's view, and `n − f ≥ 2f + 1` of them sign the TC's view: P4 (§8.2) holds
-   as before. The band `f + 1 … 2f` is transient gossip propagation (work reached
+   as before. The exception is a view that honest members leave before their anchor: a signed
+   defect or an equivocation in its proposal times them out in the event that delivers it
+   (§6.6), the view was never sampled, and their timeouts attest nothing, so a leader whose
+   defective proposal arrives before the anchors is not named; its signed proposal is reported
+   as evidence instead (`adv_la_signed_defect_before_the_anchor_is_not_attested`). The band `f + 1 … 2f` is transient gossip propagation (work reached
    some honest members but not most); letting the faulty minority decide it costs at most one
    delayed record of a faulty leader, never an honest demotion that (a) excludes.
    *Gossip assumption (G).* After GST every transaction admitted by an honest member reaches

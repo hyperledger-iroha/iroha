@@ -438,11 +438,14 @@ impl TimeoutCert {
 
 /// Whether the attested run `[since, view]` contains a view `y ≡ x (mod a)` (§2.1): the least
 /// `y ≥ since` with `y ≡ x` is `since + ((x − since) mod a)`. False for `since > view` or `a = 0`.
+/// The offset is computed without the intermediate sum `x mod a + a − since mod a`, which does
+/// not fit in a `u64` for `a > 2^63`.
 pub fn run_covers(since: u64, view: u64, x: u64, a: u64) -> bool {
     if since > view || a == 0 {
         return false;
     }
-    let offset = (x % a + (a - since % a)) % a;
+    let (r, t) = (since % a, x % a);
+    let offset = if t >= r { t - r } else { a - (r - t) };
     since.checked_add(offset).is_some_and(|y| y <= view)
 }
 
@@ -2355,5 +2358,48 @@ mod tests {
         assert!(run_covers(u64::MAX, u64::MAX, u64::MAX % 7, 7));
         assert!(!run_covers(u64::MAX, u64::MAX, (u64::MAX - 1) % 7, 7));
         assert!(run_covers(0, u64::MAX, 6, 7));
+    }
+
+    /// `run_covers` for every period `a`, including `a > 2^63`, where the sum
+    /// `x mod a + (a − since mod a)` does not fit in a `u64`; checked against the same
+    /// definition evaluated in `u128`.
+    #[test]
+    fn run_covers_does_not_overflow_for_large_periods() {
+        fn reference(since: u64, view: u64, x: u64, a: u64) -> bool {
+            if since > view || a == 0 {
+                return false;
+            }
+            let (since, view, x, a) = (
+                u128::from(since),
+                u128::from(view),
+                u128::from(x),
+                u128::from(a),
+            );
+            since + (x % a + a - since % a) % a <= view
+        }
+        let half = 1_u64 << 63;
+        for a in [1, 2, 7, half - 1, half, half + 1, u64::MAX - 1, u64::MAX] {
+            for since in [0, 1, half - 1, half, half + 3, u64::MAX - 2, u64::MAX] {
+                for view in [since, since.saturating_add(1), u64::MAX - 1, u64::MAX] {
+                    for x in [
+                        0,
+                        1 % a,
+                        a - 1,
+                        a / 2,
+                        since % a,
+                        (since % a).saturating_sub(1),
+                    ] {
+                        assert_eq!(
+                            run_covers(since, view, x, a),
+                            reference(since, view, x, a),
+                            "since {since} view {view} x {x} a {a}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(run_covers(0, u64::MAX, u64::MAX - 1, u64::MAX));
+        assert!(run_covers(1, u64::MAX, 0, u64::MAX));
+        assert!(!run_covers(2, u64::MAX - 1, 1, u64::MAX));
     }
 }

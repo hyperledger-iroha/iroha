@@ -286,3 +286,195 @@ fn det_la_malformed_timeout_load_is_dropped() {
     assert!(evidence(&out).is_empty());
     assert!(h.core.timeouts[usize::try_from(s).unwrap()].is_none());
 }
+
+/// Whether `out` reports the proposal's `skipped_leaders` as a signed defect.
+fn skipped_leaders_defect(out: &[Action]) -> bool {
+    evidence(out).iter().any(|e| {
+        matches!(
+            e,
+            Evidence::InvalidProposal {
+                defect: crate::message::Defect::SkippedLeaders,
+                ..
+            }
+        )
+    })
+}
+
+/// A faulty member signs two versions of its view-0 timeout that differ only in the attestation
+/// (both verify, and neither is evidence), so honest members form TC(0)s that count different
+/// attestations. Validity of the next proposal is a function of the TC it carries only: the
+/// core's own TC counts three attesting entries (it names `L(h, 0)`), yet it accepts a proposal
+/// justified by a TC that counts `b` unattested and does not name `L(h, 0)`, and rejects the
+/// header its own TC implies.
+#[test]
+fn adv_la_equivocating_attestations_do_not_split_validity() {
+    let neither = |t: &Topology| {
+        (0..4)
+            .find(|i| *i != t.leader(0) && *i != t.leader(1))
+            .expect("a member leading neither view")
+    };
+    for b_attests_in_carried in [false, true] {
+        for header_names_l0 in [false, true] {
+            let mut h = H::new(4, neither);
+            let (l0, l1) = (h.leader(0), h.leader(1));
+            let not_l1: Vec<_> = h.others(3, &[]).into_iter().filter(|s| *s != l1).collect();
+            let (b, s) = (not_l1[0], not_l1[1]);
+            h.fire(Event::Work { pending: true });
+            assert_eq!(own_timeout(&mut h, 0).loaded_since, Some(0));
+            for signer in [b, s] {
+                let t = h.timeout_with_load(signer, 0, None, Some(0));
+                h.deliver(signer, WireMessage::Timeout(Box::new(t)));
+            }
+            assert_eq!(h.core.view, 1, "the core formed its own TC(0)");
+            let own_tc = h.core.high_tc.clone().expect("own TC(0)");
+            assert_eq!(own_tc.load_count(0, 4), 3);
+            let carried = h.tc_with_loads(
+                0,
+                &[
+                    (l1, None, None),
+                    (b, None, b_attests_in_carried.then_some(0)),
+                    (s, None, Some(0)),
+                ],
+            );
+            // f = 1: the carried TC names L(h, 0) only when `b` attests in it.
+            let named = b_attests_in_carried;
+            let mut header = h.block(1, b"work").header().clone();
+            header.skipped_leaders = if header_names_l0 {
+                vec![h.key_at(l0)]
+            } else {
+                Vec::new()
+            };
+            let block = h.author(header, b"work");
+            let p = h.proposal(1, &block, Some(carried));
+            let out = h.deliver(l1, WireMessage::Proposal(Box::new(p)));
+            let held = h
+                .core
+                .proposal
+                .as_ref()
+                .is_some_and(|held| held.bh == h.bh(&block));
+            let case =
+                format!("b attests in carried: {named}, header names L(h, 0): {header_names_l0}");
+            assert_eq!(
+                skipped_leaders_defect(&out),
+                header_names_l0 != named,
+                "{case}"
+            );
+            assert_eq!(held, header_names_l0 == named, "{case}");
+        }
+    }
+}
+
+/// The header rule at exactly `f` and `f + 1` covering entries, with attested runs that do not
+/// cover a slot (n = 7, f = 2, a TC of view 2 justifying the core's fresh proposal of view 3):
+/// a run `[since, 2]` covers slot `x < 3` only when `since ≤ x`.
+#[test]
+fn adv_la_mixed_runs_at_the_threshold() {
+    let named = |sinces: [Option<u64>; 5]| {
+        let mut h = H::new(7, pick::leader(3));
+        let signers = h.others(5, &[]);
+        let entries: Vec<_> = signers
+            .iter()
+            .zip(sinces)
+            .map(|(s, since)| (*s, None, since))
+            .collect();
+        let tc = h.tc_with_loads(2, &entries);
+        h.deliver(signers[0], WireMessage::Tc(Box::new(tc)));
+        assert_eq!(h.core.view, 3);
+        h.built(b"work");
+        let proposed = h.core.mine.proposal.as_ref().expect("a fresh proposal");
+        (0..3)
+            .filter(|x| {
+                proposed
+                    .header
+                    .skipped_leaders
+                    .contains(&h.key_at(h.leader(*x)))
+            })
+            .collect::<Vec<u64>>()
+    };
+    // c(0) = 1, c(1) = 3, c(2) = 4.
+    assert_eq!(
+        named([Some(0), Some(1), Some(2), None, Some(1)]),
+        vec![1, 2]
+    );
+    // c(0) = 2 = f: not named.
+    assert_eq!(
+        named([Some(0), Some(1), Some(2), Some(0), Some(1)]),
+        vec![1, 2]
+    );
+    // c(0) = 3 = f + 1: named.
+    assert_eq!(
+        named([Some(0), Some(1), Some(2), Some(0), Some(0)]),
+        vec![0, 1, 2]
+    );
+    // Exactly f + 1 entries attest, all covering, the rest unattested.
+    assert_eq!(
+        named([Some(0), Some(0), Some(0), None, None]),
+        vec![0, 1, 2]
+    );
+    // Exactly f entries attest.
+    assert_eq!(
+        named([Some(0), Some(0), None, None, None]),
+        Vec::<u64>::new()
+    );
+}
+
+/// Restart between the attested and the bare signing of one timeout (§2.1): a peer keeps the
+/// version it pooled first, in either order, and reports neither as evidence. Which version a
+/// TC carries depends on delivery order only.
+#[test]
+fn adv_la_restart_order_decides_the_pooled_version() {
+    for attested_first in [true, false] {
+        let mut h = H::new(4, pick::set_b(0));
+        let s = h.others(1, &[])[0];
+        let attested = h.timeout_with_load(s, 0, None, Some(0));
+        let bare = h.timeout_with_load(s, 0, None, None);
+        let (first, second) = if attested_first {
+            (attested, bare)
+        } else {
+            (bare, attested)
+        };
+        let out1 = h.deliver(s, WireMessage::Timeout(Box::new(first.clone())));
+        let out2 = h.deliver(s, WireMessage::Timeout(Box::new(second)));
+        assert!(evidence(&out1).is_empty() && evidence(&out2).is_empty());
+        assert_eq!(
+            h.core.timeouts[usize::try_from(s).unwrap()],
+            Some(first),
+            "attested first: {attested_first}"
+        );
+    }
+}
+
+/// A signed defect in the current view's proposal triggers the early timeout in the event that
+/// receives it. Before the anchor the view was never sampled, so that timeout carries no
+/// attestation although the member holds work; after the anchor it does. A leader whose signed
+/// defect reaches honest members before their anchor is therefore not named in
+/// `skipped_leaders` (it is reported as evidence instead). This pins the current behaviour.
+#[test]
+fn adv_la_signed_defect_before_the_anchor_is_not_attested() {
+    for after_anchor in [false, true] {
+        let mut h = H::new(4, pick::set_b(0));
+        let l0 = h.leader(0);
+        h.fire(Event::Work { pending: true });
+        if after_anchor {
+            let anchor = h.core.anchor();
+            h.run_until(anchor);
+            h.fire(Event::Tick);
+        }
+        let mut header = h.block(0, b"work").header().clone();
+        header.skipped_leaders = vec![h.key_at(l0)];
+        let block = h.author(header, b"work");
+        let p = h.proposal(0, &block, None);
+        let out = h.deliver(l0, WireMessage::Proposal(Box::new(p)));
+        assert!(
+            skipped_leaders_defect(&out),
+            "after the anchor: {after_anchor}"
+        );
+        let mine = timeouts(&out);
+        assert_eq!(mine.len(), 1, "an early timeout");
+        assert_eq!(
+            mine[0].loaded_since,
+            after_anchor.then_some(0),
+            "after the anchor: {after_anchor}"
+        );
+    }
+}
