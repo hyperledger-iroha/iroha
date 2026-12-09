@@ -916,7 +916,7 @@ impl Bench {
             }
             (last - a.wall).as_secs_f64() * 1e6 / 20.0
         };
-        let mut bench = Self {
+        let bench = Self {
             chain,
             pairs,
             ledger: Ledger {
@@ -1361,15 +1361,8 @@ impl Bench {
             if paging { " PAGING" } else { "" }
         );
         println!(
-            "  {:<24} {:>10} {:>10} {:>11} {:>11} {:>10} {:>7}  {}",
-            "phase",
-            "wall_ms",
-            "thread_ms",
-            "process_ms",
-            "proc_us/tx",
-            "max_thr_ms",
-            "majflt",
-            "busiest thread"
+            "  {:<24} {:>10} {:>10} {:>11} {:>11} {:>10} {:>7}  busiest thread",
+            "phase", "wall_ms", "thread_ms", "process_ms", "proc_us/tx", "max_thr_ms", "majflt",
         );
         for (name, sample) in &record.phases {
             println!(
