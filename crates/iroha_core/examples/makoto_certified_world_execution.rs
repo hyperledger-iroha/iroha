@@ -1426,6 +1426,20 @@ fn capture_executables<'a>(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::NotPermitted(reason),
                 ),
+            )) if &**reason == "authority cannot modify a role it does not hold" => 150,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::NotPermitted(reason),
+                ),
+            )) if &**reason
+                == "authority cannot grant or revoke role permission `CanModifyAccountMetadata`" =>
+            {
+                151
+            }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::NotPermitted(reason),
+                ),
             )) if matches!(
                 &**reason,
                 "authority cannot grant or revoke permission `CanModifyAccountMetadata`"

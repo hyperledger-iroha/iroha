@@ -471,7 +471,7 @@ pub(super) fn cases(
             vec![(1, vec![add.into()]), (0, vec![issue()])],
             &[1, 1],
         )?;
-        return publish(
+        publish(
             chain,
             "role-issuer-revoke",
             vec![
@@ -481,6 +481,65 @@ pub(super) fn cases(
                 (0, vec![issue()]),
             ],
             &[1, 137, 133, 1],
+        )?;
+        let add = || -> InstructionBox {
+            Grant::role_permission(token(), "operators".parse().unwrap()).into()
+        };
+        let drop = || -> InstructionBox {
+            Revoke::role_permission(token(), "operators".parse().unwrap()).into()
+        };
+        // The first paid rejection must commit the permission table as it
+        // stands after the last transaction, including the newly stamped row.
+        publish(
+            chain,
+            "role-amend",
+            vec![
+                (1, vec![add()]),
+                (0, vec![give(), add()]),
+                (1, vec![set(7)]),
+            ],
+            &[150, 1, 1],
+        )?;
+        publish(
+            chain,
+            "role-amend-rollback",
+            vec![
+                (0, vec![drop(), drop()]),
+                (1, vec![set(8)]),
+                (0, vec![add()]),
+            ],
+            &[140, 1, 139],
+        )?;
+        publish(
+            chain,
+            "role-restamp",
+            vec![
+                (1, vec![set(9)]),
+                (0, vec![drop(), add()]),
+                (1, vec![set(10)]),
+            ],
+            &[1, 1, 1],
+        )?;
+        publish(
+            chain,
+            "role-strip",
+            vec![
+                (1, vec![drop()]),
+                (1, vec![set(11)]),
+                (1, vec![add()]),
+                (0, vec![drop()]),
+            ],
+            &[1, 133, 151, 140],
+        )?;
+        return publish(
+            chain,
+            "role-amend-net-zero",
+            vec![
+                (0, vec![add(), drop()]),
+                (1, vec![set(12)]),
+                (1, vec![send(1)]),
+            ],
+            &[1, 133, 1],
         );
     }
     if mode == Mode::MintBudget {
