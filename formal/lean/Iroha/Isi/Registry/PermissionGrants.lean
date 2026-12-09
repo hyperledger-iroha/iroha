@@ -282,6 +282,8 @@ theorem no_escalation {who a b : AccountId} {r : RoleId} {p : Perm} {w w' : Worl
 
 isi "iroha.grant" / "Role" where
   rust := ["crates/iroha_core/src/smartcontracts/isi/account.rs::impl Execute for Grant<RoleId, Account>",
+    "crates/iroha_core/src/smartcontracts/isi/role_limits.rs::pub(super) fn assignment(",
+    "crates/iroha_core/src/smartcontracts/isi/role_limits.rs::const ROLES_PER_ACCOUNT:",
     "crates/iroha_core/src/state.rs::pub(crate) fn insert_role_assignment(",
     "crates/iroha_core/src/executor.rs::fn execute_initial_instruction(",
     "crates/iroha_core/src/executor.rs::fn ensure_contract_code_management_permission_lifecycle(",

@@ -58,6 +58,39 @@ def Cmd.covered (w : World State) : Cmd → Prop
   | .membership _ _ r => ∀ p ∈ (w.authz.rolePerms r).getD [], coversPayload p
   | .register _ _ ps => ∀ p ∈ ps, coversPayload p
 
+def permissionBytes (s : State) (ps : List Perm) : Nat :=
+  (ps.map fun p => p.name.utf8ByteSize + s.payloadBytes p).sum
+
+def roleUnits (s : State) (ps : List Perm) : Nat :=
+  64 * ps.length + 2 * permissionBytes s ps
+
+/-- A role rewrite fits one projection group. Compact framing takes at most
+45 bytes per token pair and 324 bytes for the bounded identifier and headers. -/
+theorem role_buffers (s : State) (ps : List Perm) (h : roleUnits s ps ≤ 65536) :
+    ps.length ≤ 1024 ∧ 72 * ps.length ≤ 73728 ∧
+    324 + 45 * ps.length + 2 * permissionBytes s ps ≤ 66560 := by
+  unfold roleUnits at h
+  omega
+
+/-- A cold summary visits at most 4 Mi units of inherited role contents. -/
+theorem inherited_work (s : State) (rs : List (List Perm))
+    (count : rs.length ≤ 64) (bounded : ∀ ps ∈ rs, roleUnits s ps ≤ 65536) :
+    (rs.map (roleUnits s)).sum ≤ 4194304 := by
+  suffices (rs.map (roleUnits s)).sum ≤ rs.length * 65536 by omega
+  clear count
+  induction rs with
+  | nil => simp
+  | cons ps rest ih =>
+    have head := bounded ps (by simp)
+    have tail := ih (fun p hp => bounded p (by simp [hp]))
+    simp only [List.map_cons, List.sum_cons, List.length_cons]
+    omega
+
+def slot (w : World State) (a : AccountId) : Bool :=
+  decide ((w.authz.roles a).length < 64)
+
+def fits (s : State) (ps : List Perm) : Bool := decide (roleUnits s ps ≤ 65536)
+
 def Cmd.native (c : Cmd) (w : World State) (who : AccountId) : Guards :=
   match c with
   | .direct give a p =>
@@ -67,18 +100,20 @@ def Cmd.native (c : Cmd) (w : World State) (who : AccountId) : Guards :=
   | .membership give a r =>
     roleGuard w r ++
     (if give then [((w.authz.rolePerms r).isSome,.notFound),(w.ledger.account a,.notFound),
-                   (!member w.authz r a,.alreadyExists)]
+                   (!member w.authz r a,.alreadyExists), (slot w a,.policy)]
      else [(member w.authz r a,.notFound)])
   | .content give r p =>
     (if give then w.fam.reads.noRole w.fam.special p else []) ++ roleGuard w r ++ serviceGuard w.fam (protectedName p) ++ (if give then [(w.fam.names.activeBinding w.fam.special.directory w.ledger p,.policy)] ++ payoutGuards w true none p else []) ++
     [((w.authz.rolePerms r).isSome,.notFound)] ++
-    (if give then [(!((w.authz.rolePerms r).getD []).contains p,.alreadyExists)]
+    (if give then [(!((w.authz.rolePerms r).getD []).contains p,.alreadyExists),
+                   (fits w.fam (p :: (w.authz.rolePerms r).getD []),.policy)]
      else [(((w.authz.rolePerms r).getD []).contains p,.notFound)])
   | .register r a ps =>
     let ps := w.fam.names.ordered (ps.map Fee.normalizeRoleToken).eraseDups
     let row := setContents w.authz r ps
     roleGuard w r ++ ps.flatMap (fun p => w.fam.reads.noRole w.fam.special p ++ serviceGuard w.fam (protectedName p)) ++ [(ps.all (w.fam.names.activeBinding w.fam.special.directory w.ledger),.policy)] ++ ps.flatMap (payoutGuards w true none) ++
-    [((w.authz.rolePerms r).isNone,.alreadyExists)] ++ roleGuard {w with authz := row} r ++
+    [((w.authz.rolePerms r).isNone,.alreadyExists), (w.ledger.account a,.notFound),
+     (fits w.fam ps,.policy), (slot w a,.policy)] ++ roleGuard {w with authz := row} r ++
     [((row.rolePerms r).isSome,.notFound), (w.ledger.account a,.notFound),
      (!member row r a,.alreadyExists)]
   | .unregister r => roleGuard w r ++ [((w.authz.rolePerms r).isSome,.notFound)]

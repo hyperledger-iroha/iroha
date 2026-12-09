@@ -1030,6 +1030,7 @@ pub mod isi {
                 }
                 .into());
             }
+            super::super::role_limits::assignment(&state_transaction.world, &account_id)?;
             state_transaction.world.insert_role_assignment(key);
             state_transaction
                 .world

@@ -616,6 +616,9 @@ fn project(
             )));
         }
     } else {
+        if granted {
+            super::role_limits::assignment(&tx.world, &proposal.account)?;
+        }
         if granted && tx.world.roles.get(&*COMPLIANCE_ROLE).is_none() {
             let role = Role::new(COMPLIANCE_ROLE.clone(), proposal.account.clone()).build(proposer);
             tx.world.roles.insert(COMPLIANCE_ROLE.clone(), role.clone());

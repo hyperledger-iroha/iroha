@@ -455,7 +455,11 @@ pub(super) fn advance(tx: &mut StateTransaction<'_, '_>) -> Result<(), Instructi
             && !tx.world.sorafs_authority_leases.iter().any(|(_, other)| {
                 other.plan.family_id() == lease.plan.family_id() && other.activation.is_some()
             })
-            && validate_start(&lease.plan, tx).is_ok();
+            && validate_start(&lease.plan, tx).is_ok()
+            // As with other unavailable start conditions, miss this activation
+            // and advance the term clock when the recipient has no free slot.
+            && (permission(lease.plan.authority).is_some()
+                || super::super::role_limits::assignment(&tx.world, &lease.plan.account).is_ok());
         if ready {
             let (services_profile, implementation) = owner(&tx.world)?;
             let approval = lease
