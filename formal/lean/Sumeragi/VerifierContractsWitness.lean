@@ -106,8 +106,9 @@ theorem seen_rawQc : Seen reached v0 rawQc := by
 theorem qc_accepted : (qcContract S).ok (toQC rawQc) = true :=
   (qcContract_ok S _).mpr ⟨rawQc, rfl, qc_ok, seen_rawQc⟩
 
-/-- The TC: keys 0, 1, 2 at view 3, each reporting `hq = 3`, carrying `rawQc`. -/
-def entries : List TcEntry := [⟨0, some 3⟩, ⟨1, some 3⟩, ⟨2, some 3⟩]
+/-- The TC: keys 0, 1, 2 at view 3, each reporting `hq = 3` and the empty load of four members
+(one zero byte), carrying `rawQc`. -/
+def entries : List TcEntry := [⟨0, some 3, [0]⟩, ⟨1, some 3, [0]⟩, ⟨2, some 3, [0]⟩]
 
 /-- `tmo_preimage`'s bytes, as far as this witness distinguishes them. -/
 def tmo (a : TmoArgs) : List UInt8 := if (a.view, a.hq) = ((3 : UInt64), some (3 : UInt64)) then [1] else [0]
@@ -125,10 +126,10 @@ def groups0 : List (List Nat × List UInt8) := [([0, 1, 2], [1])]
 def rawTc : CompiledTcVerifierProgram.TimeoutCert :=
   ⟨hash0, 0, hash0, 5, 3, entries, multiSign groups0, some rawQc⟩
 
-theorem scan_rawTc : scan v0.members rawTc.view none [] rawTc.entries = .ok [(some 3, [0, 1, 2])] := by
+theorem scan_rawTc : scan v0.members rawTc.view none [] rawTc.entries = .ok [((some 3, [0]), [0, 1, 2])] := by
   rfl
 
-theorem groups_rawTc : tmoGroups tmo rawTc [(some 3, [0, 1, 2])] = groups0 := by
+theorem groups_rawTc : tmoGroups tmo rawTc [((some 3, [0]), [0, 1, 2])] = groups0 := by
   rfl
 
 theorem highCheck_rawTc : highCheck v0 backend rawTc true = .ok () := by

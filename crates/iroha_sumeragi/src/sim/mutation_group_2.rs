@@ -225,7 +225,7 @@ impl Rig {
             availability_digest: crate::types::Hash32::ZERO,
             payload_len: u32::try_from(payload.len()).expect("a small payload"),
             proposer: self.topo.leader(view),
-            skipped_leaders: self.topo.skipped_leader_keys(&self.v.committee, view),
+            skipped_leaders: self.topo.skipped_leader_keys(&self.v.committee, view, None),
         };
         crate::testing::author_body(
             header,

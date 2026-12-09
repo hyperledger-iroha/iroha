@@ -66,7 +66,7 @@ impl Fixture {
             availability_digest: crate::types::Hash32::ZERO,
             payload_len: 1,
             proposer: topology.leader(view),
-            skipped_leaders: topology.skipped_leader_keys(&self.config.committee, view),
+            skipped_leaders: topology.skipped_leader_keys(&self.config.committee, view, None),
 
             control_witness: ControlWitness::empty(),
         }
@@ -306,6 +306,44 @@ fn timeout_evidence_compares_signed_highest_view_and_verifies_carried_qc() {
             Box::new(bad)
         )),
         Err(EvidenceError::Signature(CertError::HighQcInvalid))
+    );
+}
+
+/// Two timeouts of one signer for one view with the same `hq` and different signed loads are
+/// equivocation (§2.1, §6.7, MLA5); byte-identical ones are not.
+#[test]
+fn timeout_evidence_compares_signed_load() {
+    let fixture = Fixture::new();
+    let first =
+        fixture
+            .validators
+            .timeout_with_load(1, &I, 2, 2, None, crate::types::Bitmap::new(4));
+    let second = fixture.validators.timeout_with_load(
+        1,
+        &I,
+        2,
+        2,
+        None,
+        crate::types::Bitmap::from_indices(4, [0]).unwrap(),
+    );
+    assert_eq!(
+        fixture
+            .verify(&Evidence::TimeoutEquivocation(
+                Box::new(first.clone()),
+                Box::new(second)
+            ))
+            .unwrap()
+            .offenders
+            .ones()
+            .collect::<Vec<_>>(),
+        [1]
+    );
+    assert_eq!(
+        fixture.verify(&Evidence::TimeoutEquivocation(
+            Box::new(first.clone()),
+            Box::new(first)
+        )),
+        Err(EvidenceError::NotConflicting)
     );
 }
 

@@ -135,6 +135,42 @@ pub fn f01(seed: u64) -> Scenario {
     sc
 }
 
+/// Gossip assumption (G) of §2.1: sporadic work reaches every member at once (gossip), so most
+/// heights pass through idle views that end in TCs. Even seeds crash up to `f` members at
+/// random times (under load or while idle); odd seeds make `f` members faulty signers that
+/// attest load at every leader (`seed % 4 == 1`) or at none (`seed % 4 == 3`).
+pub fn idle_gossip(seed: u64) -> Scenario {
+    let n = pick(seed / 2, &[4, 7, 5]);
+    let mut sc = sized("idle-gossip", seed, n);
+    sc.duration = 120_000;
+    let mut rng = side("idle-gossip", seed);
+    let f = f_of(n);
+    sc.workload = Some(Workload {
+        every_min: 2_000,
+        every_max: 25_000,
+        ..Workload::default()
+    });
+    let members = distinct(&mut rng, n, f);
+    if seed.is_multiple_of(2) {
+        let mut last = 0;
+        for m in members {
+            let at = rng.range(0, 60_000);
+            sc.script.push((at, Fault::Crash(m)));
+            last = last.max(at);
+        }
+        sc.heal_at = last;
+    } else {
+        let attest = seed % 4 == 1;
+        sc.byz = members
+            .into_iter()
+            .map(|m| (m, vec![Strategy::AttestLoad(attest)]))
+            .collect();
+    }
+    sc.checks.perf = Perf::None;
+    sc.checks.progress = 3;
+    sc
+}
+
 fn f01_demoted_slot(seed: u64) -> Scenario {
     let n = 7;
     let mut sc = sized("F1", seed, n);

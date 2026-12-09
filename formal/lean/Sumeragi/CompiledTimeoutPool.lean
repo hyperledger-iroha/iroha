@@ -88,6 +88,10 @@ theorem verifyTimeoutSignature_ok {v : Verifier} {verify : Verify} {tmo : TmoArg
   | error e => simp [hk] at ok
   | ok pk =>
     simp only [hk] at ok
+    by_cases wide : (!CompiledSignerKeys.widthOK v.members.length t.load) = true
+    · rw [if_pos wide] at ok
+      cases ok
+    rw [if_neg wide] at ok
     cases hc : carriedCheck t with
     | error e => simp [hc] at ok
     | ok u =>
@@ -156,7 +160,7 @@ theorem poolOk_facts (S : QcSetting C H) (T : TcSetting C H S) {verify : Verify}
       rw [S.members] at look
       have e : pk = k := Option.some.inj (look.symm.trans hk)
       subst e
-      obtain ⟨s, logged⟩ := origin pk ⟨t.instanceId, t.epoch, t.epochContext, t.height, t.view, hq t⟩ t.sig
+      obtain ⟨s, logged⟩ := origin pk ⟨t.instanceId, t.epoch, t.epochContext, t.height, t.view, hq t, t.load⟩ t.sig
         (seen pk hkey) hv inst ep ctx height (List.mem_of_getElem? look) honest
       exact T.timeoutRecorded pk s _ _ logged honest
     · obtain ⟨s, logged⟩ := own.1 k hk honest
@@ -288,8 +292,8 @@ inductive PoolStep (S : QcSetting C H) (T : TcSetting C H S) (D : Digests H) (ve
   (`timeoutReserved`) and `RecordCarried`. -/
   | own (pool : Pool) (t : TimeoutVote) (ctx : TimeoutBuildContext) (slot : Nat) (member : UInt32)
       (w : View) (lock : Option Qc) (reserved : Option (UInt64 × Option Qc)) (carried : Option Qc)
-      (sign : TimeoutSignerArgs → Option Nat) (vote : BuiltTimeoutVote Qc)
-      (emitted : buildTimeoutNormal qcView ctx ctx slot member w carried sign = some vote)
+      (sign : TimeoutSignerArgs → Option Nat) (vote : BuiltTimeoutVote Qc) {load : List UInt8}
+      (emitted : buildTimeoutNormal qcView ctx ctx slot member w carried load sign = some vote)
       (selected : carried = (reserved.map Prod.snd).getD lock)
       (asPooled : t.height = vote.height ∧ t.view.toNat = vote.view.val ∧ t.highPqc = vote.highPqc ∧
         t.signer = vote.memberIndex.toNat)
@@ -320,8 +324,9 @@ inductive Reach (S : QcSetting C H) (T : TcSetting C H S) (D : Digests H) (verif
 `build_timeout` (`CompiledSigning.buildTimeout_emitted`). -/
 theorem own_timeout {S : QcSetting C H} (T : TcSetting C H S) {me : Nat} {t : TimeoutVote} {ctx : TimeoutBuildContext}
     {slot : Nat} {member : UInt32} {w : View} {lock : Option Qc} {reserved : Option (UInt64 × Option Qc)}
-    {carried : Option Qc} {sign : TimeoutSignerArgs → Option Nat} {vote : BuiltTimeoutVote Qc}
-    (emitted : buildTimeoutNormal qcView ctx ctx slot member w carried sign = some vote)
+    {carried : Option Qc} {load : List UInt8} {sign : TimeoutSignerArgs → Option Nat}
+    {vote : BuiltTimeoutVote Qc}
+    (emitted : buildTimeoutNormal qcView ctx ctx slot member w carried load sign = some vote)
     (selected : carried = (reserved.map Prod.snd).getD lock)
     (asPooled : t.height = vote.height ∧ t.view.toNat = vote.view.val ∧ t.highPqc = vote.highPqc ∧
       t.signer = vote.memberIndex.toNat)
@@ -331,7 +336,7 @@ theorem own_timeout {S : QcSetting C H} (T : TcSetting C H S) {me : Nat} {t : Ti
     (lockOk : ∀ qc, lock = some qc → CarriedSound H t.view qc)
     (reservedOk : ∀ r, reserved = some r → r.1 = t.view ∧ RecordCarried H r) :
     t.signer = me ∧ OwnTimeout C H T.tlog t := by
-  obtain ⟨_, vHigh, vMember, _, _, _, vSign⟩ := CompiledSigning.buildTimeout_emitted qcView rfl emitted
+  obtain ⟨_, vHigh, vMember, _, _, _, _, vSign⟩ := CompiledSigning.buildTimeout_emitted qcView rfl emitted
   obtain ⟨_, tView, tHigh, tSigner⟩ := asPooled
   have isMe : t.signer = me := by rw [tSigner, vMember, signer]
   refine ⟨isMe, fun k hk honest => ?_, fun qc hq => ?_⟩
@@ -466,12 +471,12 @@ theorem formedOf {timeouts : Pool} (facts : ∀ t, some t ∈ timeouts → Timeo
     omega
   -- The entries are the kept timeouts.
   have perm := List.mergeSort_perm (chosen C.members.length ts) (fun a b => decide (a.signer ≤ b.signer))
-  have entryMem : ∀ e ∈ raw.entries, ∃ x ∈ chosen C.members.length ts, e = ⟨x.signer, hq x⟩ := by
+  have entryMem : ∀ e ∈ raw.entries, ∃ x ∈ chosen C.members.length ts, e = ⟨x.signer, hq x, x.load⟩ := by
     intro e m
     rw [rEntries] at m
     obtain ⟨x, mx, rfl⟩ := List.mem_map.mp m
     exact ⟨x, perm.mem_iff.mp mx, rfl⟩
-  have memEntry : ∀ x ∈ chosen C.members.length ts, (⟨x.signer, hq x⟩ : TcEntry) ∈ raw.entries := by
+  have memEntry : ∀ x ∈ chosen C.members.length ts, (⟨x.signer, hq x, x.load⟩ : TcEntry) ∈ raw.entries := by
     intro x m
     rw [rEntries]
     exact List.mem_map.mpr ⟨x, perm.mem_iff.mpr m, rfl⟩

@@ -1105,9 +1105,13 @@ class Walker:
     def region(self, bb: int, st: State) -> str:
         join = self.ipdom[bb]
         stop = {join} if join is not None else set()
-        region = {bb}
+        # Blocks that may run after the switch and before the join. The switch block's own rows
+        # already ran (walk assigns them before the terminator), so they only count again when a
+        # successor re-enters the block.
+        after: set[int] = set()
         for s in self.cfg[bb]:
-            region |= reach(self.cfg, s, stop)
+            after |= reach(self.cfg, s, stop)
+        region = {bb} | after
         effects = self.effects(region)
         if self.tracked(effects):
             raise Unsupported(f"{self.fn.short()}: untracked switch at bb{bb} guards tracked state")
@@ -1118,7 +1122,7 @@ class Walker:
         st = st.copy()
         if self.profile == "exec":
             self.apply(bb, st, effects)
-        for n in region:
+        for n in after:
             b = self.fn.blocks[n]
             dests = [r.split(" = ", 1)[0] for r in b.rows] + ([parse_term(b.term).dest] if parse_term(b.term).dest else [])
             for d in dests:
@@ -1680,7 +1684,7 @@ def generate_all(mir: str) -> tuple[str, str]:
     )
     take = find(fns, "take_events", f"&mut {EXEC}", "exec.rs")
     take_term, _ = run(an, take, kinds, "exec", finish_take, selfsym, exec_state())
-    new = [f for f in fns if f.name.endswith(">::new") and "driver/exec.rs:577:" in f.name]
+    new = [f for f in fns if f.name.endswith(">::new") and "driver/exec.rs:580:" in f.name]
     if len(new) != 1 or new[0].params[0] != (1, "u64"):
         raise Unsupported("ExecSched::new")
     new_term, _ = run(an, new[0], kinds, "pure", finish_new, {1: Sym("val", "applied", "U64")}, {})
@@ -1896,7 +1900,7 @@ def generate_stage(fns: list[Fn], tags, exec_layout, kernel_layout, qc_fields) -
                              {**selfsym, 2: Sym("val", "block", "Body"), 3: Sym("val", "qc", "Qc")}, exec_state())
         take = find(fns, "take_events", f"&mut {EXEC}", "exec.rs")
         take_term, _ = run(an, take, kinds, "exec", finish_take, selfsym, exec_state())
-        new = [f for f in fns if f.name.endswith(">::new") and "driver/exec.rs:577:" in f.name]
+        new = [f for f in fns if f.name.endswith(">::new") and "driver/exec.rs:580:" in f.name]
         new_term, _ = run(an, new[0], kinds, "pure", finish_new, {1: Sym("val", "applied", "U64")}, {})
         if ws.sites:
             raise Unsupported(f"commit_step summarises modelled state at {ws.sites}")

@@ -388,9 +388,9 @@ structure RecordIn (B : Base C H) (core : CompiledRestore.CoreView SafetyRecord)
 /-- The vote the compiled `build_timeout` returns carries the context height read after signing,
 the requested view and certificate, and the member index. -/
 theorem built_fields {before after : TimeoutBuildContext} {slot : Nat} {member : UInt32} {w : View}
-    {carried : Option CompiledVerifierProgram.Qc} {sign : TimeoutSignerArgs → Option Nat}
+    {carried : Option CompiledVerifierProgram.Qc} {load : List UInt8} {sign : TimeoutSignerArgs → Option Nat}
     {vote : BuiltTimeoutVote CompiledVerifierProgram.Qc}
-    (emitted : buildTimeoutNormal CompiledTimeoutPool.qcView before after slot member w carried sign = some vote) :
+    (emitted : buildTimeoutNormal CompiledTimeoutPool.qcView before after slot member w carried load sign = some vote) :
     vote.height = after.height ∧ vote.view = w ∧ vote.highPqc = carried ∧ vote.memberIndex = member := by
   unfold buildTimeoutNormal at emitted
   split at emitted
@@ -786,7 +786,8 @@ inductive Ev (B : Base C H) (D : Digests H) : Goal → Prop where
       (ctx : TimeoutBuildContext) (slot : Nat) (member : UInt32) (w : View) (lock : Option CompiledVerifierProgram.Qc)
       (reserved : Option (UInt64 × Option CompiledVerifierProgram.Qc)) (carried : Option CompiledVerifierProgram.Qc)
       (sign : TimeoutSignerArgs → Option Nat) (vote : BuiltTimeoutVote CompiledVerifierProgram.Qc)
-      (emitted : buildTimeoutNormal CompiledTimeoutPool.qcView ctx ctx slot member w carried sign = some vote)
+      {load : List UInt8}
+      (emitted : buildTimeoutNormal CompiledTimeoutPool.qcView ctx ctx slot member w carried load sign = some vote)
       (selected : carried = (reserved.map Prod.snd).getD lock)
       (asPooled : t.height = vote.height ∧ t.view.toNat = vote.view.val ∧ t.highPqc = vote.highPqc ∧
         t.signer = vote.memberIndex.toNat)
@@ -804,7 +805,8 @@ inductive Ev (B : Base C H) (D : Digests H) : Goal → Prop where
       (bridge : ∀ qc, rt.highPqc = some qc → QcBridge (qcSetting B) core qc)
       (before after : TimeoutBuildContext) (slot : Nat) (member : UInt32) (w : View)
       (sign : TimeoutSignerArgs → Option Nat) (vote : BuiltTimeoutVote CompiledVerifierProgram.Qc)
-      (emitted : buildTimeoutNormal CompiledTimeoutPool.qcView before after slot member w rt.highPqc sign = some vote)
+      (emitted : buildTimeoutNormal CompiledTimeoutPool.qcView before after slot member w rt.highPqc rt.load sign =
+        some vote)
       (view : w.val = rt.view.toNat)
       (asPooled : t.height = vote.height ∧ t.view.toNat = vote.view.val ∧ t.highPqc = vote.highPqc ∧
         t.signer = vote.memberIndex.toNat)

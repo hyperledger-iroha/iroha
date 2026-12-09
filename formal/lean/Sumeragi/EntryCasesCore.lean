@@ -169,7 +169,8 @@ structure Slot (denote : Record → SafetyRecord) (r : Record) : Prop where
 the generated `Rec` (`CompiledRestoreViewProgram`) read from the generated `SafetyRecord`
 (`CompiledRecordCheckProgram`): the proposal's view, the Prepare reservation's view with its
 `block_hash` and `result` as the `CompiledRecordCheck.hashNat` identities, the Prepare
-signature, the recorded timeout's view with its carried QC, the lock, and the high TC's view.
+signature, the recorded timeout's view with its carried QC and its load, the lock, and the high
+TC's view.
 QCs are read as `CompiledTimeoutLink.lockCand` (`CompiledRules.candOf ∘ CompiledVerifier.toQC`,
 definitionally), so the timeout is `x.timeout.map CompiledTimeoutLink.reservationOf`. -/
 def recOf (x : SafetyRecord) : Rec where
@@ -178,6 +179,7 @@ def recOf (x : SafetyRecord) : Rec where
     ⟨v.view, ⟨CompiledRecordCheck.hashNat v.blockHash, CompiledRecordCheck.hashNat v.result⟩⟩
   signature := x.prepareSignature
   timeout := x.timeout.map fun t => (t.view.toFin, t.highPqc.map CompiledTimeoutLink.lockCand)
+  timeoutLoad := (x.timeout.map (·.load)).getD []
   lock := x.lock.map CompiledTimeoutLink.lockCand
   highTc := x.highTc.map (·.view)
 

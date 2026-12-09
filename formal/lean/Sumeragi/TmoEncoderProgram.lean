@@ -6,7 +6,10 @@ import Sumeragi.CompiledTcVerifierProgram
 The byte programs of `preimage::tmo_preimage`, `prop_preimage` and `echo_preimage`
 (`crates/iroha_sumeragi/src/preimage.rs`) through `signing_prefix`, `put_epoch` and
 `enc_view`, read from the reducer's dev-profile MIR. `Vec::with_capacity` is the empty list,
-`push`/`extend_from_slice` append, `u64::to_be_bytes` is `VotePreimage.be64` and
+`push`/`extend_from_slice` append, `u64::to_be_bytes` is `VotePreimage.be64`,
+`u32::to_be_bytes` is `be32`, `u32::try_from(len).unwrap_or(u32::MAX)` is
+`UInt32.ofNat (min len (2^32 - 1))`, the load bitmap (`put_bitmap`, `put_len32`) is its
+byte list `a.load` and
 `Hash32::as_bytes` is the 32 bytes of the hash (trusted collection and integer semantics).
 `vote_preimage` is `CompiledPoolProgram.voteBytes` (`sumeragi_pool_mir.py`).
 
@@ -15,6 +18,11 @@ argument: the translator fails closed on any other caller or argument. -/
 namespace Sumeragi.TmoEncoderProgram
 
 open CompiledTcVerifierProgram (TmoArgs)
+
+/-- `u32::to_be_bytes`: the four big-endian bytes. -/
+def be32 (x : UInt32) : List UInt8 :=
+  [UInt8.ofNat (x.toNat / 16777216), UInt8.ofNat (x.toNat / 65536), UInt8.ofNat (x.toNat / 256),
+    UInt8.ofNat x.toNat]
 
 /-- `preimage::TAG_SIG`. -/
 def tagSig : List UInt8 := [115, 117, 109, 101, 114, 97, 103, 105, 47, 115, 105, 103]
@@ -64,6 +72,8 @@ def tmoBytes (a : CompiledTcVerifierProgram.TmoArgs) : List UInt8 :=
   VotePreimage.be64 a.height ++
   VotePreimage.be64 a.view ++
   (match a.hq with | none => [0] | some w => [1] ++ VotePreimage.be64 w) ++
+  be32 (UInt32.ofNat (min a.load.length 4294967295)) ++
+  a.load ++
   []
 
 /-- `preimage::prop_preimage`. -/
@@ -91,10 +101,10 @@ def echoBytes (a : EchoArgs) : List UInt8 :=
   []
 
 /-- Every call of `tmo_preimage` in the reducer: the caller and the source of each argument
-`(instance, epoch, height, view, hq)`. -/
+`(instance, epoch, height, view, hq, load)`. -/
 def tmoCallSites : List (String × List String) := [
-  ("crypto::verify_tc_inner::{closure#2}", ["tc.instance", "tc.epoch", "tc.height", "tc.view", "group.hq"]),
-  ("message::TimeoutVote::preimage", ["vote.instance", "vote.epoch", "vote.height", "vote.view", "vote.hq"]),
-  ("timeout::build_timeout", ["self.instance", "self.cfg.epoch.id", "self.height", "w", "high_pqc.map(view)"])]
+  ("crypto::verify_tc_inner::{closure#2}", ["tc.instance", "tc.epoch", "tc.height", "tc.view", "group.hq", "group.load"]),
+  ("message::TimeoutVote::preimage", ["vote.instance", "vote.epoch", "vote.height", "vote.view", "vote.hq", "vote.load"]),
+  ("timeout::build_timeout", ["self.instance", "self.cfg.epoch.id", "self.height", "w", "high_pqc.map(view)", "load"])]
 
 end Sumeragi.TmoEncoderProgram

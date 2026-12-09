@@ -264,6 +264,9 @@ impl Core {
             peers: BTreeMap::new(),
             last_status: None,
             last_rebroadcast: now,
+            work: false,
+            load: (tip.height, crate::types::Bitmap::new(n)),
+            load_sampled: None,
         }
     }
 
@@ -313,7 +316,7 @@ impl Core {
         let timeout = record
             .timeout
             .clone()
-            .and_then(|t| self.build_timeout(me, t.view, t.high_pqc));
+            .and_then(|t| self.build_timeout(me, t.view, t.high_pqc, t.load));
         let prepare = record.prepare.filter(|v| v.view == view);
         #[cfg(sumeragi_mutation = "MS72")]
         let record = {
@@ -403,6 +406,7 @@ impl Core {
         if record.height != self.height
             || record.epoch != self.cfg.epoch.id
             || !self.cfg.epoch.contains(record.height)
+            || !record.timeout_load_fits(self.n())
         {
             return false;
         }

@@ -1312,9 +1312,9 @@ pub mod network {
     ///
     /// Sumeragi votes, certificates, timeouts, status and requests use the consensus-safety
     /// topic with this cap; proposals and manifests use the consensus-payload topic, which
-    /// shares the block-sync cap. At the generic core bounds (1,024 members, 128-byte keys) a
-    /// complete timeout certificate is 18,075 bytes and a status 19,303 bytes, far below 2 MiB
-    /// with the bounded P2P envelope overhead.
+    /// shares the block-sync cap. At the generic core bounds (1,024 members, 128-byte keys and
+    /// 128-byte load attestations) a complete timeout certificate is 162,459 bytes and a status
+    /// 163,687 bytes, far below 2 MiB with the bounded P2P envelope overhead.
     pub const MAX_FRAME_BYTES_CONTROL: NonZeroUsize = nonzero!(2 * 1024 * 1024_usize);
     /// Maximum frame size for block sync / consensus payload traffic.
     pub const MAX_FRAME_BYTES_BLOCK_SYNC: NonZeroUsize = MAX_PLAINTEXT_FRAME_BYTES;

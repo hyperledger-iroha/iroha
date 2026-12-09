@@ -620,6 +620,12 @@ pub trait Executor: Send {
     /// The payload of `block_hash` executed `Invalid`: quarantine the transactions that make a
     /// block invalid on their own.
     fn reject(&mut self, height: u64, view: u64, block_hash: &Hash32);
+    /// Whether the queue holds work after an apply (the core's load attestation, §2.1);
+    /// `None` if this executor does not know. Called after every successful
+    /// [`commit`](Self::commit).
+    fn pending_work(&mut self) -> Option<bool> {
+        None
+    }
 }
 
 /// Receives the core's reports — evidence of signed misbehaviour, local faults and a halt —

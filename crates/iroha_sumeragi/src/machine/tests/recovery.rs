@@ -48,6 +48,7 @@ fn retained_record(h: &H) -> SafetyRecord {
         timeout: Some(RecordedTimeout {
             view: 2,
             high_pqc: Some(lock.clone()),
+            load: crate::types::Bitmap::new(4),
         }),
         lock: Some(lock),
         high_tc: Some(tc),
@@ -261,6 +262,7 @@ fn det_s64_recommit_parent_only_record_authenticates_boundary_before_resuming() 
     record.timeout = Some(RecordedTimeout {
         view: 0,
         high_pqc: None,
+        load: crate::types::Bitmap::new(4),
     });
     assert_eq!(record.height, 2);
     h.records

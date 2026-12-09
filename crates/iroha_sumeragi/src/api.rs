@@ -332,6 +332,14 @@ pub enum Event {
         /// The locally computed commitment.
         local_result: Hash32,
     },
+    /// The driver's transaction queue changed between holding no includable transaction and
+    /// holding one (§2.1, §12.1). Includable is the predicate a `BuildPayload` applies; a
+    /// gossiped transaction counts from its local admission. The core samples the last report
+    /// at each view's anchor for its load attestation; no timer, vote or proposal depends on it.
+    Work {
+        /// The queue holds at least one includable transaction.
+        pending: bool,
+    },
 }
 
 /// Actions returned by `Core::handle`, executed by the driver in order (O1).

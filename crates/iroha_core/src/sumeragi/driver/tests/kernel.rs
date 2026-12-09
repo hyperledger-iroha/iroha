@@ -748,9 +748,12 @@ fn publication_recovery_halts_before_poll_and_preserves_safety_persistence() {
     ]);
     kernel.complete(
         0,
-        Completion::Exec(ExecDone::Committed(Err(
-            PublicationError::RecoveryRequired("consuming state failure".into()),
-        ))),
+        Completion::Exec(ExecDone::Committed(
+            Err(PublicationError::RecoveryRequired(
+                "consuming state failure".into(),
+            )),
+            None,
+        )),
     );
     let halt = HaltReason::PublicationRecoveryRequired { height: 1 };
     assert_eq!(

@@ -6,7 +6,7 @@
 use crate::{
     crypto::Crypto,
     message::{BlockHeader, Qc, TimeoutCert, VoteKind},
-    types::{Committee, EpochConfig, EpochId, Hash32, PublicKey},
+    types::{Bitmap, Committee, EpochConfig, EpochId, Hash32, PublicKey},
 };
 
 /// Domain tag of every signing preimage.
@@ -187,19 +187,32 @@ pub fn vote_preimage(
     out
 }
 
-/// `tmo_preimage(h, v, hq) = TAG_SIG ‖ 0x04 ‖ I ‖ E ‖ be64(h) ‖ be64(v) ‖ enc(hq)` (§3.3).
+/// `tmo_preimage(h, v, hq, load) = TAG_SIG ‖ 0x04 ‖ I ‖ E ‖ be64(h) ‖ be64(v) ‖ enc(hq) ‖
+/// bitmap(load)` (§3.3), where `bitmap(b) = be32(len(b)) ‖ b` as for QC signers.
 pub fn tmo_preimage(
     instance: &Hash32,
     epoch: &EpochId,
     height: u64,
     view: u64,
     hq: Option<u64>,
+    load: &Bitmap,
 ) -> Vec<u8> {
     let mut out = signing_prefix(KIND_TIMEOUT, instance, epoch);
     out.extend_from_slice(&height.to_be_bytes());
     out.extend_from_slice(&view.to_be_bytes());
     enc_view(&mut out, hq);
+    // MLA1: the load attestation is unsigned (a relay can rewrite it).
+    #[cfg(not(sumeragi_mutation = "MLA1"))]
+    put_bitmap(&mut out, load);
+    #[cfg(sumeragi_mutation = "MLA1")]
+    let _ = load;
     out
+}
+
+/// `bitmap(b) = be32(len(b)) ‖ b` (§3.3).
+fn put_bitmap(out: &mut Vec<u8>, bitmap: &Bitmap) {
+    put_len32(out, bitmap.as_bytes().len());
+    out.extend_from_slice(bitmap.as_bytes());
 }
 
 /// `echo_preimage(nonce, height) = TAG_SIG ‖ 0x05 ‖ I ‖ E ‖ be64(nonce) ‖ be64(height)` (§3.3): the
@@ -235,15 +248,19 @@ pub fn qc_digest(crypto: &dyn Crypto, qc: &Qc) -> Hash32 {
 }
 
 /// Preimage of `tc_digest(t)` (§3.3): `TAG_TC ‖ I ‖ E ‖ be64(t.height) ‖ be64(t.view) ‖
-/// be32(len(t.entries)) ‖ [be32(idx) ‖ enc(hq)]… ‖ t.agg_sig ‖ opt(t.high_pqc.map(qc_digest))`.
+/// be32(len(t.entries)) ‖ [be32(idx) ‖ enc(hq) ‖ bitmap(load)]… ‖ t.agg_sig ‖
+/// opt(t.high_pqc.map(qc_digest))`.
 pub fn tc_digest_preimage(crypto: &dyn Crypto, tc: &TimeoutCert) -> Vec<u8> {
-    let mut out = Vec::with_capacity(TAG_TC.len() + 32 + 16 + 4 + tc.entries.len() * 13 + 96 + 33);
+    let entry_len = |entry: &crate::message::TcEntry| 17 + entry.load.as_bytes().len();
+    let entries: usize = tc.entries.iter().map(entry_len).sum();
+    let mut out = Vec::with_capacity(TAG_TC.len() + 32 + 16 + 4 + entries + 96 + 33);
     out.extend_from_slice(TAG_TC);
     put_round(&mut out, &tc.instance, &tc.epoch, tc.height, tc.view);
     put_len32(&mut out, tc.entries.len());
     for entry in &tc.entries {
         out.extend_from_slice(&entry.signer.to_be_bytes());
         enc_view(&mut out, entry.hq);
+        put_bitmap(&mut out, &entry.load);
     }
     out.extend_from_slice(&tc.agg_sig.0);
     let high = tc.high_pqc.as_ref().map(|qc| qc_digest(crypto, qc));
@@ -402,14 +419,17 @@ mod tests {
                 TcEntry {
                     signer: 0,
                     hq: None,
+                    load: Bitmap::from_indices(4, [0, 1]).unwrap(),
                 },
                 TcEntry {
                     signer: 1,
                     hq: Some(1),
+                    load: Bitmap::from_indices(4, [1]).unwrap(),
                 },
                 TcEntry {
                     signer: 3,
                     hq: Some(1),
+                    load: Bitmap::new(4),
                 },
             ],
             agg_sig: AggregateSignature([0x66; SIGNATURE_LEN]),
@@ -513,14 +533,34 @@ mod tests {
         );
         assert_eq!(hex(&prepare), format!("{}02{expected_tail}", hex(TAG_SIG)));
         assert_eq!(hex(&commit), format!("{}03{expected_tail}", hex(TAG_SIG)));
-        let tmo = |hq| tmo_preimage(&h(0x11), epoch, 7, 2, hq);
+        let load = Bitmap::from_indices(4, [0, 2]).unwrap();
+        let tmo = |hq| tmo_preimage(&h(0x11), epoch, 7, 2, hq, &load);
+        // `bitmap(load) = be32(1) ‖ 0b0101`.
         assert_eq!(
             hex(&tmo(None)),
-            format!("{}04{ie}{:016x}{:016x}00", hex(TAG_SIG), 7, 2)
+            format!(
+                "{}04{ie}{:016x}{:016x}00{}",
+                hex(TAG_SIG),
+                7,
+                2,
+                "0000000105"
+            )
         );
         assert_eq!(
             hex(&tmo(Some(1))),
-            format!("{}04{ie}{:016x}{:016x}01{:016x}", hex(TAG_SIG), 7, 2, 1)
+            format!(
+                "{}04{ie}{:016x}{:016x}01{:016x}{}",
+                hex(TAG_SIG),
+                7,
+                2,
+                1,
+                "0000000105"
+            )
+        );
+        // The load is signed: a different attestation is a different preimage.
+        assert_ne!(
+            tmo(None),
+            tmo_preimage(&h(0x11), epoch, 7, 2, None, &Bitmap::new(4))
         );
         // SHA-256 digests of the preimages (independent Python implementation).
         let crypto = FakeCrypto::new();
@@ -538,7 +578,7 @@ mod tests {
         );
         assert_eq!(
             crypto.hash(&tmo(Some(1))).to_string(),
-            "62b8c5fa3f8a852a7de9f3df85e826ff5fa5fee776e0c87ae7e556f76dfb6937"
+            "c48e9d7a541524846fd89303dc6d6136df3b5841ac800f2593561921e315ea88"
         );
     }
 
@@ -563,7 +603,14 @@ mod tests {
         // Never equal to a consensus preimage of the same numbers (kind byte).
         assert_ne!(
             echo[..13],
-            tmo_preimage(&h(0x11), &crate::testing::TEST_EPOCH.id, 1, 7, None)[..13]
+            tmo_preimage(
+                &h(0x11),
+                &crate::testing::TEST_EPOCH.id,
+                1,
+                7,
+                None,
+                &Bitmap::new(4)
+            )[..13]
         );
         assert_ne!(
             echo_preimage(&h(0x11), &crate::testing::TEST_EPOCH.id, 1, 7),
@@ -693,7 +740,7 @@ mod tests {
         assert_eq!(hex(&tc_pre), GOLDEN_TC_PREIMAGE);
         assert_eq!(
             tc_digest(&crypto, &tc).to_string(),
-            "8ec0784d9af32fb1f4d8da411972f008227c31fe01107e987452ff9313464df6"
+            "502e36ddee94647558a7f094641de9188aa73cfc4b80c3bd053b39e7e7c9b7fd"
         );
         let tc_none = TimeoutCert {
             high_pqc: None,
@@ -717,7 +764,7 @@ mod tests {
         );
         assert_eq!(
             att_digest(&crypto, Some(&tc), Some(&qc)).to_string(),
-            "e4052eae246a84845a0effee595f8b4e30f6b139992463a8cc86afa049183260"
+            "6fd95a97e1c579e5304b2998285681e3dbd7dad2c943229000034b4c6aa81fdb"
         );
         assert_eq!(
             att_digest(&crypto, None, None).to_string(),
@@ -778,6 +825,12 @@ mod tests {
             TimeoutCert {
                 agg_sig: AggregateSignature([0; SIGNATURE_LEN]),
                 ..golden_tc()
+            },
+            {
+                // Every entry's signed load is bound (§3.4).
+                let mut tc = golden_tc();
+                tc.entries[2].load = Bitmap::from_indices(4, [3]).unwrap();
+                tc
             },
         ] {
             assert_ne!(tc_digest(&crypto, &variant), base);
@@ -843,8 +896,8 @@ mod tests {
         assert_ne!(base, vote(VoteKind::Commit, 1, 1, 1, 3));
         assert_ne!(base, vote(VoteKind::Prepare, 1, 1, 1, 4));
         assert_ne!(
-            tmo_preimage(&h(1), epoch, 1, 1, None),
-            tmo_preimage(&h(9), epoch, 1, 1, None)
+            tmo_preimage(&h(1), epoch, 1, 1, None, &Bitmap::new(4)),
+            tmo_preimage(&h(9), epoch, 1, 1, None, &Bitmap::new(4))
         );
         assert_ne!(
             prop_preimage(&h(1), epoch, 1, 1, &h(2), &h(3)),
@@ -858,5 +911,5 @@ mod tests {
     }
 
     const GOLDEN_QC_PREIMAGE: &str = "73756d65726167692f71630211111111111111111111111111111111111111111111111111111111111111110000000000000000e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e00000000000000007000000000000000122222222222222222222222222222222222222222222222222222222222222223333333333333333333333333333333333333333333333333333333333333333000000010b555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555";
-    const GOLDEN_TC_PREIMAGE: &str = "73756d65726167692f746311111111111111111111111111111111111111111111111111111111111111110000000000000000e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0000000000000000700000000000000020000000300000000000000000101000000000000000100000003010000000000000001666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666013829668bed13775ef7e2e7420bc08ad3cbe755ad39a2296086a081dc0ac39f38";
+    const GOLDEN_TC_PREIMAGE: &str = "73756d65726167692f746311111111111111111111111111111111111111111111111111111111111111110000000000000000e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0000000000000000700000000000000020000000300000000000000000103000000010100000000000000010000000102000000030100000000000000010000000100666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666666013829668bed13775ef7e2e7420bc08ad3cbe755ad39a2296086a081dc0ac39f38";
 }

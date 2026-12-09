@@ -318,6 +318,40 @@ fn det_signing_refusal_timeout_preserves_original_high_qc_on_retry() {
     assert_identical_attempts(&signer);
 }
 
+/// A refused timeout signed before the view's anchor records its load; the anchor then attests
+/// `L(h, 0)` in memory, and the retry still signs exactly the recorded load (§2.1, S4, MLA6).
+#[test]
+fn det_la_refused_timeout_retries_the_recorded_load() {
+    let mut h = H::new(4, pick::set_a(0));
+    let l0 = h.leader(0);
+    h.fire(Event::Work { pending: true });
+    let signer = refuse(&mut h);
+    h.core.out.clear();
+    h.core.sign_timeout(0);
+    assert_refused(&h.core.out, SigningKind::Timeout);
+    let recorded = h.core.safety.as_ref().unwrap().timeout.clone().unwrap();
+    assert_eq!(
+        recorded.load,
+        crate::types::Bitmap::new(4),
+        "signed before the anchor"
+    );
+    h.now = h.core.anchor();
+    h.fire(Event::Tick);
+    assert_eq!(
+        h.core.current_load(),
+        crate::types::Bitmap::from_indices(4, [l0]).unwrap(),
+        "the anchor attests in memory"
+    );
+    allow_identical_retry(&signer);
+    h.tick(h.local.rebroadcast_interval);
+    assert_eq!(
+        h.core.mine.timeout.as_ref().unwrap().load,
+        recorded.load,
+        "the retry signs the recorded load"
+    );
+    assert_identical_attempts(&signer);
+}
+
 #[test]
 fn det_signing_refusal_current_timeout_retries_with_prior_timeout_retained() {
     let mut h = H::new(4, pick::set_a(0));

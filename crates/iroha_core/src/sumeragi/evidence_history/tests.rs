@@ -310,7 +310,7 @@ fn original_history_refuses_false_parent_qc_reports_and_preserves_signed_safety_
                 availability_digest: Hash32([0x72; 32]),
                 payload_len: 1,
                 proposer: leader,
-                skipped_leaders: topology.skipped_leader_keys(&config.committee, 0),
+                skipped_leaders: topology.skipped_leader_keys(&config.committee, 0, None),
                 control_witness: ControlWitness::empty(),
             },
             justify: None,

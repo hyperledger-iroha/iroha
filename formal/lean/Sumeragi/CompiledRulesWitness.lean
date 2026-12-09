@@ -106,7 +106,7 @@ theorem logRecorded : VoteAuthentication.Recorded H (domain v0 5) log := by
 
 /-- The timeout of the history: instance and context `hash0`, epoch 0, height 5, view 0,
 carrying view 0. -/
-def a0 : TmoArgs := ⟨hash0, 0, hash0, 5, 0, some 0⟩
+def a0 : TmoArgs := ⟨hash0, 0, hash0, 5, 0, some 0, [0]⟩
 
 /-- The group keys 0, 1, 2 signed the compiled `tmo_preimage` bytes of `a0`. -/
 def groupsT : List (List Nat × List UInt8) := [([0, 1, 2], tmoBytes a0)]
@@ -200,15 +200,15 @@ theorem qc_accepts : Accepts B.ctx B.agg (reachedAt B.height B.reached) (toQC ra
   ⟨rawQc, rfl, qc_ok, seen_rawQc⟩
 
 /-- The TC: keys 0, 1, 2 at view 0, each reporting `hq = 0`, carrying `rawQc`. -/
-def entries : List TcEntry := [⟨0, some 0⟩, ⟨1, some 0⟩, ⟨2, some 0⟩]
+def entries : List TcEntry := [⟨0, some 0, [0]⟩, ⟨1, some 0, [0]⟩, ⟨2, some 0, [0]⟩]
 
 def rawTc : CompiledTcVerifierProgram.TimeoutCert :=
   ⟨hash0, 0, hash0, 5, 0, entries, multiSign groupsT, some rawQc⟩
 
-theorem scan_rawTc : scan v0.members rawTc.view none [] rawTc.entries = .ok [(some 0, [0, 1, 2])] := by
+theorem scan_rawTc : scan v0.members rawTc.view none [] rawTc.entries = .ok [((some 0, [0]), [0, 1, 2])] := by
   rfl
 
-theorem groups_rawTc : tmoGroups tmoBytes rawTc [(some 0, [0, 1, 2])] = groupsT := by
+theorem groups_rawTc : tmoGroups tmoBytes rawTc [((some 0, [0]), [0, 1, 2])] = groupsT := by
   rfl
 
 theorem highCheck_rawTc : highCheck v0 backend rawTc true = .ok () := by

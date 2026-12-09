@@ -325,8 +325,21 @@ def test_consensus_digest_allowlist():
     assert consensus_digest(commit) == hashlib.sha256(commit).digest()
     assert consensus_digest(commit[:-1]) is None
     assert consensus_digest(b"sumeragi/sig" + b"\x06" + bytes(152)) is None
-    assert consensus_digest(b"sumeragi/sig" + b"\x04" + bytes(88) + b"\x00") is not None
-    assert consensus_digest(b"sumeragi/sig" + b"\x04" + bytes(88) + b"\x01") is None
+    # Timeout: the head (102 bytes without a high QC, 110 with one), then `be32(b) ‖ load`
+    # with 1 ≤ b ≤ 128 and nothing after (load attestation, §3.3).
+    none_head = b"sumeragi/sig" + b"\x04" + bytes(88) + b"\x00"
+    some_head = b"sumeragi/sig" + b"\x04" + bytes(88) + b"\x01" + bytes(8)
+    load = lambda b: b.to_bytes(4, "big") + bytes(b)  # noqa: E731
+    for head in (none_head, some_head):
+        for b in (1, 4, 128):
+            assert consensus_digest(head + load(b)) == hashlib.sha256(head + load(b)).digest()
+        assert consensus_digest(head) is None, "the former preimage without a load"
+        assert consensus_digest(head + load(0)) is None
+        assert consensus_digest(head + load(129)) is None
+        assert consensus_digest(head + load(4)[:-1]) is None
+        assert consensus_digest(head + load(4) + b"\x00") is None
+    assert consensus_digest(none_head[:-1] + b"\x02" + load(4)) is None
+    assert consensus_digest(none_head[:-1] + b"\x01" + load(4)) is None
     assert consensus_digest(b"sumeragi/availability/sign" + b"\x01" + bytes(192)) is not None
 
 

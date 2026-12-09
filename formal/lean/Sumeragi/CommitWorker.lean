@@ -2,7 +2,10 @@ import Sumeragi.CommitApply
 
 /-! The commit operations of the production executor thread. Backend results
 refer to the exact body and QC in the issued head. The block store's durability
-contract and the correctness of application execution and publication are external. -/
+contract and the correctness of application execution and publication are external.
+After a successful publication the worker also reads the queue's work state
+(`Executor::pending_work`, load attestation); a panic there reports `None`. The
+reading never changes the reply's publication outcome and is projected out here. -/
 namespace Sumeragi.CommitWorker
 open CommitApply
 
@@ -242,10 +245,13 @@ def rustRules : List (String × String) := [
     executor.commit(&commit.block, &commit.qc).map(Box::new)
     }))
     .unwrap_or_else(|_| Err(PublicationError::RecoveryRequired(failed(\"commit\"))));
-    if committed.is_ok() {
+    let work = if committed.is_ok() {
     audit::block_applied(&commit.block, &commit.qc);
-    }
-    ExecDone::Committed(committed)
+    catch_unwind(AssertUnwindSafe(|| executor.pending_work())).unwrap_or(None)
+    } else {
+    None
+    };
+    ExecDone::Committed(committed, work)
     }"),
   ("commitWorkerLoop", "for op in exec_rx {
     let Some(_operation) = gate.enter() else {

@@ -161,7 +161,7 @@ theorem formTc_some {n : Nat} {aggregate : List Nat → Option Nat} {ts : List T
       raw.instanceId = first.instanceId ∧ raw.epoch = first.epoch ∧ raw.epochContext = first.epochContext ∧
       raw.height = first.height ∧ raw.view = first.view ∧
       raw.entries = ((chosen n ts).mergeSort (fun a b => decide (a.signer ≤ b.signer))).map
-        (fun t => (⟨t.signer, hq t⟩ : TcEntry)) ∧
+        (fun t => (⟨t.signer, hq t, t.load⟩ : TcEntry)) ∧
       raw.highPqc = (chosen n ts).head?.bind TimeoutVote.highPqc := by
   cases ts with
   | nil => simp [formTc] at formed
@@ -255,6 +255,10 @@ theorem verifyTimeout_ok {v : Verifier} {agg : Aggregate} {verify : Verify} {tmo
     | error e => simp [hk] at sig
     | ok pk =>
       simp only [hk] at sig
+      by_cases wide : (!CompiledSignerKeys.widthOK v.members.length t.load) = true
+      · rw [if_pos wide] at sig
+        cases sig
+      rw [if_neg wide] at sig
       cases hc : carriedCheck t with
       | error e => simp [hc] at sig
       | ok u =>
@@ -304,7 +308,7 @@ theorem pooled_facts (S : QcSetting C H) (T : TcSetting C H S) {verify : Verify}
     refine ⟨fun k hk' honest => ?_, fun qc hq => ?_⟩
     · rw [look] at hk'
       cases hk'
-      obtain ⟨s, logged⟩ := origin pk ⟨t.instanceId, t.epoch, t.epochContext, t.height, t.view, hq t⟩ t.sig
+      obtain ⟨s, logged⟩ := origin pk ⟨t.instanceId, t.epoch, t.epochContext, t.height, t.view, hq t, t.load⟩ t.sig
         (seen.1 pk hk) hv inst ep ctx height (List.mem_of_getElem? look) honest
       exact T.timeoutRecorded pk s _ _ logged honest
     · obtain ⟨kind, qcHeight, le, checked⟩ := carried qc hq
@@ -384,12 +388,12 @@ theorem formed (S : QcSetting C H) (T : TcSetting C H S) (verify : Verify)
     omega
   -- The entries are the kept timeouts.
   have perm := List.mergeSort_perm (chosen C.members.length ts) (fun a b => decide (a.signer ≤ b.signer))
-  have entryMem : ∀ e ∈ raw.entries, ∃ x ∈ chosen C.members.length ts, e = ⟨x.signer, hq x⟩ := by
+  have entryMem : ∀ e ∈ raw.entries, ∃ x ∈ chosen C.members.length ts, e = ⟨x.signer, hq x, x.load⟩ := by
     intro e m
     rw [rEntries] at m
     obtain ⟨x, mx, rfl⟩ := List.mem_map.mp m
     exact ⟨x, perm.mem_iff.mp mx, rfl⟩
-  have memEntry : ∀ x ∈ chosen C.members.length ts, (⟨x.signer, hq x⟩ : TcEntry) ∈ raw.entries := by
+  have memEntry : ∀ x ∈ chosen C.members.length ts, (⟨x.signer, hq x, x.load⟩ : TcEntry) ∈ raw.entries := by
     intro x m
     rw [rEntries]
     exact List.mem_map.mpr ⟨x, perm.mem_iff.mpr m, rfl⟩

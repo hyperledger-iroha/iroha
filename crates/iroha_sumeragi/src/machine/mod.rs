@@ -46,7 +46,7 @@ use crate::{
     pacemaker::{self, Pacemaker},
     safety::SafetyRecord,
     topology::{Round, Topology},
-    types::{Hash32, HeightConfig, Millis, PublicKey, Signature, ValidatorIndex, usize_of},
+    types::{Bitmap, Hash32, HeightConfig, Millis, PublicKey, Signature, ValidatorIndex, usize_of},
 };
 
 /// The Sumeragi consensus core of one instance (spec §6.0). Sans-IO: it never blocks, never
@@ -150,6 +150,16 @@ pub struct Core {
     peers: BTreeMap<PublicKey, Peer>,
     last_status: Option<Millis>,
     last_rebroadcast: Millis,
+    // Load attestation (§2.1); last, so that the reviewed MIR layouts of the fields above are
+    // unchanged.
+    /// The last `Event::Work` report: the driver's queue holds includable work (§2.1).
+    work: bool,
+    /// Load attestation of height `load.0` (§2.1): bit `m` is set when this node held work
+    /// (or the view's proposal) at its anchor of a view `x` with `L(h, x) = m`. Stale (and
+    /// read as empty) once the node is at another height.
+    load: (u64, Bitmap),
+    /// The `(height, view)` whose anchor was last sampled.
+    load_sampled: Option<(u64, u64)>,
 }
 
 /// A configured or retired key and its restart state (§7.4).
@@ -465,6 +475,9 @@ impl Core {
             self.serve_only(event);
             return std::mem::take(&mut self.out);
         }
+        // The work report is piecewise constant between `Work` events, so sampling an anchor
+        // reached since the last event before applying this one reads it exactly (§2.1).
+        self.sample_load();
         match event {
             Event::Tick => self.on_tick(),
             Event::Message { from, msg } => self.on_message(&from, msg),
@@ -517,6 +530,7 @@ impl Core {
                     self.halt(HaltReason::PublicationRecoveryRequired { height });
                 }
             }
+            Event::Work { pending } => self.work = pending,
         }
         self.finish_call();
         std::mem::take(&mut self.out)
@@ -945,6 +959,50 @@ impl Core {
     /// Timeout table slot of `signer` (`None` when out of range).
     fn timeout_slot(&self, signer: ValidatorIndex) -> Option<&Option<TimeoutVote>> {
         self.timeouts.get(usize_of(signer))
+    }
+
+    /// Sample the load attestation at the anchor of the current view (§2.1): once the anchor
+    /// is reached, bit `L(h, view)` is set if the node held work or the view's proposal there.
+    /// An anchor the node does not reach in the view (it left the view or was down) sets
+    /// nothing.
+    fn sample_load(&mut self) {
+        let round = (self.height, self.view);
+        if self.awaiting || self.load_sampled == Some(round) {
+            return;
+        }
+        let Some(attest) =
+            pacemaker::load_sample(self.now, self.anchor(), self.work, self.t_prop.is_some())
+        else {
+            return;
+        };
+        self.load_sampled = Some(round);
+        // MLA7: the load is read when the view's timeout is signed instead (see `sign_timeout`).
+        if attest && !cfg!(sumeragi_mutation = "MLA7") {
+            self.attest_load();
+        }
+    }
+
+    /// Set bit `L(h, view)` of the current height's load attestation.
+    fn attest_load(&mut self) {
+        let leader = self.topo.leader(self.view);
+        if self.load.0 != self.height {
+            self.load = (self.height, self.current_load());
+        }
+        self.load.1.set(leader);
+    }
+
+    /// The load attestation of the current height: the live bitmap once this node sampled an
+    /// anchor of the height; before that, the load of the height's recorded timeout (after a
+    /// restart, §2.1: a bit set after that timeout was not durable and is lost), else empty.
+    fn current_load(&self) -> Bitmap {
+        if self.load.0 == self.height {
+            return self.load.1.clone();
+        }
+        self.safety
+            .as_ref()
+            .filter(|record| record.height == self.height)
+            .and_then(|record| record.timeout.as_ref())
+            .map_or_else(|| Bitmap::new(self.n()), |timeout| timeout.load.clone())
     }
 
     /// `anchor(h, view) = min(t_enter + P(view), t_prop)` (§9.1).

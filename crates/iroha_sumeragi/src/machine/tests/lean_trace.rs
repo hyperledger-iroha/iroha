@@ -156,7 +156,7 @@ impl Trace {
             }
         }
         if let Some(t) = &r.timeout {
-            let msg = preimage::tmo_preimage(&I, &r.epoch, r.height, t.view, t.hq());
+            let msg = preimage::tmo_preimage(&I, &r.epoch, r.height, t.view, t.hq(), &t.load);
             if self.signed(&r.key, msg) {
                 self.emit(
                     time,

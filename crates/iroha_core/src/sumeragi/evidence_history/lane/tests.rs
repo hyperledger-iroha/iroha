@@ -457,7 +457,7 @@ fn proposal_pair(reader: &LaneProofRead) -> Evidence {
             availability_digest: Hash32([payload; 32]),
             payload_len: 1,
             proposer,
-            skipped_leaders: topology.skipped_leader_keys(&config.committee, 0),
+            skipped_leaders: topology.skipped_leader_keys(&config.committee, 0, None),
             control_witness: ControlWitness::empty(),
         };
         let mut proposal = iroha_sumeragi::message::Proposal {

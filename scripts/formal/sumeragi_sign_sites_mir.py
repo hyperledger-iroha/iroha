@@ -91,7 +91,7 @@ NONSIGNING = ("public_key",)
 PREIMAGES = {"prop_preimage": "prop", "vote_preimage": "vote", "tmo_preimage": "tmo",
              "echo_preimage": "echo"}
 APPEND = ("std::vec::Vec::<u8>::push", "std::vec::Vec::<u8>::extend_from_slice")
-HELPERS = ("put_epoch", "enc_view")
+HELPERS = ("put_epoch", "enc_view", "put_len32", "put_bitmap")
 AVAILABILITY_KINDS = {"PayloadManifest", "PayloadRow"}
 
 # ---------------------------------------------------------------------------
@@ -335,13 +335,17 @@ def _immutable_param(what, blocks, local):
 
 @lru_cache(maxsize=8)
 def _append_only(mir, helper):
-    """`helper(_1: &mut Vec<u8>, ..)` only pushes and extends through `_1`."""
+    """`helper(_1: &mut Vec<u8>, ..)` only pushes and extends through `_1`, directly or through an
+    earlier helper that does (`put_bitmap` calls `put_len32`)."""
     _, name, params, ret, body = _unique(mir, rf"fn {helper}\(.*\) -> \(\) \{{", helper)
     require(params.startswith("_1: &mut std::vec::Vec<u8>, ") and ret == "()", f"{helper} signature")
     blocks = _graph(helper, body)
+    earlier = HELPERS[:HELPERS.index(helper)]
     for bb, clean, _, row in _uses(blocks, "_1"):
         call = trace._call(row)
-        require(not clean and call and call[0] in APPEND and call[1].startswith("copy _1, ")
+        if call and call[0] in earlier:
+            _append_only(mir, call[0])
+        require(not clean and call and call[0] in APPEND + earlier and call[1].startswith("copy _1, ")
                 and "_1" not in re.findall(r"_\d+", call[1].split(", ", 1)[1]), f"{helper} bb{bb}: {row}")
 
 

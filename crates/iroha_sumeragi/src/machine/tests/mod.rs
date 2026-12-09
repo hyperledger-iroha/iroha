@@ -12,6 +12,7 @@ mod handlers;
 mod idle_demotion;
 mod lean_trace;
 mod liveness;
+mod load_attestation;
 mod recovery;
 mod regressions;
 mod review;
@@ -110,6 +111,9 @@ pub(super) struct H {
     pub last_build: Option<u64>,
     /// `Init.demotion_window` (default [`W`]).
     pub w: u64,
+    /// Load attestation of every timeout the harness signs for other members (§2.1); `None`
+    /// attests every member (work everywhere), under which every failed leader is named.
+    pub load: Option<crate::types::Bitmap>,
 }
 
 impl H {
@@ -168,6 +172,7 @@ impl H {
             nonce: 0,
             last_build: None,
             w: W,
+            load: None,
         };
         h.install_keys();
         h.restart();
@@ -719,7 +724,11 @@ impl H {
             availability_digest: crate::types::Hash32::ZERO,
             payload_len: u32::try_from(payload.len()).unwrap(),
             proposer: topo.leader(view),
-            skipped_leaders: topo.skipped_leader_keys(&self.committee(), view),
+            skipped_leaders: topo.skipped_leader_keys(
+                &self.committee(),
+                view,
+                view.checked_sub(1).map(|w| self.tc_q(w)).as_ref(),
+            ),
         };
         self.author(header, payload)
     }
@@ -892,7 +901,25 @@ impl H {
         self.vote_value(kind, signer, view, value)
     }
 
+    /// The load attestation the harness signs ([`H::load`]).
+    pub fn load(&self) -> crate::types::Bitmap {
+        let n = self.committee().n();
+        self.load.clone().unwrap_or_else(|| {
+            crate::types::Bitmap::from_indices(n, (0..n).map(crate::types::index_of)).unwrap()
+        })
+    }
+
     pub fn timeout(&self, signer: ValidatorIndex, view: u64, qc: Option<Qc>) -> TimeoutVote {
+        self.timeout_with_load(signer, view, qc, self.load())
+    }
+
+    pub fn timeout_with_load(
+        &self,
+        signer: ValidatorIndex,
+        view: u64,
+        qc: Option<Qc>,
+        load: crate::types::Bitmap,
+    ) -> TimeoutVote {
         let hq = qc.as_ref().map(|q| q.view);
         let msg = preimage::tmo_preimage(
             &I,
@@ -900,6 +927,7 @@ impl H {
             self.height(),
             view,
             hq,
+            &load,
         );
         TimeoutVote {
             epoch: self.config(self.height()).epoch.id,
@@ -909,14 +937,30 @@ impl H {
             high_pqc: qc,
             signer,
             sig: self.sign_as(signer, &msg),
+            load,
         }
     }
 
     /// A TC from exactly `entries`; `high_pqc` = the `PrepareQC` of the maximal `hq`.
     pub fn tc(&self, view: u64, entries: &[(ValidatorIndex, Option<Qc>)]) -> TimeoutCert {
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|(signer, qc)| (*signer, qc.clone(), self.load()))
+            .collect();
+        self.tc_with_loads(view, &entries)
+    }
+
+    /// [`H::tc`] with an explicit signed load per entry.
+    pub fn tc_with_loads(
+        &self,
+        view: u64,
+        entries: &[(ValidatorIndex, Option<Qc>, crate::types::Bitmap)],
+    ) -> TimeoutCert {
         let mut timeouts: Vec<TimeoutVote> = entries
             .iter()
-            .map(|(signer, qc)| self.timeout(*signer, view, qc.clone()))
+            .map(|(signer, qc, load)| {
+                self.timeout_with_load(*signer, view, qc.clone(), load.clone())
+            })
             .collect();
         timeouts.sort_by_key(|t| t.signer);
         let high_pqc = timeouts
@@ -935,6 +979,7 @@ impl H {
                 .map(|t| TcEntry {
                     signer: t.signer,
                     hq: t.hq(),
+                    load: t.load.clone(),
                 })
                 .collect(),
             agg_sig: self

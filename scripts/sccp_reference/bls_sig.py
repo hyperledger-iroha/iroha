@@ -181,13 +181,25 @@ TAG_SIG = b"sumeragi/sig"
 AVAILABILITY_TAG = b"sumeragi/availability/sign"
 
 
+def _timeout_allowed(preimage: bytes) -> bool:
+    """A timeout preimage: head fixed by the `enc(hq)` byte 101, then `be32(b) ‖ load`, 1 ≤ b ≤ 128."""
+    if len(preimage) <= 101 or preimage[101] not in (0x00, 0x01):
+        return False
+    head = 102 if preimage[101] == 0x00 else 110
+    if len(preimage) < head + 4:
+        return False
+    load = int.from_bytes(preimage[head : head + 4], "big")
+    return 1 <= load <= 128 and len(preimage) == head + 4 + load
+
+
 def consensus_digest(preimage: bytes) -> Optional[bytes]:
     """`ConsensusDigest::from_preimage` (`specs/sumeragi.md` §1 item 6): `SHA-256(P)` iff `P` is allowlisted.
 
     Rows: Proposal `TAG_SIG ‖ 0x01` (165 bytes); Prepare/Commit `TAG_SIG ‖ 0x02/0x03`
-    (165); Timeout `TAG_SIG ‖ 0x04` (102 with byte 101 = 0x00, or 110 with byte
-    101 = 0x01); Echo `TAG_SIG ‖ 0x05` (101); RS16 manifest/row
-    `"sumeragi/availability/sign" ‖ 0x00/0x01` (179/219).
+    (165); Timeout `TAG_SIG ‖ 0x04` (a 102-byte head with byte 101 = 0x00, or a 110-byte
+    head with byte 101 = 0x01, then `be32(b) ‖ load` with 1 ≤ b ≤ 128 and nothing after);
+    Echo `TAG_SIG ‖ 0x05` (101); RS16 manifest/row `"sumeragi/availability/sign" ‖
+    0x00/0x01` (179/219).
     """
     n = len(preimage)
     allowed = False
@@ -196,7 +208,7 @@ def consensus_digest(preimage: bytes) -> Optional[bytes]:
         allowed = (
             (kind == 0x01 and n == 165)
             or (kind in (0x02, 0x03) and n == 165)
-            or (kind == 0x04 and ((n == 102 and preimage[101] == 0x00) or (n == 110 and preimage[101] == 0x01)))
+            or (kind == 0x04 and _timeout_allowed(preimage))
             or (kind == 0x05 and n == 101)
         )
     elif preimage[: len(AVAILABILITY_TAG)] == AVAILABILITY_TAG and n > len(AVAILABILITY_TAG):

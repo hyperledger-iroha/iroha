@@ -13,7 +13,7 @@ use iroha_sumeragi::{
     crypto::{Signer, Verifier, form_qc, form_tc},
     message::{Proposal, ProposalMessage, TimeoutVote, Vote, VoteKind, WireMessage},
     topology::Topology,
-    types::Signature,
+    types::{Bitmap, Signature},
 };
 use std::{fs, path::Path};
 
@@ -78,6 +78,9 @@ pub(super) fn first(
             high_pqc: None,
             signer: seat,
             sig: Signature([0; 96]),
+            // Every timing-out member held work at the anchor of view 0 (§2.1).
+            load: Bitmap::from_indices(cfg.committee.n(), [topo.leader(0)])
+                .ok_or("load attestation")?,
         };
         v.sig = owner(seat)?
             .sign(&v.preimage())
@@ -97,7 +100,7 @@ pub(super) fn first(
     let mut header = source.header().clone();
     header.origin_view = 1;
     header.proposer = leader;
-    header.skipped_leaders = topo.skipped_leader_keys(&cfg.committee, 1);
+    header.skipped_leaders = topo.skipped_leader_keys(&cfg.committee, 1, Some(&tc));
     let body = chain.author_payload(header, source.payload().as_slice().to_vec());
     let table = verify_availability(
         instance,

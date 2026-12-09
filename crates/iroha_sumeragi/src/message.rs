@@ -220,7 +220,8 @@ impl Proposal {
             (header.origin_view != w, Defect::OriginView),
             (header.proposer != topology.leader(w), Defect::Proposer),
             (
-                header.skipped_leaders != topology.skipped_leader_keys(&config.committee, w),
+                header.skipped_leaders
+                    != topology.skipped_leader_keys(&config.committee, w, p.justify.as_ref()),
                 Defect::SkippedLeaders,
             ),
         ];
@@ -311,8 +312,11 @@ pub struct TimeoutVote {
     pub high_pqc: Option<Qc>,
     /// Canonical index of the signer.
     pub signer: ValidatorIndex,
-    /// Signature over `tmo_preimage(height, view, high_pqc.map(|q| q.view))`.
+    /// Signature over `tmo_preimage(height, view, high_pqc.map(|q| q.view), load)`.
     pub sig: Signature,
+    /// Load attestation (§2.1): bit `m` is set when the signer held work at its anchor of a view
+    /// `x ≤ view` of this height with `L(height, x) = m`. Exactly `ceil(n/8)` bytes, spare bits 0.
+    pub load: Bitmap,
 }
 
 impl TimeoutVote {
@@ -329,6 +333,7 @@ impl TimeoutVote {
             self.height,
             self.view,
             self.hq(),
+            &self.load,
         )
     }
 }
@@ -365,13 +370,16 @@ impl Qc {
     }
 }
 
-/// One signer of a [`TimeoutCert`] with the view of the `PrepareQC` it carried (`hq`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Encode, Decode, IntoSchema)]
+/// One signer of a [`TimeoutCert`] with the view of the `PrepareQC` it carried (`hq`) and the
+/// load attestation it signed.
+#[derive(Clone, PartialEq, Eq, Debug, Encode, Decode, IntoSchema)]
 pub struct TcEntry {
     /// Canonical index of the signer.
     pub signer: ValidatorIndex,
     /// `hq` signed by that signer.
     pub hq: Option<u64>,
+    /// `load` signed by that signer (§2.1).
+    pub load: Bitmap,
 }
 
 /// A timeout certificate for `(height, view)` (§3.4).
@@ -387,7 +395,7 @@ pub struct TimeoutCert {
     pub height: u64,
     /// The timed-out view.
     pub view: u64,
-    /// Signers in strictly increasing index order with their signed `hq`.
+    /// Signers in strictly increasing index order with their signed `hq` and `load`.
     pub entries: Vec<TcEntry>,
     /// Aggregate of the individual timeout signatures.
     pub agg_sig: AggregateSignature,
@@ -404,6 +412,14 @@ impl TimeoutCert {
     /// `tc_digest(self)` (§3.3).
     pub fn digest(&self, crypto: &dyn Crypto) -> Hash32 {
         preimage::tc_digest(crypto, self)
+    }
+
+    /// `c(m)` (§2.1): the number of entries whose signed `load` has bit `member` set.
+    pub fn load_count(&self, member: ValidatorIndex) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.load.get(member))
+            .count()
     }
 }
 
@@ -697,7 +713,7 @@ impl WireMessage {
             // Fixed signature fields have invariant lengths in their opaque owners.
             Self::Vote(_) | Self::SyncRequest(_) | Self::PayloadRequest(_) => Ok(()),
             Self::Qc(c) => check_qc(c),
-            Self::Timeout(t) => check_opt_qc(t.high_pqc.as_ref()),
+            Self::Timeout(t) => check_timeout(t),
             Self::Tc(t) => check_tc(t),
             Self::Status(s) => {
                 check_opt_qc(s.committed_qc.as_ref())?;
@@ -784,7 +800,21 @@ pub(crate) fn check_tc(tc: &TimeoutCert) -> Result<(), CodecError> {
     if tc.entries.len() > MAX_COMMITTEE_SIZE {
         return Err(CodecError::Limit("tc entries"));
     }
+    if tc
+        .entries
+        .iter()
+        .any(|entry| entry.load.as_bytes().len() > MAX_BITMAP_BYTES)
+    {
+        return Err(CodecError::Limit("bitmap"));
+    }
     check_opt_qc(tc.high_pqc.as_ref())
+}
+
+pub(crate) fn check_timeout(t: &TimeoutVote) -> Result<(), CodecError> {
+    if t.load.as_bytes().len() > MAX_BITMAP_BYTES {
+        return Err(CodecError::Limit("bitmap"));
+    }
+    check_opt_qc(t.high_pqc.as_ref())
 }
 
 pub(crate) fn check_header(header: &BlockHeader) -> Result<(), CodecError> {
@@ -1034,8 +1064,8 @@ impl Evidence {
             }
             Self::VoteEquivocation(_, _) => Ok(()),
             Self::TimeoutEquivocation(first, second) => {
-                check_opt_qc(first.high_pqc.as_ref())?;
-                check_opt_qc(second.high_pqc.as_ref())
+                check_timeout(first)?;
+                check_timeout(second)
             }
             Self::InvalidProposal {
                 proposal: value, ..
@@ -1170,14 +1200,17 @@ mod tests {
                 TcEntry {
                     signer: 0,
                     hq: None,
+                    load: Bitmap::new(4),
                 },
                 TcEntry {
                     signer: 2,
                     hq: Some(1),
+                    load: Bitmap::new(4),
                 },
                 TcEntry {
                     signer: 3,
                     hq: Some(2),
+                    load: Bitmap::new(4),
                 },
             ],
             agg_sig: AggregateSignature([10; SIGNATURE_LEN]),
@@ -1209,6 +1242,7 @@ mod tests {
             high_pqc: Some(sample_qc(VoteKind::Prepare, 2)),
             signer: 1,
             sig: Signature([12; SIGNATURE_LEN]),
+            load: Bitmap::new(4),
         }
     }
 
@@ -1545,7 +1579,8 @@ mod tests {
                 entries: vec![
                     TcEntry {
                         signer: 0,
-                        hq: None
+                        hq: None,
+                        load: Bitmap::new(4),
                     };
                     MAX_COMMITTEE_SIZE + 1
                 ],
@@ -1959,6 +1994,7 @@ mod tests {
             .map(|i| TcEntry {
                 signer: crate::types::index_of(i),
                 hq: Some(2),
+                load: Bitmap::new(4),
             })
             .collect();
         let proposal = proposal_message(Proposal {
@@ -2059,6 +2095,11 @@ mod tests {
                         .map(|i| TcEntry {
                             signer: crate::types::index_of(i),
                             hq: Some(u64::MAX - 2),
+                            load: Bitmap::from_indices(
+                                count,
+                                (0..count).map(crate::types::index_of),
+                            )
+                            .unwrap(),
                         })
                         .collect(),
                     agg_sig: AggregateSignature([10; SIGNATURE_LEN]),
@@ -2092,7 +2133,7 @@ mod tests {
         let smallest_transport = usize::try_from(minimum_transport_frame_bytes(1)).unwrap();
         // Measured canonical lengths; a change to any carrier must update them deliberately.
         for (label, message, measured) in [
-            ("proposal", proposal, 295_504),
+            ("proposal", proposal, 439_888),
             ("manifest", manifest, 276_904),
             ("one-entry sync response", sync, 277_364),
             ("row", row, 262_284),

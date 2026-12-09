@@ -136,7 +136,10 @@ private def matched (c : Cursor) (alreadyAppended : Bool) :=
 
 /-- Terminal original refusals precede both identity checks. An unrequested
 normal completion is ignored. A mismatched normal completion restores the
-original in-flight operation. Other operation families are projected out. -/
+original in-flight operation. Other operation families are projected out, and so
+is the queue's work report a successful publication carries (`report_work`, the
+load attestation's `Event::Work`): it writes only `work_reported` and the event
+queue, neither of which this cursor reads. -/
 def complete (b : DriverPersistence.Backoff) (previous : UInt64) (h : Head) (p : Phase)
     (c : Cursor) (now : UInt64) (answer : Reply) : Result p :=
   match answer with
@@ -524,8 +527,11 @@ def rustRules : List (String × String) := [
     self.retry(now, \"append\", \"block store write failed\");
     }
     }"),
-  ("applyPublish", "(Running::Commit, ExecDone::Committed(result)) => match result {
+  ("applyPublish", "(Running::Commit, ExecDone::Committed(result, work)) => match result {
     Ok(config) => {
+    if let Some(pending) = work {
+    self.report_work(pending);
+    }
     self.clear_commit_wait();
     self.preparation_refusal = None;
     let commit = self.commits.pop_front()?;
@@ -648,7 +654,7 @@ def rustRules : List (String × String) := [
     match self {
     Self::Executed(Err(PublicationError::RecoveryRefusal(original)))
     | Self::Prepared(Err(PublicationError::RecoveryRefusal(original)))
-    | Self::Committed(Err(PublicationError::RecoveryRefusal(original)))
+    | Self::Committed(Err(PublicationError::RecoveryRefusal(original)), _)
     | Self::ProposalAdmissionRecovered(Err(PublicationError::RecoveryRefusal(original)))
     | Self::ControlWitnessBuilt(Err(PublicationError::RecoveryRefusal(original)))
     | Self::ApplicationControlDriven(Err(PublicationError::RecoveryRefusal(original)))

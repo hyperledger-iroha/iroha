@@ -136,7 +136,7 @@ private abbrev FromOrigin (c : Config α ε σ) (stored : Entry → Prop) (origi
   DriverRecordOrigin.After stored c.owner origin (· = c.broadcast original) (Source c original) d
 
 private def HasSignature (c : Config α ε σ) (r : Reservation α) :=
-  ∃ sig, c.sign c.slot ⟨c.domain, r.view, r.carried.map c.qcView⟩ = some sig ∧
+  ∃ sig, c.sign c.slot ⟨c.domain, r.view, r.carried.map c.qcView, r.load⟩ = some sig ∧
     buildTimeout c.domain c.slot c.index c.qcView r c.sign = some ⟨c.domain, r, c.index, sig⟩
 
 private structure Invariant (c : Config α ε σ) (stored : Entry → Prop) (origin : Nat)
@@ -239,7 +239,7 @@ theorem published {c : Config α ε σ} {stored origin before request s d receip
     (sent : ToEffect stored d (c.broadcast (chosen before request)) receipts) :
     let r := chosen before request
     ∃ sig n contents next,
-      c.sign c.slot ⟨c.domain, r.view, r.carried.map c.qcView⟩ = some sig ∧
+      c.sign c.slot ⟨c.domain, r.view, r.carried.map c.qcView, r.load⟩ = some sig ∧
       buildTimeout c.domain c.slot c.index c.qcView r c.sign = some ⟨c.domain,r,c.index,sig⟩ ∧
       origin ≤ n ∧ lastFile c.owner receipts = some ⟨n, .record c.owner contents⟩ ∧
       stored ⟨n, .record c.owner contents⟩ ∧ c.decode contents = some next ∧ RestartFence r next := by
@@ -262,33 +262,74 @@ theorem released {c : Config α ε σ} {stored origin before request s d}
   obtain ⟨_,n,contents,next,_,_,facts⟩ := published path (.released seq auth out)
   exact ⟨n,contents,next,facts⟩
 
-private def demo : Config Empty Nat Nat where
+/-- Bijective base-257 digits of a load attestation (each byte shifted by one, so the
+empty load is `0`): the demo's record and packet identities keep the signed load. -/
+private def encodeLoad : List UInt8 → Nat
+  | [] => 0
+  | b :: bs => b.toNat + 1 + 257 * encodeLoad bs
+
+private def decodeLoadAux : Nat → Nat → List UInt8
+  | 0, _ => []
+  | fuel + 1, n => if n = 0 then [] else UInt8.ofNat ((n - 1) % 257) :: decodeLoadAux fuel ((n - 1) / 257)
+
+private def decodeLoad (n : Nat) : List UInt8 := decodeLoadAux n n
+
+private theorem decodeLoadAux_encode (l : List UInt8) :
+    ∀ fuel, encodeLoad l ≤ fuel → decodeLoadAux fuel (encodeLoad l) = l := by
+  induction l with
+  | nil => intro fuel _; cases fuel <;> simp [encodeLoad, decodeLoadAux]
+  | cons b bs ih =>
+    intro fuel le
+    have hb : b.toNat < 256 := b.toNat_lt
+    cases fuel with
+    | zero => simp [encodeLoad] at le
+    | succ f =>
+      have h1 : (b.toNat + 1 + 257 * encodeLoad bs - 1) % 257 = b.toNat := by omega
+      have h2 : (b.toNat + 1 + 257 * encodeLoad bs - 1) / 257 = encodeLoad bs := by omega
+      have h3 : encodeLoad bs ≤ f := by simp only [encodeLoad] at le; omega
+      simp only [encodeLoad, decodeLoadAux]
+      rw [if_neg (by omega), h1, h2, ih f h3, UInt8.ofNat_toNat]
+
+private theorem decodeLoad_encodeLoad (l : List UInt8) : decodeLoad (encodeLoad l) = l :=
+  decodeLoadAux_encode l _ (Nat.le_refl _)
+
+private theorem splitView (v : View) (e : Nat) :
+    Fin.ofNat (2^64) (v.val + 2^64 * e) = v ∧ (v.val + 2^64 * e) / 2^64 = e := by
+  refine ⟨Fin.ext ?_, by omega⟩
+  simp [Fin.ofNat]
+
+private def demo : Config Empty Nat (Fin (2^64)) where
   domain := ⟨7,9,1⟩
   keyAt := fun slot => 20 + slot
   slot := 1
   index := 2
   qcView := Empty.elim
   sign := fun _ _ => some 47
-  encode := fun _ r => r.view.val
-  decode := fun n => if h : n < 2^64 then some ⟨⟨n,h⟩,none⟩ else none
+  encode := fun _ r => r.view.val + 2^64 * encodeLoad r.load
+  decode := fun n => some ⟨Fin.ofNat (2^64) n, none, decodeLoad (n / 2^64)⟩
   roundTrip := by
     intro _ r
-    obtain ⟨v, q⟩ := r
+    obtain ⟨v, q, l⟩ := r
     cases q with
-    | none => simp [v.isLt]
+    | none =>
+      obtain ⟨hv, hl⟩ := splitView v (encodeLoad l)
+      simp only [hv, hl, decodeLoad_encodeLoad]
     | some x => exact x.elim
-  packetId := fun vote => vote.reservation.view.val + (2^64) * vote.signature
-  readPacket := fun n => some ⟨⟨7,9,1⟩, ⟨Fin.ofNat (2^64) n, none⟩, 2, n / 2^64⟩
+  packetId := fun vote =>
+    vote.reservation.view.val + 2^64 * (vote.signature.val + 2^64 * encodeLoad vote.reservation.load)
+  readPacket := fun n => some ⟨⟨7,9,1⟩, ⟨Fin.ofNat (2^64) n, none, decodeLoad (n / 2^64 / 2^64)⟩, 2,
+    Fin.ofNat (2^64) (n / 2^64)⟩
   packetRoundTrip := by
     intro r sig
-    obtain ⟨v,q⟩ := r
+    obtain ⟨v, q, l⟩ := r
     cases q with
     | some x => exact x.elim
     | none =>
-      simp [Fin.ofNat, Nat.mod_eq_of_lt v.isLt, Nat.add_mul_div_left _ _ (by decide : 0 < 2^64),
-        Nat.div_eq_of_lt v.isLt]
+      obtain ⟨hv, hd⟩ := splitView v (sig.val + 2^64 * encodeLoad l)
+      obtain ⟨hs, hl⟩ := splitView sig (encodeLoad l)
+      simp only [hv, hd, hs, hl, decodeLoad_encodeLoad]
 
-private def req (w : View) : Input Empty := ⟨w, w, none, true, true, true⟩
+private def req (w : View) : Input Empty := ⟨w, w, none, [], true, true, true⟩
 private def boot := DriverPipeline.initial ⟨10,1000⟩ 8 1000
 private def fresh : Reducer Empty := restored none none
 private def first := demo.step fresh (req 3)
@@ -321,7 +362,7 @@ theorem supersededExample :
 
 private def completed := (DriverPipeline.completeOk running 2).1
 private def resumed := (recoverTimeout demo.domain demo.slot demo.index demo.qcView
-  (fun _ _ => (none : Option Nat)) (demo.decode 4)).1
+  (fun _ _ => (none : Option (Fin (2^64)))) (demo.decode 4)).1
 
 /-- The reopened view-four record fences the reducer even if the backend
 declines to rebuild its cached vote. A later successful service call can
@@ -330,12 +371,12 @@ theorem restoredRetryExample :
     Trace demo written 1 fresh (req 3) resumed completed ∧
     resumed.mine = none ∧ resumed.fence = some 4 ∧
     (demo.step resumed (req 4)).2 =
-      [.persist ⟨4,none⟩, .sign ⟨4,none⟩, .broadcast ⟨4,none⟩] := by
+      [.persist ⟨4,none,[]⟩, .sign ⟨4,none,[]⟩, .broadcast ⟨4,none,[]⟩] := by
   have past := Trace.ok supersededExample.1 2 demoAck
   exact ⟨.restore past 2 4 (fun _ _ => none) (by decide +kernel) (by decide +kernel),
     by decide +kernel, by decide +kernel, by decide +kernel⟩
 
-private def alternate : Nat → SignFields Nat Nat → Option Nat := fun _ _ => some 48
+private def alternate : Nat → SignFields Nat Nat → Option (Fin (2^64)) := fun _ _ => some 48
 private def retryCall := demo.stepWith alternate resumed (req 4)
 private def retryWork := (DriverPipeline.poll (routeWith demo alternate 16 completed retryCall.2) 200).1
 
@@ -345,7 +386,7 @@ completions release their respective signed votes, both carrying the same
 reservation and zero retained bulk payload bytes. -/
 theorem distinctRetrySignature :
     let r := chosen resumed (req 4)
-    let wire : Vote Nat Nat Empty Nat := ⟨demo.domain,r,demo.index,48⟩
+    let wire : Vote Nat Nat Empty (Fin (2^64)) := ⟨demo.domain,r,demo.index,48⟩
     Trace demo written 1 fresh (req 3) retryCall.1 (DriverPipeline.completeOk retryWork 3).1 ∧
     demo.broadcast r ∈ (DriverPipeline.completeOk running 2).2 ∧
     demo.readPacket (demo.broadcast r).id = some ⟨demo.domain,r,demo.index,47⟩ ∧

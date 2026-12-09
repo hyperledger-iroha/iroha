@@ -26,8 +26,8 @@ def sign (pk : Nat) (bytes : List UInt8) : Nat := pk * 256 + bytes.foldl (fun a 
 /-- `Crypto::verify`: accepts every valid single signature. -/
 def verify : Verify := fun pk bytes sig => sig == sign pk bytes
 
-/-- Key `k`'s timeout of view 3 at height 5, carrying `rawQc`. -/
-def timeout (k : Nat) : TimeoutVote := ⟨hash0, 0, hash0, 5, 3, some rawQc, k, sign k [1]⟩
+/-- Key `k`'s timeout of view 3 at height 5, carrying `rawQc` and the empty load of four members. -/
+def timeout (k : Nat) : TimeoutVote := ⟨hash0, 0, hash0, 5, 3, some rawQc, k, sign k [1], [0]⟩
 
 /-- The timeout pool of view 3, one slot per member: keys 0, 1 and 2, key 3's slot empty. -/
 def pool : List (Option TimeoutVote) := [some (timeout 0), some (timeout 1), some (timeout 2), none]
@@ -57,6 +57,9 @@ theorem key_timeout {k : Nat} (look : v0.members[k]? = some k) :
     key v0 (timeout k).instanceId (timeout k).epoch (timeout k).epochContext (timeout k).signer = .ok k :=
   (key_ok_iff _ _ _ _ _ _).mpr ⟨rfl, rfl, rfl, look⟩
 
+theorem width_timeout (k : Nat) : CompiledSignerKeys.widthOK v0.members.length (timeout k).load = true := by
+  first | rfl | decide
+
 theorem timeout_ok {k : Nat} (look : v0.members[k]? = some k) :
     verifyTimeout v0 backend verify tmo (timeout k) = .ok () := by
   have hv : verify k (preimage tmo (timeout k)) (timeout k).sig = true := by
@@ -64,7 +67,7 @@ theorem timeout_ok {k : Nat} (look : v0.members[k]? = some k) :
     exact beq_self_eq_true _
   have hsig : verifyTimeoutSignature v0 verify tmo (timeout k) = .ok () := by
     unfold verifyTimeoutSignature
-    simp only [key_timeout look, carried_ok, hv, if_true]
+    simp [key_timeout look, width_timeout, carried_ok, hv]
   unfold verifyTimeout
   rw [hsig]
   dsimp only [timeout]

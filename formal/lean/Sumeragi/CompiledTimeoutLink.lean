@@ -71,36 +71,38 @@ structure PoolIds where
   epoch : UInt64
   epochContext : VotePreimage.Hash32
 
-/-- `build_timeout(me, w, carried)` on the pool's carrier, with the signing program's context
-read after `sign` (`after.height`) and member index. `signature` is the `Core::sign(..)?`
-result ([obs]). -/
+/-- `build_timeout(me, w, carried, load)` on the pool's carrier, with the signing program's
+context read after `sign` (`after.height`) and member index. `signature` is the
+`Core::sign(..)?` result ([obs]). -/
 def built (ids : PoolIds) (after : TimeoutBuildContext) (member : UInt32) (w : UInt64)
-    (carried : Option Qc) (signature : Option Nat) : Option TimeoutVote :=
-  buildVote ids.instanceId ids.epoch ids.epochContext after.height member w carried signature
+    (carried : Option Qc) (load : List UInt8) (signature : Option Nat) : Option TimeoutVote :=
+  buildVote ids.instanceId ids.epoch ids.epochContext after.height member w carried load signature
 
 theorem built_some {ids : PoolIds} {after : TimeoutBuildContext} {member : UInt32} {w : UInt64}
-    {carried : Option Qc} {signature : Option Nat} {t : TimeoutVote}
-    (h : built ids after member w carried signature = some t) :
-    t.height = after.height ∧ t.view = w ∧ t.highPqc = carried ∧ t.signer = member.toNat := by
+    {carried : Option Qc} {load : List UInt8} {signature : Option Nat} {t : TimeoutVote}
+    (h : built ids after member w carried load signature = some t) :
+    t.height = after.height ∧ t.view = w ∧ t.highPqc = carried ∧ t.signer = member.toNat ∧ t.load = load := by
   unfold built buildVote at h
   cases signature with
   | none => cases h
   | some sig =>
     cases h
-    exact ⟨rfl, rfl, rfl, rfl⟩
+    exact ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 /-- The signing program's `build_timeout` result carries the context height read after
 signing, the requested view and certificate, and the member index (as `CompiledRules.built_fields`,
 which this module cannot import). -/
 theorem emitted_fields {before after : TimeoutBuildContext} {slot : Nat} {member : UInt32} {w : View}
-    {carried : Option Qc} {sign : TimeoutSignerArgs → Option Nat} {vote : BuiltTimeoutVote Qc}
-    (emitted : buildTimeoutNormal qcView before after slot member w carried sign = some vote) :
-    vote.height = after.height ∧ vote.view = w ∧ vote.highPqc = carried ∧ vote.memberIndex = member := by
+    {carried : Option Qc} {load : List UInt8} {sign : TimeoutSignerArgs → Option Nat}
+    {vote : BuiltTimeoutVote Qc}
+    (emitted : buildTimeoutNormal qcView before after slot member w carried load sign = some vote) :
+    vote.height = after.height ∧ vote.view = w ∧ vote.highPqc = carried ∧ vote.memberIndex = member ∧
+      vote.load = load := by
   unfold buildTimeoutNormal at emitted
   split at emitted
   · cases emitted
   · cases emitted
-    exact ⟨rfl, rfl, rfl, rfl⟩
+    exact ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 /-! ## 2. The own step: `selected`, the reservation's view, `asPooled` -/
 
@@ -140,13 +142,13 @@ theorem ownInserted_some {built : Option TimeoutVote} {t : TimeoutVote} (h : own
 /-- **`asPooled` of the own step**: the vote `sign_timeout` hands to `timeout_insert` and the
 signing program's `build_timeout` result for the same call. -/
 theorem own_pooled {ids : PoolIds} {ctx : TimeoutBuildContext} {slot : Nat} {member : UInt32}
-    {w : UInt64} {carried : Option Qc} {sign : TimeoutSignerArgs → Option Nat}
+    {w : UInt64} {carried : Option Qc} {load : List UInt8} {sign : TimeoutSignerArgs → Option Nat}
     {vote : BuiltTimeoutVote Qc} {signature : Option Nat} {t : TimeoutVote}
-    (emitted : buildTimeoutNormal qcView ctx ctx slot member (toView w) carried sign = some vote)
-    (inserted : ownInserted (built ids ctx member w carried signature) = some t) :
+    (emitted : buildTimeoutNormal qcView ctx ctx slot member (toView w) carried load sign = some vote)
+    (inserted : ownInserted (built ids ctx member w carried load signature) = some t) :
     AsPooled t vote ∧ t.view = w := by
-  obtain ⟨vh, vv, vq, vm⟩ := emitted_fields emitted
-  obtain ⟨th, tv, tq, ts⟩ := built_some (ownInserted_some inserted)
+  obtain ⟨vh, vv, vq, vm, -⟩ := emitted_fields emitted
+  obtain ⟨th, tv, tq, ts, -⟩ := built_some (ownInserted_some inserted)
   refine ⟨⟨th.trans vh.symm, ?_, tq.trans vq.symm, ts.trans (by rw [vm])⟩, tv⟩
   rw [vv, tv]
   rfl
@@ -154,20 +156,36 @@ theorem own_pooled {ids : PoolIds} {ctx : TimeoutBuildContext} {slot : Nat} {mem
 /-- The premises of `own_pooled` are satisfiable for every compiled `build_timeout` result:
 when the observed signature is the signing program's, the vote is inserted. -/
 theorem own_inserted_of_emitted {ids : PoolIds} {ctx : TimeoutBuildContext} {slot : Nat}
-    {member : UInt32} {w : UInt64} {carried : Option Qc} {sign : TimeoutSignerArgs → Option Nat}
-    {vote : BuiltTimeoutVote Qc}
-    (emitted : buildTimeoutNormal qcView ctx ctx slot member (toView w) carried sign = some vote) :
+    {member : UInt32} {w : UInt64} {carried : Option Qc} {load : List UInt8}
+    {sign : TimeoutSignerArgs → Option Nat} {vote : BuiltTimeoutVote Qc}
+    (emitted : buildTimeoutNormal qcView ctx ctx slot member (toView w) carried load sign = some vote) :
     ownInserted (built ids ctx member w
-        (carried) (sign (buildTimeoutRequest qcView ctx slot (toView w) carried))) =
+        (carried) load (sign (buildTimeoutRequest qcView ctx slot (toView w) carried load))) =
       some { instanceId := ids.instanceId, epoch := ids.epoch, epochContext := ids.epochContext,
              height := ctx.height, view := w, highPqc := carried, signer := member.toNat,
-             sig := vote.signature } := by
+             sig := vote.signature, load := load } := by
   unfold buildTimeoutNormal at emitted
   split at emitted
   · cases emitted
   · rename_i sig hs
     cases emitted
     simp only [built, buildVote, hs, ownInserted]
+
+/-- **The recorded load is the signed load (§6.7).** The reservation `sign_timeout(w)` writes and
+the vote it builds carry the one load `ownLoad`: on a retry (`ownReserved` is `Some r`) it is
+`r.load`, so a retried timeout re-signs exactly the reserved `(hq, load)`. -/
+theorem own_load_recorded {ids : PoolIds} {ctx : TimeoutBuildContext} {member : UInt32} {w : UInt64}
+    {safety : Option SafetyRecord} {lock : Option Qc} {current : List UInt8} {signature : Option Nat}
+    {t : TimeoutVote}
+    (inserted : ownInserted (built ids ctx member w (ownCarried (ownReserved safety w) lock)
+      (ownLoad (ownReserved safety w) current) signature) = some t) :
+    t.load = (ownRecorded w (ownCarried (ownReserved safety w) lock)
+      (ownLoad (ownReserved safety w) current)).load ∧
+      ∀ r, ownReserved safety w = some r → t.load = r.load := by
+  obtain ⟨-, -, -, -, tl⟩ := built_some (ownInserted_some inserted)
+  refine ⟨tl, fun r hr => ?_⟩
+  rw [hr] at tl
+  exact tl
 
 /-! ## 3. The position without evidence and `lockView` -/
 
@@ -222,15 +240,16 @@ theorem restored_pooled {ids : PoolIds} {before after : TimeoutBuildContext} {sl
     {member : UInt32} {sign : TimeoutSignerArgs → Option Nat} {vote : BuiltTimeoutVote Qc}
     {signature : Option Nat} {same : Bool} {x : SafetyRecord} {rt : RecordedTimeout} {t : TimeoutVote}
     (held : x.timeout = some rt)
-    (emitted : buildTimeoutNormal qcView before after slot member (toView rt.view) rt.highPqc sign = some vote)
-    (inserted : restoreInserted x.timeout (fun v q => built ids after member v q signature) same = some t) :
+    (emitted : buildTimeoutNormal qcView before after slot member (toView rt.view) rt.highPqc rt.load sign =
+      some vote)
+    (inserted : restoreInserted x.timeout (fun v q l => built ids after member v q l signature) same = some t) :
     AsPooled t vote ∧ t.view = rt.view ∧ t.highPqc = rt.highPqc ∧ t.signer = member.toNat := by
-  obtain ⟨vh, vv, vq, vm⟩ := emitted_fields emitted
-  have hb : built ids after member rt.view rt.highPqc signature = some t := by
+  obtain ⟨vh, vv, vq, vm, -⟩ := emitted_fields emitted
+  have hb : built ids after member rt.view rt.highPqc rt.load signature = some t := by
     unfold restoreInserted at inserted
     rw [held, Option.bind_some] at inserted
     dsimp only at inserted
-    cases hb : built ids after member rt.view rt.highPqc signature with
+    cases hb : built ids after member rt.view rt.highPqc rt.load signature with
     | none => rw [hb] at inserted; cases inserted
     | some u =>
       rw [hb] at inserted
@@ -238,7 +257,7 @@ theorem restored_pooled {ids : PoolIds} {before after : TimeoutBuildContext} {sl
       · cases inserted
       · cases inserted
         rfl
-  obtain ⟨th, tv, tq, ts⟩ := built_some hb
+  obtain ⟨th, tv, tq, ts, -⟩ := built_some hb
   refine ⟨⟨th.trans vh.symm, ?_, tq.trans vq.symm, ts.trans (by rw [vm])⟩, tv, tq, ts⟩
   rw [vv, tv]
   rfl
@@ -312,10 +331,11 @@ theorem own_step {S : QcSetting C H} {T : TcSetting C H S} {D : Digests H} {veri
     {vreached : Nat → List UInt8 → Nat → Prop} {me : Nat} (pool : Pool) (t : TimeoutVote) (w : UInt64)
     (safety : Option SafetyRecord) (lock : Option Qc) (ids : PoolIds) (signature : Option Nat)
     (ctx : TimeoutBuildContext) (slot : Nat) (member : UInt32) (sign : TimeoutSignerArgs → Option Nat)
-    (vote : BuiltTimeoutVote Qc)
+    (vote : BuiltTimeoutVote Qc) {current : List UInt8}
     (emitted : buildTimeoutNormal qcView ctx ctx slot member (toView w) (ownCarried (ownReserved safety w) lock)
-      sign = some vote)
-    (inserted : ownInserted (built ids ctx member w (ownCarried (ownReserved safety w) lock) signature) = some t)
+      (ownLoad (ownReserved safety w) current) sign = some vote)
+    (inserted : ownInserted (built ids ctx member w (ownCarried (ownReserved safety w) lock)
+      (ownLoad (ownReserved safety w) current) signature) = some t)
     (ctxHeight : ctx.height = T.height) (signer : member.toNat = me)
     (logged : ∀ k, C.members[me]? = some k → C.Honest k → ∀ (a : TimeoutSignerArgs) sig, sign a = some sig →
       ∃ s, T.tlog k s = some (a.view.val, a.message.hq.map Fin.val))
@@ -333,8 +353,10 @@ theorem own_step {S : QcSetting C H} {T : TcSetting C H S} {D : Digests H} {veri
 case of `Ev.sound` for `Ev.recordedOwn` stated over this module. -/
 theorem own_recorded (w : UInt64) (safety : Option SafetyRecord) (lock : Option Qc) (pos : TimeoutAtV lock w)
     (lockSound : ∀ qc, lock = some qc → QcSound H (toQC qc) ∧ qc.fields.kind = .prepare)
-    (reservedSound : ∀ r, (ownReserved safety w).map pairOf = some r → RecordCarried H r) :
-    RecordCarried H (pairOf (ownRecorded w (ownCarried (ownReserved safety w) lock))) := by
+    (reservedSound : ∀ r, (ownReserved safety w).map pairOf = some r → RecordCarried H r)
+    (current : List UInt8) :
+    RecordCarried H (pairOf (ownRecorded w (ownCarried (ownReserved safety w) lock)
+      (ownLoad (ownReserved safety w) current))) := by
   intro qc carried
   show CarriedSound H w qc
   change ownCarried (ownReserved safety w) lock = some qc at carried

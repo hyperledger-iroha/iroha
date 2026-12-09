@@ -9,11 +9,11 @@ The queue program with the stage cursor of the front job (`stage`,
 opaque function of the `Qc` identity.
 
 Compiled bodies:
-* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:577:1: 577:15>::done`
-* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:577:1: 577:15>::commit_step`
-* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:577:1: 577:15>::commit`
-* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:577:1: 577:15>::take_events`
-* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:577:1: 577:15>::new`
+* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:580:1: 580:15>::done`
+* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:580:1: 580:15>::commit_step`
+* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:580:1: 580:15>::commit`
+* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:580:1: 580:15>::take_events`
+* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:580:1: 580:15>::new`
 
 Checked over the driver slice:
 * stage, appended: written only by done
@@ -36,8 +36,9 @@ Summarised regions of `done` (block: modelled fields they may change):
 * bb119: events
 * bb178: halted,events
 * bb179: halted,events
-* bb207: events
-* bb223: events
+* bb182: events
+* bb209: events
+* bb225: events
 -/
 namespace Sumeragi.CompiledCommitStageProgram
 
@@ -77,7 +78,7 @@ def done (res : Qc → Nat) (o : Oracle) (s : Sched) (_now : UInt64) (d : Done) 
   | .execute => some ({ running := (o.running 35), commits := s.commits, applied := s.applied, halted := (o.halted 35), events := (s.events ++ (o.quiet 35).map Quiet.event), stage := s.stage, appended := s.appended }, (o.ret 35))
   | .discard => (match x5 with
   | .executed _ => some ({ running := (some x3), commits := s.commits, applied := s.applied, halted := s.halted, events := s.events, stage := s.stage, appended := s.appended }, none)
-  | .discarded => some ({ running := none, commits := s.commits, applied := s.applied, halted := s.halted, events := s.events, stage := s.stage, appended := s.appended }, (o.ret 492))
+  | .discarded => some ({ running := none, commits := s.commits, applied := s.applied, halted := s.halted, events := s.events, stage := s.stage, appended := s.appended }, (o.ret 498))
   | .prepared _ => some ({ running := (some x3), commits := s.commits, applied := s.applied, halted := s.halted, events := s.events, stage := s.stage, appended := s.appended }, none)
   | .appended _ => some ({ running := (some x3), commits := s.commits, applied := s.applied, halted := s.halted, events := s.events, stage := s.stage, appended := s.appended }, none)
   | .committed _ => some ({ running := (some x3), commits := s.commits, applied := s.applied, halted := s.halted, events := s.events, stage := s.stage, appended := s.appended }, none)
@@ -130,8 +131,8 @@ def done (res : Qc → Nat) (o : Oracle) (s : Sched) (_now : UInt64) (d : Done) 
   | .appended _ => some ({ running := (some x3), commits := s.commits, applied := s.applied, halted := s.halted, events := s.events, stage := s.stage, appended := s.appended }, none)
   | .committed x40 => (match x40 with
   | .ok x41 => (match s.commits with
-  | [] => some ({ running := none, commits := [], applied := s.applied, halted := s.halted, events := s.events, stage := s.stage, appended := s.appended }, none)
-  | c42 :: rest43 => some ({ running := none, commits := rest43, applied := c42.block.header.height, halted := s.halted, events := (((s.events ++ [(.blockApplied c42.block.header.height c42.qc.blockHash c42.block.header x41)]) ++ (o.quiet 207).map Quiet.event) ++ (o.quiet 223).map Quiet.event), stage := .fresh, appended := false }, (some c42.block.header.height)))
+  | [] => some ({ running := none, commits := [], applied := s.applied, halted := s.halted, events := (s.events ++ (o.quiet 182).map Quiet.event), stage := s.stage, appended := s.appended }, none)
+  | c42 :: rest43 => some ({ running := none, commits := rest43, applied := c42.block.header.height, halted := s.halted, events := ((((s.events ++ (o.quiet 182).map Quiet.event) ++ [(.blockApplied c42.block.header.height c42.qc.blockHash c42.block.header x41)]) ++ (o.quiet 209).map Quiet.event) ++ (o.quiet 225).map Quiet.event), stage := .fresh, appended := false }, (some c42.block.header.height)))
   | .error x44 => (match x44 with
   | .retryable => some ({ running := none, commits := s.commits, applied := s.applied, halted := s.halted, events := s.events, stage := .fresh, appended := s.appended }, none)
   | .deferred => some ({ running := none, commits := s.commits, applied := s.applied, halted := s.halted, events := s.events, stage := .fresh, appended := s.appended }, none)
@@ -159,7 +160,7 @@ def done (res : Qc → Nat) (o : Oracle) (s : Sched) (_now : UInt64) (d : Done) 
   | .applicationControlDriven _ => some ({ running := (some x3), commits := s.commits, applied := s.applied, halted := s.halted, events := s.events, stage := s.stage, appended := s.appended }, none)
   | .applicationControlReceived _ => some ({ running := (some x3), commits := s.commits, applied := s.applied, halted := s.halted, events := s.events, stage := s.stage, appended := s.appended }, none)
   | .built _ => some ({ running := (some x3), commits := s.commits, applied := s.applied, halted := s.halted, events := s.events, stage := s.stage, appended := s.appended }, none)
-  | .rejected => some ({ running := none, commits := s.commits, applied := s.applied, halted := s.halted, events := s.events, stage := s.stage, appended := s.appended }, (o.ret 492))))))
+  | .rejected => some ({ running := none, commits := s.commits, applied := s.applied, halted := s.halted, events := s.events, stage := s.stage, appended := s.appended }, (o.ret 498))))))
 
 /-- `ExecSched::commit_step`. -/
 def commitStep (s : Sched) : Option (Sched × Option Op) :=

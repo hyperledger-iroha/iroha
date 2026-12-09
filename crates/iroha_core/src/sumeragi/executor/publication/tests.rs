@@ -118,7 +118,7 @@ fn state_publication_lock_refusals_reach_scheduler_with_original_execution_and_r
                 let unrelated = AllocationBudget::new(1);
                 drop(unrelated.try_reserve_bytes(1).unwrap());
                 assert_eq!(registration.poll_wait(&wait, &mut context), Poll::Pending);
-                scheduler.done(0, ExecDone::Committed(Err(failure)));
+                scheduler.done(0, ExecDone::Committed(Err(failure), None));
                 assert_eq!(
                     scheduler
                         .preparation_refusal()
@@ -179,7 +179,7 @@ fn state_publication_lock_refusals_reach_scheduler_with_original_execution_and_r
             assert!(Arc::ptr_eq(&original, &retry));
             let applied = worker.commit(&retry.block, &retry.qc).unwrap();
             assert_eq!(
-                scheduler.done(now, ExecDone::Committed(Ok(Box::new(applied)))),
+                scheduler.done(now, ExecDone::Committed(Ok(Box::new(applied)), None)),
                 Some(2)
             );
             assert!(scheduler.preparation_refusal().is_none());

@@ -315,7 +315,14 @@ impl SignLog {
             committee.get(entry.signer).is_some_and(|key| {
                 self.was_signed(
                     key,
-                    &preimage::tmo_preimage(&tc.instance, &tc.epoch, tc.height, tc.view, entry.hq),
+                    &preimage::tmo_preimage(
+                        &tc.instance,
+                        &tc.epoch,
+                        tc.height,
+                        tc.view,
+                        entry.hq,
+                        &entry.load,
+                    ),
                 )
             })
         });
@@ -495,7 +502,15 @@ impl FakeValidators {
         }
     }
 
-    /// A signed timeout vote carrying `high_pqc`.
+    /// The load attestation naming every member (work held at every anchor, §2.1): the default
+    /// of [`FakeValidators::timeout`] and [`FakeValidators::tc`], under which every failed
+    /// leader is named as before load attestation.
+    pub fn full_load(&self) -> Bitmap {
+        let n = self.committee.n();
+        Bitmap::from_indices(n, (0..n).map(crate::types::index_of)).expect("indices below n")
+    }
+
+    /// A signed timeout vote carrying `high_pqc` and [`FakeValidators::full_load`].
     pub fn timeout(
         &self,
         signer: ValidatorIndex,
@@ -504,9 +519,28 @@ impl FakeValidators {
         view: u64,
         high_pqc: Option<Qc>,
     ) -> TimeoutVote {
+        self.timeout_with_load(signer, instance, height, view, high_pqc, self.full_load())
+    }
+
+    /// A signed timeout vote carrying `high_pqc` and the load attestation `load`.
+    pub fn timeout_with_load(
+        &self,
+        signer: ValidatorIndex,
+        instance: &Hash32,
+        height: u64,
+        view: u64,
+        high_pqc: Option<Qc>,
+        load: Bitmap,
+    ) -> TimeoutVote {
         let hq = high_pqc.as_ref().map(|qc| qc.view);
-        let msg =
-            preimage::tmo_preimage(instance, &crate::testing::TEST_EPOCH.id, height, view, hq);
+        let msg = preimage::tmo_preimage(
+            instance,
+            &crate::testing::TEST_EPOCH.id,
+            height,
+            view,
+            hq,
+            &load,
+        );
         TimeoutVote {
             epoch: crate::testing::TEST_EPOCH.id,
             instance: *instance,
@@ -518,11 +552,13 @@ impl FakeValidators {
                 .signer(signer)
                 .sign(&msg)
                 .expect("fixture signing succeeds"),
+            load,
         }
     }
 
-    /// A TC from exactly `entries` (signer, carried `PrepareQC`), any number: entries sorted by
-    /// index, `high_pqc` = the `PrepareQC` of the maximal `hq` (lowest index among equals).
+    /// A TC from exactly `entries` (signer, carried `PrepareQC`), any number, every entry with
+    /// [`FakeValidators::full_load`]: entries sorted by index, `high_pqc` = the `PrepareQC` of
+    /// the maximal `hq` (lowest index among equals).
     pub fn tc(
         &self,
         instance: &Hash32,
@@ -530,9 +566,26 @@ impl FakeValidators {
         view: u64,
         entries: &[(ValidatorIndex, Option<Qc>)],
     ) -> TimeoutCert {
+        let entries: Vec<(ValidatorIndex, Option<Qc>, Bitmap)> = entries
+            .iter()
+            .map(|(signer, qc)| (*signer, qc.clone(), self.full_load()))
+            .collect();
+        self.tc_with_loads(instance, height, view, &entries)
+    }
+
+    /// [`FakeValidators::tc`] with an explicit load attestation per entry.
+    pub fn tc_with_loads(
+        &self,
+        instance: &Hash32,
+        height: u64,
+        view: u64,
+        entries: &[(ValidatorIndex, Option<Qc>, Bitmap)],
+    ) -> TimeoutCert {
         let mut timeouts: Vec<TimeoutVote> = entries
             .iter()
-            .map(|(signer, qc)| self.timeout(*signer, instance, height, view, qc.clone()))
+            .map(|(signer, qc, load)| {
+                self.timeout_with_load(*signer, instance, height, view, qc.clone(), load.clone())
+            })
             .collect();
         timeouts.sort_by_key(|t| t.signer);
         let high_pqc = timeouts
@@ -551,6 +604,7 @@ impl FakeValidators {
                 .map(|t| TcEntry {
                     signer: t.signer,
                     hq: t.hq(),
+                    load: t.load.clone(),
                 })
                 .collect(),
             agg_sig: self
@@ -1067,6 +1121,7 @@ mod tests {
             entries: vec![TcEntry {
                 signer: 9,
                 hq: None,
+                load: Bitmap::new(4),
             }],
             ..forged_tc
         };

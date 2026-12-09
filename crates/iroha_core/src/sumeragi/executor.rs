@@ -385,6 +385,7 @@ enum Request {
         mpsc::SyncSender<Result<(), PublicationError>>,
     ),
     ExecutedResult(Hash32, mpsc::SyncSender<Result<CertifiedResultV1, String>>),
+    PendingWork(mpsc::SyncSender<Option<bool>>),
     Build(
         u64,
         u64,
@@ -778,6 +779,10 @@ impl Executor for StateExecutor {
                     "executor thread stopped".into(),
                 ))
             })
+    }
+
+    fn pending_work(&mut self) -> Option<bool> {
+        self.call(Request::PendingWork).flatten()
     }
 
     fn build(
@@ -1490,6 +1495,9 @@ impl<'s> Worker<'s> {
             }
             Request::Build(height, view, max_bytes, exec_budget_ms, reply) => {
                 let _ = reply.send(self.build(height, view, max_bytes, exec_budget_ms));
+            }
+            Request::PendingWork(reply) => {
+                let _ = reply.send(self.queue.as_ref().map(|queue| queue.active_len() > 0));
             }
             Request::RecoverProposalAdmission(body, reply) => {
                 let _ = reply.send(self.recover_proposal_admission(&body));

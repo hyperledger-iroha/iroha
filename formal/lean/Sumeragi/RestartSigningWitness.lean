@@ -80,7 +80,7 @@ def rec : CompiledRestore.Record RecordImage :=
 
 def core : CompiledRestore.CoreView RecordImage :=
   ⟨(), 1, 0, 3, ⟨2, fun _ => true⟩, 2, 0, 0, fun _ => some ⟨2, fun _ => true⟩,
-   fun _ _ => true, fun _ _ => true, fun _ => true, fun _ => true⟩
+   fun _ _ => true, fun _ _ => true, fun _ => true, fun _ => true, 4, fun _ _ => true⟩
 
 def decode : Nat → Except CompiledRestore.RecordError (CompiledRestore.Record RecordImage)
   | 0 => .ok rec

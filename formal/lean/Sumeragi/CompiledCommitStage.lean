@@ -162,10 +162,10 @@ theorem done_effect {res : Qc → Nat} {o : Oracle} {s : Sched} {now : UInt64} {
     exact ⟨.durable, ⟨rfl, rfl, [], (List.append_nil _).symm⟩, hrun, (normal_eq hd).symm,
       rfl, rfl, rfl, rfl⟩
   · rename_i _ _ _ hrun _ _ _ hd _ hc
-    exact ⟨.none, ⟨hc.symm, rfl, [], (List.append_nil _).symm⟩, rfl, rfl, Or.inl rfl⟩
+    exact ⟨.none, ⟨hc.symm, rfl, _, rfl⟩, rfl, rfl, Or.inl rfl⟩
   · rename_i _ _ _ hrun _ _ cfg hd _ c _ hc
     refine ⟨.published c cfg, ⟨hrun, (normal_eq hd).symm, by simp [base, hc], by simp [base, hc],
-      rfl, ⟨o.quiet 207 ++ o.quiet 223, ?_⟩, rfl⟩, rfl, rfl, rfl, rfl⟩
+      rfl, ⟨o.quiet 182, o.quiet 209 ++ o.quiet 225, ?_⟩, rfl⟩, rfl, rfl, rfl, rfl⟩
     simp only [base, appliedOf, List.append_assoc, List.cons_append, List.nil_append, List.map_append]
   · rename_i _ _ _ hrun _ _ _ hd
     exact ⟨.retried, ⟨rfl, rfl, [], (List.append_nil _).symm⟩, hrun, Or.inl (normal_eq hd).symm,

@@ -89,7 +89,7 @@ theorem Covers.trans {g g' g'' : Groups} (a : Covers g g') (b : Covers g' g'') :
   obtain ⟨pks', m'', sub'⟩ := b (x.1, pks) m'
   exact ⟨pks', m'', fun y hy => sub' y (sub y hy)⟩
 
-theorem groupPush_covers (g : Groups) (k : Option UInt64) (pk : Nat) : Covers g (groupPush g k pk) := by
+theorem groupPush_covers (g : Groups) (k : Key) (pk : Nat) : Covers g (groupPush g k pk) := by
   induction g with
   | nil => intro x m; simp at m
   | cons hd rest ih =>
@@ -102,7 +102,7 @@ theorem groupPush_covers (g : Groups) (k : Option UInt64) (pk : Nat) : Covers g 
       · exact ⟨pks ++ [pk], List.mem_cons_self .., fun y hy => List.mem_append_left _ hy⟩
       · exact ⟨x.2, List.mem_cons_of_mem _ inner, fun _ y => y⟩
     · rw [if_neg same]
-      by_cases lt : hqLt k k' = true
+      by_cases lt : keyLt k k' = true
       · rw [if_pos lt]
         exact ⟨x.2, List.mem_cons_of_mem _ m, fun _ y => y⟩
       · rw [if_neg lt]
@@ -111,7 +111,7 @@ theorem groupPush_covers (g : Groups) (k : Option UInt64) (pk : Nat) : Covers g 
         · obtain ⟨pks', m', sub⟩ := ih x inner
           exact ⟨pks', List.mem_cons_of_mem _ m', sub⟩
 
-theorem groupPush_adds (g : Groups) (k : Option UInt64) (pk : Nat) :
+theorem groupPush_adds (g : Groups) (k : Key) (pk : Nat) :
     ∃ pks, (k, pks) ∈ groupPush g k pk ∧ pk ∈ pks := by
   induction g with
   | nil => exact ⟨[pk], by simp [groupPush], by simp⟩
@@ -123,7 +123,7 @@ theorem groupPush_adds (g : Groups) (k : Option UInt64) (pk : Nat) :
       subst same
       exact ⟨pks ++ [pk], List.mem_cons_self .., by simp⟩
     · rw [if_neg same]
-      by_cases lt : hqLt k k' = true
+      by_cases lt : keyLt k k' = true
       · rw [if_pos lt]
         exact ⟨[pk], List.mem_cons_self .., by simp⟩
       · rw [if_neg lt]
@@ -134,7 +134,7 @@ theorem groupPush_adds (g : Groups) (k : Option UInt64) (pk : Nat) :
 
 /-- **The entry loop.** A successful scan from `previous` and groups `g` has signer indices
 above `previous` and strictly increasing, each in range, each `hq ≤ view`, each entry's key in
-the output group of its `hq`, and keeps every input group. -/
+the output group of its signed `(hq, load)`, and keeps every input group. -/
 theorem scan_ok {members : List Nat} {view : UInt64} :
     ∀ {entries : List TcEntry} {prev : Option Nat} {g g' : Groups},
       scan members view prev g entries = .ok g' →
@@ -142,7 +142,7 @@ theorem scan_ok {members : List Nat} {view : UInt64} :
       entries.Pairwise (fun a b => a.signer < b.signer) ∧
       (∀ e ∈ entries, ∃ k, members[e.signer]? = some k) ∧
       (∀ e ∈ entries, ∀ x, e.hq = some x → x ≤ view) ∧
-      (∀ e ∈ entries, ∀ k, members[e.signer]? = some k → ∃ pks, (e.hq, pks) ∈ g' ∧ k ∈ pks) ∧
+      (∀ e ∈ entries, ∀ k, members[e.signer]? = some k → ∃ pks, ((e.hq, e.load), pks) ∈ g' ∧ k ∈ pks) ∧
       Covers g g' := by
   intro entries
   induction entries with
@@ -166,6 +166,10 @@ theorem scan_ok {members : List Nat} {view : UInt64} :
       · rw [if_pos above] at ok
         cases ok
       rw [if_neg above] at ok
+      by_cases wide : (!CompiledSignerKeys.widthOK members.length e.load) = true
+      · rw [if_pos wide] at ok
+        cases ok
+      rw [if_neg wide] at ok
       obtain ⟨gt, pw, keys, hqs, groups, covers⟩ := ih ok
       have prevLt : ∀ p, prev = some p → p < e.signer := by
         intro p hp
@@ -199,11 +203,43 @@ theorem scan_ok {members : List Nat} {view : UInt64} :
         rcases List.mem_cons.mp m with rfl | inner
         · rw [look] at hk
           cases hk
-          obtain ⟨pks, mem, has⟩ := groupPush_adds g e'.hq pk
+          obtain ⟨pks, mem, has⟩ := groupPush_adds g (e'.hq, e'.load) pk
           obtain ⟨pks', mem', sub⟩ := covers _ mem
           exact ⟨pks', mem', sub _ has⟩
         · exact groups e' inner k hk
-      · exact (groupPush_covers g e.hq pk).trans covers
+      · exact (groupPush_covers g (e.hq, e.load) pk).trans covers
+
+/-- **Malformed loads are rejected (§6.7).** Every entry of a successful scan carries a
+well-formed `Bitmap(n)`: exactly `⌈n/8⌉` bytes and no padding bit set. -/
+theorem scan_width {members : List Nat} {view : UInt64} :
+    ∀ {entries : List TcEntry} {prev : Option Nat} {g g' : Groups},
+      scan members view prev g entries = .ok g' →
+      ∀ e ∈ entries, CompiledSignerKeys.widthOK members.length e.load = true := by
+  intro entries
+  induction entries with
+  | nil => intro _ _ _ _ e m; cases m
+  | cons e rest ih =>
+    intro prev g g' ok e' m
+    unfold scan at ok
+    by_cases order : prev.any (fun p => decide (e.signer ≤ p)) = true
+    · rw [if_pos order] at ok
+      cases ok
+    rw [if_neg order] at ok
+    cases look : members[e.signer]? with
+    | none => simp [look] at ok
+    | some pk =>
+      simp only [look] at ok
+      by_cases above : e.hq.any (fun hq => decide (hq > view)) = true
+      · rw [if_pos above] at ok
+        cases ok
+      rw [if_neg above] at ok
+      by_cases wide : (!CompiledSignerKeys.widthOK members.length e.load) = true
+      · rw [if_pos wide] at ok
+        cases ok
+      rw [if_neg wide] at ok
+      rcases List.mem_cons.mp m with rfl | inner
+      · simpa using wide
+      · exact ih ok e' inner
 
 /-! ## `max_hq` -/
 
@@ -588,18 +624,18 @@ theorem highOk (den : Denotes C.members raw t) (ok : verifyTcInner v agg multi t
     cases hq
     exact ⟨qc, hp, rfl, height, checked rfl⟩
 
-/-- Each signer key of an accepted TC is in the group of its entry's `hq` that
+/-- Each signer key of an accepted TC is in the group of its entry's signed `(hq, load)` that
 `verify_aggregate_multi` received, with that group's timeout preimage. -/
 theorem signer_group (members : v.members = C.members) (den : Denotes C.members raw t) {g : Groups}
     (sc : scan v.members raw.view none [] raw.entries = .ok g) {p : Nat} (sig : t.signers p = true) :
     ∃ e ∈ raw.entries, t.reported p = e.hq.map UInt64.toNat ∧ ∃ pks, p ∈ pks ∧
-      (pks, tmo ⟨raw.instanceId, raw.epoch, raw.epochContext, raw.height, raw.view, e.hq⟩) ∈
+      (pks, tmo ⟨raw.instanceId, raw.epoch, raw.epochContext, raw.height, raw.view, e.hq, e.load⟩) ∈
         tmoGroups tmo raw g := by
   obtain ⟨e, me, hk, rep⟩ := signer_entry den sig
   obtain ⟨_, _, _, _, groups, _⟩ := scan_ok sc
   rw [members] at groups
   obtain ⟨pks, mem, has⟩ := groups e me p hk
-  exact ⟨e, me, rep, pks, has, List.mem_map.mpr ⟨(e.hq, pks), mem, rfl⟩⟩
+  exact ⟨e, me, rep, pks, has, List.mem_map.mpr ⟨((e.hq, e.load), pks), mem, rfl⟩⟩
 
 end Fields
 

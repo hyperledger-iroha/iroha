@@ -21,6 +21,9 @@ structure Rec where
   prepare : Option PrepareReservation.Vote
   signature : Option Nat
   timeout : Option (View × Option CommitSelection.Candidate)
+  /-- The recorded timeout's `load` (signed load attestation bytes), read when `timeout` is
+  `Some`. -/
+  timeoutLoad : List UInt8
   lock : Option CommitSelection.Candidate
   highTc : Option UInt64
 
@@ -64,10 +67,11 @@ def voteValue (v : PrepareReservation.Vote) : Value := ⟨v.value.blockHash, v.v
 def buildArgs (t : View × Option CommitSelection.Candidate) : View × Option CommitSelection.Candidate :=
   (t.1, t.2)
 
-/-- `record.timeout.clone().and_then(|t| self.build_timeout(me, t.view, t.high_pqc))`, with
-`build` the normal return of `build_timeout` for its two value arguments. -/
-def builtTimeout {α : Type} (r : Rec) (build : View → Option CommitSelection.Candidate → Option α) : Option α :=
-  r.timeout.bind fun t => build (buildArgs t).1 (buildArgs t).2
+/-- `record.timeout.clone().and_then(|t| self.build_timeout(me, t.view, t.high_pqc, t.load))`,
+with `build` the normal return of `build_timeout` for its three value arguments. -/
+def builtTimeout {α : Type} (r : Rec)
+    (build : View → Option CommitSelection.Candidate → List UInt8 → Option α) : Option α :=
+  r.timeout.bind fun t => build (buildArgs t).1 (buildArgs t).2 r.timeoutLoad
 
 /-- The `Core` methods `restore_round` calls after the `safety` store (directly or in a
 closure) other than `same_height` and the re-sign `record_vote`: these reach no writer of

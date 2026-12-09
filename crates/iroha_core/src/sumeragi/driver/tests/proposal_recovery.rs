@@ -293,9 +293,12 @@ fn proposal_recovery_waits_for_applied_parent_and_cannot_enter_commit_overlay() 
     assert!(matches!(scheduler.next(0), Some(ExecOp::Commit(_))));
     scheduler.done(
         0,
-        ExecDone::Committed(Ok(Box::new(AppliedConfig::Continuation {
-            after_next: ConfigSlot::Ready(parent.source().config().clone()),
-        }))),
+        ExecDone::Committed(
+            Ok(Box::new(AppliedConfig::Continuation {
+                after_next: ConfigSlot::Ready(parent.source().config().clone()),
+            })),
+            None,
+        ),
     );
     assert_eq!(scheduler.applied(), 1);
     recover(&mut scheduler, 0, 9, &child);
@@ -330,9 +333,12 @@ fn proposal_recovery_applied_body_retires_obsolete_refusal_without_minting_admis
     assert!(matches!(scheduler.next(0), Some(ExecOp::Commit(_))));
     scheduler.done(
         0,
-        ExecDone::Committed(Ok(Box::new(AppliedConfig::Continuation {
-            after_next: ConfigSlot::Ready(body.source().config().clone()),
-        }))),
+        ExecDone::Committed(
+            Ok(Box::new(AppliedConfig::Continuation {
+                after_next: ConfigSlot::Ready(body.source().config().clone()),
+            })),
+            None,
+        ),
     );
     assert_eq!(scheduler.applied(), 1);
     assert_eq!(scheduler.queued_ops(), 0);

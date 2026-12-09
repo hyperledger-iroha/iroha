@@ -509,6 +509,7 @@ fn admitted_maximum_frames_fit_frame_overhead_and_the_block_sync_frame() {
                     .map(|position| TcEntry {
                         signer: index(position),
                         hq: Some(u64::MAX - 2),
+                        load: Bitmap::from_indices(count, (0..count).map(index)).unwrap(),
                     })
                     .collect(),
                 agg_sig: AggregateSignature([10; SIGNATURE_LEN]),
@@ -532,7 +533,7 @@ fn admitted_maximum_frames_fit_frame_overhead_and_the_block_sync_frame() {
     });
     // Measured canonical lengths; a change to any carrier must update them deliberately.
     for (label, message, measured) in [
-        ("proposal", &proposal, 136_803),
+        ("proposal", &proposal, 137_237),
         ("one-entry sync response", &one_entry, 135_674),
     ] {
         let bytes = message.encode().unwrap();
@@ -654,9 +655,9 @@ fn generic_maximum_control_frames_fit_the_control_topic() {
     let measured = [
         ("vote", 318),
         ("qc", 453),
-        ("timeout", 659),
-        ("timeout certificate", 18_075),
-        ("status", 19_303),
+        ("timeout", 799),
+        ("timeout certificate", 162_459),
+        ("status", 163_687),
         ("sync request", 96),
         ("payload request", 122),
         ("application control", 2_261),
@@ -676,6 +677,15 @@ fn generic_maximum_control_frames_fit_the_control_topic() {
         messages.len(),
         measured.len(),
         "one measured length per message"
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .zip(measured)
+            .map(|(message, (label, _))| (label, message.encode().unwrap().len()))
+            .collect::<Vec<_>>(),
+        measured,
+        "every measured length at once"
     );
     let mut longest = 0;
     for (message, (label, length)) in messages.iter().zip(measured) {
@@ -739,7 +749,7 @@ fn generic_maximum_control_frames_fit_the_control_topic() {
         unreachable!("timeout certificate slot")
     };
     let mut entries = TimeoutCert::clone(tc);
-    entries.entries.push(entries.entries[0]);
+    entries.entries.push(entries.entries[0].clone());
     assert!(entries.entries.len() > MAX_COMMITTEE_SIZE);
     let longer = WireMessage::Tc(Box::new(entries)).encode().unwrap();
     assert!(WireMessage::decode(&longer, longer.len()).is_err());

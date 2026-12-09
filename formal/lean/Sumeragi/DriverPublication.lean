@@ -28,7 +28,7 @@ theorem pollTimeout {c : Config α ε σ} (codec : Codec) (log : List Invocation
     let a := c.broadcast r
     let to := timeoutTargets a coreKeys committee otherTargets
     ∃ sig w bytes next,
-      c.sign c.slot ⟨c.domain,r.view,r.carried.map c.qcView⟩ = some sig ∧
+      c.sign c.slot ⟨c.domain,r.view,r.carried.map c.qcView,r.load⟩ = some sig ∧
       c.readPacket a.id = some ⟨c.domain,r,c.index,sig⟩ ∧
       (polls (old ++ (complete codec.encode d finishing now).2.flatMap (operations own to other)) service)[
         (old ++ pre.flatMap (operations own to other)).length]? =

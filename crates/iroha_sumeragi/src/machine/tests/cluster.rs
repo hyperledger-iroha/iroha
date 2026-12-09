@@ -21,6 +21,8 @@ use crate::{
 };
 
 pub(super) type Filter = Box<dyn Fn(usize, usize, &WireMessage) -> bool>;
+/// Rewrite a message sent by node `from` before it leaves (a Byzantine sender).
+pub(super) type Rewrite = Box<dyn Fn(usize, &mut WireMessage)>;
 /// Event hook: `true` = the event is held (in `Cluster::held`) instead of delivered.
 pub(super) type Hook = Box<dyn Fn(Millis, usize, &Event) -> bool>;
 /// Observe the Core's ordered output under this fixture's instant-durability driver.
@@ -48,6 +50,8 @@ pub(super) struct Cluster {
     pub exec_delay: Millis,
     /// `true` = drop the message from `from` to `to`.
     pub filter: Filter,
+    /// Applied to every message a node sends, before the filter.
+    pub rewrite: Rewrite,
     /// Called for every event about to be delivered (after the filter).
     pub hook: Hook,
     pub observe: Option<ActionObserver>,
@@ -106,6 +110,7 @@ impl Cluster {
             latency: 10,
             exec_delay: 20,
             filter: Box::new(|_, _, _| false),
+            rewrite: Box::new(|_, _| {}),
             hook: Box::new(|_, _, _| false),
             observe: None,
             held: Vec::new(),
@@ -191,6 +196,25 @@ impl Cluster {
         .expect("valid configuration");
         self.nodes[i].core = Some(core);
         self.apply(i, actions);
+        // The driver reports its queue state to every (re)started core (§2.1).
+        self.inject(
+            self.now,
+            i,
+            Event::Work {
+                pending: !self.idle,
+            },
+        );
+    }
+
+    /// Switch the fake builder between `EMPTY` (`idle`) and work, and report the queue
+    /// transition (`Event::Work`) to every running node `delay` ms from now.
+    pub fn set_idle(&mut self, idle: bool, delay: Millis) {
+        self.idle = idle;
+        for i in 0..self.nodes.len() {
+            if self.nodes[i].core.is_some() {
+                self.inject(self.now + delay, i, Event::Work { pending: !idle });
+            }
+        }
     }
 
     /// Crash node `i`: its volatile state and queued events are lost.
@@ -220,7 +244,9 @@ impl Cluster {
         let Some(j) = self.index_of(to) else {
             return;
         };
-        if j == from || (self.filter)(from, j, msg) {
+        let mut msg = msg.clone();
+        (self.rewrite)(from, &mut msg);
+        if j == from || (self.filter)(from, j, &msg) {
             return;
         }
         let bytes = msg.encode().unwrap();
@@ -963,7 +989,7 @@ fn det_l21_idle_work_wakes_without_heartbeat() {
             c.committed.is_empty(),
             "idle view changes never create blocks"
         );
-        c.idle = false;
+        c.set_idle(false, 1);
         for i in &live {
             let req = match c.core(*i).build {
                 super::super::Build::IdleWait { req, .. }

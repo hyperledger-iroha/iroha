@@ -890,6 +890,7 @@ theorem restoredParentVerified {σ : Type} {core : CompiledRestore.CoreView σ} 
   obtain ⟨-, tip⟩ := ite_true_false tip
   obtain ⟨-, tip⟩ := ite_true_false tip
   obtain ⟨-, tip⟩ := RestartSigning.ite_false_true tip
+  obtain ⟨-, tip⟩ := RestartSigning.ite_false_true tip
   obtain ⟨parent, -⟩ := RestartSigning.ite_false_true tip
   rw [held] at parent
   obtain ⟨-, parent⟩ := RestartSigning.ite_false_true parent

@@ -623,11 +623,12 @@ fn f31_amx_two_phase_commit() {
 
 /// Stalled AMX work may be refused as stale; the original refusal is not an injected fault.
 /// Seed 1475 is the retained 10,000-seed O-FAULT failure. The time-floor and manifest
-/// recovery rules moved its timeline, so seed 1562 pins a run that still reaches an
-/// uncertified CT5 refusal on an honest machine.
+/// recovery rules moved its timeline, and so did the queue reports of load attestation
+/// (§2.1), so seed 59 pins a run that still reaches an uncertified CT5 refusal on an honest
+/// machine (seeds 59, 425 and 2273 of 0 … 4000 do).
 #[test]
 fn f31_stale_due_work_refusal_recovers_and_settles() {
-    for (seed, refuses) in [(1_475, false), (1_562, true)] {
+    for (seed, refuses) in [(1_475, false), (59, true)] {
         let mut world = World::new(scenarios::f31(seed));
         world.run().unwrap_or_else(|report| panic!("{report}"));
         let refused = world
@@ -1054,8 +1055,14 @@ fn o_cert_requires_exactly_q_signers() {
                 "kind={kind:?}, count={count}"
             );
         }
-        let preimage =
-            preimage::tmo_preimage(&instance.id, &instance.config(1).epoch.id, 1, 0, None);
+        let preimage = preimage::tmo_preimage(
+            &instance.id,
+            &instance.config(1).epoch.id,
+            1,
+            0,
+            None,
+            &crate::types::Bitmap::new(committee.n()),
+        );
         let signatures: Vec<_> = indices
             .iter()
             .map(|index| {
@@ -1078,6 +1085,7 @@ fn o_cert_requires_exactly_q_signers() {
                 .map(|signer| TcEntry {
                     signer: *signer,
                     hq: None,
+                    load: crate::types::Bitmap::new(committee.n()),
                 })
                 .collect(),
             agg_sig: crypto
@@ -1093,4 +1101,56 @@ fn o_cert_requires_exactly_q_signers() {
 #[test]
 fn exact_quorum_under_genuine_superset_attack() {
     sweep("exact-quorum", scenarios::exact_quorum_adversary, |_| {});
+}
+
+/// Gossip assumption (G) of §2.1, tested and not proved: with work gossiped to every member,
+/// no committed header names an honest member that never crashed, however long the idle views
+/// and whatever `f` faulty signers attest; a member that crashed is named when it failed a view
+/// while others held work.
+#[test]
+fn gossiped_idle_work_never_names_a_running_honest_leader() {
+    let mut totals = (0usize, 0usize, 0usize);
+    sweep_observations(
+        "idle-gossip",
+        scenarios::idle_gossip,
+        |world| {
+            let (mut running, mut crashed, mut views) = (Vec::new(), 0usize, 0usize);
+            for chain in &world.oracle.refs {
+                for block in chain.values() {
+                    views += usize::from(block.view > 0);
+                    for key in &block.header.skipped_leaders {
+                        let Some(&m) = world.key_owner.get(key) else {
+                            continue;
+                        };
+                        let machine = &world.machines[m];
+                        if machine.byz {
+                            continue;
+                        }
+                        if machine.crashes == 0 {
+                            running.push((block.header.height, m));
+                        } else {
+                            crashed += 1;
+                        }
+                    }
+                }
+            }
+            assert!(
+                running.is_empty(),
+                "seed {}: running honest members named (height, machine): {running:?}",
+                world.seed
+            );
+            (crashed, views)
+        },
+        |(crashed, views)| {
+            totals.0 += crashed;
+            totals.1 += views;
+            totals.2 += 1;
+        },
+    );
+    eprintln!(
+        "idle-gossip: {} worlds, {} heights above view 0, {} names of crashed members",
+        totals.2, totals.1, totals.0
+    );
+    assert!(totals.1 > 0, "idle views occurred");
+    assert!(totals.0 > 0, "a crash under load was named");
 }

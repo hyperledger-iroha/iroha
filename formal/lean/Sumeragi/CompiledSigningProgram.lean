@@ -307,6 +307,13 @@ def timeoutCarry (s : TimeoutInput) (w : SigningRefinement.View) : Option Commit
 def timeoutEvent (w : SigningRefinement.View) (carried : Option CommitSelection.Candidate) : Event :=
   .timeout w.val (carried.map fun q => q.view.val)
 
+/-- The signed load attestation (§6.7). `map_or_else` yields the reserved record's `load` or
+`current_load()`. That one value is cloned into the stored `RecordedTimeout.load` before
+`persist` and moved into `build_timeout`, so the stored load and the signed load are the same. -/
+def timeoutLoad (reservedLoad current : List UInt8) (s : TimeoutInput) (w : SigningRefinement.View) :
+    List UInt8 :=
+  if (timeoutReserved s w).isSome then reservedLoad else current
+
 def timeoutRun (s : TimeoutInput) (w : SigningRefinement.View) : List CTEffect :=
   let cell := timeoutCellAt s w
   let carried := timeoutCarry s w
@@ -329,6 +336,8 @@ structure TimeoutPreimageArgs where
   height : UInt64
   view : SigningRefinement.View
   hq : Option SigningRefinement.View
+  /-- The signed load attestation's bytes (`Bitmap`). -/
+  load : List UInt8
   deriving DecidableEq
 
 inductive TimeoutBuildKind where | timeout
@@ -351,18 +360,19 @@ structure BuiltTimeoutVote (Q : Type) where
   highPqc : Option Q
   memberIndex : UInt32
   signature : Nat
+  load : List UInt8
 
 def buildTimeoutRequest {Q : Type} (qcView : Q → SigningRefinement.View)
     (beforeSign : TimeoutBuildContext) (slot : Nat) (w : SigningRefinement.View)
-    (carried : Option Q) : TimeoutSignerArgs :=
-  ⟨slot, .timeout, beforeSign.height, w, ⟨beforeSign.instanceId, beforeSign.epoch, beforeSign.height, w, (carried.map qcView)⟩⟩
+    (carried : Option Q) (load : List UInt8) : TimeoutSignerArgs :=
+  ⟨slot, .timeout, beforeSign.height, w, ⟨beforeSign.instanceId, beforeSign.epoch, beforeSign.height, w, (carried.map qcView), load⟩⟩
 
 def buildTimeoutNormal {Q : Type} (qcView : Q → SigningRefinement.View)
     (beforeSign afterSign : TimeoutBuildContext) (slot : Nat) (member : UInt32)
-    (w : SigningRefinement.View) (carried : Option Q) (sign : TimeoutSignerArgs → Option Nat) :
-    Option (BuiltTimeoutVote Q) :=
-  match sign (buildTimeoutRequest qcView beforeSign slot w carried) with
+    (w : SigningRefinement.View) (carried : Option Q) (load : List UInt8)
+    (sign : TimeoutSignerArgs → Option Nat) : Option (BuiltTimeoutVote Q) :=
+  match sign (buildTimeoutRequest qcView beforeSign slot w carried load) with
   | none => none
-  | some signature => some ⟨afterSign.instanceId, afterSign.epoch, afterSign.height, w, carried, member, signature⟩
+  | some signature => some ⟨afterSign.instanceId, afterSign.epoch, afterSign.height, w, carried, member, signature, load⟩
 
 end Sumeragi.CompiledSigningProgram

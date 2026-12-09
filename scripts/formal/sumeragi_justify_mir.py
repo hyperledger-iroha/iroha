@@ -215,35 +215,36 @@ bb4: _0 = Not(const false); goto -> bb5;
 bb5: return;""",
     'headerDefect': """bool) -> @Option<Defect>
 bb0: _9 = &Proposal.header; _13 = &((*_9).0: types::Hash32); _14 = &_2; _12 = <Hash32 as PartialEq>::ne(move _13, move _14) => bb1;
-bb1: _15 = Defect::HeaderInstance; _11 = (move _12, move _15); _18 = copy ((*_9).2: u64); _17 = Ne(move _18, copy _3); _19 = Defect::HeaderHeight; _16 = (move _17, move _19); _22 = &((*_9).1: types::EpochId); _87 = no_retag copy HeightConfig.epoch; _88 = copy (_87.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _89 = copy _88 as *const () (PtrToPtr); _90 = copy _89 as usize (Transmute); _91 = Sub(const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _92 = BitAnd(copy _90, copy _91); _93 = Eq(copy _92, const 0_usize); assert(copy _93, "misaligned", const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _90) success bb31;
+bb1: _15 = Defect::HeaderInstance; _11 = (move _12, move _15); _18 = copy ((*_9).2: u64); _17 = Ne(move _18, copy _3); _19 = Defect::HeaderHeight; _16 = (move _17, move _19); _22 = &((*_9).1: types::EpochId); _89 = no_retag copy HeightConfig.epoch; _90 = copy (_89.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute); _91 = copy _90 as *const () (PtrToPtr); _92 = copy _91 as usize (Transmute); _93 = Sub(const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); _94 = BitAnd(copy _92, copy _93); _95 = Eq(copy _94, const 0_usize); assert(copy _95, "misaligned", const <types::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _92) success bb32;
 bb2: _24 = Defect::EpochContext; _20 = (move _21, move _24); _27 = &((*_9).4: types::Hash32); _28 = &(_4.0: types::Hash32); _26 = <Hash32 as PartialEq>::ne(move _27, move _28) => bb3;
 bb3: _29 = Defect::ParentHash; _25 = (move _26, move _29); _32 = &((*_9).5: types::Hash32); _33 = &(_4.1: types::Hash32); _31 = <Hash32 as PartialEq>::ne(move _32, move _33) => bb4;
 bb4: _34 = Defect::ParentResult; _30 = (move _31, move _34); _37 = copy ((*_9).8: u32); _38 = copy (HeightConfig.params.4: u32); _36 = Gt(move _37, move _38); _39 = Defect::PayloadTooLarge; _35 = (move _36, move _39); _42 = copy ((*_9).8: u32); _41 = Eq(move _42, const 0_u32); _43 = Defect::EmptyPayload; _40 = (move _41, move _43); _10 = [move _11, move _16, move _20, move _25, move _30, move _35, move _40]; _46 = <[(bool, Defect); 7] as IntoIterator>::into_iter(copy _10) => bb5;
 bb5: _45 = &mut _46; _48 = &_8; _47 = {closure header_defect::{closure#0}} { enabled: move _48 }; _44 = <std::array::IntoIter<(bool, Defect), 7> as Iterator>::find::<{closure header_defect::{closure#0}}>(move _45, move _47) => bb6;
-bb6: _49 = discriminant(_44); switchInt(move _49) -> [1: bb7, 0: bb8, otherwise: bb33];
-bb7: _50 = copy (((_44 as Some).0: (bool, message::Defect)).1: message::Defect); _0 = @Option::<Defect>::Some(copy _50); drop(_46) => bb24;
+bb6: _49 = discriminant(_44); switchInt(move _49) -> [1: bb7, 0: bb8, otherwise: bb34];
+bb7: _50 = copy (((_44 as Some).0: (bool, message::Defect)).1: message::Defect); _0 = @Option::<Defect>::Some(copy _50); drop(_46) => bb25;
 bb8: drop(_46) => bb9;
 bb9: _51 = copy Proposal.view; _55 = &Proposal.justify; _54 = @Option::<TimeoutCert>::as_ref(move _55) => bb10;
 bb10: _53 = @Option::<&TimeoutCert>::and_then::<&Qc, {closure header_defect::{closure#1}}>(move _54, const ZeroSized: {closure header_defect::{closure#1}}) => bb11;
 bb11: _57 = &_51; _58 = &_8; _56 = {closure header_defect::{closure#2}} { w: move _57, enabled: move _58 }; _52 = @Option::<&Qc>::filter::<{closure header_defect::{closure#2}}>(move _53, move _56) => bb12;
-bb12: _59 = discriminant(_52); switchInt(move _59) -> [1: bb13, 0: bb15, otherwise: bb33];
+bb12: _59 = discriminant(_52); switchInt(move _59) -> [1: bb13, 0: bb15, otherwise: bb34];
 bb13: _60 = copy ((_52 as Some).0: &message::Qc); _62 = &_7; _63 = &Qc.block_hash; _61 = <Hash32 as PartialEq>::@tcRule(move _62, move _63) => bb14;
-bb14: _64 = Defect::TcRule; _0 = core::bool::<impl bool>::then_some::<Defect>(move _61, move _64) => bb34;
+bb14: _64 = Defect::TcRule; _0 = core::bool::<impl bool>::then_some::<Defect>(move _61, move _64) => bb35;
 bb15: _68 = copy ((*_9).3: u64); _67 = Ne(move _68, copy _51); _69 = Defect::OriginView; _66 = (move _67, move _69); _72 = copy ((*_9).9: u32); _73 = Topology::leader(copy _6, copy _51) => bb16;
-bb16: _71 = Ne(move _72, move _73); _74 = Defect::Proposer; _70 = (move _71, move _74); _77 = &((*_9).10: @Vec<types::PublicKey>); _80 = &HeightConfig.committee; _79 = Topology::skipped_leader_keys(copy _6, copy _80, copy _51) => bb17;
-bb17: _78 = &_79; _76 = <@Vec<PublicKey> as PartialEq>::ne(move _77, move _78) => bb18;
-bb18: _81 = Defect::SkippedLeaders; _75 = (move _76, move _81); _65 = [move _66, move _70, move _75]; drop(_79) => bb19;
-bb19: _84 = <[(bool, Defect); 3] as IntoIterator>::into_iter(copy _65) => bb20;
-bb20: _83 = &mut _84; _86 = &_8; _85 = {closure header_defect::{closure#3}} { enabled: move _86 }; _82 = <std::array::IntoIter<(bool, Defect), 3> as Iterator>::find::<{closure header_defect::{closure#3}}>(move _83, move _85) => bb21;
-bb21: _0 = @Option::<(bool, Defect)>::map::<Defect, {closure header_defect::{closure#4}}>(move _82, const ZeroSized: {closure header_defect::{closure#4}}) => bb22;
-bb22: drop(_84) => bb23;
-bb23: drop(_8) => bb25;
-bb24: drop(_8) => bb25;
-bb25: return;
-bb31: _94 = copy _88 as *const () (PtrToPtr); _95 = copy _94 as usize (Transmute); _96 = Eq(copy _95, const 0_usize); _97 = BitAnd(copy _96, const true); _98 = Not(copy _97); assert(copy _98, "null reference produced") success bb32;
-bb32: _23 = &((*_88).1: types::EpochId); _21 = <EpochId as PartialEq>::ne(move _22, move _23) => bb2;
-bb33: unreachable;
-bb34: goto -> bb24;""",
+bb16: _71 = Ne(move _72, move _73); _74 = Defect::Proposer; _70 = (move _71, move _74); _77 = &((*_9).10: @Vec<types::PublicKey>); _80 = &HeightConfig.committee; _82 = &Proposal.justify; _81 = @Option::<TimeoutCert>::as_ref(move _82) => bb17;
+bb17: _79 = Topology::skipped_leader_keys(copy _6, copy _80, copy _51, move _81) => bb18;
+bb18: _78 = &_79; _76 = <@Vec<PublicKey> as PartialEq>::ne(move _77, move _78) => bb19;
+bb19: _83 = Defect::SkippedLeaders; _75 = (move _76, move _83); _65 = [move _66, move _70, move _75]; drop(_79) => bb20;
+bb20: _86 = <[(bool, Defect); 3] as IntoIterator>::into_iter(copy _65) => bb21;
+bb21: _85 = &mut _86; _88 = &_8; _87 = {closure header_defect::{closure#3}} { enabled: move _88 }; _84 = <std::array::IntoIter<(bool, Defect), 3> as Iterator>::find::<{closure header_defect::{closure#3}}>(move _85, move _87) => bb22;
+bb22: _0 = @Option::<(bool, Defect)>::map::<Defect, {closure header_defect::{closure#4}}>(move _84, const ZeroSized: {closure header_defect::{closure#4}}) => bb23;
+bb23: drop(_86) => bb24;
+bb24: drop(_8) => bb26;
+bb25: drop(_8) => bb26;
+bb26: return;
+bb32: _96 = copy _90 as *const () (PtrToPtr); _97 = copy _96 as usize (Transmute); _98 = Eq(copy _97, const 0_usize); _99 = BitAnd(copy _98, const true); _100 = Not(copy _99); assert(copy _100, "null reference produced") success bb33;
+bb33: _23 = &((*_90).1: types::EpochId); _21 = <EpochId as PartialEq>::ne(move _22, move _23) => bb2;
+bb34: unreachable;
+bb35: goto -> bb25;""",
     'headerHigh': """@Option<&Qc>
 bb0: _3 = &TimeoutCert.high_pqc; _0 = @Option::<Qc>::as_ref(move _3) => bb1;
 bb1: return;""",

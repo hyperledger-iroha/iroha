@@ -453,7 +453,13 @@ MODELS = {
         "topology": ("fn from_parts(", "fn leader(&self, view:", "fn modulo("),
     },
     "Sumeragi.Demotion": {
-        "topology": ("pub fn skip_is_evidence(", "pub(crate) fn demoted_set_by<T>(", "pub fn demotion_window("),
+        "topology": ("pub fn skipped_leaders(", "pub(crate) fn demoted_set_by<T>(", "pub fn demotion_window("),
+        "message": ("pub fn load_count(", "pub(crate) fn header_defect("),
+    },
+    "Sumeragi.LoadAttestation": {
+        "message": ("pub fn load_count(",),
+        "machine/mod": ("fn sample_load(", "fn attest_load("),
+        "crypto": ("fn verify_tc_inner(",),
     },
     "Sumeragi.Synchronization": {
         "machine/votes": ("fn on_qc(",),

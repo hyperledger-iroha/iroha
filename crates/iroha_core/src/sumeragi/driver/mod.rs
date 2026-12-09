@@ -2012,10 +2012,13 @@ fn run_exec<E: Executor, K: BlockStore + ?Sized>(
                 executor.commit(&commit.block, &commit.qc).map(Box::new)
             }))
             .unwrap_or_else(|_| Err(PublicationError::RecoveryRequired(failed("commit"))));
-            if committed.is_ok() {
+            let work = if committed.is_ok() {
                 audit::block_applied(&commit.block, &commit.qc);
-            }
-            ExecDone::Committed(committed)
+                catch_unwind(AssertUnwindSafe(|| executor.pending_work())).unwrap_or(None)
+            } else {
+                None
+            };
+            ExecDone::Committed(committed, work)
         }
         ExecOp::RecoverProposalAdmission { body, .. } => ExecDone::ProposalAdmissionRecovered(
             catch_unwind(AssertUnwindSafe(|| {

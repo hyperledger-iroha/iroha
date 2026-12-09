@@ -232,6 +232,14 @@ pub fn anchor(
     entered.min(t_prop.unwrap_or(Millis::MAX))
 }
 
+/// The load attestation sample of a view (§2.1): at `now`, a node that has reached the view's
+/// `anchor` and has not sampled it yet sets bit `L(h, view)` exactly when it held includable
+/// work (`work`) or had accepted the view's proposal (`accepted`). `None`: the anchor is not
+/// reached yet, so nothing is sampled.
+pub fn load_sample(now: Millis, anchor: Millis, work: bool, accepted: bool) -> Option<bool> {
+    (now >= anchor).then_some(work || accepted)
+}
+
 /// EWMA with weight 1/8: `prev + (sample − prev) / 8`, rounded toward `prev`.
 pub fn ewma(prev: Millis, sample: Millis) -> Millis {
     if sample >= prev {

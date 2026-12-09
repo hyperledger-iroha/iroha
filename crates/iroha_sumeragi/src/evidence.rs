@@ -222,7 +222,7 @@ pub fn verify_evidence<Header: Borrow<BlockHeader>>(
                 || second.height != context.height
                 || first.view != second.view
                 || first.signer != second.signer
-                || first.hq() == second.hq()
+                || (first.hq() == second.hq() && first.load == second.load)
             {
                 return Err(EvidenceError::NotConflicting);
             }

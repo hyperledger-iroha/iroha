@@ -442,7 +442,8 @@ mod tests {
         let vote = |kind, height, view, bh: &Hash32| {
             preimage::vote_preimage(kind, &i, epoch, height, view, bh, &i)
         };
-        let tmo = |height, view, hq| preimage::tmo_preimage(&i, epoch, height, view, hq);
+        let load = crate::types::Bitmap::new(4);
+        let tmo = |height, view, hq| preimage::tmo_preimage(&i, epoch, height, view, hq, &load);
         let echo = |nonce, height| preimage::echo_preimage(&i, epoch, nonce, height);
         let x = SimSigner::new(key(1), Some(0), std::sync::Arc::clone(&log));
         let prep = |bh: u8| vote(VoteKind::Prepare, 5, 2, &Hash32([bh; 32]));

@@ -169,8 +169,9 @@ pub enum ExecDone {
         /// Exact local refusal when the historical authority read did not finish.
         deferred: Option<PublicationDeferral>,
     },
-    /// `Commit`: the original atomic epoch/configuration output, or a local failure.
-    Committed(Result<Box<AppliedConfig>, PublicationError>),
+    /// `Commit`: the original atomic epoch/configuration output, or a local failure, and
+    /// whether the queue still holds work after the apply (`None`: not reported).
+    Committed(Result<Box<AppliedConfig>, PublicationError>, Option<bool>),
     /// Application owner recovered from the original available body.
     ProposalAdmissionRecovered(Result<ProposalAdmission, PublicationError>),
     /// Independent exact control response; no empty fallback on local failure.
@@ -205,7 +206,7 @@ impl ExecDone {
         match self {
             Self::Executed(Err(PublicationError::RecoveryRefusal(original)))
             | Self::Prepared(Err(PublicationError::RecoveryRefusal(original)))
-            | Self::Committed(Err(PublicationError::RecoveryRefusal(original)))
+            | Self::Committed(Err(PublicationError::RecoveryRefusal(original)), _)
             | Self::ProposalAdmissionRecovered(Err(PublicationError::RecoveryRefusal(original)))
             | Self::ControlWitnessBuilt(Err(PublicationError::RecoveryRefusal(original)))
             | Self::ApplicationControlDriven(Err(PublicationError::RecoveryRefusal(original)))
@@ -571,6 +572,8 @@ pub struct ExecSched {
     pending_ready: Option<u64>,
     /// An includable transaction arrived while a build ran: its queue snapshot may predate it.
     arrived_during_build: bool,
+    /// The last `Event::Work` reported to the core.
+    work_reported: Option<bool>,
     events: Vec<Event>,
 }
 
@@ -627,6 +630,7 @@ impl ExecSched {
             backoff,
             pending_ready: None,
             arrived_during_build: false,
+            work_reported: None,
             events: Vec::new(),
         }
     }
@@ -1074,6 +1078,16 @@ impl ExecSched {
         self.rejects.push_back((height, view, block_hash));
     }
 
+    /// Report the queue's work state to the core when it changes (`Event::Work`, §2.1 load
+    /// attestation): an arrival or a nonempty build reports work, an `EMPTY` build or an apply
+    /// that left the queue empty reports none.
+    fn report_work(&mut self, pending: bool) {
+        if self.work_reported != Some(pending) {
+            self.work_reported = Some(pending);
+            self.events.push(Event::Work { pending });
+        }
+    }
+
     /// An includable transaction arrived: `PayloadReady{req}` if the latest build was `EMPTY`
     /// (at most once per request). During a build the arrival is remembered: an `EMPTY` answer
     /// may have read the queue before it, and is followed by `PayloadReady` at once (E55).
@@ -1081,6 +1095,7 @@ impl ExecSched {
         if self.halted.is_some() {
             return;
         }
+        self.report_work(true);
         if let Some(req) = self.pending_ready.take() {
             self.events.push(Event::PayloadReady { req });
         } else if self.build.is_some() || matches!(self.running, Some(Running::Build(_))) {
@@ -1564,8 +1579,11 @@ impl ExecSched {
                     self.retry(now, "append", "block store write failed");
                 }
             }
-            (Running::Commit, ExecDone::Committed(result)) => match result {
+            (Running::Commit, ExecDone::Committed(result, work)) => match result {
                 Ok(config) => {
+                    if let Some(pending) = work {
+                        self.report_work(pending);
+                    }
                     self.clear_commit_wait();
                     self.preparation_refusal = None;
                     let commit = self.commits.pop_front()?;
@@ -1795,6 +1813,7 @@ impl ExecSched {
                             self.payload_retry.reset();
                             let empty = payload.is_none();
                             let arrived = std::mem::take(&mut self.arrived_during_build);
+                            self.report_work(!empty || arrived);
                             self.pending_ready = (empty && !arrived).then_some(build.req);
                             self.events.push(Event::PayloadBuilt {
                                 req: build.req,

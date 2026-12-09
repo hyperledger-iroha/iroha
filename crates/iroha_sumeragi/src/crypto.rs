@@ -299,8 +299,9 @@ impl<'a> Verifier<'a> {
             tc.entries.len() > self.committee.q() && !cfg!(sumeragi_mutation = "MS40"),
             CertError::TooManySigners,
         )?;
-        // Group signers by signed `hq` (BTreeMap: deterministic group order).
-        let mut groups: BTreeMap<Option<u64>, Vec<&PublicKey>> = BTreeMap::new();
+        // Group signers by signed `(hq, load)` (BTreeMap: deterministic group order). At most
+        // `q` groups: every signer may sign its own load (§3.4).
+        let mut groups: BTreeMap<(Option<u64>, &[u8]), Vec<&PublicKey>> = BTreeMap::new();
         let mut previous: Option<ValidatorIndex> = None;
         for entry in &tc.entries {
             reject_if(
@@ -316,7 +317,17 @@ impl<'a> Verifier<'a> {
                 entry.hq.is_some_and(|hq| hq > tc.view),
                 CertError::HqAboveView,
             )?;
-            groups.entry(entry.hq).or_default().push(pk);
+            // MLA3: a load attestation with bits `≥ n` or the wrong length is accepted.
+            reject_if(
+                !entry.load.is_well_formed(self.committee.n()) && !cfg!(sumeragi_mutation = "MLA3"),
+                CertError::MalformedBitmap,
+            )?;
+            // MLA4: entries are grouped by `hq` alone (every group signs its first load).
+            #[cfg(not(sumeragi_mutation = "MLA4"))]
+            let key = (entry.hq, entry.load.as_bytes());
+            #[cfg(sumeragi_mutation = "MLA4")]
+            let key = (entry.hq, &[][..]);
+            groups.entry(key).or_default().push(pk);
         }
         // SR12: the attached PrepareQC must be the one of the maximal *signed* hq.
         match (tc.max_hq(), &tc.high_pqc) {
@@ -337,12 +348,27 @@ impl<'a> Verifier<'a> {
             }
             _ => return Err(CertError::HighQcPresence),
         }
+        #[cfg(sumeragi_mutation = "MLA4")]
+        let first_load = |hq: Option<u64>| {
+            tc.entries
+                .iter()
+                .find(|entry| entry.hq == hq)
+                .map(|entry| entry.load.clone())
+                .unwrap_or_default()
+        };
         let groups: Vec<(Vec<&PublicKey>, Vec<u8>)> = groups
             .into_iter()
-            .map(|(hq, pks)| {
+            .map(|((hq, load), pks)| {
+                #[cfg(not(sumeragi_mutation = "MLA4"))]
+                let load = Bitmap::from_bytes(load.to_vec());
+                #[cfg(sumeragi_mutation = "MLA4")]
+                let load = {
+                    let _ = load;
+                    first_load(hq)
+                };
                 (
                     pks,
-                    preimage::tmo_preimage(&tc.instance, &tc.epoch, tc.height, tc.view, hq),
+                    preimage::tmo_preimage(&tc.instance, &tc.epoch, tc.height, tc.view, hq, &load),
                 )
             })
             .collect();
@@ -370,6 +396,10 @@ impl<'a> Verifier<'a> {
     /// The first failed check.
     pub fn verify_timeout_signature(&self, timeout: &TimeoutVote) -> Result<(), CertError> {
         let pk = self.key(&timeout.instance, &timeout.epoch, timeout.signer)?;
+        reject_if(
+            !timeout.load.is_well_formed(self.committee.n()) && !cfg!(sumeragi_mutation = "MLA3"),
+            CertError::MalformedBitmap,
+        )?;
         if let Some(qc) = &timeout.high_pqc {
             reject_if(
                 qc.kind != VoteKind::Prepare
@@ -541,6 +571,7 @@ pub fn form_tc(
             .map(|t| TcEntry {
                 signer: t.signer,
                 hq: t.hq(),
+                load: t.load.clone(),
             })
             .collect(),
         agg_sig: aggregate_certificate(crypto, &sigs)?,
@@ -871,8 +902,14 @@ mod tests {
                         .iter()
                         .map(|(signer, _)| v.committee.get(*signer).unwrap())
                         .collect();
-                    let message =
-                        preimage::tmo_preimage(&I, &crate::testing::TEST_EPOCH.id, 5, 1, None);
+                    let message = preimage::tmo_preimage(
+                        &I,
+                        &crate::testing::TEST_EPOCH.id,
+                        5,
+                        1,
+                        None,
+                        &v.full_load(),
+                    );
                     assert!(
                         v.crypto
                             .verify_aggregate_multi(&[(keys, message)], &tc.agg_sig)
@@ -1373,14 +1410,11 @@ mod tests {
             ),
             (
                 TimeoutCert {
-                    entries: vec![tc.entries[1], tc.entries[0], tc.entries[2]],
-                    ..tc.clone()
-                },
-                CertError::UnorderedEntries,
-            ),
-            (
-                TimeoutCert {
-                    entries: vec![tc.entries[0], tc.entries[0], tc.entries[2]],
+                    entries: vec![
+                        tc.entries[1].clone(),
+                        tc.entries[0].clone(),
+                        tc.entries[2].clone(),
+                    ],
                     ..tc.clone()
                 },
                 CertError::UnorderedEntries,
@@ -1388,11 +1422,23 @@ mod tests {
             (
                 TimeoutCert {
                     entries: vec![
-                        tc.entries[0],
-                        tc.entries[1],
+                        tc.entries[0].clone(),
+                        tc.entries[0].clone(),
+                        tc.entries[2].clone(),
+                    ],
+                    ..tc.clone()
+                },
+                CertError::UnorderedEntries,
+            ),
+            (
+                TimeoutCert {
+                    entries: vec![
+                        tc.entries[0].clone(),
+                        tc.entries[1].clone(),
                         TcEntry {
                             signer: 4,
                             hq: Some(1),
+                            load: v.full_load(),
                         },
                     ],
                     ..tc.clone()
@@ -1402,11 +1448,12 @@ mod tests {
             (
                 TimeoutCert {
                     entries: vec![
-                        tc.entries[0],
-                        tc.entries[1],
+                        tc.entries[0].clone(),
+                        tc.entries[1].clone(),
                         TcEntry {
                             signer: 3,
                             hq: Some(3),
+                            load: v.full_load(),
                         },
                     ],
                     ..tc.clone()
@@ -1481,9 +1528,10 @@ mod tests {
                         TcEntry {
                             signer: 0,
                             hq: Some(0),
+                            load: v.full_load(),
                         },
-                        tc.entries[1],
-                        tc.entries[2],
+                        tc.entries[1].clone(),
+                        tc.entries[2].clone(),
                     ],
                     ..tc.clone()
                 },
@@ -1670,15 +1718,18 @@ mod tests {
             vec![
                 TcEntry {
                     signer: 0,
-                    hq: None
+                    hq: None,
+                    load: v.full_load(),
                 },
                 TcEntry {
                     signer: 2,
-                    hq: Some(0)
+                    hq: Some(0),
+                    load: v.full_load(),
                 },
                 TcEntry {
                     signer: 3,
-                    hq: Some(0)
+                    hq: Some(0),
+                    load: v.full_load(),
                 },
             ]
         );
@@ -1774,5 +1825,85 @@ mod tests {
         assert!(log.qc_provenance_ok(&v.committee, &qc));
         let tc = v.tc(&I, 9, 0, &[(0, None), (1, None), (2, None)]);
         assert!(log.tc_provenance_ok(&v.committee, &tc));
+    }
+    fn verifier<'a>(v: &'a FakeValidators) -> Verifier<'a> {
+        Verifier::new(&v.crypto, &I, &crate::testing::TEST_EPOCH.id, &v.committee)
+    }
+
+    fn loads(n: usize, members: &[&[ValidatorIndex]]) -> Vec<Bitmap> {
+        members
+            .iter()
+            .map(|m| Bitmap::from_indices(n, m.iter().copied()).unwrap())
+            .collect()
+    }
+
+    /// Load attestations (§2.1, §3.4): every entry signs its own `(hq, load)`; distinct loads
+    /// under one `hq` verify as separate groups (MLA4), and the load is signed (MLA1).
+    #[test]
+    fn det_la_tc_groups_by_hq_and_load() {
+        let v = validators(7);
+        let l = loads(7, &[&[0], &[0, 1], &[], &[6], &[0, 1, 2, 3, 4, 5, 6]]);
+        let entries: Vec<(ValidatorIndex, Option<Qc>, Bitmap)> = (0..5)
+            .map(|i| (i, None, l[crate::types::usize_of(i)].clone()))
+            .collect();
+        let tc = v.tc_with_loads(&I, 3, 1, &entries);
+        assert_eq!(verifier(&v).verify_tc(&tc), Ok(()));
+        assert_eq!(tc.load_count(0), 3);
+        assert_eq!(tc.load_count(6), 2);
+        // A relay swapping two signed loads breaks the aggregate.
+        let mut swapped = tc.clone();
+        let first = swapped.entries[0].load.clone();
+        swapped.entries[0].load = swapped.entries[1].load.clone();
+        swapped.entries[1].load = first;
+        assert_eq!(
+            verifier(&v).verify_tc(&swapped),
+            Err(CertError::BadSignature)
+        );
+        // A timeout whose load was rewritten without re-signing does not verify.
+        let t = v.timeout_with_load(2, &I, 3, 1, None, Bitmap::new(7));
+        assert_eq!(verifier(&v).verify_timeout(&t), Ok(()));
+        let mut forged = t;
+        forged.load = Bitmap::from_indices(7, [3]).unwrap();
+        assert_eq!(
+            verifier(&v).verify_timeout(&forged),
+            Err(CertError::BadSignature)
+        );
+        // Formation keeps each signer's load.
+        let timeouts: Vec<TimeoutVote> = entries
+            .iter()
+            .map(|(i, qc, load)| v.timeout_with_load(*i, &I, 3, 1, qc.clone(), load.clone()))
+            .collect();
+        let refs: Vec<&TimeoutVote> = timeouts.iter().collect();
+        let formed = form_tc(&v.crypto, 7, &refs).unwrap();
+        assert_eq!(formed.entries, tc.entries);
+        assert_eq!(verifier(&v).verify_tc(&formed), Ok(()));
+    }
+
+    /// A load with a bit `≥ n` or of the wrong length is rejected before any pairing, in a
+    /// timeout and in a TC entry (§3.4, MLA3).
+    #[test]
+    fn det_la_malformed_load_is_rejected() {
+        let v = validators(4);
+        let spare = Bitmap::from_bytes(vec![0b0001_0001]); // bits 0 and 4 at n = 4
+        let long = Bitmap::new(9); // two bytes at n = 4
+        for bad in [spare, long] {
+            let t = v.timeout_with_load(1, &I, 3, 1, None, bad.clone());
+            assert_eq!(
+                verifier(&v).verify_timeout(&t),
+                Err(CertError::MalformedBitmap),
+                "{bad:?}"
+            );
+            let entries = vec![
+                (0, None, v.full_load()),
+                (1, None, bad.clone()),
+                (2, None, v.full_load()),
+            ];
+            let tc = v.tc_with_loads(&I, 3, 1, &entries);
+            assert_eq!(
+                verifier(&v).verify_tc(&tc),
+                Err(CertError::MalformedBitmap),
+                "{bad:?}"
+            );
+        }
     }
 }

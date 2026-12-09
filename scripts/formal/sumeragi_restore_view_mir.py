@@ -546,16 +546,18 @@ def build_closure(mir, lay, name):
     require(args.endswith("_2: RecordedTimeout") and ret == "std::option::Option<TimeoutVote>", f"{name} signature")
     require(sorted(blocks) == [0, 1] and blocks[1] == ["return;"], f"{name} blocks")
     rows = blocks[0]
-    require(len(rows) == 6, f"{name} rows")
-    require(rows[0] == "_6 = no_retag copy (_1.0: &mut machine::Core);", f"{name}: {rows[0]}")
-    require(rows[1] == "_7 = no_retag copy (_1.1: &machine::Me);", f"{name}: {rows[1]}")
-    require(rows[2] == "_3 = copy (*_7);", f"{name}: {rows[2]}")
+    require(len(rows) == 7, f"{name} rows")
+    require(rows[0] == "_7 = no_retag copy (_1.0: &mut machine::Core);", f"{name}: {rows[0]}")
+    require(rows[1] == "_8 = no_retag copy (_1.1: &machine::Me);", f"{name}: {rows[1]}")
+    require(rows[2] == "_3 = copy (*_8);", f"{name}: {rows[2]}")
     w = re.fullmatch(r"_4 = copy \(_2\.(\d+): u64\);", rows[3])
     q = re.fullmatch(r"_5 = move \(_2\.(\d+): std::option::Option<message::Qc>\);", rows[4])
-    require(w and q, f"{name} arguments {rows[3]} {rows[4]}")
-    require(rows[5] == "_0 = timeout::<impl Core>::build_timeout(copy _6, move _3, move _4, move _5) "
-                      "-> [return: bb1, unwind continue];", f"{name}: {rows[5]}")
+    l = re.fullmatch(r"_6 = move \(_2\.(\d+): types::Bitmap\);", rows[5])
+    require(w and q and l, f"{name} arguments {rows[3]} {rows[4]} {rows[5]}")
+    require(rows[6] == "_0 = timeout::<impl Core>::build_timeout(copy _7, move _3, move _4, move _5, move _6) "
+                      "-> [return: bb1, unwind continue];", f"{name}: {rows[6]}")
     fields_ = {"view": "t.1", "high_pqc": "t.2"}
+    require(name_of(lay, "RecordedTimeout", int(l[1])) == "load", f"{name}: the signed load is not t.load")
     return (fields_[name_of(lay, "RecordedTimeout", int(w[1]))],
             fields_[name_of(lay, "RecordedTimeout", int(q[1]))])
 
@@ -642,6 +644,9 @@ structure Rec where
   prepare : Option PrepareReservation.Vote
   signature : Option Nat
   timeout : Option (View × Option CommitSelection.Candidate)
+  /-- The recorded timeout's `load` (signed load attestation bytes), read when `timeout` is
+  `Some`. -/
+  timeoutLoad : List UInt8
   lock : Option CommitSelection.Candidate
   highTc : Option UInt64
 
@@ -685,10 +690,11 @@ def voteValue (v : PrepareReservation.Vote) : Value := {c["value"]}
 def buildArgs (t : View × Option CommitSelection.Candidate) : View × Option CommitSelection.Candidate :=
   ({w}, {q})
 
-/-- `record.timeout.clone().and_then(|t| self.build_timeout(me, t.view, t.high_pqc))`, with
-`build` the normal return of `build_timeout` for its two value arguments. -/
-def builtTimeout {{α : Type}} (r : Rec) (build : View → Option CommitSelection.Candidate → Option α) : Option α :=
-  r.timeout.bind fun t => build (buildArgs t).1 (buildArgs t).2
+/-- `record.timeout.clone().and_then(|t| self.build_timeout(me, t.view, t.high_pqc, t.load))`,
+with `build` the normal return of `build_timeout` for its three value arguments. -/
+def builtTimeout {{α : Type}} (r : Rec)
+    (build : View → Option CommitSelection.Candidate → List UInt8 → Option α) : Option α :=
+  r.timeout.bind fun t => build (buildArgs t).1 (buildArgs t).2 r.timeoutLoad
 
 /-- The `Core` methods `restore_round` calls after the `safety` store (directly or in a
 closure) other than `same_height` and the re-sign `record_vote`: these reach no writer of

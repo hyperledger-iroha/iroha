@@ -188,6 +188,8 @@ pub struct Replica {
     pub nic: Nic<(usize, Rc<SharedWire>)>,
     /// Transaction queue of the payload builder.
     pub txs: BTreeMap<u64, Vec<u8>>,
+    /// The last `Event::Work { pending }` delivered to the core (§2.1).
+    pub work_reported: bool,
     /// Quarantined transactions.
     pub quarantine: BTreeSet<u64>,
     /// Applied state: `(height, block hash, result)`.
@@ -575,6 +577,7 @@ impl World {
                     exec: Executor::default(),
                     nic: Nic::default(),
                     txs: BTreeMap::new(),
+                    work_reported: false,
                     quarantine: BTreeSet::new(),
                     applied: (0, inst.genesis_hash, inst.genesis_result),
                     height: 1,
@@ -1802,6 +1805,7 @@ impl World {
         for (id, _) in decode_txs(block.payload().as_slice()) {
             rep.txs.remove(&id);
         }
+        self.sync_work(r);
         let config = self.instances[inst].applied_config(height);
         self.schedule(
             at,
@@ -2062,6 +2066,19 @@ impl World {
                 rep.txs.remove(&id);
             }
         }
+        self.sync_work(r);
+    }
+
+    /// Report a change of the replica's queue between holding no includable transaction and
+    /// holding one to its core (`Event::Work`, §2.1, §12.1).
+    pub(super) fn sync_work(&mut self, r: usize) {
+        let rep = &mut self.replicas[r];
+        let pending = rep.txs.keys().any(|id| !rep.quarantine.contains(id));
+        if pending != rep.work_reported {
+            rep.work_reported = pending;
+            rep.host.deliver(Event::Work { pending });
+            self.refresh(r);
+        }
     }
 
     fn gen_tx(&mut self, inst: usize) {
@@ -2112,6 +2129,7 @@ impl World {
             rep.host.deliver(Event::PayloadReady { req });
             self.refresh(r);
         }
+        self.sync_work(r);
     }
 
     // ---- hosts that own their driver scheduling (§13.5) ------------------------------------
@@ -2338,6 +2356,7 @@ impl World {
                 for (id, _) in decode_txs(block.payload().as_slice()) {
                     rep.txs.remove(&id);
                 }
+                self.sync_work(r);
                 let config = self.instances[inst].applied_config(height);
                 let when = at + self.machines[m].profile.apply_ms;
                 done(self, when, Done::Committed { op, config });
@@ -2418,6 +2437,7 @@ impl World {
             rep.exec.clear();
             rep.nic.clear();
             rep.txs.clear();
+            rep.work_reported = false;
             rep.busy_until = self.now;
             rep.halted = None;
             rep.last_persisted.clear();
@@ -2927,6 +2947,7 @@ fn describe_event(event: &Event) -> String {
         Event::PublicationRecoveryRequired { height } => {
             format!("PublicationRecoveryRequired h{height}")
         }
+        Event::Work { pending } => format!("Work pending={pending}"),
     }
 }
 

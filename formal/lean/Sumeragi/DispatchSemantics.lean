@@ -7,14 +7,17 @@ inductive EventTag where
   | tick | message | payloadBuilt | payloadAuthored | proposalAdmissionRecovered
   | signingFailed | controlWitnessBuilt | applicationControlBuilt | payloadReady
   | executed | bodyAvailable | manifestRejected | blockApplied
-  | publicationRecoveryRequired | applyDiverged
+  | publicationRecoveryRequired | applyDiverged | work
   deriving DecidableEq, Repr
 
 inductive Failure where | recovery | diverged
   deriving DecidableEq, Repr
 
+/-- `sampleLoad` is the call of `Core::sample_load` (§2.1 load attestation) that precedes
+every non-halted dispatch; `setWork i` stores event field `i` as the driver's work report. -/
 inductive Op where
-  | clock | observe | serve | finish | take
+  | clock | observe | serve | finish | take | sampleLoad
+  | setWork (field : Nat)
   | invoke (handler : EventTag) (fields : List Nat)
   | reject (reason : Failure) (heightField : Nat)
   deriving DecidableEq, Repr

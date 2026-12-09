@@ -2,17 +2,21 @@ import Sumeragi.Signer
 
 /-! Per-key, per-height projection of Core::sign_timeout, up to timeout_insert.
 The safety record is present. Inputs describe the current view and the live high
-PrepareQC at selection (after any advance_to). The signing and recipient outcomes
-are independent. Persist denotes emission of a record snapshot to the driver. -/
+PrepareQC and the load attestation at selection (after any advance_to). The
+signing and recipient outcomes are independent. Persist denotes emission of a
+record snapshot to the driver. The load is the bitmap's bytes; the cfg-gated
+MLA7 sampling is a mutation and outside this projection. -/
 namespace Sumeragi.DriverTimeoutReservation
 
 abbrev View := Fin (2^64)
 
 /-- Keep the entire carried PrepareQC, including the difference between a prior
-reservation carrying no QC and the absence of any prior reservation. -/
+reservation carrying no QC and the absence of any prior reservation, and the
+signed load attestation (§2.1). -/
 structure Reservation (α : Type) where
   view : View
   carried : Option α
+  load : List UInt8
   deriving DecidableEq, Repr
 
 structure State (α : Type) where
@@ -26,6 +30,7 @@ structure Input (α : Type) where
   current : View
   wanted : View
   liveQC : Option α
+  liveLoad : List UInt8
   signer : Bool
   succeeds : Bool
   recipients : Bool
@@ -59,17 +64,21 @@ def permitted (s : State α) (i : Input α) : Bool :=
     s.fence.any (fun t => aboveFence.eval t i.wanted || (atFence.eval t i.wanted && !retry s i.wanted)))
 
 private inductive Choice where | retainedFirst | liveFirst
-private def Choice.eval (source : Choice) (old : Option (Reservation α)) (live : Option α) :=
+private def Choice.eval (source : Choice) (old : Option (Reservation α)) (live : Option α)
+    (liveLoad : List UInt8) : Option α × List UInt8 :=
   match source, old with
-  | .retainedFirst, some r => r.carried
-  | _, _ => live
+  | .retainedFirst, some r => (r.carried, r.load)
+  | _, _ => (live, liveLoad)
 private def Choice.rust : Choice → String
-  | .retainedFirst => "reserved.map_or_else(|| self.high_pqc.clone(), |t| t.high_pqc)"
-  | .liveFirst => "self.high_pqc.clone()"
+  | .retainedFirst => "reserved.map_or_else(|| (self.high_pqc.clone(), self.current_load()), |t| {
+      let load = if cfg!(sumeragi_mutation = \"MLA6\") { self.current_load() } else { t.load };
+      (t.high_pqc, load) },)"
+  | .liveFirst => "(self.high_pqc.clone(), self.current_load())"
 private def source := Choice.retainedFirst
 
 def chosen (s : State α) (i : Input α) : Reservation α :=
-  ⟨i.wanted, source.eval (reserved s i.wanted) i.liveQC⟩
+  let (carried, load) := source.eval (reserved s i.wanted) i.liveQC i.liveLoad
+  ⟨i.wanted, carried, load⟩
 
 inductive Output (α : Type) where
   | persist (r : Reservation α)
@@ -88,7 +97,7 @@ private def Stage.observe (r : Reservation α) (signed recipients : Bool) : Stag
 
 private def Stage.rust : Stage → String
   | .persist => "self.persist();"
-  | .sign => "let Some(timeout) = self.build_timeout(me, w, carried) else { return; };
+  | .sign => "let Some(timeout) = self.build_timeout(me, w, carried, load) else { return; };
       self.mine.timeout = Some(timeout.clone());"
   | .broadcast => "let to = self.members_except_me();
       self.broadcast(to, WireMessage::Timeout(Box::new(timeout.clone())));"
@@ -112,9 +121,11 @@ def signTimeoutRust := "pub(super) fn sign_timeout(&mut self, w: u64) {
   if w > self.view { self.advance_to(w, false); }
   #[cfg(sumeragi_mutation = \"ML25\")] if self.proposal.is_some() { self.pm.failed_with_proposal = true; }
   self.timeout_view = Some(w);
-  let carried = " ++ source.rust ++ ".filter(|_| !cfg!(sumeragi_mutation = \"MS8\"));
+  #[cfg(sumeragi_mutation = \"MLA7\")] if self.work && w == self.view { self.attest_load(); }
+  let (carried, load) = " ++ source.rust ++ ";
+  let carried = carried.filter(|_| !cfg!(sumeragi_mutation = \"MS8\"));
   #[cfg(not(sumeragi_mutation = \"MS26\"))] if let Some(record) = self.safety.as_mut() {
-    record.timeout = Some(RecordedTimeout { view: w, high_pqc: carried.clone(), }); }
+    record.timeout = Some(RecordedTimeout { view: w, high_pqc: carried.clone(), load: load.clone(), }); }
   " ++ String.intercalate " " (stages.map Stage.rust) ++ " self.timeout_insert(timeout); }"
 
 /-- The first denied signing attempt retains its reservation for a retry. -/
@@ -123,12 +134,13 @@ theorem refusedSigner (s : State α) (i : Input α) (ok : permitted s i = true) 
     (attempt s i).2 = [.persist (chosen s i), .sign (chosen s i)] := by
   simp [attempt, ok, emissions, stages, Stage.observe, fails]
 
-/-- Even a newer live lock cannot replace the entire QC of an exact-view retry. -/
+/-- Even a newer live lock or a changed live load cannot replace the entire QC or
+the signed load of an exact-view retry. -/
 theorem sameViewRetry {s : State α} {i : Input α} {old : Reservation α}
     (recorded : s.record = some old) (same : old.view = i.wanted) :
     chosen s i = old := by
   cases old with
-  | mk view qc =>
+  | mk view qc load =>
     simp only at same
     subst view
     simp [chosen, source, Choice.eval, reserved, recorded, sameReservation, Comparison.eval, Option.filter]
@@ -230,6 +242,16 @@ theorem Compatible.fence {old next : Reservation α} (h : Compatible old next) :
     exact ⟨by omega, fun h => (Nat.lt_irrefl _ (h ▸ later)).elim⟩
   · exact ⟨Nat.le_refl _, fun _ => rfl⟩
 
+/-- Equivocation (§6.7) is excluded across retries and restarts: a later record
+at the same view carries the same signed load. -/
+theorem Compatible.load {old next : Reservation α} (h : Compatible old next) :
+    old.view = next.view → next.load = old.load := by
+  rcases h with later | rfl
+  · intro same
+    change old.view.val < next.view.val at later
+    exact (Nat.lt_irrefl _ (same ▸ later)).elim
+  · exact fun _ => rfl
+
 theorem coversFence {s : State α} (is : List (Input α)) (aligned : Aligned s)
     {old next} (recorded : s.record = some old) (emitted : next ∈ records s is) :
     Signer.rank (some old.view.val) ≤ Signer.rank (some next.view.val) ∧
@@ -314,6 +336,7 @@ structure SignFields (Instance Epoch : Type) where
   domain : Domain Instance Epoch
   view : View
   highView : Option View
+  load : List UInt8
   deriving DecidableEq
 
 structure Vote (Instance Epoch QC Sig : Type) where
@@ -337,21 +360,21 @@ private def signCarried := Carried.copy
 private def wireCarried := Carried.copy
 
 def signFields (domain : Domain ι ε) (qcView : α → View) (r : Reservation α) : SignFields ι ε :=
-  ⟨domain, r.view, (signCarried.value r.carried).map qcView⟩
+  ⟨domain, r.view, (signCarried.value r.carried).map qcView, r.load⟩
 
 def buildTimeout (domain : Domain ι ε) (slot index : Nat) (qcView : α → View) (r : Reservation α)
     (sign : Nat → SignFields ι ε → Option σ) : Option (Vote ι ε α σ) :=
   (sign slot (signFields domain qcView r)).map fun sig =>
-    ⟨domain, ⟨r.view, wireCarried.value r.carried⟩, index, sig⟩
+    ⟨domain, ⟨r.view, wireCarried.value r.carried, r.load⟩, index, sig⟩
 
 def buildTimeoutRust := "pub(super) fn build_timeout(
-    &mut self, me: super::Me, w: u64, high_pqc: Option<crate::message::Qc>,
+    &mut self, me: super::Me, w: u64, high_pqc: Option<crate::message::Qc>, load: crate::types::Bitmap,
   ) -> Option<TimeoutVote> {
     let hq = " ++ signCarried.signRust ++ ";
-    let msg = preimage::tmo_preimage(&self.instance, &self.cfg.epoch.id, self.height, w, hq);
+    let msg = preimage::tmo_preimage(&self.instance, &self.cfg.epoch.id, self.height, w, hq, &load,);
     let sig = self.sign(me.slot, crate::api::SigningKind::Timeout, self.height, w, &msg,)?;
     Some(TimeoutVote { instance: self.instance, epoch: self.cfg.epoch.id, height: self.height,
-      view: w, " ++ wireCarried.wireRust ++ " signer: me.index, sig, }) }"
+      view: w, " ++ wireCarried.wireRust ++ " signer: me.index, sig, load, }) }"
 
 /-- The same signing outcome drives the reducer branch and supplies the wire
 signature. A broadcast witnesses a successful call over its domain, view and
@@ -361,7 +384,7 @@ theorem signedBroadcast {domain : Domain ι ε} {slot index : Nat} {qcView : α 
     (outcome : i.succeeds = (buildTimeout domain slot index qcView (chosen s i) sign).isSome)
     (emitted : .broadcast r ∈ (attempt s i).2) :
     ∃ sig, (attempt s i).1.record = some r ∧
-      sign slot ⟨domain, r.view, r.carried.map qcView⟩ = some sig ∧
+      sign slot ⟨domain, r.view, r.carried.map qcView, r.load⟩ = some sig ∧
       buildTimeout domain slot index qcView (chosen s i) sign = some ⟨domain, r, index, sig⟩ := by
   obtain ⟨stored, _, hs, _⟩ := broadcast_reserved emitted
   have hr : chosen s i = r := by
@@ -384,7 +407,7 @@ theorem instantiatedBroadcast {domain : Domain ι ε} {slot index : Nat} {qcView
     {sign : Nat → SignFields ι ε → Option σ} {s : State α} {i : Input α} {r : Reservation α}
     (emitted : .broadcast r ∈ (attempt s (withSigner domain slot index qcView sign s i)).2) :
     ∃ sig, (attempt s (withSigner domain slot index qcView sign s i)).1.record = some r ∧
-      sign slot ⟨domain, r.view, r.carried.map qcView⟩ = some sig ∧
+      sign slot ⟨domain, r.view, r.carried.map qcView, r.load⟩ = some sig ∧
       buildTimeout domain slot index qcView (chosen s i) sign = some ⟨domain, r, index, sig⟩ :=
   signedBroadcast (i := withSigner domain slot index qcView sign s i) rfl emitted
 
@@ -412,7 +435,8 @@ theorem recoveredSignature {domain : Domain ι ε} {slot index : Nat} {qcView : 
     {sign : Nat → SignFields ι ε → Option σ} {record : Option (Reservation α)} {v}
     (cached : (recoverTimeout domain slot index qcView sign record).2 = some v) :
     record = some v.reservation ∧ v.domain = domain ∧ v.index = index ∧
-      sign slot ⟨domain, v.reservation.view, v.reservation.carried.map qcView⟩ = some v.signature := by
+      sign slot ⟨domain, v.reservation.view, v.reservation.carried.map qcView, v.reservation.load⟩ =
+        some v.signature := by
   cases hr : record with
   | none => simp [recoverTimeout, hr] at cached
   | some r =>
@@ -425,7 +449,7 @@ theorem recoveredSignature {domain : Domain ι ε} {slot index : Nat} {qcView : 
 
 def restoreRules := [
   ("restoreTimeoutFence", "self.timeout_view = record.timeout_view();"),
-  ("rebuildTimeout", "let timeout = record.timeout.clone().and_then(|t| self.build_timeout(me, t.view, t.high_pqc));"),
+  ("rebuildTimeout", "let timeout = record.timeout.clone().and_then(|t| self.build_timeout(me, t.view, t.high_pqc, t.load));"),
   ("installTimeout", "self.safety = Some(record); self.mine.timeout.clone_from(&timeout);")]
 
 /-- Run requests in order, retaining their ordered persistence, signing and
@@ -475,9 +499,10 @@ theorem retryAfterRefusals {s : State α} {old : Reservation α} (aligned : Alig
     simpa [attempts, unchanged i ready no, List.append_assoc] using tail
 
 /-- An exact retry of a recorded timeout carrying no QC cannot acquire the
-current live QC; the equal fence stays closed when the vote is already cached. -/
-example : let emptyVote : Reservation Nat := ⟨3, none⟩
-    let i : Input Nat := ⟨3, 3, some 19, true, true, true⟩
+current live QC or the current live load; the equal fence stays closed when the
+vote is already cached. -/
+example : let emptyVote : Reservation Nat := ⟨3, none, [0]⟩
+    let i : Input Nat := ⟨3, 3, some 19, [1], true, true, true⟩
     let s := restored (some emptyVote) none
     (attempt s i).2 = [.persist emptyVote, .sign emptyVote, .broadcast emptyVote] ∧
     (attempt (restored (some emptyVote) (some 3)) i).2 = [] := by decide

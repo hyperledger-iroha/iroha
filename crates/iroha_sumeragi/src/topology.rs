@@ -8,7 +8,7 @@ use std::{borrow::Borrow, collections::BTreeMap};
 
 use crate::{
     crypto::Crypto,
-    message::{BlockHeader, Qc},
+    message::{BlockHeader, Qc, TimeoutCert},
     preimage,
     types::{
         Committee, EpochConfig, Hash32, PublicKey, ValidatorIndex, fault_threshold, index_of,
@@ -66,20 +66,12 @@ pub fn demotion_window(height: u64, genesis_height: u64, window: u64) -> Option<
     (lo <= hi).then_some((lo, hi))
 }
 
-/// Whether a committed header whose `skipped_leaders` names `skipped` members is demotion
-/// evidence (§2.1): it is when its skipped leaders could all be faulty, that is when
-/// `skipped ≤ f`. A header naming more than `f` distinct members skipped at least one honest,
-/// responsive leader (for example the views of an idle chain, §6.10), and the committed data
-/// cannot tell which ones, so it is evidence against none of them.
-pub fn skip_is_evidence(skipped: usize, f: usize) -> bool {
-    skipped <= f
-}
-
-/// `D_h` (§2.1): members of `committee` that were skipped leaders at some height of the window
-/// `J_h` whose header is evidence ([`skip_is_evidence`] with `f_h`), sorted by (latest such
-/// height descending, canonical index ascending), truncated to `f_h`. `headers` are committed
-/// headers (any superset of the window; others are ignored); the caller must supply every
-/// header of `J_h` it holds (the core holds all of them, §6.8).
+/// `D_h` (§2.1): members of `committee` named in the `skipped_leaders` of some header of the
+/// window `J_h`, sorted by (latest such height descending, canonical index ascending),
+/// truncated to `f_h`. A header names only failed leaders whose load `f + 1` timeouts of its
+/// justification attest ([`Topology::skipped_leaders`]). `headers` are committed headers (any
+/// superset of the window; others are ignored); the caller must supply every header of `J_h`
+/// it holds (the core holds all of them, §6.8).
 pub fn demoted_set(
     committee: &Committee,
     height: u64,
@@ -116,10 +108,6 @@ pub(crate) fn demoted_set_by<T>(
     for record in records {
         let (height, skipped) = fields(&record);
         if height < lo || height > hi {
-            continue;
-        }
-        #[cfg(not(sumeragi_mutation = "ML7b"))]
-        if !skip_is_evidence(skipped.len(), committee.f()) {
             continue;
         }
         for key in skipped {
@@ -286,20 +274,38 @@ impl Topology {
         self.nd[(self.k0 + modulo(view, a)) % a]
     }
 
-    /// `skipped_leaders` of a fresh block first proposed in `origin_view`:
-    /// `[L(h, x) for x in 0..min(origin_view, a_h)]`.
-    pub fn skipped_leaders(&self, origin_view: u64) -> Vec<ValidatorIndex> {
+    /// `skipped_leaders` of a fresh block first proposed in `origin_view` and justified by
+    /// `justify = TC(origin_view − 1)` (§2.1): `[L(h, x) for x in 0..min(origin_view, a_h)
+    /// if c(L(h, x)) ≥ f + 1]`, where `c(m)` is the number of `justify` entries whose signed
+    /// load has bit `m` ([`TimeoutCert::load_count`]). Without a justification (view 0) it is
+    /// empty.
+    pub fn skipped_leaders(
+        &self,
+        origin_view: u64,
+        justify: Option<&TimeoutCert>,
+        f: usize,
+    ) -> Vec<ValidatorIndex> {
+        let Some(tc) = justify else {
+            return Vec::new();
+        };
         let count = usize::try_from(origin_view)
             .unwrap_or(usize::MAX)
             .min(self.nd.len());
         (0..count)
             .map(|x| self.leader(u64::try_from(x).unwrap_or(u64::MAX)))
+            // MLA2: every failed leader is named whatever the TC attests (the former rule).
+            .filter(|&member| cfg!(sumeragi_mutation = "MLA2") || tc.load_count(member) > f)
             .collect()
     }
 
     /// Keys of [`Topology::skipped_leaders`] for `committee = C_h`.
-    pub fn skipped_leader_keys(&self, committee: &Committee, origin_view: u64) -> Vec<PublicKey> {
-        self.skipped_leaders(origin_view)
+    pub fn skipped_leader_keys(
+        &self,
+        committee: &Committee,
+        origin_view: u64,
+        justify: Option<&TimeoutCert>,
+    ) -> Vec<PublicKey> {
+        self.skipped_leaders(origin_view, justify, committee.f())
             .into_iter()
             .filter_map(|member| committee.get(member).cloned())
             .collect()
@@ -523,35 +529,43 @@ mod tests {
     }
 
     #[test]
-    fn det_l7b_idle_heights_are_not_evidence() {
-        // A header naming at most f skipped leaders is evidence; one naming more is not.
-        assert!(skip_is_evidence(0, 1) && skip_is_evidence(1, 1) && skip_is_evidence(2, 2));
-        assert!(!skip_is_evidence(2, 1) && !skip_is_evidence(3, 2));
+    fn det_l7b_every_named_leader_is_a_candidate() {
+        // Headers name only failed leaders whose load `f + 1` TC entries attest (§2.1), so
+        // `D_h` ranks every named member however many one header names.
         let c = committee(7); // f = 2
-        // Accepted: exactly f names, every one a candidate.
         let at_bound = [header(10, &[key(3)]), header(11, &[key(5), key(6)])];
         assert_eq!(demoted_set(&c, 15, 0, 128, &at_bound), vec![4, 5]);
-        // Rejected: f + 1 names (an idle run of three views) demote nobody.
-        let idle = [header(11, &[key(1), key(2), key(5)])];
-        assert_eq!(demoted_set(&c, 15, 0, 128, &idle), Vec::<u32>::new());
-        // Rejected headers never displace: key(3) was skipped alone at 10, an idle run of every
-        // member follows at 12; key(3) stays demoted, nobody else is.
+        let wide = [header(11, &[key(1), key(2), key(5)])];
+        assert_eq!(demoted_set(&c, 15, 0, 128, &wide), vec![0, 1]);
         let all: Vec<_> = (1..=7).map(key).collect();
         let displaced = [header(10, &[key(3)]), header(12, &all)];
-        assert_eq!(demoted_set(&c, 15, 0, 128, &displaced), vec![2]);
-        // The same records with the idle run cut to f members would displace it.
-        let short = [header(10, &[key(3)]), header(12, &[key(1), key(2)])];
-        assert_eq!(demoted_set(&c, 15, 0, 128, &short), vec![0, 1]);
-        // n = 4, f = 1: one name is evidence, two are not.
+        assert_eq!(demoted_set(&c, 15, 0, 128, &displaced), vec![0, 1]);
         let c4 = committee(4);
         assert_eq!(
-            demoted_set(&c4, 15, 0, 128, &[header(12, &[key(2)])]),
+            demoted_set(&c4, 15, 0, 128, &[header(12, &[key(2), key(3)])]),
             vec![1]
         );
-        assert_eq!(
-            demoted_set(&c4, 15, 0, 128, &[header(12, &[key(2), key(3)])]),
-            Vec::<u32>::new()
-        );
+    }
+
+    /// A TC of `view` whose entry `i` (signer `i`) signed load `loads[i]`; unsigned fixture.
+    fn tc_loads(n: usize, view: u64, loads: &[&[u32]]) -> TimeoutCert {
+        TimeoutCert {
+            epoch: crate::testing::TEST_EPOCH.id,
+            instance: I,
+            height: 1,
+            view,
+            entries: loads
+                .iter()
+                .enumerate()
+                .map(|(i, load)| crate::message::TcEntry {
+                    signer: index_of(i),
+                    hq: None,
+                    load: Bitmap::from_indices(n, load.iter().copied()).unwrap(),
+                })
+                .collect(),
+            agg_sig: AggregateSignature([0; SIGNATURE_LEN]),
+            high_pqc: None,
+        }
     }
 
     fn keys_of(indices: &[u32]) -> Vec<u8> {
@@ -721,13 +735,30 @@ mod tests {
 
     #[test]
     fn skipped_leaders_list() {
-        let c = committee(7);
+        let c = committee(7); // f = 2, q = 5
         let t = Topology::from_parts(identity(7), &[3], 3).unwrap();
-        assert!(t.skipped_leaders(0).is_empty());
-        assert_eq!(t.skipped_leaders(2), vec![4, 5]);
+        let every: &[u32] = &[0, 1, 2, 3, 4, 5, 6];
+        let loaded = tc_loads(7, 1, &[every; 5]);
+        assert!(t.skipped_leaders(0, None, 2).is_empty());
+        assert!(t.skipped_leaders(2, None, 2).is_empty());
+        assert_eq!(t.skipped_leaders(2, Some(&loaded), 2), vec![4, 5]);
         // Capped at a_h = 6.
-        assert_eq!(t.skipped_leaders(u64::MAX), vec![4, 5, 6, 0, 1, 2]);
-        assert_eq!(t.skipped_leader_keys(&c, 2), vec![key(5), key(6)]);
+        assert_eq!(
+            t.skipped_leaders(u64::MAX, Some(&loaded), 2),
+            vec![4, 5, 6, 0, 1, 2]
+        );
+        assert_eq!(
+            t.skipped_leader_keys(&c, 2, Some(&loaded)),
+            vec![key(5), key(6)]
+        );
+        // `c(m) ≥ f + 1`: leader 4 attested by 3 entries, leader 5 by exactly f = 2.
+        let marginal = tc_loads(7, 1, &[&[4, 5], &[4, 5], &[4], &[], &[]]);
+        assert_eq!(t.skipped_leaders(2, Some(&marginal), 2), vec![4]);
+        // An idle TC names nobody, and bits of other members never count.
+        let idle = tc_loads(7, 1, &[&[], &[], &[0, 1], &[6], &[]]);
+        assert!(t.skipped_leaders(2, Some(&idle), 2).is_empty());
+        assert_eq!(marginal.load_count(5), 2);
+        assert_eq!(marginal.load_count(3), 0);
     }
 
     #[test]

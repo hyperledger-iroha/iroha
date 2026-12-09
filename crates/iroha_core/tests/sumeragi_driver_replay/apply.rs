@@ -236,9 +236,12 @@ fn apply(
                                 job.block.header().height,
                                 hex(job.block.hash(&crypto))
                             ));
-                            ExecDone::Committed(Ok(Box::new(AppliedConfig::Continuation {
-                                after_next: ConfigSlot::Ready(vals.height_config()),
-                            })))
+                            ExecDone::Committed(
+                                Ok(Box::new(AppliedConfig::Continuation {
+                                    after_next: ConfigSlot::Ready(vals.height_config()),
+                                })),
+                                None,
+                            )
                         }
                         other => panic!("unexpected executor operation {other:?}"),
                     };

@@ -8,7 +8,8 @@ appends only quiet events (never `BlockApplied`), or it publishes: the running
 operation was `Commit`, the completion was `Committed(Ok cfg)`, `commits` had a
 front job, that job is removed, `applied` becomes its header height and
 exactly one `BlockApplied` carrying that job's height, block hash and header
-is appended, followed by quiet events. The summarised regions are oracle
+is appended, preceded and followed by quiet events (the preceding ones are the
+queue's `Work` report of the apply, §2.1). The summarised regions are oracle
 values of the generated program; every statement here holds for every oracle.
 -/
 namespace Sumeragi.CompiledExecQueue
@@ -55,7 +56,8 @@ structure Published (s : Sched) (d : Done) (s' : Sched) (r : Option UInt64) (x :
   front : s.commits.head? = some x
   popped : s'.commits = s.commits.tail
   watermark : s'.applied = x.block.header.height
-  events : ∃ q : List Quiet, s'.events = s.events ++ appliedOf x cfg :: q.map Quiet.event
+  events : ∃ q₀ q : List Quiet,
+    s'.events = s.events ++ q₀.map Quiet.event ++ appliedOf x cfg :: q.map Quiet.event
   returned : r = some x.block.header.height
 
 /-- Every `.normal` result of `into_recovery_refusal` carries the completion
@@ -99,9 +101,9 @@ theorem done_cases {o : Oracle} {s : Sched} {now : UInt64} {d : Done} {s' : Sche
   | ok cfg =>
     rcases hc : s.commits with _ | ⟨x, rest⟩ <;> simp only [hc] at h <;>
       simp only [Option.some.injEq, Prod.mk.injEq] at h <;> obtain ⟨rfl, rfl⟩ := h
-    · exact Or.inl ⟨hc.symm, rfl, [], by simp⟩
-    · refine Or.inr ⟨x, cfg, hrun, rfl, by simp [hc], by simp [hc], rfl, ⟨?l, ?_⟩, rfl⟩
-      rotate_left
+    · exact Or.inl ⟨hc.symm, rfl, _, rfl⟩
+    · refine Or.inr ⟨x, cfg, hrun, rfl, by simp [hc], by simp [hc], rfl, ⟨?l₀, ?l, ?_⟩, rfl⟩
+      rotate_left 2
       simp only [appliedOf, List.append_assoc, List.cons_append, List.nil_append,
         ← List.map_append]
       rfl
@@ -109,8 +111,9 @@ theorem done_cases {o : Oracle} {s : Sched} {now : UInt64} {d : Done} {s' : Sche
 /-- The notice subsequence after a publishing completion. -/
 theorem Published.applied {s s' : Sched} {d r x cfg} (p : Published s d s' r x cfg) :
     applied s'.events = applied s.events ++ [appliedOf x cfg] := by
-  obtain ⟨q, ev⟩ := p.events
-  rw [ev, applied_append, applied_cons_ba, applied_quiet]
+  obtain ⟨q₀, q, ev⟩ := p.events
+  rw [ev, applied_append, applied_append, applied_quiet, applied_cons_ba, applied_quiet,
+    List.append_nil]
 
 theorem Quietly.applied {s s' : Sched} (p : Quietly s s') : applied s'.events = applied s.events := by
   obtain ⟨_, _, q, ev⟩ := p

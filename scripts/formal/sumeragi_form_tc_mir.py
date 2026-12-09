@@ -94,10 +94,11 @@ IMPL_PROGRAMS = {
 }
 PROMOTED = {"timeoutKind": ("verify_timeout_signature", 0)}
 LAYOUTS = {
-    "TimeoutVote": {"instance": 0, "epoch": 1, "height": 2, "view": 3, "high_pqc": 4, "signer": 5, "sig": 6},
+    "TimeoutVote": {"instance": 0, "epoch": 1, "height": 2, "view": 3, "high_pqc": 4, "signer": 5, "sig": 6,
+                    "load": 7},
     "TimeoutCert": {"instance": 0, "epoch": 1, "height": 2, "view": 3, "entries": 4, "agg_sig": 5,
                     "high_pqc": 6},
-    "TcEntry": {"signer": 0, "hq": 1},
+    "TcEntry": {"signer": 0, "hq": 1, "load": 2},
     "HeightConfig": {"epoch": 0, "committee": 1, "params": 2},
 }
 # The fields of `Core` the programs read, by index.
@@ -111,8 +112,8 @@ OPERATORS = {
     "enough": ("tryFormTc", r"_16 = (Ge|Gt|Le|Lt)\(move _17, move _19\)", ("Ge", "Gt", "Le", "Lt")),
     "highTcBelow": ("highTcBelow", r"_0 = (Lt|Le|Gt|Ge)\(move _3, move _4\)", ("Lt", "Le", "Gt", "Ge")),
     "sameView": ("sameView", r"_0 = (Eq|Ne)\(move _3, move _4\)", ("Eq", "Ne")),
-    "carriedHeight": ("verifyTimeoutSignature", r"_16 = (Ne|Eq)\(move _26, move _27\)", ("Ne", "Eq")),
-    "carriedAbove": ("verifyTimeoutSignature", r"_33 = (Gt|Ge|Lt|Le)\(move _34, move _35\)",
+    "carriedHeight": ("verifyTimeoutSignature", r"_25 = (Ne|Eq)\(move _35, move _36\)", ("Ne", "Eq")),
+    "carriedAbove": ("verifyTimeoutSignature", r"_42 = (Gt|Ge|Lt|Le)\(move _43, move _44\)",
                      ("Gt", "Ge", "Lt", "Le")),
 }
 # `sumeragi_pool_mir.bitmap_program`, reviewed; the generated Lean calls these definitions of
@@ -257,8 +258,9 @@ bb0: _3 = no_retag copy (*_2); _0 = copy TimeoutVote.signer; return;""",
     'sigOf': """Signature
 bb0: _3 = no_retag copy (*_2); _0 = copy TimeoutVote.sig; return;""",
     'entryOf': """TcEntry
-bb0: _5 = no_retag copy (*_2); _3 = copy TimeoutVote.signer; _6 = no_retag copy (*_2); _4 = TimeoutVote::hq(copy _6) => bb1;
-bb1: _0 = TcEntry { signer: move _3, hq: move _4 }; return;""",
+bb0: _7 = no_retag copy (*_2); _3 = copy TimeoutVote.signer; _8 = no_retag copy (*_2); _4 = TimeoutVote::hq(copy _8) => bb1;
+bb1: _9 = no_retag copy (*_2); _6 = &TimeoutVote.load; _5 = <types::Bitmap as Clone>::clone(move _6) => bb2;
+bb2: _0 = TcEntry { signer: move _3, hq: move _4, load: move _5 }; return;""",
     'aggregateCertificate': """std::result::Result<AggregateSignature, FormError>
 bb0: _3 = <dyn Crypto as Crypto>::aggregate(copy _1, copy _2) => bb1;
 bb1: _4 = discriminant(_3); switchInt(move _4) -> [0: bb4, 1: bb3, otherwise: bb2];
@@ -307,38 +309,47 @@ bb2: return;""",
 bb0: _0 = copy Qc.view; return;""",
     'timeoutPreimage': """@Vec<u8>
 bb0: _2 = &TimeoutVote.instance; _3 = &TimeoutVote.epoch; _4 = copy TimeoutVote.height; _5 = copy TimeoutVote.view; _6 = TimeoutVote::hq(copy _1) => bb1;
-bb1: _0 = tmo_preimage(copy _2, copy _3, move _4, move _5, move _6) => bb2;
+bb1: _7 = &TimeoutVote.load; _0 = tmo_preimage(copy _2, copy _3, move _4, move _5, move _6, copy _7) => bb2;
 bb2: return;""",
     'verifyTimeoutSignature': """std::result::Result<(), CertError>
 bb0: _5 = &TimeoutVote.instance; _6 = &TimeoutVote.epoch; _7 = copy TimeoutVote.signer; _4 = Verifier::<'_>::key(copy _1, copy _5, copy _6, move _7) => bb1;
 bb1: _3 = <std::result::Result<&PublicKey, CertError> as Try>::branch(move _4) => bb2;
 bb2: _8 = discriminant(_3); switchInt(move _8) -> [0: bb4, 1: bb5, otherwise: bb3];
 bb3: unreachable;
-bb4: _10 = copy ((_3 as Continue).0: &types::PublicKey); _11 = &TimeoutVote.high_pqc; _12 = discriminant((*_11)); switchInt(move _12) -> [1: bb6, 0: bb22, otherwise: bb3];
-bb5: _9 = copy ((_3 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _9) => bb28;
-bb6: _13 = &(((*_11) as Some).0: message::Qc); _18 = &Qc.kind; _19 = const crypto::Verifier::<'_>::verify_timeout_signature::promoted[0]; _17 = <VoteKind as PartialEq>::ne(move _18, move _19) => bb7;
-bb7: switchInt(move _17) -> [0: bb8, otherwise: bb12];
-bb8: _21 = &Qc.instance; _22 = &TimeoutVote.instance; _20 = <Hash32 as PartialEq>::ne(move _21, move _22) => bb9;
-bb9: switchInt(move _20) -> [0: bb10, otherwise: bb12];
-bb10: _24 = &Qc.epoch; _25 = &TimeoutVote.epoch; _23 = <EpochId as PartialEq>::ne(move _24, move _25) => bb11;
-bb11: switchInt(move _23) -> [0: bb13, otherwise: bb12];
-bb12: _16 = const true; goto -> bb14;
-bb13: _26 = copy Qc.height; _27 = copy TimeoutVote.height; _16 = @carriedHeight(move _26, move _27); goto -> bb14;
-bb14: _28 = CertError::HighQcMismatch; _15 = reject_if::<CertError>(move _16, move _28) => bb15;
-bb15: _14 = <std::result::Result<(), CertError> as Try>::branch(move _15) => bb16;
-bb16: _29 = discriminant(_14); switchInt(move _29) -> [0: bb17, 1: bb18, otherwise: bb3];
-bb17: _34 = copy Qc.view; _35 = copy TimeoutVote.view; _33 = @carriedAbove(move _34, move _35); _36 = CertError::HqAboveView; _32 = reject_if::<CertError>(move _33, move _36) => bb19;
-bb18: _30 = copy ((_14 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _30) => bb28;
-bb19: _31 = <std::result::Result<(), CertError> as Try>::branch(move _32) => bb20;
-bb20: _37 = discriminant(_31); switchInt(move _37) -> [0: bb22, 1: bb21, otherwise: bb3];
-bb21: _38 = copy ((_31 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _38) => bb28;
-bb22: _46 = no_retag copy ((*_1).0: &dyn crypto::Crypto); _43 = TimeoutVote::preimage(copy _2) => bb23;
-bb23: _42 = &_43; _41 = <@Vec<u8> as Deref>::deref(copy _42) => bb24;
-bb24: _44 = &TimeoutVote.sig; _40 = <dyn Crypto as Crypto>::verify(copy _46, copy _10, copy _41, copy _44) => bb25;
-bb25: _39 = core::bool::<impl bool>::then_some::<()>(move _40, const ()) => bb26;
-bb26: _45 = CertError::BadSignature; _0 = @Option::<()>::ok_or::<CertError>(move _39, move _45) => bb27;
-bb27: drop(_43) => bb28;
-bb28: return;""",
+bb4: _10 = copy ((_3 as Continue).0: &types::PublicKey); _15 = &TimeoutVote.load; _55 = no_retag copy ((*_1).3: &types::Committee); _16 = Committee::n(copy _55) => bb6;
+bb5: _9 = copy ((_3 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _9) => bb37;
+bb6: _14 = types::Bitmap::is_well_formed(move _15, move _16) => bb7;
+bb7: switchInt(move _14) -> [0: bb9, otherwise: bb8];
+bb8: _13 = const false; goto -> bb10;
+bb9: _13 = Not(const false); goto -> bb10;
+bb10: _17 = CertError::MalformedBitmap; _12 = reject_if::<CertError>(move _13, move _17) => bb11;
+bb11: _11 = <std::result::Result<(), CertError> as Try>::branch(move _12) => bb12;
+bb12: _18 = discriminant(_11); switchInt(move _18) -> [0: bb13, 1: bb14, otherwise: bb3];
+bb13: _20 = &TimeoutVote.high_pqc; _21 = discriminant((*_20)); switchInt(move _21) -> [1: bb15, 0: bb31, otherwise: bb3];
+bb14: _19 = copy ((_11 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _19) => bb37;
+bb15: _22 = &(((*_20) as Some).0: message::Qc); _27 = &Qc.kind; _28 = const crypto::Verifier::<'_>::verify_timeout_signature::promoted[0]; _26 = <VoteKind as PartialEq>::ne(move _27, move _28) => bb16;
+bb16: switchInt(move _26) -> [0: bb17, otherwise: bb21];
+bb17: _30 = &Qc.instance; _31 = &TimeoutVote.instance; _29 = <Hash32 as PartialEq>::ne(move _30, move _31) => bb18;
+bb18: switchInt(move _29) -> [0: bb19, otherwise: bb21];
+bb19: _33 = &Qc.epoch; _34 = &TimeoutVote.epoch; _32 = <EpochId as PartialEq>::ne(move _33, move _34) => bb20;
+bb20: switchInt(move _32) -> [0: bb22, otherwise: bb21];
+bb21: _25 = const true; goto -> bb23;
+bb22: _35 = copy Qc.height; _36 = copy TimeoutVote.height; _25 = @carriedHeight(move _35, move _36); goto -> bb23;
+bb23: _37 = CertError::HighQcMismatch; _24 = reject_if::<CertError>(move _25, move _37) => bb24;
+bb24: _23 = <std::result::Result<(), CertError> as Try>::branch(move _24) => bb25;
+bb25: _38 = discriminant(_23); switchInt(move _38) -> [0: bb26, 1: bb27, otherwise: bb3];
+bb26: _43 = copy Qc.view; _44 = copy TimeoutVote.view; _42 = @carriedAbove(move _43, move _44); _45 = CertError::HqAboveView; _41 = reject_if::<CertError>(move _42, move _45) => bb28;
+bb27: _39 = copy ((_23 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _39) => bb37;
+bb28: _40 = <std::result::Result<(), CertError> as Try>::branch(move _41) => bb29;
+bb29: _46 = discriminant(_40); switchInt(move _46) -> [0: bb31, 1: bb30, otherwise: bb3];
+bb30: _47 = copy ((_40 as Break).0: std::result::Result<std::convert::Infallible, crypto::CertError>); _0 = <std::result::Result<(), CertError> as FromResidual<std::result::Result<Infallible, CertError>>>::from_residual(copy _47) => bb37;
+bb31: _56 = no_retag copy ((*_1).0: &dyn crypto::Crypto); _52 = TimeoutVote::preimage(copy _2) => bb32;
+bb32: _51 = &_52; _50 = <@Vec<u8> as Deref>::deref(copy _51) => bb33;
+bb33: _53 = &TimeoutVote.sig; _49 = <dyn Crypto as Crypto>::verify(copy _56, copy _10, copy _50, copy _53) => bb34;
+bb34: _48 = core::bool::<impl bool>::then_some::<()>(move _49, const ()) => bb35;
+bb35: _54 = CertError::BadSignature; _0 = @Option::<()>::ok_or::<CertError>(move _48, move _54) => bb36;
+bb36: drop(_52) => bb37;
+bb37: return;""",
     'verifyTimeout': """std::result::Result<(), CertError>
 bb0: _4 = Verifier::<'_>::verify_timeout_signature(copy _1, copy _2) => bb1;
 bb1: _3 = <std::result::Result<(), CertError> as Try>::branch(move _4) => bb2;
@@ -383,13 +394,16 @@ two closures (`machine/timeout.rs`) and `Core::n`, `TimeoutVote::hq` and
 Read from the MIR: the size test `timeouts.len() {o['tooFew']} q` (`TooFew`), the mismatch
 tests `height {o['heightMismatch']}` and `view {o['viewMismatch']}`, `same.len() {o['enough']} q`,
 the `high_tc` test `tc.view {o['highTcBelow']} view`, the filter `t.view {o['sameView']} view`,
-and in `verify_timeout_signature` the carried QC's kind `{o['timeoutKind']}`, height test
-`{o['carriedHeight']}` and the `hq` test `qc.view {o['carriedAbove']} timeout.view` (`HqAboveView`). -/
+and in `verify_timeout_signature` the load test (`MalformedBitmap`: `Bitmap::is_well_formed`
+over `Committee::n`, `CompiledSignerKeys.widthOK`), the carried QC's kind `{o['timeoutKind']}`,
+height test `{o['carriedHeight']}` and the `hq` test `qc.view {o['carriedAbove']} timeout.view`
+(`HqAboveView`). -/
 namespace Sumeragi.CompiledFormTcProgram
 
 open CompiledVerifierProgram CompiledTcVerifierProgram CompiledPoolProgram
 
-/-- `TimeoutVote {{ instance, epoch, height, view, high_pqc, signer, sig }}`. -/
+/-- `TimeoutVote {{ instance, epoch, height, view, high_pqc, signer, sig, load }}`; `load` is the
+bytes of the signed load attestation (§2.1). -/
 structure TimeoutVote where
   instanceId : VotePreimage.Hash32
   epoch : UInt64
@@ -399,14 +413,15 @@ structure TimeoutVote where
   highPqc : Option Qc
   signer : Nat
   sig : Nat
+  load : List UInt8
   deriving DecidableEq
 
 /-- `TimeoutVote::hq`: the view of the carried `PrepareQC`. -/
 def hq (t : TimeoutVote) : Option UInt64 := t.highPqc.map (fun qc => qc.fields.view)
 
-/-- `TimeoutVote::preimage`: `tmo_preimage(instance, epoch, height, view, hq)`. -/
+/-- `TimeoutVote::preimage`: `tmo_preimage(instance, epoch, height, view, hq, &load)`. -/
 def preimage (tmo : TmoArgs → List UInt8) (t : TimeoutVote) : List UInt8 :=
-  tmo ⟨t.instanceId, t.epoch, t.epochContext, t.height, t.view, hq t⟩
+  tmo ⟨t.instanceId, t.epoch, t.epochContext, t.height, t.view, hq t, t.load⟩
 
 /-- `Crypto::verify(pk, msg, sig)`. -/
 abbrev Verify := Nat → List UInt8 → Nat → Bool
@@ -428,7 +443,8 @@ def verifyTimeoutSignature (v : Verifier) (verify : Verify) (tmo : TmoArgs → L
   match key v t.instanceId t.epoch t.epochContext t.signer with
   | .error e => .error e
   | .ok pk =>
-    match carriedCheck t with
+    if !CompiledSignerKeys.widthOK v.members.length t.load then .error .malformedBitmap
+    else match carriedCheck t with
     | .error e => .error e
     | .ok () => if verify pk (preimage tmo t) t.sig then .ok () else .error .badSignature
 
@@ -477,7 +493,7 @@ def formTc (n : Nat) (aggregate : List Nat → Option Nat) (timeouts : List Time
       match aggregate (ordered.map TimeoutVote.sig) with
       | none => none
       | some sig => some ⟨first.instanceId, first.epoch, first.epochContext, first.height, first.view,
-          ordered.map (fun t => ⟨t.signer, hq t⟩), sig, high⟩
+          ordered.map (fun t => ⟨t.signer, hq t, t.load⟩), sig, high⟩
 
 /-- The timeouts `try_form_tc(view)` passes to `form_tc`. -/
 def sameView (timeouts : List (Option TimeoutVote)) (view : UInt64) : List TimeoutVote :=

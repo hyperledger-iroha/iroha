@@ -120,6 +120,9 @@ pub enum Strategy {
     ForgeEchoes,
     /// Broadcast a certificate with q + 1 genuine votes to test exact-quorum rejection.
     OverAggregate,
+    /// Re-sign every own timeout with a load attesting work at every leader (`true`) or at
+    /// none (`false`): a faulty signer's two directions against the header rule (§2.1).
+    AttestLoad(bool),
 }
 
 /// `(instance, kind, h, v, block hash, result)` of votes collected for a short certificate.
@@ -557,6 +560,22 @@ impl World {
                         s.high_pqc = None;
                         msg = WireMessage::Status(Box::new(s));
                     }
+                    (Strategy::AttestLoad(attest), WireMessage::Timeout(t))
+                        if Some(t.signer) == own_index =>
+                    {
+                        let mut t = (**t).clone();
+                        let n = self.instances[inst].committee(t.height).n();
+                        t.load = if *attest {
+                            full_load(n)
+                        } else {
+                            Bitmap::new(n)
+                        };
+                        t.sig = self
+                            .byz_signer(r)
+                            .sign(&t.preimage())
+                            .expect("fixture signing succeeds");
+                        msg = WireMessage::Timeout(Box::new(t));
+                    }
                     (Strategy::RewriteResult, WireMessage::Qc(q)) => {
                         let mut q = q.clone();
                         q.result = Hash32([0x5e; 32]);
@@ -659,6 +678,7 @@ impl World {
                                     t.height,
                                     t.view,
                                     None,
+                                    &t.load,
                                 );
                                 let mut t2 = (**t).clone();
                                 t2.high_pqc = None;
@@ -751,8 +771,11 @@ impl World {
                                 availability_digest: crate::types::Hash32::ZERO,
                                 payload_len: u32::try_from(payload.len())
                                     .expect("bounded simulated payload"),
-                                skipped_leaders: topo
-                                    .skipped_leader_keys(&committee, p.proposal.view),
+                                skipped_leaders: topo.skipped_leader_keys(
+                                    &committee,
+                                    p.proposal.view,
+                                    Some(&min),
+                                ),
                                 ..p.proposal.header.clone()
                             };
                             let header = BlockHeader {
@@ -939,6 +962,7 @@ impl World {
                 .map(|t| TcEntry {
                     signer: t.signer,
                     hq: t.hq(),
+                    load: t.load.clone(),
                 })
                 .collect(),
             agg_sig: aggregate(&chosen.iter().map(|t| t.sig).collect::<Vec<_>>()),
@@ -983,6 +1007,7 @@ impl World {
                     .map(|t| TcEntry {
                         signer: t.signer,
                         hq: t.hq(),
+                        load: t.load.clone(),
                     })
                     .collect(),
                 agg_sig: aggregate(&chosen.iter().map(|t| t.sig).collect::<Vec<_>>()),
@@ -1264,7 +1289,10 @@ impl World {
         match msg {
             WireMessage::Timeout(t) if t.height == h => {
                 if self.adv.split_timeouts.insert((inst, h, t.view)) {
-                    let msgs = preimage::tmo_preimage(&instance, &epoch, h, t.view, None);
+                    // The faulty signer attests load at every leader (§2.1 (a): at most `f`
+                    // such entries never name an idle leader).
+                    let load = full_load(committee.n());
+                    let msgs = preimage::tmo_preimage(&instance, &epoch, h, t.view, None, &load);
                     let timeout = TimeoutVote {
                         epoch,
                         instance,
@@ -1276,6 +1304,7 @@ impl World {
                             .byz_signer(r)
                             .sign(&msgs)
                             .expect("fixture signing succeeds"),
+                        load,
                     };
                     self.byz_send_all(r, h, WireMessage::Timeout(Box::new(timeout)), at);
                 }
@@ -1485,6 +1514,7 @@ impl World {
                         };
                         self.byz_send_all(r, height, WireMessage::Vote(vote), now);
                         let tv = view + 1_000_000_000;
+                        let load = Bitmap::new(committee.n());
                         let tmo = TimeoutVote {
                             epoch,
                             instance,
@@ -1493,8 +1523,11 @@ impl World {
                             high_pqc: None,
                             signer: index,
                             sig: signer
-                                .sign(&preimage::tmo_preimage(&instance, &epoch, height, tv, None))
+                                .sign(&preimage::tmo_preimage(
+                                    &instance, &epoch, height, tv, None, &load,
+                                ))
                                 .expect("fixture signing succeeds"),
+                            load,
                         };
                         self.byz_send_all(r, height, WireMessage::Timeout(Box::new(tmo)), now);
                         let far = self.forged_qc(r, VoteKind::Commit, height + 1_000, 0);
@@ -1566,12 +1599,15 @@ impl World {
                 }
                 Strategy::CpuFlood => {
                     let q = committee.q();
-                    // A TC whose q entries all carry distinct `hq`: q + 1 pairings to reject.
+                    // A TC whose q entries all carry distinct `(hq, load)`: q + 1 pairings to
+                    // reject.
                     let tview = view + u64::try_from(q).unwrap_or(1);
                     let entries: Vec<TcEntry> = (0..u32::try_from(q).unwrap_or(1))
                         .map(|s| TcEntry {
                             signer: s,
                             hq: (s > 0).then(|| u64::from(s) - 1),
+                            load: Bitmap::from_indices(committee.n(), [s])
+                                .unwrap_or_else(|| Bitmap::new(committee.n())),
                         })
                         .collect();
                     let high = self.forged_qc(
@@ -1615,6 +1651,7 @@ impl World {
                             high_pqc: None,
                             signer: s,
                             sig: junk_sig(self.adv.counter),
+                            load: Bitmap::new(committee.n()),
                         };
                         self.byz_send_all(r, height, WireMessage::Timeout(Box::new(tmo)), now);
                     }
@@ -2133,4 +2170,10 @@ mod tests {
             "a distinct row is still corrupted"
         );
     }
+}
+
+/// The load attestation of a committee of `n` naming every member (a faulty signer attesting
+/// work at every leader, §2.1).
+fn full_load(n: usize) -> Bitmap {
+    Bitmap::from_indices(n, (0..n).map(crate::types::index_of)).unwrap_or_else(|| Bitmap::new(n))
 }

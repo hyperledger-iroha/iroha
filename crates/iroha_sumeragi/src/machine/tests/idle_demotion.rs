@@ -3,20 +3,19 @@
 //! An idle chain proposes nothing (§6.10), so every view times out and timeout certificates
 //! advance the view (§9.3). These tests check that a validator that stayed honest and
 //! responsive through such a period is not demoted when work finally arrives, whatever view
-//! the work arrives in, and that an idle period does not reinstate a crashed member.
+//! the work arrives in, that an idle period does not reinstate a crashed member, and that a
+//! leader that crashed under load is still demoted.
 //!
-//! A committed header whose `skipped_leaders` names more than `f` members is no demotion
-//! evidence (§2.1, `topology::skip_is_evidence`): at most `f` members are faulty, so such a
-//! header skipped an honest leader, and the committed data cannot tell which. Work arriving
-//! within the first `f` views of an idle height commits data identical to a crash of those
-//! views' leaders under load, which every header rule must demote; only signed load
-//! attestations (§15) can separate the two, and `idle_arrival_within_f_views_matches_a_crash`
-//! pins that boundary.
+//! A header names a failed leader only when `f + 1` timeouts of its justifying TC attest load
+//! at that leader's view (§2.1). The tests cover both outcomes of guarantee (b′) and both
+//! directions in which a faulty minority could try to move them: attesting load nobody honest
+//! held, and denying load that every live honest member held.
 
 use super::cluster::Cluster;
 use crate::{
     api::{Event, LocalParams},
     machine::Build,
+    message::WireMessage,
     types::{ChainParams, Millis, ValidatorIndex},
 };
 
@@ -39,9 +38,10 @@ fn idle_until_view(c: &mut Cluster, live: &[usize], view: u64, limit: Millis) {
     }
 }
 
-/// Work arrives: the builder answers with a payload and every waiting leader is woken.
+/// Work arrives: every running driver reports it (`Event::Work`, §2.1), the builder answers with
+/// a payload and every waiting leader is woken.
 fn deliver_work(c: &mut Cluster, live: &[usize]) {
-    c.idle = false;
+    c.set_idle(false, 1);
     for i in live {
         let core = c.nodes[*i].core.as_ref().expect("running");
         if let Build::IdleWait { req, .. } | Build::Requested { req, .. } = core.build {
@@ -117,13 +117,13 @@ fn idle_period_never_demotes_a_responsive_leader() {
 }
 
 /// Claim 1, steering: whoever controls when the first transaction arrives chooses the view of
-/// the first fresh block, hence its `skipped_leaders` prefix. For every arrival view
-/// `f + 1 ..= a_h` (`2..=4` at n = 4) of an all-honest idle chain, nobody may be demoted.
+/// the first fresh block. For every arrival view `1 ..= a_h` of an all-honest idle chain,
+/// including those within the first `f` views, nobody may be demoted.
 #[test]
 fn idle_arrival_view_never_selects_a_demotion() {
     let live = [0usize, 1, 2, 3];
     let mut outcomes = Vec::new();
-    for arrival in 2..=4u64 {
+    for arrival in 1..=4u64 {
         let mut c = Cluster::with(4, LocalParams::default(), ChainParams::default(), true);
         idle_until_view(&mut c, &live, arrival, 400_000);
         deliver_work(&mut c, &live);
@@ -158,7 +158,7 @@ fn idle_period_keeps_a_crashed_member_demoted() {
         c.run_until(c.now + 250);
     }
     // Load stops: the builder answers EMPTY from now on.
-    c.idle = true;
+    c.set_idle(true, 0);
     let h0 = live
         .iter()
         .map(|i| c.nodes[*i].core.as_ref().unwrap().height)
@@ -204,23 +204,24 @@ fn idle_period_keeps_a_crashed_member_demoted() {
     );
 }
 
-/// The boundary of every rule over committed data: work arriving in view 1 of an idle n = 4
-/// height (`1 ≤ f` skipped views) commits the same header fields as a crash of `L(1, 0)` under
-/// load, so both demote `L(1, 0)`. A crashed leader must be demoted (P4), hence so is the idle
-/// one; separating them needs signed load attestations in timeout certificates (§15).
+/// Work arriving in view 1 of an idle n = 4 height and a crash of `L(1, 0)` under load both
+/// commit height 1 at view 1, but only the crash is attested: the idle run names nobody and
+/// demotes nobody, the crash run names and demotes the crashed leader (P4).
 #[test]
-fn idle_arrival_within_f_views_matches_a_crash() {
+fn idle_arrival_within_f_views_differs_from_a_crash() {
     let live = [0usize, 1, 2, 3];
     let mut idle = Cluster::with(4, LocalParams::default(), ChainParams::default(), true);
     idle_until_view(&mut idle, &live, 1, 400_000);
     deliver_work(&mut idle, &live);
     let idle_d3 = demoted_at(&mut idle, &live, 3, 120_000);
     let idle_header = idle.blocks.get(&1).expect("height 1").header().clone();
-    let first = idle
-        .v
-        .committee
-        .index_of(&idle_header.skipped_leaders[0])
-        .expect("member");
+    let first = idle.nodes[0]
+        .core
+        .as_ref()
+        .unwrap()
+        .topology_of(1)
+        .unwrap()
+        .leader(0);
     let mut crash = Cluster::with(4, LocalParams::default(), ChainParams::default(), false);
     crash.crash(usize::try_from(first).unwrap());
     let running: Vec<usize> = live
@@ -230,10 +231,99 @@ fn idle_arrival_within_f_views_matches_a_crash() {
         .collect();
     let crash_d3 = demoted_at(&mut crash, &running, 3, 120_000);
     let crash_header = crash.blocks.get(&1).expect("height 1").header().clone();
+    eprintln!(
+        "idle: origin_view {} skipped {:?} D_3 {idle_d3:?}; crash of {first}: origin_view {} \
+         skipped {:?} D_3 {crash_d3:?}",
+        idle_header.origin_view,
+        idle_header.skipped_leaders.len(),
+        crash_header.origin_view,
+        crash_header.skipped_leaders.len(),
+    );
     assert_eq!(idle_header.origin_view, 1);
     assert_eq!(crash_header.origin_view, 1);
-    assert_eq!(idle_header.skipped_leaders, crash_header.skipped_leaders);
-    assert_eq!(idle_header.proposer, crash_header.proposer);
-    assert_eq!(idle_d3, vec![first]);
-    assert_eq!(crash_d3, idle_d3);
+    assert!(
+        idle_header.skipped_leaders.is_empty(),
+        "nobody attested the idle view"
+    );
+    assert_eq!(
+        crash_header.skipped_leaders,
+        vec![crash.v.committee.get(first).unwrap().clone()]
+    );
+    assert!(
+        idle_d3.is_empty(),
+        "idle arrival within f views demotes nobody"
+    );
+    assert_eq!(crash_d3, vec![first], "a crash under load is demoted (P4)");
+}
+
+/// Re-sign every timeout node `byz` sends with the load `load` (a faulty signer).
+fn forge_loads(c: &mut Cluster, byz: usize, load: crate::types::Bitmap) {
+    let signer = c.v.signer(u32::try_from(byz).unwrap()).clone();
+    c.rewrite = Box::new(move |from, msg| {
+        if from != byz {
+            return;
+        }
+        if let WireMessage::Timeout(t) = msg {
+            t.load = load.clone();
+            t.sig = crate::crypto::Signer::sign(&signer, &t.preimage()).expect("fixture signing");
+        }
+    });
+}
+
+/// Byzantine direction 1 of (c): a faulty member attests load at every leader of an idle chain.
+/// No honest member held work, so at most `f` entries carry any bit: nobody is named or demoted
+/// (requirement (a)).
+#[test]
+fn faulty_load_attestation_never_names_an_idle_leader() {
+    let live = [0usize, 1, 2, 3];
+    for byz in [1usize, 3] {
+        let mut c = Cluster::with(4, LocalParams::default(), ChainParams::default(), true);
+        let every = crate::types::Bitmap::from_indices(4, [0, 1, 2, 3]).unwrap();
+        forge_loads(&mut c, byz, every);
+        idle_until_view(&mut c, &live, 3, 400_000);
+        deliver_work(&mut c, &live);
+        let d3 = demoted_at(&mut c, &live, 3, 120_000);
+        let header = c.blocks.get(&1).expect("height 1").header().clone();
+        assert!(header.origin_view >= 3);
+        assert!(
+            header.skipped_leaders.is_empty(),
+            "faulty {byz} alone named {:?}",
+            header.skipped_leaders
+        );
+        assert!(d3.is_empty(), "faulty {byz} alone demoted {d3:?}");
+    }
+}
+
+/// Byzantine direction 2 of (c): n = 7, the leader of view 0 crashed under load and a second
+/// faulty member denies load in its timeouts. The five honest live members (`2f + 1`) all held
+/// work, so every TC carries at least `f + 1` of their attestations: the crashed leader is named
+/// and demoted (requirement (b′), P4).
+#[test]
+fn faulty_load_denial_never_unnames_a_loaded_failure() {
+    let mut c = Cluster::with(7, LocalParams::default(), ChainParams::default(), false);
+    let crashed = c.nodes[0]
+        .core
+        .as_ref()
+        .unwrap()
+        .topology_of(1)
+        .unwrap()
+        .leader(0);
+    let crashed = usize::try_from(crashed).unwrap();
+    let denier = (crashed + 1) % 7;
+    forge_loads(&mut c, denier, crate::types::Bitmap::new(7));
+    c.crash(crashed);
+    let running: Vec<usize> = (0..7).filter(|i| *i != crashed).collect();
+    let d3 = demoted_at(&mut c, &running, 3, 200_000);
+    let header = c.blocks.get(&1).expect("height 1").header().clone();
+    assert_eq!(header.origin_view, 1);
+    assert_eq!(
+        header.skipped_leaders,
+        vec![
+            c.v.committee
+                .get(u32::try_from(crashed).unwrap())
+                .unwrap()
+                .clone()
+        ]
+    );
+    assert_eq!(d3, vec![u32::try_from(crashed).unwrap()]);
 }

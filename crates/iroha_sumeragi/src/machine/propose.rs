@@ -295,9 +295,11 @@ impl Core {
             availability_digest: crate::types::Hash32::ZERO,
             payload_len: u32::try_from(payload.as_slice().len()).unwrap_or(u32::MAX),
             proposer: me.index,
-            skipped_leaders: self
-                .topo
-                .skipped_leader_keys(&self.cfg.committee, self.view),
+            skipped_leaders: self.topo.skipped_leader_keys(
+                &self.cfg.committee,
+                self.view,
+                justify.as_ref(),
+            ),
             control_witness: *control_witness,
         };
         self.fresh_build

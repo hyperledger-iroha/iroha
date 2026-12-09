@@ -280,6 +280,7 @@ pub(crate) fn generic_maximum_control_messages() -> Option<Vec<WireMessage>> {
             .map(|&signer| TcEntry {
                 signer,
                 hq: Some(u64::MAX - 2),
+                load: signers.clone(),
             })
             .collect(),
         agg_sig: AggregateSignature([10; SIGNATURE_LEN]),
@@ -314,6 +315,7 @@ pub(crate) fn generic_maximum_control_messages() -> Option<Vec<WireMessage>> {
             high_pqc: Some(qc(VoteKind::Prepare, u64::MAX - 2)),
             signer: ValidatorIndex::MAX,
             sig: Signature([12; SIGNATURE_LEN]),
+            load: signers.clone(),
         })),
         WireMessage::Tc(Box::new(tc.clone())),
         WireMessage::Status(Box::new(Status {
@@ -1049,6 +1051,7 @@ mod tests {
                 high_pqc: None,
                 signer: 1,
                 sig: sig(rng),
+                load: Bitmap::new(4),
             })),
             4 => WireMessage::Tc(Box::new(TimeoutCert {
                 instance,
@@ -1058,6 +1061,7 @@ mod tests {
                 entries: vec![TcEntry {
                     signer: 0,
                     hq: None,
+                    load: Bitmap::new(4),
                 }],
                 agg_sig: AggregateSignature([7; SIGNATURE_LEN]),
                 high_pqc: None,

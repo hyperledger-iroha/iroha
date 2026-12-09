@@ -1,4 +1,5 @@
-//! Emit pacemaker vectors (spec §9) from the stock Rust `iroha_sumeragi::pacemaker`.
+//! Emit pacemaker vectors (spec §9, and the §2.1 load sample) from the stock Rust
+//! `iroha_sumeragi::pacemaker`.
 //!
 //! Every line is `<op> <args…> = <expected…>`. The Makoto checker replays the arguments
 //! and must print exactly the expected text. The arguments are decimal `u64` values.
@@ -11,9 +12,9 @@ use iroha_sumeragi::{
     availability::recommended_data_availability_layout,
     pacemaker::{
         self, FRAME_OVERHEAD, MAX_VIEW_TIMEOUT, Pacemaker, StartChange, anchor, ceil_log2,
-        effective_t_max, ewma, exec_retry_delay, level_cap, minimum_transport_frame_bytes,
-        propose_allowance, retransmit_spacing, t_req_nominal, validate_chain, validate_local,
-        view_timeout,
+        effective_t_max, ewma, exec_retry_delay, level_cap, load_sample,
+        minimum_transport_frame_bytes, propose_allowance, retransmit_spacing, t_req_nominal,
+        validate_chain, validate_local, view_timeout,
     },
     types::{ChainParams, Committee, EpochConfig, EpochId, Hash32, HeightConfig, PublicKey},
 };
@@ -287,8 +288,8 @@ fn free_functions(rng: &mut Rng, out: &mut String, cases: usize) {
         )
         .unwrap();
         writeln!(out, "level_cap {base} {max} = {}", level_cap(base, max)).unwrap();
-        let x = rng.word();
-        writeln!(out, "ceil_log2 {x} = {}", ceil_log2(x)).unwrap();
+        let word = rng.word();
+        writeln!(out, "ceil_log2 {word} = {}", ceil_log2(word)).unwrap();
         let n = seats(rng);
         let local = random_local(rng, n);
         let chain = random_chain(rng);
@@ -359,6 +360,23 @@ fn free_functions(rng: &mut Rng, out: &mut String, cases: usize) {
             option_words(prop),
             chain_words(&chain),
             anchor(enter, view, prop, &chain, build)
+        )
+        .unwrap();
+        // The §2.1 load sample at, just before or just after the anchor, or at any time.
+        let at = anchor(enter, view, prop, &chain, build);
+        let now = match rng.below(4) {
+            0 => at.saturating_sub(1),
+            1 => at,
+            2 => at.saturating_add(1),
+            _ => rng.word(),
+        };
+        let (work, accepted) = (rng.below(2) == 1, rng.below(2) == 1);
+        writeln!(
+            out,
+            "load_sample {now} {at} {} {} = {}",
+            u64::from(work),
+            u64::from(accepted),
+            option_text(load_sample(now, at, work, accepted).map(u64::from))
         )
         .unwrap();
         let (a, b) = (rng.word(), rng.word());

@@ -42,7 +42,7 @@ def xR : SafetyRecord where
   proposalSignature := none
   prepare := some ⟨0, fx.blockHash, fx.result⟩
   prepareSignature := some 42
-  timeout := some ⟨0, some rawQc⟩
+  timeout := some ⟨0, some rawQc, [0]⟩
   lock := some rawQc
   highTc := some rawTc
 
@@ -93,6 +93,8 @@ def coreR : CompiledRestore.CoreView SafetyRecord where
   verifyTc := fun _ _ => true
   prepareSigOk := fun _ => true
   proposalSigOk := fun _ => true
+  n := 4
+  loadFits := fun _ _ => true
 
 /-- **The compiled `record_matches_tip` accepts the record.** -/
 theorem tipR : CompiledRestore.matchesTip coreR (toRestore xR) = true := by
@@ -123,7 +125,7 @@ theorem lock_restored_kind : rawQc.fields.kind = .prepare := lock_restored.kind
 
 /-- **The record's timeout as a reservation** (`Ev.recordedRestored`). -/
 theorem recorded_restored : CRecorded B D (0, some rawQc) :=
-  Ev.recordedRestored rinR ⟨0, some rawQc⟩ rfl (fun qc h => by cases h; exact qcBridge)
+  Ev.recordedRestored rinR ⟨0, some rawQc, [0]⟩ rfl (fun qc h => by cases h; exact qcBridge)
 
 theorem recorded_restored_carried : CompiledTimeoutPool.RecordCarried H (0, some rawQc) :=
   recorded_restored.carried
@@ -146,12 +148,12 @@ def sign0 (a : CompiledSigningProgram.TimeoutSignerArgs) : Option Nat :=
 
 def ctx0 : CompiledSigningProgram.TimeoutBuildContext := ⟨0, 0, 5⟩
 
-def vote0 : CompiledSigningProgram.BuiltTimeoutVote Qc := ⟨0, 0, 5, 0, some rawQc, 0, 77⟩
+def vote0 : CompiledSigningProgram.BuiltTimeoutVote Qc := ⟨0, 0, 5, 0, some rawQc, 0, 77, [0]⟩
 
-def tv0 : CompiledFormTcProgram.TimeoutVote := ⟨hash0, 0, hash0, 5, 0, some rawQc, 0, 77⟩
+def tv0 : CompiledFormTcProgram.TimeoutVote := ⟨hash0, 0, hash0, 5, 0, some rawQc, 0, 77, [0]⟩
 
 theorem emitted0 :
-    CompiledSigningProgram.buildTimeoutNormal CompiledTimeoutPool.qcView ctx0 ctx0 0 0 0 (some rawQc) sign0 =
+    CompiledSigningProgram.buildTimeoutNormal CompiledTimeoutPool.qcView ctx0 ctx0 0 0 0 (some rawQc) [0] sign0 =
       some vote0 := rfl
 
 theorem logged0 : ∀ k, C4.members[0]? = some k → C4.Honest k →

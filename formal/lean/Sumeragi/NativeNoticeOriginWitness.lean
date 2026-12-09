@@ -41,10 +41,10 @@ theorem twoJobs :
       (.commit (block := c2.block) (qc := c2.qc) rfl)).step
       (.other (some .commit) none [] [])).step
       (.publish (o := still) (now := 0) (d := .committed (.ok 7)) rfl
-        ⟨rfl, rfl, rfl, rfl, rfl, ⟨[], rfl⟩, rfl⟩)).step
+        ⟨rfl, rfl, rfl, rfl, rfl, ⟨[], [], rfl⟩, rfl⟩)).step
       (.other (some .commit) none [] [])).step
       (.publish (o := still) (now := 0) (d := .committed (.ok 8)) rfl
-        ⟨rfl, rfl, rfl, rfl, rfl, ⟨[], rfl⟩, rfl⟩)).step
+        ⟨rfl, rfl, rfl, rfl, rfl, ⟨[], [], rfl⟩, rfl⟩)).step
       (.collect (o := noRoute) rfl))
   exact ⟨_, _, r, r.inv (start_inv 0), rfl, rfl, rfl, rfl, rfl, rfl⟩
 
@@ -71,7 +71,7 @@ theorem retriedAppend :
       (.quietDone (o := still) (now := 0) (d := .appended true) rfl ⟨rfl, rfl, [], rfl⟩)).step
       (.other (some .commit) none [] [])).step
       (.publish (o := still) (now := 0) (d := .committed (.ok 7)) rfl
-        ⟨rfl, rfl, rfl, rfl, rfl, ⟨[], rfl⟩, rfl⟩)).step
+        ⟨rfl, rfl, rfl, rfl, rfl, ⟨[], [], rfl⟩, rfl⟩)).step
       (.collect (o := noRoute) rfl))
   exact ⟨_, _, r, r.inv (start_inv 0), rfl, rfl, rfl, rfl, rfl, rfl⟩
 
@@ -87,7 +87,7 @@ theorem oneJobInputs (b : DriverPersistence.Backoff) :
       (.commit (block := Example.job.block) (qc := Example.job.qc) rfl)).step
       (.other (some .commit) none [] [])).step
       (.publish (o := still) (now := 0) (d := .committed (.ok 7)) rfl
-        ⟨rfl, rfl, rfl, rfl, rfl, ⟨[], rfl⟩, rfl⟩)).step
+        ⟨rfl, rfl, rfl, rfl, rfl, ⟨[], [], rfl⟩, rfl⟩)).step
       (.collect (o := noRoute) rfl)
   refine ⟨_, _, r, rfl, fun p mem => ?_, inputsLocal (r.inv (start_inv 0)) _ b false [] (by simp)⟩
   have : p = (Example.job, 7) := by simpa using mem
@@ -148,7 +148,7 @@ theorem twoJobsStaged :
         ⟨⟨rfl, rfl, [], rfl⟩, rfl, rfl, rfl, rfl, rfl, rfl⟩)).step
       (.step rfl rfl rfl)).step
       (.publish (o := still) (now := 0) (d := .committed (.ok 7)) still_stageFree rfl
-        ⟨⟨rfl, rfl, rfl, rfl, rfl, ⟨[], rfl⟩, rfl⟩, rfl, rfl, rfl, rfl⟩)).step
+        ⟨⟨rfl, rfl, rfl, rfl, rfl, ⟨[], [], rfl⟩, rfl⟩, rfl, rfl, rfl, rfl⟩)).step
       (.step rfl rfl rfl)).step
       (.preparedDone (o := still) (now := 0) (d := .prepared (.ok (some 5))) still_stageFree rfl
         ⟨⟨rfl, rfl, [], rfl⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)).step
@@ -157,7 +157,7 @@ theorem twoJobsStaged :
         ⟨⟨rfl, rfl, [], rfl⟩, rfl, rfl, rfl, rfl, rfl, rfl⟩)).step
       (.step rfl rfl rfl)).step
       (.publish (o := still) (now := 0) (d := .committed (.ok 8)) still_stageFree rfl
-        ⟨⟨rfl, rfl, rfl, rfl, rfl, ⟨[], rfl⟩, rfl⟩, rfl, rfl, rfl, rfl⟩)).step
+        ⟨⟨rfl, rfl, rfl, rfl, rfl, ⟨[], [], rfl⟩, rfl⟩, rfl, rfl, rfl, rfl⟩)).step
       (.collect (o := noRoute) noRoute_stageFree rfl))
   refine ⟨_, _, r, rfl, rfl, rfl, rfl, fun b h hres =>
     ⟨(NativeNoticeStages.published_trace (x := c1) (cfg := 7) (ms := cleanRecord c1) r ?_ b h hres).1,
@@ -203,7 +203,7 @@ theorem retriedAppendStaged :
         ⟨⟨rfl, rfl, [], rfl⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩)).step
       (.step rfl rfl rfl)).step
       (.publish (o := still) (now := 0) (d := .committed (.ok 7)) still_stageFree rfl
-        ⟨⟨rfl, rfl, rfl, rfl, rfl, ⟨[], rfl⟩, rfl⟩, rfl, rfl, rfl, rfl⟩)).step
+        ⟨⟨rfl, rfl, rfl, rfl, rfl, ⟨[], [], rfl⟩, rfl⟩, rfl, rfl, rfl, rfl⟩)).step
       (.collect (o := noRoute) noRoute_stageFree rfl))
   refine ⟨_, _, r, rfl, rfl, rfl, rfl, fun b h hres =>
     (NativeNoticeStages.published_trace (x := c1) (cfg := 7) (ms := retriedRecord c1) r ?_ b h hres).1⟩

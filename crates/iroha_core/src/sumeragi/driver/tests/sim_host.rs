@@ -350,7 +350,7 @@ impl Host for DriverHost {
             Done::Discarded { .. } => Completion::Exec(ExecDone::Discarded),
             Done::Prepared { result, .. } => Completion::Exec(ExecDone::Prepared(Ok(result))),
             Done::Committed { config, .. } => {
-                Completion::Exec(ExecDone::Committed(Ok(Box::new(config))))
+                Completion::Exec(ExecDone::Committed(Ok(Box::new(config)), None))
             }
         };
         self.complete_kernel(completion);

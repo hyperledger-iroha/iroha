@@ -211,6 +211,7 @@ fn inject_poison(w: &mut World) {
             rep.host.deliver(Event::PayloadReady { req });
         }
         w.refresh(r);
+        w.sync_work(r);
     }
 }
 

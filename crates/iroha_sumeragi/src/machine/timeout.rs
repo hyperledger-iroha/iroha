@@ -41,18 +41,35 @@ impl Core {
             self.pm.failed_with_proposal = true;
         }
         self.timeout_view = Some(w);
-        let carried = reserved
-            .map_or_else(|| self.high_pqc.clone(), |t| t.high_pqc)
-            .filter(|_| !cfg!(sumeragi_mutation = "MS8"));
+        // MLA7: the load of the timed-out view is read at signing instead of at its anchor.
+        #[cfg(sumeragi_mutation = "MLA7")]
+        if self.work && w == self.view {
+            self.attest_load();
+        }
+        // A retried timeout re-signs exactly the recorded `(hq, load)` (S4).
+        // MLA6: the retry signs the current load instead of the recorded one.
+        let (carried, load) = reserved.map_or_else(
+            || (self.high_pqc.clone(), self.current_load()),
+            |t| {
+                let load = if cfg!(sumeragi_mutation = "MLA6") {
+                    self.current_load()
+                } else {
+                    t.load
+                };
+                (t.high_pqc, load)
+            },
+        );
+        let carried = carried.filter(|_| !cfg!(sumeragi_mutation = "MS8"));
         #[cfg(not(sumeragi_mutation = "MS26"))]
         if let Some(record) = self.safety.as_mut() {
             record.timeout = Some(RecordedTimeout {
                 view: w,
                 high_pqc: carried.clone(),
+                load: load.clone(),
             });
         }
         self.persist();
-        let Some(timeout) = self.build_timeout(me, w, carried) else {
+        let Some(timeout) = self.build_timeout(me, w, carried, load) else {
             return;
         };
         self.mine.timeout = Some(timeout.clone());
@@ -61,15 +78,23 @@ impl Core {
         self.timeout_insert(timeout);
     }
 
-    /// Sign `TimeoutVote(h, w, high_pqc)` (also used to rebuild a recorded timeout, R4).
+    /// Sign `TimeoutVote(h, w, high_pqc, load)` (also used to rebuild a recorded timeout, R4).
     pub(super) fn build_timeout(
         &mut self,
         me: super::Me,
         w: u64,
         high_pqc: Option<crate::message::Qc>,
+        load: crate::types::Bitmap,
     ) -> Option<TimeoutVote> {
         let hq = high_pqc.as_ref().map(|qc| qc.view);
-        let msg = preimage::tmo_preimage(&self.instance, &self.cfg.epoch.id, self.height, w, hq);
+        let msg = preimage::tmo_preimage(
+            &self.instance,
+            &self.cfg.epoch.id,
+            self.height,
+            w,
+            hq,
+            &load,
+        );
         let sig = self.sign(
             me.slot,
             crate::api::SigningKind::Timeout,
@@ -85,6 +110,7 @@ impl Core {
             high_pqc,
             signer: me.index,
             sig,
+            load,
         })
     }
 
@@ -98,10 +124,13 @@ impl Core {
         };
         // Step 1: cheap rejects (an older view, or the stored `(view, hq)`), then the signature
         // and the carried PrepareQC (verified, or found in the cache, as part of the timeout).
-        if old
-            .as_ref()
-            .is_some_and(|o| o.view > t.view || (o.view == t.view && o.hq() == t.hq()))
-        {
+        // MLA5: a timeout differing only in its signed load is dropped as a duplicate.
+        if old.as_ref().is_some_and(|o| {
+            o.view > t.view
+                || (o.view == t.view
+                    && o.hq() == t.hq()
+                    && (o.load == t.load || cfg!(sumeragi_mutation = "MLA5")))
+        }) {
             return;
         }
         if self

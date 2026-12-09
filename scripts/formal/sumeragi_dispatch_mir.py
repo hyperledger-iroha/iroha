@@ -42,6 +42,7 @@ FIELD_NAMES = {
     "ApplicationControlBuilt": "message", "PayloadReady": "req", "Executed": "block_hash req outcome",
     "BodyAvailable": "block", "ManifestRejected": "manifest", "BlockApplied": "height block_hash header config",
     "PublicationRecoveryRequired": "height", "ApplyDiverged": "height block_hash local_result",
+    "Work": "pending",
 }
 REG = r"_\d+"
 CALL = re.compile(r"(_\d+) = (.+?)\((.*)\) -> \[return: (bb\d+), unwind(?:: bb\d+| continue)\];")
@@ -177,6 +178,9 @@ def apply_call(match, values, reads, ops, tag):
     elif name == "Core::finish_call":
         require(actual == ["self"], line)
         ops.append(".finish")
+    elif name == "Core::sample_load":
+        require(actual == ["self"], line)
+        ops.append(".sampleLoad")
     elif name == "std::vec::Vec::<Action>::push":
         require(actual == ["out", "haltAction"], line)
         ops.append(".publishHalt")
@@ -187,13 +191,19 @@ def apply_call(match, values, reads, ops, tag):
     return target
 
 
-def assign(line, values, ops, now, halted, out, tag, discriminant):
+def assign(line, values, ops, now, halted, out, tag, discriminant, work):
     lhs, delimiter, rhs = line.removesuffix(";").partition(" = ")
     require(delimiter and line.endswith(";"), line)
     if lhs in (now, halted):
         arg = read_operand(rhs, values)
         require((lhs, arg) in [(now, "maximum"), (halted, "someReason")], line)
         ops.append(".clock" if lhs == now else ".saveReason")
+        return
+    if lhs == work:
+        # `Event::Work { pending } => self.work = pending`: the only write of the work report.
+        arg = read_operand(rhs, values)
+        require(tag == "Work" and arg == ("field", 0), line)
+        ops.append(".setWork 0")
         return
     require(re.fullmatch(REG, lhs), line)
     if rhs in ("const true", "const false"):
@@ -246,6 +256,7 @@ def trace(graph, layout, mode, tag, discriminant, guards):
     now = f"((*_1).{layout['now']}: u64)"
     halted = f"((*_1).{layout['halted']}: std::option::Option<api::HaltReason>)"
     out = f"((*_1).{layout['out']}: std::vec::Vec<api::Action>)"
+    work = f"((*_1).{layout['work']}: bool)"
     values = {"_1": "self"}
     if mode == "handle":
         values.update({"_2": "incomingTime", "_3": "event"})
@@ -282,7 +293,7 @@ def trace(graph, layout, mode, tag, discriminant, guards):
             if call:
                 target = apply_call(call, values, reads, ops, tag)
                 continue
-            assign(line, values, ops, now, halted, out, tag, discriminant)
+            assign(line, values, ops, now, halted, out, tag, discriminant, work)
         require(target, f"unterminated {pc}")
         pc = target
 

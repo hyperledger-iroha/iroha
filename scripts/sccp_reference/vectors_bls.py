@@ -295,12 +295,14 @@ def allowlist_vectors() -> list[dict]:
         )
 
     body = lambda n: bytes((i * 7 + 3) % 256 for i in range(n))  # noqa: E731
+    # `bitmap(load)` of a 4-member committee attesting members 0 and 2 (`specs/sumeragi.md` §3.3).
+    LOAD = (1).to_bytes(4, "big") + b"\x05"  # noqa: N806
     allowed = (
         ("proposal_165", prefix(0x01) + body(80)),
         ("prepare_165", prefix(0x02) + body(80)),
         ("commit_165", prefix(0x03) + body(80)),
-        ("timeout_102_no_hq", prefix(0x04) + body(16) + b"\x00"),
-        ("timeout_110_with_hq", prefix(0x04) + body(16) + b"\x01" + body(8)),
+        ("timeout_107_no_hq", prefix(0x04) + body(16) + b"\x00" + LOAD),
+        ("timeout_115_with_hq", prefix(0x04) + body(16) + b"\x01" + body(8) + LOAD),
         ("echo_101", prefix(0x05) + body(16)),
         ("rs16_manifest_179", AVAILABILITY_TAG + b"\x00" + body(179 - len(AVAILABILITY_TAG) - 1)),
         ("rs16_row_219", AVAILABILITY_TAG + b"\x01" + body(219 - len(AVAILABILITY_TAG) - 1)),
@@ -311,8 +313,8 @@ def allowlist_vectors() -> list[dict]:
     for label, preimage in allowed:
         row(f"{label}_minus_1", preimage[:-1], False)
         row(f"{label}_plus_1", preimage + b"\x00", False)
-    row("timeout_102_flag_1", prefix(0x04) + body(16) + b"\x01", False)
-    row("timeout_110_flag_0", prefix(0x04) + body(16) + b"\x00" + body(8), False)
+    row("timeout_107_flag_1", prefix(0x04) + body(16) + b"\x01" + LOAD, False)
+    row("timeout_115_flag_0", prefix(0x04) + body(16) + b"\x00" + body(8) + LOAD, False)
     row("kind_0x06_165", prefix(0x06) + body(80), False)
     row("kind_0x00_165", prefix(0x00) + body(80), False)
     row("kind_0x07_165", prefix(0x07) + body(80), False)

@@ -182,6 +182,7 @@ fn sample_preimage(context: ConsensusContext) -> Vec<u8> {
             out.extend_from_slice(&HEIGHT.to_be_bytes());
             out.extend_from_slice(&3_u64.to_be_bytes());
             out.push(0x00);
+            out.extend_from_slice(&TIMEOUT_LOAD);
             out
         }
         ConsensusContext::TimeoutWithHighQc => {
@@ -190,6 +191,7 @@ fn sample_preimage(context: ConsensusContext) -> Vec<u8> {
             out.extend_from_slice(&3_u64.to_be_bytes());
             out.push(0x01);
             out.extend_from_slice(&2_u64.to_be_bytes());
+            out.extend_from_slice(&TIMEOUT_LOAD);
             out
         }
         ConsensusContext::Echo => {
@@ -208,6 +210,9 @@ fn sample_preimage(context: ConsensusContext) -> Vec<u8> {
         }
     }
 }
+
+/// `bitmap(load)` of a 4-member committee attesting members 0 and 2 (`specs/sumeragi.md` §3.3).
+const TIMEOUT_LOAD: [u8; 5] = [0, 0, 0, 1, 0x05];
 
 /// `att_preimage(h, bh, R)` (kind `0x06`): never allowlisted.
 fn attestation_preimage() -> Vec<u8> {
@@ -257,18 +262,18 @@ fn rejected_preimages() -> Vec<(String, Vec<u8>)> {
     let mut timeout_none_flagged = sample_preimage(ConsensusContext::TimeoutWithoutHighQc);
     timeout_none_flagged[TIMEOUT_HQ_OFFSET] = 0x01;
     cases.push((
-        "timeout_length_102_flag_0x01".to_owned(),
+        "timeout_length_107_flag_0x01".to_owned(),
         timeout_none_flagged,
     ));
     let mut timeout_some_unflagged = sample_preimage(ConsensusContext::TimeoutWithHighQc);
     timeout_some_unflagged[TIMEOUT_HQ_OFFSET] = 0x00;
     cases.push((
-        "timeout_length_110_flag_0x00".to_owned(),
+        "timeout_length_115_flag_0x00".to_owned(),
         timeout_some_unflagged,
     ));
     let mut timeout_bad_flag = sample_preimage(ConsensusContext::TimeoutWithoutHighQc);
     timeout_bad_flag[TIMEOUT_HQ_OFFSET] = 0x02;
-    cases.push(("timeout_length_102_flag_0x02".to_owned(), timeout_bad_flag));
+    cases.push(("timeout_length_107_flag_0x02".to_owned(), timeout_bad_flag));
     let mut manifest_kind_row = sample_preimage(ConsensusContext::AvailabilityManifest);
     manifest_kind_row[TAG_AVAILABILITY_SIGN.len()] = 0x01;
     cases.push((
@@ -319,7 +324,11 @@ fn dst_sig_is_the_ietf_min_pk_pop_suite_tag() {
 fn allowlist_accepts_every_row_at_its_exact_length() {
     for context in ConsensusContext::ALL {
         let preimage = sample_preimage(context);
-        assert_eq!(preimage.len(), context.preimage_len(), "{context:?}");
+        let (shortest, longest) = context.preimage_len_bounds();
+        assert!(
+            (shortest..=longest).contains(&preimage.len()),
+            "{context:?}"
+        );
         assert_eq!(ConsensusContext::of_preimage(&preimage), Some(context));
         let digest = ConsensusDigest::from_preimage(&preimage).expect("allowlisted");
         let expected: [u8; 32] = Sha256::digest(&preimage).into();
@@ -378,7 +387,7 @@ fn allowlist_admits_only_kinds_one_to_five_at_every_length() {
                 (0x01, 165) => Some(ConsensusContext::Proposal),
                 (0x02, 165) => Some(ConsensusContext::Prepare),
                 (0x03, 165) => Some(ConsensusContext::Commit),
-                (0x04, 102) => Some(ConsensusContext::TimeoutWithoutHighQc),
+                // An all-zero timeout declares a zero-byte load: never allowlisted.
                 (0x05, 101) => Some(ConsensusContext::Echo),
                 _ => None,
             };
@@ -411,12 +420,14 @@ fn availability_allowlist_admits_only_the_manifest_and_row_lengths() {
 #[test]
 fn timeout_allowlist_ties_the_high_qc_flag_to_the_length() {
     for flag in 0..=u8::MAX {
-        for (length, accepted_flag, context) in [
+        for (head, accepted_flag, context) in [
             (102, 0x00, ConsensusContext::TimeoutWithoutHighQc),
             (110, 0x01, ConsensusContext::TimeoutWithHighQc),
         ] {
             let mut preimage = sig_prefix(0x04);
-            preimage.resize(length, 0x00);
+            preimage.resize(head, 0x00);
+            preimage.extend_from_slice(&TIMEOUT_LOAD);
+            let length = preimage.len();
             preimage[TIMEOUT_HQ_OFFSET] = flag;
             let expected = (flag == accepted_flag).then_some(context);
             assert_eq!(
@@ -425,6 +436,42 @@ fn timeout_allowlist_ties_the_high_qc_flag_to_the_length() {
                 "length {length}, flag {flag:#04x}"
             );
         }
+    }
+}
+
+/// The declared load length must be `1 ..= 128` and account for every remaining byte
+/// (`specs/sumeragi.md` §3.3): a zero-byte, oversized, truncated or padded load is refused.
+#[test]
+fn timeout_allowlist_binds_the_declared_load_length() {
+    for (head, flag, context) in [
+        (102, 0x00, ConsensusContext::TimeoutWithoutHighQc),
+        (110, 0x01, ConsensusContext::TimeoutWithHighQc),
+    ] {
+        for declared in 0..=MAX_TIMEOUT_LOAD_BYTES as u32 + 2 {
+            for actual in [declared.saturating_sub(1), declared, declared + 1] {
+                let mut preimage = sig_prefix(0x04);
+                preimage.resize(head, 0x00);
+                preimage[TIMEOUT_HQ_OFFSET] = flag;
+                preimage.extend_from_slice(&declared.to_be_bytes());
+                preimage.resize(head + 4 + actual as usize, 0xA5);
+                let accepted =
+                    actual == declared && (1..=MAX_TIMEOUT_LOAD_BYTES as u32).contains(&declared);
+                assert_eq!(
+                    ConsensusContext::of_preimage(&preimage),
+                    accepted.then_some(context),
+                    "head {head}, declared {declared}, actual {actual}"
+                );
+                if accepted {
+                    let (shortest, longest) = context.preimage_len_bounds();
+                    assert!((shortest..=longest).contains(&preimage.len()));
+                }
+            }
+        }
+        // The head alone (the former fixed-length row) is refused.
+        let mut head_only = sig_prefix(0x04);
+        head_only.resize(head, 0x00);
+        head_only[TIMEOUT_HQ_OFFSET] = flag;
+        assert_eq!(ConsensusContext::of_preimage(&head_only), None);
     }
 }
 
@@ -1099,6 +1146,7 @@ fn timeout_digest(high_qc_view: u64) -> ConsensusDigest {
     preimage.extend_from_slice(&40_u64.to_be_bytes());
     preimage.push(0x01);
     preimage.extend_from_slice(&high_qc_view.to_be_bytes());
+    preimage.extend_from_slice(&TIMEOUT_LOAD);
     assert_eq!(
         ConsensusContext::of_preimage(&preimage),
         Some(ConsensusContext::TimeoutWithHighQc)
@@ -1596,7 +1644,7 @@ mod fixture {
                     assert!(verify_fast_aggregate(&all, &digest, &aggregated));
                     object(vec![
                         ("context", Value::from(context_name(context))),
-                        ("length", Value::from(context.preimage_len())),
+                        ("length", Value::from(preimage.len())),
                         ("preimage", hex(&preimage)),
                         ("digest", hex(digest.as_bytes())),
                         (

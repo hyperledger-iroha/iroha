@@ -386,7 +386,13 @@ fn payload_arrival_survives_source_wait_and_does_not_emit_false_empty() {
     let (held, error) = capacity(&budget);
     refuse(&mut sched, first, error);
     sched.transactions_available();
-    assert!(sched.take_events().is_empty());
+    assert!(
+        sched
+            .take_events()
+            .iter()
+            .all(|event| matches!(event, Event::Work { .. })),
+        "only the queue's work report"
+    );
     assert!(sched.next(Millis::MAX - 1).is_none());
     drop(held);
     assert!(matches!(sched.next(0), Some(ExecOp::Build { req: 11, .. })));

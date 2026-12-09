@@ -128,6 +128,22 @@ impl Net {
         self.qc(VoteKind::Prepare, H, view, first, block)
     }
 
+    /// The load attestation a seat signs (§2.1): seats ≡ 0 (mod 3) attest member 0, seats
+    /// ≡ 1 attest members 0 and 1, seats ≡ 2 attest none, so a TC of three or more seats
+    /// carries distinct loads under one `hq`.
+    fn load(&self, seat: u32) -> Bitmap {
+        let members: &[u32] = match seat % 3 {
+            0 => &[0],
+            1 => &[0, 1],
+            _ => &[],
+        };
+        Bitmap::from_indices(
+            self.n,
+            members.iter().copied().filter(|m| (*m as usize) < self.n),
+        )
+        .unwrap()
+    }
+
     fn timeout(&self, seat: u32, view: u64, high: Option<Qc>) -> TimeoutVote {
         let mut vote = TimeoutVote {
             instance: I,
@@ -137,6 +153,7 @@ impl Net {
             high_pqc: high,
             signer: seat,
             sig: Signature([0; 96]),
+            load: self.load(seat),
         };
         vote.sig = Signature(self.sign(seat as usize % self.n, &vote.preimage()));
         vote
@@ -181,6 +198,21 @@ fn vote_lines(net: &Net, lines: &mut Vec<String>) {
     votes.push(bad);
     let mut bad = net.timeout(1, V, None);
     bad.instance = Hash32([9; 32]);
+    votes.push(bad);
+    // A signed load with a bit at index `n` (or one byte too many): MalformedBitmap.
+    let mut bad = net.timeout(1, V, None);
+    let mut bytes = vec![0_u8; n.div_ceil(8)];
+    if n % 8 == 0 {
+        bytes.push(1);
+    } else {
+        bytes[n / 8] |= 1 << (n % 8);
+    }
+    bad.load = Bitmap::from_bytes(bytes);
+    bad.sig = Signature(net.sign(1, &bad.preimage()));
+    votes.push(bad);
+    // A load rewritten after signing: BadSignature.
+    let mut bad = net.timeout(1, V, None);
+    bad.load = Bitmap::new(n);
     votes.push(bad);
     votes.push(net.timeout(n as u32, V, None));
     let mut qc = net.prepare_qc(3, 0, 0x21);
@@ -305,6 +337,7 @@ fn tc_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
         tc.entries.push(TcEntry {
             signer: extra,
             hq: None,
+            load: net.load(extra),
         });
         tc.entries.sort_by_key(|e| e.signer);
         let sigs = tc
@@ -313,7 +346,7 @@ fn tc_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
             .map(|e| {
                 consensus::sign_preimage(
                     net.keys[e.signer as usize].private_key(),
-                    &iroha_sumeragi::preimage::tmo_preimage(&I, &epoch(), H, V, e.hq),
+                    &iroha_sumeragi::preimage::tmo_preimage(&I, &epoch(), H, V, e.hq, &e.load),
                 )
                 .unwrap()
             })
@@ -348,8 +381,8 @@ fn tc_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
             let digest = att_digest(&net.crypto, justify, parent);
             lines.push(format!(
                 "att {n} {} {} = {}",
-                justify.map_or("-".to_owned(), |tc| hex(&enc(tc))),
-                parent.map_or("-".to_owned(), |qc| hex(&enc(qc))),
+                justify.map_or_else(|| "-".to_owned(), |tc| hex(&enc(tc))),
+                parent.map_or_else(|| "-".to_owned(), |qc| hex(&enc(qc))),
                 hex(digest.as_bytes())
             ));
         }
@@ -386,7 +419,7 @@ fn tc_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
         };
         lines.push(format!(
             "justify {n} {view} {} = {defect}",
-            justify.map_or("-".to_owned(), |tc| hex(&enc(tc)))
+            justify.map_or_else(|| "-".to_owned(), |tc| hex(&enc(tc)))
         ));
     }
 }
@@ -441,6 +474,7 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     r.timeout = Some(RecordedTimeout {
         view: 0,
         high_pqc: None,
+        load: net.load(1),
     });
     good.push(r);
     let mut r = fresh.clone();
@@ -461,6 +495,7 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     r.timeout = Some(RecordedTimeout {
         view: V + 1,
         high_pqc: Some(high.clone()),
+        load: net.load(1),
     });
     good.push(r.clone());
     good.push(SafetyRecord::fresh(I, epoch(), key.clone(), H, None));
@@ -482,7 +517,12 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     x.timeout = Some(RecordedTimeout {
         view: 1,
         high_pqc: Some(high.clone()),
+        load: net.load(1),
     });
+    bad.push(x);
+    // A recorded load that is not well formed for the committee.
+    let mut x = full.clone();
+    x.timeout.as_mut().unwrap().load = Bitmap::new(n + 8);
     bad.push(x);
     let mut x = full.clone();
     x.proposal.as_mut().unwrap().view = V + 2;

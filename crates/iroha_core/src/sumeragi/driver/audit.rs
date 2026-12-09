@@ -87,7 +87,7 @@ impl WorkerTiming {
                 ExecDone::Executed(Ok(Some(ExecOutcome::Valid { .. })))
                 | ExecDone::Prepared(Ok(Some(_)))
                 | ExecDone::Appended { durable: true, .. }
-                | ExecDone::Committed(Ok(_)) => "ok",
+                | ExecDone::Committed(Ok(_), _) => "ok",
                 ExecDone::Executed(Ok(None)) => "missing_parent",
                 ExecDone::Executed(Ok(Some(ExecOutcome::Invalid)))
                 | ExecDone::Prepared(Ok(None)) => "invalid",
@@ -95,7 +95,7 @@ impl WorkerTiming {
                 ExecDone::Executed(Ok(Some(ExecOutcome::Cancelled))) => "cancelled",
                 ExecDone::Executed(Err(error))
                 | ExecDone::Prepared(Err(error))
-                | ExecDone::Committed(Err(error)) => match error {
+                | ExecDone::Committed(Err(error), _) => match error {
                     PublicationError::Retryable(_) => "retry",
                     PublicationError::Deferred(_) => "deferred",
                     PublicationError::RecoveryRequired(_)
@@ -355,6 +355,7 @@ mod tests {
         record.timeout = Some(RecordedTimeout {
             view: 0,
             high_pqc: None,
+            load: iroha_sumeragi::types::Bitmap::new(4),
         });
         record.lock = Some(prepare_qc(1, Hash32([0xb1; 32]), Hash32([0xc1; 32])));
         record
@@ -375,6 +376,7 @@ mod tests {
         record.timeout = Some(RecordedTimeout {
             view: 2,
             high_pqc: Some(prepare_qc(1, Hash32([0xb1; 32]), Hash32([0xc1; 32]))),
+            load: iroha_sumeragi::types::Bitmap::new(4),
         });
         assert!(Signed(&record).to_string().ends_with(",timeout:2:1"));
     }
@@ -563,12 +565,12 @@ mod tests {
         executor.state.lock().fail_apply = 1;
         let refused = Capture::lines(|| {
             let done = run_exec(&mut executor, &blocks, ExecOp::Commit(Arc::clone(&commit)));
-            assert!(matches!(done, ExecDone::Committed(Err(_))));
+            assert!(matches!(done, ExecDone::Committed(Err(_), _)));
         });
         assert!(refused.is_empty(), "{refused:?}");
         let lines = Capture::lines(|| {
             let done = run_exec(&mut executor, &blocks, ExecOp::Commit(Arc::clone(&commit)));
-            assert!(matches!(done, ExecDone::Committed(Ok(_))));
+            assert!(matches!(done, ExecDone::Committed(Ok(_), _)));
         });
         assert_eq!(lines.len(), 1, "{lines:?}");
         let line = &lines[0];

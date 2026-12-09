@@ -1788,9 +1788,10 @@ fn proof_crypto_accepts_only_current_consensus_suite_in_every_relation() {
             &aggregate
         ));
     }
+    let load = Bitmap::new(4);
     let messages = [
-        iroha_sumeragi::preimage::tmo_preimage(&Hash32([0x11; 32]), &epoch, 100, 2, None),
-        iroha_sumeragi::preimage::tmo_preimage(&Hash32([0x11; 32]), &epoch, 100, 2, Some(1)),
+        iroha_sumeragi::preimage::tmo_preimage(&Hash32([0x11; 32]), &epoch, 100, 2, None, &load),
+        iroha_sumeragi::preimage::tmo_preimage(&Hash32([0x11; 32]), &epoch, 100, 2, Some(1), &load),
     ];
     let shares: Vec<_> = messages
         .iter()

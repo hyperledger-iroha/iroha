@@ -40,7 +40,8 @@ theorem signature_ok {k : Nat} (look : v0.members[k]? = some k) :
     rw [preimage_timeout]
     exact beq_self_eq_true _
   unfold verifyTimeoutSignature
-  simp only [key_timeout look, carried_ok, hv, if_true]
+  simp only [key_timeout look, width_timeout, carried_ok, hv, if_true, Bool.not_true, Bool.false_eq_true,
+    if_false]
 
 theorem inserts {k : Nat} (look : v0.members[k]? = some k) :
     onTimeoutInserts v0 verify tmo received (timeout k) = true := by
@@ -138,7 +139,8 @@ theorem gate_not_pooled :
     have hc : carriedCheck badTimeout = .ok () := by
       simp [carriedCheck, badTimeout, badQc, timeout, rawQc, fx, epochEq]
     unfold verifyTimeoutSignature
-    simp only [hk, hc, hv, if_true]
+    simp only [hk, width_timeout 0, show badTimeout.load = (timeout 0).load from rfl, hc, hv, if_true,
+      Bool.not_true, Bool.false_eq_true, if_false]
   have rejected : ∀ agg, verifyTimeout v0 agg verify tmo badTimeout ≠ .ok () := by
     intro agg
     have err : verifyTimeout v0 agg verify tmo badTimeout = .error .highQcInvalid := by

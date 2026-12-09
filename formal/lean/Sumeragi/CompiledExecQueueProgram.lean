@@ -3,17 +3,17 @@
 Do not edit. Normal-return semantics: `none` marks a path without a normal return.
 
 Compiled bodies:
-* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:577:1: 577:15>::done`
-* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:197:1: 197:14>::into_recovery_refusal`
-* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:577:1: 577:15>::commit`
-* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:577:1: 577:15>::take_events`
-* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:577:1: 577:15>::new`
+* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:580:1: 580:15>::done`
+* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:198:1: 198:14>::into_recovery_refusal`
+* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:580:1: 580:15>::commit`
+* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:580:1: 580:15>::take_events`
+* `exec::<impl at crates/iroha_core/src/sumeragi/driver/exec.rs:580:1: 580:15>::new`
 
 Checked over the driver slice:
-* BlockApplied: one construction, done bb632, guarded by running Commit, completion Committed, result Ok, popped front
+* BlockApplied: one construction, done bb638, guarded by running Commit, completion Committed, result Ok, popped front
 * commits: commit push_back, done pop_front
 * applied: written only by done
-* events: fresh non-BlockApplied pushes in answer, done, execute, require_recovery, transactions_available; taken only by take_events
+* events: fresh non-BlockApplied pushes in answer, done, execute, report_work, require_recovery, transactions_available; taken only by take_events
 * local: collect push_back, complete extend, deliver push_back, next_input pop_front
 * route: no BlockApplied, no pop of commits or local, no write of applied
 
@@ -31,8 +31,9 @@ Summarised regions of `done` (block: modelled fields they may change):
 * bb44: running
 * bb45: running
 * bb177: halted,events
-* bb207: events
-* bb223: events
+* bb182: events
+* bb209: events
+* bb225: events
 -/
 namespace Sumeragi.CompiledExecQueueProgram
 
@@ -210,8 +211,8 @@ def done (o : Oracle) (s : Sched) (_now : UInt64) (d : Done) : Option (Sched × 
   | .appended _ => some ({ running := (o.running 34), commits := s.commits, applied := s.applied, halted := s.halted, events := s.events }, (o.ret 34))
   | .committed x9 => (match x9 with
   | .ok x10 => (match s.commits with
-  | [] => some ({ running := none, commits := [], applied := s.applied, halted := s.halted, events := s.events }, none)
-  | c11 :: rest12 => some ({ running := none, commits := rest12, applied := c11.block.header.height, halted := s.halted, events := (((s.events ++ [(.blockApplied c11.block.header.height c11.qc.blockHash c11.block.header x10)]) ++ (o.quiet 207).map Quiet.event) ++ (o.quiet 223).map Quiet.event) }, (some c11.block.header.height)))
+  | [] => some ({ running := none, commits := [], applied := s.applied, halted := s.halted, events := (s.events ++ (o.quiet 182).map Quiet.event) }, none)
+  | c11 :: rest12 => some ({ running := none, commits := rest12, applied := c11.block.header.height, halted := s.halted, events := ((((s.events ++ (o.quiet 182).map Quiet.event) ++ [(.blockApplied c11.block.header.height c11.qc.blockHash c11.block.header x10)]) ++ (o.quiet 209).map Quiet.event) ++ (o.quiet 225).map Quiet.event) }, (some c11.block.header.height)))
   | .error _ => some ({ running := none, commits := s.commits, applied := s.applied, halted := (o.halted 177), events := (s.events ++ (o.quiet 177).map Quiet.event) }, (o.ret 177)))
   | .proposalAdmissionRecovered _ => some ({ running := (o.running 34), commits := s.commits, applied := s.applied, halted := s.halted, events := s.events }, (o.ret 34))
   | .controlWitnessBuilt _ => some ({ running := (o.running 34), commits := s.commits, applied := s.applied, halted := s.halted, events := s.events }, (o.ret 34))

@@ -8,26 +8,34 @@ The normal-return projection of the reviewed MIR of `Verifier::verify_tc`,
 three closures (`crates/iroha_sumeragi/src/crypto.rs`), and
 `TimeoutCert::max_hq` with its closure (`message.rs`).
 
-* `BTreeMap<Option<u64>, Vec<&PublicKey>>` is an association list in ascending
-  key order (`None` first), `entry(k).or_default().push(pk)` is `groupPush`, and
-  `into_iter` visits it in that order. `Iterator::max` over `u64` returns the
-  greatest element. These collection semantics are trusted.
+* `BTreeMap<(Option<u64>, &[u8]), Vec<&PublicKey>>` is an association list in
+  ascending key order (`keyLt`: the derived tuple order, `None` first, then the
+  load bytes lexicographically), `entry(k).or_default().push(pk)` is `groupPush`,
+  and `into_iter` visits it in that order. `Bitmap::as_bytes` returns the load's
+  bytes and `Bitmap::from_bytes(bytes.to_vec())` a bitmap of exactly those bytes.
+  `Iterator::max` over `u64` returns the greatest element. These collection
+  semantics are trusted.
+* `Bitmap::is_well_formed(load, Committee::n(c))` is
+  `CompiledSignerKeys.widthOK` over the member count (the reviewed `well_formed`
+  and `n` programs of `sumeragi_signer_keys_mir.py`).
 * The verdict of `Crypto::verify_aggregate_multi` is the observation `multi`;
-  the bytes of `tmo_preimage(instance, epoch, height, view, hq)` are `tmo` of its
-  arguments (the encoder is not compiled here).
+  the bytes of `tmo_preimage(instance, epoch, height, view, hq, load)` are `tmo`
+  of its arguments (the encoder is `TmoEncoderProgram.tmoBytes`).
 
 Read from the MIR: the exact-quorum tests `entries.len() < q` and
 `entries.len() > q`, the order test `entry.signer ≤ previous`
 (`UnorderedEntries`), the range test `hq > tc.view` (`HqAboveView`), the
-attached QC's kind `.prepare`, height test `≠` and view test `≠`. -/
+load test (`MalformedBitmap`, §2.1), the attached QC's kind `.prepare`, height
+test `≠` and view test `≠`. -/
 namespace Sumeragi.CompiledTcVerifierProgram
 
 open CompiledVerifierProgram
 
-/-- `TcEntry { signer, hq }`. -/
+/-- `TcEntry { signer, hq, load }`; `load` is the bytes of the signed load attestation. -/
 structure TcEntry where
   signer : Nat
   hq : Option UInt64
+  load : List UInt8
   deriving DecidableEq, Repr
 
 /-- `TimeoutCert { instance, epoch, height, view, entries, agg_sig, high_pqc }`. -/
@@ -50,6 +58,7 @@ structure TmoArgs where
   height : UInt64
   view : UInt64
   hq : Option UInt64
+  load : List UInt8
   deriving DecidableEq
 
 /-- `Crypto::verify_aggregate_multi(groups, agg)`. -/
@@ -66,15 +75,27 @@ def hqLt : Option UInt64 → Option UInt64 → Bool
   | some a, some b => decide (a < b)
   | _, _ => false
 
-/-- The signer groups, by `hq`. -/
-abbrev Groups := List (Option UInt64 × List Nat)
+/-- The derived order of `&[u8]`: lexicographic, a proper prefix first. -/
+def bytesLt : List UInt8 → List UInt8 → Bool
+  | [], _ :: _ => true
+  | a :: x, b :: y => decide (a < b) || (a == b && bytesLt x y)
+  | _, _ => false
 
-/-- `groups.entry(hq).or_default().push(pk)`. -/
-def groupPush : Groups → Option UInt64 → Nat → Groups
+/-- A group key: the signed `(hq, load)`. -/
+abbrev Key := Option UInt64 × List UInt8
+
+/-- The derived order of `(Option<u64>, &[u8])`. -/
+def keyLt (a b : Key) : Bool := hqLt a.1 b.1 || (a.1 == b.1 && bytesLt a.2 b.2)
+
+/-- The signer groups, by signed `(hq, load)`. -/
+abbrev Groups := List (Key × List Nat)
+
+/-- `groups.entry((hq, load)).or_default().push(pk)`. -/
+def groupPush : Groups → Key → Nat → Groups
   | [], k, pk => [(k, [pk])]
   | (k', pks) :: rest, k, pk =>
     if k' = k then (k', pks ++ [pk]) :: rest
-    else if hqLt k k' then (k, [pk]) :: (k', pks) :: rest
+    else if keyLt k k' then (k, [pk]) :: (k', pks) :: rest
     else (k', pks) :: groupPush rest k pk
 
 /-- The entry loop of `verify_tc_inner`. -/
@@ -86,7 +107,8 @@ def scan (members : List Nat) (view : UInt64) : Option Nat → Groups → List T
       | none => .error .signerOutOfRange
       | some pk =>
         if e.hq.any (fun hq => decide (hq > view)) then .error .hqAboveView
-        else scan members view (some e.signer) (groupPush g e.hq pk) rest
+        else if !CompiledSignerKeys.widthOK members.length e.load then .error .malformedBitmap
+        else scan members view (some e.signer) (groupPush g (e.hq, e.load) pk) rest
 
 /-- The `match (tc.max_hq(), &tc.high_pqc)` of `verify_tc_inner`. -/
 def highCheck (v : Verifier) (agg : Aggregate) (tc : TimeoutCert) (checkHighQc : Bool) : Except CertError Unit :=
@@ -102,7 +124,7 @@ def highCheck (v : Verifier) (agg : Aggregate) (tc : TimeoutCert) (checkHighQc :
 
 /-- The groups passed to `verify_aggregate_multi`. -/
 def tmoGroups (tmo : TmoArgs → List UInt8) (tc : TimeoutCert) (g : Groups) : List (List Nat × List UInt8) :=
-  g.map fun e => (e.2, tmo ⟨tc.instanceId, tc.epoch, tc.epochContext, tc.height, tc.view, e.1⟩)
+  g.map fun e => (e.2, tmo ⟨tc.instanceId, tc.epoch, tc.epochContext, tc.height, tc.view, e.1.1, e.1.2⟩)
 
 /-- `Verifier::verify_tc_inner(tc, check_high_qc)`. -/
 def verifyTcInner (v : Verifier) (agg : Aggregate) (multi : MultiAggregate) (tmo : TmoArgs → List UInt8)

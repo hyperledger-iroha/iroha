@@ -324,7 +324,7 @@ fn build_after_parent_apply_and_payload_ready() {
     assert_eq!(built, vec![5]);
     rig.sched.transactions_available();
     rig.sched.transactions_available();
-    let ready = rig.sched.take_events();
+    let ready = without_work(rig.sched.take_events());
     assert_eq!(ready, vec![Event::PayloadReady { req: 5 }]);
     rig.exec.add_tx(9);
     rig.sched
@@ -354,7 +354,10 @@ fn arrival_during_a_build_follows_an_empty_answer() {
     rig.sched.build(7, 2, 0, 1024, 100);
     let op = rig.start().expect("the build starts");
     rig.sched.transactions_available();
-    assert!(rig.sched.take_events().is_empty(), "nothing is pending yet");
+    assert!(
+        without_work(rig.sched.take_events()).is_empty(),
+        "nothing is pending yet"
+    );
     rig.finish(op);
     assert_eq!(
         rig.events
@@ -372,7 +375,7 @@ fn arrival_during_a_build_follows_an_empty_answer() {
     );
     rig.sched.transactions_available();
     assert!(
-        rig.sched.take_events().is_empty(),
+        without_work(rig.sched.take_events()).is_empty(),
         "at most once per request"
     );
     // Without an arrival the answer waits for one, as before.
@@ -388,9 +391,91 @@ fn arrival_during_a_build_follows_an_empty_answer() {
     );
     rig.sched.transactions_available();
     assert_eq!(
-        rig.sched.take_events(),
+        without_work(rig.sched.take_events()),
         vec![Event::PayloadReady { req: 8 }]
     );
+}
+
+/// The queue's work reports (`Event::Work`, §2.1 load attestation), in order.
+fn work_reports(events: &[Event]) -> Vec<bool> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Work { pending } => Some(*pending),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The events other than the queue's work reports, which
+/// `work_reports_follow_the_queue_without_repeats` checks.
+fn without_work(events: Vec<Event>) -> Vec<Event> {
+    events
+        .into_iter()
+        .filter(|event| !matches!(event, Event::Work { .. }))
+        .collect()
+}
+
+/// Load attestation (§2.1): the scheduler tells the core whether its queue holds includable
+/// work, only when that changes. An arrival or a nonempty build reports work; an `EMPTY` build
+/// without an arrival during it, or an apply whose executor reports an empty queue, reports
+/// none; an apply whose executor does not know (`None`) reports nothing.
+#[test]
+fn work_reports_follow_the_queue_without_repeats() {
+    let mut rig = Rig::new();
+    let (b1, h1, r1) = child(1, (G, RG), 1);
+    rig.sched.commit(b1.clone(), commit_qc(&b1, r1));
+    rig.drain();
+    assert!(
+        work_reports(&rig.events).is_empty(),
+        "the fake executor does not know its queue"
+    );
+    rig.events.clear();
+    rig.sched
+        .retain_control_context(Some((applied_parent_context(&b1, r1), 0)));
+    rig.sched.build(7, 2, 0, 1024, 100);
+    rig.drain();
+    assert_eq!(work_reports(&rig.events), vec![false], "an EMPTY build");
+    rig.sched.transactions_available();
+    rig.sched.transactions_available();
+    let events = rig.sched.take_events();
+    assert_eq!(work_reports(&events), vec![true], "one report per change");
+    assert_eq!(without_work(events), vec![Event::PayloadReady { req: 7 }]);
+    rig.events.clear();
+    rig.exec.add_tx(9);
+    rig.sched
+        .retain_control_context(Some((applied_parent_context(&b1, r1), 1)));
+    rig.sched.build(8, 2, 1, 1024, 100);
+    rig.drain();
+    assert!(
+        rig.events
+            .iter()
+            .any(|e| matches!(e, Event::PayloadBuilt { req: 8, payload, .. } if payload.is_some()))
+    );
+    assert!(
+        work_reports(&rig.events).is_empty(),
+        "a nonempty build repeats nothing"
+    );
+    // The apply of height 2 with the executor reporting an empty queue afterwards.
+    let (b2, _, r2) = child(2, (h1, r1), 2);
+    rig.sched.commit(b2.clone(), commit_qc(&b2, r2));
+    rig.events.clear();
+    while let Some(op) = rig.start() {
+        let done = match run_exec(&mut rig.exec, &rig.blocks, op) {
+            ExecDone::Committed(result, None) => ExecDone::Committed(result, Some(false)),
+            other => other,
+        };
+        rig.sched.done(rig.now, done);
+    }
+    rig.events.extend(rig.sched.take_events());
+    assert_eq!(rig.sched.applied(), 2);
+    assert_eq!(
+        work_reports(&rig.events),
+        vec![false],
+        "the apply emptied the queue"
+    );
+    rig.sched.transactions_available();
+    assert_eq!(work_reports(&rig.sched.take_events()), vec![true]);
 }
 
 /// Requests of heights applied meanwhile are answered on the apply (never left waiting), and
@@ -604,7 +689,7 @@ fn executor_panics_become_local_failures() {
     ));
     assert!(matches!(
         run_exec(&mut exec, &blocks, ExecOp::Commit(commit)),
-        ExecDone::Committed(Err(PublicationError::RecoveryRequired(_)))
+        ExecDone::Committed(Err(PublicationError::RecoveryRequired(_)), _)
     ));
     let built = run_exec(
         &mut exec,
@@ -1028,7 +1113,7 @@ fn terminal_publication_errors_stop_all_scheduled_work() {
         rig.sched.reject(1, 0, bh);
         let error = PublicationError::RecoveryRequired("original owner consumed".into());
         let answer = if failure_in_commit {
-            ExecDone::Committed(Err(error))
+            ExecDone::Committed(Err(error), None)
         } else {
             ExecDone::Prepared(Err(error))
         };
@@ -1113,9 +1198,12 @@ fn checkpoint_durability_deferral_keeps_original_execution_and_append() {
                 assert_eq!(commit.qc, certificate);
                 rig.sched.done(
                     rig.now,
-                    ExecDone::Committed(Err(PublicationError::Deferred(
-                        PublicationDeferral::Checkpoint(reason),
-                    ))),
+                    ExecDone::Committed(
+                        Err(PublicationError::Deferred(PublicationDeferral::Checkpoint(
+                            reason,
+                        ))),
+                        None,
+                    ),
                 );
                 break;
             }
@@ -1191,17 +1279,20 @@ fn original_boundary_config_survives_retry_and_is_delivered_atomically() {
                 assert_eq!(commit.qc, certificate);
                 if refused {
                     assert_eq!(
-                        rig.sched
-                            .done(rig.now, ExecDone::Committed(Ok(Box::new(original.clone())))),
+                        rig.sched.done(
+                            rig.now,
+                            ExecDone::Committed(Ok(Box::new(original.clone())), None)
+                        ),
                         Some(1)
                     );
                     break;
                 }
                 rig.sched.done(
                     rig.now,
-                    ExecDone::Committed(Err(PublicationError::Retryable(
-                        "physical refusal".into(),
-                    ))),
+                    ExecDone::Committed(
+                        Err(PublicationError::Retryable("physical refusal".into())),
+                        None,
+                    ),
                 );
                 assert!(
                     rig.sched
@@ -1565,7 +1656,7 @@ fn successor_build_waits_for_core_parent_activation_and_keeps_empty_readiness() 
     ));
     rig.finish(operation);
     assert_eq!(
-        rig.events,
+        without_work(rig.events.clone()),
         vec![Event::PayloadBuilt {
             req: 77,
             payload: None,
@@ -1573,7 +1664,7 @@ fn successor_build_waits_for_core_parent_activation_and_keeps_empty_readiness() 
     );
     rig.sched.transactions_available();
     assert_eq!(
-        rig.sched.take_events(),
+        without_work(rig.sched.take_events()),
         vec![Event::PayloadReady { req: 77 }]
     );
     rig.sched.transactions_available();
@@ -1607,7 +1698,10 @@ fn successor_build_activation_preserves_arrival_and_rejects_another_height_or_vi
         );
         if !arrival_before_activation {
             sched.transactions_available();
-            assert_eq!(sched.take_events(), vec![Event::PayloadReady { req: 78 }]);
+            assert_eq!(
+                without_work(sched.take_events()),
+                vec![Event::PayloadReady { req: 78 }]
+            );
         }
     }
     for (height, view) in [(3, 4), (2, 5)] {
@@ -1636,7 +1730,7 @@ fn activated_build_withdrawal_cancels_original_running_and_empty_owners() {
         if empty_completed {
             sched.done(0, ExecDone::Built(Ok(None)));
             assert!(matches!(
-                sched.take_events().as_slice(),
+                without_work(sched.take_events()).as_slice(),
                 [Event::PayloadBuilt { req: 80, .. }]
             ));
         }
@@ -1647,7 +1741,7 @@ fn activated_build_withdrawal_cancels_original_running_and_empty_owners() {
         }
         sched.transactions_available();
         assert!(
-            sched.take_events().is_empty(),
+            without_work(sched.take_events()).is_empty(),
             "withdrawal retires the original request forever"
         );
         assert!(sched.next(Millis::MAX - 1).is_none());

@@ -96,7 +96,7 @@ LAYOUT_EXPECTED = {
                      "prepare", "prepare_signature", "timeout", "lock", "high_tc"],
     "Qc": ["kind", "instance", "epoch", "height", "view", "block_hash", "result", "signers", "agg_sig"],
     "TimeoutCert": ["instance", "epoch", "height", "view", "entries", "agg_sig", "high_pqc"],
-    "RecordedTimeout": ["view", "high_pqc"],
+    "RecordedTimeout": ["view", "high_pqc", "load"],
     "RecordedProposal": ["view", "block_hash", "justify"],
     "RecordedVote": ["view", "block_hash", "result"],
     "machine::LocalKey": ["pk", "signer", "abstain_below", "unanchored", "restore"],
@@ -137,6 +137,7 @@ FIELDS = {
     "RTimeout": {
         "view": ("view", "u64", "u64"),
         "high_pqc": ("highPqc", "Opt:Qc", "std::option::Option<message::Qc>"),
+        "load": ("load", "Bitmap", "types::Bitmap"),
     },
     "RProposal": {
         "view": ("view", "u64", "u64"),
@@ -973,10 +974,11 @@ structure RecordedVote where
   result : VotePreimage.Hash32
   deriving DecidableEq
 
-/-- `RecordedTimeout { view, high_pqc }`. -/
+/-- `RecordedTimeout { view, high_pqc, load }`; `load` is the signed load attestation's bytes. -/
 structure RecordedTimeout where
   view : UInt64
   highPqc : Option CompiledVerifierProgram.Qc
+  load : List UInt8
   deriving DecidableEq
 
 /-- `SafetyRecord`, every field in Rust order; `EpochId` is `(epoch, epochContext)`, public

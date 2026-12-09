@@ -107,6 +107,11 @@ structure CoreView (σ : Type) where
   verifyTc : Cfg → Tc → Bool
   prepareSigOk : Record σ → Bool
   proposalSigOk : Record σ → Bool
+  /-- `Core::n()`, the committee size. -/
+  n : Nat
+  /-- `SafetyRecord::timeout_load_fits(n)`: the recorded timeout's load, if any, is a
+  well-formed `Bitmap(n)`. -/
+  loadFits : Record σ → Nat → Bool
 
 /-- `u64::checked_add`. -/
 def checkedAdd (a b : UInt64) : Option UInt64 :=
@@ -154,7 +159,7 @@ def roundVerify {σ : Type} (core : CoreView σ) (r : Record σ) : Bool :=
   (if core.prepareSigOk r then (if core.proposalSigOk r then (if ((match core.config r.height with | none => !(hasRoundCertificates r) | some cfg1 => (if cfg1.epochId == r.epoch then cfg1.contains r.height else false)) : Bool) then (if (r.lock.toList ++ (r.timeout.toList.filterMap (fun x2 => x2.highPqc))).all (fun c4 => (match core.config c4.height with | none => false | some q5 => (if q5.contains c4.height then core.verifyQc q5 c4 else false))) then (r.highTc.toList ++ (r.proposal.toList.filterMap (fun x3 => x3.justify))).all (fun c6 => (match core.config c6.height with | none => false | some q7 => (if q7.contains c6.height then core.verifyTc q7 c6 else false))) else false) else false) else false) else false)
 
 def matchesTip {σ : Type} (core : CoreView σ) (r : Record σ) : Bool :=
-  (if r.height != core.height then false else (if r.epoch != core.cfg.epochId then false else (if core.cfg.contains r.height then (if ((match r.parentCommitQc with | none => core.tipHeight == core.genesis | some q1 => (if core.tipHeight != core.genesis then (if q1.kind == .commit then (if q1.height == core.tipHeight then (if (q1.blockHash, q1.result) == (core.tipHash, core.tipResult) then (match core.config q1.height with | none => false | some q2 => (if q2.contains q1.height then core.verifyQc q2 q1 else false)) else false) else false) else false) else false)) : Bool) then (if core.proposalSigOk r then (if core.prepareSigOk r then roundVerify core r else false) else false) else false) else false)))
+  (if r.height != core.height then false else (if r.epoch != core.cfg.epochId then false else (if core.cfg.contains r.height then (if core.loadFits r core.n then (if ((match r.parentCommitQc with | none => core.tipHeight == core.genesis | some q1 => (if core.tipHeight != core.genesis then (if q1.kind == .commit then (if q1.height == core.tipHeight then (if (q1.blockHash, q1.result) == (core.tipHash, core.tipResult) then (match core.config q1.height with | none => false | some q2 => (if q2.contains q1.height then core.verifyQc q2 q1 else false)) else false) else false) else false) else false)) : Bool) then (if core.proposalSigOk r then (if core.prepareSigOk r then roundVerify core r else false) else false) else false) else false) else false)))
 
 def readLoop {σ : Type} (core : CoreView σ) (decode : Nat → Except RecordError (Record σ)) :
     List Nat → List RecordState → List (Option (Record σ)) → Except (List (Op σ)) (List (Option (Record σ)))

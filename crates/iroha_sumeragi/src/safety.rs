@@ -55,13 +55,16 @@ pub struct RecordedVote {
     pub result: Hash32,
 }
 
-/// `(view, exact PrepareQC carried)` of the last timeout reserved for signing.
+/// `(view, exact PrepareQC carried, load attested)` of the last timeout reserved for signing.
 #[derive(Clone, PartialEq, Eq, Debug, norito::Encode, norito::Decode)]
 pub struct RecordedTimeout {
     /// Timed-out view.
     pub view: u64,
     /// The exact `PrepareQC` the timeout carried.
     pub high_pqc: Option<Qc>,
+    /// The exact load attestation the timeout carried (§2.1). Written before the signature, so
+    /// a re-sent timeout is byte-identical (S4).
+    pub load: crate::types::Bitmap,
 }
 
 impl RecordedTimeout {
@@ -175,6 +178,15 @@ impl SafetyRecord {
             return Err(RecordError::Inconsistent);
         }
         Ok(record)
+    }
+
+    /// Whether the recorded timeout's load attestation is a well-formed bitmap over a committee
+    /// of `n` members (§2.1). The load is re-signed verbatim at restart, so a restored load is
+    /// a signing input and is checked like the record's certificates.
+    pub fn timeout_load_fits(&self, n: usize) -> bool {
+        self.timeout
+            .as_ref()
+            .is_none_or(|timeout| timeout.load.is_well_formed(n))
     }
 
     /// Verify an actual retained signature against its exact original signing identity.
@@ -622,6 +634,7 @@ mod tests {
             timeout: Some(RecordedTimeout {
                 view: 4,
                 high_pqc: Some(lock.clone()),
+                load: crate::types::Bitmap::new(4),
             }),
             lock: Some(lock),
             high_tc: Some(tc),
@@ -818,6 +831,7 @@ mod tests {
                 timeout: Some(RecordedTimeout {
                     view: 2,
                     high_pqc: base.lock.clone(),
+                    load: crate::types::Bitmap::new(4),
                 }),
                 ..base.clone()
             },
@@ -826,6 +840,7 @@ mod tests {
                 timeout: Some(RecordedTimeout {
                     view: 5,
                     high_pqc: Some(other_height),
+                    load: crate::types::Bitmap::new(4),
                 }),
                 ..base.clone()
             },
@@ -865,7 +880,8 @@ mod tests {
                     entries: vec![
                         TcEntry {
                             signer: 0,
-                            hq: None
+                            hq: None,
+                            load: crate::types::Bitmap::new(4),
                         };
                         crate::types::MAX_COMMITTEE_SIZE + 1
                     ],
@@ -925,6 +941,7 @@ mod tests {
             timeout: Some(RecordedTimeout {
                 view: 4,
                 high_pqc: Some(lock.clone()),
+                load: crate::types::Bitmap::new(4),
             }),
             lock: Some(lock),
             high_tc: Some(tc),

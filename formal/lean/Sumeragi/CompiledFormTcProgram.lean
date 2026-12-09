@@ -20,13 +20,16 @@ two closures (`machine/timeout.rs`) and `Core::n`, `TimeoutVote::hq` and
 Read from the MIR: the size test `timeouts.len() < q` (`TooFew`), the mismatch
 tests `height ≠` and `view ≠`, `same.len() ≥ q`,
 the `high_tc` test `tc.view < view`, the filter `t.view = view`,
-and in `verify_timeout_signature` the carried QC's kind `.prepare`, height test
-`≠` and the `hq` test `qc.view > timeout.view` (`HqAboveView`). -/
+and in `verify_timeout_signature` the load test (`MalformedBitmap`: `Bitmap::is_well_formed`
+over `Committee::n`, `CompiledSignerKeys.widthOK`), the carried QC's kind `.prepare`,
+height test `≠` and the `hq` test `qc.view > timeout.view`
+(`HqAboveView`). -/
 namespace Sumeragi.CompiledFormTcProgram
 
 open CompiledVerifierProgram CompiledTcVerifierProgram CompiledPoolProgram
 
-/-- `TimeoutVote { instance, epoch, height, view, high_pqc, signer, sig }`. -/
+/-- `TimeoutVote { instance, epoch, height, view, high_pqc, signer, sig, load }`; `load` is the
+bytes of the signed load attestation (§2.1). -/
 structure TimeoutVote where
   instanceId : VotePreimage.Hash32
   epoch : UInt64
@@ -36,14 +39,15 @@ structure TimeoutVote where
   highPqc : Option Qc
   signer : Nat
   sig : Nat
+  load : List UInt8
   deriving DecidableEq
 
 /-- `TimeoutVote::hq`: the view of the carried `PrepareQC`. -/
 def hq (t : TimeoutVote) : Option UInt64 := t.highPqc.map (fun qc => qc.fields.view)
 
-/-- `TimeoutVote::preimage`: `tmo_preimage(instance, epoch, height, view, hq)`. -/
+/-- `TimeoutVote::preimage`: `tmo_preimage(instance, epoch, height, view, hq, &load)`. -/
 def preimage (tmo : TmoArgs → List UInt8) (t : TimeoutVote) : List UInt8 :=
-  tmo ⟨t.instanceId, t.epoch, t.epochContext, t.height, t.view, hq t⟩
+  tmo ⟨t.instanceId, t.epoch, t.epochContext, t.height, t.view, hq t, t.load⟩
 
 /-- `Crypto::verify(pk, msg, sig)`. -/
 abbrev Verify := Nat → List UInt8 → Nat → Bool
@@ -65,7 +69,8 @@ def verifyTimeoutSignature (v : Verifier) (verify : Verify) (tmo : TmoArgs → L
   match key v t.instanceId t.epoch t.epochContext t.signer with
   | .error e => .error e
   | .ok pk =>
-    match carriedCheck t with
+    if !CompiledSignerKeys.widthOK v.members.length t.load then .error .malformedBitmap
+    else match carriedCheck t with
     | .error e => .error e
     | .ok () => if verify pk (preimage tmo t) t.sig then .ok () else .error .badSignature
 
@@ -114,7 +119,7 @@ def formTc (n : Nat) (aggregate : List Nat → Option Nat) (timeouts : List Time
       match aggregate (ordered.map TimeoutVote.sig) with
       | none => none
       | some sig => some ⟨first.instanceId, first.epoch, first.epochContext, first.height, first.view,
-          ordered.map (fun t => ⟨t.signer, hq t⟩), sig, high⟩
+          ordered.map (fun t => ⟨t.signer, hq t, t.load⟩), sig, high⟩
 
 /-- The timeouts `try_form_tc(view)` passes to `form_tc`. -/
 def sameView (timeouts : List (Option TimeoutVote)) (view : UInt64) : List TimeoutVote :=

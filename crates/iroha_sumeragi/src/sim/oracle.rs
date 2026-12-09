@@ -376,6 +376,27 @@ impl World {
         let n = committee.n();
         let f = u64::try_from(committee.f()).unwrap_or(0);
         let profile = self.machines[m].profile;
+        // The largest payload any honest builder fits in its execution budget (`e_max`).
+        let honest_payload = self
+            .machines
+            .iter()
+            .map(|machine| {
+                let p = machine.profile;
+                (params.e_max.saturating_sub(p.exec_base) * 1024)
+                    .checked_div(p.exec_per_kib)
+                    .unwrap_or(u64::MAX)
+            })
+            .max()
+            .unwrap_or(u64::MAX)
+            .min(u64::from(params.max_block_bytes));
+        let manifest = instance
+            .config(1)
+            .epoch
+            .da_layout
+            .shape(honest_payload)
+            .map_or(0, |shape| {
+                2 * (1 + u64::try_from(shape.chunk_count()).unwrap_or(0))
+            });
         let cpu = |pairings: u64| pairings * profile.cpu_us_per_pairing / 1_000;
         let n64 = u64::try_from(n).unwrap_or(1);
         let small = u64::from(self.net.bandwidth == 0 || self.net.bandwidth >= 100_000);
@@ -428,9 +449,11 @@ impl World {
             t_req,
             rebroadcast: local.rebroadcast_interval,
             // One non-preemptible event at most: a certificate-laden `Status` or proposal
-            // (≤ q + 8 pairings), plus rounding.
+            // (≤ q + 8 pairings), or a manifest of the largest payload an honest builder
+            // produces (its table signature and one per chunk, two pairings each), plus
+            // rounding.
             eps_tick: 2
-                + cpu(u64::try_from(committee.q()).unwrap_or(1) + 8)
+                + cpu((u64::try_from(committee.q()).unwrap_or(1) + 8).max(manifest))
                 + profile.cpu_us_per_event / 1_000,
         }
     }
@@ -1247,8 +1270,14 @@ impl World {
                 let key = committee
                     .get(entry.signer)
                     .ok_or("a TC entry outside the committee")?;
-                let msg =
-                    preimage::tmo_preimage(&tc.instance, &tc.epoch, tc.height, tc.view, entry.hq);
+                let msg = preimage::tmo_preimage(
+                    &tc.instance,
+                    &tc.epoch,
+                    tc.height,
+                    tc.view,
+                    entry.hq,
+                    &entry.load,
+                );
                 if !log.was_signed(key, &msg) {
                     return Err(format!(
                         "a TC h {} v {} with a timeout never signed by #{}",
@@ -1403,7 +1432,14 @@ impl World {
             if let Some(entry) = tc.entries.iter().find(|e| e.signer == index) {
                 out.push((
                     key,
-                    preimage::tmo_preimage(&tc.instance, &tc.epoch, tc.height, tc.view, entry.hq),
+                    preimage::tmo_preimage(
+                        &tc.instance,
+                        &tc.epoch,
+                        tc.height,
+                        tc.view,
+                        entry.hq,
+                        &entry.load,
+                    ),
                 ));
             }
         }

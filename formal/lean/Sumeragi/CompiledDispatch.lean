@@ -15,16 +15,20 @@ def EventTag.arity : EventTag → Nat
   | _ => 1
 
 /-- The two terminal inputs use the original height even though divergence
-also carries two digests. Every other active event forwards its fields. -/
+also carries two digests. A work report is stored, not handled. Every other active event
+forwards its fields. -/
 def dispatch (t : EventTag) : Op :=
   match t with
   | .publicationRecoveryRequired => .reject .recovery 0
   | .applyDiverged => .reject .diverged 0
+  | .work => .setWork 0
   | t => .invoke t (List.range t.arity)
 
+/-- A running Core samples its load attestation (`sampleLoad`) before it applies any event,
+so the sample reads the work report as of the previous event (§2.1). -/
 theorem handle_eq (tag : EventTag) (stopped : Bool) :
     handle tag stopped = [.clock,.observe] ++
-      (if stopped then [.serve] else [dispatch tag,.finish]) ++ [.take] := by
+      (if stopped then [.serve] else [.sampleLoad,dispatch tag,.finish]) ++ [.take] := by
   cases stopped <;> cases tag <;> decide
 
 theorem finish_eq (atEntry afterSync : Bool) :
@@ -79,7 +83,7 @@ theorem terminalReturn (fault : Failure) (height : UInt64) (pending : List α)
       | .diverged => .applyDiverged
       | .recovery => .publicationRecoveryRequired
     let stopped := record wrap (fault,height) ⟨none,pending⟩
-    handle tag false = [.clock,.observe,.reject fault 0,.finish,.take] ∧
+    handle tag false = [.clock,.observe,.sampleLoad,.reject fault 0,.finish,.take] ∧
     stopped.reason = some (fault,height) ∧ stopped.pending = pending ++ [wrap (fault,height)] ∧
     finish stopped.reason.isSome stopped.reason.isSome = [.observe,.observe] ∧
     handle later stopped.reason.isSome = [.clock,.observe,.serve,.take] := by
@@ -89,7 +93,7 @@ theorem terminalReturn (fault : Failure) (height : UInt64) (pending : List α)
 handles designate complete values at the Rust/Lean interface. -/
 def appliedCall (ops : List Op) (e : CommitApply.Event) : Option CommitApply.Event := do
   let .blockApplied height hash header config := e | none
-  let [.clock,.observe,.invoke .blockApplied args,.finish,.take] := ops | none
+  let [.clock,.observe,.sampleLoad,.invoke .blockApplied args,.finish,.take] := ops | none
   let fields := [height.toNat,hash,header,config]
   let [h,b,hdr,cfg] ← args.mapM (fun i => fields[i]?) | none
   return .blockApplied (UInt64.ofNat h) b hdr cfg
