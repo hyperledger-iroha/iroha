@@ -253,7 +253,14 @@ fn main() -> Result<()> {
     let remove = env::args().nth(2).as_deref() == Some("--remove-metadata");
     let delegate = remove || env::args().nth(2).as_deref() == Some("--metadata-grant");
     let contract = contract_state::selected();
-    let funded = if registration || metadata || delegate || contract {
+    let funded = if env::args().nth(2).as_deref() == Some("--role-scale") {
+        100_000_000
+    } else if registration
+        || metadata
+        || delegate
+        || contract
+        || env::args().nth(2).as_deref() == Some("--resources")
+    {
         1_000_000
     } else {
         10_000
@@ -276,6 +283,9 @@ fn main() -> Result<()> {
         true,
     )?;
     match env::args().nth(2).as_deref() {
+        Some("--role-scale") if env::args().nth(3).as_deref() == Some("--replay") => {
+            return separate_assets::replay_scale(&mut chain, output);
+        }
         Some("--participant") => return participant::run(output, &mut chain),
         Some("--issue-queue-input") => return queue::issue(output, &chain, &keys[0], &id),
         Some("--check-queue-application") => return queue::check(output, &mut chain),
@@ -1301,6 +1311,53 @@ fn capture_executables<'a>(
                         ),
                     ),
                 ),
+            )) if reason.starts_with("cannot unregister account ")
+                && reason.ends_with(
+                    ": it is the committed root fee sink in the original parameter cut",
+                ) =>
+            {
+                189
+            }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
+                            reason,
+                        ),
+                    ),
+                ),
+            )) if reason.starts_with("cannot unregister account ")
+                && reason.contains(": it owns asset definition ")
+                && reason.ends_with("; transfer ownership first") =>
+            {
+                188
+            }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
+                            reason,
+                        ),
+                    ),
+                ),
+            )) if &**reason == "role permission limit exceeded" => 183,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
+                            reason,
+                        ),
+                    ),
+                ),
+            )) if &**reason == "account role limit exceeded" => 184,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::InvariantViolation(
+                            reason,
+                        ),
+                    ),
+                ),
             )) if &**reason == "insufficient fee custody balance" => 130,
             Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
@@ -1489,11 +1546,30 @@ fn capture_executables<'a>(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::NotPermitted(reason),
                 ),
-            )) if reason.contains("CanTransferAsset")
-                && reason.contains("Invalid permission payload") =>
+            )) if &**reason == separate_assets::INVALID_TRANSFER => 169,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::NotPermitted(reason),
+                ),
+            )) if &**reason
+                == "raw domain registration is reserved for genesis; use EnsureAlias" =>
             {
-                169
+                185
             }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::NotPermitted(reason),
+                ),
+            )) if &**reason == "authority cannot remove this resource" => 186,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::Find(
+                            iroha_data_model::query::error::FindError::Domain(_),
+                        ),
+                    ),
+                ),
+            )) => 187,
             Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::NotPermitted(reason),
