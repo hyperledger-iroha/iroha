@@ -806,6 +806,42 @@ fn compact_release_envelope_distinguishes_valid_authorization_bundles() {
     );
 }
 #[test]
+fn compact_release_envelope_authority_witness_is_the_bound_witness_of_the_publisher() {
+    let (mut request, _) = request();
+    let signed = signed_release_transaction(&request, 1);
+    let envelope =
+        PublicationReleaseSignedEnvelopeV1::try_from_signed_transaction(&request, &signed)
+            .expect("extract compact release envelope");
+    let witness = envelope
+        .authority_witness(&request)
+        .expect("single-key publisher witness");
+    assert_eq!(witness, signed.authority_witness());
+    assert!(witness.binds(&request.publisher));
+    let (_, publisher_keypair) = account(20);
+    assert_eq!(
+        witness.single_public_key(),
+        Ok(publisher_keypair.public_key().clone())
+    );
+
+    let member =
+        KeyPair::try_from_seed(vec![0xA1; 32], Algorithm::Ed25519).expect("multisig fixture key");
+    let policy = MultisigPolicy::new(
+        1,
+        vec![MultisigMember::new(member.public_key().clone(), 1).expect("multisig member")],
+    )
+    .expect("one-of-one multisig policy");
+    request.publisher = AccountId::new_multisig(policy.clone());
+    let witness = envelope
+        .authority_witness(&request)
+        .expect("multisig publisher witness");
+    assert!(witness.binds(&request.publisher));
+    let controller = iroha::data_model::account::AccountController::Multisig(policy);
+    assert_eq!(
+        witness,
+        AuthorityWitnessRef::try_from_controller(&controller).expect("policy witness")
+    );
+}
+#[test]
 fn compact_release_envelope_rejects_omitted_and_noncanonical_payload_fields() {
     let (request, _) = request();
     let signed = signed_release_transaction(&request, 1);

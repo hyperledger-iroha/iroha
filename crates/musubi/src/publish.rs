@@ -25,7 +25,7 @@
 use crate::atomic_io::{AtomicWriteError, AtomicWriteRoot};
 use iroha_data_model::{
     NetworkId,
-    account::AccountId,
+    account::{AccountId, AuthorityWitnessRef},
     isi::{
         InstructionBox,
         musubi::{AddMusubiArchiveLocationV1, PublishMusubiReleaseV1, RegisterMusubiArchiveV1},
@@ -1662,6 +1662,36 @@ impl PublicationReleaseSignedEnvelopeV1 {
         let signed_transaction = builder.build_with_signature(self.signature.payload().clone());
         validate_release_signed_transaction_shape(request, &signed_transaction)?;
         Ok(signed_transaction)
+    }
+    /// The authority witness of the release transaction this envelope
+    /// rebuilds, bound to `request.publisher`
+    /// (`specs/account_id_commitment.md` section 6.2): a single key or the
+    /// publisher's multisig policy, as algorithm-tagged key bytes.
+    ///
+    /// TODO(account-id cutover): the envelope gains an `authority_witness:
+    /// AuthorityWitness` field after `multisig_signatures`, which
+    /// [`Self::try_from_signed_transaction`] copies from the signed
+    /// transaction and [`Self::reconstruct_signed_transaction`] attaches to the
+    /// rebuilt one; this borrows that field and refuses a witness that does not
+    /// bind the publisher, and the rebuilt transaction then passes section 5.3.
+    /// Until then the witness is the controller embedded in `request.publisher`,
+    /// so it always binds.
+    ///
+    /// # Errors
+    ///
+    /// [`PublicationError::InvalidEvidence`] when the publisher's witness is
+    /// malformed, and from the cutover when it does not bind the publisher.
+    pub fn authority_witness<'a>(
+        &'a self,
+        request: &'a PublicationRequestV1,
+    ) -> Result<AuthorityWitnessRef<'a>, PublicationError> {
+        AuthorityWitnessRef::try_from_controller(request.publisher.controller())
+            .ok()
+            .filter(|witness| witness.binds(&request.publisher))
+            .ok_or_else(|| PublicationError::InvalidEvidence {
+                phase: PublicationPhaseV1::ReleaseSubmission,
+                reason: "compact release envelope witness does not bind the publisher".to_owned(),
+            })
     }
 }
 /// Durable compact intent for one exact fee-quoted release transaction.
