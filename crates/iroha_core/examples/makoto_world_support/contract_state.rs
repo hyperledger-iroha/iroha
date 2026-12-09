@@ -29,6 +29,12 @@ pub(super) fn selected() -> bool {
         || env::args().nth(2).as_deref() == Some("--contract-state")
 }
 pub(super) fn permission(cfg: &mut TestChainConfig, account: &AccountId) {
+    if let Some(bytes) = writes::output_bytes() {
+        use iroha_data_model::parameter::SmartContractParameter;
+        cfg.genesis_parameters.push(Parameter::SmartContract(
+            SmartContractParameter::MaxOutputBytes(bytes),
+        ));
+    }
     if missing_grant() {
         return;
     }
@@ -325,7 +331,13 @@ pub(super) fn cases(
 }
 
 pub(super) fn fault_code() -> u8 {
-    if writes::reserved() { 182 } else { 180 }
+    if writes::output_refused() {
+        190
+    } else if writes::reserved() {
+        182
+    } else {
+        180
+    }
 }
 
 pub(super) fn expected_fault(
@@ -335,7 +347,9 @@ pub(super) fn expected_fault(
     // The short budget stops before NAME_DECODE in the transport variant.
     // The original direct-path guest reaches the later STATE_LEN instead.
     let pointer = pointer();
-    let kind = if writes::reserved() {
+    let kind = if writes::output_refused() {
+        IvmFaultKindV1::HostOutputBytesExceeded
+    } else if writes::reserved() {
         IvmFaultKindV1::PermissionDenied
     } else {
         IvmFaultKindV1::OutOfGas
