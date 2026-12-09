@@ -5,9 +5,10 @@
  * Verify the clean, ancestor-pinned Torii OpenAPI release-input contract.
  *
  * A release manifest is generated at a clean source commit and then checked in
- * by a later output-only commit. The manifest therefore records a real ancestor
- * commit, while generator_source_sha256_hex binds the exact canonical input
- * inventory at both that commit and the output-bearing HEAD.
+ * by a later output-only commit. The manifest records an ancestor of the
+ * output-bearing commit. An unsigned main promotion can prove that relationship
+ * through an exact-tree source witness. The generator digest binds the canonical
+ * input inventory at both the generator and the output-bearing HEAD.
  */
 import {execFile} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -317,6 +318,7 @@ export function validatePinnedOpenApiProvenance({
   currentManifest,
   resolvedGeneratorCommit,
   generatorCommitIsAncestor,
+  promotionSourceCommit = null,
   expectedGeneratedUnixMs,
   pinnedSourceSha256Hex,
   headSourceSha256Hex,
@@ -352,9 +354,19 @@ export function validatePinnedOpenApiProvenance({
       `generator_commit ${root.commit} resolves to substituted commit ${resolvedGeneratorCommit}`,
     );
   }
-  if (generatorCommitIsAncestor !== true) {
+  if (
+    generatorCommitIsAncestor !== true &&
+    !(
+      rootManifest.artifact.signature === null &&
+      currentManifest.artifact.signature === null &&
+      typeof promotionSourceCommit === 'string' &&
+      promotionSourceCommit.length === 40 &&
+      GIT_SHA1_HEX.test(promotionSourceCommit) &&
+      promotionSourceCommit !== '0'.repeat(40)
+    )
+  ) {
     throw new Error(
-      `generator_commit ${root.commit} is not an ancestor of the output-bearing HEAD`,
+      `generator_commit ${root.commit} is not an ancestor of the output-bearing HEAD and has no verified unsigned promotion witness`,
     );
   }
   if (
@@ -535,35 +547,24 @@ export async function verifyOpenApiReleaseInputs({
     root,
     generatorCommit,
   );
-  if (resolvedGeneratorCommit === null) {
-    validatePinnedOpenApiProvenance({
-      rootManifest,
-      currentManifest,
-      resolvedGeneratorCommit,
-      generatorCommitIsAncestor: false,
-      expectedGeneratedUnixMs: rootManifest.generated_unix_ms,
-      pinnedSourceSha256Hex:
-        rootManifest.generator_source_sha256_hex,
-      headSourceSha256Hex:
-        rootManifest.generator_source_sha256_hex,
-    });
-  }
-  const generatorCommitIsAncestor = await gitIsAncestor(
-    root,
-    generatorCommit,
-    headCommit,
-  );
-  if (!generatorCommitIsAncestor) {
+  const exactGeneratorCommit = resolvedGeneratorCommit === generatorCommit;
+  const generatorCommitIsAncestor = exactGeneratorCommit &&
+    await gitIsAncestor(root, generatorCommit, headCommit);
+  const promotionSourceCommit = exactGeneratorCommit &&
+    !generatorCommitIsAncestor &&
+    rootManifest.artifact.signature === null &&
+    currentManifest.artifact.signature === null
+    ? await readPromotionSourceCommit(root, generatorCommit, headCommit)
+    : null;
+  if (!generatorCommitIsAncestor && promotionSourceCommit === null) {
     validatePinnedOpenApiProvenance({
       rootManifest,
       currentManifest,
       resolvedGeneratorCommit,
       generatorCommitIsAncestor,
       expectedGeneratedUnixMs: rootManifest.generated_unix_ms,
-      pinnedSourceSha256Hex:
-        rootManifest.generator_source_sha256_hex,
-      headSourceSha256Hex:
-        rootManifest.generator_source_sha256_hex,
+      pinnedSourceSha256Hex: rootManifest.generator_source_sha256_hex,
+      headSourceSha256Hex: rootManifest.generator_source_sha256_hex,
     });
   }
   const [
@@ -621,6 +622,7 @@ export async function verifyOpenApiReleaseInputs({
     currentManifest,
     resolvedGeneratorCommit,
     generatorCommitIsAncestor,
+    promotionSourceCommit,
     expectedGeneratedUnixMs,
     pinnedSourceSha256Hex,
     headSourceSha256Hex,
@@ -650,6 +652,7 @@ export async function verifyOpenApiReleaseInputs({
     generatorCommit,
     headCommit,
     headTreeOid,
+    promotionSourceCommit,
     inventoryBytes,
     inventoryPaths,
     headTreeBytes,
@@ -877,6 +880,7 @@ async function assertOpenApiFinalGitState({
   generatorCommit,
   headCommit,
   headTreeOid,
+  promotionSourceCommit = null,
   inventoryBytes,
   inventoryPaths,
   headTreeBytes,
@@ -936,6 +940,13 @@ async function assertOpenApiFinalGitState({
     throw new Error(
       'OpenAPI release-input HEAD digest changed during verification',
     );
+  }
+  if (
+    promotionSourceCommit !== null &&
+    await readPromotionSourceCommit(root, generatorCommit, headCommit) !==
+      promotionSourceCommit
+  ) {
+    throw new Error('OpenAPI unsigned promotion witness changed during verification');
   }
   if (requireCleanWorkingTree) {
     const status = await gitBytes(root, [
@@ -1008,6 +1019,46 @@ async function gitIsAncestor(repoRoot, ancestor, descendant) {
     }
     throw error;
   }
+}
+
+function readPromotionSourceCommit(repoRoot, generatorCommit, headCommit) {
+  // Use the verifier's sibling tool, never code selected by --repo-root.
+  const script = join(defaultRepoRoot, 'scripts', 'check_build_efficiency_provenance.py');
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFile(
+      'python3',
+      [
+        '-I', '-S', '-B', script, '--root', repoRoot,
+        '--promotion-generator', generatorCommit,
+        '--promotion-head', headCommit,
+      ],
+      {
+        encoding: 'latin1',
+        env: isolateGitRepositoryEnvironment(),
+        maxBuffer: 4096,
+        windowsHide: true,
+      },
+      (error, stdout) => {
+        if (error?.code === 2) {
+          resolvePromise(null);
+          return;
+        }
+        if (error) {
+          rejectPromise(new Error('OpenAPI unsigned promotion witness check failed', {cause: error}));
+          return;
+        }
+        const commit = stdout.slice(0, -1);
+        if (
+          stdout.length !== 41 || stdout[40] !== '\n' ||
+          !GIT_SHA1_HEX.test(commit) || commit === '0'.repeat(40)
+        ) {
+          rejectPromise(new Error('OpenAPI unsigned promotion witness did not return one full Git commit'));
+          return;
+        }
+        resolvePromise(commit);
+      },
+    );
+  });
 }
 
 async function readGitCommitTimestampMs(repoRoot, commit) {

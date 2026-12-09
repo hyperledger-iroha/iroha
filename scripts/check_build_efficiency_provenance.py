@@ -119,6 +119,8 @@ def parse_args() -> argparse.Namespace:
         default=Path("ci/build_efficiency_provenance.json"),
         help="repository-relative provenance manifest",
     )
+    parser.add_argument("--promotion-generator", help="OpenAPI generator commit to trace through the main promotion")
+    parser.add_argument("--promotion-head", help="exact checkout HEAD for the promotion proof")
     return parser.parse_args()
 
 
@@ -429,21 +431,23 @@ class GitObjectStore:
         )
         return result.returncode == 0
 
-    def main_promotion_candidates(self, head: str) -> list[str]:
-        """Find direct children of the pinned main commit reachable from HEAD."""
+    def main_promotion_candidate(self, head: str) -> str | None:
+        """Find the child of the pinned main commit on HEAD's first-parent chain."""
         require_oid(head, "promotion HEAD")
         raw = self._run(
-            "rev-list", "--ancestry-path", "--parents", f"{MAIN_PROMOTION_PARENT}..{head}"
+            "rev-list", "--first-parent", "--ancestry-path", "--parents",
+            f"{MAIN_PROMOTION_PARENT}..{head}",
         ).stdout
         try:
-            entries = [line.split() for line in raw.decode("ascii").splitlines()]
+            lines = raw.decode("ascii").splitlines()
         except UnicodeError as err:
             raise ProvenanceError("Git returned non-ASCII promotion ancestry") from err
-        return [
-            require_oid(entry[0], "promotion snapshot")
-            for entry in entries
-            if entry[1:] == [MAIN_PROMOTION_PARENT]
-        ]
+        if not lines:
+            return None
+        entry = lines[-1].split()
+        if entry[1:2] != [MAIN_PROMOTION_PARENT]:
+            return None
+        return require_oid(entry[0], "promotion snapshot")
 
     def blob_bytes_many(self, oids: Sequence[str]) -> dict[str, bytes]:
         """Read exact blob objects through one local ``cat-file --batch`` call."""
@@ -562,26 +566,54 @@ def snapshot_source_commit(raw: bytes) -> str | None:
     return match[1].decode("ascii") if match is not None else None
 
 
+def main_promotion_source(
+    store: GitObjectStore, anchor: str, head: str, *, generator: str | None = None
+) -> str | None:
+    """Authenticate the retained full tree and optionally trace its OpenAPI generator."""
+    candidate = store.main_promotion_candidate(head)
+    if candidate is None:
+        return None
+    raw = store.object_bytes(candidate, "commit")
+    verify_object_id(candidate, "commit", raw)
+    headers = parse_commit_headers(raw)
+    if (
+        generator is None
+        and candidate == head
+        and len(headers.parents) == 2
+        and headers.parents[0] == MAIN_PROMOTION_PARENT
+    ):
+        # GitHub's pre-merge checkout must reproduce the PR tip exactly.
+        tip = headers.parents[1]
+        raw_tip = store.object_bytes(tip, "commit")
+        verify_object_id(tip, "commit", raw_tip)
+        if parse_commit_headers(raw_tip).tree != headers.tree:
+            return None
+        candidate = store.main_promotion_candidate(tip)
+        if candidate is None:
+            return None
+        raw = store.object_bytes(candidate, "commit")
+        verify_object_id(candidate, "commit", raw)
+        headers = parse_commit_headers(raw)
+    if headers.parents != (MAIN_PROMOTION_PARENT,):
+        return None
+    source = snapshot_source_commit(raw)
+    if source is None:
+        return None
+    raw_source = store.object_bytes(source, "commit")
+    verify_object_id(source, "commit", raw_source)
+    if parse_commit_headers(raw_source).tree != headers.tree or not store.is_ancestor(anchor, source):
+        return None
+    if generator is not None:
+        verify_object_id(generator, "commit", store.object_bytes(generator, "commit"))
+        if not store.is_ancestor(generator, source):
+            return None
+    verify_object_id(headers.tree, "tree", store.object_bytes(headers.tree, "tree"))
+    return source
+
+
 def verify_main_promotion_lineage(store: GitObjectStore, anchor: str, head: str) -> bool:
     """Follow exact Git tree identity through the pinned main promotion."""
-    for snapshot in store.main_promotion_candidates(head):
-        raw_snapshot = store.object_bytes(snapshot, "commit")
-        verify_object_id(snapshot, "commit", raw_snapshot)
-        snapshot_headers = parse_commit_headers(raw_snapshot)
-        if snapshot_headers.parents != (MAIN_PROMOTION_PARENT,):
-            continue
-        source = snapshot_source_commit(raw_snapshot)
-        if source is None:
-            continue
-        raw_source = store.object_bytes(source, "commit")
-        verify_object_id(source, "commit", raw_source)
-        source_headers = parse_commit_headers(raw_source)
-        if source_headers.tree != snapshot_headers.tree or not store.is_ancestor(anchor, source):
-            continue
-        tree = store.object_bytes(snapshot_headers.tree, "tree")
-        verify_object_id(snapshot_headers.tree, "tree", tree)
-        return True
-    return False
+    return main_promotion_source(store, anchor, head) is not None
 
 
 def _crc24(payload: bytes) -> int:
@@ -1130,12 +1162,24 @@ def main() -> int:
     args = parse_args()
     try:
         root = args.root.resolve(strict=True)
+        store = GitObjectStore(root)
+        if args.promotion_generator is not None or args.promotion_head is not None:
+            generator = require_oid(args.promotion_generator, "--promotion-generator")
+            head = require_oid(args.promotion_head, "--promotion-head")
+            if store.head() != head:
+                raise ProvenanceError("promotion proof HEAD does not match the checkout")
+            source = main_promotion_source(
+                store, REQUIRED_ROLE_IDS["signed_lock_anchor"], head, generator=generator,
+            )
+            if source is None or store.head() != head:
+                raise ProvenanceError("OpenAPI generator lacks verified main promotion ancestry")
+            print(source)
+            return 0
         manifest_path = args.manifest
         if manifest_path.is_absolute():
             raise ProvenanceError("--manifest must be repository-relative")
         manifest_relative = require_safe_path(manifest_path.as_posix(), "--manifest")
         manifest = strict_json_file(root / manifest_relative, manifest_relative)
-        store = GitObjectStore(root)
         report = validate_provenance(root, manifest, store)
     except (OSError, ProvenanceError) as err:
         print(f"ERROR: build-efficiency provenance check failed: {err}", file=sys.stderr)

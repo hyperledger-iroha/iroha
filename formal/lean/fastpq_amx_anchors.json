@@ -349,7 +349,7 @@
     "crates/fastpq_prover/src/field.rs::fn sub_canonical(left:": "df074482dcefa9c72c700d664e82f9a447a6ed2e7c6054e3deed057d636d57b1"
   },
   "Fastpq.FieldBasis": {
-    "crates/fastpq_prover/src/backend/polynomial_field.rs::impl PolynomialField for GoldilocksFp4V1": "3563963c89bbd2369d9a3872e6ac54e5c25e468bf45e6edb88211fb1dd185406",
+    "crates/fastpq_prover/src/backend/polynomial_field.rs::impl PolynomialField for GoldilocksFp4V1": "8590779a523371302b61beaba1141cb92478d318cde540b109d4d748ac140ddf",
     "crates/fastpq_prover/src/field.rs::const FP4_NON_RESIDUE_V1:": "04a9f992443b291423f87ce590759203223b0a58e2276139b4cc947d9f0b8a51"
   },
   "Fastpq.FieldExtension": {
@@ -366,7 +366,7 @@
     "crates/fastpq_prover/src/backend.rs::fn mul_mod(a:": "f93bd8180495a2f44b343143866b357ec36276ad4766c1ad7b7b962a4c3e9a2b",
     "crates/fastpq_prover/src/backend.rs::fn sub_mod(a:": "25d413b8a71995749448265186156cd4cfa12efe061337993f8f9df657df337c",
     "crates/fastpq_prover/src/backend/polynomial_field.rs::fn power(self, mut exponent:": "3b52742113718722f574406e9593c91c62c0fb2717fd92f1a8e71a3b1b83ebd3",
-    "crates/fastpq_prover/src/backend/polynomial_field.rs::impl PolynomialField for GoldilocksFp4V1": "3563963c89bbd2369d9a3872e6ac54e5c25e468bf45e6edb88211fb1dd185406",
+    "crates/fastpq_prover/src/backend/polynomial_field.rs::impl PolynomialField for GoldilocksFp4V1": "8590779a523371302b61beaba1141cb92478d318cde540b109d4d748ac140ddf",
     "crates/fastpq_prover/src/backend/polynomial_field.rs::impl PolynomialField for u64": "c7d60bab2e2b4f69d98ad255a529beeb806b26b238646b4c600a224978a7d7f4",
     "crates/fastpq_prover/src/field.rs::fn mul_base(self, scalar:": "3f00af4cb43580e581f9228fa32d801a9c7f756c5abcafeb1fae9f825f166ede"
   },

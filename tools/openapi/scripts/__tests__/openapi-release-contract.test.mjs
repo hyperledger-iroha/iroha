@@ -462,7 +462,15 @@ test('OpenAPI workflow actions and tooling tests are pinned', async () => {
 
   assert.ok(actionReferences.length > 0);
   for (const reference of actionReferences) {
-    assert.match(reference, /@[0-9a-f]{40}$/);
+    if (reference.startsWith('./')) {
+      assert.match(reference, /^\.\/\.github\/actions\/[A-Za-z0-9_-]+$/);
+      assert.ok(
+        (await readFile(join(repoRoot, reference, 'action.yml'), 'utf8')).includes('runs:'),
+        `Missing local action definition for ${reference}`,
+      );
+    } else {
+      assert.match(reference, /@[0-9a-f]{40}$/);
+    }
   }
   for (const testFile of [
     'openapi-manifest-v2.test.mjs',
@@ -479,7 +487,9 @@ test('OpenAPI workflow actions and tooling tests are pinned', async () => {
   );
   assert.match(workflow, /cancel-in-progress: false/);
   assert.doesNotMatch(workflow, /cancel-in-progress: true/);
-  assert.doesNotMatch(workflow, /timeout-minutes:/);
+  const [, canonicalSpecJob] = workflow.split(/^  canonical-spec:\n/m);
+  assert.ok(canonicalSpecJob);
+  assert.doesNotMatch(canonicalSpecJob.split(/^  [\w-]+:\n/m, 1)[0], /timeout-minutes:/);
   assert.doesNotMatch(workflow, /CARGO_TARGET_DIR:/);
   assert.doesNotMatch(workflow, /Swatinem\/rust-cache/);
   assert.match(workflow, /name: Complete Norito binding parity/);

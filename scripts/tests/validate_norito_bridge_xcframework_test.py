@@ -418,7 +418,7 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
             "iroha_privacy_validate_exact12_submit_proof_construction_v1",
             *(
                 symbol for symbol in current
-                if symbol.startswith("connect_norito_kagemusha_wallet_")
+                if symbol.startswith("connect_norito_kagemusha_")
             ),
         ):
             for mode in ("apple", "elf"):
@@ -437,6 +437,13 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
                 result = self.check_mobile_binary_symbols(exported, "elf")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"missing {missing}", result.stderr)
+
+    def test_apple_binary_guard_rejects_retired_decoder(self) -> None:
+        retired = "connect_norito_decode_signed_transaction_json"
+        exported = ["_" + name for name in validator.EXPECTED_REQUIRED_SYMBOLS]
+        result = self.check_mobile_binary_symbols([*exported, "_" + retired])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"exports forbidden native symbols: {retired}", result.stderr)
 
     def test_mobile_binary_guard_rejects_retired_c_and_jni_exports(self) -> None:
         checker = (ROOT / "scripts/check_mobile_sdk_artifacts.sh").read_text(
@@ -457,6 +464,7 @@ class StrictNoritoBridgeValidatorTests(unittest.TestCase):
             "connect_norito_kagemusha_wallet_unlisted_v1",
             "connect_norito_kagemusha_wallet_commit_v2",
             "connect_norito_kagemusha_wallet_commit_v1",
+            "connect_norito_kagemusha_core_coordinator_open_v1",
             "connect_norito_offline_cash_unlisted_v1",
         ):
             for mode in ("apple", "elf"):

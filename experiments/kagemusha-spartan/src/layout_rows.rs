@@ -61,6 +61,7 @@ impl Presence {
         })
     }
 
+    #[cfg(test)]
     pub fn cols(&self) -> usize {
         self.cols
     }
@@ -81,6 +82,7 @@ impl Presence {
         })
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn contains(&self, col: usize) -> bool {
         self.words[col >> 6] >> (col & 63) & 1 == 1

@@ -929,7 +929,7 @@ def _check_cargo_workflow(
         ),
     }
     native_lane_job_digests = {
-        "privacy_swift_sdk_parse": "0a06f848affa5b3d7de9e6b73c256a2a3611ebc052cd637805f737a92ba14723",
+        "privacy_swift_sdk_parse": "9066402b187ea0a372ffd803cd704ac9a73630782daa773cd1b72eebd1d205f2",
         "privacy_jvm_sdk_tests": "e1965ab9b5f852bb4e3de87a26946ceec4b48530d166f3c31f1f309fadafaa8d",
         "privacy_csharp_sdk_tests": "3208dd59975a442234fe3cb46a83669c95b2a33cb6a71c6f001c10b2602102e8",
         "privacy_javascript_sdk_tests": "54ab7f9bc6c370545f2548577e8308ed63680640150fa3a96cbb82e310e2522a",

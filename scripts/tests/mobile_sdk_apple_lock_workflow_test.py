@@ -19,7 +19,6 @@ WORKFLOW = ROOT / ".github/workflows/mobile_sdk_artifacts.yml"
 APPLE_WORKFLOWS = (
     (WORKFLOW, "apple-mobile-sdk", 3),
     (ROOT / ".github/workflows/sorafs-orchestrator-sdk.yml", "sdk-parity", 2),
-    (ROOT / ".github/workflows/numeric_v1_sdk.yml", "swift", 2),
 )
 STEP_NAME = "Materialize the authenticated external Apple Cargo lock"
 LOCK_INPUT = b'version = 4\n\n[[package]]\nname = "reviewed-fixture"\nversion = "1.0.0"\n'
@@ -139,6 +138,24 @@ class AppleWorkflowLockTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("explicit canonical external Cargo.lock", result.stderr)
         self.assertEqual(self.github_env.read_bytes(), b"")
+
+    def test_numeric_swift_uses_guarded_host_unit_inputs(self) -> None:
+        workflow = ROOT / ".github/workflows/numeric_v1_sdk.yml"
+        swift = workflow.read_text(encoding="utf-8").split(
+            "\n  swift:\n", 1
+        )[1].split("\n  python:\n", 1)[0]
+        self.assertIn("runs-on: macos-15", swift)
+        self.assertIn('python-version: "3.12"', swift)
+        self.assertIn("rust_toolchain=1.99.1-aarch64-apple-darwin", swift)
+        self.assertIn("run: python3.12 scripts/test_swift_local.py --jobs 2", swift)
+        for release_input in (
+            "MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT",
+            "MOBILE_SDK_WALLET_RUNTIME_AUTHORITY",
+            "MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX",
+            "build_norito_xcframework.sh",
+            "check_mobile_sdk_artifacts.sh",
+        ):
+            self.assertNotIn(release_input, swift)
 
     def test_every_apple_artifact_owner_receives_the_same_external_selection(self) -> None:
         for workflow, job_name, count in APPLE_WORKFLOWS:

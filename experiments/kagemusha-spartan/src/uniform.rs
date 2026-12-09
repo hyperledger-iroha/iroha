@@ -468,7 +468,7 @@ pub struct UniformCircuit<F> {
     pub label: &'static str,
     pub arrays: Vec<Array<F>>,
     /// The arrays' template rows and lookup tuples once packed
-    /// ([`Self::build_packed_rows_grouped_with_release`]): the arrays then
+    /// ([`Self::build_rows_grouped`]): the arrays then
     /// hold none, and every reader takes them from here.
     packed: Option<packed_templates::PackedTemplates<F>>,
     /// log2 of each family's `p` range, and its used count (`p < count`).
@@ -2160,6 +2160,7 @@ impl<F: Scalar> UniformCircuit<F> {
     /// holding only what was added since); whatever `arrays` still hold in
     /// the builder's form is packed first. The build's stages rewrite them
     /// an array at a time. The circuit is the same.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_packed_rows_grouped_with_release<const GROUP: usize>(
         label: &'static str,

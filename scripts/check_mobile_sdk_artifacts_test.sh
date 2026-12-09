@@ -50,8 +50,6 @@ bash -n "$CHECK_SCRIPT"
 if grep -Eq 'Java_org_hyperledger_iroha_sdk_offline_(probe_|wallet_)?Kagemusha[A-Za-z0-9_]*_native' "$CHECK_SCRIPT"; then
   fail "artifact checker must not enumerate retired KAGEMUSHA JNI exports"
 fi
-[[ "$(grep -Fc -- "grep -E '^_?connect_norito_kagemusha_' <<<\"\$symbols\"" "$CHECK_SCRIPT")" == "1" ]] \
-  || fail "artifact checker must reject the retired KAGEMUSHA C namespace exactly once"
 
 wallet_symbols=(
   connect_norito_kagemusha_wallet_revision_v1
@@ -77,6 +75,8 @@ wallet_symbols=(
   connect_norito_kagemusha_wallet_open_cancel_v1
   connect_norito_kagemusha_wallet_close_v1
   connect_norito_kagemusha_wallet_activity_v1
+  connect_norito_kagemusha_wallet_begin_exchange_v1
+  connect_norito_kagemusha_wallet_end_exchange_v1
   connect_norito_kagemusha_wallet_setup_v1
   connect_norito_kagemusha_wallet_enrollment_v1
   connect_norito_kagemusha_wallet_enrollment_refusal_v1
@@ -103,6 +103,9 @@ wallet_symbols=(
   connect_norito_kagemusha_wallet_installation_register_v1
   connect_norito_kagemusha_wallet_installation_close_v1
   connect_norito_kagemusha_wallet_registration_source_relocate_v1
+  connect_norito_kagemusha_wallet_observe_v1
+  connect_norito_kagemusha_wallet_account_original_v1
+  connect_norito_kagemusha_wallet_account_display_v1
 )
 wallet_jni_symbols=()
 for method in install installBlacklist creditStatus epoch activationSettlement unloadSettlement issueOpenRequest beginAccount authorizeAccount prepare time confirm execute output verifyPayment discard; do
@@ -169,9 +172,9 @@ symbol_gate_dir="$(mktemp -d "${TMPDIR:-/tmp}/mobile-sdk-symbol-gate.XXXXXX")"
 trap 'rm -rf "$symbol_gate_dir"' EXIT
 {
   sed -n '/^REQUIRED_PROTOCOL_C_SYMBOLS=(/,/^RETIRED_KAGEMUSHA_C_PREFIX=/p' "$CHECK_SCRIPT"
-  sed -n '/^check_binary_symbols() {/,/^}/p' "$CHECK_SCRIPT"
+  sed -n '/^check_android_binary_symbols() {/,/^}/p' "$CHECK_SCRIPT"
 } >"$symbol_gate_dir/gate.sh"
-grep -Fq 'check_binary_symbols() {' "$symbol_gate_dir/gate.sh" \
+grep -Fq 'check_android_binary_symbols() {' "$symbol_gate_dir/gate.sh" \
   || fail "artifact checker binary-symbol gate could not be extracted"
 printf '#!/usr/bin/env bash\ncat "${!#}"\n' >"$symbol_gate_dir/nm"
 chmod 0755 "$symbol_gate_dir/nm"
@@ -188,15 +191,8 @@ retired_offline_prefix="$(bash -c 'source "$1"; printf "%s" "$RETIRED_KAGEMUSHA_
 [[ "$retired_offline_prefix" == connect_norito_*_ ]] || fail "retired offline prefix could not be read"
 
 run_symbol_gate() {
-  local mode="$1"
-  local prefix=""
-  shift
-  [[ "$mode" == "apple" ]] && prefix="_"
   {
-    printf "${prefix}%s\n" "${required_fixture_symbols[@]}"
-    if [[ "$mode" == "elf" ]]; then
-      printf '%s\n' "${required_jni_fixture_symbols[@]}"
-    fi
+    printf '%s\n' "${required_fixture_symbols[@]}" "${required_jni_fixture_symbols[@]}"
     if [[ "$#" -gt 0 ]]; then
       printf '%s\n' "$@"
     fi
@@ -206,52 +202,42 @@ run_symbol_gate() {
     FAILURES=0
     fail() { printf "%s\n" "$*"; FAILURES=1; }
     source "$1"
-    check_binary_symbols "$2" fixture "$3"
+    check_android_binary_symbols "$2" fixture
     exit "$FAILURES"
-  ' gate "$symbol_gate_dir/gate.sh" "$symbol_gate_dir/binary" "$mode"
+  ' gate "$symbol_gate_dir/gate.sh" "$symbol_gate_dir/binary"
 }
 
-for mode in elf apple; do
-  if ! output="$(run_symbol_gate "$mode")"; then
-    fail "binary-symbol gate rejected the exact $mode protocol inventory: $output"
-  fi
-done
+if ! output="$(run_symbol_gate 2>&1)"; then
+  fail "binary-symbol gate rejected the exact Android protocol inventory: $output"
+fi
 for retired in \
-  "elf connect_norito_kagemusha_wallet_install_runtime_v1" \
-  "elf Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletInstalledRuntimeNativeV1_installRuntime" \
-  "elf Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletEnrollmentNativeV1_enroll" \
-  "elf connect_norito_kagemusha_wallet_sign_v1" \
-  "elf connect_norito_kagemusha_wallet_open_v2" \
-  "elf Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_sign" \
-  "elf connect_norito_kagemusha_wallet_v1_validate" \
-  "elf connect_norito_kagemusha_wallet_unknown_v1" \
-  "apple _connect_norito_kagemusha_wallet_commit_v2" \
-  "apple _connect_norito_kagemusha_wallet_commit_v1" \
-  "apple _connect_norito_kagemusha_core_coordinator_open_v1" \
-  "elf ${retired_offline_prefix}payment_validate" \
-  "apple _${retired_offline_prefix}payment_validate" \
-  "elf Java_org_hyperledger_iroha_sdk_offline_KagemushaCoreCoordinatorJniV1_nativeOpenV1" \
-  "elf Java_org_hyperledger_iroha_sdk_offline_probe_KagemushaTestnetValueCreditJniV1_nativeCreditV1" \
-  "elf Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaReserveFinalityJniV1_nativeVerify" \
-  "elf Java_org_hyperledger_iroha_sdk_offline_probe_Pixel6TestnetDiagnosticSelectionJniV1_nativeCreateV1"; do
-  # shellcheck disable=SC2086
-  if output="$(run_symbol_gate $retired)"; then
+  "connect_norito_kagemusha_wallet_install_runtime_v1" \
+  "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletInstalledRuntimeNativeV1_installRuntime" \
+  "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletEnrollmentNativeV1_enroll" \
+  "connect_norito_kagemusha_wallet_sign_v1" \
+  "connect_norito_kagemusha_wallet_open_v2" \
+  "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_sign" \
+  "connect_norito_kagemusha_wallet_v1_validate" \
+  "connect_norito_kagemusha_wallet_unknown_v1" \
+  "${retired_offline_prefix}payment_validate" \
+  "Java_org_hyperledger_iroha_sdk_offline_KagemushaCoreCoordinatorJniV1_nativeOpenV1" \
+  "Java_org_hyperledger_iroha_sdk_offline_probe_KagemushaTestnetValueCreditJniV1_nativeCreditV1" \
+  "Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaReserveFinalityJniV1_nativeVerify" \
+  "Java_org_hyperledger_iroha_sdk_offline_probe_Pixel6TestnetDiagnosticSelectionJniV1_nativeCreateV1"; do
+  if output="$(run_symbol_gate "$retired" 2>&1)"; then
     fail "binary-symbol gate accepted retired export: $retired"
   fi
-  grep -Eq 'retired KAGEMUSHA (C|JNI) namespace' <<<"$output" \
-    || fail "binary-symbol gate rejected $retired without naming the retired namespace"
+  reports="$(grep -Ec 'retired KAGEMUSHA (C|JNI) namespace' <<<"$output" || true)"
+  [[ "$reports" == 1 ]] \
+    || fail "binary-symbol gate must report the retired namespace exactly once for $retired"
 done
-for mode in elf apple; do
-  prefix=""
-  [[ "$mode" == "apple" ]] && prefix="_"
-  retired=connect_norito_decode_signed_transaction_json
-  if output="$(run_symbol_gate "$mode" "${prefix}${retired}")"; then
-    fail "binary-symbol gate accepted retired export: $retired"
-  fi
-  grep -Fq "retired protocol symbol $retired" <<<"$output" || fail "missing retired decoder diagnostic"
-done
+retired=connect_norito_decode_signed_transaction_json
+if output="$(run_symbol_gate "$retired" 2>&1)"; then
+  fail "binary-symbol gate accepted retired export: $retired"
+fi
+grep -Fq "retired protocol symbol $retired" <<<"$output" || fail "missing retired decoder diagnostic"
 for retired in "${retired_auth_jni_symbols[@]}"; do
-  if output="$(run_symbol_gate elf "$retired")"; then
+  if output="$(run_symbol_gate "$retired" 2>&1)"; then
     fail "binary-symbol gate accepted retired first-device JNI export: $retired"
   fi
   grep -Fq "retired first-device JNI symbol $retired" <<<"$output" \
@@ -261,7 +247,7 @@ retired_jni_symbols=()
 for ((index = 0; index < 2048; index++)); do
   retired_jni_symbols+=("Java_org_hyperledger_iroha_sdk_offline_wallet_KagemushaWalletNativeV1_unknown${index}")
 done
-if output="$(run_symbol_gate elf "${retired_jni_symbols[@]}")"; then
+if output="$(run_symbol_gate "${retired_jni_symbols[@]}" 2>&1)"; then
   fail "binary-symbol gate accepted a large retired JNI inventory"
 fi
 grep -Fq 'retired KAGEMUSHA JNI namespace' <<<"$output" \
@@ -272,7 +258,7 @@ for missing in "${complete_required_jni_symbols[@]}"; do
   for symbol in "${complete_required_jni_symbols[@]}"; do
     [[ "$symbol" == "$missing" ]] || required_jni_fixture_symbols+=("$symbol")
   done
-  if output="$(run_symbol_gate elf)"; then
+  if output="$(run_symbol_gate 2>&1)"; then
     fail "binary-symbol gate accepted missing JNI export $missing"
   fi
   grep -Fq "missing $missing" <<<"$output" \
@@ -281,7 +267,7 @@ done
 required_jni_fixture_symbols=("${complete_required_jni_symbols[@]}")
 complete_required_symbols=("${required_fixture_symbols[@]}")
 required_fixture_symbols=("${complete_required_symbols[@]:1}")
-if run_symbol_gate elf >/dev/null; then
+if run_symbol_gate >/dev/null 2>&1; then
   fail "binary-symbol gate accepted a missing required protocol export"
 fi
 required_fixture_symbols=("${complete_required_symbols[@]}")
@@ -290,13 +276,11 @@ for missing in "${wallet_symbols[@]}"; do
   for symbol in "${complete_required_symbols[@]}"; do
     [[ "$symbol" == "$missing" ]] || required_fixture_symbols+=("$symbol")
   done
-  for mode in elf apple; do
-    if output="$(run_symbol_gate "$mode")"; then
-      fail "binary-symbol gate accepted missing wallet export $missing in $mode"
-    fi
-    grep -Fq "missing $missing" <<<"$output" \
-      || fail "binary-symbol gate did not identify missing wallet export $missing"
-  done
+  if output="$(run_symbol_gate 2>&1)"; then
+    fail "binary-symbol gate accepted missing wallet export $missing"
+  fi
+  grep -Fq "missing $missing" <<<"$output" \
+    || fail "binary-symbol gate did not identify missing wallet export $missing"
 done
 required_fixture_symbols=("${complete_required_symbols[@]}")
 
