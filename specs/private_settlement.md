@@ -263,9 +263,12 @@ directly skips the first FFT stages over padding. In the quartic extension
 field, multiplication sums the low and high limbs for each output coefficient
 before reducing, using `w^4 = 7` and `2^96 = -1 mod p` for the Goldilocks prime.
 
-For DEEP openings, let `h` be the native trace root and `s` its stride on the
-evaluation coset. Since `x_i - zh = h(x_{i-s} - z)`, each batch supplies both
-opening denominators from one run of inverses with an `s`-row overlap. A binary
+The prover retains the coefficients of the masked trace columns and quotient
+chunks when it constructs their commitments. For DEEP openings at `z` and
+`zh`, where `h` is the native trace root, it mixes coefficient vectors with
+the transcript weights and divides each mixture by its linear factor using
+synthetic division. It checks both remainders against the openings. One coset
+FFT of the summed quotients then gives the full DEEP codeword. A binary
 FRI fold applies the common factor of one half after combining its even and odd
 terms. For a canonical Goldilocks residue `a`, the half is exactly
 `floor(a/2) + (a mod 2) * ((p+1)/2)`.

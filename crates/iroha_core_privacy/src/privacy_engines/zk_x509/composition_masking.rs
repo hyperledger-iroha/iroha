@@ -89,8 +89,7 @@ mod prover {
         aggregate_stark::map_transparent_error_v1,
         transparent_stark::{
             GOLDILOCKS_GENERATOR_V1, GoldilocksFieldV1 as F, GoldilocksFp4V1 as E,
-            goldilocks_fp4_evaluate_coset_v1, goldilocks_fp4_ifft_v1, goldilocks_primitive_root_v1,
-            random_goldilocks_fp4_v1,
+            goldilocks_fp4_ifft_v1, goldilocks_primitive_root_v1, random_goldilocks_fp4_v1,
         },
     };
     use rand::TryRng;
@@ -198,16 +197,18 @@ mod prover {
             log: u8,
             rng: &mut R,
         ) -> Result<Vec<Vec<E>>, Error> {
-            self.split_subgroup_evaluations_v1(evaluations, log, log, rng)
+            let chunks = PrivateTableV1::new(
+                self.blinded_subgroup_coefficients_v1(evaluations, log, rng)?,
+                erase_chunks,
+            );
+            super::super::aggregate_stark::evaluate_composition_coefficients_v1(&chunks, log)
         }
 
-        /// Interpolate on the quotient subgroup, then evaluate the blinded chunks
-        /// on the complete commitment coset. Both cosets have the same shift.
-        pub(crate) fn split_subgroup_evaluations_v1<R: TryRng>(
+        /// Coefficients of each blinded chunk, suitable for both commitment and DEEP division.
+        pub(crate) fn blinded_subgroup_coefficients_v1<R: TryRng>(
             self,
             evaluations: Vec<E>,
             input_log: u8,
-            output_log: u8,
             rng: &mut R,
         ) -> Result<Vec<Vec<E>>, Error> {
             // Adopt the original private allocation before any fallible check.
@@ -215,18 +216,10 @@ mod prover {
             let rows = 1usize
                 .checked_shl(u32::from(input_log))
                 .ok_or(Error::InvalidLayout)?;
-            let output_rows = 1usize
-                .checked_shl(u32::from(output_log))
-                .ok_or(Error::InvalidLayout)?;
-            if input_log > output_log
-                || coefficients.len() != rows
-                || coefficients.iter().any(|v| !v.is_canonical())
-            {
+            if coefficients.len() != rows || coefficients.iter().any(|v| !v.is_canonical()) {
                 return Err(Error::InvalidLayout);
             }
             let root = goldilocks_primitive_root_v1(input_log).map_err(map_transparent_error_v1)?;
-            let output_root =
-                goldilocks_primitive_root_v1(output_log).map_err(map_transparent_error_v1)?;
             goldilocks_fp4_ifft_v1(&mut coefficients, root).map_err(map_transparent_error_v1)?;
             let shift = F(GOLDILOCKS_GENERATOR_V1)
                 .inv()
@@ -239,22 +232,7 @@ mod prover {
             let mut chunks = PrivateTableV1::new(self.split_v1(&coefficients)?, erase_chunks);
             drop(coefficients);
             self.blind_v1(&mut chunks, rng)?;
-            let mut output = PrivateTableV1::new(Vec::new(), erase_chunks);
-            output
-                .try_reserve_exact(self.chunks)
-                .map_err(|_| Error::AllocationFailure)?;
-            for chunk in &*chunks {
-                output.push(
-                    goldilocks_fp4_evaluate_coset_v1(
-                        chunk,
-                        output_rows,
-                        output_root,
-                        F(GOLDILOCKS_GENERATOR_V1),
-                    )
-                    .map_err(map_transparent_error_v1)?,
-                );
-            }
-            Ok(output.into_vec())
+            Ok(chunks.into_vec())
         }
     }
 

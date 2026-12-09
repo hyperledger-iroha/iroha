@@ -155,6 +155,42 @@ impl PrivacyOuterPairPrefixV1 {
         }
     }
 
+    /// Hash adjacent Merkle parents with one Keccak permutation per pair of rate blocks.
+    /// Every parent has exactly two 48-byte child fields and counter zero.
+    pub(crate) fn merkle_parents_v1(
+        &self,
+        first_index: u64,
+        children: &[PrivacyOuterDigestV1; 4],
+    ) -> [PrivacyOuterDigestV1; 2] {
+        const DIGEST: usize = PRIVACY_OUTER_DIGEST_BYTES_V1;
+        const LEFT: usize = 8 + 8 + 4 + 8;
+        const RIGHT: usize = LEFT + DIGEST + 8;
+        const FRAME: [u8; RIGHT + DIGEST] = {
+            let mut bytes = [0; RIGHT + DIGEST];
+            bytes[19] = 2;
+            bytes[LEFT - 1] = DIGEST as u8;
+            bytes[RIGHT - 1] = DIGEST as u8;
+            bytes
+        };
+        let frames = core::array::from_fn::<_, 2, _>(|lane| {
+            let mut bytes = FRAME;
+            bytes[..8].copy_from_slice(&(first_index + lane as u64).to_be_bytes());
+            bytes[LEFT..LEFT + DIGEST].copy_from_slice(children[2 * lane].as_bytes());
+            bytes[RIGHT..].copy_from_slice(children[2 * lane + 1].as_bytes());
+            bytes
+        });
+        let mut pair = PrivacyOuterLastFieldPairV1 {
+            state: [self.lanes; 2],
+            position: self.position,
+            remaining: [0; 2],
+        };
+        pair.absorb_v1([&frames[0], &frames[1]]);
+        let mut digests = [PrivacyOuterDigestV1::default(); 2];
+        pair.finalize_into_v1(&mut digests)
+            .expect("complete fixed-length Merkle frames");
+        digests
+    }
+
     /// Frame two rows exactly as two scalar final-field streams; only the indices differ.
     pub(crate) fn last_field_pair_at_with_counter_v1(
         &self,
@@ -428,6 +464,44 @@ mod tests {
             frame.extend_from_slice(field);
         }
         frame
+    }
+
+    #[test]
+    fn adjacent_merkle_parents_match_scalar_frames_at_every_rate_offset() {
+        let children = core::array::from_fn(|j| {
+            PrivacyOuterDigestV1::from_bytes(core::array::from_fn(|i| (i * 3 + j * 51) as u8))
+        });
+        let mut visited = [false; RATE_BYTES];
+        for extra in 0..RATE_BYTES {
+            let role = vec![b'm'; 1 + extra];
+            let prefix = PrivacyOuterDomainPrefixV1::new(PrivacyOuterDomainV1 {
+                catalog: &[17; 32],
+                protocol: b"test",
+                profile: b"profile",
+                proof_scope: None,
+                role: &role,
+                phase: b"merkle-node",
+                level: 3,
+                index: 0,
+                counter: 0,
+            })
+            .unwrap();
+            let pair = prefix.pair_prefix_v1().unwrap();
+            visited[pair.position] = true;
+            for index in [0, 255, u64::MAX - 1] {
+                let expected = core::array::from_fn(|j| {
+                    prefix
+                        .hash_at_with_counter(
+                            index + j as u64,
+                            0,
+                            &[children[2 * j].as_bytes(), children[2 * j + 1].as_bytes()],
+                        )
+                        .unwrap()
+                });
+                assert_eq!(pair.merkle_parents_v1(index, &children), expected);
+            }
+        }
+        assert!(visited.into_iter().all(|seen| seen));
     }
 
     #[test]

@@ -13,12 +13,11 @@ use super::{
     aggregate_stark::{self as aggregate, AggregateOpenedRowEvaluatorV1},
     proof_phase_diagnostics::{ManagedNotePhaseCursorV1, ProofPhaseInvocationV1, ProofPhaseV1},
     transparent_stark::{
-        GOLDILOCKS_GENERATOR_V1, GoldilocksColumnInterpolatorV1, GoldilocksColumnLdeTablesV1,
-        GoldilocksFieldV1 as F, GoldilocksFp4DotV1, GoldilocksFp4V1 as E, PrivacyOuterDigestV1,
-        ReplayableTraceMaskV1, TransparentStarkErrorV1, TransparentTranscriptV1,
-        goldilocks_fp4_evaluate_coset_v1, goldilocks_primitive_root_v1, grind_nonce_v1,
-        privacy_outer_digest_frame_v1, sample_trace_mask_v1, transparent_stark_zk_mask_geometry_v1,
-        verify_grinding_nonce_v1,
+        GOLDILOCKS_GENERATOR_V1, GoldilocksColumnLdeTablesV1, GoldilocksFieldV1 as F,
+        GoldilocksFp4DotV1, GoldilocksFp4V1 as E, PrivacyOuterDigestV1, TransparentStarkErrorV1,
+        TransparentTranscriptV1, goldilocks_fp4_evaluate_coset_v1, goldilocks_primitive_root_v1,
+        grind_nonce_v1, privacy_outer_digest_frame_v1, sample_trace_mask_v1,
+        transparent_stark_zk_mask_geometry_v1, verify_grinding_nonce_v1,
     },
 };
 #[cfg(test)]
@@ -1500,7 +1499,8 @@ fn masked_lde_columns_v1<R: TryRng>(
     trace_log2: u8,
     lde_log2: u8,
     rng: &mut R,
-) -> Result<(Vec<Vec<F>>, Vec<ReplayableTraceMaskV1>), ProofManagedNoteStarkErrorV1> {
+) -> Result<(ZeroizingBaseFieldMatrixV1, ZeroizingBaseFieldMatrixV1), ProofManagedNoteStarkErrorV1>
+{
     if columns.is_empty() {
         return Err(ProofManagedNoteStarkErrorV1::InvalidTrace);
     }
@@ -1549,20 +1549,32 @@ fn masked_lde_columns_v1<R: TryRng>(
     // Masks live until every bounded transform succeeds, so their Drop implementation wipes the
     // sampled coefficients on success, ordinary error, and unwind. The transform itself likewise
     // guards and wipes the witness-interpolating coefficient vector.
-    let lde_columns = collect_bounded_parallel_columns_v1(columns.len(), |column_index| {
+    let columns = collect_bounded_parallel_columns_v1(columns.len(), |column_index| {
         tables
-            .masked_lde_column_v1(&columns[column_index], masks[column_index].coefficients())
-            .map(ZeroizingBaseFieldValuesV1::from)
+            .masked_lde_with_coefficients_v1(
+                &columns[column_index],
+                masks[column_index].coefficients(),
+            )
+            .map(|(rows, coefficients)| {
+                (
+                    ZeroizingBaseFieldValuesV1::from(rows),
+                    ZeroizingBaseFieldValuesV1::from(coefficients),
+                )
+            })
             .map_err(map_transparent_error_v1)
     })?;
-    let mut protected_columns = ZeroizingBaseFieldMatrixV1(Vec::new());
-    protected_columns
-        .try_reserve_exact(lde_columns.len())
-        .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-    for column in lde_columns {
-        protected_columns.push(column.into_inner());
+    let mut evaluations = ZeroizingBaseFieldMatrixV1(Vec::new());
+    let mut coefficients = ZeroizingBaseFieldMatrixV1(Vec::new());
+    for matrix in [&mut evaluations, &mut coefficients] {
+        matrix
+            .try_reserve_exact(columns.len())
+            .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
     }
-    Ok((protected_columns.into_inner(), masks))
+    for (rows, values) in columns {
+        evaluations.push(rows.into_inner());
+        coefficients.push(values.into_inner());
+    }
+    Ok((evaluations, coefficients))
 }
 /// `point^0, ..., point^(count - 1)`.
 fn fp4_powers_v1(point: E, count: usize) -> Result<Vec<E>, ProofManagedNoteStarkErrorV1> {
@@ -1584,45 +1596,7 @@ fn evaluate_base_coefficients_with_powers_v1(coefficients: &[F], powers: &[E]) -
     value.add_products(powers, coefficients);
     value.finish()
 }
-/// Coefficients of every masked native column, `trace(X) + (X^n - 1) * mask(X)`.
-///
-/// These are the polynomials whose coset evaluations the masked LDE committed. The DEEP openings
-/// and the DEEP/FRI codeword are both derived from them, so each column is interpolated once.
-fn masked_native_coefficients_v1(
-    columns: &[Vec<F>],
-    masks: &[ReplayableTraceMaskV1],
-    trace_log2: u8,
-) -> Result<ZeroizingBaseFieldMatrixV1, ProofManagedNoteStarkErrorV1> {
-    let trace_size = checked_trace_size_v1(trace_log2)?;
-    if columns.is_empty()
-        || columns.len() != masks.len()
-        || columns.iter().any(|column| column.len() != trace_size)
-        || masks
-            .iter()
-            .any(|mask| mask.coefficients().len() != PROOF_MANAGED_NOTE_MASK_DEGREE_V1 + 1)
-    {
-        return Err(ProofManagedNoteStarkErrorV1::InvalidTrace);
-    }
-    // Each worker owns one zeroizing coefficient vector. Results are reduced serially in column
-    // order, so malformed inputs keep their deterministic error precedence.
-    let interpolator =
-        GoldilocksColumnInterpolatorV1::new_v1(trace_log2).map_err(map_transparent_error_v1)?;
-    let coefficients = collect_bounded_parallel_columns_v1(columns.len(), |column_index| {
-        interpolator
-            .masked_coefficients_v1(&columns[column_index], masks[column_index].coefficients())
-            .map(ZeroizingBaseFieldValuesV1::from)
-            .map_err(map_transparent_error_v1)
-    })?;
-    let mut matrix = ZeroizingBaseFieldMatrixV1(Vec::new());
-    matrix
-        .try_reserve_exact(coefficients.len())
-        .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-    for column in coefficients {
-        matrix.push(column.into_inner());
-    }
-    Ok(matrix)
-}
-/// Evaluate masked column polynomials at the DEEP point and its next-row point.
+/// Evaluate the committed masked column polynomials at both DEEP points.
 fn evaluate_masked_coefficients_at_deep_v1(
     coefficients: &[Vec<F>],
     trace_log2: u8,
@@ -1663,16 +1637,6 @@ fn evaluate_masked_coefficients_at_deep_v1(
         next.push(next_value);
     }
     Ok((current, next))
-}
-#[cfg(test)]
-fn evaluate_masked_native_columns_at_deep_v1(
-    columns: &[Vec<F>],
-    masks: &[ReplayableTraceMaskV1],
-    trace_log2: u8,
-    point: E,
-) -> Result<(Vec<E>, Vec<E>), ProofManagedNoteStarkErrorV1> {
-    let coefficients = masked_native_coefficients_v1(columns, masks, trace_log2)?;
-    evaluate_masked_coefficients_at_deep_v1(&coefficients, trace_log2, point)
 }
 fn new_note_transcript_v1(
     prepared: &PreparedNoteProfileV1,
@@ -1942,7 +1906,7 @@ impl<R: TryRng> TryRng for SettlementQuotientMaskRngV1<'_, R> {
     }
 }
 
-fn composition_lanes_v1<A: ProofManagedNoteStarkAdapterV1>(
+fn composition_lane_coefficients_v1<A: ProofManagedNoteStarkAdapterV1>(
     adapter: &A,
     prepared: &PreparedNoteProfileV1,
     lde_columns: NoteLdeColumnsV1<'_>,
@@ -2064,10 +2028,9 @@ fn composition_lanes_v1<A: ProofManagedNoteStarkAdapterV1>(
         for lane in lanes.iter_mut() {
             compositions.push(
                 geometry
-                    .split_subgroup_evaluations_v1(
+                    .blinded_subgroup_coefficients_v1(
                         core::mem::take(lane),
                         evaluation_log2,
-                        prepared.layout.common_lde_log2(),
                         &mut mask_rng,
                     )
                     .map_err(map_aggregate_error_v1)?,
@@ -2076,7 +2039,7 @@ fn composition_lanes_v1<A: ProofManagedNoteStarkAdapterV1>(
     } else {
         for lane in lanes.iter() {
             compositions.push(
-                aggregate::split_composition_subgroup_evaluations_v1(
+                aggregate::split_composition_subgroup_coefficients_v1(
                     lane,
                     evaluation_log2,
                     parameters,
@@ -2088,6 +2051,24 @@ fn composition_lanes_v1<A: ProofManagedNoteStarkAdapterV1>(
     }
     Ok(compositions.into_inner())
 }
+/// The verifier opens codewords, while the DEEP builder works on their exact coefficients.
+fn evaluate_composition_lanes_v1(
+    coefficients: &[Vec<Vec<E>>],
+    lde_log2: u8,
+) -> Result<ZeroizingExtensionFieldCubeV1, ProofManagedNoteStarkErrorV1> {
+    let mut lanes = ZeroizingExtensionFieldCubeV1(Vec::new());
+    lanes
+        .try_reserve_exact(coefficients.len())
+        .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
+    for lane in coefficients {
+        lanes.push(
+            aggregate::evaluate_composition_coefficients_v1(lane, lde_log2)
+                .map_err(map_aggregate_error_v1)?,
+        );
+    }
+    Ok(lanes)
+}
+
 /// Smallest LDE subgroup that determines the quotient: more points than its maximum degree,
 /// and at least the native trace, so every next-row index of a point is again a point.
 fn quotient_evaluation_log2_v1(
@@ -2108,68 +2089,13 @@ fn quotient_evaluation_log2_v1(
     }
     Ok(log2)
 }
-fn try_for_each_ordered_deep_batch_v1<Batch>(
-    rows: usize,
-    mut batch: Batch,
-) -> Result<(), ProofManagedNoteStarkErrorV1>
-where
-    Batch: FnMut(usize, usize) -> Result<(), ProofManagedNoteStarkErrorV1>,
-{
-    let mut start = 0_usize;
-    while start < rows {
-        let end = start
-            .checked_add(aggregate::DEEP_FRI_BASE_BATCH_ROWS_V1)
-            .map_or(rows, |end| end.min(rows));
-        if end <= start {
-            return Err(ProofManagedNoteStarkErrorV1::Resource);
-        }
-        batch(start, end)?;
-        start = end;
-    }
-    Ok(())
-}
-/// Invert the current-point denominators needed by both openings in one batch.
-///
-/// If `x_i = g * omega^i` and the next-row root is `omega^stride`, then
-/// `x_i - z * omega^stride = omega^stride * (x_{i-stride} - z)`.
-/// The prefix supplies `x_{i-stride}` for the first rows of the batch, wrapping
-/// around the coset before row zero. The caller applies the constant inverse
-/// root to the next-row numerator.
-fn deep_denominator_batch_v1(
-    rows: usize,
-    stride: usize,
-    batch: core::ops::Range<usize>,
-    lde_root: F,
-    deep_point: E,
-) -> Result<Vec<E>, ProofManagedNoteStarkErrorV1> {
-    let count = batch
-        .len()
-        .checked_add(stride)
-        .ok_or(ProofManagedNoteStarkErrorV1::Resource)?;
-    let mut inverses = Vec::new();
-    inverses
-        .try_reserve_exact(count)
-        .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-    let first = batch
-        .start
-        .checked_sub(stride)
-        .unwrap_or_else(|| rows - (stride - batch.start));
-    let mut x = F(GOLDILOCKS_GENERATOR_V1).mul(lde_root.pow(first as u128));
-    for _ in 0..count {
-        inverses.push(E::from_base(x).sub(deep_point));
-        x = x.mul(lde_root);
-    }
-    aggregate::batch_invert_fp4_nonzero_v1(&mut inverses).map_err(map_aggregate_error_v1)?;
-    Ok(inverses)
-}
-#[allow(clippy::too_many_arguments)]
 /// Degrees combined per task when mixing column coefficients.
 const MIXED_COEFFICIENT_CHUNK_V1: usize = 1 << 8;
 /// Build one lane's DEEP-ALI/FRI base codeword from the masked column polynomials.
 ///
 /// `base_coefficients` and `aux_coefficients` are the coefficients of the polynomials whose
-/// coset evaluations the trace commitments hold. Mixing them by degree before one coset FFT per
-/// DEEP point gives every row exactly the mixed sum of its committed LDE values.
+/// coset evaluations the trace commitments hold. Mix by degree, divide at the two DEEP points,
+/// and evaluate the sum of the two quotients with a single forward coset FFT.
 fn mixed_deep_fri_base_v1(
     base_coefficients: &[Vec<F>],
     aux_coefficients: &[Vec<F>],
@@ -2200,11 +2126,8 @@ fn mixed_deep_fri_base_v1(
         .first()
         .filter(|_| mix.trace_groups.len() == 1)
         .ok_or(ProofManagedNoteStarkErrorV1::InvalidProfile)?;
-    let rows = composition
-        .first()
-        .map(Vec::len)
-        .ok_or(ProofManagedNoteStarkErrorV1::Internal)?;
-    let length = base_coefficients
+    let rows = layout.common_lde_size();
+    let trace_len = base_coefficients
         .first()
         .map(Vec::len)
         .ok_or(ProofManagedNoteStarkErrorV1::Internal)?;
@@ -2218,13 +2141,13 @@ fn mixed_deep_fri_base_v1(
         || deep_trace.aux_current.len() != aux_coefficients.len()
         || deep_trace.aux_next.len() != aux_coefficients.len()
         || deep_composition.len() != composition.len()
-        || rows != layout.common_lde_size()
-        || length > rows
-        || composition.iter().any(|chunk| chunk.len() != rows)
+        || trace_len == 0
+        || trace_len > rows
+        || composition.iter().any(|chunk| chunk.len() > rows)
         || base_coefficients
             .iter()
             .chain(aux_coefficients)
-            .any(|column| column.len() != length)
+            .any(|column| column.len() != trace_len)
     {
         return Err(ProofManagedNoteStarkErrorV1::Internal);
     }
@@ -2234,13 +2157,10 @@ fn mixed_deep_fri_base_v1(
         .filter(|_| layout.trace_groups().len() == 1)
         .ok_or(ProofManagedNoteStarkErrorV1::InvalidProfile)?;
     let lde_log2 = layout.common_lde_log2();
-    let stride = trace_group
-        .next_stride(lde_log2)
-        .map_err(map_aggregate_error_v1)?;
+    let native_root = goldilocks_primitive_root_v1(trace_group.native_trace_log2)
+        .map_err(map_transparent_error_v1)?;
     let lde_root = goldilocks_primitive_root_v1(lde_log2).map_err(map_transparent_error_v1)?;
-    let inverse_native_root = lde_root.pow((rows - stride) as u128);
-    // Mix the current and next trace polynomials by degree in one pass over the coefficients.
-    // Scale the next polynomial before its FFT to use the shifted inverses in the row loop.
+    let length = composition.iter().map(Vec::len).fold(trace_len, usize::max);
     let mut current_coefficients = ZeroizingExtensionFieldValuesV1(Vec::new());
     let mut next_coefficients = ZeroizingExtensionFieldValuesV1(Vec::new());
     for coefficients in [&mut current_coefficients, &mut next_coefficients] {
@@ -2265,43 +2185,27 @@ fn mixed_deep_fri_base_v1(
                 let degree = first + offset;
                 let mut current_sum = GoldilocksFp4DotV1::default();
                 let mut next_sum = GoldilocksFp4DotV1::default();
-                for (column_index, column) in base_coefficients.iter().enumerate() {
-                    let value = column[degree];
-                    current_sum.add_product(trace_mix.base_current[column_index], value);
-                    next_sum.add_product(trace_mix.base_next[column_index], value);
-                }
-                for (column_index, column) in aux_coefficients.iter().enumerate() {
-                    let value = column[degree];
-                    current_sum.add_product(trace_mix.aux_current[column_index], value);
-                    next_sum.add_product(trace_mix.aux_next[column_index], value);
+                if degree < trace_len {
+                    for (column_index, column) in base_coefficients.iter().enumerate() {
+                        let value = column[degree];
+                        current_sum.add_product(trace_mix.base_current[column_index], value);
+                        next_sum.add_product(trace_mix.base_next[column_index], value);
+                    }
+                    for (column_index, column) in aux_coefficients.iter().enumerate() {
+                        let value = column[degree];
+                        current_sum.add_product(trace_mix.aux_current[column_index], value);
+                        next_sum.add_product(trace_mix.aux_next[column_index], value);
+                    }
                 }
                 *current = current_sum.finish();
-                *next = next_sum.finish().mul_base(inverse_native_root);
+                for (chunk, weight) in composition.iter().zip(&mix.composition) {
+                    if let Some(&coefficient) = chunk.get(degree) {
+                        *current = current.add(coefficient.mul(*weight));
+                    }
+                }
+                *next = next_sum.finish();
             }
         });
-    let evaluate = |coefficients: &ZeroizingExtensionFieldValuesV1| {
-        goldilocks_fp4_evaluate_coset_v1(
-            &coefficients.0,
-            rows,
-            lde_root,
-            F(GOLDILOCKS_GENERATOR_V1),
-        )
-        .map(ZeroizingExtensionFieldValuesV1)
-        .map_err(map_transparent_error_v1)
-    };
-    let current_trace = evaluate(&current_coefficients)?;
-    drop(current_coefficients);
-    let next_trace = evaluate(&next_coefficients)?;
-    drop(next_coefficients);
-    let mut result = ZeroizingExtensionFieldValuesV1(Vec::new());
-    result
-        .0
-        .try_reserve_exact(rows)
-        .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
-    result.0.resize(rows, E::ZERO);
-    // Distributivity permits one denominator multiplication per current/next sum.
-    // The DEEP openings and mix coefficients are public and invariant across rows.
-    // Keep them outside the row loop; base-field trace values need only mul_base.
     let current_offset = deep_trace
         .base_current
         .iter()
@@ -2318,36 +2222,38 @@ fn mixed_deep_fri_base_v1(
         .chain(deep_trace.aux_next.iter().zip(&trace_mix.aux_next))
         .fold(E::ZERO, |sum, (value, coefficient)| {
             sum.add(value.mul(*coefficient))
-        })
-        .mul_base(inverse_native_root);
-    // Fallible denominator construction and inversion run one canonical batch at a time. Only the
-    // now-infallible row arithmetic is parallel, preserving the earliest batch error while keeping
-    // denominator and prefix scratch bounded to one 4,096-row batch plus the next-row stride.
-    try_for_each_ordered_deep_batch_v1(rows, |start, end| {
-        let output = &mut result.0[start..end];
-        let inverse_denominators =
-            deep_denominator_batch_v1(rows, stride, start..end, lde_root, deep_point)?;
-        output
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(local_index, quotient_slot)| {
-                let index = start + local_index;
-                let current_inverse = inverse_denominators[stride + local_index];
-                let shifted_inverse = inverse_denominators[local_index];
-                let mut current = current_trace.0[index];
-                let next = next_trace.0[index];
-                for (chunk, coefficient) in composition.iter().zip(&mix.composition) {
-                    current = current.add(chunk[index].mul(*coefficient));
-                }
-                *quotient_slot = current
-                    .sub(current_offset)
-                    .mul(current_inverse)
-                    .add(next.sub(next_offset).mul(shifted_inverse));
-            });
-        Ok(())
-    })?;
-    Ok(result.into_inner())
+        });
+    // Linearity moves the random mix ahead of division. The two remainders
+    // must be the same openings already absorbed into the transcript.
+    let current_remainder = divide_by_linear_v1(&mut current_coefficients.0, deep_point);
+    let next_remainder =
+        divide_by_linear_v1(&mut next_coefficients.0, deep_point.mul_base(native_root));
+    if current_remainder != current_offset || next_remainder != next_offset {
+        return Err(ProofManagedNoteStarkErrorV1::Composition);
+    }
+    for (current, next) in current_coefficients.0.iter_mut().zip(&next_coefficients.0) {
+        *current = current.add(*next);
+    }
+    goldilocks_fp4_evaluate_coset_v1(
+        &current_coefficients.0,
+        rows,
+        lde_root,
+        F(GOLDILOCKS_GENERATOR_V1),
+    )
+    .map_err(map_transparent_error_v1)
 }
+/// Replace the coefficients of P by those of (P(X)-P(z))/(X-z), returning P(z).
+/// The high slot becomes zero. The loop length depends only on public geometry.
+fn divide_by_linear_v1(coefficients: &mut [E], z: E) -> E {
+    let mut carry = E::ZERO;
+    for slot in coefficients.iter_mut().rev() {
+        let coefficient = *slot;
+        *slot = carry;
+        carry = coefficient.add(carry.mul(z));
+    }
+    carry
+}
+
 fn absorb_grinding_nonce_v1(
     transcript: &mut TransparentTranscriptV1,
     nonce: u64,
@@ -2405,9 +2311,8 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
         let lde_log2 = prepared.layout.common_lde_log2();
         let lde_size = prepared.layout.common_lde_size();
         phases.advance(ProofPhaseV1::BaseLde);
-        let (base_lde, base_masks) =
+        let (base_lde, base_coefficients) =
             masked_lde_columns_v1(base_columns, prepared.trace_log2, lde_log2, rng)?;
-        let base_lde = ZeroizingBaseFieldMatrixV1::from(base_lde);
         phases.advance(ProofPhaseV1::BaseCommitment);
         let base_tree = aggregate::row_tree_v1(
             prepared.protocol.domains.digest_context,
@@ -2467,9 +2372,8 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
             &profile_challenges,
         )?;
         phases.advance(ProofPhaseV1::AuxiliaryLde);
-        let (aux_lde, aux_masks) =
+        let (aux_lde, aux_coefficients) =
             masked_lde_columns_v1(&aux_columns, prepared.trace_log2, lde_log2, rng)?;
-        let aux_lde = ZeroizingBaseFieldMatrixV1::from(aux_lde);
         phases.advance(ProofPhaseV1::AuxiliaryCommitment);
         let aux_tree = aggregate::row_tree_v1(
             prepared.protocol.domains.digest_context,
@@ -2497,16 +2401,18 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
             quotient_evaluation_log2_v1(&prepared)?,
         )?;
         phases.advance(ProofPhaseV1::CompositionValues);
-        let compositions = ZeroizingExtensionFieldCubeV1::from(composition_lanes_v1(
-            adapter,
-            &prepared,
-            (&base_lde, &aux_lde, &fixed_lde),
-            copy_challenges,
-            &profile_challenges,
-            &alphas,
-            rng,
-        )?);
+        let composition_coefficients =
+            ZeroizingExtensionFieldCubeV1::from(composition_lane_coefficients_v1(
+                adapter,
+                &prepared,
+                (&base_lde, &aux_lde, &fixed_lde),
+                copy_challenges,
+                &profile_challenges,
+                &alphas,
+                rng,
+            )?);
         drop(fixed_lde);
+        let compositions = evaluate_composition_lanes_v1(&composition_coefficients, lde_log2)?;
         phases.advance(ProofPhaseV1::CompositionCommitments);
         let mut composition_trees = Vec::with_capacity(PROOF_MANAGED_NOTE_SECURITY_LANES_V1);
         let mut composition_roots = Vec::with_capacity(PROOF_MANAGED_NOTE_SECURITY_LANES_V1);
@@ -2559,12 +2465,6 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
             &prepared.layout,
         )
         .map_err(map_aggregate_error_v1)?;
-        let base_coefficients =
-            masked_native_coefficients_v1(base_columns, &base_masks, prepared.trace_log2)?;
-        let aux_coefficients =
-            masked_native_coefficients_v1(&aux_columns, &aux_masks, prepared.trace_log2)?;
-        drop(base_masks);
-        drop(aux_masks);
         let (base_current, base_next) = evaluate_masked_coefficients_at_deep_v1(
             &base_coefficients,
             prepared.trace_log2,
@@ -2575,13 +2475,14 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
             prepared.trace_log2,
             deep_point,
         )?;
-        let deep_compositions = aggregate::evaluate_composition_chunks_at_deep_v1(
-            &compositions,
-            prepared.protocol.parameters,
-            &prepared.layout,
-            deep_point,
-        )
-        .map_err(map_aggregate_error_v1)?;
+        let deep_compositions = composition_coefficients
+            .iter()
+            .map(|lane| {
+                lane.iter()
+                    .map(|chunk| aggregate::evaluate_fp4_coefficients_at_fp4_v1(chunk, deep_point))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
         let deep = aggregate::AggregateDeepProofV1 {
             trace_groups: vec![aggregate::AggregateDeepTraceGroupOpeningV1 {
                 base_current: base_current
@@ -2637,7 +2538,7 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
             let mut fri_base = ZeroizingExtensionFieldValuesV1::from(mixed_deep_fri_base_v1(
                 &base_coefficients,
                 &aux_coefficients,
-                &compositions[lane],
+                &composition_coefficients[lane],
                 &deep,
                 deep_point,
                 &mixes[lane],
@@ -3994,21 +3895,16 @@ mod tests {
                 .expect("private test thread pool")
                 .install(|| {
                     let mut rng = ChaCha12Rng::from_seed([0x9B; 32]);
-                    let (masked, masks) = masked_lde_columns_v1(&columns, 3, 10, &mut rng)
+                    let (masked, coefficients) = masked_lde_columns_v1(&columns, 3, 10, &mut rng)
                         .expect("masked LDE columns");
                     let fixed = fixed_lde_columns_v1(&columns, 3, 10).expect("fixed LDE columns");
-                    let deep = evaluate_masked_native_columns_at_deep_v1(
-                        &columns,
-                        &masks,
+                    let deep = evaluate_masked_coefficients_at_deep_v1(
+                        &coefficients,
                         3,
                         E::from_base(F(19)),
                     )
                     .expect("deep column openings");
-                    let mask_coefficients = masks
-                        .iter()
-                        .map(|mask| mask.coefficients().to_vec())
-                        .collect::<Vec<_>>();
-                    (masked, fixed, deep, mask_coefficients)
+                    (masked.into_inner(), fixed, deep, coefficients.into_inner())
                 })
         };
         assert_eq!(run(1), run(4));
@@ -4207,74 +4103,27 @@ mod tests {
     }
 
     #[test]
-    fn ordered_deep_batches_cover_partial_tail_and_stop_at_earliest_error() {
-        let batch = aggregate::DEEP_FRI_BASE_BATCH_ROWS_V1;
-        let rows = batch * 2 + 17;
-        let mut visited = Vec::new();
-        try_for_each_ordered_deep_batch_v1(rows, |start, end| {
-            visited.push((start, end));
-            Ok(())
-        })
-        .expect("ordered partial-tail traversal");
-        assert_eq!(
-            visited,
-            vec![(0, batch), (batch, batch * 2), (batch * 2, rows)]
-        );
-
-        let mut visited = Vec::new();
-        let error = try_for_each_ordered_deep_batch_v1(batch * 3 + 17, |start, end| {
-            visited.push((start, end));
-            if start == batch {
-                Err(ProofManagedNoteStarkErrorV1::Composition)
-            } else {
-                Ok(())
-            }
-        });
-        assert_eq!(error, Err(ProofManagedNoteStarkErrorV1::Composition));
-        assert_eq!(visited, vec![(0, batch), (batch, batch * 2)]);
-    }
-
-    #[test]
-    fn deep_denominator_batches_match_both_openings_across_coset_and_batch_boundaries() {
-        let rows = 1 << 13;
-        let stride = 1 << PROOF_MANAGED_NOTE_BLOWUP_LOG2_V1;
-        let lde_root = goldilocks_primitive_root_v1(13).expect("LDE root");
-        let native_root = goldilocks_primitive_root_v1(10).expect("native root");
-        let inverse_native_root = native_root.inv().expect("inverse native root");
-        let coset_point = |index: usize| {
-            E::from_base(F(GOLDILOCKS_GENERATOR_V1).mul(lde_root.pow(index as u128)))
-        };
-        let deep_point = E::canonical([2, 3, 5, 7]).expect("canonical DEEP point");
-        let deep_next_point = deep_point.mul_base(native_root);
-        try_for_each_ordered_deep_batch_v1(rows, |start, end| {
-            let inverses =
-                deep_denominator_batch_v1(rows, stride, start..end, lde_root, deep_point)?;
-            assert_eq!(inverses.len(), end - start + stride);
-            for (local_index, index) in (start..end).enumerate() {
-                let x = coset_point(index);
-                assert_eq!(
-                    inverses[stride + local_index].mul(x.sub(deep_point)),
-                    E::ONE,
-                    "current denominator at row {index}"
-                );
-                assert_eq!(
-                    inverses[local_index]
-                        .mul_base(inverse_native_root)
-                        .mul(x.sub(deep_next_point)),
-                    E::ONE,
-                    "next denominator at row {index}"
-                );
-            }
-            Ok(())
-        })
-        .expect("both inverses exist throughout the coset");
-
-        for point in [coset_point(1), coset_point(rows - stride)] {
-            // The second point makes the translated denominator zero at row zero.
+    fn synthetic_division_matches_the_divided_difference_at_every_test_point() {
+        let z = E::canonical([2, 3, 5, 7]).unwrap();
+        for n in [0, 1, 2, 25] {
+            let original = (0..n)
+                .map(|i| E::canonical([i, 17, 3 * i, 2]).unwrap())
+                .collect::<Vec<_>>();
+            let mut quotient = original.clone();
+            let value = divide_by_linear_v1(&mut quotient, z);
             assert_eq!(
-                deep_denominator_batch_v1(rows, stride, 0..stride, lde_root, point),
-                Err(ProofManagedNoteStarkErrorV1::Composition)
+                value,
+                aggregate::evaluate_fp4_coefficients_at_fp4_v1(&original, z)
             );
+            for i in 0..32 {
+                let x = E::from_base(F(i));
+                assert_eq!(
+                    aggregate::evaluate_fp4_coefficients_at_fp4_v1(&quotient, x)
+                        .mul(x.sub(z))
+                        .add(value),
+                    aggregate::evaluate_fp4_coefficients_at_fp4_v1(&original, x)
+                );
+            }
         }
     }
 
@@ -4381,6 +4230,24 @@ mod tests {
                 .unwrap()
             })
             .collect()
+    }
+
+    fn composition_lanes_v1<A: ProofManagedNoteStarkAdapterV1>(
+        adapter: &A,
+        prepared: &PreparedNoteProfileV1,
+        columns: NoteLdeColumnsV1<'_>,
+        copy: NoteCopyChallengesV1,
+        challenges: &A::ProfileChallenges,
+        alphas: &[Vec<E>],
+        rng: &mut impl TryRng,
+    ) -> Result<Vec<Vec<Vec<E>>>, ProofManagedNoteStarkErrorV1> {
+        let coefficients = ZeroizingExtensionFieldCubeV1::from(composition_lane_coefficients_v1(
+            adapter, prepared, columns, copy, challenges, alphas, rng,
+        )?);
+        Ok(
+            evaluate_composition_lanes_v1(&coefficients, prepared.layout.common_lde_log2())?
+                .into_inner(),
+        )
     }
 
     #[test]
@@ -4560,7 +4427,7 @@ mod tests {
         );
         let base = mock_base_columns_v1();
         let mut rng = ChaCha12Rng::from_seed([0x5A; 32]);
-        let (base_lde, _base_masks) =
+        let (base_lde, _base_coefficients) =
             masked_lde_columns_v1(&base, prepared.trace_log2, lde_log2, &mut rng)
                 .expect("masked base LDE");
         let copy_challenges = NoteCopyChallengesV1 {
@@ -4576,7 +4443,7 @@ mod tests {
             prepared.trace_size,
         )
         .expect("copy auxiliary columns");
-        let (aux_lde, _aux_masks) =
+        let (aux_lde, _aux_coefficients) =
             masked_lde_columns_v1(&aux, prepared.trace_log2, lde_log2, &mut rng)
                 .expect("masked auxiliary LDE");
         let fixed_lde =
@@ -4882,17 +4749,19 @@ mod tests {
         let aux_coefficients = vec![polynomial(13)];
         let base_lde = base_coefficients.iter().map(lde).collect::<Vec<_>>();
         let aux_lde = aux_coefficients.iter().map(lde).collect::<Vec<_>>();
+        let composition_coefficients = (0..parameters.composition_degree_chunks)
+            .map(|chunk| {
+                (0..32 + chunk * 8)
+                    .map(|i| E::canonical([i as u64, chunk as u64, 3 * i as u64 + 7, 19]).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
         let compositions = vec![
-            (0..parameters.composition_degree_chunks)
-                .map(|chunk| {
-                    (0..rows)
-                        .map(|index| {
-                            E::from_base(F(u64::try_from(index * (chunk + 3) + chunk + 19)
-                                .expect("small composition evaluation")))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>(),
+            aggregate::evaluate_composition_coefficients_v1(
+                &composition_coefficients,
+                layout.common_lde_log2(),
+            )
+            .expect("composition codewords"),
         ];
         let base_tree = aggregate::row_tree_v1(
             MOCK_DOMAINS_V1.digest_context,
@@ -4962,7 +4831,7 @@ mod tests {
                     mixed_deep_fri_base_v1(
                         &base_coefficients,
                         &aux_coefficients,
-                        &compositions[0],
+                        &composition_coefficients,
                         &deep,
                         deep_point,
                         &mix,
@@ -5015,9 +4884,9 @@ mod tests {
         }
     }
     #[test]
-    fn replayed_native_masks_match_materialized_lde_at_both_deep_points() {
+    fn retained_masked_coefficients_match_materialized_lde_at_both_deep_points() {
         // Match the valid, bounded differential geometry used immediately
-        // above so mask replay is tested without a production-sized fixture.
+        // above to check the retained coefficients against both materialized openings.
         const MASK_DIFFERENTIAL_TRACE_LOG2_V1: u8 = 9;
         let trace_log2 = MASK_DIFFERENTIAL_TRACE_LOG2_V1;
         let lde_log2 = trace_log2 + PROOF_MANAGED_NOTE_BLOWUP_LOG2_V1;
@@ -5031,7 +4900,7 @@ mod tests {
                 .collect::<Vec<_>>(),
         ];
         let mut rng = ChaCha12Rng::from_seed([0xD4; 32]);
-        let (lde, masks) =
+        let (lde, coefficients) =
             masked_lde_columns_v1(&columns, trace_log2, lde_log2, &mut rng).expect("masked LDE");
         let deep_point = E::canonical([7, 3, 1, 0]).expect("canonical extension-field DEEP point");
         let mut parameters = mock_parameters_v1();
@@ -5055,8 +4924,8 @@ mod tests {
                 .expect("DEEP admissibility")
         );
         let (current, next) =
-            evaluate_masked_native_columns_at_deep_v1(&columns, &masks, trace_log2, deep_point)
-                .expect("replayed native masks");
+            evaluate_masked_coefficients_at_deep_v1(&coefficients, trace_log2, deep_point)
+                .expect("retained masked coefficients");
         let native_root = goldilocks_primitive_root_v1(trace_log2).expect("native root");
         let next_point = deep_point.mul_base(native_root);
         for (column_index, codeword) in lde.iter().enumerate() {

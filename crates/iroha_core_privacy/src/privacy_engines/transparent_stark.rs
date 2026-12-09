@@ -1950,17 +1950,18 @@ impl GoldilocksColumnLdeTablesV1 {
         })
     }
 
-    /// Exactly [`masked_trace_lde_column_with_mask_v1`], computed on the calling worker.
-    pub(crate) fn masked_lde_column_v1(
+    /// Interpolate the masked column once for both the commitment and the DEEP opening.
+    pub(crate) fn masked_lde_with_coefficients_v1(
         &self,
         base_column: &[GoldilocksFieldV1],
         mask: &[GoldilocksFieldV1],
-    ) -> Result<Vec<GoldilocksFieldV1>, TransparentStarkErrorV1> {
-        if mask.is_empty() {
-            return Err(TransparentStarkErrorV1::InvalidDomain);
-        }
-        let coefficients = self.interpolator.coefficients_v1(base_column, mask)?;
-        self.coset_evaluations_v1(&coefficients)
+    ) -> Result<(Vec<GoldilocksFieldV1>, Vec<GoldilocksFieldV1>), TransparentStarkErrorV1> {
+        let coefficients = ZeroizingGoldilocksValuesV1(
+            self.interpolator
+                .masked_coefficients_v1(base_column, mask)?,
+        );
+        let evaluations = self.coset_evaluations_v1(&coefficients)?;
+        Ok((evaluations, coefficients.into_inner()))
     }
 
     /// Unmasked canonical-coset LDE of one public column, computed on the calling worker.
@@ -2235,19 +2236,30 @@ impl PrivacyOuterMerkleTreeV1 {
                 0,
             )?)
             .ok_or(TransparentStarkErrorV1::FrameLengthOverflow)?;
-            let next = previous
-                .par_chunks_exact(2)
-                .enumerate()
-                .map(|(index, pair)| {
+            let next = if let [left, right] = previous.as_slice() {
+                vec![
                     prefix
-                        .hash_at_with_counter(
-                            index as u64,
-                            0,
-                            &[pair[0].as_bytes(), pair[1].as_bytes()],
-                        )
-                        .ok_or(TransparentStarkErrorV1::FrameLengthOverflow)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+                        .hash_at_with_counter(0, 0, &[left.as_bytes(), right.as_bytes()])
+                        .ok_or(TransparentStarkErrorV1::FrameLengthOverflow)?,
+                ]
+            } else {
+                let paired = prefix
+                    .pair_prefix_v1()
+                    .map_err(map_digest_stream_error_v1)?;
+                let (groups, remainder) = previous.as_chunks::<4>();
+                debug_assert!(remainder.is_empty());
+                let mut parents = vec![PrivacyOuterDigestV1::default(); previous.len() / 2];
+                parents
+                    .as_chunks_mut::<2>()
+                    .0
+                    .par_iter_mut()
+                    .zip(groups.par_iter())
+                    .enumerate()
+                    .for_each(|(i, (out, children))| {
+                        *out = paired.merkle_parents_v1(2 * i as u64, children);
+                    });
+                parents
+            };
             levels.push(next);
         }
         Ok(Self { levels })
@@ -4284,7 +4296,16 @@ mod tests {
                     "masked coefficients for 2^{base_log}"
                 );
                 assert_eq!(
-                    tables.masked_lde_column_v1(&column, mask),
+                    tables
+                        .masked_lde_with_coefficients_v1(&column, mask)
+                        .map(|(rows, coeffs)| {
+                            assert_eq!(
+                                coeffs,
+                                masked_trace_coefficients_with_mask_v1(&column, base_log, mask)
+                                    .unwrap()
+                            );
+                            rows
+                        }),
                     masked_trace_lde_column_with_mask_v1(&column, base_log, lde_log, mask),
                     "masked LDE for 2^{base_log} -> 2^{lde_log}"
                 );
@@ -4313,9 +4334,15 @@ mod tests {
         let base = (0..16).map(GoldilocksFieldV1).collect::<Vec<_>>();
         let mask = [GoldilocksFieldV1::ONE; 8];
         for result in [
-            tables.masked_lde_column_v1(&base, &[]),
-            tables.masked_lde_column_v1(&base[..15], &mask),
-            tables.masked_lde_column_v1(&base, &[GoldilocksFieldV1::ONE; 9]),
+            tables
+                .masked_lde_with_coefficients_v1(&base, &[])
+                .map(|(rows, _)| rows),
+            tables
+                .masked_lde_with_coefficients_v1(&base[..15], &mask)
+                .map(|(rows, _)| rows),
+            tables
+                .masked_lde_with_coefficients_v1(&base, &[GoldilocksFieldV1::ONE; 9])
+                .map(|(rows, _)| rows),
             tables.public_lde_column_v1(&base[..15]),
             interpolator.masked_coefficients_v1(&base, &[]),
             interpolator.masked_coefficients_v1(&base[..15], &mask),
@@ -4324,7 +4351,7 @@ mod tests {
         }
         let noncanonical = [GoldilocksFieldV1(GOLDILOCKS_MODULUS_V1)];
         assert_eq!(
-            tables.masked_lde_column_v1(&base, &noncanonical),
+            tables.masked_lde_with_coefficients_v1(&base, &noncanonical),
             Err(TransparentStarkErrorV1::NonCanonicalField)
         );
         assert_eq!(

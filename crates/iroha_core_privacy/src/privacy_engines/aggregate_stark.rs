@@ -3296,21 +3296,38 @@ fn composition_commitment_with_cut_v1(
         )
     }
 }
-fn composition_chunks_from_coefficients_v1(
+/// Evaluate each committed quotient chunk on the same full coset, in canonical chunk order.
+pub(crate) fn evaluate_composition_coefficients_v1(
+    coefficients: &[Vec<E>],
+    log_size: u8,
+) -> Result<Vec<Vec<E>>, AggregateStarkErrorV1> {
+    let size = checked_domain_size_v1(log_size)?;
+    let root = goldilocks_primitive_root_v1(log_size).map_err(map_transparent_error_v1)?;
+    let mut evaluations = ZeroizingExtensionFieldMatrixV1(Vec::new());
+    evaluations
+        .try_reserve_exact(coefficients.len())
+        .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
+    for chunk in coefficients {
+        evaluations.push(
+            goldilocks_fp4_evaluate_coset_v1(chunk, size, root, F(GOLDILOCKS_GENERATOR_V1))
+                .map_err(map_transparent_error_v1)?,
+        );
+    }
+    Ok(evaluations.into_vec_v1())
+}
+
+fn unmasked_chunk_coefficients_v1(
     coefficients: &[E],
     parameters: AggregateStarkParametersV1,
     layout: &AggregateProofLayoutV1,
 ) -> Result<Vec<Vec<E>>, AggregateStarkErrorV1> {
     layout.validate(parameters)?;
-    let lde_size = layout.common_lde_size();
     if coefficients
         .iter()
         .any(|coefficient| !coefficient.is_canonical())
     {
         return Err(AggregateStarkErrorV1::NonCanonicalField);
     }
-    let root =
-        goldilocks_primitive_root_v1(layout.common_lde_log2).map_err(map_transparent_error_v1)?;
     let chunk_size = layout.fri_degree_cap(parameters)?;
     let mut chunks = ZeroizingExtensionFieldMatrixV1(Vec::new());
     chunks
@@ -3331,15 +3348,12 @@ fn composition_chunks_from_coefficients_v1(
                 .get(start..end)
                 .ok_or(AggregateStarkErrorV1::InternalInvariant)?
         };
-        chunks.push(
-            goldilocks_fp4_evaluate_coset_v1(
-                coefficient_chunk,
-                lde_size,
-                root,
-                F(GOLDILOCKS_GENERATOR_V1),
-            )
-            .map_err(map_transparent_error_v1)?,
-        );
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(coefficient_chunk.len())
+            .map_err(|_| AggregateStarkErrorV1::AllocationFailure)?;
+        values.extend_from_slice(coefficient_chunk);
+        chunks.push(values);
     }
     Ok(chunks.into_vec_v1())
 }
@@ -3369,6 +3383,22 @@ pub fn split_composition_subgroup_evaluations_v1(
     parameters: AggregateStarkParametersV1,
     layout: &AggregateProofLayoutV1,
 ) -> Result<Vec<Vec<E>>, AggregateStarkErrorV1> {
+    let coefficients = ZeroizingExtensionFieldMatrixV1(split_composition_subgroup_coefficients_v1(
+        evaluations,
+        evaluation_log2,
+        parameters,
+        layout,
+    )?);
+    evaluate_composition_coefficients_v1(&coefficients, layout.common_lde_log2)
+}
+
+/// Interpolate the degree-bounded quotient and retain the canonical unmasked chunk coefficients.
+pub(super) fn split_composition_subgroup_coefficients_v1(
+    evaluations: &[E],
+    evaluation_log2: u8,
+    parameters: AggregateStarkParametersV1,
+    layout: &AggregateProofLayoutV1,
+) -> Result<Vec<Vec<E>>, AggregateStarkErrorV1> {
     layout.validate(parameters)?;
     if parameters.masked_note_quotient_v1()
         || evaluation_log2 > layout.common_lde_log2
@@ -3388,7 +3418,7 @@ pub fn split_composition_subgroup_evaluations_v1(
     {
         return Err(AggregateStarkErrorV1::FriDegree);
     }
-    composition_chunks_from_coefficients_v1(&coefficients, parameters, layout)
+    unmasked_chunk_coefficients_v1(&coefficients, parameters, layout)
 }
 /// Divide extension coefficients exactly by the trace vanishing polynomial.
 ///
@@ -3568,7 +3598,12 @@ pub fn composition_chunks_from_quotient_coset_v1(
     {
         return Err(AggregateStarkErrorV1::FriDegree);
     }
-    composition_chunks_from_coefficients_v1(&coefficients, parameters, layout)
+    let chunks = ZeroizingExtensionFieldMatrixV1(unmasked_chunk_coefficients_v1(
+        &coefficients,
+        parameters,
+        layout,
+    )?);
+    evaluate_composition_coefficients_v1(&chunks, layout.common_lde_log2)
 }
 /// Divide one constraint coset and canonically chunk the exact quotient.
 #[cfg(test)]
@@ -3639,7 +3674,7 @@ fn evaluate_base_coefficients_at_fp4_v1(coefficients: &[F], point: E) -> E {
             value.mul(point).add(E::from_base(coefficient))
         })
 }
-fn evaluate_fp4_coefficients_at_fp4_v1(coefficients: &[E], point: E) -> E {
+pub(super) fn evaluate_fp4_coefficients_at_fp4_v1(coefficients: &[E], point: E) -> E {
     coefficients
         .iter()
         .rev()
