@@ -258,6 +258,10 @@ fn main() -> Result<()> {
     if env::args().nth(2).as_deref() == Some("--grammar-images") {
         return contract_state::grammar_images(output, &keys[0]);
     }
+    // Offline: dump the verifier's opcode, syscall and control tables.
+    if env::args().nth(2).as_deref() == Some("--verifier-tables") {
+        return contract_state::verifier_tables(output);
+    }
     let accounts = keys
         .each_ref()
         .map(|k| AccountId::new(k.public_key().clone()));

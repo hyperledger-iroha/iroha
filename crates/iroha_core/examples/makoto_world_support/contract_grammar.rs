@@ -20,6 +20,16 @@
 //! 2. call x every hint shape, straight line;
 //! 3. flow x every hint shape, for GET and SET;
 //! 4. abort x call x completeness x {empty, covering, `*` read, `*` write}.
+//!
+//! Verifier families follow those 3,518 images with the next ids. Each is a
+//! single `run` entry and callable at pc 0 with frame 0, a Unit result, no
+//! arguments and complete hints, crossed with {empty, covering, `*` write}
+//! (`ledger-dynamic` uses {empty, `*` read, `*` write}; `two-state` adds
+//! read-only). `invalid-opcode`, `jal-rd0-over-state`, `abort-tail`, `jmp` and
+//! `branch-skip` also take max_cycles 1,000,001. Opcodes, syscall numbers and
+//! POSEIDON6 words come from the tables `--verifier-tables` writes. The
+//! `family` and `variant` columns of `images.tsv` name them; state-block images
+//! have family `state-block`.
 use super::*;
 use ivm_abi::{
     baseline::instruction::wide::{
@@ -33,6 +43,9 @@ use ivm_abi::{
     syscalls as sys,
 };
 use std::collections::BTreeSet;
+#[path = "contract_verifier_tables.rs"]
+mod tables;
+pub(crate) use tables::tables as verifier_tables;
 
 const FLOWS: [&str; 6] = [
     "straight",
@@ -326,14 +339,47 @@ fn image_bytes(
     } else {
         vec![]
     };
+    let hints = Hints {
+        read: keys(image.read, image.op),
+        write: keys(image.write, image.op),
+        complete,
+        skipped,
+    };
+    assemble(
+        &words,
+        entries,
+        callables,
+        &hints,
+        CYCLES[image.cycles],
+        literals,
+    )
+}
+
+/// Access hints every entrypoint of one image declares.
+struct Hints {
+    read: Vec<String>,
+    write: Vec<String>,
+    complete: Option<bool>,
+    skipped: Vec<String>,
+}
+
+/// Header, CNTR, literal table and code of one image.
+fn assemble(
+    words: &[u32],
+    entries: Vec<(&'static str, u64)>,
+    callables: Vec<EmbeddedCallableV1>,
+    hints: &Hints,
+    max_cycles: u64,
+    literals: &[Vec<u8>],
+) -> Result<(Vec<u8>, Vec<EntrypointDescriptor>)> {
     let entries = entries
         .into_iter()
         .map(|(name, pc)| {
             let mut entry = entrypoint(name, pc);
-            entry.read_keys = keys(image.read, image.op);
-            entry.write_keys = keys(image.write, image.op);
-            entry.access_hints_complete = complete;
-            entry.access_hints_skipped = skipped.clone();
+            entry.read_keys = hints.read.clone();
+            entry.write_keys = hints.write.clone();
+            entry.access_hints_complete = hints.complete;
+            entry.access_hints_skipped = hints.skipped.clone();
             entry
         })
         .collect();
@@ -354,7 +400,7 @@ fn image_bytes(
         },
     ];
     let metadata = ivm::ProgramMetadata {
-        max_cycles: CYCLES[image.cycles],
+        max_cycles,
         ..Default::default()
     };
     let mut code = metadata.encode_for_profile(ivm::IvmProfileId::BASELINE_ABI_V1, 0);
@@ -385,6 +431,396 @@ fn clean(text: impl std::fmt::Display) -> String {
     text.to_string().replace(['\t', '\n'], " ")
 }
 
+/// One verifier-family image: a single `run` entry and callable at pc 0 with
+/// frame 0, a Unit result, no arguments and complete hints.
+struct Probe {
+    family: &'static str,
+    variant: String,
+    /// State calls the words make, as `get`, `set`, `get+set` or `none`.
+    ops: &'static str,
+    read: (&'static str, Vec<String>),
+    write: (&'static str, Vec<String>),
+    max_cycles: u64,
+    words: Vec<u32>,
+}
+
+fn get() -> Vec<u32> {
+    vec![
+        enc::encode_literal(LDLIT, 10, 0),
+        enc::encode_syscallx(sys::SYSCALL_STATE_GET),
+    ]
+}
+fn set() -> Vec<u32> {
+    vec![
+        enc::encode_literal(LDLIT, 10, 0),
+        enc::encode_literal(LDLIT, 11, 2),
+        enc::encode_syscallx(sys::SYSCALL_STATE_SET),
+    ]
+}
+fn cat(parts: &[&[u32]]) -> Vec<u32> {
+    parts.concat()
+}
+fn slot() -> Vec<String> {
+    vec!["state:slot".into()]
+}
+fn wild() -> Vec<String> {
+    vec!["*".into()]
+}
+/// The six-word baseline nominal-abort suffix `shared_nominal_abort_tail_pcs` proves.
+fn abort_tail() -> [u32; 6] {
+    use ivm_abi::baseline::instruction::wide::arithmetic::ADDI;
+    [
+        enc::encode_sys(SCALL, sys::SYSCALL_INPUT_PUBLISH_TLV as u8),
+        enc::encode_rr(ADDI, 12, 0, 0),
+        enc::encode_rr(ADDI, 13, 0, 0),
+        enc::encode_rr(ADDI, 14, 0, 0),
+        enc::encode_rr(ADDI, 15, 0, 0),
+        enc::encode_sys(SCALL, sys::SYSCALL_CONTRACT_ABORT as u8),
+    ]
+}
+
+type Shape = (&'static str, Vec<String>, &'static str, Vec<String>);
+
+/// {empty, covering, `*` write}; covering repeats empty for a call-free image and is dropped.
+fn shapes(ops: &str) -> Vec<Shape> {
+    let reads = ops.contains("get");
+    let writes = ops.contains("set");
+    let mut out = vec![("empty", vec![], "empty", vec![])];
+    if reads || writes {
+        let side = |on: bool| {
+            if on {
+                ("own", slot())
+            } else {
+                ("empty", vec![])
+            }
+        };
+        let (read_name, read) = side(reads);
+        let (write_name, write) = side(writes);
+        out.push((read_name, read, write_name, write));
+    }
+    out.push(("empty", vec![], "wild", wild()));
+    out
+}
+
+/// Every verifier family in its fixed order.
+fn probes() -> Vec<Probe> {
+    use ivm_abi::{
+        baseline::instruction::wide::{arithmetic::ADDI, control::*},
+        syscalls::SyscallAccess,
+    };
+    let g = get();
+    let r = UNIT_RETURN.to_vec();
+    let rr = &UNIT_RETURN[..3];
+    let mut out = Vec::new();
+    let mut family = |name: &'static str,
+                      ops: &'static str,
+                      cycles: bool,
+                      shapes: Vec<Shape>,
+                      variants: Vec<(String, Vec<u32>)>| {
+        for (variant, words) in variants {
+            for (read_name, read, write_name, write) in &shapes {
+                for max_cycles in if cycles { &CYCLES[..] } else { &CYCLES[..1] } {
+                    out.push(Probe {
+                        family: name,
+                        variant: variant.clone(),
+                        ops,
+                        read: (*read_name, read.clone()),
+                        write: (*write_name, write.clone()),
+                        max_cycles: *max_cycles,
+                        words: words.clone(),
+                    });
+                }
+            }
+        }
+    };
+    let invalid = tables::invalid_opcodes();
+    let mut opcodes = invalid[..2].to_vec();
+    opcodes.push(*invalid.last().expect("an invalid opcode"));
+    let mut variants = vec![];
+    for op in opcodes {
+        let word = u32::from(op) << 24;
+        variants.push((format!("pc0-0x{op:02x}"), cat(&[&[word], &g, &r])));
+        variants.push((format!("after-state-0x{op:02x}"), cat(&[&g, &[word], &r])));
+        variants.push((format!("after-return-0x{op:02x}"), cat(&[&g, &r, &[word]])));
+    }
+    family("invalid-opcode", "get", true, shapes("get"), variants);
+    let jr = enc::encode_rr(JR, 0, 1, 0);
+    family(
+        "jr",
+        "get",
+        false,
+        shapes("get"),
+        vec![
+            ("reachable".into(), cat(&[&g, &[jr], &r])),
+            ("unreachable".into(), cat(&[&g, &r, &[jr]])),
+        ],
+    );
+    family(
+        "jalr",
+        "get",
+        false,
+        shapes("get"),
+        [(1, 1, 0), (0, 2, 0), (0, 1, 1)]
+            .into_iter()
+            .map(|(rd, rs, imm)| {
+                (
+                    format!("rd{rd}-rs{rs}-imm{imm}"),
+                    cat(&[&g, &[enc::encode_rr(JALR, rd, rs, imm)], &r]),
+                )
+            })
+            .collect(),
+    );
+    family(
+        "jal-rd2",
+        "get",
+        false,
+        shapes("get"),
+        vec![(
+            "next-word".into(),
+            cat(&[&[enc::encode_jump(JAL, 2, 1)], &g, &r]),
+        )],
+    );
+    family(
+        "jal-rd0-over-state",
+        "get",
+        true,
+        shapes("get"),
+        vec![(
+            "skip-get".into(),
+            cat(&[&[enc::encode_jump(JAL, 0, 3)], &g, &r]),
+        )],
+    );
+    let mut variants = vec![];
+    let kinds: [(&str, fn(i32) -> u32); 2] = [
+        ("jal-rd1", |offset| enc::encode_jump(JAL, 1, offset as i16)),
+        ("jals", |offset| enc::encode_offset24(JALS, offset)),
+    ];
+    for (kind, call) in kinds {
+        // pc 0 calls pc 20, a helper placed after the root's return.
+        variants.push((
+            format!("{kind}-helper-after-return"),
+            cat(&[&[call(5)], &r, &g, &r]),
+        ));
+        variants.push((format!("{kind}-self"), cat(&[&[call(0)], &g, &r])));
+        // pc 12 calls pc 4, inside the root's own straight flow.
+        variants.push((
+            format!("{kind}-shared-flow"),
+            cat(&[&[enc::encode_ri(ADDI, 5, 0, 0)], &g, &[call(-2)], &r]),
+        ));
+        // pc 24, after the return, calls the helper at pc 28.
+        variants.push((format!("{kind}-dead-code"), cat(&[&g, &r, &[call(1)], &r])));
+    }
+    family("direct-call", "get", false, shapes("get"), variants);
+    let tail = abort_tail();
+    let mut changed = tail;
+    changed[2] = enc::encode_ri(ADDI, 13, 0, 1);
+    let mut variants = vec![];
+    for (suffix, tail) in [("", tail), ("-changed", changed)] {
+        // pc 8 branches to pc 52, whose JMP enters the tail at pc 28.
+        variants.push((
+            format!("root-jmp{suffix}"),
+            cat(&[
+                &g,
+                &[enc::encode_branch(BNE, 10, 0, 11)],
+                &r,
+                &tail,
+                &[enc::encode_offset24(JMP, -6)],
+            ]),
+        ));
+        // pc 0 calls the helper at pc 20; pc 28 branches to pc 72, whose JMP enters the tail at pc 48.
+        variants.push((
+            format!("helper-jals{suffix}"),
+            cat(&[
+                &[enc::encode_offset24(JALS, 5)],
+                &r,
+                &g,
+                &[enc::encode_branch(BNE, 10, 0, 11)],
+                &r,
+                &tail,
+                &[enc::encode_offset24(JMP, -6)],
+            ]),
+        ));
+    }
+    family("abort-tail", "get", true, shapes("get"), variants);
+    let refused = tables::disallowed_scall_byte();
+    family(
+        "disallowed-syscall",
+        "get",
+        false,
+        shapes("get"),
+        vec![
+            (
+                "system-0xffffff".into(),
+                cat(&[&g, &[enc::encode_syscallx(0xFF_FFFF)], &r]),
+            ),
+            (
+                format!("scall-0x{refused:02x}"),
+                cat(&[&g, &[enc::encode_sys(SCALL, refused)], &r]),
+            ),
+        ],
+    );
+    family(
+        "private-input",
+        "get",
+        false,
+        shapes("get"),
+        vec![
+            (
+                "system".into(),
+                cat(&[
+                    &g,
+                    &[enc::encode_syscallx(sys::SYSCALL_GET_PRIVATE_INPUT)],
+                    &r,
+                ]),
+            ),
+            (
+                "scall".into(),
+                cat(&[
+                    &g,
+                    &[enc::encode_sys(SCALL, sys::SYSCALL_GET_PRIVATE_INPUT as u8)],
+                    &r,
+                ]),
+            ),
+        ],
+    );
+    let (accepted, refused) = tables::poseidon6_samples();
+    family(
+        "poseidon6",
+        "get",
+        false,
+        shapes("get"),
+        vec![
+            (
+                format!("noncanonical-0x{refused:06x}"),
+                cat(&[&g, &[tables::poseidon6_word(refused)], &r]),
+            ),
+            (
+                format!("canonical-0x{accepted:06x}"),
+                cat(&[&g, &[tables::poseidon6_word(accepted)], &r]),
+            ),
+        ],
+    );
+    family(
+        "branch-target",
+        "get",
+        false,
+        shapes("get"),
+        vec![
+            (
+                "negative".into(),
+                cat(&[&[enc::encode_branch(BEQ, 0, 0, -1)], &g, &r]),
+            ),
+            // Seven words: the target is the end of the stream.
+            (
+                "past-end".into(),
+                cat(&[&[enc::encode_branch(BEQ, 0, 0, 7)], &g, &r]),
+            ),
+            (
+                "last-word".into(),
+                cat(&[&g, &r, &[enc::encode_branch(BNE, 0, 0, -1)]]),
+            ),
+        ],
+    );
+    family(
+        "no-return",
+        "get",
+        false,
+        shapes("get"),
+        vec![("last-addi".into(), cat(&[&g, rr]))],
+    );
+    let halt = enc::encode_halt();
+    family(
+        "halt",
+        "get",
+        false,
+        shapes("get"),
+        vec![
+            ("before-state".into(), cat(&[&[halt], &g, &r])),
+            ("instead-of-return".into(), cat(&[&g, rr, &[halt]])),
+        ],
+    );
+    family(
+        "jmp",
+        "get",
+        true,
+        shapes("get"),
+        vec![
+            (
+                "forward-over-state".into(),
+                cat(&[&[enc::encode_offset24(JMP, 3)], &g, &r]),
+            ),
+            (
+                "backward-loop".into(),
+                cat(&[&g, &[enc::encode_offset24(JMP, -2)], &r]),
+            ),
+            // pc 24, after the return, jumps to the State call at pc 4.
+            (
+                "dead-back-to-state".into(),
+                cat(&[&g, &r, &[enc::encode_offset24(JMP, -5)]]),
+            ),
+        ],
+    );
+    family(
+        "branch-skip",
+        "get",
+        true,
+        shapes("get"),
+        [("blt", BLT), ("bge", BGE), ("bltu", BLTU), ("bgeu", BGEU)]
+            .into_iter()
+            .map(|(name, op)| {
+                (
+                    name.to_owned(),
+                    cat(&[&[enc::encode_branch(op, 0, 0, 3)], &g, &r]),
+                )
+            })
+            .collect(),
+    );
+    // pc 0 branches to the SET at pc 16; the GET at pc 4 jumps to the return at pc 28.
+    let mut two = shapes("get+set");
+    two.insert(1, ("own", slot(), "empty", vec![]));
+    family(
+        "two-state",
+        "get+set",
+        false,
+        two,
+        vec![(
+            "beq-get-or-set".into(),
+            cat(&[
+                &[enc::encode_branch(BEQ, 10, 0, 4)],
+                &g,
+                &[enc::encode_offset24(JMP, 4)],
+                &set(),
+                &r,
+            ]),
+        )],
+    );
+    family(
+        "ledger-dynamic",
+        "none",
+        false,
+        vec![
+            ("empty", vec![], "empty", vec![]),
+            ("wild", wild(), "empty", vec![]),
+            ("empty", vec![], "wild", wild()),
+        ],
+        [
+            ("ledger-read", SyscallAccess::LedgerRead),
+            ("ledger-write", SyscallAccess::LedgerWrite),
+            ("dynamic", SyscallAccess::Dynamic),
+        ]
+        .into_iter()
+        .map(|(name, access)| {
+            let number = tables::first_with_access(access);
+            (
+                format!("{name}-0x{number:06x}"),
+                cat(&[&[enc::encode_syscallx(number)], &r]),
+            )
+        })
+        .collect(),
+    );
+    out
+}
+
 /// Write every grammar image, its signed admission inputs and its offline Rust
 /// verdicts to `output`. `key` signs each manifest, as the deployment captures do.
 ///
@@ -393,6 +829,9 @@ fn clean(text: impl std::fmt::Display) -> String {
 /// base image's verified manifest with the refused image's code hash and the
 /// entrypoints its own CNTR declares. Every grammar image shares the other
 /// CNTR fields with the base, and callables are not part of the manifest.
+///
+/// The 3,518 state-block images come first, in their original order and ids.
+/// The verifier families of [`probes`] follow with the next ids.
 pub(crate) fn images(output: &Path, key: &KeyPair) -> Result<()> {
     let bound = NonZeroU64::new(UPPER_BOUND).ok_or("zero cycle bound")?;
     let literals = literals()?;
@@ -410,11 +849,59 @@ pub(crate) fn images(output: &Path, key: &KeyPair) -> Result<()> {
             .map_err(|e| format!("base grammar image: {e}"))?
             .manifest;
     let mut verdicts = String::from("id\tentry\tverdict\ttext\tmanifest\n");
-    let mut coordinates =
-        String::from("id\tflow\top\tabort\tcomplete\tread\twrite\tmax_cycles\tverifier\tcycles\n");
-    for (index, image) in enumerate().iter().enumerate() {
+    let mut coordinates = String::from(
+        "id\tflow\top\tabort\tcomplete\tread\twrite\tmax_cycles\tverifier\tcycles\tfamily\tvariant\n",
+    );
+    let mut rows: Vec<(Vec<u8>, Vec<EntrypointDescriptor>, [String; 7], [String; 2])> = Vec::new();
+    for image in enumerate() {
+        let (code, entrypoints) = image_bytes(&image, &literals)?;
+        rows.push((
+            code,
+            entrypoints,
+            [
+                FLOWS[image.flow].into(),
+                OPS[image.op].into(),
+                ABORTS[image.abort].into(),
+                COMPLETE[image.complete].into(),
+                KEYS[image.read].into(),
+                KEYS[image.write].into(),
+                CYCLES[image.cycles].to_string(),
+            ],
+            ["state-block".into(), "-".into()],
+        ));
+    }
+    for probe in probes() {
+        let hints = Hints {
+            read: probe.read.1.clone(),
+            write: probe.write.1.clone(),
+            complete: Some(true),
+            skipped: vec![],
+        };
+        let (code, entrypoints) = assemble(
+            &probe.words,
+            vec![("run", 0)],
+            vec![callable(0)],
+            &hints,
+            probe.max_cycles,
+            &literals,
+        )?;
+        rows.push((
+            code,
+            entrypoints,
+            [
+                "-".into(),
+                probe.ops.into(),
+                "-".into(),
+                "true".into(),
+                probe.read.0.into(),
+                probe.write.0.into(),
+                probe.max_cycles.to_string(),
+            ],
+            [probe.family.into(), probe.variant],
+        ));
+    }
+    for (index, (code, entrypoints, columns, family)) in rows.into_iter().enumerate() {
         let id = format!("{index:05}");
-        let (code, entrypoints) = image_bytes(image, &literals)?;
         let checked = ivm::verify_contract_artifact_with_declared_profile(&code);
         let (manifest, origin) = match &checked {
             Ok(verified) => (verified.manifest.clone(), "verified"),
@@ -475,16 +962,11 @@ pub(crate) fn images(output: &Path, key: &KeyPair) -> Result<()> {
             Err(text) => text.clone(),
         };
         coordinates.push_str(&format!(
-            "{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            FLOWS[image.flow],
-            OPS[image.op],
-            ABORTS[image.abort],
-            COMPLETE[image.complete],
-            KEYS[image.read],
-            KEYS[image.write],
-            CYCLES[image.cycles],
+            "{id}\t{}\t{}\t{}\t{}\n",
+            columns.join("\t"),
             result(&verifier),
             result(&cycles),
+            family.join("\t"),
         ));
     }
     fs::write(output.join("verdicts.tsv"), verdicts)?;

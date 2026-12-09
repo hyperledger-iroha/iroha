@@ -7,7 +7,7 @@
 use super::*;
 #[path = "contract_grammar.rs"]
 mod grammar;
-pub(crate) use grammar::images;
+pub(crate) use grammar::{images, verifier_tables};
 use iroha_data_model::smart_contract::{entrypoint::*, manifest::*};
 use ivm::call::{CallSchemaV1, EmbeddedCallableV1};
 use ivm_abi::baseline::{
