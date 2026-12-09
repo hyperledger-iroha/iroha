@@ -33,7 +33,7 @@ use iroha_data_model::{
 use rand::TryRng;
 
 /// Exact settlement proof relation and transcript descriptor.
-pub const ATOMIC_PRIVATE_SETTLEMENT_STARK_PROFILE_DESCRIPTOR_V1: &[u8] = b"iroha-atomic-private-settlement-masked-quotient-stark-v1:wire=APZ1-v1:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18295:boundary-mask=137-fp4:shared-proof-managed-note-geometry:trace=2^14:base=556:profile-aux=1:profile-fixed=123:profile-constraints=1375:constraint-degree=4:max-proof=8388608:relation=ivm-private-note-fixed-2-input-3-output-balanced-with-virtual-zero-inputs-and-audited-input-openings:public-input=sha3-384-opaque48(canonical-manifest-intent-proof-binding,canonical-leg-statement-including-successor-root+epoch,canonical-internal-statement,canonical-genesis):successor-correctness=validator-derived-frontier:post-proof-artifacts=manifest+committee-qc+carrier:output-memos=auditor-plaintext-commitment+payer-change-role+sponsor-reimbursement-terms+success-fee-carriers-2:transparent-amx=separate:governed-disabled-by-default";
+pub const ATOMIC_PRIVATE_SETTLEMENT_STARK_PROFILE_DESCRIPTOR_V1: &[u8] = b"iroha-atomic-private-settlement-masked-quotient-stark-v1:wire=APZ1-v1:quotient=adjacent-masked-monomial-blocks:blocks=4:cap=18432:stride=18294:boundary-mask=138-fp4:shared-proof-managed-note-geometry:trace=2^14:base=556:profile-aux=1:profile-fixed=123:profile-constraints=1375:constraint-degree=4:max-proof=8388608:relation=ivm-private-note-fixed-2-input-3-output-balanced-with-virtual-zero-inputs-and-audited-input-openings:public-input=sha3-384-opaque48(canonical-manifest-intent-proof-binding,canonical-leg-statement-including-successor-root+epoch,canonical-internal-statement,canonical-genesis):successor-correctness=validator-derived-frontier:post-proof-artifacts=manifest+committee-qc+carrier:output-memos=auditor-plaintext-commitment+payer-change-role+sponsor-reimbursement-terms+success-fee-carriers-2:transparent-amx=separate:governed-disabled-by-default";
 
 const SETTLEMENT_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
     aggregate::AggregateStarkParametersV1 {
@@ -56,7 +56,7 @@ const SETTLEMENT_PARAMETERS_V1: aggregate::AggregateStarkParametersV1 =
         maximum_proof_bytes: IVM_PRIVATE_NOTE_MAX_PROOF_BYTES_V1,
     };
 
-// The adjacent-block reserve covers each sampled position and exactly one DEEP point.
+// The adjacent-block reserve covers each sampled position, one DEEP point, and one unopened position.
 const _: () = assert!(PROOF_MANAGED_NOTE_DEEP_QUERY_COUNT_V1 == 1);
 
 const SETTLEMENT_DOMAINS_V1: aggregate::AggregateStarkDomainsV1 =
@@ -393,7 +393,7 @@ pub(super) mod tests {
         let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
         assert_eq!(
             hex::encode(profile.digest().as_ref()),
-            "f495126c608a472c52195366f9903d340a4f785f2874aa61b68f5c023280a21d"
+            "8e9db28ccb3d36bd2a8fcb4b2338932df7fb0be94823c3bcbad0537443bd6831"
         );
         let digest = proof_managed_note_stark_profile_digest_v1(
             &SETTLEMENT_DOMAINS_V1,
@@ -402,15 +402,15 @@ pub(super) mod tests {
         .unwrap();
         assert_eq!(
             hex::encode(digest.to_bytes()),
-            "49579ded768c018595b6d86f75f98c541d89a90d0d11e966a754da832afc629d040e5feccba872d4a098a120e36d3957"
+            "9631abfa58b7a7620b87f786e7b799e56a17433aa872aacc9c7df8e07091e4b1743ca8ff6757f0c50f2e30d36db929d4"
         );
         let layout = quotient_test_layout();
         let cap = layout.fri_degree_cap(SETTLEMENT_PARAMETERS_V1).unwrap();
         let stride = layout
             .composition_stride_v1(SETTLEMENT_PARAMETERS_V1)
             .unwrap();
-        assert_eq!((cap, stride), (18_432, 18_295));
-        assert_eq!(cap - stride, SETTLEMENT_PARAMETERS_V1.query_count + 1);
+        assert_eq!((cap, stride), (18_432, 18_294));
+        assert_eq!(cap - stride, SETTLEMENT_PARAMETERS_V1.query_count + 2);
         assert_eq!(
             aggregate::maximum_encoded_proof_with_deep_bytes_v1(SETTLEMENT_PARAMETERS_V1, &layout)
                 .unwrap(),
@@ -419,6 +419,13 @@ pub(super) mod tests {
 
         let mut old_statement = sidecar_fixture().sidecar.payload.statement;
         let mut digest = [0u8; 32];
+        hex::decode_to_slice(
+            "f495126c608a472c52195366f9903d340a4f785f2874aa61b68f5c023280a21d",
+            &mut digest,
+        )
+        .unwrap();
+        old_statement.proof_profile_digest = iroha_crypto::Hash::prehashed(digest);
+        assert!(old_statement.validate().is_err());
         hex::decode_to_slice(
             "13f4f5594cce54ad9cc4eee995a02efc6729255358db631b57745ed1b7e60e91",
             &mut digest,

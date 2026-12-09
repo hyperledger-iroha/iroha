@@ -3,10 +3,10 @@
 //! With stride s and independent `T_i` of degree below h, replace `Q_i` by
 //! `Q_i` + X^s `T_i` - T_{i-1}. The recomposed quotient is unchanged, while each
 //! chunk stays below the original FRI cap D by choosing s = D - h. Here h is
-//! the number of FRI queries plus the one extension-field DEEP query.
+//! the number of FRI queries plus the DEEP query and the APZ1-specific reserve.
 //!
 //! For APZ1, fix the verifier's coins and at most 137 distinct opening points.
-//! Evaluation of each 137-coefficient Fp4 boundary polynomial is onto at these
+//! Evaluation of each 138-coefficient Fp4 boundary polynomial is onto at these
 //! points. At each point the three independent shifts span the kernel of the
 //! four-block recomposition, so the replies are uniform conditional on its
 //! AIR-determined sum. Trace and auxiliary masks supply 976 base coefficients
@@ -42,11 +42,20 @@ impl QuotientChunkGeometryV1 {
             layout.fri_degree_cap(parameters)?,
             parameters.composition_degree_chunks,
             parameters.query_count,
+            usize::from(parameters.masked_note_quotient_v1()),
         )
     }
 
-    fn from_dimensions_v1(cap: usize, chunks: usize, queries: usize) -> Result<Self, Error> {
-        let masks = queries.checked_add(1).ok_or(Error::InvalidLayout)?;
+    fn from_dimensions_v1(
+        cap: usize,
+        chunks: usize,
+        queries: usize,
+        unopened_reserve: usize,
+    ) -> Result<Self, Error> {
+        let masks = queries
+            .checked_add(1)
+            .and_then(|opened| opened.checked_add(unopened_reserve))
+            .ok_or(Error::InvalidLayout)?;
         let stride = cap
             .checked_sub(masks)
             .filter(|s| *s >= masks)
@@ -281,15 +290,15 @@ mod prover {
 
         #[test]
         fn fixed_profile_strides_preserve_degree_caps_and_quotient_capacity() {
-            for (cap, chunks, stride, maximum) in [
-                (589_824, 6, 589_687, 3_158_433),
-                (9_216, 4, 9_079, 34_851),
-                (18_432, 4, 18_295, 53_052),
+            for (cap, chunks, reserve, stride, maximum) in [
+                (589_824, 6, 0, 589_687, 3_158_433),
+                (9_216, 4, 0, 9_079, 34_851),
+                (18_432, 4, 1, 18_294, 53_052),
             ] {
                 let geometry =
-                    QuotientChunkGeometryV1::from_dimensions_v1(cap, chunks, 136).unwrap();
+                    QuotientChunkGeometryV1::from_dimensions_v1(cap, chunks, 136, reserve).unwrap();
                 assert_eq!(geometry.stride_v1(), stride);
-                assert_eq!(geometry.masks, 137);
+                assert_eq!(geometry.masks, 137 + reserve);
                 assert_eq!(stride + geometry.masks, cap);
                 assert!(maximum < stride * chunks);
             }
@@ -302,14 +311,16 @@ mod prover {
                 (9216, 4, usize::MAX),
                 (usize::MAX, 4, 136),
             ] {
-                assert!(QuotientChunkGeometryV1::from_dimensions_v1(cap, chunks, queries).is_err());
+                assert!(
+                    QuotientChunkGeometryV1::from_dimensions_v1(cap, chunks, queries, 0).is_err()
+                );
             }
             assert_eq!(QuotientChunkGeometryV1::mask_scratch_bytes_v1(), 32);
         }
 
         #[test]
         fn adjacent_masks_cancel_in_every_coefficient_with_distinct_private_randomness() {
-            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3).unwrap();
+            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3, 0).unwrap();
             for nonzero in [false, true] {
                 let coefficients: Vec<_> = (0..geometry.stride * geometry.chunks)
                     .map(|index| if nonzero { value(index) } else { E::ZERO })
@@ -351,7 +362,7 @@ mod prover {
 
         #[test]
         fn canonical_split_keeps_last_admitted_coefficient_and_refuses_hidden_tail() {
-            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3).unwrap();
+            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3, 0).unwrap();
             let mut coefficients = vec![E::ZERO; geometry.stride * geometry.chunks + 3];
             coefficients[geometry.stride * geometry.chunks - 1] = value(7);
             let chunks = geometry.split_v1(&coefficients).unwrap();
@@ -374,7 +385,7 @@ mod prover {
 
         #[test]
         fn private_coefficient_values_do_not_change_chunk_geometry_or_mask_consumption() {
-            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3).unwrap();
+            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3, 0).unwrap();
             for length in [0, 1, geometry.stride + 1, geometry.stride * geometry.chunks] {
                 let zero = vec![E::ZERO; length];
                 let dense: Vec<_> = (0..length).map(value).collect();
@@ -409,7 +420,7 @@ mod prover {
 
         #[test]
         fn invalid_chunk_owners_are_rejected_before_entropy_or_private_mutation() {
-            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3).unwrap();
+            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3, 0).unwrap();
             for malformed in 0..3 {
                 let mut chunks = geometry.split_v1(&[value(7)]).unwrap();
                 match malformed {
@@ -465,7 +476,7 @@ mod prover {
 
         #[test]
         fn private_owners_clear_after_success_partial_entropy_failure_and_unwind() {
-            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3).unwrap();
+            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3, 0).unwrap();
             for failure in [None, Some(false), Some(true)] {
                 let (outcome, observations) = inspection::observe_v1(|| {
                     std::panic::catch_unwind(|| {
@@ -502,7 +513,7 @@ mod prover {
 
         #[test]
         fn coset_split_recomposes_at_all_rows_and_rejects_forbidden_degree() {
-            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3).unwrap();
+            let geometry = QuotientChunkGeometryV1::from_dimensions_v1(16, 4, 3, 0).unwrap();
             let root = goldilocks_primitive_root_v1(6).unwrap();
             let shift = F(GOLDILOCKS_GENERATOR_V1);
             let coefficients: Vec<_> = (0..48).map(value).collect();

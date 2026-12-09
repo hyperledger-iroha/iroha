@@ -1076,10 +1076,10 @@ Severity is High for witness confidentiality. The former APZ1 profile disclosed
 separate evaluations of four consecutive coefficient blocks. Trace blinding and
 a mask on the batched FRI polynomial supplied no independent randomness for
 these individual answers. The new settlement profile commits to a stride of
-18,295 and adds three independent degree-<137 quartic-field boundary masks.
-The sampled-row and DEEP recompositions cancel those masks exactly. Fixed-point
-evaluation hiding and the outstanding obligations for adaptive challenges and
-unsalted Merkle frontiers are detailed in the [private-note proof profile](private_settlement.md#private-note-proof-profile).
+18,294 and adds three independent degree-<138 quartic-field boundary masks.
+The sampled-row and DEEP recompositions cancel those masks exactly. The single-proof
+classical programmable-oracle analysis of adaptive challenges and unsalted
+Merkle frontiers, its assumptions and its limits are detailed in the [private-note proof profile](private_settlement.md#private-note-proof-profile).
 The prior profile's performance and qualification evidence does not qualify the
 new profile.
 

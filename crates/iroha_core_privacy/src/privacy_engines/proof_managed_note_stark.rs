@@ -4347,7 +4347,8 @@ mod tests {
         let mut power = F::ONE;
         let parameters = prepared.protocol.parameters;
         let cap = prepared.layout.fri_degree_cap(parameters).unwrap();
-        let reserve = parameters.query_count + 1;
+        // APZ1 reserves one coefficient for the DEEP opening and one unopened mask.
+        let reserve = parameters.query_count + 2;
         let stride = cap - reserve;
         let mut blocks = vec![vec![E::ZERO; cap]; parameters.composition_degree_chunks];
         for (degree, coefficient) in coefficients.into_iter().enumerate() {

@@ -7708,7 +7708,7 @@ mod tests {
         let old_stride = layout.fri_degree_cap(historical).unwrap();
         assert_eq!(
             layout.composition_stride_v1(current).unwrap(),
-            old_stride - 137
+            old_stride - 138
         );
         // X^D + 1 crosses the old boundary. An unmasked decomposition at the
         // historical stride must reconstruct this exact polynomial in its own profile.

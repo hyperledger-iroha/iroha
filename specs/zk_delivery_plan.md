@@ -1094,10 +1094,10 @@ Deliverable: Complete the full settlement flow with in-relation authorization, b
 
 Acceptance: Distinguish the settlement hybrid audit wrap from note encryption. Test participant/amount/source substitutions, atomic failure, durability/replay and native four-peer recovery; measure actual proof-through-settlement latency and retain current targets without treating local elapsed time as consensus validity.
 
-The APZ1 profile binds four randomized quotient blocks with stride 18,295 and
-137 quartic-field mask coefficients per internal boundary. Its native proof
-wire remains 2,527,280 bytes. The fixed-position evaluation argument and the
-open adaptive Fiat–Shamir and Merkle hiding obligations are recorded in
+The APZ1 profile binds four randomized quotient blocks with stride 18,294 and
+138 quartic-field mask coefficients per internal boundary. Its native proof
+wire remains 2,527,280 bytes. The single-proof classical programmable-oracle
+argument and the remaining review and qualification work are recorded in
 [the private-note proof profile](private_settlement.md#private-note-proof-profile).
 
 Open work for the other two note profiles is to rotate IPS1 and PQS1 to a

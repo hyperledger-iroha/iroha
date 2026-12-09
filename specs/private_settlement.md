@@ -279,7 +279,7 @@ can be reduced once. Larger sums use ordinary field arithmetic.
 
 The sole settlement profile is `IvmPrivateNoteFixed2In3OutMaskedQuotient`.
 Its public marked SHA-256 descriptor digest is
-`f495126c608a472c52195366f9903d340a4f785f2874aa61b68f5c023280a21d`.
+`8e9db28ccb3d36bd2a8fcb4b2338932df7fb0be94823c3bcbad0537443bd6831`.
 APZ1 retains four extension-field quotient openings per position and its
 2,527,280-byte frame. The relation-specific transcript profile binds the
 following decomposition before the first challenge.
@@ -288,8 +288,9 @@ For trace length N=16,384, the honest masked columns have degree at most
 N+975=17,359. The degree-four quotient has degree at most 4·17,359−N=53,052.
 Seven binary folds with inclusive terminal degree 143 give an exclusive
 chunk coefficient cap D=(143+1)·128=18,432. The 136 distinct FRI positions
-and one DEEP point require h=137 extension-field coefficients per boundary.
-With stride s=D−h=18,295, four coefficient blocks cover 73,180 coefficients,
+and one DEEP point use 137 openings. Each boundary reserves one additional
+coefficient for an unopened position, giving h=138.
+With stride s=D−h=18,294, four coefficient blocks cover 73,176 coefficients,
 including all 53,053 possible quotient coefficients. Before committing the
 blocks, the prover samples three private independent boundary polynomials
 T₀,T₁,T₂ of degree <h from domain-separated prover randomness. It replaces
@@ -300,8 +301,8 @@ batching, folding and query challenges. Both sampled and DEEP identities
 use s. The honest blocks have degree at most D−1=18,431. FRI bounds the
 batched divided differences at degree 18,431, which permits an individual
 block of degree D=18,432 under the batching soundness assumption. Thus the
-recomposed degree bound is 3·18,295+18,432=73,317, and multiplying by Xᴺ−1
-gives 89,701 (formerly 90,112). The verifier authenticates the recomposed
+recomposed degree bound is 3·18,294+18,432=73,314, and multiplying by Xᴺ−1
+gives 89,698 (formerly 90,112). The verifier authenticates the recomposed
 quotient against the AIR.
 Fresh sampling of the masks is an honest-prover requirement. The wire contains
 the four randomized block answers and their existing commitment.
@@ -325,13 +326,19 @@ fixed copy challenges, each auxiliary column has fresh masks
 even though its native values depend on the base trace. Fixed columns are
 public. At each of at most 137 quotient positions, the recomposed value is
 determined by the opened current and translated trace values, the fixed columns
-and the AIR weights. Interpolation of a degree-<137 polynomial at up to 137
+and the AIR weights. Interpolation of a degree-<138 polynomial at up to 137
 distinct points over the extension field is onto. Independently for each
 position the three boundary evaluations therefore make the four block answers
 uniform over the affine space with that recomposed value. On overlapping
 trace positions the simulator reuses the same value and respects Frobenius
 conjugacy. This gives an exact
 simulation for these evaluation answers with ideal uniform coefficients.
+If S is the set of 137 openings, its monic vanishing polynomial spans the
+remaining kernel of each boundary evaluation map. At any one further domain
+point the three boundary shifts are uniform and independent. Their image
+is the three-dimensional kernel of quotient recomposition. A linear batch
+weight outside the line of recomposition weights maps this kernel onto Fp4.
+These are fixed-extra-point results under ideal independent coins.
 
 The independent FRI offset has 18,431 extension coefficients, is committed
 before DEEP and the mixing challenges, and is directly opened at 136 positions.
@@ -346,18 +353,38 @@ independent coefficients. A simulator folds the same sampled polynomial
 through all layers and discloses that entire terminal. Counting the layers
 as independent masks would give an incorrect leakage argument.
 
-The base, auxiliary, quotient, offset and FRI Merkle leaves are unsalted.
-The evaluation argument above treats their roots as ideal oracle commitments.
-Extending it to an adaptive Fiat–Shamir verifier requires a programmable
-random-oracle argument for the roots and unopened frontier preimages, including
-correlations across layers and the fully reconstructible terminal. Mask sampling
-assumes a secure secret prover RNG. Each boundary candidate
+The base, auxiliary, quotient, offset and FRI trees have unsalted leaves.
+Consider one successful honest proof of a fixed valid public statement in a
+classical programmable random oracle, with fresh private coins. A simulator
+samples independent labels for the four private roots. It derives the
+ordinary transcript challenges, samples the visible rows and quotient shares
+as above, and builds all FRI trees from one uniformly sampled masked batch.
+It reconstructs the four private authentication paths from the revealed
+leaves and fresh frontier labels, programming their final compressions to
+the chosen roots. The FRI roots, terminal, grinding and queries use their
+ordinary algorithms.
+
+Write M for the quartic field size and L=131,072 for the coset size. At a
+concealed trace leaf, one additional base-field coordinate per independent
+column is still uniform. At a concealed quotient leaf, three independent
+quartic scalars remain after conditioning on all openings. For the offset
+leaf at any extra point y, the three boundary directions also randomize the
+batched divided difference unless the four quotient mixing weights lie on
+the line spanned by (1, yˢ, y²ˢ, y³ˢ). For independent uniform weights the
+probability of that event anywhere in the domain is at most L/M³. Outside
+that event a concealed offset has guessing probability at most 1/M even with
+the masked batch fixed. In the lazy-sampled oracle, a first query to a
+concealed internal compression needs an unseen 384-bit child label. With q
+classical observer queries and t total oracle evaluations and labels, the
+single-proof distinguishing bound is of order L/M³ + 4qL/M + t²/2³⁸⁴,
+plus sampler or truncation errors. This argument requires independent
+review. Concrete SHA3 privacy, quantum oracle access, adaptive repeated
+proofs, witness-dependent failure and host side channels remain open.
+
+Mask sampling assumes a secure private prover RNG. Each boundary candidate
 combines fresh source bytes by XOR with a domain-separated SHAKE256 stream
 from a separate secret 64-byte draw. Conditional on any stream, independent
-uniform source draws remain uniform under XOR and canonical rejection. A joint
-real-transcript simulation, a QROM bound and
-protection against host side channels remain unestablished. The equality for
-fixed opening distributions supplies no end-to-end zero-knowledge claim.
+uniform source draws stay uniform under XOR and canonical rejection.
 
 The verifier evaluates the complete AIR at the transcript-derived out-of-domain
 point from the DEEP openings and requires the opened composition chunks to equal
