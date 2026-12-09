@@ -390,6 +390,20 @@ pub(crate) fn validate_declared_state_map_base(
 mod state_map_key;
 pub(crate) use state_map_key::state_map_key_schema;
 
+/// A null value carries no inner tag to compare. The expected type is still a
+/// complete ABI selector. Zero is the wildcard and exact numeric values have no null.
+pub(crate) fn validate_null_pointer_selector(selector: u64) -> Result<(), VMError> {
+    if selector == 0 {
+        return Ok(());
+    }
+    match u16::try_from(selector).ok().and_then(PointerType::from_u16) {
+        None | Some(PointerType::Int | PointerType::Decimal | PointerType::Quantity) => {
+            Err(VMError::Trap(VmTrap::NoritoInvalid))
+        }
+        Some(_) => Ok(()),
+    }
+}
+
 /// Bind every scalar or tuple map key to its exact canonical StateValueRecordV1 schema.
 pub(crate) fn validate_declared_state_map_key(
     vm: &dyn crate::host::SyscallContext,
@@ -3224,17 +3238,7 @@ impl IVMHost for DefaultHost {
             crate::syscalls::SYSCALL_POINTER_FROM_NORITO => {
                 let ptr = vm.public_register(10)?;
                 if ptr == 0 {
-                    let type_id = vm.public_register(11)?;
-                    if [
-                        PointerType::Int,
-                        PointerType::Decimal,
-                        PointerType::Quantity,
-                    ]
-                    .into_iter()
-                    .any(|kind| type_id == u64::from(kind as u16))
-                    {
-                        return Err(VMError::Trap(VmTrap::NoritoInvalid));
-                    }
+                    crate::host::validate_null_pointer_selector(vm.public_register(11)?)?;
                     vm.write_register(10, 0)?;
                     return Ok(Self::pointer_gas(0));
                 }

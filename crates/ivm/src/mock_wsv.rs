@@ -3564,17 +3564,7 @@ impl IVMHost for WsvHost {
             crate::syscalls::SYSCALL_POINTER_FROM_NORITO => {
                 let addr = vm.public_register(10)?;
                 if addr == 0 {
-                    let expected = vm.public_register(11)?;
-                    if [
-                        PointerType::Int,
-                        PointerType::Decimal,
-                        PointerType::Quantity,
-                    ]
-                    .into_iter()
-                    .any(|kind| expected == u64::from(kind as u16))
-                    {
-                        return Err(VMError::Trap(VmTrap::NoritoInvalid));
-                    }
+                    crate::host::validate_null_pointer_selector(vm.public_register(11)?)?;
                     vm.write_register(10, 0)?;
                     return Ok(Self::pointer_gas(0));
                 }
@@ -6970,6 +6960,12 @@ mod tests_null_decode {
         let host = WsvHost::new_with_subject(MockWorldStateView::new(), caller);
         let mut vm = IVM::new(u64::MAX);
         vm.set_host(host);
+        vm.set_register(10, 0);
+        vm.set_register(11, 0x1_0000 | u64::from(PointerType::Int as u16));
+        assert!(matches!(
+            call_syscall(&mut vm, syscalls::SYSCALL_POINTER_FROM_NORITO),
+            Err(VMError::Trap(VmTrap::NoritoInvalid))
+        ));
         let value = iroha_primitives::bigint::BigInt::from_twos_bytes(&[0x7f; 64])
             .expect("wide signed integer");
         let inner = ivm_abi::numeric_tlv::encode_int(&value).expect("Int pointer");
