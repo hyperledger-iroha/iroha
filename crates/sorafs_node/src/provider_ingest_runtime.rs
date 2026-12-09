@@ -2132,10 +2132,11 @@ impl ProviderIngestCompletionSignerQualificationV1 {
         }
         Ok(())
     }
-    /// Return whether the qualified public key is the exact single-key authority.
+    /// Return whether the qualified public key is the exact single-key authority
+    /// (`specs/account_id_commitment.md` section 6.2).
     #[must_use]
     pub fn matches_authority(&self, authority: &AccountId) -> bool {
-        authority.try_signatory() == Some(&self.public_key)
+        authority.bind_signer_key(&self.public_key).is_ok()
     }
 }
 /// Independently configured public binding for one completion signer.

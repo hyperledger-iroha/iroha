@@ -7224,14 +7224,20 @@ impl SoranetVpn {
             ) {
                 panic!("network.soranet_vpn.operator_private_key must use Ed25519");
             }
-            let account_signatory = operator_account_id.try_signatory().unwrap_or_else(|| {
-                panic!(
+            // The key signs VPN quotes for the operator account
+            // (`specs/account_id_commitment.md` section 6.2).
+            match operator_account_id.bind_signer_key(key_pair.public_key()) {
+                Ok(_) => {}
+                Err(iroha_data_model::account::SignerKeyError::NotSingleKey(_)) => panic!(
                     "network.soranet_vpn.operator_account_id must use a single-key controller"
-                )
-            });
-            assert!(account_signatory == key_pair.public_key(),
-                "network.soranet_vpn.operator_private_key must match network.soranet_vpn.operator_account_id"
-            );
+                ),
+                Err(
+                    iroha_data_model::account::SignerKeyError::MalformedKey
+                    | iroha_data_model::account::SignerKeyError::KeyMismatch,
+                ) => panic!(
+                    "network.soranet_vpn.operator_private_key must match network.soranet_vpn.operator_account_id"
+                ),
+            }
             key_pair
         });
         assert!(
@@ -7401,8 +7407,10 @@ mod soranet_vpn_tests {
             .operator_key_pair
             .expect("enabled VPN must retain its dedicated signer");
         assert_eq!(
-            parsed.operator_account_id.try_signatory(),
-            Some(signer.public_key())
+            parsed
+                .operator_account_id
+                .bind_signer_key(signer.public_key()),
+            Ok(signer.public_key())
         );
         assert_eq!(signer.algorithm(), Algorithm::Ed25519);
     }

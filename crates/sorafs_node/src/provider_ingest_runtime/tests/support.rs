@@ -125,6 +125,22 @@ fn completion_signer_binding_rejects_test_handles_stale_revisions_and_key_mismat
         key.public_key().clone(),
     );
     assert!(qualification.matches_authority(&authority));
+    // Another single key, and a multisig account holding the key, are not the
+    // single-key authority of the qualified key.
+    let other =
+        KeyPair::try_from_seed(vec![0x74; 32], Algorithm::Ed25519).expect("other signer key");
+    assert!(!qualification.matches_authority(&AccountId::new(other.public_key().clone())));
+    let multisig = AccountId::new_multisig(
+        iroha_data_model::account::MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                    .expect("member"),
+            ],
+        )
+        .expect("policy"),
+    );
+    assert!(!qualification.matches_authority(&multisig));
     assert_eq!(qualification.validate(), Ok(()));
     assert_eq!(
         ProviderIngestCompletionSignerBindingV1::new(
