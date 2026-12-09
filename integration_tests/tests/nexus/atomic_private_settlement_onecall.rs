@@ -722,7 +722,12 @@ impl ColdFlow {
     ) -> Result<(child::ChildReport, Option<VerifiedPrivateSettlementReceipt>)> {
         if mode != child::Mode::ReadOnly {
             let (read, _) = self.invoke_once(runtime, child::Mode::ReadOnly, audit)?;
-            ensure!(read.openings == 0 && read.stages == 0 && read.reservations == 0);
+            ensure!(
+                read.openings == 0
+                    && read.stages == 0
+                    && read.preflights == 0
+                    && read.reservations == 0
+            );
         }
         self.invoke_once(runtime, mode, audit)
     }
@@ -751,7 +756,10 @@ impl ColdFlow {
         let report = completed.report;
         if self.provisional.borrow().is_some() || mode == child::Mode::ReadOnly {
             ensure!(
-                report.openings == 0 && report.stages == 0 && report.reservations == 0,
+                report.openings == 0
+                    && report.stages == 0
+                    && report.preflights == 0
+                    && report.reservations == 0,
                 "cold original recovery reopened wallet material or reserved again"
             );
         } else {
@@ -759,6 +767,7 @@ impl ColdFlow {
                 mode == child::Mode::PrepareOnly
                     && report.stages == PARTICIPANT_COUNT as u64
                     && report.openings == PARTICIPANT_COUNT as u64
+                    && report.preflights == PARTICIPANT_COUNT as u64
                     && report.reservations == PARTICIPANT_COUNT as u64,
                 "initial genuine proof preparation did not use exactly the original three wallet notes"
             );
@@ -788,7 +797,12 @@ impl ColdFlow {
                 before.effects == after.effects,
                 "read-only recovery changed wallet/artifact originals or journal effect identities"
             );
-            ensure!(report.openings == 0 && report.stages == 0 && report.reservations == 0);
+            ensure!(
+                report.openings == 0
+                    && report.stages == 0
+                    && report.preflights == 0
+                    && report.reservations == 0
+            );
         }
         let verified = if report.receipt.is_some() {
             let (sponsor, barrier) = audit.ok_or_else(|| {

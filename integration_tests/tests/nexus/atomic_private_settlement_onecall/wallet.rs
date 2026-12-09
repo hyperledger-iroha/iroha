@@ -43,8 +43,12 @@ pub(super) struct OriginalWallet {
     enabled: AtomicBool,
     pub(super) openings: AtomicUsize,
     pub(super) stages: AtomicUsize,
+    pub(super) preflights: AtomicUsize,
     pub(super) reservations_called: AtomicUsize,
     pub(super) reconciliations: AtomicUsize,
+    // Calls into the withdrawal forward, failed ones included (CX1ay section 5). It stays
+    // child-local: no report field, log line or gate input carries it.
+    pub(super) withdrawals: AtomicUsize,
 }
 impl OriginalWallet {
     pub(super) fn open(
@@ -66,8 +70,10 @@ impl OriginalWallet {
             enabled: AtomicBool::new(false),
             openings: AtomicUsize::new(0),
             stages: AtomicUsize::new(0),
+            preflights: AtomicUsize::new(0),
             reservations_called: AtomicUsize::new(0),
             reconciliations: AtomicUsize::new(0),
+            withdrawals: AtomicUsize::new(0),
         })
     }
     pub(super) fn enable_explicit_continuation(&self) {
@@ -153,6 +159,7 @@ impl PrivateSettlementWallet for OriginalWallet {
         AtomicPrivateSettlementReservationInspectionV1,
         OneCallPrivateSettlementError,
     > {
+        self.preflights.fetch_add(1, Ordering::SeqCst);
         if !self.enabled.load(Ordering::SeqCst) {
             return Err(OneCallPrivateSettlementError::Binding);
         }
@@ -191,6 +198,7 @@ impl PrivateSettlementWallet for OriginalWallet {
         withdrawal: &PrivateSettlementWithdrawal<'_>,
     ) -> std::result::Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError>
     {
+        self.withdrawals.fetch_add(1, Ordering::SeqCst);
         PrivateSettlementWallet::withdraw_refused(&self.custody, withdrawal)
     }
 }
@@ -323,8 +331,10 @@ fn cold_wallet_opening_continuity_child() -> Result<()> {
     ensure!(Hash::new(&material) == input.original_authorization);
     ensure!(wallet.openings.load(Ordering::SeqCst) == 1);
     ensure!(wallet.stages.load(Ordering::SeqCst) == 1);
+    ensure!(wallet.preflights.load(Ordering::SeqCst) == 0);
     ensure!(wallet.reservations_called.load(Ordering::SeqCst) == 1);
     ensure!(wallet.reconciliations.load(Ordering::SeqCst) == 0);
+    ensure!(wallet.withdrawals.load(Ordering::SeqCst) == 0);
     Ok(())
 }
 

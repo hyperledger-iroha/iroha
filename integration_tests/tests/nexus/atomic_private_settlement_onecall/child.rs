@@ -186,6 +186,7 @@ pub(super) struct ChildReport {
     pub(super) evidence: Option<iroha_data_model::query::CommittedTransaction>,
     pub(super) openings: u64,
     pub(super) stages: u64,
+    pub(super) preflights: u64,
     pub(super) reservations: u64,
     pub(super) reconciliations: u64,
 }
@@ -706,6 +707,7 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
     ensure!(
         wallet.openings.load(Ordering::SeqCst) == 0
             && wallet.stages.load(Ordering::SeqCst) == 0
+            && wallet.preflights.load(Ordering::SeqCst) == 0
             && wallet.reservations_called.load(Ordering::SeqCst) == 0,
         "cold readonly recovery cannot reopen wallet secrets or acquire notes"
     );
@@ -822,6 +824,12 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
     drop(operation);
     drop(account);
     drop(runtime);
+    // After the child's last operation, one atomic load and no I/O: neither preparation nor
+    // recovery may invoke a local withdrawal (CX1ay section 5). The count is not reported.
+    ensure!(
+        wallet.withdrawals.load(Ordering::SeqCst) == 0,
+        "cold preparation or recovery invoked a local wallet withdrawal"
+    );
     Ok(ChildReport {
         pid: std::process::id(),
         binding: input.binding()?,
@@ -833,6 +841,7 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
         evidence,
         openings: wallet.openings.load(Ordering::SeqCst) as u64,
         stages: wallet.stages.load(Ordering::SeqCst) as u64,
+        preflights: wallet.preflights.load(Ordering::SeqCst) as u64,
         reservations: wallet.reservations_called.load(Ordering::SeqCst) as u64,
         reconciliations: wallet.reconciliations.load(Ordering::SeqCst) as u64,
     })
@@ -858,7 +867,12 @@ fn validate_report(report: &ChildReport, input: &ChildInput, pid: u32) -> Result
         "local wallet consumption must follow a successful verified receipt"
     );
     if input.mode.requires_unchanged_effects() {
-        ensure!(report.openings == 0 && report.stages == 0 && report.reservations == 0);
+        ensure!(
+            report.openings == 0
+                && report.stages == 0
+                && report.preflights == 0
+                && report.reservations == 0
+        );
     }
     if matches!(input.mode, Mode::ReadOnly | Mode::RecoverCached) {
         ensure!(
@@ -1132,6 +1146,7 @@ fn cold_child_rejects_substituted_signed_genesis_before_wallet_and_binds_reports
                 evidence: None,
                 openings: 0,
                 stages: 0,
+                preflights: 0,
                 reservations: 0,
                 reconciliations: 0,
             };
