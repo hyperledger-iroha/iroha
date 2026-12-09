@@ -283,6 +283,31 @@ fn det_l7_demotion_golden() {
 }
 
 #[test]
+fn det_l7b_idle_views_are_not_evidence() {
+    // n = 4 (f = 1): views 0 and 1 end in TCs, the block commits at view 2. Its header names
+    // two skipped leaders, more than f, so it is no evidence and nobody is demoted; the
+    // rotation stays the undemoted one.
+    let mut h = H::new(4, pick::set_b(0));
+    let first = (h.leader(0), h.leader(1));
+    h.enter_view(1);
+    h.enter_view(2);
+    let block = h.commit_with(2, b"B2");
+    assert_eq!(
+        block.header().skipped_leaders,
+        vec![h.key_at(first.0), h.key_at(first.1)]
+    );
+    h.commit_heights(1);
+    let perm = h.core.topo.permutation().to_vec();
+    let n = perm.len();
+    for _ in 0..(2 * n) {
+        let height = h.height();
+        assert!(h.core.topo.demoted().is_empty(), "height {height}");
+        assert_eq!(h.leader(0), perm[usize::try_from(height).unwrap() % n]);
+        h.commit_heights(1);
+    }
+}
+
+#[test]
 fn det_l8_join_f_plus_1() {
     let mut h = H::new(4, pick::set_b(0));
     let o = h.others(2, &[]);

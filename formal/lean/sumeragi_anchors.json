@@ -870,6 +870,11 @@
     "crates/iroha_sumeragi/src/machine/votes.rs::fn pool_insert(": "d99435183789679c0b4adb0fdd01e186a9be0b45a9081f12b0675152d60b6819",
     "crates/iroha_sumeragi/src/machine/votes.rs::fn retain_views(": "8beda7c27f8074226401044e542996ecc1af66e4f4379516c5b6cd8f27e0e045"
   },
+  "Sumeragi.Demotion": {
+    "crates/iroha_sumeragi/src/topology.rs::pub fn demotion_window(": "036e73674ca3f519d43737be118dca09a621a68768ee7032e5575cabf6d8e682",
+    "crates/iroha_sumeragi/src/topology.rs::pub fn skip_is_evidence(": "09df1507df1a418559db04366f9ae45cf47d046ea3bd33e6b5a29c7f26530822",
+    "crates/iroha_sumeragi/src/topology.rs::pub(crate) fn demoted_set_by<T>(": "f8c70691bacea74b13040bf47880fe6ad904f88ef886ee3b09628573f10a84f1"
+  },
   "Sumeragi.DriverPipeline": {
     "crates/iroha_core/src/kura.rs::fn append_block_batch_at<B:": "ba2b3f45150946694d231a6e11260ba7724c797be24a5b72b94568bd42467275",
     "crates/iroha_core/src/kura.rs::fn commit_marker_for_count(": "701aa76a0362d3adb46381cde390aada411684ff1ef4e55dc486e6ca21e0ce82",

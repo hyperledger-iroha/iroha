@@ -5,9 +5,13 @@
 //! responsive through such a period is not demoted when work finally arrives, whatever view
 //! the work arrives in, and that an idle period does not reinstate a crashed member.
 //!
-//! REPRODUCTION: the §2.1 rule records `L(h, x)` for every `x < min(origin_view, a_h)`
-//! whatever ended view `x`, so each test currently fails with the quoted message;
-//! `should_panic` pins that failure until the demotion rule is fixed.
+//! A committed header whose `skipped_leaders` names more than `f` members is no demotion
+//! evidence (§2.1, `topology::skip_is_evidence`): at most `f` members are faulty, so such a
+//! header skipped an honest leader, and the committed data cannot tell which. Work arriving
+//! within the first `f` views of an idle height commits data identical to a crash of those
+//! views' leaders under load, which every header rule must demote; only signed load
+//! attestations (§15) can separate the two, and `idle_arrival_within_f_views_matches_a_crash`
+//! pins that boundary.
 
 use super::cluster::Cluster;
 use crate::{
@@ -81,7 +85,6 @@ fn demoted_at(c: &mut Cluster, live: &[usize], height: u64, budget: Millis) -> V
 /// idle until every replica has passed view `a_h = 4` of height 1, then work arrives. No
 /// validator failed anything, so no validator may be demoted at heights 3 and 4.
 #[test]
-#[should_panic(expected = "an honest, always-responsive validator was demoted for idling")]
 fn idle_period_never_demotes_a_responsive_leader() {
     let live = [0usize, 1, 2, 3];
     let mut c = Cluster::with(4, LocalParams::default(), ChainParams::default(), true);
@@ -114,14 +117,13 @@ fn idle_period_never_demotes_a_responsive_leader() {
 }
 
 /// Claim 1, steering: whoever controls when the first transaction arrives chooses the view of
-/// the first fresh block, hence its `skipped_leaders` prefix and the demoted member. For every
-/// arrival view `1..=4` of an all-honest idle chain, nobody may be demoted.
+/// the first fresh block, hence its `skipped_leaders` prefix. For every arrival view
+/// `f + 1 ..= a_h` (`2..=4` at n = 4) of an all-honest idle chain, nobody may be demoted.
 #[test]
-#[should_panic(expected = "the arrival time of work selected a demoted honest validator")]
 fn idle_arrival_view_never_selects_a_demotion() {
     let live = [0usize, 1, 2, 3];
     let mut outcomes = Vec::new();
-    for arrival in 1..=4u64 {
+    for arrival in 2..=4u64 {
         let mut c = Cluster::with(4, LocalParams::default(), ChainParams::default(), true);
         idle_until_view(&mut c, &live, arrival, 400_000);
         deliver_work(&mut c, &live);
@@ -141,7 +143,6 @@ fn idle_arrival_view_never_selects_a_demotion() {
 /// `D_h` with honest, responsive members, so the crashed member is never a leader again
 /// within the demotion window.
 #[test]
-#[should_panic(expected = "the idle period displaced the crashed member from D_h")]
 fn idle_period_keeps_a_crashed_member_demoted() {
     let live = [0usize, 1, 2];
     let crashed: ValidatorIndex = 3;
@@ -201,4 +202,38 @@ fn idle_period_keeps_a_crashed_member_demoted() {
         "the idle period displaced the crashed member from D_h at heights {reinstated:?} \
          ({timeline:?})"
     );
+}
+
+/// The boundary of every rule over committed data: work arriving in view 1 of an idle n = 4
+/// height (`1 ≤ f` skipped views) commits the same header fields as a crash of `L(1, 0)` under
+/// load, so both demote `L(1, 0)`. A crashed leader must be demoted (P4), hence so is the idle
+/// one; separating them needs signed load attestations in timeout certificates (§15).
+#[test]
+fn idle_arrival_within_f_views_matches_a_crash() {
+    let live = [0usize, 1, 2, 3];
+    let mut idle = Cluster::with(4, LocalParams::default(), ChainParams::default(), true);
+    idle_until_view(&mut idle, &live, 1, 400_000);
+    deliver_work(&mut idle, &live);
+    let idle_d3 = demoted_at(&mut idle, &live, 3, 120_000);
+    let idle_header = idle.blocks.get(&1).expect("height 1").header().clone();
+    let first = idle
+        .v
+        .committee
+        .index_of(&idle_header.skipped_leaders[0])
+        .expect("member");
+    let mut crash = Cluster::with(4, LocalParams::default(), ChainParams::default(), false);
+    crash.crash(usize::try_from(first).unwrap());
+    let running: Vec<usize> = live
+        .iter()
+        .copied()
+        .filter(|i| u32::try_from(*i).unwrap() != first)
+        .collect();
+    let crash_d3 = demoted_at(&mut crash, &running, 3, 120_000);
+    let crash_header = crash.blocks.get(&1).expect("height 1").header().clone();
+    assert_eq!(idle_header.origin_view, 1);
+    assert_eq!(crash_header.origin_view, 1);
+    assert_eq!(idle_header.skipped_leaders, crash_header.skipped_leaders);
+    assert_eq!(idle_header.proposer, crash_header.proposer);
+    assert_eq!(idle_d3, vec![first]);
+    assert_eq!(crash_d3, idle_d3);
 }
