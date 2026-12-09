@@ -3377,6 +3377,8 @@ pub fn split_composition_evaluations_v1(
 /// Those points are the coset `shift * <root^stride>`, so their values interpolate the unique
 /// polynomial of degree below their count. A caller passes more points than the degree of the
 /// quotient it constructed; the chunks are then exactly those of the full-domain codeword.
+// Test oracle only: the prover keeps the chunk coefficients and evaluates them itself.
+#[cfg(test)]
 pub fn split_composition_subgroup_evaluations_v1(
     evaluations: &[E],
     evaluation_log2: u8,

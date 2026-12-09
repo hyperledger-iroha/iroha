@@ -237,7 +237,11 @@ the smallest satisfying nonce independently of Rayon scheduling. The prover
 prepares the fixed SHA3-384 framing and padding once per seed, then inserts
 two trial nonces into independent sponge states for each paired permutation.
 Merkle parents at one level also reuse the sponge prefix through the level
-number, then absorb each parent's index and two child digests.
+number, then absorb each parent's index and two child digests. Levels of more
+than two nodes hash adjacent parents two at a time with the paired
+Keccak-f[1600] permutation, whose backend is chosen at run time as for the
+SHA3 dependency; the FRI and ZK-ACE verifiers rebuild their terminal trees
+this way.
 
 Private row preparation retains at most 4,096 frames and 32 MiB of complete
 framed bytes per batch. Exact length admission precedes allocation; payload

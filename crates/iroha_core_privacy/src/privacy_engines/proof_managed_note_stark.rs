@@ -2475,14 +2475,6 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
             prepared.trace_log2,
             deep_point,
         )?;
-        let deep_compositions = composition_coefficients
-            .iter()
-            .map(|lane| {
-                lane.iter()
-                    .map(|chunk| aggregate::evaluate_fp4_coefficients_at_fp4_v1(chunk, deep_point))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
         let deep = aggregate::AggregateDeepProofV1 {
             trace_groups: vec![aggregate::AggregateDeepTraceGroupOpeningV1 {
                 base_current: base_current
@@ -2502,11 +2494,15 @@ pub fn prove_proof_managed_note_stark_v1_with_rng<A: ProofManagedNoteStarkAdapte
                     .map(|value| value.coefficients().map(F::value))
                     .collect(),
             }],
-            composition_values: deep_compositions
-                .into_iter()
+            composition_values: composition_coefficients
+                .iter()
                 .map(|lane| {
-                    lane.into_iter()
-                        .map(|value| value.coefficients().map(F::value))
+                    lane.iter()
+                        .map(|chunk| {
+                            aggregate::evaluate_fp4_coefficients_at_fp4_v1(chunk, deep_point)
+                                .coefficients()
+                                .map(F::value)
+                        })
                         .collect()
                 })
                 .collect(),

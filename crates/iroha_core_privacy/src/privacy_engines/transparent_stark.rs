@@ -2913,7 +2913,7 @@ where
                 let first = chunk_start + 2 * index;
                 let second = first.saturating_add(1).min(chunk_end);
                 let [a, b] = accept([first, second]);
-                a.then_some(first).or(b.then_some(second))
+                a.then_some(first).or_else(|| b.then_some(second))
             })
             .min()
         {
