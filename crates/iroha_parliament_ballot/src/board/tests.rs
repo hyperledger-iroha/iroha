@@ -152,6 +152,42 @@ fn open_board() -> BallotBoardV1 {
 }
 
 #[test]
+fn freshly_generated_wallets_register_and_seal_their_own_seats() {
+    use iroha_data_model::prelude::KeyPair;
+
+    let mut ledger = RegistrationLedgerV1::new(body_context()).expect("binding body");
+    let mut roster = Vec::new();
+    let mut commitments = Vec::new();
+    for assignment_id in seated() {
+        let key_pair = KeyPair::random();
+        let member = AccountId::new(key_pair.public_key().clone());
+        let wallet = CredentialHandleV1::generate_v1(body_context()).expect("new wallet");
+        let registration = prepare_registration_v1(&wallet, &member, &assignment_id)
+            .expect("prepare credential for assigned seat");
+        let record = ledger
+            .register(&member, assignment_id, &registration)
+            .expect("verify registration for its account and seat");
+        assert_eq!(&record.commitment, wallet.commitment());
+        commitments.push(record.commitment);
+        roster.push(ParliamentSeatAssignmentV1 {
+            assignment_id,
+            member,
+        });
+    }
+    let seal = ledger.seal(&seated()).expect("seal the registered seats");
+    assert_eq!(seal.list().commitments.len(), commitments.len());
+    for commitment in commitments {
+        assert!(seal.list().commitments.contains(&commitment));
+    }
+    let root = seal.roster_root(&roster).expect("bind assigned accounts");
+    let publication = seal
+        .published(body_instance_id(), root)
+        .expect("publish roster");
+    assert_eq!(publication.roster_root, root);
+    assert_eq!(publication.list_digest, *seal.list_digest());
+}
+
+#[test]
 fn the_ledger_verifies_registrations_and_keeps_seats_and_commitments_unique() {
     let mut ledger = RegistrationLedgerV1::new(body_context()).expect("binding body");
     assert!(ledger.is_empty());
