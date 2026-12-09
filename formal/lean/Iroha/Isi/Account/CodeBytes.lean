@@ -1,0 +1,118 @@
+import Iroha.Isi.Account.CodeBase
+
+/-! Artifact byte registration and erasure. Code registration/removal events and the
+trimmed removal reason carry no additional table update. -/
+namespace Iroha.Isi.Account.Code
+
+def portableMax : Nat := 2147483647
+def u64Max : Nat := 2^64 - 1
+
+def verifyBytesChecks (s : State) (key : Artifact) (b : Bytes) : Checks :=
+  let p := profile s b
+  let verified := s.verify.artifact p s.budget b
+  let v := verified.getD default
+  let checkCycles := p == .baseline || v.zk
+  let existing := s.code key
+  [(p != .c10 || s.runtime.c10Open, .policy),
+   (b.length ≤ u64Max, .arithmetic), (b.length ≤ portableMax, .policy),
+   (b.length ≤ cap s, .policy), (verified.isSome, .verification),
+   (!checkCycles || 0 < v.cycles, .policy), (!checkCycles || v.cycles ≤ s.cycleCeiling, .policy),
+   (v.hash == key.hash, .verification),
+   (existing.all (· == b), .policy), (existing.isSome || !inUse s key, .policy)]
+
+def storeBytes (s : State) (key : Artifact) (b : Bytes) : State :=
+  {s with c10Marked := s.c10Marked || profile s b == .c10
+          code := if (s.code key).isSome then s.code else put s.code key (some b)}
+
+namespace RegisterBytes
+
+def checks (who : AccountId) (k : Artifact) (b : Bytes) (w : World State) : Checks :=
+  (w.ledger.account who, .notFound) :: verifyBytesChecks w.fam k b
+
+def exec (who : AccountId) (k : Artifact) (b : Bytes) : Prog State Unit :=
+  checked (checks who k b) (fun s => storeBytes s k b)
+
+theorem ok_iff (who k b w t) : (exec who k b).run w = .ok ((),t) ↔
+    (checks who k b w).all Prod.fst ∧ t = {w with fam := storeBytes w.fam k b} :=
+  checked_ok .. 
+
+theorem within (who k b) : (exec who k b).Within Effects.tables := checked_within _ _
+
+theorem authority (who k b w t) (h : (exec who k b).run w = .ok ((),t)) :
+    w.ledger.account who = true := by
+  have hc := ((ok_iff ..).mp h).1
+  simp only [checks, List.all_cons, Bool.and_eq_true] at hc
+  exact hc.1
+
+theorem existing_bytes_immutable (who k b w t key bytes)
+    (h : (exec who k b).run w = .ok ((),t)) (old : w.fam.code key = some bytes) :
+    t.fam.code key = some bytes := by
+  obtain ⟨_, rfl⟩ := (ok_iff ..).mp h
+  by_cases eq : key = k
+  · subst key; simp [storeBytes, old]
+  · cases he : w.fam.code k <;> simp [storeBytes, he, put, eq, old]
+
+isi "iroha.instruction.v1::smart_contract_code::RegisterSmartContractBytes" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::RegisterSmartContractBytes",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_artifact_creation_authority(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn register_verified_contract_code_bytes(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn contract_code_cap_bytes(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_new_c10_registration(",
+    "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn resolve_artifact(",
+    "crates/iroha_core/src/smartcontracts/ivm/profile.rs::pub(crate) fn activates(",
+    "crates/iroha_core/src/smartcontracts/ivm/host_profile.rs::fn check_restriction(",
+    "crates/iroha_core/src/smartcontracts/ivm.rs::pub(crate) fn validate_cycle_ceiling_for(",
+    "crates/ivm_artifact_admission/src/lib.rs::fn verify_engine_contract_artifact("]
+  model := exec
+  characterization := [ok_iff]
+  effects := [within]
+  authority := [authority]
+  invariant := [existing_bytes_immutable]
+
+end RegisterBytes
+
+namespace RemoveBytes
+
+def manage : Perm := ⟨"CanManageSmartContractCode", []⟩
+
+def checks (who : AccountId) (k : Artifact) (w : World State) : Checks :=
+  [(w.authz.holds who manage, .unauthorized),
+   ((w.fam.manifests k).isNone && (w.fam.c10Manifests k).isNone, .policy),
+   (!inUse w.fam k, .policy), ((w.fam.code k).isSome, .notFound)]
+
+def afterState (s : State) (k : Artifact) : State := {s with code := put s.code k none}
+
+def exec (who : AccountId) (k : Artifact) : Prog State Unit :=
+  checked (checks who k) (afterState · k)
+
+theorem ok_iff (who k w t) : (exec who k).run w = .ok ((),t) ↔
+    (checks who k w).all Prod.fst ∧ t = {w with fam := afterState w.fam k} :=
+  checked_ok ..
+
+theorem within (who k) : (exec who k).Within Effects.tables := checked_within _ _
+
+theorem authority (who k w t) (h : (exec who k).run w = .ok ((),t)) :
+    w.authz.holds who manage = true := by
+  have hc := ((ok_iff ..).mp h).1
+  simp only [checks, List.all_cons, Bool.and_eq_true] at hc
+  exact hc.1
+
+theorem unreferenced (who k w t) (h : (exec who k).run w = .ok ((),t)) :
+    w.fam.manifests k = none ∧ w.fam.c10Manifests k = none ∧ inUse w.fam k = false ∧
+    t.fam.code k = none := by
+  obtain ⟨hc,rfl⟩ := (ok_iff ..).mp h
+  simp [checks, Bool.and_eq_true] at hc
+  simp [afterState, put, hc]
+
+isi "iroha.instruction.v1::smart_contract_code::RemoveSmartContractBytes" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::RemoveSmartContractBytes",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_artifact_authority(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::pub(crate) fn has_exact_permission("]
+  model := exec
+  characterization := [ok_iff]
+  effects := [within]
+  authority := [authority]
+  invariant := [unreferenced]
+
+end RemoveBytes
+end Iroha.Isi.Account.Code

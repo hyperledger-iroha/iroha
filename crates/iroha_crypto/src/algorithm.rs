@@ -1,255 +1,282 @@
-use core::{fmt, str::FromStr};
-#[cfg(not(feature = "ffi_import"))]
-use std::string::String;
+//! Canonical signing identities and wire geometry are independent of local backends.
 
+use crate::error::NoSuchAlgorithm;
+use core::{fmt, str::FromStr};
 use iroha_schema::{IntoSchema, TypeId};
-#[cfg(not(feature = "ffi_import"))]
 use norito::json::{
     self, JsonDeserialize as NoritoJsonDeserialize, JsonSerialize as NoritoJsonSerialize,
 };
-#[cfg(not(feature = "ffi_import"))]
 use norito::{Decode, Encode, core as norito_core};
-
-use crate::error::NoSuchAlgorithm;
-
+use std::string::String;
 /// String algorithm representation
 pub const ED_25519: &str = "ed25519";
 /// String algorithm representation
 pub const SECP_256_K1: &str = "secp256k1";
 /// String algorithm representation
 pub const ML_DSA: &str = "ml-dsa";
-#[cfg(feature = "gost")]
+/// FIPS 204 ML-DSA-87 algorithm name.
+pub const ML_DSA_87: &str = "ml-dsa-87";
+/// PQMagic Aigis-Sig parameter set 2 with SM3 and the empty context.
+pub const AIGIS_SIG2_SM3: &str = "aigis-sig2-sm3";
+
 /// String algorithm representation
 pub const GOST_34_10_2012_256_A: &str = "gost3410-2012-256-paramset-a";
-#[cfg(feature = "gost")]
+
 /// String algorithm representation
 pub const GOST_34_10_2012_256_B: &str = "gost3410-2012-256-paramset-b";
-#[cfg(feature = "gost")]
+
 /// String algorithm representation
 pub const GOST_34_10_2012_256_C: &str = "gost3410-2012-256-paramset-c";
-#[cfg(feature = "gost")]
+
 /// String algorithm representation
 pub const GOST_34_10_2012_512_A: &str = "gost3410-2012-512-paramset-a";
-#[cfg(feature = "gost")]
+
 /// String algorithm representation
 pub const GOST_34_10_2012_512_B: &str = "gost3410-2012-512-paramset-b";
-#[cfg(feature = "bls")]
+
 /// String algorithm representation
 pub const BLS_NORMAL: &str = "bls_normal";
-#[cfg(feature = "bls")]
+
 /// String algorithm representation
 pub const BLS_SMALL: &str = "bls_small";
-#[cfg(feature = "sm")]
+
 /// String algorithm representation
 pub const SM2: &str = "sm2";
+/// Algorithm for hashing & signing
+///
+/// Discriminants are part of the on-wire format; keep them stable and aligned
+/// with `Algorithm::try_from` and `PublicKeyCompact` tag mappings.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Decode,
+    Encode,
+    TypeId,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_crypto::algorithm::Algorithm")]
+#[repr(u8)]
+pub enum Algorithm {
+    /// Ed25519 digital signature scheme
+    Ed25519 = 0,
+    /// ECDSA over secp256k1
+    Secp256k1 = 1,
 
-crate::ffi::ffi_item! {
-    /// Algorithm for hashing & signing
-    ///
-    /// Discriminants are part of the on-wire format; keep them stable and aligned
-    /// with `Algorithm::try_from` and `PublicKeyCompact` tag mappings.
-    #[derive(
-        Debug,
-        Clone,
-        Copy,
-        PartialEq,
-        Eq,
-        PartialOrd,
-        Ord,
-        Hash,
-        Default,
-        Decode,
-        Encode,
-        TypeId
-    )]
-    #[repr(u8)]
-    pub enum Algorithm {
-        /// Ed25519 digital signature scheme
-        #[default]
-        Ed25519 = 0,
-        /// ECDSA over secp256k1
-        Secp256k1 = 1,
-        #[cfg(feature = "bls")]
-        /// BLS12-381 (normal) scheme
-        BlsNormal = 2,
-        #[cfg(feature = "bls")]
-        /// BLS12-381 (small) scheme
-        BlsSmall = 3,
-        /// ML‑DSA (Dilithium) post-quantum signature scheme
-        MlDsa = 4,
-        #[cfg(feature = "gost")]
-        /// GOST R 34.10-2012 256-bit curve, TC26 param set A
-        Gost3410_2012_256ParamSetA = 5,
-        #[cfg(feature = "gost")]
-        /// GOST R 34.10-2012 256-bit curve, TC26 param set B
-        Gost3410_2012_256ParamSetB = 6,
-        #[cfg(feature = "gost")]
-        /// GOST R 34.10-2012 256-bit curve, TC26 param set C
-        Gost3410_2012_256ParamSetC = 7,
-        #[cfg(feature = "gost")]
-        /// GOST R 34.10-2012 512-bit curve, TC26 param set A
-        Gost3410_2012_512ParamSetA = 8,
-        #[cfg(feature = "gost")]
-        /// GOST R 34.10-2012 512-bit curve, TC26 param set B
-        Gost3410_2012_512ParamSetB = 9,
-        #[cfg(feature = "sm")]
-        /// SM2 signature scheme (GM/T 0003-2012)
-        Sm2 = 10,
-    }
+    /// BLS12-381 (normal) scheme
+    BlsNormal = 2,
+
+    /// BLS12-381 (small) scheme
+    BlsSmall = 3,
+    /// FIPS 204 ML-DSA-65, the default signature scheme for new signing keys.
+    #[default]
+    MlDsa = 4,
+
+    /// GOST R 34.10-2012 with the `CryptoPro` 256-bit parameter set A (RFC 4357).
+    Gost3410_2012_256ParamSetA = 5,
+
+    /// GOST R 34.10-2012 with the `CryptoPro` 256-bit parameter set B (RFC 4357).
+    Gost3410_2012_256ParamSetB = 6,
+
+    /// GOST R 34.10-2012 with the `CryptoPro` 256-bit parameter set C (RFC 4357).
+    Gost3410_2012_256ParamSetC = 7,
+
+    /// GOST R 34.10-2012 512-bit curve, TC26 param set A
+    Gost3410_2012_512ParamSetA = 8,
+
+    /// GOST R 34.10-2012 512-bit curve, TC26 param set B
+    Gost3410_2012_512ParamSetB = 9,
+
+    /// SM2 signature scheme (GM/T 0003-2012)
+    Sm2 = 10,
+    /// FIPS 204 ML-DSA-87 signature scheme.
+    MlDsa87 = 11,
+    /// Chinese Aigis-Sig parameter set 2 using SM3.
+    AigisSig2Sm3 = 12,
 }
-
 impl Algorithm {
+    /// Every canonical first-release algorithm, ordered by its published wire tag.
+    ///
+    /// This identity registry is independent of compiled implementations.
+    pub const ALL: &'static [Self] = &[
+        Self::Ed25519,
+        Self::Secp256k1,
+        Self::BlsNormal,
+        Self::BlsSmall,
+        Self::MlDsa,
+        Self::Gost3410_2012_256ParamSetA,
+        Self::Gost3410_2012_256ParamSetB,
+        Self::Gost3410_2012_256ParamSetC,
+        Self::Gost3410_2012_512ParamSetA,
+        Self::Gost3410_2012_512ParamSetB,
+        Self::Sm2,
+        Self::MlDsa87,
+        Self::AigisSig2Sm3,
+    ];
+
     /// Maps the algorithm to its static string representation
     pub const fn as_static_str(self) -> &'static str {
         match self {
             Self::Ed25519 => ED_25519,
             Self::Secp256k1 => SECP_256_K1,
             Self::MlDsa => ML_DSA,
-            #[cfg(feature = "gost")]
+            Self::MlDsa87 => ML_DSA_87,
+            Self::AigisSig2Sm3 => AIGIS_SIG2_SM3,
             Self::Gost3410_2012_256ParamSetA => GOST_34_10_2012_256_A,
-            #[cfg(feature = "gost")]
             Self::Gost3410_2012_256ParamSetB => GOST_34_10_2012_256_B,
-            #[cfg(feature = "gost")]
             Self::Gost3410_2012_256ParamSetC => GOST_34_10_2012_256_C,
-            #[cfg(feature = "gost")]
             Self::Gost3410_2012_512ParamSetA => GOST_34_10_2012_512_A,
-            #[cfg(feature = "gost")]
             Self::Gost3410_2012_512ParamSetB => GOST_34_10_2012_512_B,
-            #[cfg(feature = "bls")]
             Self::BlsNormal => BLS_NORMAL,
-            #[cfg(feature = "bls")]
             Self::BlsSmall => BLS_SMALL,
-            #[cfg(feature = "sm")]
             Self::Sm2 => SM2,
         }
     }
+    /// Exact byte length of a canonical detached signature payload.
+    ///
+    /// This canonical geometry is independent of compiled verification implementations.
+    pub const fn signature_payload_len(self) -> usize {
+        match self {
+            Self::Ed25519
+            | Self::Secp256k1
+            | Self::Gost3410_2012_256ParamSetA
+            | Self::Gost3410_2012_256ParamSetB
+            | Self::Gost3410_2012_256ParamSetC
+            | Self::Sm2 => 64,
+            Self::MlDsa => crate::ML_DSA_65_SIGNATURE_BYTES,
+            Self::MlDsa87 => crate::ML_DSA_87_SIGNATURE_BYTES,
+            Self::AigisSig2Sm3 => crate::AIGIS_SIG2_SIGNATURE_BYTES,
+            Self::Gost3410_2012_512ParamSetA | Self::Gost3410_2012_512ParamSetB => 128,
+            Self::BlsNormal => 96,
+            Self::BlsSmall => 48,
+        }
+    }
 }
-
 impl fmt::Display for Algorithm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_static_str())
     }
 }
-
 impl FromStr for Algorithm {
     type Err = NoSuchAlgorithm;
-
     fn from_str(algorithm: &str) -> Result<Self, Self::Err> {
         match algorithm {
             ED_25519 => Ok(Algorithm::Ed25519),
             SECP_256_K1 => Ok(Algorithm::Secp256k1),
             ML_DSA => Ok(Algorithm::MlDsa),
-            #[cfg(feature = "gost")]
+            ML_DSA_87 => Ok(Algorithm::MlDsa87),
+            AIGIS_SIG2_SM3 => Ok(Algorithm::AigisSig2Sm3),
+
             GOST_34_10_2012_256_A => Ok(Algorithm::Gost3410_2012_256ParamSetA),
-            #[cfg(feature = "gost")]
+
             GOST_34_10_2012_256_B => Ok(Algorithm::Gost3410_2012_256ParamSetB),
-            #[cfg(feature = "gost")]
+
             GOST_34_10_2012_256_C => Ok(Algorithm::Gost3410_2012_256ParamSetC),
-            #[cfg(feature = "gost")]
+
             GOST_34_10_2012_512_A => Ok(Algorithm::Gost3410_2012_512ParamSetA),
-            #[cfg(feature = "gost")]
+
             GOST_34_10_2012_512_B => Ok(Algorithm::Gost3410_2012_512ParamSetB),
-            #[cfg(feature = "bls")]
+
             BLS_NORMAL => Ok(Algorithm::BlsNormal),
-            #[cfg(feature = "bls")]
+
             BLS_SMALL => Ok(Algorithm::BlsSmall),
-            #[cfg(feature = "sm")]
+
             SM2 => Ok(Algorithm::Sm2),
             _ => Err(NoSuchAlgorithm),
         }
     }
 }
-
 impl TryFrom<u8> for Algorithm {
     type Error = ();
-
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             0 => Ok(Algorithm::Ed25519),
             1 => Ok(Algorithm::Secp256k1),
             4 => Ok(Algorithm::MlDsa),
-            #[cfg(feature = "gost")]
+
             5 => Ok(Algorithm::Gost3410_2012_256ParamSetA),
-            #[cfg(feature = "gost")]
+
             6 => Ok(Algorithm::Gost3410_2012_256ParamSetB),
-            #[cfg(feature = "gost")]
+
             7 => Ok(Algorithm::Gost3410_2012_256ParamSetC),
-            #[cfg(feature = "gost")]
+
             8 => Ok(Algorithm::Gost3410_2012_512ParamSetA),
-            #[cfg(feature = "gost")]
+
             9 => Ok(Algorithm::Gost3410_2012_512ParamSetB),
-            #[cfg(feature = "bls")]
+
             2 => Ok(Algorithm::BlsNormal),
-            #[cfg(feature = "bls")]
+
             3 => Ok(Algorithm::BlsSmall),
-            #[cfg(feature = "sm")]
+
             10 => Ok(Algorithm::Sm2),
+            11 => Ok(Algorithm::MlDsa87),
+            12 => Ok(Algorithm::AigisSig2Sm3),
             _ => Err(()),
         }
     }
 }
-
-#[cfg(not(feature = "ffi_import"))]
 impl IntoSchema for Algorithm {
     fn type_name() -> String {
         "Algorithm".into()
     }
-
     fn update_schema_map(map: &mut iroha_schema::MetaMap) {
         if map.contains_key::<Self>() {
             return;
         }
-
         let mut variants = Vec::new();
-        let mut push_variant = |tag: &str, discriminant: u8| {
+        let mut push_variant = |tag: &str, discriminant: u32| {
             variants.push(iroha_schema::EnumVariant {
                 tag: tag.to_owned(),
                 discriminant,
                 ty: None,
             });
         };
+        push_variant("Ed25519", Algorithm::Ed25519 as u32);
+        push_variant("Secp256k1", Algorithm::Secp256k1 as u32);
 
-        push_variant("Ed25519", Algorithm::Ed25519 as u8);
-        push_variant("Secp256k1", Algorithm::Secp256k1 as u8);
-        #[cfg(feature = "bls")]
         {
-            push_variant("BlsNormal", Algorithm::BlsNormal as u8);
-            push_variant("BlsSmall", Algorithm::BlsSmall as u8);
+            push_variant("BlsNormal", Algorithm::BlsNormal as u32);
+            push_variant("BlsSmall", Algorithm::BlsSmall as u32);
         }
-        push_variant("MlDsa", Algorithm::MlDsa as u8);
-        #[cfg(feature = "gost")]
+        push_variant("MlDsa", Algorithm::MlDsa as u32);
+
         {
             push_variant(
                 "Gost3410_2012_256ParamSetA",
-                Algorithm::Gost3410_2012_256ParamSetA as u8,
+                Algorithm::Gost3410_2012_256ParamSetA as u32,
             );
             push_variant(
                 "Gost3410_2012_256ParamSetB",
-                Algorithm::Gost3410_2012_256ParamSetB as u8,
+                Algorithm::Gost3410_2012_256ParamSetB as u32,
             );
             push_variant(
                 "Gost3410_2012_256ParamSetC",
-                Algorithm::Gost3410_2012_256ParamSetC as u8,
+                Algorithm::Gost3410_2012_256ParamSetC as u32,
             );
             push_variant(
                 "Gost3410_2012_512ParamSetA",
-                Algorithm::Gost3410_2012_512ParamSetA as u8,
+                Algorithm::Gost3410_2012_512ParamSetA as u32,
             );
             push_variant(
                 "Gost3410_2012_512ParamSetB",
-                Algorithm::Gost3410_2012_512ParamSetB as u8,
+                Algorithm::Gost3410_2012_512ParamSetB as u32,
             );
         }
-        #[cfg(feature = "sm")]
-        push_variant("Sm2", Algorithm::Sm2 as u8);
 
+        push_variant("Sm2", Algorithm::Sm2 as u32);
+        push_variant("MlDsa87", Algorithm::MlDsa87 as u32);
+        push_variant("AigisSig2Sm3", Algorithm::AigisSig2Sm3 as u32);
         map.insert::<Self>(iroha_schema::Metadata::Enum(iroha_schema::EnumMeta {
             variants,
         }));
     }
 }
-
-#[cfg(not(feature = "ffi_import"))]
 impl<'a> norito_core::DecodeFromSlice<'a> for Algorithm {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito_core::Error> {
         let (raw, used) = <u8 as norito_core::DecodeFromSlice>::decode_from_slice(bytes)?;
@@ -258,16 +285,18 @@ impl<'a> norito_core::DecodeFromSlice<'a> for Algorithm {
         Ok((algorithm, used))
     }
 }
-
-#[cfg(not(feature = "ffi_import"))]
 impl NoritoJsonSerialize for Algorithm {
     fn json_serialize(&self, out: &mut String) {
         let value = self.as_static_str().to_string();
         NoritoJsonSerialize::json_serialize(&value, out);
     }
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        json::write_json_string_to(self.as_static_str(), out)
+    }
 }
-
-#[cfg(not(feature = "ffi_import"))]
 impl NoritoJsonDeserialize for Algorithm {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         let value: String = NoritoJsonDeserialize::json_deserialize(parser)?;
@@ -275,19 +304,67 @@ impl NoritoJsonDeserialize for Algorithm {
             .map_err(|_| json::Error::Message(format!("unknown algorithm '{value}'")))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn every_wire_identity_schema_and_json_name_is_feature_independent() {
+        let published = [
+            "ed25519",
+            "secp256k1",
+            "bls_normal",
+            "bls_small",
+            "ml-dsa",
+            "gost3410-2012-256-paramset-a",
+            "gost3410-2012-256-paramset-b",
+            "gost3410-2012-256-paramset-c",
+            "gost3410-2012-512-paramset-a",
+            "gost3410-2012-512-paramset-b",
+            "sm2",
+            "ml-dsa-87",
+            "aigis-sig2-sm3",
+        ];
+        assert_eq!(Algorithm::ALL.len(), published.len());
+        for (tag, (&algorithm, name)) in Algorithm::ALL.iter().zip(published).enumerate() {
+            assert_eq!(algorithm as usize, tag);
+            assert_eq!(
+                Algorithm::try_from(u8::try_from(tag).unwrap()),
+                Ok(algorithm)
+            );
+            assert_eq!(algorithm.as_static_str(), name);
+            assert_eq!(name.parse::<Algorithm>().unwrap(), algorithm);
+            let bytes = norito::encode_canonical(&algorithm).unwrap();
+            assert_eq!(
+                norito::decode_canonical::<Algorithm>(&bytes).unwrap(),
+                algorithm
+            );
+            let json = json::to_json(&algorithm).unwrap();
+            assert_eq!(json, format!("\"{name}\""));
+            assert_eq!(json::from_str::<Algorithm>(&json).unwrap(), algorithm);
+        }
+        for tag in 13..=u8::MAX {
+            assert_eq!(Algorithm::try_from(tag), Err(()));
+        }
+        let mut map = iroha_schema::MetaMap::new();
+        Algorithm::update_schema_map(&mut map);
+        let Some(iroha_schema::Metadata::Enum(schema)) = map.get::<Algorithm>() else {
+            panic!("canonical enum schema")
+        };
+        assert_eq!(schema.variants.len(), published.len());
+        for (tag, variant) in schema.variants.iter().enumerate() {
+            assert_eq!(variant.discriminant as usize, tag);
+            assert_eq!(variant.tag, format!("{:?}", Algorithm::ALL[tag]));
+            assert!(variant.ty.is_none());
+        }
+    }
     #[test]
     fn conversions_are_consistent() {
         let mut cases = Vec::new();
         cases.push((Algorithm::Ed25519, ED_25519, 0u8));
         cases.push((Algorithm::Secp256k1, SECP_256_K1, 1u8));
-
         cases.push((Algorithm::MlDsa, ML_DSA, 4u8));
+        cases.push((Algorithm::MlDsa87, ML_DSA_87, 11u8));
 
-        #[cfg(feature = "gost")]
         cases.extend_from_slice(&[
             (
                 Algorithm::Gost3410_2012_256ParamSetA,
@@ -316,17 +393,55 @@ mod tests {
             ),
         ]);
 
-        #[cfg(feature = "bls")]
         cases.extend_from_slice(&[
             (Algorithm::BlsNormal, BLS_NORMAL, 2u8),
             (Algorithm::BlsSmall, BLS_SMALL, 3u8),
         ]);
-
         for (alg, name, value) in cases {
             assert_eq!(alg.as_static_str(), name);
             assert_eq!(Algorithm::from_str(name).unwrap(), alg);
             assert_eq!(Algorithm::try_from(value).unwrap(), alg);
             assert_eq!(alg as u8, value);
+        }
+    }
+    #[test]
+    fn canonical_signature_payload_lengths_are_stable() {
+        assert_eq!(Algorithm::Ed25519.signature_payload_len(), 64);
+        assert_eq!(Algorithm::Secp256k1.signature_payload_len(), 64);
+        assert_eq!(Algorithm::MlDsa.signature_payload_len(), 3_309);
+        assert_eq!(Algorithm::MlDsa87.signature_payload_len(), 4_627);
+        assert_eq!(Algorithm::AigisSig2Sm3.signature_payload_len(), 2_445);
+
+        {
+            assert_eq!(
+                Algorithm::Gost3410_2012_256ParamSetA.signature_payload_len(),
+                64
+            );
+            assert_eq!(
+                Algorithm::Gost3410_2012_256ParamSetB.signature_payload_len(),
+                64
+            );
+            assert_eq!(
+                Algorithm::Gost3410_2012_256ParamSetC.signature_payload_len(),
+                64
+            );
+            assert_eq!(
+                Algorithm::Gost3410_2012_512ParamSetA.signature_payload_len(),
+                128
+            );
+            assert_eq!(
+                Algorithm::Gost3410_2012_512ParamSetB.signature_payload_len(),
+                128
+            );
+        }
+
+        {
+            assert_eq!(Algorithm::BlsNormal.signature_payload_len(), 96);
+            assert_eq!(Algorithm::BlsSmall.signature_payload_len(), 48);
+        }
+
+        {
+            assert_eq!(Algorithm::Sm2.signature_payload_len(), 64);
         }
     }
 }

@@ -1,0 +1,383 @@
+//! Recent canonical-text digests of account and asset-definition identifiers.
+//!
+//! Native state keys embed `Hash::new(id.to_string())` of an account or asset
+//! definition. One native transfer derives the same few digests many times
+//! (balance settlement, retail fee state, UID binding, enrollment and retail DAY
+//! keys in its prepare, check and apply phases), and consecutive transfers share
+//! their fee asset and accounts. Each digest is a pure function of its inputs, so
+//! every thread keeps its most recent results: a hit returns exactly the value the
+//! original formatting and hashing produce, a miss computes it that original way
+//! (including the original panic or refusal when formatting fails).
+//!
+//! Account text also depends on the chain discriminant in effect on the calling
+//! thread, which is part of every account entry. Only single-key accounts are
+//! kept: their size is one public key, so each table holds at most `RECENT`
+//! bounded identifiers per thread. Multisignature controllers are externally
+//! sized and are always formatted afresh, as before.
+
+use std::{cell::RefCell, io::Write as _};
+
+use iroha_crypto::Hash;
+use iroha_data_model::{
+    account::{AccountId, address::chain_discriminant},
+    asset::AssetDefinitionId,
+};
+use iroha_model_base::state_path::StatePath;
+
+/// Results kept per thread and table; replaced round-robin.
+const RECENT: usize = 8;
+
+/// Fixed-capacity table of recent results of one pure function.
+struct Recent<K, V> {
+    entries: [Option<(K, V)>; RECENT],
+    next: usize,
+}
+
+impl<K, V: Clone> Recent<K, V> {
+    const fn new() -> Self {
+        Self {
+            entries: [const { None }; RECENT],
+            next: 0,
+        }
+    }
+
+    fn lookup(&self, matches: impl Fn(&K) -> bool) -> Option<V> {
+        self.entries
+            .iter()
+            .flatten()
+            .find(|(entry, _)| matches(entry))
+            .map(|(_, value)| value.clone())
+    }
+
+    fn remember(&mut self, key: K, value: V) {
+        self.entries[self.next] = Some((key, value));
+        self.next = (self.next + 1) % RECENT;
+    }
+}
+
+/// Digest of an asset definition's canonical text and that text's byte length.
+#[derive(Clone, Copy)]
+struct DefinitionText {
+    digest: Hash,
+    len: usize,
+}
+
+thread_local! {
+    static ACCOUNTS: RefCell<Recent<(u16, AccountId), Hash>> =
+        const { RefCell::new(Recent::new()) };
+    static DEFINITIONS: RefCell<Recent<AssetDefinitionId, DefinitionText>> =
+        const { RefCell::new(Recent::new()) };
+    static RETAIL_ACTIVATION_PATHS: RefCell<Recent<AssetDefinitionId, StatePath>> =
+        const { RefCell::new(Recent::new()) };
+}
+
+/// `Hash::new(account.to_string().as_bytes())`.
+///
+/// # Panics
+/// Exactly when `account.to_string()` panics (its canonical text cannot be formed).
+pub(crate) fn account(account: &AccountId) -> Hash {
+    if account.try_signatory().is_none() {
+        return Hash::new(account.to_string().as_bytes());
+    }
+    let discriminant = chain_discriminant();
+    let recent = ACCOUNTS.with(|recent| {
+        recent.borrow().lookup(|(entry_discriminant, entry)| {
+            *entry_discriminant == discriminant && entry == account
+        })
+    });
+    if let Some(digest) = recent {
+        return digest;
+    }
+    let digest = Hash::new(account.to_string().as_bytes());
+    ACCOUNTS.with(|recent| {
+        recent
+            .borrow_mut()
+            .remember((discriminant, account.clone()), digest);
+    });
+    digest
+}
+
+/// `Hash::new(definition.to_string().as_bytes())`.
+///
+/// # Panics
+/// Exactly when `definition.to_string()` panics.
+pub(crate) fn definition(definition: &AssetDefinitionId) -> Hash {
+    if let Some(text) =
+        DEFINITIONS.with(|recent| recent.borrow().lookup(|entry| entry == definition))
+    {
+        return text.digest;
+    }
+    let text = definition.to_string();
+    let digest = Hash::new(text.as_bytes());
+    DEFINITIONS.with(|recent| {
+        recent.borrow_mut().remember(
+            definition.clone(),
+            DefinitionText {
+                digest,
+                len: text.len(),
+            },
+        );
+    });
+    digest
+}
+
+/// The digest of `definition`'s canonical text when that text fits `N` bytes.
+///
+/// Equal to writing the text into a fixed `[u8; N]` cursor and hashing what was
+/// written: `None` exactly when that write fails (formatting error or overflow).
+pub(crate) fn definition_within<const N: usize>(definition: &AssetDefinitionId) -> Option<Hash> {
+    if let Some(text) =
+        DEFINITIONS.with(|recent| recent.borrow().lookup(|entry| entry == definition))
+    {
+        return (text.len <= N).then_some(text.digest);
+    }
+    let mut cursor = std::io::Cursor::new([0_u8; N]);
+    write!(&mut cursor, "{definition}").ok()?;
+    let len = usize::try_from(cursor.position()).expect("fixed stack cursor position fits usize");
+    let digest = Hash::new(&cursor.get_ref()[..len]);
+    DEFINITIONS.with(|recent| {
+        recent
+            .borrow_mut()
+            .remember(definition.clone(), DefinitionText { digest, len });
+    });
+    Some(digest)
+}
+
+/// `compute(definition)` for the retail DAY activation marker path of `definition`.
+///
+/// `compute` must be the pure path constructor; its result is reused for the same
+/// definition on this thread.
+pub(crate) fn retail_activation_path(
+    definition: &AssetDefinitionId,
+    compute: impl FnOnce(&AssetDefinitionId) -> StatePath,
+) -> StatePath {
+    if let Some(path) =
+        RETAIL_ACTIVATION_PATHS.with(|recent| recent.borrow().lookup(|entry| entry == definition))
+    {
+        return path;
+    }
+    let path = compute(definition);
+    RETAIL_ACTIVATION_PATHS.with(|recent| {
+        recent
+            .borrow_mut()
+            .remember(definition.clone(), path.clone())
+    });
+    path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroha_crypto::KeyPair;
+
+    fn accounts(count: usize) -> Vec<AccountId> {
+        (0..count)
+            .map(|index| {
+                let seed = vec![u8::try_from(index + 1).expect("small fixture index"); 32];
+                let key = KeyPair::from_seed(seed, iroha_crypto::Algorithm::Ed25519);
+                AccountId::new(key.public_key().clone())
+            })
+            .collect()
+    }
+
+    fn definitions(count: usize) -> Vec<AssetDefinitionId> {
+        (0..count)
+            .map(|index| {
+                let mut bytes = [0x40_u8; 16];
+                bytes[0] = u8::try_from(index).expect("small fixture index");
+                // UUIDv4 version and variant bits keep the identifier canonical.
+                bytes[6] = (bytes[6] & 0x0f) | 0x40;
+                bytes[8] = (bytes[8] & 0x3f) | 0x80;
+                AssetDefinitionId::from_uuid_bytes(bytes).expect("canonical fixture definition")
+            })
+            .collect()
+    }
+
+    fn remembered_account(account: &AccountId) -> bool {
+        let discriminant = chain_discriminant();
+        ACCOUNTS.with(|recent| {
+            recent
+                .borrow()
+                .lookup(|(entry_discriminant, entry)| {
+                    *entry_discriminant == discriminant && entry == account
+                })
+                .is_some()
+        })
+    }
+
+    fn remembered_definition(definition: &AssetDefinitionId) -> bool {
+        DEFINITIONS.with(|recent| {
+            recent
+                .borrow()
+                .lookup(|entry| entry == definition)
+                .is_some()
+        })
+    }
+
+    #[test]
+    fn account_digest_matches_the_original_text_hash_across_hits_and_eviction() {
+        let ids = accounts(RECENT * 2 + 3);
+        for _round in 0..3 {
+            for id in &ids {
+                assert_eq!(account(id), Hash::new(id.to_string().as_bytes()));
+                assert!(remembered_account(id));
+                assert_eq!(account(id), Hash::new(id.to_string().as_bytes()));
+            }
+        }
+        // The table holds only the last RECENT identifiers; the first was evicted
+        // and its next call is a miss that still yields the original bytes.
+        assert!(!remembered_account(&ids[0]));
+        assert!(ids[ids.len() - RECENT..].iter().all(remembered_account));
+        assert_eq!(account(&ids[0]), Hash::new(ids[0].to_string().as_bytes()));
+        assert!(remembered_account(&ids[0]));
+    }
+
+    #[test]
+    fn account_digest_follows_the_thread_chain_discriminant() {
+        let id = accounts(1).remove(0);
+        let base = account(&id);
+        assert_eq!(base, Hash::new(id.to_string().as_bytes()));
+        let other = if chain_discriminant() == 0x02F1 {
+            0x0171
+        } else {
+            0x02F1
+        };
+        {
+            let _guard = iroha_data_model::account::address::ChainDiscriminantGuard::enter(other);
+            assert!(!remembered_account(&id));
+            let shifted = account(&id);
+            assert_eq!(shifted, Hash::new(id.to_string().as_bytes()));
+            assert_ne!(shifted, base);
+            assert_eq!(account(&id), shifted);
+        }
+        assert_eq!(account(&id), base);
+    }
+
+    #[test]
+    fn multisignature_accounts_are_formatted_afresh_and_never_remembered() {
+        let members = accounts(3)
+            .into_iter()
+            .map(|id| {
+                iroha_data_model::account::MultisigMember::new(
+                    id.try_signatory().expect("single-key fixture").clone(),
+                    1,
+                )
+                .expect("member")
+            })
+            .collect();
+        let id = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(2, members).expect("policy"),
+        );
+        for _repeat in 0..2 {
+            assert_eq!(account(&id), Hash::new(id.to_string().as_bytes()));
+            assert!(!remembered_account(&id));
+        }
+    }
+
+    #[test]
+    fn other_threads_start_empty_and_return_the_original_bytes_and_refusal() {
+        let ids = accounts(3);
+        let defs = definitions(3);
+        for (id, def) in ids.iter().zip(&defs) {
+            let _ = account(id);
+            let _ = definition(def);
+        }
+        let (ids_for_thread, defs_for_thread) = (ids.clone(), defs.clone());
+        let results = std::thread::spawn(move || {
+            ids_for_thread
+                .iter()
+                .zip(&defs_for_thread)
+                .map(|(id, def)| {
+                    let fresh = !remembered_account(id) && !remembered_definition(def);
+                    (
+                        fresh,
+                        account(id),
+                        definition(def),
+                        definition_within::<64>(def),
+                        definition_within::<1>(def),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .join()
+        .expect("digest thread");
+        for ((id, def), (fresh, account_digest, definition_digest, within, refused)) in
+            ids.iter().zip(&defs).zip(results)
+        {
+            let definition_text = Hash::new(def.to_string().as_bytes());
+            assert!(fresh);
+            assert_eq!(account_digest, Hash::new(id.to_string().as_bytes()));
+            assert_eq!(account_digest, account(id));
+            assert_eq!(definition_digest, definition_text);
+            assert_eq!(within, Some(definition_text));
+            assert_eq!(refused, None);
+            assert_eq!(definition_within::<1>(def), None);
+        }
+    }
+
+    #[test]
+    fn definition_digest_matches_the_original_text_hash_across_hits_and_eviction() {
+        let ids = definitions(RECENT * 2 + 3);
+        for _round in 0..3 {
+            for id in &ids {
+                assert_eq!(definition(id), Hash::new(id.to_string().as_bytes()));
+                assert_eq!(definition(id), Hash::new(id.to_string().as_bytes()));
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_definition_digest_refuses_exactly_when_the_text_overflows() {
+        let id = definitions(1).remove(0);
+        let text = id.to_string();
+        // Miss, then hit, on both sides of the bound, in both population orders.
+        assert_eq!(
+            definition_within::<64>(&id),
+            Some(Hash::new(text.as_bytes()))
+        );
+        assert_eq!(
+            definition_within::<64>(&id),
+            Some(Hash::new(text.as_bytes()))
+        );
+        assert!(text.len() > 1 && text.len() <= 64);
+        let fresh = definitions(RECENT + 1);
+        for other in &fresh[1..] {
+            let _ = definition(other);
+        }
+        // `id` was evicted: the bounded miss path refuses and remembers nothing.
+        assert_eq!(definition_within::<1>(&id), None);
+        assert_eq!(definition(&id), Hash::new(text.as_bytes()));
+        // Now a hit: the remembered length still decides the bound.
+        assert_eq!(definition_within::<1>(&id), None);
+        assert_eq!(
+            definition_within::<64>(&id),
+            Some(Hash::new(text.as_bytes()))
+        );
+    }
+
+    #[test]
+    fn retail_activation_path_is_computed_once_per_recent_definition() {
+        let ids = definitions(RECENT + 2);
+        let mut computed = 0;
+        let mut path = |id: &AssetDefinitionId| -> StatePath {
+            retail_activation_path(id, |id| {
+                computed += 1;
+                iroha_data_model::asset::retail_daily_limit::retail_activation_state_path_v1(id)
+            })
+        };
+        let first = path(&ids[0]);
+        assert_eq!(
+            first,
+            iroha_data_model::asset::retail_daily_limit::retail_activation_state_path_v1(&ids[0])
+        );
+        assert_eq!(path(&ids[0]), first);
+        for id in &ids {
+            assert_eq!(
+                path(id),
+                iroha_data_model::asset::retail_daily_limit::retail_activation_state_path_v1(id)
+            );
+        }
+        // ids[0] hit once; every other definition missed once.
+        assert_eq!(computed, ids.len());
+    }
+}

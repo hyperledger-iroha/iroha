@@ -1,33 +1,347 @@
 //! Built-in parameter definitions and validation logic.
+pub use self::model::*;
+use super::{execution_output::ExecutionOutputPolicyV1, fastpq_source::FastpqSourcePolicyV1};
 
+use super::custom::{CustomParameter, CustomParameterId, CustomParameters};
 use core::{
     convert::TryFrom,
-    num::{NonZeroU16, NonZeroU64},
+    num::{NonZeroU16, NonZeroU32, NonZeroU64},
     time::Duration,
 };
-#[cfg(feature = "json")]
+use iroha_data_model_derive::model;
+use iroha_primitives::{json::Json, numeric::Quantity};
+
+use norito::json::{self, JsonDeserialize, JsonSerialize};
+
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use iroha_crypto::Algorithm;
-use iroha_data_model_derive::model;
-use iroha_primitives::json::Json;
-#[cfg(feature = "json")]
-use norito::json::{self, JsonDeserialize, JsonSerialize};
+mod npos_json;
+pub(in crate::parameter) mod parameters_json;
+pub use npos_json::{AdmittedSumeragiNposParameters, SumeragiNposJsonAdmissionError};
+pub use parameters_json::{AdmittedParameters, ParametersCustody, ParametersJsonAdmissionError};
+pub mod resource_coherence;
+/// Largest committed clock-drift allowance in milliseconds (`specs/sumeragi.md` §4.5 CT4).
+pub const MAX_CLOCK_DRIFT_BOUND_MS: u64 = 60_000;
 
-pub use self::model::*;
-#[cfg(feature = "json")]
-use super::custom::json_helpers;
-use super::custom::{CustomParameter, CustomParameterId, CustomParameters};
+/// A proposed clock-drift allowance exceeds the protocol bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("max_clock_drift_ms {actual_ms} exceeds the protocol bound {bound_ms}", bound_ms = MAX_CLOCK_DRIFT_BOUND_MS)]
+pub struct ClockDriftAboveBound {
+    /// Proposed allowance in milliseconds.
+    pub actual_ms: u64,
+}
 
-#[cfg(feature = "json")]
+/// Check the committed clock-drift allowance without consulting a local clock.
+///
+/// # Errors
+/// Returns [`ClockDriftAboveBound`] when the allowance exceeds [`MAX_CLOCK_DRIFT_BOUND_MS`].
+pub const fn validate_max_clock_drift_ms(actual_ms: u64) -> Result<(), ClockDriftAboveBound> {
+    if actual_ms <= MAX_CLOCK_DRIFT_BOUND_MS || cfg!(all(test, sumeragi_model_mutation = "DM36")) {
+        Ok(())
+    } else {
+        Err(ClockDriftAboveBound { actual_ms })
+    }
+}
+
+/// An incoherent committed application clock policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DueWorkClockPolicyError {
+    /// The independent protocol drift bound remains mandatory.
+    #[error(transparent)]
+    Drift(#[from] ClockDriftAboveBound),
+    /// Zero cadence or checked lower-bound arithmetic cannot define a clock policy.
+    #[error("due-work clock policy has zero cadence or overflowing lower bound")]
+    LowerBoundOverflow,
+    /// Lag must permit the declared honest-clock and proposal-cadence margin.
+    #[error("due_work_max_lag_ms {actual_ms} is below the committed minimum {minimum_ms}")]
+    BelowMinimum {
+        /// Proposed maximum lag.
+        actual_ms: u64,
+        /// Exact checked `2 * drift + 4 * cadence` minimum.
+        minimum_ms: u64,
+    },
+}
+
+/// Validate committed CT4/CT5 bounds without consulting hardware or a local clock.
+/// # Errors
+/// Excess drift, zero cadence, arithmetic overflow, or lag below the exact combined minimum.
+pub fn validate_due_work_clock_policy(
+    lag_ms: u64,
+    drift_ms: u64,
+    cadence_ms: u64,
+) -> Result<(), DueWorkClockPolicyError> {
+    validate_max_clock_drift_ms(drift_ms)?;
+    if cfg!(all(test, sumeragi_model_mutation = "DM37")) {
+        return Ok(());
+    }
+    let minimum_ms = drift_ms
+        .checked_mul(2)
+        .and_then(|drift| {
+            cadence_ms
+                .checked_mul(4)
+                .and_then(|cadence| drift.checked_add(cadence))
+        })
+        .filter(|_| cadence_ms != 0)
+        .ok_or(DueWorkClockPolicyError::LowerBoundOverflow)?;
+    if lag_ms < minimum_ms {
+        return Err(DueWorkClockPolicyError::BelowMinimum {
+            actual_ms: lag_ms,
+            minimum_ms,
+        });
+    }
+    Ok(())
+}
+
+/// Maximum governed IVM heap size in bytes for ABI V1.
+///
+/// The ABI V1 address map reserves the half-open range `0x0010_0000..0x0020_0000` for the heap.
+pub const IVM_HEAP_MAX_BYTES: u64 = 0x0010_0000;
+/// Block-payload bytes the global proposer keeps free for a block's non-transaction fields.
+///
+/// This is the single owner of the reserve (`specs/zk_resource_contract.json`,
+/// `block.payload_transaction_reserve_bytes`). The proposer selects framed transactions
+/// within `max_block_bytes` less this reserve and queue admission refuses a transaction no
+/// proposer can select, so both stages make the same decision from committed parameters.
+pub const BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES: u32 = 64 * 1024;
+/// Lane-payload bytes a lane proposer keeps free for the framing of its batch.
+pub const LANE_BATCH_FRAMING_RESERVE_BYTES: u32 = 64;
+/// A signed transaction larger than every payload the committed parameters allow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "signed transaction is {encoded_bytes} bytes; the committed transaction and block payload limits include at most {max_bytes} bytes"
+)]
+pub struct TransactionNeverIncludable {
+    /// Framed canonical length of the signed transaction.
+    pub encoded_bytes: u64,
+    /// Largest framed transaction a proposer of the committed chain can include.
+    pub max_bytes: u64,
+}
+/// The proposers that can carry one signed transaction, decided by its committed route.
+///
+/// The route is part of the bound: a lane's payload limit helps only a transaction routed to
+/// that lane. A caller that does not know the route uses [`Self::Global`]: a transaction
+/// within the global budget is includable on every route, because the bound of a native lane
+/// is never below the global one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransactionInclusionRoute {
+    /// Routed to lane zero, or no native lane carries it: only the global proposer selects it.
+    Global,
+    /// Routed to a native lane. Its proposer selects the transaction within the lane's
+    /// budget. The global proposer rescues a transaction of a stalled lane only within the
+    /// global budget. Complete committed policy makes the transaction cap fit that full
+    /// budget. Raw authoring inputs may describe a larger transaction which only the
+    /// lane's proposer could carry; that does not make the policy admissible.
+    NativeLane {
+        /// `max_block_bytes` pinned by the committed record of the routed lane.
+        max_block_bytes: NonZeroU32,
+    },
+}
+/// Largest framed signed transaction that is both admitted and includable in a block.
+///
+/// `max_tx_bytes` is the committed per-transaction cap, `max_block_bytes` the committed
+/// global payload limit and `route` the proposers the transaction's committed route reaches.
+/// A transaction is includable when one of those proposers can select it; the result is the
+/// smaller of the cap and the largest selection budget on the route. It is zero when no
+/// payload on the route leaves room for a transaction.
+/// Complete committed candidates enforce `max_tx_bytes + reserve <= max_block_bytes`
+/// through [`resource_coherence::validate_successor_resource_limits`] at both applicable
+/// successor heights. This selector also handles raw authoring inputs before validation.
+#[must_use]
+pub const fn max_includable_transaction_bytes(
+    max_tx_bytes: NonZeroU64,
+    max_block_bytes: NonZeroU32,
+    route: TransactionInclusionRoute,
+) -> u64 {
+    let global = max_block_bytes
+        .get()
+        .saturating_sub(BLOCK_PAYLOAD_NON_TRANSACTION_RESERVE_BYTES);
+    let lane = match route {
+        TransactionInclusionRoute::NativeLane { max_block_bytes } => max_block_bytes
+            .get()
+            .saturating_sub(LANE_BATCH_FRAMING_RESERVE_BYTES),
+        TransactionInclusionRoute::Global => 0,
+    };
+    let payload = if global > lane { global } else { lane } as u64;
+    if payload < max_tx_bytes.get() {
+        payload
+    } else {
+        max_tx_bytes.get()
+    }
+}
+/// Raw 32-byte consensus fingerprint with one canonical JSON representation.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::parameter::system::ConsensusFingerprint")]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    norito::codec::Encode,
+    norito::codec::Decode,
+    iroha_schema::IntoSchema,
+)]
+pub struct ConsensusFingerprint(pub [u8; 32]);
+impl ConsensusFingerprint {
+    /// Construct from the canonical raw digest bytes.
+    #[must_use]
+    pub const fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+    /// Return the raw digest bytes.
+    #[must_use]
+    pub const fn into_bytes(self) -> [u8; 32] {
+        self.0
+    }
+}
+impl core::fmt::Display for ConsensusFingerprint {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(formatter, "0x{}", hex::encode(self.0))
+    }
+}
+impl JsonSerialize for ConsensusFingerprint {
+    fn json_serialize(&self, out: &mut String) {
+        json::write_json_string(&format!("0x{}", hex::encode(self.0)), out);
+    }
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        json::write_json_string_to(&format!("0x{}", hex::encode(self.0)), out)
+    }
+}
+
+impl JsonDeserialize for ConsensusFingerprint {
+    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
+        consensus_handshake_json::fingerprint(parser, &json::scratch::OrdinaryScratch)
+    }
+}
+/// Where the committee of a Sumeragi instance comes from (§10 of `specs/sumeragi.md`).
+///
+/// Every committee member has one vote in both modes; the mode only selects the application
+/// policy that schedules committees: the genesis roster and permissioned changes, or `NPoS`
+/// elections.
+// TODO(WP9): merge with `SumeragiConsensusMode`; both exist only because the signed genesis
+// handshake metadata carries this JSON-tagged form while genesis builders use the other.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    norito::codec::Decode,
+    norito::codec::Encode,
+    iroha_schema::IntoSchema,
+    norito::derive::JsonSerialize,
+    norito::derive::JsonDeserialize,
+)]
+#[norito(
+    tag = "mode",
+    content = "details",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::parameter::system::ConsensusMode")]
+pub enum ConsensusMode {
+    /// Every validator has voting power one.
+    Permissioned,
+    /// Stake selects the finalized epoch committee; every member has one vote.
+    Npos,
+}
+impl ConsensusMode {
+    /// Return whether this is permissioned consensus.
+    #[must_use]
+    pub const fn is_permissioned(self) -> bool {
+        matches!(self, Self::Permissioned)
+    }
+}
+impl From<SumeragiConsensusMode> for ConsensusMode {
+    fn from(mode: SumeragiConsensusMode) -> Self {
+        match mode {
+            SumeragiConsensusMode::Permissioned => Self::Permissioned,
+            SumeragiConsensusMode::Npos => Self::Npos,
+        }
+    }
+}
+impl From<ConsensusMode> for SumeragiConsensusMode {
+    fn from(mode: ConsensusMode) -> Self {
+        match mode {
+            ConsensusMode::Permissioned => Self::Permissioned,
+            ConsensusMode::Npos => Self::Npos,
+        }
+    }
+}
+mod consensus_handshake_json;
+pub use consensus_handshake_json::{
+    AdmittedConsensusHandshakeMetadata, HandshakeJsonAdmissionError,
+};
+
+/// Canonical signed Sumeragi handshake metadata stored in genesis.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::parameter::system::ConsensusHandshakeMetadata")]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    norito::derive::JsonSerialize,
+    norito::codec::Encode,
+    norito::codec::Decode,
+    iroha_schema::IntoSchema,
+)]
+#[norito(deny_unknown_fields)]
+pub struct ConsensusHandshakeMetadata {
+    /// Signed first-release consensus mode.
+    pub mode: SumeragiConsensusMode,
+    /// Signed immutable block cadence in milliseconds.
+    pub block_cadence_ms: NonZeroU64,
+    /// First-release consensus wire version.
+    pub wire_protocol_version: u32,
+    /// Canonical consensus fingerprint.
+    pub consensus_fingerprint: ConsensusFingerprint,
+    /// Signed inputs for the first Sumeragi height context.
+    pub sumeragi_context: crate::block::consensus::SumeragiGenesisContextParameters,
+}
+/// Intrinsic signed-handshake failure with no allocated diagnostic payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ConsensusHandshakeValidationError {
+    /// The first release accepts exactly one consensus wire version.
+    #[error("wire_protocol_version must equal the first-release protocol version")]
+    WireVersion,
+    /// Original signed-context validation failure.
+    #[error("{0}")]
+    Context(crate::block::consensus::ValidationError),
+}
+impl ConsensusHandshakeMetadata {
+    /// Validate the first-release signed handshake envelope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the wire version is not the first-release version
+    /// or the signed Sumeragi context is invalid.
+    pub fn validate(&self) -> Result<(), ConsensusHandshakeValidationError> {
+        let expected_version = u32::from(crate::sumeragi::PROTOCOL_VERSION);
+        if self.wire_protocol_version != expected_version {
+            return Err(ConsensusHandshakeValidationError::WireVersion);
+        }
+        self.sumeragi_context
+            .validate()
+            .map_err(ConsensusHandshakeValidationError::Context)?;
+        Ok(())
+    }
+}
+
 mod json_support {
-    use std::string::String;
-
     use super::*;
-
+    use std::string::String;
     pub(super) type Map = BTreeMap<String, json::Value>;
-
     pub(super) fn write_field<T: JsonSerialize>(
         out: &mut String,
         first: &mut bool,
@@ -43,7 +357,21 @@ mod json_support {
         out.push(':');
         value.json_serialize(out);
     }
-
+    pub(super) fn write_field_to<T: JsonSerialize>(
+        out: &mut dyn json::JsonWriteSink,
+        first: &mut bool,
+        key: &str,
+        value: &T,
+    ) -> Result<(), json::BoundedJsonError> {
+        if *first {
+            *first = false;
+        } else {
+            out.push(',')?;
+        }
+        json::write_json_string_to(key, out)?;
+        out.push(':')?;
+        value.json_serialize_to(out)
+    }
     pub(super) fn expect_object(value: json::Value, context: &str) -> Result<Map, json::Error> {
         match value {
             json::Value::Object(map) => Ok(map),
@@ -53,14 +381,6 @@ mod json_support {
             }),
         }
     }
-
-    pub(super) fn ensure_no_extra(map: Map) -> Result<(), json::Error> {
-        if let Some((field, _)) = map.into_iter().next() {
-            return Err(json::Error::UnknownField { field });
-        }
-        Ok(())
-    }
-
     pub(super) fn expect_u64(value: &json::Value, field: &str) -> Result<u64, json::Error> {
         match value {
             json::Value::Number(num) => num.as_u64().ok_or_else(|| json::Error::InvalidField {
@@ -73,7 +393,6 @@ mod json_support {
             }),
         }
     }
-
     pub(super) fn expect_nonzero_u64(
         value: &json::Value,
         field: &str,
@@ -84,7 +403,19 @@ mod json_support {
             message: String::from("expected non-zero integer"),
         })
     }
-
+    pub(super) fn expect_nonzero_u32(
+        value: &json::Value,
+        field: &str,
+    ) -> Result<NonZeroU32, json::Error> {
+        let raw = expect_u64(value, field)?;
+        u32::try_from(raw)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or_else(|| json::Error::InvalidField {
+                field: field.to_owned(),
+                message: String::from("expected non-zero integer that fits u32"),
+            })
+    }
     pub(super) fn expect_bool(value: &json::Value, field: &str) -> Result<bool, json::Error> {
         match value {
             json::Value::Bool(b) => Ok(*b),
@@ -94,7 +425,6 @@ mod json_support {
             }),
         }
     }
-
     pub(super) fn expect_u8(value: &json::Value, field: &str) -> Result<u8, json::Error> {
         let raw = expect_u64(value, field)?;
         u8::try_from(raw).map_err(|_| json::Error::InvalidField {
@@ -102,23 +432,6 @@ mod json_support {
             message: String::from("value out of range for u8"),
         })
     }
-
-    pub(super) fn expect_u16(value: &json::Value, field: &str) -> Result<u16, json::Error> {
-        let raw = expect_u64(value, field)?;
-        u16::try_from(raw).map_err(|_| json::Error::InvalidField {
-            field: field.to_owned(),
-            message: String::from("value out of range for u16"),
-        })
-    }
-
-    pub(super) fn expect_u32(value: &json::Value, field: &str) -> Result<u32, json::Error> {
-        let raw = expect_u64(value, field)?;
-        u32::try_from(raw).map_err(|_| json::Error::InvalidField {
-            field: field.to_owned(),
-            message: String::from("value out of range for u32"),
-        })
-    }
-
     pub(super) fn parse_value_as<T>(value: &json::Value) -> Result<T, json::Error>
     where
         T: JsonDeserialize,
@@ -130,22 +443,16 @@ mod json_support {
     }
 }
 
-#[cfg(feature = "json")]
-fn parse_custom_parameters_value(value: json::Value) -> Result<CustomParameters, json::Error> {
-    let map = json_support::expect_object(value, "Parameters.custom")?;
-    let value = json::Value::Object(map);
-    json_helpers::from_value(value)
-}
 #[model]
 mod model {
+    use super::*;
     use derive_more::Display;
     use getset::{CopyGetters, Getters};
     use iroha_schema::IntoSchema;
     use norito::codec::{Decode, Encode};
-
-    use super::*;
-
     /// Consensus runtime mode
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::parameter::system::model::SumeragiConsensusMode")]
     #[derive(
         Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema,
     )]
@@ -155,8 +462,7 @@ mod model {
         /// Nominated Proof‑of‑Stake mode
         Npos,
     }
-
-    // Bridge Norito codec to core slice decoding for strict-safe consumers.
+    // Bridge Norito codec to the bounded core slice-decoding path.
     impl<'a> norito::core::DecodeFromSlice<'a> for SumeragiConsensusMode {
         fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
             let mut s: &'a [u8] = bytes;
@@ -166,120 +472,95 @@ mod model {
             Ok((value, used))
         }
     }
-
     /// Limits that govern consensus operation
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::parameter::system::model::SumeragiParameters")]
     #[derive(Debug, Display, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-    #[display(
-        "{block_time_ms},{commit_time_ms},{min_finality_ms},{pacing_factor_bps},{max_clock_drift_ms}_SL"
-    )]
+    #[display("{block_cadence_ms},{max_clock_drift_ms}_SL")]
     pub struct SumeragiParameters {
-        /// Maximal amount of time (in milliseconds) a peer will wait before forcing creation of a new block.
+        /// Signed-genesis block cadence in milliseconds (default 1000).
         ///
         /// A block is created if this limit or [`BlockParameters::max_transactions`] limit is reached,
         /// whichever comes first. Regardless of the limits, an empty block is never created.
-        /// This value is authoritative for both permissioned and `NPoS` pacemaker timing.
-        #[norito(default = "defaults::sumeragi::block_time_ms")]
-        pub block_time_ms: u64,
-        /// Time (in milliseconds) a peer will wait for a block to be committed.
+        /// Sumeragi freezes this value at startup for both permissioned and
+        /// `NPoS` operation; post-genesis updates are rejected.
         ///
-        /// If this period expires the block will request a view change
-        #[norito(default = "defaults::sumeragi::commit_time_ms")]
-        pub commit_time_ms: u64,
-        /// Minimum finality floor (in milliseconds) for consensus timing.
+        /// Under Sumeragi this is the target block time `ChainParams.block_time` (§9.3 of
+        /// `specs/sumeragi.md`).
+        // TODO(WP8): once the genesis handshake no longer freezes the cadence, give it a mutable
+        // `SumeragiParameter` variant scheduled at `h + 2` like the other chain parameters.
+        #[norito(default = "defaults::sumeragi::block_cadence_ms")]
+        pub block_cadence_ms: NonZeroU64,
+        /// Committed local clock-drift allowance, bounded by [`MAX_CLOCK_DRIFT_BOUND_MS`].
         ///
-        /// All derived timeouts are clamped to be at least this value.
-        #[norito(default = "defaults::sumeragi::min_finality_ms")]
-        pub min_finality_ms: u64,
-        /// Pacing factor applied to block/commit timing (basis points, `10_000` = 1.0x).
-        #[norito(default = "defaults::sumeragi::pacing_factor_bps")]
-        pub pacing_factor_bps: u32,
-        /// Maximal allowed random deviation from the nominal rate
-        ///
-        /// # Warning
-        ///
-        /// This value should be kept as low as possible to not affect soundness of the consensus
+        /// Unlike the lag-two `ChainParamsRecord` fields, this value belongs to the
+        /// application State. A clock guard for height `h` reads the committed parent
+        /// State: a change executed at `h` first governs height `h + 1`.
         #[norito(default = "defaults::sumeragi::max_clock_drift_ms")]
         pub max_clock_drift_ms: u64,
-        /// Number of collectors designated per height (contiguous from proxy tail, no wraparound).
-        #[norito(default = "defaults::sumeragi::collectors_k")]
-        pub collectors_k: u16,
-        /// Redundant send fanout (how many distinct collectors a validator may target on timeouts).
-        #[norito(default = "defaults::sumeragi::redundant_send_r")]
-        pub collectors_redundant_send_r: u8,
-        /// Enable data availability for Sumeragi.
-        ///
-        /// When enabled, block payload distribution uses Reliable Broadcast (RBC) and consensus
-        /// gates finalization on availability evidence. When disabled, RBC payload dissemination
-        /// is off and nodes rely on direct payloads.
-        #[norito(default = "defaults::sumeragi::da_enabled")]
-        pub da_enabled: bool,
-        /// If set, indicates the next consensus mode to switch to at `mode_activation_height`.
-        #[norito(default)]
-        pub next_mode: Option<SumeragiConsensusMode>,
-        /// If set, height at which to activate `next_mode`.
-        #[norito(default)]
-        pub mode_activation_height: Option<u64>,
+        /// Committed first-Prepare freshness allowance for due work, in milliseconds.
+        /// The default is 60,000; it must be at least twice the committed clock drift
+        /// plus four signed-genesis block cadences. Parent State governs height `h`,
+        /// so a change at `h` first applies at `h + 1`. This is a local vote-admission
+        /// rule; certified execution, monetary validity and replay never consult a clock.
+        pub due_work_max_lag_ms: NonZeroU64,
         /// Minimum lead time (blocks) between publishing a new consensus key and activation.
         #[norito(default = "defaults::sumeragi::key_activation_lead_blocks")]
         pub key_activation_lead_blocks: u64,
         /// Overlap/grace window (blocks) permitting dual-signing during rotation.
+        // TODO(WP9): delete. Sumeragi rotates a key at a single height and a committee never holds
+        // two keys of one validator (§10.3 of `specs/sumeragi.md`); block validation still reads
+        // this window for consensus-key liveness.
         #[norito(default = "defaults::sumeragi::key_overlap_grace_blocks")]
         pub key_overlap_grace_blocks: u64,
         /// Expiry grace window (blocks) after declared expiry.
         #[norito(default = "defaults::sumeragi::key_expiry_grace_blocks")]
         pub key_expiry_grace_blocks: u64,
-        /// Require HSM binding for consensus/committee keys.
-        #[norito(default = "defaults::sumeragi::key_require_hsm")]
-        pub key_require_hsm: bool,
         /// Allowed algorithms for consensus/committee keys.
         #[norito(default = "defaults::sumeragi::key_allowed_algorithms")]
         pub key_allowed_algorithms: Vec<iroha_crypto::Algorithm>,
-        /// Allowed HSM providers for consensus/committee keys.
-        #[norito(default = "defaults::sumeragi::key_allowed_hsm_providers")]
-        pub key_allowed_hsm_providers: Vec<String>,
+        /// Payload rebuild retry interval in milliseconds, `ChainParams.payload_retry_interval`
+        /// (default 5000). Must not be below [`Self::block_cadence_ms`] (§9.4).
+        #[norito(default = "defaults::sumeragi::payload_retry_interval_ms")]
+        pub payload_retry_interval_ms: NonZeroU64,
+        /// Execution budget `E_max` in milliseconds, `ChainParams.e_max` (default 4000).
+        #[norito(default = "defaults::sumeragi::exec_budget_ms")]
+        pub exec_budget_ms: NonZeroU64,
+        /// Apply budget `A_max` in milliseconds, `ChainParams.a_max` (default 1000).
+        #[norito(default = "defaults::sumeragi::apply_budget_ms")]
+        pub apply_budget_ms: NonZeroU64,
+        /// Largest payload a block may carry in bytes, `ChainParams.max_block_bytes`
+        /// (default 16 MiB). Must leave room for both frame allowances (§9.4, O10).
+        #[norito(default = "defaults::sumeragi::max_block_bytes")]
+        pub max_block_bytes: NonZeroU32,
+        /// Epoch length in heights, `ChainParams.epoch_length` (default 3600, §11.7).
+        #[norito(default = "defaults::sumeragi::epoch_length_blocks")]
+        pub epoch_length_blocks: NonZeroU64,
+        /// Demotion window `W` in heights (default 128; should be at least `4n`), a genesis
+        /// constant of the instance passed in `Init.demotion_window` (§2.1, §10.1). It is not a
+        /// chain parameter: it may only be set in the genesis block.
+        #[norito(default = "defaults::sumeragi::demotion_window")]
+        pub demotion_window: NonZeroU64,
     }
-
     /// NPoS-specific consensus parameters persisted as a custom parameter payload.
-    #[derive(
-        Debug,
-        Clone,
-        Copy,
-        PartialEq,
-        Eq,
-        norito::derive::JsonSerialize,
-        norito::derive::JsonDeserialize,
-        Encode,
-        Decode,
-        IntoSchema,
-    )]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::parameter::system::model::SumeragiNposParameters")]
+    #[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
+    #[norito(deny_unknown_fields)]
     pub struct SumeragiNposParameters {
-        /// Deterministic epoch seed used for PRF-based leader and collector selection.
+        /// Canonical XOR asset authenticated by genesis for this network.
         ///
-        /// When absent in older payloads this defaults to all-zero bytes; nodes SHOULD ensure
-        /// production manifests set a chain-specific, random seed to avoid correlated schedules.
-        #[norito(default)]
+        /// This identity is immutable after installation; aliases and node-local
+        /// selectors cannot introduce another staking currency.
+        pub xor_asset_definition_id: crate::asset::AssetDefinitionId,
+        /// Deterministic epoch seed used for PRF-based leader and validator selection.
         pub epoch_seed: [u8; 32],
-        /// Number of aggregators (K) per round.
-        pub k_aggregators: u16,
-        /// Redundant send fanout (distinct aggregators contacted over time).
-        pub redundant_send_r: u8,
-        /// VRF commit window length in blocks.
-        pub vrf_commit_window_blocks: u64,
-        /// VRF reveal window length in blocks.
-        pub vrf_reveal_window_blocks: u64,
-        /// Maximum validators to elect for the next epoch (0 = unlimited).
+        /// Exact bounded `3f + 1` ceiling for the next epoch committee.
         pub max_validators: u32,
         /// Minimum self-bond required for validator eligibility.
-        pub min_self_bond: u64,
+        pub min_self_bond: Quantity,
         /// Minimum nomination bond required for delegators.
-        pub min_nomination_bond: u64,
-        /// Maximum nominator concentration percentage.
-        pub max_nominator_concentration_pct: u8,
-        /// Seat allocation variance band percentage.
-        pub seat_band_pct: u8,
-        /// Maximum correlation percentage across validator entities.
-        pub max_entity_correlation_pct: u8,
+        pub min_nomination_bond: Quantity,
         /// Finality margin in blocks before activating a newly elected set.
         pub finality_margin_blocks: u64,
         /// Evidence retention horizon in blocks.
@@ -289,13 +570,19 @@ mod model {
         /// Slashing delay in blocks before evidence penalties apply.
         pub slashing_delay_blocks: u64,
         /// Epoch length in blocks.
-        pub epoch_length_blocks: u64,
+        pub epoch_length_blocks: NonZeroU64,
     }
-
     impl SumeragiNposParameters {
         /// Identifier used for the custom parameter storing `NPoS` tunables.
         pub const PARAMETER_ID_STR: &'static str = "sumeragi_npos_parameters";
-
+        /// Exact UUID of the rejected `xor#nexus.universal` fixture.
+        ///
+        /// Validation compares these canonical bytes without constructing temporary
+        /// domain, name or formatted seed allocations inside an admitted decode.
+        pub(crate) const REJECTED_SYNTHETIC_XOR_ASSET_BYTES: [u8; 16] = [
+            0x5e, 0xcd, 0x1e, 0x80, 0xac, 0x7d, 0x4d, 0x18, 0xb2, 0x27, 0x72, 0x09, 0x1a, 0x73,
+            0xfc, 0x13,
+        ];
         /// Construct the [`CustomParameterId`] associated with this payload.
         #[must_use]
         pub fn parameter_id() -> CustomParameterId {
@@ -303,141 +590,160 @@ mod model {
                 .parse()
                 .expect("valid sumeragi_npos custom parameter identifier")
         }
-
         /// Convert the payload into a [`CustomParameter`].
         #[must_use]
         pub fn into_custom_parameter(self) -> CustomParameter {
             CustomParameter::new(Self::parameter_id(), Json::new(self))
         }
-
-        /// Attempt to decode this payload from a [`CustomParameter`].
-        #[must_use]
-        pub fn from_custom_parameter(custom: &CustomParameter) -> Option<Self> {
+        /// Decode this payload when the custom parameter names the `NPoS` policy.
+        ///
+        /// A different identifier is absent. A matching identifier retains the original
+        /// decoder error, including a local resource refusal, instead of becoming absent.
+        ///
+        /// # Errors
+        /// The matching payload cannot be decoded or violates the signed policy bounds.
+        pub fn from_custom_parameter(
+            custom: &CustomParameter,
+        ) -> Result<Option<Self>, norito::json::Error> {
             if custom.id != Self::parameter_id() {
-                return None;
+                return Ok(None);
             }
-            norito::json::from_str::<Self>(custom.payload().get()).ok()
+            let value = norito::json::from_str::<Self>(custom.payload().get())?;
+            value
+                .validate()
+                .map_err(|message| norito::json::Error::InvalidField {
+                    field: Self::PARAMETER_ID_STR.to_owned(),
+                    message: message.to_owned(),
+                })?;
+            Ok(Some(value))
         }
-
-        /// Number of aggregators expected per round.
+        /// Canonical XOR asset authenticated by genesis for this network.
         #[must_use]
-        pub fn k_aggregators(&self) -> u16 {
-            self.k_aggregators
+        pub fn xor_asset_definition_id(&self) -> &crate::asset::AssetDefinitionId {
+            &self.xor_asset_definition_id
         }
-
-        /// Redundant send factor for Sumeragi messages.
-        #[must_use]
-        pub fn redundant_send_r(&self) -> u8 {
-            self.redundant_send_r
-        }
-
-        /// VRF commit window measured in blocks.
-        #[must_use]
-        pub fn vrf_commit_window_blocks(&self) -> u64 {
-            self.vrf_commit_window_blocks
-        }
-
-        /// VRF reveal window measured in blocks.
-        #[must_use]
-        pub fn vrf_reveal_window_blocks(&self) -> u64 {
-            self.vrf_reveal_window_blocks
-        }
-
-        /// Maximum validators to elect for the next epoch (0 = unlimited).
+        /// Exact bounded `3f + 1` ceiling for the next epoch committee.
         #[must_use]
         pub fn max_validators(&self) -> u32 {
             self.max_validators
         }
-
         /// Minimum self-bonded stake required for validators.
         #[must_use]
-        pub fn min_self_bond(&self) -> u64 {
-            self.min_self_bond
+        pub fn min_self_bond(&self) -> &Quantity {
+            &self.min_self_bond
         }
-
         /// Minimum nomination bond required for delegators.
         #[must_use]
-        pub fn min_nomination_bond(&self) -> u64 {
-            self.min_nomination_bond
+        pub fn min_nomination_bond(&self) -> &Quantity {
+            &self.min_nomination_bond
         }
-
-        /// Maximum percentage of stake concentrated under a single nominator.
-        #[must_use]
-        pub fn max_nominator_concentration_pct(&self) -> u8 {
-            self.max_nominator_concentration_pct
-        }
-
-        /// Seat band percentage used when selecting validators.
-        #[must_use]
-        pub fn seat_band_pct(&self) -> u8 {
-            self.seat_band_pct
-        }
-
-        /// Maximum correlation percentage allowed across validator entities.
-        #[must_use]
-        pub fn max_entity_correlation_pct(&self) -> u8 {
-            self.max_entity_correlation_pct
-        }
-
         /// Finality margin in blocks before activating a newly elected set.
         #[must_use]
         pub fn finality_margin_blocks(&self) -> u64 {
             self.finality_margin_blocks
         }
-
         /// Number of blocks for which slashing evidence remains valid.
         #[must_use]
         pub fn evidence_horizon_blocks(&self) -> u64 {
             self.evidence_horizon_blocks
         }
-
         /// Number of blocks to wait before activating newly elected validators.
         #[must_use]
         pub fn activation_lag_blocks(&self) -> u64 {
             self.activation_lag_blocks
         }
-
         /// Slashing delay (blocks) before evidence penalties apply.
         #[must_use]
         pub fn slashing_delay_blocks(&self) -> u64 {
             self.slashing_delay_blocks
         }
-
         /// Epoch length measured in blocks.
         #[must_use]
-        pub fn epoch_length_blocks(&self) -> u64 {
+        pub fn epoch_length_blocks(&self) -> NonZeroU64 {
             self.epoch_length_blocks
         }
-
         /// Epoch seed used for randomness-dependent protocols.
         #[must_use]
         pub fn epoch_seed(&self) -> [u8; 32] {
             self.epoch_seed
         }
-
         /// Override the epoch seed and return the updated payload.
         #[must_use]
         pub fn with_epoch_seed(mut self, value: [u8; 32]) -> Self {
             self.epoch_seed = value;
             self
         }
+        /// Validate all signed `NPoS` election and reconfiguration invariants.
+        ///
+        /// # Errors
+        /// Returns a stable diagnostic when a seed, bond,
+        /// or reconfiguration bound is invalid.
+        pub fn validate(&self) -> Result<(), &'static str> {
+            // DM17 restores only fixed synthetic-identity reconstruction.
+            #[cfg(not(all(test, sumeragi_model_mutation = "DM17")))]
+            let synthetic_bytes = Self::REJECTED_SYNTHETIC_XOR_ASSET_BYTES;
+            #[cfg(all(test, sumeragi_model_mutation = "DM17"))]
+            let synthetic_bytes = crate::asset::AssetDefinitionId::derive_from_components(
+                iroha_model_base::domain::DomainId::parse_fully_qualified("nexus.universal")
+                    .expect("fixed synthetic domain"),
+                "xor".parse().expect("fixed synthetic asset name"),
+            )
+            .aid_bytes();
+            if self.xor_asset_definition_id.aid_bytes() == synthetic_bytes {
+                return Err(
+                    "NPoS must use the network's canonical XOR asset, not synthetic nexus.universal/xor",
+                );
+            }
+            if self.epoch_seed == [0; 32] {
+                return Err("epoch_seed must not be all zero");
+            }
+            if usize::try_from(self.max_validators)
+                .ok()
+                .is_none_or(|count| !iroha_model_base::topology::is_valid_committee_size(count))
+            {
+                return Err("max_validators must be a bounded 3f + 1 committee size (4..=31)");
+            }
+            if self.min_self_bond.is_zero() || self.min_nomination_bond.is_zero() {
+                return Err("NPoS minimum bond values must be greater than zero");
+            }
+            if self.finality_margin_blocks == 0
+                || self.evidence_horizon_blocks == 0
+                || self.activation_lag_blocks == 0
+                || self.slashing_delay_blocks == 0
+            {
+                return Err("NPoS finality and reconfiguration bounds must be greater than zero");
+            }
+            let accountability_window = self
+                .evidence_horizon_blocks
+                .checked_add(self.slashing_delay_blocks)
+                .ok_or("NPoS evidence-and-slashing window overflows u64")?;
+            let retained_roster_window = self
+                .epoch_length_blocks
+                .get()
+                .checked_mul(3)
+                .ok_or("NPoS three-epoch evidence capacity window overflows u64")?;
+            if accountability_window > retained_roster_window {
+                return Err(
+                    "evidence_horizon_blocks + slashing_delay_blocks must not exceed three epoch lengths",
+                );
+            }
+            Ok(())
+        }
     }
-
     impl Default for SumeragiNposParameters {
         fn default() -> Self {
             use defaults::sumeragi::npos::*;
             Self {
-                epoch_seed: [0u8; 32],
-                k_aggregators: k_aggregators(),
-                redundant_send_r: redundant_send_r(),
-                vrf_commit_window_blocks: vrf_commit_window_blocks(),
-                vrf_reveal_window_blocks: vrf_reveal_window_blocks(),
+                xor_asset_definition_id: crate::asset::AssetDefinitionId::parse_address_literal(
+                    "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
+                )
+                .expect(
+                    "canonical Taira XOR identity; public Nexus genesis supplies its own identity",
+                ),
+                epoch_seed: [0xA5; 32],
                 max_validators: max_validators(),
                 min_self_bond: min_self_bond(),
                 min_nomination_bond: min_nomination_bond(),
-                max_nominator_concentration_pct: max_nominator_concentration_pct(),
-                seat_band_pct: seat_band_pct(),
-                max_entity_correlation_pct: max_entity_correlation_pct(),
                 finality_margin_blocks: finality_margin_blocks(),
                 evidence_horizon_blocks: evidence_horizon_blocks(),
                 activation_lag_blocks: activation_lag_blocks(),
@@ -446,74 +752,49 @@ mod model {
             }
         }
     }
-
     impl From<SumeragiNposParameters> for CustomParameter {
         fn from(value: SumeragiNposParameters) -> Self {
             value.into_custom_parameter()
         }
     }
-
     /// Single Sumeragi parameter
     ///
     /// Check [`SumeragiParameters`] for more details
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::parameter::system::model::SumeragiParameter")]
     #[derive(
         Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema,
     )]
-    pub enum SumeragiParameter {
-        BlockTimeMs(u64),
-        CommitTimeMs(u64),
-        MinFinalityMs(u64),
-        /// Pacing factor (basis points, `10_000` = 1.0x).
-        PacingFactorBps(u32),
-        MaxClockDriftMs(u64),
-        /// Number of collectors per height (K). Must be >= 1.
-        CollectorsK(u16),
-        /// Redundant send fanout (r). Must be >= 1.
-        RedundantSendR(u8),
-        /// Enable/disable data availability (RBC payload dissemination and availability gating).
-        DaEnabled(bool),
-        /// Set the next consensus mode for future activation.
-        NextMode(SumeragiConsensusMode),
-        /// Set the height to activate `next_mode`.
-        ModeActivationHeight(u64),
-    }
-
-    /// Limits that a block must obey to be accepted.
-    #[derive(
-        Debug,
-        Display,
-        Clone,
-        Copy,
-        PartialEq,
-        Eq,
-        PartialOrd,
-        Ord,
-        CopyGetters,
-        Decode,
-        Encode,
-        IntoSchema,
-    )]
-    #[display("{max_transactions}_BL")]
-    #[getset(get_copy = "pub")]
-    pub struct BlockParameters {
-        /// Maximal number of transactions in a block.
-        ///
-        /// A block is created if this limit is reached or [`SumeragiParameters::block_time_ms`] has expired,
-        /// whichever comes first. Regardless of the limits, an empty block is never created.
-        pub max_transactions: NonZeroU64,
-    }
-
-    /// Single block parameter
     ///
-    /// Check [`BlockParameters`] for more details
-    #[derive(
-        Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema,
-    )]
-    pub enum BlockParameter {
-        MaxTransactions(NonZeroU64),
+    /// The Sumeragi chain parameters (`PayloadRetryIntervalMs` .. `EpochLengthBlocks`) are
+    /// committed in the state after height `h` and take effect at `h + 2` (§10.1 of
+    /// `specs/sumeragi.md`). `DemotionWindow` is a genesis constant: it is accepted only in the
+    /// genesis block ([`Self::is_genesis_only`]).
+    // `iroha_core::sumeragi::schedule` validates a change of the chain parameters with
+    // `iroha_sumeragi::pacemaker::validate_chain`, schedules it through the lag-2 consensus
+    // schedule and rejects `DemotionWindow` above the genesis height.
+    pub enum SumeragiParameter {
+        /// Maximum admitted clock drift. Block cadence is frozen in genesis and
+        /// therefore deliberately has no mutable parameter variant.
+        MaxClockDriftMs(u64),
+        /// [`SumeragiParameters::due_work_max_lag_ms`], effective from the next height.
+        DueWorkMaxLagMs(NonZeroU64),
+        /// [`SumeragiParameters::payload_retry_interval_ms`].
+        PayloadRetryIntervalMs(NonZeroU64),
+        /// [`SumeragiParameters::exec_budget_ms`].
+        ExecBudgetMs(NonZeroU64),
+        /// [`SumeragiParameters::apply_budget_ms`].
+        ApplyBudgetMs(NonZeroU64),
+        /// [`SumeragiParameters::max_block_bytes`].
+        MaxBlockBytes(NonZeroU32),
+        /// [`SumeragiParameters::epoch_length_blocks`].
+        EpochLengthBlocks(NonZeroU64),
+        /// [`SumeragiParameters::demotion_window`]; genesis block only.
+        DemotionWindow(NonZeroU64),
     }
-
-    /// Limits that a transaction must obey to be accepted.
+    /// Limits that a block must obey to be accepted.
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::parameter::system::model::BlockParameters")]
     #[derive(
         Debug,
         Display,
@@ -529,7 +810,63 @@ mod model {
         IntoSchema,
     )]
     #[display(
-        "{max_signatures},{max_instructions},{ivm_bytecode_size},{max_tx_bytes},{max_decompressed_bytes},{max_metadata_depth}_TL"
+        "{max_transactions},{max_time_trigger_invocations},{execution_output},{fastpq_source}_BL"
+    )]
+    #[getset(get_copy = "pub")]
+    pub struct BlockParameters {
+        /// Maximal number of transactions in a block.
+        ///
+        /// A block is created if this limit is reached or [`SumeragiParameters::block_cadence_ms`] has expired,
+        /// whichever comes first. Regardless of the limits, an empty block is never created.
+        pub max_transactions: NonZeroU64,
+        /// Independent active Time invocation count, captured before Network execution.
+        /// Must remain within the genesis execution-output capacity envelope.
+        pub max_time_trigger_invocations: NonZeroU32,
+        /// Agreed immutable capacity envelope for output rows and trigger registries.
+        pub execution_output: ExecutionOutputPolicyV1,
+        /// Agreed immutable FASTPQ execution-source profile, installed at genesis.
+        pub fastpq_source: FastpqSourcePolicyV1,
+    }
+    /// Single block parameter
+    ///
+    /// Check [`BlockParameters`] for more details
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::parameter::system::model::BlockParameter")]
+    #[derive(
+        Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema,
+    )]
+    #[expect(
+        variant_size_differences,
+        reason = "The Copy block parameter retains the complete immutable FASTPQ profile inline; boxing changes its API and allocation behavior."
+    )]
+    pub enum BlockParameter {
+        MaxTransactions(NonZeroU64),
+        /// Change the active Time count inside the committed capacity envelope.
+        MaxTimeTriggerInvocations(NonZeroU32),
+        /// Install the whole output capacity envelope at genesis.
+        ExecutionOutput(ExecutionOutputPolicyV1),
+        /// Install the whole FASTPQ execution-source profile at genesis.
+        FastpqSource(FastpqSourcePolicyV1),
+    }
+    /// Limits that a transaction must obey to be accepted.
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::parameter::system::model::TransactionParameters")]
+    #[derive(
+        Debug,
+        Display,
+        Clone,
+        Copy,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        CopyGetters,
+        Decode,
+        Encode,
+        IntoSchema,
+    )]
+    #[display(
+        "{max_signatures},{max_instructions},{ivm_bytecode_size},{max_tx_bytes},{max_decompressed_bytes},{max_metadata_depth},{max_time_to_live_ms}_TL"
     )]
     #[getset(get_copy = "pub")]
     pub struct TransactionParameters {
@@ -545,6 +882,8 @@ mod model {
         pub max_decompressed_bytes: NonZeroU64,
         /// Maximum allowed JSON nesting depth across transaction metadata values.
         pub max_metadata_depth: NonZeroU16,
+        /// Maximum signature-bound wall-clock lifetime accepted for a transaction, in milliseconds.
+        pub max_time_to_live_ms: NonZeroU64,
         /// Enforce height-based TTL metadata (`expires_at_height`) at admission.
         #[norito(default)]
         pub require_height_ttl: bool,
@@ -552,10 +891,11 @@ mod model {
         #[norito(default)]
         pub require_sequence: bool,
     }
-
     /// Single transaction parameter
     ///
     /// Check [`TransactionParameters`] for more details
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::parameter::system::model::TransactionParameter")]
     #[derive(
         Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema,
     )]
@@ -566,11 +906,13 @@ mod model {
         MaxTxBytes(NonZeroU64),
         MaxDecompressedBytes(NonZeroU64),
         MaxMetadataDepth(NonZeroU16),
+        MaxTimeToLiveMs(NonZeroU64),
         RequireHeightTtl(bool),
         RequireSequence(bool),
     }
-
     /// Limits that a smart contract must obey at runtime to considered valid.
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::parameter::system::model::SmartContractParameters")]
     #[derive(
         Debug,
         Display,
@@ -585,20 +927,25 @@ mod model {
         Encode,
         IntoSchema,
     )]
-    #[display("{fuel},{memory}_SCL")]
+    #[display("{fuel},{memory},{max_output_items},{max_output_bytes}_SCL")]
     #[getset(get_copy = "pub")]
     pub struct SmartContractParameters {
         /// Maximum amount of fuel that a smart contract can consume
         pub fuel: NonZeroU64,
-        /// Maximum amount of memory that a smart contract can use
+        /// Maximum IVM heap size in bytes
         pub memory: NonZeroU64,
-        /// Maximum length of chained data trigger executions
+        /// Maximum depth of synchronous and chained trigger executions
         pub execution_depth: u8,
+        /// Maximum number of effect artifacts retained by one IVM execution
+        pub max_output_items: NonZeroU64,
+        /// Maximum aggregate encoded size of effect artifacts retained by one IVM execution
+        pub max_output_bytes: NonZeroU64,
     }
-
     /// Single smart contract parameter
     ///
     /// Check [`SmartContractParameters`] for more details
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::parameter::system::model::SmartContractParameter")]
     #[derive(
         Debug, Display, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema,
     )]
@@ -606,9 +953,12 @@ mod model {
         Fuel(NonZeroU64),
         Memory(NonZeroU64),
         ExecutionDepth(u8),
+        MaxOutputItems(NonZeroU64),
+        MaxOutputBytes(NonZeroU64),
     }
-
     /// Set of all current blockchain parameter values
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::parameter::system::model::Parameters")]
     #[derive(
         Debug,
         Clone,
@@ -647,15 +997,15 @@ mod model {
         /// Collection of blockchain specific parameters
         #[getset(get = "pub")]
         #[norito(default)]
-        #[norito(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        #[norito(skip_serializing_if = "CustomParameters::is_empty")]
         pub custom: CustomParameters,
     }
-
     /// Single blockchain parameter.
     ///
     /// Check [`Parameters`] for more details
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::parameter::system::model::Parameter")]
     #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Decode, Encode, IntoSchema)]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type(opaque))]
     pub enum Parameter {
         Sumeragi(SumeragiParameter),
         Block(BlockParameter),
@@ -665,7 +1015,6 @@ mod model {
         Custom(CustomParameter),
     }
 }
-
 impl core::fmt::Display for Parameter {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
@@ -678,7 +1027,110 @@ impl core::fmt::Display for Parameter {
     }
 }
 
-#[cfg(feature = "json")]
+#[derive(norito::derive::JsonSerialize)]
+struct SumeragiNposParametersJson {
+    xor_asset_definition_id: crate::asset::AssetDefinitionId,
+    epoch_seed: [u8; 32],
+    max_validators: u32,
+    min_self_bond: Quantity,
+    min_nomination_bond: Quantity,
+    finality_margin_blocks: u64,
+    evidence_horizon_blocks: u64,
+    activation_lag_blocks: u64,
+    slashing_delay_blocks: u64,
+    epoch_length_blocks: NonZeroU64,
+}
+
+impl From<SumeragiNposParameters> for SumeragiNposParametersJson {
+    fn from(value: SumeragiNposParameters) -> Self {
+        Self {
+            xor_asset_definition_id: value.xor_asset_definition_id,
+            epoch_seed: value.epoch_seed,
+            max_validators: value.max_validators,
+            min_self_bond: value.min_self_bond,
+            min_nomination_bond: value.min_nomination_bond,
+            finality_margin_blocks: value.finality_margin_blocks,
+            evidence_horizon_blocks: value.evidence_horizon_blocks,
+            activation_lag_blocks: value.activation_lag_blocks,
+            slashing_delay_blocks: value.slashing_delay_blocks,
+            epoch_length_blocks: value.epoch_length_blocks,
+        }
+    }
+}
+
+impl JsonSerialize for SumeragiNposParameters {
+    fn json_serialize(&self, out: &mut String) {
+        SumeragiNposParametersJson::from(self.clone()).json_serialize(out);
+    }
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.begin_container()?;
+        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
+            out.push('{')?;
+            let mut first = true;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "xor_asset_definition_id",
+                &self.xor_asset_definition_id,
+            )?;
+            json_support::write_field_to(out, &mut first, "epoch_seed", &self.epoch_seed)?;
+            json_support::write_field_to(out, &mut first, "max_validators", &self.max_validators)?;
+            json_support::write_field_to(out, &mut first, "min_self_bond", &self.min_self_bond)?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "min_nomination_bond",
+                &self.min_nomination_bond,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "finality_margin_blocks",
+                &self.finality_margin_blocks,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "evidence_horizon_blocks",
+                &self.evidence_horizon_blocks,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "activation_lag_blocks",
+                &self.activation_lag_blocks,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "slashing_delay_blocks",
+                &self.slashing_delay_blocks,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "epoch_length_blocks",
+                &self.epoch_length_blocks,
+            )?;
+            out.push('}')?;
+            Ok(())
+        })();
+        out.end_container();
+        result
+    }
+}
+
+impl JsonDeserialize for SumeragiNposParameters {
+    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
+        let value = npos_json::decode_ordinary(parser)?;
+        npos_json::validate_outer(&value)?;
+        Ok(value)
+    }
+}
+
 impl JsonSerialize for Parameter {
     fn json_serialize(&self, out: &mut String) {
         out.push('{');
@@ -716,9 +1168,47 @@ impl JsonSerialize for Parameter {
         }
         out.push('}');
     }
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.begin_container()?;
+        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
+            out.push('{')?;
+            match self {
+                Parameter::Sumeragi(value) => {
+                    out.push_str("\"Sumeragi\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                Parameter::Block(value) => {
+                    out.push_str("\"Block\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                Parameter::Transaction(value) => {
+                    out.push_str("\"Transaction\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                Parameter::SmartContract(value) => {
+                    out.push_str("\"SmartContract\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                Parameter::Executor(value) => {
+                    out.push_str("\"Executor\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                Parameter::Custom(value) => {
+                    out.push_str("\"Custom\":")?;
+                    value.json_serialize_to(out)?;
+                }
+            }
+            out.push('}')?;
+            Ok(())
+        })();
+        out.end_container();
+        result
+    }
 }
 
-#[cfg(feature = "json")]
 impl JsonDeserialize for Parameter {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         let value = json::Value::json_deserialize(parser)?;
@@ -757,7 +1247,6 @@ impl JsonDeserialize for Parameter {
     }
 }
 
-#[cfg(feature = "json")]
 impl JsonSerialize for SumeragiConsensusMode {
     fn json_serialize(&self, out: &mut String) {
         let label = match self {
@@ -766,262 +1255,144 @@ impl JsonSerialize for SumeragiConsensusMode {
         };
         json::write_json_string(label, out);
     }
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        let label = match self {
+            SumeragiConsensusMode::Permissioned => "Permissioned",
+            SumeragiConsensusMode::Npos => "Npos",
+        };
+        json::write_json_string_to(label, out)
+    }
 }
 
-#[cfg(feature = "json")]
 impl JsonDeserialize for SumeragiConsensusMode {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = parser.parse_string()?;
-        match value.as_str() {
-            "Permissioned" => Ok(SumeragiConsensusMode::Permissioned),
-            "Npos" => Ok(SumeragiConsensusMode::Npos),
-            other => Err(json::Error::UnknownField {
-                field: other.to_owned(),
-            }),
-        }
+        consensus_handshake_json::mode(parser, &json::scratch::OrdinaryScratch)
     }
 }
-
 // (Codecs are provided by derives and candidate decoders. Tests use wrappers where needed.)
-
 impl SumeragiParameters {
-    /// Raw block time in milliseconds.
+    /// Maximum canonical block size in bytes.
     #[must_use]
-    pub fn block_time_ms(&self) -> u64 {
-        self.block_time_ms
+    pub fn max_block_bytes(&self) -> NonZeroU32 {
+        self.max_block_bytes
     }
-
-    /// Raw commit time in milliseconds.
+    /// Execution time budget in milliseconds.
     #[must_use]
-    pub fn commit_time_ms(&self) -> u64 {
-        self.commit_time_ms
+    pub fn exec_budget_ms(&self) -> NonZeroU64 {
+        self.exec_budget_ms
     }
-
-    /// Raw minimum finality floor in milliseconds.
+    /// Apply time budget in milliseconds.
     #[must_use]
-    pub fn min_finality_ms(&self) -> u64 {
-        self.min_finality_ms
+    pub fn apply_budget_ms(&self) -> NonZeroU64 {
+        self.apply_budget_ms
     }
-
-    /// Raw pacing factor in basis points (`10_000` = 1.0x).
+    /// Signed, immutable block cadence in milliseconds.
     #[must_use]
-    pub fn pacing_factor_bps(&self) -> u32 {
-        self.pacing_factor_bps
+    pub fn block_cadence_ms(&self) -> NonZeroU64 {
+        self.block_cadence_ms
     }
-
     /// Raw clock drift bound in milliseconds.
     #[must_use]
     pub fn max_clock_drift_ms(&self) -> u64 {
         self.max_clock_drift_ms
     }
-
-    /// Number of collectors designated per height.
+    /// Committed maximum first-Prepare lag in milliseconds.
     #[must_use]
-    pub fn collectors_k(&self) -> u16 {
-        self.collectors_k
+    pub fn due_work_max_lag_ms(&self) -> u64 {
+        self.due_work_max_lag_ms.get()
     }
-
-    /// Redundant send fanout per validator.
-    #[must_use]
-    pub fn collectors_redundant_send_r(&self) -> u8 {
-        self.collectors_redundant_send_r
+    /// Validate the complete committed application clock policy.
+    /// # Errors
+    /// Independent drift or combined due-work/cadence bounds are invalid.
+    pub fn validate_clock_policy(&self) -> Result<(), DueWorkClockPolicyError> {
+        validate_due_work_clock_policy(
+            self.due_work_max_lag_ms(),
+            self.max_clock_drift_ms,
+            self.block_cadence_ms.get(),
+        )
     }
-
-    /// Whether data availability (RBC payload dissemination and availability gating) is enabled.
-    #[must_use]
-    pub fn da_enabled(&self) -> bool {
-        self.da_enabled
-    }
-
-    /// Next consensus mode requested via parameter updates, if any.
-    #[must_use]
-    pub fn next_mode(&self) -> Option<SumeragiConsensusMode> {
-        self.next_mode
-    }
-
-    /// Activation height for the requested consensus mode, if present.
-    #[must_use]
-    pub fn mode_activation_height(&self) -> Option<u64> {
-        self.mode_activation_height
-    }
-
-    /// Effective minimum finality floor in milliseconds (clamped to at least 1ms).
-    #[must_use]
-    pub fn effective_min_finality_ms(&self) -> u64 {
-        self.min_finality_ms.max(1)
-    }
-
-    /// Effective pacing factor (basis points, clamped to >= `10_000`).
-    #[must_use]
-    pub fn effective_pacing_factor_bps(&self) -> u32 {
-        self.pacing_factor_bps.max(10_000)
-    }
-
-    /// Maximal allowed random deviation from the nominal rate
-    ///
-    /// # Warning
-    ///
-    /// This value should be kept as low as possible to not affect soundness of the consensus
+    /// Committed clock-drift allowance as a duration.
     pub fn max_clock_drift(&self) -> Duration {
         Duration::from_millis(self.max_clock_drift_ms)
     }
-
-    /// Effective minimum finality floor duration.
-    #[must_use]
-    pub fn min_finality(&self) -> Duration {
-        Duration::from_millis(self.effective_min_finality_ms())
-    }
-
-    /// Maximal amount of time (in milliseconds) a peer will wait before forcing creation of a new block.
+    /// Signed interval between block-production opportunities.
     ///
     /// A block is created if this limit or [`BlockParameters::max_transactions`] limit is reached,
     /// whichever comes first. Regardless of the limits, an empty block is never created.
     /// This value is authoritative for both permissioned and `NPoS` pacemaker timing.
-    pub fn block_time(&self) -> Duration {
-        Duration::from_millis(self.block_time_ms)
-    }
-
-    /// Effective block time duration clamped to `min_finality_ms`.
-    #[must_use]
-    pub fn effective_block_time(&self) -> Duration {
-        Duration::from_millis(self.effective_block_time_ms())
-    }
-
-    /// Time (in milliseconds) a peer will wait for a block to be committed.
-    ///
-    /// If this period expires the block will request a view change
-    pub fn commit_time(&self) -> Duration {
-        Duration::from_millis(self.commit_time_ms)
-    }
-
-    /// Effective commit time duration clamped to `block_time_ms`.
-    #[must_use]
-    pub fn effective_commit_time(&self) -> Duration {
-        Duration::from_millis(self.effective_commit_time_ms())
-    }
-
-    /// Effective block time in milliseconds (clamped to `min_finality_ms`).
-    #[must_use]
-    pub fn effective_block_time_ms(&self) -> u64 {
-        let floor = self.effective_min_finality_ms();
-        let base_ms = self.block_time_ms.max(floor);
-        let scaled = Self::apply_pacing_factor_ms(base_ms, self.effective_pacing_factor_bps());
-        scaled.max(floor)
-    }
-
-    /// Effective commit time in milliseconds (clamped to `block_time_ms`).
-    #[must_use]
-    pub fn effective_commit_time_ms(&self) -> u64 {
-        let base_ms = self.commit_time_ms.max(self.block_time_ms);
-        let scaled = Self::apply_pacing_factor_ms(base_ms, self.effective_pacing_factor_bps());
-        scaled.max(self.effective_block_time_ms())
-    }
-
-    /// Validate timing constraints for this parameter set.
-    ///
-    /// # Errors
-    /// Returns an error string when `min_finality_ms`, `pacing_factor_bps`,
-    /// `block_time_ms`, or `commit_time_ms` violate the required ordering
-    /// and lower-bound invariants.
-    pub fn validate_timing(&self) -> Result<(), &'static str> {
-        if self.min_finality_ms == 0 {
-            return Err("min_finality_ms must be greater than zero");
-        }
-        if self.pacing_factor_bps < 10_000 {
-            return Err("pacing_factor_bps must be greater than or equal to 10_000");
-        }
-        if self.block_time_ms < self.min_finality_ms {
-            return Err("block_time_ms must be greater than or equal to min_finality_ms");
-        }
-        if self.commit_time_ms < self.block_time_ms {
-            return Err("commit_time_ms must be greater than or equal to block_time_ms");
-        }
-        Ok(())
-    }
-
-    fn apply_pacing_factor_ms(base_ms: u64, factor_bps: u32) -> u64 {
-        let scaled = u128::from(base_ms)
-            .saturating_mul(u128::from(factor_bps))
-            .saturating_div(10_000);
-        u64::try_from(scaled).unwrap_or(u64::MAX)
-    }
-
-    /// Maximal amount of time it takes to commit a block
-    #[cfg(feature = "transparent_api")]
-    pub fn pipeline_time(&self, view_change_index: u64, shift: usize) -> Duration {
-        let shifted_view_change_index = view_change_index.saturating_sub(shift as u64);
-        self.block_time().saturating_add(
-            self.commit_time().saturating_mul(
-                shifted_view_change_index
-                    .saturating_add(1)
-                    .try_into()
-                    .unwrap_or(u32::MAX),
-            ),
-        )
+    pub fn block_cadence(&self) -> Duration {
+        Duration::from_millis(self.block_cadence_ms.get())
     }
 }
 
-#[cfg(feature = "json")]
+impl SumeragiParameter {
+    /// Canonical JSON tag of this variant.
+    #[must_use]
+    pub const fn json_tag(&self) -> &'static str {
+        match self {
+            Self::MaxClockDriftMs(_) => "MaxClockDriftMs",
+            Self::DueWorkMaxLagMs(_) => "DueWorkMaxLagMs",
+            Self::PayloadRetryIntervalMs(_) => "PayloadRetryIntervalMs",
+            Self::ExecBudgetMs(_) => "ExecBudgetMs",
+            Self::ApplyBudgetMs(_) => "ApplyBudgetMs",
+            Self::MaxBlockBytes(_) => "MaxBlockBytes",
+            Self::EpochLengthBlocks(_) => "EpochLengthBlocks",
+            Self::DemotionWindow(_) => "DemotionWindow",
+        }
+    }
+
+    /// The carried value widened to `u64` (every variant carries one unsigned integer).
+    #[must_use]
+    pub fn value_u64(&self) -> u64 {
+        match self {
+            Self::MaxClockDriftMs(value) => *value,
+            Self::DueWorkMaxLagMs(value)
+            | Self::PayloadRetryIntervalMs(value)
+            | Self::ExecBudgetMs(value)
+            | Self::ApplyBudgetMs(value)
+            | Self::EpochLengthBlocks(value)
+            | Self::DemotionWindow(value) => value.get(),
+            Self::MaxBlockBytes(value) => u64::from(value.get()),
+        }
+    }
+
+    /// Whether this parameter may only be set in the genesis block (a genesis constant of the
+    /// Sumeragi instance, never a chain parameter).
+    #[must_use]
+    pub const fn is_genesis_only(&self) -> bool {
+        matches!(self, Self::DemotionWindow(_))
+    }
+}
+
 impl JsonSerialize for SumeragiParameter {
     fn json_serialize(&self, out: &mut String) {
         out.push('{');
-        match self {
-            SumeragiParameter::BlockTimeMs(v) => {
-                json::write_json_string("BlockTimeMs", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::CommitTimeMs(v) => {
-                json::write_json_string("CommitTimeMs", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::MinFinalityMs(v) => {
-                json::write_json_string("MinFinalityMs", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::PacingFactorBps(v) => {
-                json::write_json_string("PacingFactorBps", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::MaxClockDriftMs(v) => {
-                json::write_json_string("MaxClockDriftMs", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::CollectorsK(v) => {
-                json::write_json_string("CollectorsK", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::RedundantSendR(v) => {
-                json::write_json_string("RedundantSendR", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::DaEnabled(v) => {
-                json::write_json_string("DaEnabled", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::NextMode(v) => {
-                json::write_json_string("NextMode", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-            SumeragiParameter::ModeActivationHeight(v) => {
-                json::write_json_string("ModeActivationHeight", out);
-                out.push(':');
-                v.json_serialize(out);
-            }
-        }
+        json::write_json_string(self.json_tag(), out);
+        out.push(':');
+        self.value_u64().json_serialize(out);
         out.push('}');
+    }
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.begin_container()?;
+        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
+            out.push('{')?;
+            json::write_json_string_to(self.json_tag(), out)?;
+            out.push(':')?;
+            self.value_u64().json_serialize_to(out)?;
+            out.push('}')?;
+            Ok(())
+        })();
+        out.end_container();
+        result
     }
 }
 
-#[cfg(feature = "json")]
 impl JsonDeserialize for SumeragiParameter {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         let value = json::Value::json_deserialize(parser)?;
@@ -1034,46 +1405,21 @@ impl JsonDeserialize for SumeragiParameter {
         if let Some((extra, _)) = iter.next() {
             return Err(json::Error::UnknownField { field: extra });
         }
+        let nonzero = |name: &str| json_support::expect_nonzero_u64(&payload, name);
         match field.as_str() {
-            "BlockTimeMs" => Ok(Self::BlockTimeMs(json_support::expect_u64(
-                &payload,
-                "BlockTimeMs",
-            )?)),
-            "CommitTimeMs" => Ok(Self::CommitTimeMs(json_support::expect_u64(
-                &payload,
-                "CommitTimeMs",
-            )?)),
-            "MinFinalityMs" => Ok(Self::MinFinalityMs(json_support::expect_u64(
-                &payload,
-                "MinFinalityMs",
-            )?)),
-            "PacingFactorBps" => Ok(Self::PacingFactorBps(json_support::expect_u32(
-                &payload,
-                "PacingFactorBps",
-            )?)),
             "MaxClockDriftMs" => Ok(Self::MaxClockDriftMs(json_support::expect_u64(
                 &payload,
                 "MaxClockDriftMs",
             )?)),
-            "CollectorsK" => Ok(Self::CollectorsK(json_support::expect_u16(
-                &payload,
-                "CollectorsK",
+            "DueWorkMaxLagMs" => Ok(Self::DueWorkMaxLagMs(nonzero(&field)?)),
+            "PayloadRetryIntervalMs" => Ok(Self::PayloadRetryIntervalMs(nonzero(&field)?)),
+            "ExecBudgetMs" => Ok(Self::ExecBudgetMs(nonzero(&field)?)),
+            "ApplyBudgetMs" => Ok(Self::ApplyBudgetMs(nonzero(&field)?)),
+            "MaxBlockBytes" => Ok(Self::MaxBlockBytes(json_support::expect_nonzero_u32(
+                &payload, &field,
             )?)),
-            "RedundantSendR" => Ok(Self::RedundantSendR(json_support::expect_u8(
-                &payload,
-                "RedundantSendR",
-            )?)),
-            "DaEnabled" => Ok(Self::DaEnabled(json_support::expect_bool(
-                &payload,
-                "DaEnabled",
-            )?)),
-            "NextMode" => Ok(Self::NextMode(json_support::parse_value_as::<
-                SumeragiConsensusMode,
-            >(&payload)?)),
-            "ModeActivationHeight" => Ok(Self::ModeActivationHeight(json_support::expect_u64(
-                &payload,
-                "ModeActivationHeight",
-            )?)),
+            "EpochLengthBlocks" => Ok(Self::EpochLengthBlocks(nonzero(&field)?)),
+            "DemotionWindow" => Ok(Self::DemotionWindow(nonzero(&field)?)),
             other => Err(json::Error::UnknownField {
                 field: other.to_owned(),
             }),
@@ -1081,40 +1427,23 @@ impl JsonDeserialize for SumeragiParameter {
     }
 }
 
-#[cfg(feature = "json")]
 impl JsonSerialize for SumeragiParameters {
     fn json_serialize(&self, out: &mut String) {
         out.push('{');
         let mut first = true;
-        json_support::write_field(out, &mut first, "block_time_ms", &self.block_time_ms);
-        json_support::write_field(out, &mut first, "commit_time_ms", &self.commit_time_ms);
-        json_support::write_field(out, &mut first, "min_finality_ms", &self.min_finality_ms);
-        json_support::write_field(
-            out,
-            &mut first,
-            "pacing_factor_bps",
-            &self.pacing_factor_bps,
-        );
+        json_support::write_field(out, &mut first, "block_cadence_ms", &self.block_cadence_ms);
         json_support::write_field(
             out,
             &mut first,
             "max_clock_drift_ms",
             &self.max_clock_drift_ms,
         );
-        json_support::write_field(out, &mut first, "collectors_k", &self.collectors_k);
         json_support::write_field(
             out,
             &mut first,
-            "collectors_redundant_send_r",
-            &self.collectors_redundant_send_r,
+            "due_work_max_lag_ms",
+            &self.due_work_max_lag_ms,
         );
-        json_support::write_field(out, &mut first, "da_enabled", &self.da_enabled);
-        if let Some(mode) = self.next_mode {
-            json_support::write_field(out, &mut first, "next_mode", &mode);
-        }
-        if let Some(height) = self.mode_activation_height {
-            json_support::write_field(out, &mut first, "mode_activation_height", &height);
-        }
         json_support::write_field(
             out,
             &mut first,
@@ -1133,7 +1462,6 @@ impl JsonSerialize for SumeragiParameters {
             "key_expiry_grace_blocks",
             &self.key_expiry_grace_blocks,
         );
-        json_support::write_field(out, &mut first, "key_require_hsm", &self.key_require_hsm);
         json_support::write_field(
             out,
             &mut first,
@@ -1143,158 +1471,153 @@ impl JsonSerialize for SumeragiParameters {
         json_support::write_field(
             out,
             &mut first,
-            "key_allowed_hsm_providers",
-            &self.key_allowed_hsm_providers,
+            "payload_retry_interval_ms",
+            &self.payload_retry_interval_ms,
         );
+        json_support::write_field(out, &mut first, "exec_budget_ms", &self.exec_budget_ms);
+        json_support::write_field(out, &mut first, "apply_budget_ms", &self.apply_budget_ms);
+        json_support::write_field(out, &mut first, "max_block_bytes", &self.max_block_bytes);
+        json_support::write_field(
+            out,
+            &mut first,
+            "epoch_length_blocks",
+            &self.epoch_length_blocks,
+        );
+        json_support::write_field(out, &mut first, "demotion_window", &self.demotion_window);
         out.push('}');
     }
-}
-
-#[cfg(feature = "json")]
-impl JsonDeserialize for SumeragiParameters {
-    #[allow(clippy::too_many_lines)]
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = json::Value::json_deserialize(parser)?;
-        let mut map = json_support::expect_object(value, "SumeragiParameters")?;
-
-        let block_time_ms = map
-            .remove("block_time_ms")
-            .map(|value| json_support::expect_u64(&value, "block_time_ms"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::block_time_ms);
-        let commit_time_ms = map
-            .remove("commit_time_ms")
-            .map(|value| json_support::expect_u64(&value, "commit_time_ms"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::commit_time_ms);
-        let min_finality_ms = map
-            .remove("min_finality_ms")
-            .map(|value| json_support::expect_u64(&value, "min_finality_ms"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::min_finality_ms);
-        let pacing_factor_bps = map
-            .remove("pacing_factor_bps")
-            .map(|value| json_support::expect_u32(&value, "pacing_factor_bps"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::pacing_factor_bps);
-        let max_clock_drift_ms = map
-            .remove("max_clock_drift_ms")
-            .map(|value| json_support::expect_u64(&value, "max_clock_drift_ms"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::max_clock_drift_ms);
-        let collectors_k = map
-            .remove("collectors_k")
-            .map(|value| json_support::expect_u16(&value, "collectors_k"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::collectors_k);
-        let collectors_redundant_send_r = map
-            .remove("collectors_redundant_send_r")
-            .map(|value| json_support::expect_u8(&value, "collectors_redundant_send_r"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::redundant_send_r);
-        let da_enabled = map
-            .remove("da_enabled")
-            .map(|value| json_support::expect_bool(&value, "da_enabled"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::da_enabled);
-        let next_mode = map
-            .remove("next_mode")
-            .map(|value| json_support::parse_value_as::<SumeragiConsensusMode>(&value))
-            .transpose()?;
-        let mode_activation_height = map
-            .remove("mode_activation_height")
-            .map(|value| json_support::expect_u64(&value, "mode_activation_height"))
-            .transpose()?;
-        let key_activation_lead_blocks = map
-            .remove("key_activation_lead_blocks")
-            .map(|value| json_support::expect_u64(&value, "key_activation_lead_blocks"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::key_activation_lead_blocks);
-        let key_overlap_grace_blocks = map
-            .remove("key_overlap_grace_blocks")
-            .map(|value| json_support::expect_u64(&value, "key_overlap_grace_blocks"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::key_overlap_grace_blocks);
-        let key_expiry_grace_blocks = map
-            .remove("key_expiry_grace_blocks")
-            .map(|value| json_support::expect_u64(&value, "key_expiry_grace_blocks"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::key_expiry_grace_blocks);
-        let key_require_hsm = map
-            .remove("key_require_hsm")
-            .map(|value| json_support::expect_bool(&value, "key_require_hsm"))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::key_require_hsm);
-        let key_allowed_algorithms = map
-            .remove("key_allowed_algorithms")
-            .map(|value| json_support::parse_value_as::<Vec<Algorithm>>(&value))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::key_allowed_algorithms);
-        let key_allowed_hsm_providers = map
-            .remove("key_allowed_hsm_providers")
-            .map(|value| json_support::parse_value_as::<Vec<String>>(&value))
-            .transpose()?
-            .unwrap_or_else(defaults::sumeragi::key_allowed_hsm_providers);
-
-        json_support::ensure_no_extra(map)?;
-
-        let params = Self {
-            block_time_ms,
-            commit_time_ms,
-            min_finality_ms,
-            pacing_factor_bps,
-            max_clock_drift_ms,
-            collectors_k,
-            collectors_redundant_send_r,
-            da_enabled,
-            next_mode,
-            mode_activation_height,
-            key_activation_lead_blocks,
-            key_overlap_grace_blocks,
-            key_expiry_grace_blocks,
-            key_require_hsm,
-            key_allowed_algorithms,
-            key_allowed_hsm_providers,
-        };
-
-        params
-            .validate_timing()
-            .map_err(|message| json::Error::InvalidField {
-                field: "SumeragiParameters".to_owned(),
-                message: message.to_owned(),
-            })?;
-
-        Ok(params)
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.begin_container()?;
+        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
+            out.push('{')?;
+            let mut first = true;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "block_cadence_ms",
+                &self.block_cadence_ms,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "max_clock_drift_ms",
+                &self.max_clock_drift_ms,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "due_work_max_lag_ms",
+                &self.due_work_max_lag_ms,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "key_activation_lead_blocks",
+                &self.key_activation_lead_blocks,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "key_overlap_grace_blocks",
+                &self.key_overlap_grace_blocks,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "key_expiry_grace_blocks",
+                &self.key_expiry_grace_blocks,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "key_allowed_algorithms",
+                &self.key_allowed_algorithms,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "payload_retry_interval_ms",
+                &self.payload_retry_interval_ms,
+            )?;
+            json_support::write_field_to(out, &mut first, "exec_budget_ms", &self.exec_budget_ms)?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "apply_budget_ms",
+                &self.apply_budget_ms,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "max_block_bytes",
+                &self.max_block_bytes,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "epoch_length_blocks",
+                &self.epoch_length_blocks,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "demotion_window",
+                &self.demotion_window,
+            )?;
+            out.push('}')?;
+            Ok(())
+        })();
+        out.end_container();
+        result
     }
 }
 
+impl JsonDeserialize for SumeragiParameters {
+    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
+        parameters_json::decode_sumeragi(parser)
+    }
+}
 mod defaults {
     pub mod sumeragi {
+        use core::num::{NonZeroU32, NonZeroU64};
         use iroha_crypto::Algorithm;
-
-        pub const fn min_finality_ms() -> u64 {
-            100
+        /// §9.3 default target block time: one second.
+        pub const fn block_cadence_ms() -> NonZeroU64 {
+            iroha_primitives::nonzero!(1_000_u64)
         }
-        pub const fn pacing_factor_bps() -> u32 {
-            10_000
+        /// §9.3 default bounded payload rebuild retry interval.
+        pub const fn payload_retry_interval_ms() -> NonZeroU64 {
+            iroha_primitives::nonzero!(5_000_u64)
         }
-        pub const fn block_time_ms() -> u64 {
-            100
+        /// §9.3 default execution budget `E_max`.
+        pub const fn exec_budget_ms() -> NonZeroU64 {
+            iroha_primitives::nonzero!(4_000_u64)
         }
-        pub const fn commit_time_ms() -> u64 {
-            100
+        /// §9.3 default apply budget `A_max`.
+        pub const fn apply_budget_ms() -> NonZeroU64 {
+            iroha_primitives::nonzero!(1_000_u64)
+        }
+        /// §9.3 default block payload limit: 16 MiB, including a ceiling-sized privacy transaction.
+        pub const fn max_block_bytes() -> NonZeroU32 {
+            iroha_primitives::nonzero!(16_777_216_u32)
+        }
+        /// Default epoch length: one hour at the default block time (Appendix E, E12).
+        pub const fn epoch_length_blocks() -> NonZeroU64 {
+            iroha_primitives::nonzero!(3_600_u64)
+        }
+        /// Default demotion window `W` (covers `W ≥ 4n` up to 32 members).
+        pub const fn demotion_window() -> NonZeroU64 {
+            iroha_primitives::nonzero!(128_u64)
         }
         pub const fn max_clock_drift_ms() -> u64 {
             1_000
         }
-        pub const fn collectors_k() -> u16 {
-            1
-        }
-        pub const fn redundant_send_r() -> u8 {
-            3
-        }
-        pub const fn da_enabled() -> bool {
-            true
+        /// Default committed CT5 freshness allowance, shared by native due work.
+        pub const fn due_work_max_lag_ms() -> NonZeroU64 {
+            iroha_primitives::nonzero!(60_000_u64)
         }
         pub const fn key_activation_lead_blocks() -> u64 {
             1
@@ -1305,46 +1628,21 @@ mod defaults {
         pub const fn key_expiry_grace_blocks() -> u64 {
             0
         }
-        pub const fn key_require_hsm() -> bool {
-            false
-        }
+        pub const KEY_ALLOWED_ALGORITHMS: &[Algorithm] = &[Algorithm::BlsNormal];
         pub fn key_allowed_algorithms() -> Vec<Algorithm> {
-            vec![Algorithm::BlsNormal]
+            KEY_ALLOWED_ALGORITHMS.to_vec()
         }
-        pub fn key_allowed_hsm_providers() -> Vec<String> {
-            vec!["pkcs11".into(), "yubihsm".into(), "softkey".into()]
-        }
-
         pub mod npos {
-            pub const fn k_aggregators() -> u16 {
-                3
-            }
-            pub const fn redundant_send_r() -> u8 {
-                3
-            }
-            pub const fn vrf_commit_window_blocks() -> u64 {
-                100
-            }
-            pub const fn vrf_reveal_window_blocks() -> u64 {
-                40
-            }
+            use core::num::NonZeroU64;
+            use iroha_primitives::numeric::Quantity;
             pub const fn max_validators() -> u32 {
-                128
+                31
             }
-            pub const fn min_self_bond() -> u64 {
-                1_000
+            pub fn min_self_bond() -> Quantity {
+                Quantity::from(1_000_u64)
             }
-            pub const fn min_nomination_bond() -> u64 {
-                1
-            }
-            pub const fn max_nominator_concentration_pct() -> u8 {
-                25
-            }
-            pub const fn seat_band_pct() -> u8 {
-                5
-            }
-            pub const fn max_entity_correlation_pct() -> u8 {
-                25
+            pub fn min_nomination_bond() -> Quantity {
+                Quantity::one()
             }
             pub const fn finality_margin_blocks() -> u64 {
                 8
@@ -1356,30 +1654,24 @@ mod defaults {
                 1
             }
             pub const fn slashing_delay_blocks() -> u64 {
-                259_200
-            }
-            pub const fn epoch_length_blocks() -> u64 {
                 3_600
+            }
+            pub const fn epoch_length_blocks() -> NonZeroU64 {
+                iroha_primitives::nonzero!(3_600_u64)
             }
         }
     }
-
     pub mod block {
         use core::num::NonZeroU64;
-
-        use nonzero_ext::nonzero;
-
+        use iroha_primitives::nonzero;
         /// Default value for [`Parameters::MaxTransactionsInBlock`]
         pub const fn max_transactions() -> NonZeroU64 {
             nonzero!(2_u64.pow(9))
         }
     }
-
     pub mod transaction {
         use core::num::{NonZeroU16, NonZeroU64};
-
-        use nonzero_ext::nonzero;
-
+        use iroha_primitives::nonzero;
         pub const fn max_signatures() -> NonZeroU64 {
             nonzero!(16_u64)
         }
@@ -1403,45 +1695,48 @@ mod defaults {
             // Default metadata nesting limit: 1 (metadata map) + up to 7 nested structures.
             nonzero!(8_u16)
         }
+        pub const fn max_time_to_live_ms() -> NonZeroU64 {
+            // Bound signed replay validity to one day unless genesis/governance chooses less.
+            nonzero!(86_400_000_u64)
+        }
     }
-
     pub mod smart_contract {
         use core::num::NonZeroU64;
-
-        use nonzero_ext::nonzero;
-
+        use iroha_primitives::nonzero;
         pub const fn fuel() -> NonZeroU64 {
             nonzero!(55_000_000_u64)
         }
         pub const fn memory() -> NonZeroU64 {
-            nonzero!(55_000_000_u64)
+            nonzero!(1_048_576_u64)
         }
         pub const fn execution_depth() -> u8 {
             3
         }
+        pub const fn max_output_items() -> NonZeroU64 {
+            nonzero!(4_096_u64)
+        }
+        pub const fn max_output_bytes() -> NonZeroU64 {
+            nonzero!(8_388_608_u64)
+        }
     }
 }
-
 impl Default for SumeragiParameters {
     fn default() -> Self {
         use defaults::sumeragi::*;
         Self {
-            block_time_ms: block_time_ms(),
-            commit_time_ms: commit_time_ms(),
-            min_finality_ms: min_finality_ms(),
-            pacing_factor_bps: pacing_factor_bps(),
+            block_cadence_ms: block_cadence_ms(),
             max_clock_drift_ms: max_clock_drift_ms(),
-            collectors_k: collectors_k(),
-            collectors_redundant_send_r: redundant_send_r(),
-            da_enabled: da_enabled(),
-            next_mode: None,
-            mode_activation_height: None,
+            due_work_max_lag_ms: due_work_max_lag_ms(),
             key_activation_lead_blocks: key_activation_lead_blocks(),
             key_overlap_grace_blocks: key_overlap_grace_blocks(),
             key_expiry_grace_blocks: key_expiry_grace_blocks(),
-            key_require_hsm: key_require_hsm(),
             key_allowed_algorithms: key_allowed_algorithms(),
-            key_allowed_hsm_providers: key_allowed_hsm_providers(),
+            payload_retry_interval_ms: payload_retry_interval_ms(),
+            exec_budget_ms: exec_budget_ms(),
+            apply_budget_ms: apply_budget_ms(),
+            max_block_bytes: max_block_bytes(),
+            epoch_length_blocks: epoch_length_blocks(),
+            demotion_window: demotion_window(),
         }
     }
 }
@@ -1451,31 +1746,61 @@ impl Default for BlockParameters {
     }
 }
 
-#[cfg(feature = "json")]
 impl JsonSerialize for BlockParameters {
     fn json_serialize(&self, out: &mut String) {
         out.push('{');
         let mut first = true;
         json_support::write_field(out, &mut first, "max_transactions", &self.max_transactions);
+        json_support::write_field(
+            out,
+            &mut first,
+            "max_time_trigger_invocations",
+            &self.max_time_trigger_invocations,
+        );
+        json_support::write_field(out, &mut first, "execution_output", &self.execution_output);
+        json_support::write_field(out, &mut first, "fastpq_source", &self.fastpq_source);
         out.push('}');
     }
-}
-
-#[cfg(feature = "json")]
-impl JsonDeserialize for BlockParameters {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = json::Value::json_deserialize(parser)?;
-        let mut map = json_support::expect_object(value, "BlockParameters")?;
-        let max_transactions = map
-            .remove("max_transactions")
-            .map(|value| json_support::expect_nonzero_u64(&value, "max_transactions"))
-            .transpose()?
-            .unwrap_or_else(defaults::block::max_transactions);
-        json_support::ensure_no_extra(map)?;
-        Ok(Self::new(max_transactions))
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.begin_container()?;
+        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
+            out.push('{')?;
+            let mut first = true;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "max_transactions",
+                &self.max_transactions,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "max_time_trigger_invocations",
+                &self.max_time_trigger_invocations,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "execution_output",
+                &self.execution_output,
+            )?;
+            json_support::write_field_to(out, &mut first, "fastpq_source", &self.fastpq_source)?;
+            out.push('}')?;
+            Ok(())
+        })();
+        out.end_container();
+        result
     }
 }
 
+impl JsonDeserialize for BlockParameters {
+    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
+        parameters_json::decode_block(parser)
+    }
+}
 impl Default for TransactionParameters {
     fn default() -> Self {
         use defaults::transaction::*;
@@ -1489,7 +1814,6 @@ impl Default for TransactionParameters {
         )
     }
 }
-
 impl Default for SmartContractParameters {
     fn default() -> Self {
         use defaults::smart_contract::*;
@@ -1497,10 +1821,11 @@ impl Default for SmartContractParameters {
             fuel: fuel(),
             memory: memory(),
             execution_depth: execution_depth(),
+            max_output_items: max_output_items(),
+            max_output_bytes: max_output_bytes(),
         }
     }
 }
-
 impl FromIterator<Parameter> for Parameters {
     fn from_iter<T: IntoIterator<Item = Parameter>>(iter: T) -> Self {
         iter.into_iter().fold(Parameters::default(), |mut acc, x| {
@@ -1509,8 +1834,52 @@ impl FromIterator<Parameter> for Parameters {
         })
     }
 }
-
 impl Parameters {
+    /// Largest framed signed transaction these parameters admit and a proposer on `route`
+    /// can include.
+    ///
+    /// See [`max_includable_transaction_bytes`].
+    #[must_use]
+    pub const fn max_includable_transaction_bytes(&self, route: TransactionInclusionRoute) -> u64 {
+        max_includable_transaction_bytes(
+            self.transaction.max_tx_bytes,
+            self.sumeragi.max_block_bytes,
+            route,
+        )
+    }
+    /// Check the framed canonical length of a signed transaction before submitting it.
+    ///
+    /// SDK preflight, queue admission and proposer selection share this bound for the same
+    /// `route`, which the node derives from committed routing rules. Complete committed
+    /// candidates enforce `max_tx_bytes + reserve <= max_block_bytes` at both applicable
+    /// successor heights, so every admitted transaction fits the full global selection
+    /// budget. The global proposer can carry it directly or rescue it from a stalled lane.
+    ///
+    /// The bound is not a promise of inclusion. A smaller native lane budget or the space
+    /// remaining after other proposal contents can defer a queued input; global rescue
+    /// still selects only within its available budget.
+    ///
+    /// This helper also accepts raw authoring parameters before complete policy validation.
+    /// Such an unvalidated combination can have a larger lane budget than the global one,
+    /// but it does not establish an admissible chain. A global-route check always uses the
+    /// global budget, whatever a lane would carry.
+    ///
+    /// # Errors
+    /// The transaction is larger than [`Self::max_includable_transaction_bytes`] on `route`.
+    pub const fn check_signed_transaction_bytes(
+        &self,
+        encoded_bytes: u64,
+        route: TransactionInclusionRoute,
+    ) -> Result<(), TransactionNeverIncludable> {
+        let max_bytes = self.max_includable_transaction_bytes(route);
+        if encoded_bytes > max_bytes {
+            return Err(TransactionNeverIncludable {
+                encoded_bytes,
+                max_bytes,
+            });
+        }
+        Ok(())
+    }
     /// Convert [`Self`] into iterator of individual parameters
     pub fn parameters(&self) -> impl Iterator<Item = Parameter> + '_ {
         self.sumeragi
@@ -1526,142 +1895,112 @@ impl Parameters {
             )
             .chain(self.custom.values().cloned().map(Parameter::Custom))
     }
-
-    /// Set `parameter` value to corresponding parameter in `self`
+    /// Set a parameter on an explicitly unadmitted authoring instance.
+    ///
+    /// Retained State exposes immutable borrowing only. Its owner must prepare a
+    /// separate fallible replacement and admit it before atomic publication.
+    ///
+    /// # Panics
+    /// Custom parameter mutation panics if this collection is already retained
+    /// or authoring allocation fails; State preparation uses the fallible APIs.
     pub fn set_parameter(&mut self, parameter: Parameter) {
         macro_rules! apply_parameter {
             ($($container:ident($param:ident.$field:ident) => $single:ident::$variant:ident),* $(,)?) => {
                 match parameter {
-                    // Special scheduling fields wrap values into Option
-                    Parameter::Sumeragi(SumeragiParameter::NextMode(m)) => {
-                        self.sumeragi.next_mode = Some(m);
-                    }
-                    Parameter::Sumeragi(SumeragiParameter::ModeActivationHeight(h)) => {
-                        self.sumeragi.mode_activation_height = Some(h);
-                    }
                     $(
                     Parameter::$container($single::$variant(next)) => {
                         self.$param.$field = next;
                     }
                     )*
                     Parameter::Custom(next) => {
-                        self.custom.insert(next.id.clone(), next);
+                        self.custom.insert(next);
                     }
                 }
             };
         }
-
         apply_parameter!(
             Sumeragi(sumeragi.max_clock_drift_ms) => SumeragiParameter::MaxClockDriftMs,
-            Sumeragi(sumeragi.block_time_ms) => SumeragiParameter::BlockTimeMs,
-            Sumeragi(sumeragi.commit_time_ms) => SumeragiParameter::CommitTimeMs,
-            Sumeragi(sumeragi.min_finality_ms) => SumeragiParameter::MinFinalityMs,
-            Sumeragi(sumeragi.pacing_factor_bps) => SumeragiParameter::PacingFactorBps,
-            Sumeragi(sumeragi.collectors_k) => SumeragiParameter::CollectorsK,
-            Sumeragi(sumeragi.collectors_redundant_send_r) => SumeragiParameter::RedundantSendR,
-            Sumeragi(sumeragi.da_enabled) => SumeragiParameter::DaEnabled,
-
+            Sumeragi(sumeragi.due_work_max_lag_ms) => SumeragiParameter::DueWorkMaxLagMs,
+            Sumeragi(sumeragi.payload_retry_interval_ms) => SumeragiParameter::PayloadRetryIntervalMs,
+            Sumeragi(sumeragi.exec_budget_ms) => SumeragiParameter::ExecBudgetMs,
+            Sumeragi(sumeragi.apply_budget_ms) => SumeragiParameter::ApplyBudgetMs,
+            Sumeragi(sumeragi.max_block_bytes) => SumeragiParameter::MaxBlockBytes,
+            Sumeragi(sumeragi.epoch_length_blocks) => SumeragiParameter::EpochLengthBlocks,
+            Sumeragi(sumeragi.demotion_window) => SumeragiParameter::DemotionWindow,
             Block(block.max_transactions) => BlockParameter::MaxTransactions,
-
+            Block(block.max_time_trigger_invocations) => BlockParameter::MaxTimeTriggerInvocations,
+            Block(block.execution_output) => BlockParameter::ExecutionOutput,
+            Block(block.fastpq_source) => BlockParameter::FastpqSource,
             Transaction(transaction.max_signatures) => TransactionParameter::MaxSignatures,
             Transaction(transaction.max_instructions) => TransactionParameter::MaxInstructions,
             Transaction(transaction.ivm_bytecode_size) => TransactionParameter::IvmBytecodeSize,
             Transaction(transaction.max_tx_bytes) => TransactionParameter::MaxTxBytes,
             Transaction(transaction.max_decompressed_bytes) => TransactionParameter::MaxDecompressedBytes,
             Transaction(transaction.max_metadata_depth) => TransactionParameter::MaxMetadataDepth,
+            Transaction(transaction.max_time_to_live_ms) => TransactionParameter::MaxTimeToLiveMs,
             Transaction(transaction.require_height_ttl) => TransactionParameter::RequireHeightTtl,
             Transaction(transaction.require_sequence) => TransactionParameter::RequireSequence,
-
             SmartContract(smart_contract.fuel) => SmartContractParameter::Fuel,
             SmartContract(smart_contract.memory) => SmartContractParameter::Memory,
             SmartContract(smart_contract.execution_depth) => SmartContractParameter::ExecutionDepth,
-
+            SmartContract(smart_contract.max_output_items) => SmartContractParameter::MaxOutputItems,
+            SmartContract(smart_contract.max_output_bytes) => SmartContractParameter::MaxOutputBytes,
             Executor(executor.fuel) => SmartContractParameter::Fuel,
             Executor(executor.memory) => SmartContractParameter::Memory,
             Executor(executor.execution_depth) => SmartContractParameter::ExecutionDepth,
+            Executor(executor.max_output_items) => SmartContractParameter::MaxOutputItems,
+            Executor(executor.max_output_bytes) => SmartContractParameter::MaxOutputBytes,
         );
     }
 }
-
 /// Consensus handshake metadata helpers used during genesis provisioning.
 pub mod consensus_metadata {
-    use core::str::FromStr as _;
-
     use super::*;
-    use crate::Name;
-
+    use core::str::FromStr as _;
+    use iroha_model_base::name::Name;
     static HANDSHAKE_META_ID: LazyLock<CustomParameterId> = LazyLock::new(|| {
         CustomParameterId::new(
             Name::from_str("consensus_handshake_meta")
                 .expect("consensus_handshake_meta is a valid Name"),
         )
     });
-
     /// Identifier of the custom parameter embedding consensus handshake metadata.
     pub fn handshake_meta_id() -> CustomParameterId {
         HANDSHAKE_META_ID.clone()
     }
 }
-
-/// Cryptography snapshot metadata helpers used during genesis provisioning.
-pub mod crypto_metadata {
-    use core::str::FromStr as _;
-
-    use super::*;
-    use crate::Name;
-
-    static MANIFEST_META_ID: LazyLock<CustomParameterId> = LazyLock::new(|| {
-        CustomParameterId::new(
-            Name::from_str("crypto_manifest_meta").expect("crypto_manifest_meta is a valid Name"),
-        )
-    });
-
-    /// Identifier of the custom parameter anchoring the genesis crypto snapshot.
-    pub fn manifest_meta_id() -> CustomParameterId {
-        MANIFEST_META_ID.clone()
-    }
-}
-
 /// Confidential registry metadata helpers used during genesis provisioning.
 pub mod confidential_metadata {
-    use core::str::FromStr as _;
-
     use super::*;
-    use crate::Name;
-
+    use core::str::FromStr as _;
+    use iroha_model_base::name::Name;
     static REGISTRY_ROOT_ID: LazyLock<CustomParameterId> = LazyLock::new(|| {
         CustomParameterId::new(
             Name::from_str("confidential_registry_root")
                 .expect("confidential_registry_root is a valid Name"),
         )
     });
-
     /// Identifier of the custom parameter anchoring the confidential registry fingerprint.
     pub fn registry_root_id() -> CustomParameterId {
         REGISTRY_ROOT_ID.clone()
     }
 }
-
 /// IVM metadata helpers stored in the custom parameter registry.
 pub mod ivm_metadata {
-    use core::str::FromStr as _;
-
     use super::*;
-    use crate::Name;
-
+    use core::str::FromStr as _;
+    use iroha_model_base::name::Name;
     static PUBLIC_INPUTS_ID: LazyLock<CustomParameterId> = LazyLock::new(|| {
         CustomParameterId::new(
             Name::from_str("ivm_public_inputs").expect("ivm_public_inputs is a valid Name"),
         )
     });
-
     /// Identifier of the custom parameter embedding the IVM public input registry.
     pub fn public_inputs_id() -> CustomParameterId {
         PUBLIC_INPUTS_ID.clone()
     }
 }
 
-#[cfg(feature = "json")]
 impl JsonSerialize for Parameters {
     fn json_serialize(&self, out: &mut String) {
         out.push('{');
@@ -1676,119 +2015,124 @@ impl JsonSerialize for Parameters {
         }
         out.push('}');
     }
-}
-
-#[cfg(feature = "json")]
-impl JsonDeserialize for Parameters {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = json::Value::json_deserialize(parser)?;
-        let mut map = json_support::expect_object(value, "Parameters")?;
-        let sumeragi = map
-            .remove("sumeragi")
-            .map(|value| json_support::parse_value_as::<SumeragiParameters>(&value))
-            .transpose()?
-            .unwrap_or_default();
-        let block = map
-            .remove("block")
-            .map(|value| json_support::parse_value_as::<BlockParameters>(&value))
-            .transpose()?
-            .unwrap_or_default();
-        let transaction = map
-            .remove("transaction")
-            .map(|value| json_support::parse_value_as::<TransactionParameters>(&value))
-            .transpose()?
-            .unwrap_or_default();
-        let executor = map
-            .remove("executor")
-            .map(|value| json_support::parse_value_as::<SmartContractParameters>(&value))
-            .transpose()?
-            .unwrap_or_default();
-        let smart_contract = map
-            .remove("smart_contract")
-            .map(|value| json_support::parse_value_as::<SmartContractParameters>(&value))
-            .transpose()?
-            .unwrap_or_default();
-        let custom = map
-            .remove("custom")
-            .map(parse_custom_parameters_value)
-            .transpose()?
-            .unwrap_or_default();
-        json_support::ensure_no_extra(map)?;
-        Ok(Self {
-            sumeragi,
-            block,
-            transaction,
-            executor,
-            smart_contract,
-            custom,
-        })
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.begin_container()?;
+        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
+            out.push('{')?;
+            let mut first = true;
+            json_support::write_field_to(out, &mut first, "sumeragi", &self.sumeragi)?;
+            json_support::write_field_to(out, &mut first, "block", &self.block)?;
+            json_support::write_field_to(out, &mut first, "transaction", &self.transaction)?;
+            json_support::write_field_to(out, &mut first, "executor", &self.executor)?;
+            json_support::write_field_to(out, &mut first, "smart_contract", &self.smart_contract)?;
+            if !self.custom.is_empty() {
+                json_support::write_field_to(out, &mut first, "custom", &self.custom)?;
+            }
+            out.push('}')?;
+            Ok(())
+        })();
+        out.end_container();
+        result
     }
 }
 
+impl JsonDeserialize for Parameters {
+    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
+        parameters_json::decode_parameters(parser)
+    }
+}
 impl SumeragiParameters {
     /// Construct [`Self`]
-    pub fn new(block_time: Duration, commit_time: Duration, max_clock_drift: Duration) -> Self {
-        let block_time_ms = block_time
+    pub fn new(block_cadence: Duration, max_clock_drift: Duration) -> Self {
+        let block_cadence_ms = block_cadence
             .as_millis()
             .try_into()
             .expect("INTERNAL BUG: Time should fit into u64");
         Self {
-            block_time_ms,
-            commit_time_ms: commit_time
-                .as_millis()
-                .try_into()
-                .expect("INTERNAL BUG: Time should fit into u64"),
-            min_finality_ms: block_time_ms,
-            pacing_factor_bps: defaults::sumeragi::pacing_factor_bps(),
+            block_cadence_ms: NonZeroU64::new(block_cadence_ms)
+                .expect("INTERNAL BUG: block cadence must be non-zero"),
             max_clock_drift_ms: max_clock_drift
                 .as_millis()
                 .try_into()
                 .expect("INTERNAL BUG: Time should fit into u64"),
-            collectors_k: defaults::sumeragi::collectors_k(),
-            collectors_redundant_send_r: defaults::sumeragi::redundant_send_r(),
-            da_enabled: defaults::sumeragi::da_enabled(),
-            next_mode: None,
-            mode_activation_height: None,
+            due_work_max_lag_ms: defaults::sumeragi::due_work_max_lag_ms(),
             key_activation_lead_blocks: defaults::sumeragi::key_activation_lead_blocks(),
             key_overlap_grace_blocks: defaults::sumeragi::key_overlap_grace_blocks(),
             key_expiry_grace_blocks: defaults::sumeragi::key_expiry_grace_blocks(),
-            key_require_hsm: defaults::sumeragi::key_require_hsm(),
             key_allowed_algorithms: defaults::sumeragi::key_allowed_algorithms(),
-            key_allowed_hsm_providers: defaults::sumeragi::key_allowed_hsm_providers(),
+            payload_retry_interval_ms: defaults::sumeragi::payload_retry_interval_ms(),
+            exec_budget_ms: defaults::sumeragi::exec_budget_ms(),
+            apply_budget_ms: defaults::sumeragi::apply_budget_ms(),
+            max_block_bytes: defaults::sumeragi::max_block_bytes(),
+            epoch_length_blocks: defaults::sumeragi::epoch_length_blocks(),
+            demotion_window: defaults::sumeragi::demotion_window(),
         }
     }
-
     /// Convert [`Self`] into iterator of individual parameters
     pub fn parameters(&self) -> impl Iterator<Item = SumeragiParameter> {
         [
-            SumeragiParameter::BlockTimeMs(self.block_time_ms),
-            SumeragiParameter::CommitTimeMs(self.commit_time_ms),
-            SumeragiParameter::MinFinalityMs(self.min_finality_ms),
-            SumeragiParameter::PacingFactorBps(self.pacing_factor_bps),
             SumeragiParameter::MaxClockDriftMs(self.max_clock_drift_ms),
-            SumeragiParameter::CollectorsK(self.collectors_k),
-            SumeragiParameter::RedundantSendR(self.collectors_redundant_send_r),
-            SumeragiParameter::DaEnabled(self.da_enabled),
-            // Scheduling parameters are not emitted here because they are optional and do not
-            // reflect steady-state runtime behavior; they are set via explicit SetParameter.
+            SumeragiParameter::DueWorkMaxLagMs(self.due_work_max_lag_ms),
+            SumeragiParameter::PayloadRetryIntervalMs(self.payload_retry_interval_ms),
+            SumeragiParameter::ExecBudgetMs(self.exec_budget_ms),
+            SumeragiParameter::ApplyBudgetMs(self.apply_budget_ms),
+            SumeragiParameter::MaxBlockBytes(self.max_block_bytes),
+            SumeragiParameter::EpochLengthBlocks(self.epoch_length_blocks),
+            SumeragiParameter::DemotionWindow(self.demotion_window),
+        ]
+        .into_iter()
+    }
+}
+impl BlockParameters {
+    /// Independently signed inputs per block in the 10k developer throughput profiles.
+    pub const LOG_BENCHMARK_INPUTS: NonZeroU32 = iroha_primitives::nonzero!(1_024_u32);
+    /// Independently signed inputs per block in the 20k developer transfer profile.
+    pub const TRANSFER_BENCHMARK_INPUTS: NonZeroU32 = iroha_primitives::nonzero!(2_048_u32);
+    /// Default signed cadence for the developer throughput profiles.
+    pub const THROUGHPUT_BENCHMARK_CADENCE_MS: u64 = 100;
+
+    /// Size a fresh developer network for the given signed inputs and one registered
+    /// Pipeline trigger. Each input and the final block event can invoke that trigger.
+    /// Retain the bootstrap Time, native-maintenance, mandatory and per-entry allowances.
+    ///
+    /// # Errors
+    /// Returns the canonical source or output sizing error if the envelope cannot fit.
+    pub fn throughput_benchmark(inputs: NonZeroU32) -> Result<Self, String> {
+        let mut block = Self::new(inputs.into());
+        block.execution_output.max_pipeline_triggers = 1;
+        block.fastpq_source = FastpqSourcePolicyV1::from_sizing(
+            block.execution_output,
+            block.fastpq_source.intrinsic,
+            block.fastpq_source.mandatory,
+            inputs.get(),
+        )?;
+        Ok(block)
+    }
+
+    /// Construct [`Self`]
+    pub const fn new(max_transactions: NonZeroU64) -> Self {
+        Self {
+            max_transactions,
+            max_time_trigger_invocations: iroha_primitives::nonzero!(512_u32),
+            execution_output: ExecutionOutputPolicyV1::bootstrap(),
+            fastpq_source: FastpqSourcePolicyV1::bootstrap(),
+        }
+    }
+    /// Convert [`Self`] into iterator of individual parameters
+    pub fn parameters(&self) -> impl Iterator<Item = BlockParameter> {
+        [
+            BlockParameter::MaxTransactions(self.max_transactions),
+            BlockParameter::MaxTimeTriggerInvocations(self.max_time_trigger_invocations),
+            BlockParameter::ExecutionOutput(self.execution_output),
+            BlockParameter::FastpqSource(self.fastpq_source),
         ]
         .into_iter()
     }
 }
 
-impl BlockParameters {
-    /// Construct [`Self`]
-    pub const fn new(max_transactions: NonZeroU64) -> Self {
-        Self { max_transactions }
-    }
-
-    /// Convert [`Self`] into iterator of individual parameters
-    pub fn parameters(&self) -> impl Iterator<Item = BlockParameter> {
-        [BlockParameter::MaxTransactions(self.max_transactions)].into_iter()
-    }
-}
-
-#[cfg(feature = "json")]
 impl JsonSerialize for BlockParameter {
     fn json_serialize(&self, out: &mut String) {
         out.push('{');
@@ -1798,12 +2142,56 @@ impl JsonSerialize for BlockParameter {
                 out.push(':');
                 value.json_serialize(out);
             }
+            BlockParameter::MaxTimeTriggerInvocations(value) => {
+                json::write_json_string("MaxTimeTriggerInvocations", out);
+                out.push(':');
+                value.json_serialize(out);
+            }
+            BlockParameter::ExecutionOutput(value) => {
+                json::write_json_string("ExecutionOutput", out);
+                out.push(':');
+                value.json_serialize(out);
+            }
+            BlockParameter::FastpqSource(value) => {
+                json::write_json_string("FastpqSource", out);
+                out.push(':');
+                value.json_serialize(out);
+            }
         }
         out.push('}');
     }
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.begin_container()?;
+        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
+            match self {
+                BlockParameter::MaxTransactions(value) => {
+                    out.push_str("{\"MaxTransactions\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                BlockParameter::MaxTimeTriggerInvocations(value) => {
+                    out.push_str("{\"MaxTimeTriggerInvocations\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                BlockParameter::ExecutionOutput(value) => {
+                    out.push_str("{\"ExecutionOutput\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                BlockParameter::FastpqSource(value) => {
+                    out.push_str("{\"FastpqSource\":")?;
+                    value.json_serialize_to(out)?;
+                }
+            }
+            out.push('}')?;
+            Ok(())
+        })();
+        out.end_container();
+        result
+    }
 }
 
-#[cfg(feature = "json")]
 impl JsonDeserialize for BlockParameter {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         let value = json::Value::json_deserialize(parser)?;
@@ -1821,13 +2209,19 @@ impl JsonDeserialize for BlockParameter {
                 &payload,
                 "MaxTransactions",
             )?)),
+            "MaxTimeTriggerInvocations" => Ok(Self::MaxTimeTriggerInvocations(
+                json_support::parse_value_as(&payload)?,
+            )),
+            "ExecutionOutput" => Ok(Self::ExecutionOutput(json_support::parse_value_as(
+                &payload,
+            )?)),
+            "FastpqSource" => Ok(Self::FastpqSource(json_support::parse_value_as(&payload)?)),
             other => Err(json::Error::UnknownField {
                 field: other.to_owned(),
             }),
         }
     }
 }
-
 impl TransactionParameters {
     /// Construct [`Self`] with an explicit maximum signature count.
     pub const fn with_max_signatures(
@@ -1845,11 +2239,17 @@ impl TransactionParameters {
             max_tx_bytes,
             max_decompressed_bytes,
             max_metadata_depth,
+            max_time_to_live_ms: defaults::transaction::max_time_to_live_ms(),
             require_height_ttl: false,
             require_sequence: false,
         }
     }
-
+    /// Configure the deterministic maximum signature-bound wall-clock lifetime.
+    #[must_use]
+    pub const fn with_max_time_to_live_ms(mut self, max_time_to_live_ms: NonZeroU64) -> Self {
+        self.max_time_to_live_ms = max_time_to_live_ms;
+        self
+    }
     /// Configure ingress metadata enforcement (height-based TTL and per-sender sequence checks).
     #[must_use]
     pub const fn with_ingress_enforcement(
@@ -1861,7 +2261,6 @@ impl TransactionParameters {
         self.require_sequence = require_sequence;
         self
     }
-
     /// Construct [`Self`] using the default signature limit.
     pub const fn new(
         max_instructions: NonZeroU64,
@@ -1879,7 +2278,6 @@ impl TransactionParameters {
             max_metadata_depth,
         )
     }
-
     /// Convert [`Self`] into iterator of individual parameters
     pub fn parameters(&self) -> impl Iterator<Item = TransactionParameter> {
         [
@@ -1889,6 +2287,7 @@ impl TransactionParameters {
             TransactionParameter::MaxTxBytes(self.max_tx_bytes),
             TransactionParameter::MaxDecompressedBytes(self.max_decompressed_bytes),
             TransactionParameter::MaxMetadataDepth(self.max_metadata_depth),
+            TransactionParameter::MaxTimeToLiveMs(self.max_time_to_live_ms),
             TransactionParameter::RequireHeightTtl(self.require_height_ttl),
             TransactionParameter::RequireSequence(self.require_sequence),
         ]
@@ -1896,7 +2295,6 @@ impl TransactionParameters {
     }
 }
 
-#[cfg(feature = "json")]
 impl JsonSerialize for TransactionParameters {
     fn json_serialize(&self, out: &mut String) {
         out.push('{');
@@ -1925,84 +2323,84 @@ impl JsonSerialize for TransactionParameters {
         json_support::write_field(
             out,
             &mut first,
+            "max_time_to_live_ms",
+            &self.max_time_to_live_ms,
+        );
+        json_support::write_field(
+            out,
+            &mut first,
             "require_height_ttl",
             &self.require_height_ttl,
         );
         json_support::write_field(out, &mut first, "require_sequence", &self.require_sequence);
         out.push('}');
     }
-}
-
-#[cfg(feature = "json")]
-impl JsonDeserialize for TransactionParameters {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = json::Value::json_deserialize(parser)?;
-        let mut map = json_support::expect_object(value, "TransactionParameters")?;
-        let max_signatures = map
-            .remove("max_signatures")
-            .map(|value| json_support::expect_nonzero_u64(&value, "max_signatures"))
-            .transpose()?
-            .unwrap_or_else(defaults::transaction::max_signatures);
-        let max_instructions = map
-            .remove("max_instructions")
-            .map(|value| json_support::expect_nonzero_u64(&value, "max_instructions"))
-            .transpose()?
-            .unwrap_or_else(defaults::transaction::max_instructions);
-        let ivm_bytecode_size = map
-            .remove("ivm_bytecode_size")
-            .map(|value| json_support::expect_nonzero_u64(&value, "ivm_bytecode_size"))
-            .transpose()?
-            .unwrap_or_else(defaults::transaction::ivm_bytecode_size);
-        let max_tx_bytes = map
-            .remove("max_tx_bytes")
-            .map(|value| json_support::expect_nonzero_u64(&value, "max_tx_bytes"))
-            .transpose()?
-            .unwrap_or_else(defaults::transaction::max_tx_bytes);
-        let max_decompressed_bytes = map
-            .remove("max_decompressed_bytes")
-            .map(|value| json_support::expect_nonzero_u64(&value, "max_decompressed_bytes"))
-            .transpose()?
-            .unwrap_or_else(defaults::transaction::max_decompressed_bytes);
-        let require_height_ttl = map
-            .remove("require_height_ttl")
-            .map(|value| json_support::expect_bool(&value, "require_height_ttl"))
-            .transpose()?
-            .unwrap_or(false);
-        let require_sequence = map
-            .remove("require_sequence")
-            .map(|value| json_support::expect_bool(&value, "require_sequence"))
-            .transpose()?
-            .unwrap_or(false);
-        let max_metadata_depth = map
-            .remove("max_metadata_depth")
-            .map(|value| {
-                let depth = json_support::expect_nonzero_u64(&value, "max_metadata_depth")?;
-                let depth_u16 =
-                    u16::try_from(depth.get()).map_err(|_| json::Error::InvalidField {
-                        field: String::from("max_metadata_depth"),
-                        message: String::from("value exceeds u16::MAX"),
-                    })?;
-                NonZeroU16::new(depth_u16).ok_or_else(|| json::Error::InvalidField {
-                    field: String::from("max_metadata_depth"),
-                    message: String::from("value must be non-zero"),
-                })
-            })
-            .transpose()?
-            .unwrap_or_else(defaults::transaction::max_metadata_depth);
-        json_support::ensure_no_extra(map)?;
-        Ok(Self::with_max_signatures(
-            max_signatures,
-            max_instructions,
-            ivm_bytecode_size,
-            max_tx_bytes,
-            max_decompressed_bytes,
-            max_metadata_depth,
-        )
-        .with_ingress_enforcement(require_height_ttl, require_sequence))
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.begin_container()?;
+        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
+            out.push('{')?;
+            let mut first = true;
+            json_support::write_field_to(out, &mut first, "max_signatures", &self.max_signatures)?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "max_instructions",
+                &self.max_instructions,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "ivm_bytecode_size",
+                &self.ivm_bytecode_size,
+            )?;
+            json_support::write_field_to(out, &mut first, "max_tx_bytes", &self.max_tx_bytes)?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "max_decompressed_bytes",
+                &self.max_decompressed_bytes,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "max_metadata_depth",
+                &self.max_metadata_depth,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "max_time_to_live_ms",
+                &self.max_time_to_live_ms,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "require_height_ttl",
+                &self.require_height_ttl,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "require_sequence",
+                &self.require_sequence,
+            )?;
+            out.push('}')?;
+            Ok(())
+        })();
+        out.end_container();
+        result
     }
 }
 
-#[cfg(feature = "json")]
+impl JsonDeserialize for TransactionParameters {
+    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
+        parameters_json::decode_transaction(parser)
+    }
+}
+
 impl JsonSerialize for TransactionParameter {
     fn json_serialize(&self, out: &mut String) {
         out.push('{');
@@ -2037,6 +2435,11 @@ impl JsonSerialize for TransactionParameter {
                 out.push(':');
                 value.json_serialize(out);
             }
+            TransactionParameter::MaxTimeToLiveMs(value) => {
+                json::write_json_string("MaxTimeToLiveMs", out);
+                out.push(':');
+                value.json_serialize(out);
+            }
             TransactionParameter::RequireHeightTtl(value) => {
                 json::write_json_string("RequireHeightTtl", out);
                 out.push(':');
@@ -2050,9 +2453,59 @@ impl JsonSerialize for TransactionParameter {
         }
         out.push('}');
     }
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.begin_container()?;
+        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
+            out.push('{')?;
+            match self {
+                TransactionParameter::MaxSignatures(value) => {
+                    out.push_str("\"MaxSignatures\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                TransactionParameter::MaxInstructions(value) => {
+                    out.push_str("\"MaxInstructions\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                TransactionParameter::IvmBytecodeSize(value) => {
+                    out.push_str("\"IvmBytecodeSize\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                TransactionParameter::MaxTxBytes(value) => {
+                    out.push_str("\"MaxTxBytes\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                TransactionParameter::MaxDecompressedBytes(value) => {
+                    out.push_str("\"MaxDecompressedBytes\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                TransactionParameter::MaxMetadataDepth(value) => {
+                    out.push_str("\"MaxMetadataDepth\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                TransactionParameter::MaxTimeToLiveMs(value) => {
+                    out.push_str("\"MaxTimeToLiveMs\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                TransactionParameter::RequireHeightTtl(value) => {
+                    out.push_str("\"RequireHeightTtl\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                TransactionParameter::RequireSequence(value) => {
+                    out.push_str("\"RequireSequence\":")?;
+                    value.json_serialize_to(out)?;
+                }
+            }
+            out.push('}')?;
+            Ok(())
+        })();
+        out.end_container();
+        result
+    }
 }
 
-#[cfg(feature = "json")]
 impl JsonDeserialize for TransactionParameter {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         let value = json::Value::json_deserialize(parser)?;
@@ -2096,6 +2549,10 @@ impl JsonDeserialize for TransactionParameter {
                     message: String::from("value must be non-zero"),
                 })?
             })),
+            "MaxTimeToLiveMs" => Ok(Self::MaxTimeToLiveMs(json_support::expect_nonzero_u64(
+                &payload,
+                "MaxTimeToLiveMs",
+            )?)),
             "RequireHeightTtl" => Ok(Self::RequireHeightTtl(json_support::expect_bool(
                 &payload,
                 "RequireHeightTtl",
@@ -2110,7 +2567,6 @@ impl JsonDeserialize for TransactionParameter {
         }
     }
 }
-
 impl SmartContractParameters {
     /// Convert [`Self`] into iterator of individual parameters
     pub fn parameters(&self) -> impl Iterator<Item = SmartContractParameter> {
@@ -2118,12 +2574,13 @@ impl SmartContractParameters {
             SmartContractParameter::Fuel(self.fuel),
             SmartContractParameter::Memory(self.memory),
             SmartContractParameter::ExecutionDepth(self.execution_depth),
+            SmartContractParameter::MaxOutputItems(self.max_output_items),
+            SmartContractParameter::MaxOutputBytes(self.max_output_bytes),
         ]
         .into_iter()
     }
 }
 
-#[cfg(feature = "json")]
 impl JsonSerialize for SmartContractParameters {
     fn json_serialize(&self, out: &mut String) {
         out.push('{');
@@ -2131,40 +2588,52 @@ impl JsonSerialize for SmartContractParameters {
         json_support::write_field(out, &mut first, "fuel", &self.fuel);
         json_support::write_field(out, &mut first, "memory", &self.memory);
         json_support::write_field(out, &mut first, "execution_depth", &self.execution_depth);
+        json_support::write_field(out, &mut first, "max_output_items", &self.max_output_items);
+        json_support::write_field(out, &mut first, "max_output_bytes", &self.max_output_bytes);
         out.push('}');
     }
-}
-
-#[cfg(feature = "json")]
-impl JsonDeserialize for SmartContractParameters {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = json::Value::json_deserialize(parser)?;
-        let mut map = json_support::expect_object(value, "SmartContractParameters")?;
-        let fuel = map
-            .remove("fuel")
-            .map(|value| json_support::expect_nonzero_u64(&value, "fuel"))
-            .transpose()?
-            .unwrap_or_else(defaults::smart_contract::fuel);
-        let memory = map
-            .remove("memory")
-            .map(|value| json_support::expect_nonzero_u64(&value, "memory"))
-            .transpose()?
-            .unwrap_or_else(defaults::smart_contract::memory);
-        let execution_depth = map
-            .remove("execution_depth")
-            .map(|value| json_support::expect_u8(&value, "execution_depth"))
-            .transpose()?
-            .unwrap_or_else(defaults::smart_contract::execution_depth);
-        json_support::ensure_no_extra(map)?;
-        Ok(Self {
-            fuel,
-            memory,
-            execution_depth,
-        })
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.begin_container()?;
+        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
+            out.push('{')?;
+            let mut first = true;
+            json_support::write_field_to(out, &mut first, "fuel", &self.fuel)?;
+            json_support::write_field_to(out, &mut first, "memory", &self.memory)?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "execution_depth",
+                &self.execution_depth,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "max_output_items",
+                &self.max_output_items,
+            )?;
+            json_support::write_field_to(
+                out,
+                &mut first,
+                "max_output_bytes",
+                &self.max_output_bytes,
+            )?;
+            out.push('}')?;
+            Ok(())
+        })();
+        out.end_container();
+        result
     }
 }
 
-#[cfg(feature = "json")]
+impl JsonDeserialize for SmartContractParameters {
+    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
+        parameters_json::decode_smart_contract(parser)
+    }
+}
+
 impl JsonSerialize for SmartContractParameter {
     fn json_serialize(&self, out: &mut String) {
         out.push('{');
@@ -2184,12 +2653,56 @@ impl JsonSerialize for SmartContractParameter {
                 out.push(':');
                 value.json_serialize(out);
             }
+            SmartContractParameter::MaxOutputItems(value) => {
+                json::write_json_string("MaxOutputItems", out);
+                out.push(':');
+                value.json_serialize(out);
+            }
+            SmartContractParameter::MaxOutputBytes(value) => {
+                json::write_json_string("MaxOutputBytes", out);
+                out.push(':');
+                value.json_serialize(out);
+            }
         }
         out.push('}');
     }
+    fn json_serialize_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.begin_container()?;
+        let result = (|| -> Result<(), norito::json::BoundedJsonError> {
+            out.push('{')?;
+            match self {
+                SmartContractParameter::Fuel(value) => {
+                    out.push_str("\"Fuel\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                SmartContractParameter::Memory(value) => {
+                    out.push_str("\"Memory\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                SmartContractParameter::ExecutionDepth(value) => {
+                    out.push_str("\"ExecutionDepth\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                SmartContractParameter::MaxOutputItems(value) => {
+                    out.push_str("\"MaxOutputItems\":")?;
+                    value.json_serialize_to(out)?;
+                }
+                SmartContractParameter::MaxOutputBytes(value) => {
+                    out.push_str("\"MaxOutputBytes\":")?;
+                    value.json_serialize_to(out)?;
+                }
+            }
+            out.push('}')?;
+            Ok(())
+        })();
+        out.end_container();
+        result
+    }
 }
 
-#[cfg(feature = "json")]
 impl JsonDeserialize for SmartContractParameter {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         let value = json::Value::json_deserialize(parser)?;
@@ -2213,30 +2726,81 @@ impl JsonDeserialize for SmartContractParameter {
                 &payload,
                 "ExecutionDepth",
             )?)),
+            "MaxOutputItems" => Ok(Self::MaxOutputItems(json_support::expect_nonzero_u64(
+                &payload,
+                "MaxOutputItems",
+            )?)),
+            "MaxOutputBytes" => Ok(Self::MaxOutputBytes(json_support::expect_nonzero_u64(
+                &payload,
+                "MaxOutputBytes",
+            )?)),
             other => Err(json::Error::UnknownField {
                 field: other.to_owned(),
             }),
         }
     }
 }
-
 // Norito decoding now relies on derived implementations for parameter types.
-
 #[cfg(test)]
 mod tests {
-    use core::str::FromStr as _;
-
-    use iroha_primitives::json::Json;
-    // Norito core helpers for header-framed encode/decode in tests
-    use norito::codec::{DecodeAll as _, Encode as _};
-    use norito::core as norito_core;
-    use norito::json::{Number, Value};
-
     use super::*;
-    use crate::{
-        name::Name,
-        parameter::custom::{CustomParameter, CustomParameterId},
-    };
+    use crate::parameter::custom::{CustomParameter, CustomParameterId};
+    use core::str::FromStr as _;
+    use iroha_model_base::name::Name;
+    use iroha_primitives::json::Json;
+    use norito::codec::{DecodeAll as _, Encode as _};
+    use norito::json::{Number, Value};
+    #[test]
+    fn clock_drift_bound_accepts_exact_limit_and_rejects_excess_without_overflow() {
+        for value in [
+            0,
+            defaults::sumeragi::max_clock_drift_ms(),
+            MAX_CLOCK_DRIFT_BOUND_MS,
+        ] {
+            assert_eq!(validate_max_clock_drift_ms(value), Ok(()));
+        }
+        for value in [MAX_CLOCK_DRIFT_BOUND_MS + 1, u64::MAX] {
+            assert_eq!(
+                validate_max_clock_drift_ms(value),
+                Err(ClockDriftAboveBound { actual_ms: value })
+            );
+        }
+    }
+
+    #[test]
+    fn due_work_policy_checks_combined_margin_and_overflow_without_local_clock() {
+        let defaults = SumeragiParameters::default();
+        assert_eq!(defaults.due_work_max_lag_ms(), 60_000);
+        defaults.validate_clock_policy().unwrap();
+        for (drift, cadence) in [(0, 1), (1_000, 1_000), (60_000, 1_000)] {
+            let minimum = 2 * drift + 4 * cadence;
+            assert_eq!(
+                validate_due_work_clock_policy(minimum, drift, cadence),
+                Ok(())
+            );
+            assert_eq!(
+                validate_due_work_clock_policy(minimum - 1, drift, cadence),
+                Err(DueWorkClockPolicyError::BelowMinimum {
+                    actual_ms: minimum - 1,
+                    minimum_ms: minimum
+                })
+            );
+        }
+        for cadence in [0, u64::MAX / 4 + 1, u64::MAX] {
+            assert_eq!(
+                validate_due_work_clock_policy(u64::MAX, 0, cadence),
+                Err(DueWorkClockPolicyError::LowerBoundOverflow)
+            );
+        }
+        assert_eq!(
+            validate_due_work_clock_policy(u64::MAX, 2, u64::MAX / 4),
+            Err(DueWorkClockPolicyError::LowerBoundOverflow)
+        );
+        assert!(matches!(
+            validate_due_work_clock_policy(u64::MAX, MAX_CLOCK_DRIFT_BOUND_MS + 1, 1),
+            Err(DueWorkClockPolicyError::Drift(_))
+        ));
+    }
 
     #[test]
     fn set_custom_parameter() {
@@ -2247,7 +2811,6 @@ mod tests {
         params.set_parameter(Parameter::Custom(custom.clone()));
         assert_eq!(params.custom().get(&id), Some(&custom));
     }
-
     #[test]
     fn set_block_parameter() {
         let mut params = Parameters::default();
@@ -2257,78 +2820,60 @@ mod tests {
         )));
         assert_eq!(params.block().max_transactions(), max_transactions);
     }
-
     #[test]
-    fn expect_u32_accepts_valid_range() {
-        let value = Value::Number(Number::from(u64::from(u32::MAX)));
-        let parsed = super::json_support::expect_u32(&value, "value")
-            .expect("u32 should parse from JSON number");
-        assert_eq!(parsed, u32::MAX);
-    }
+    fn smart_contract_output_limits_are_governed_and_roundtrip() {
+        let mut params = Parameters::default();
+        let max_items = NonZeroU64::new(17).expect("non-zero item limit");
+        let max_bytes = NonZeroU64::new(32_768).expect("non-zero byte limit");
+        params.set_parameter(Parameter::SmartContract(
+            SmartContractParameter::MaxOutputItems(max_items),
+        ));
+        params.set_parameter(Parameter::SmartContract(
+            SmartContractParameter::MaxOutputBytes(max_bytes),
+        ));
+        params.set_parameter(Parameter::Executor(SmartContractParameter::MaxOutputItems(
+            max_items,
+        )));
+        params.set_parameter(Parameter::Executor(SmartContractParameter::MaxOutputBytes(
+            max_bytes,
+        )));
+        assert_eq!(params.smart_contract().max_output_items(), max_items);
+        assert_eq!(params.smart_contract().max_output_bytes(), max_bytes);
+        assert_eq!(params.executor().max_output_items(), max_items);
+        assert_eq!(params.executor().max_output_bytes(), max_bytes);
+        let bytes = params.encode();
+        let decoded =
+            Parameters::decode_all(&mut bytes.as_slice()).expect("decode governed parameters");
+        assert_eq!(decoded, params);
 
-    #[test]
-    fn expect_u32_rejects_out_of_range() {
-        let value = Value::Number(Number::from(u64::from(u32::MAX) + 1));
-        let err = super::json_support::expect_u32(&value, "value")
-            .expect_err("out-of-range u32 should fail");
-        assert!(err.to_string().contains("out of range"));
-    }
-
-    #[test]
-    fn sumeragi_parameter_norito_roundtrip() {
-        // Cover each variant for stability
-        let vals = [
-            SumeragiParameter::BlockTimeMs(2000),
-            SumeragiParameter::CommitTimeMs(4000),
-            SumeragiParameter::MinFinalityMs(100),
-            SumeragiParameter::PacingFactorBps(12_000),
-            SumeragiParameter::MaxClockDriftMs(1000),
-            SumeragiParameter::CollectorsK(2),
-            SumeragiParameter::RedundantSendR(2),
-            SumeragiParameter::DaEnabled(true),
-        ];
-        for v in vals {
-            // Encode as a stable (tag, value) tuple and reconstruct
-            let tag_val: (u8, u64) = match v {
-                SumeragiParameter::BlockTimeMs(x) => (0, x),
-                SumeragiParameter::CommitTimeMs(x) => (1, x),
-                SumeragiParameter::MaxClockDriftMs(x) => (2, x),
-                SumeragiParameter::CollectorsK(x) => (3, u64::from(x)),
-                SumeragiParameter::RedundantSendR(x) => (4, u64::from(x)),
-                SumeragiParameter::DaEnabled(x) => (5, u64::from(x)),
-                SumeragiParameter::MinFinalityMs(x) => (6, x),
-                SumeragiParameter::PacingFactorBps(x) => (7, u64::from(x)),
-                // Scheduling parameters are intentionally excluded from this stability test
-                // since they are optional and not part of steady-state runtime behavior.
-                // These arms satisfy exhaustiveness; they won’t be reached because
-                // `vals` above does not include these variants.
-                SumeragiParameter::NextMode(_) => {
-                    unreachable!("NextMode is not exercised in this stability test")
-                }
-                SumeragiParameter::ModeActivationHeight(_) => {
-                    unreachable!("ModeActivationHeight is not exercised in this stability test")
-                }
-            };
-            let bytes = norito_core::to_bytes(&tag_val).expect("encode");
-            let archived = norito_core::from_bytes::<(u8, u64)>(&bytes).expect("archived");
-            let (tag, val) = <(u8, u64) as norito_core::NoritoDeserialize>::deserialize(archived);
-            let dec = match tag {
-                0 => SumeragiParameter::BlockTimeMs(val),
-                1 => SumeragiParameter::CommitTimeMs(val),
-                2 => SumeragiParameter::MaxClockDriftMs(val),
-                3 => SumeragiParameter::CollectorsK(u16::try_from(val).expect("fits in u16")),
-                4 => SumeragiParameter::RedundantSendR(u8::try_from(val).expect("fits in u8")),
-                5 => SumeragiParameter::DaEnabled(val != 0),
-                6 => SumeragiParameter::MinFinalityMs(val),
-                7 => SumeragiParameter::PacingFactorBps(u32::try_from(val).expect("fits in u32")),
-                _ => unreachable!(),
-            };
-            assert_eq!(v, dec);
+        {
+            let json = norito::json::to_json(&params.smart_contract())
+                .expect("serialize smart-contract parameters");
+            let decoded: SmartContractParameters =
+                norito::json::from_str(&json).expect("decode smart-contract parameters");
+            assert_eq!(decoded.max_output_items(), max_items);
+            assert_eq!(decoded.max_output_bytes(), max_bytes);
         }
     }
 
     #[test]
-
+    fn smart_contract_output_limits_reject_zero() {
+        let json = r#"{"max_output_items":0}"#;
+        norito::json::from_str::<SmartContractParameters>(json)
+            .expect_err("zero output item limit must fail");
+        let json = r#"{"max_output_bytes":0}"#;
+        norito::json::from_str::<SmartContractParameters>(json)
+            .expect_err("zero output byte limit must fail");
+    }
+    #[test]
+    fn sumeragi_parameter_norito_roundtrip() {
+        let value = SumeragiParameter::MaxClockDriftMs(1_000);
+        let bytes = value.encode();
+        let decoded = SumeragiParameter::decode_all(&mut bytes.as_slice())
+            .expect("decode Sumeragi parameter");
+        assert_eq!(value, decoded);
+    }
+    #[test]
     fn sumeragi_parameters_norito_roundtrip() {
         let params = SumeragiParameters::default();
         // Encode as a stable tuple and reconstruct (append-only order)
@@ -2336,11 +2881,9 @@ mod tests {
         let mut cursor = bytes.as_slice();
         let dec = SumeragiParameters::decode_all(&mut cursor).expect("decode sumeragi parameters");
         assert_eq!(params, dec);
-
         // Skip bare codec path; headerful Norito is the canonical test path
-
         // JSON path: ensure defaults parse and roundtrip
-        #[cfg(feature = "json")]
+
         {
             let j = norito::json::to_json(&params).expect("json ser");
             let parsed: SumeragiParameters = norito::json::from_str(&j).expect("json de");
@@ -2348,93 +2891,400 @@ mod tests {
         }
     }
 
+    fn every_sumeragi_parameter_variant() -> [SumeragiParameter; 8] {
+        [
+            SumeragiParameter::MaxClockDriftMs(1_500),
+            SumeragiParameter::DueWorkMaxLagMs(NonZeroU64::new(75_000).unwrap()),
+            SumeragiParameter::PayloadRetryIntervalMs(NonZeroU64::new(7_000).unwrap()),
+            SumeragiParameter::ExecBudgetMs(NonZeroU64::new(3_000).unwrap()),
+            SumeragiParameter::ApplyBudgetMs(NonZeroU64::new(900).unwrap()),
+            SumeragiParameter::MaxBlockBytes(NonZeroU32::new(2 * 1024 * 1024).unwrap()),
+            SumeragiParameter::EpochLengthBlocks(NonZeroU64::new(7_200).unwrap()),
+            SumeragiParameter::DemotionWindow(NonZeroU64::new(256).unwrap()),
+        ]
+    }
+
     #[test]
-    fn sumeragi_parameters_effective_timing_clamps_to_min_finality() {
-        let params = SumeragiParameters {
-            block_time_ms: 50,
-            commit_time_ms: 40,
-            min_finality_ms: 100,
-            ..SumeragiParameters::default()
+    fn sumeragi_parameter_defaults_match_the_consensus_core() {
+        let params = SumeragiParameters::default();
+        assert_eq!(params.block_cadence_ms.get(), 1_000);
+        assert_eq!(params.payload_retry_interval_ms.get(), 5_000);
+        assert_eq!(params.exec_budget_ms.get(), 4_000);
+        assert_eq!(params.apply_budget_ms.get(), 1_000);
+        assert_eq!(params.max_block_bytes.get(), 16 * 1024 * 1024);
+        assert_eq!(params.epoch_length_blocks.get(), 3_600);
+        assert_eq!(params.demotion_window.get(), 128);
+        // The on-chain defaults are the core's §9.3 defaults and pass its §9.4 validation.
+        let chain = iroha_sumeragi::types::ChainParams {
+            block_time: params.block_cadence_ms.get(),
+            payload_retry_interval: params.payload_retry_interval_ms.get(),
+            e_max: params.exec_budget_ms.get(),
+            a_max: params.apply_budget_ms.get(),
+            max_block_bytes: params.max_block_bytes.get(),
+            epoch_length: params.epoch_length_blocks.get(),
         };
-        assert_eq!(params.effective_min_finality_ms(), 100);
-        assert_eq!(params.effective_block_time_ms(), 100);
-        assert_eq!(params.effective_commit_time_ms(), 100);
-    }
-
-    #[test]
-    fn sumeragi_parameters_effective_timing_applies_pacing_factor() {
-        let params = SumeragiParameters {
-            block_time_ms: 200,
-            commit_time_ms: 400,
-            min_finality_ms: 100,
-            pacing_factor_bps: 12_500,
-            ..SumeragiParameters::default()
-        };
-        assert_eq!(params.effective_pacing_factor_bps(), 12_500);
-        assert_eq!(params.effective_block_time_ms(), 250);
-        assert_eq!(params.effective_commit_time_ms(), 500);
-    }
-
-    #[cfg(feature = "json")]
-    #[test]
-    fn sumeragi_parameters_json_rejects_invalid_timing() {
-        let json = r#"{"block_time_ms":200,"commit_time_ms":100,"min_finality_ms":50}"#;
-        let err = norito::json::from_str::<SumeragiParameters>(json)
-            .expect_err("invalid timing should fail");
-        match err {
-            norito::json::Error::InvalidField { field, .. } => {
-                assert_eq!(field, "SumeragiParameters");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[cfg(feature = "json")]
-    #[test]
-    fn sumeragi_parameters_json_rejects_low_pacing_factor() {
-        let json = r#"{"block_time_ms":200,"commit_time_ms":200,"min_finality_ms":100,"pacing_factor_bps":9000}"#;
-        let err = norito::json::from_str::<SumeragiParameters>(json)
-            .expect_err("low pacing factor should fail");
-        match err {
-            norito::json::Error::InvalidField { field, .. } => {
-                assert_eq!(field, "SumeragiParameters");
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[cfg(feature = "json")]
-    #[test]
-    fn json_support_expect_u32_handles_range() {
-        let ok = json::Value::from(12u32);
+        assert_eq!(chain, iroha_sumeragi::types::ChainParams::default());
+        let transport =
+            iroha_sumeragi::pacemaker::minimum_transport_frame_bytes(params.max_block_bytes.get());
+        iroha_sumeragi::pacemaker::validate_chain(&chain, transport)
+            .expect("default chain parameters are valid");
         assert_eq!(
-            json_support::expect_u32(&ok, "pacing_factor_bps").expect("valid u32"),
-            12
+            SumeragiParameters::new(Duration::from_millis(1_000), Duration::ZERO).demotion_window,
+            params.demotion_window
         );
+    }
 
-        let overflow = json::Value::from(u64::from(u32::MAX) + 1);
-        let err = json_support::expect_u32(&overflow, "pacing_factor_bps")
-            .expect_err("out of range should fail");
-        match err {
-            norito::json::Error::InvalidField { field, .. } => {
-                assert_eq!(field, "pacing_factor_bps");
-            }
-            other => panic!("unexpected error: {other:?}"),
+    #[test]
+    fn sumeragi_parameter_every_variant_round_trips() {
+        for value in every_sumeragi_parameter_variant() {
+            let bytes = value.encode();
+            let decoded = SumeragiParameter::decode_all(&mut bytes.as_slice())
+                .expect("decode Sumeragi parameter");
+            assert_eq!(value, decoded);
+            let json = norito::json::to_json(&value).expect("json");
+            assert_eq!(
+                json,
+                format!("{{\"{}\":{}}}", value.json_tag(), value.value_u64())
+            );
+            let parsed: SumeragiParameter = norito::json::from_str(&json).expect("json de");
+            assert_eq!(parsed, value);
+            let wrapped = Parameter::Sumeragi(value);
+            let json = norito::json::to_json(&wrapped).expect("json");
+            let parsed: Parameter = norito::json::from_str(&json).expect("json de");
+            assert_eq!(parsed, wrapped);
         }
     }
 
+    #[test]
+    fn sumeragi_parameter_json_rejects_zero_and_out_of_range_values() {
+        for tag in [
+            "DueWorkMaxLagMs",
+            "PayloadRetryIntervalMs",
+            "ExecBudgetMs",
+            "ApplyBudgetMs",
+            "MaxBlockBytes",
+            "EpochLengthBlocks",
+            "DemotionWindow",
+        ] {
+            let json = format!("{{\"{tag}\":0}}");
+            assert!(
+                norito::json::from_str::<SumeragiParameter>(&json).is_err(),
+                "zero `{tag}` must fail"
+            );
+        }
+        assert!(
+            norito::json::from_str::<SumeragiParameter>(r#"{"MaxBlockBytes":4294967296}"#).is_err()
+        );
+        assert!(norito::json::from_str::<SumeragiParameter>(r#"{"BlockCadenceMs":1000}"#).is_err());
+        assert!(norito::json::from_str::<SumeragiParameter>(r#"{"MaxClockDriftMs":0}"#).is_ok());
+    }
+
+    #[test]
+    fn sumeragi_parameter_value_and_genesis_only() {
+        let values = every_sumeragi_parameter_variant();
+        assert_eq!(
+            values.map(|value| value.value_u64()),
+            [
+                1_500,
+                75_000,
+                7_000,
+                3_000,
+                900,
+                2 * 1024 * 1024,
+                7_200,
+                256
+            ]
+        );
+        assert_eq!(
+            values.map(|value| value.is_genesis_only()),
+            [false, false, false, false, false, false, false, true]
+        );
+        let tags = values.map(|value| value.json_tag());
+        let unique: std::collections::BTreeSet<_> = tags.iter().collect();
+        assert_eq!(unique.len(), tags.len());
+    }
+
+    #[test]
+    fn sumeragi_parameters_set_and_enumerate_every_variant() {
+        let mut params = Parameters::default();
+        for value in every_sumeragi_parameter_variant() {
+            params.set_parameter(Parameter::Sumeragi(value));
+        }
+        let sumeragi = params.sumeragi();
+        assert_eq!(sumeragi.max_clock_drift_ms, 1_500);
+        assert_eq!(sumeragi.due_work_max_lag_ms(), 75_000);
+        assert_eq!(sumeragi.payload_retry_interval_ms.get(), 7_000);
+        assert_eq!(sumeragi.exec_budget_ms.get(), 3_000);
+        assert_eq!(sumeragi.apply_budget_ms.get(), 900);
+        assert_eq!(sumeragi.max_block_bytes.get(), 2 * 1024 * 1024);
+        assert_eq!(sumeragi.epoch_length_blocks.get(), 7_200);
+        assert_eq!(sumeragi.demotion_window.get(), 256);
+        assert_eq!(
+            sumeragi.parameters().collect::<Vec<_>>(),
+            every_sumeragi_parameter_variant().to_vec()
+        );
+        // Every settable Sumeragi parameter survives the individual-parameter round trip.
+        let rebuilt: Parameters = params.parameters().collect();
+        assert_eq!(
+            rebuilt.sumeragi().parameters().collect::<Vec<_>>(),
+            every_sumeragi_parameter_variant().to_vec()
+        );
+    }
+
+    #[test]
+    fn sumeragi_parameters_json_requires_due_work_policy_and_round_trips() {
+        let parsed: SumeragiParameters =
+            norito::json::from_str(r#"{"block_cadence_ms":500,"due_work_max_lag_ms":60000}"#)
+                .expect("json de");
+        assert!(
+            norito::json::from_str::<SumeragiParameters>(r#"{"block_cadence_ms":500}"#).is_err()
+        );
+        assert!(
+            norito::json::from_str::<SumeragiParameters>(r#"{"due_work_max_lag_ms":0}"#).is_err()
+        );
+        assert_eq!(parsed.block_cadence_ms.get(), 500);
+        assert_eq!(
+            parsed.payload_retry_interval_ms,
+            defaults::sumeragi::payload_retry_interval_ms()
+        );
+        assert_eq!(
+            parsed.demotion_window,
+            defaults::sumeragi::demotion_window()
+        );
+        let custom = SumeragiParameters {
+            payload_retry_interval_ms: NonZeroU64::new(9_000).unwrap(),
+            max_block_bytes: NonZeroU32::new(1_024).unwrap(),
+            demotion_window: NonZeroU64::new(512).unwrap(),
+            ..SumeragiParameters::default()
+        };
+        let json = norito::json::to_json(&custom).expect("json");
+        for field in [
+            "\"due_work_max_lag_ms\":60000",
+            "\"payload_retry_interval_ms\":9000",
+            "\"exec_budget_ms\":4000",
+            "\"apply_budget_ms\":1000",
+            "\"max_block_bytes\":1024",
+            "\"epoch_length_blocks\":3600",
+            "\"demotion_window\":512",
+        ] {
+            assert!(json.contains(field), "{field} missing from {json}");
+        }
+        let parsed: SumeragiParameters = norito::json::from_str(&json).expect("json de");
+        assert_eq!(parsed, custom);
+        let bytes = custom.encode();
+        let decoded = SumeragiParameters::decode_all(&mut bytes.as_slice()).expect("decode");
+        assert_eq!(decoded, custom);
+        for field in [
+            "payload_retry_interval_ms",
+            "exec_budget_ms",
+            "apply_budget_ms",
+            "max_block_bytes",
+            "epoch_length_blocks",
+            "demotion_window",
+        ] {
+            let json = format!(r#"{{"{field}":0,"due_work_max_lag_ms":60000}}"#);
+            assert!(
+                norito::json::from_str::<SumeragiParameters>(&json).is_err(),
+                "zero `{field}` must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn consensus_mode_conversions_and_json() {
+        for (mode, legacy, json) in [
+            (
+                ConsensusMode::Permissioned,
+                SumeragiConsensusMode::Permissioned,
+                r#"{"mode":"permissioned","details":null}"#,
+            ),
+            (
+                ConsensusMode::Npos,
+                SumeragiConsensusMode::Npos,
+                r#"{"mode":"npos","details":null}"#,
+            ),
+        ] {
+            assert_eq!(ConsensusMode::from(legacy), mode);
+            assert_eq!(SumeragiConsensusMode::from(mode), legacy);
+            assert_eq!(norito::json::to_json(&mode).expect("json"), json);
+            assert_eq!(
+                norito::json::from_str::<ConsensusMode>(json).expect("json de"),
+                mode
+            );
+            let bytes = mode.encode();
+            assert_eq!(
+                ConsensusMode::decode_all(&mut bytes.as_slice()).expect("decode"),
+                mode
+            );
+        }
+        assert!(ConsensusMode::Permissioned.is_permissioned());
+        assert!(!ConsensusMode::Npos.is_permissioned());
+        // The consensus-module path keeps resolving to the same type until WP9.
+        let consensus_mode: crate::block::consensus::ConsensusMode = ConsensusMode::Npos;
+        assert_eq!(consensus_mode, ConsensusMode::Npos);
+    }
+
+    #[test]
+    fn sumeragi_parameters_json_rejects_zero_cadence() {
+        let json = r#"{"block_cadence_ms":0}"#;
+        norito::json::from_str::<SumeragiParameters>(json).expect_err("zero cadence must fail");
+    }
+
+    #[test]
+    fn sumeragi_parameters_json_rejects_every_retired_field() {
+        for field in [
+            "block_time_ms",
+            "commit_time_ms",
+            "min_finality_ms",
+            "pacing_factor_bps",
+            "collectors_k",
+            "collectors_redundant_send_r",
+            "da_enabled",
+            "next_mode",
+            "mode_activation_height",
+        ] {
+            let json = format!(r#"{{"block_cadence_ms":100,"{field}":1}}"#);
+            assert!(
+                norito::json::from_str::<SumeragiParameters>(&json).is_err(),
+                "retired field `{field}` must fail"
+            );
+        }
+    }
+    #[test]
+    fn sumeragi_npos_retains_original_decoder_refusal_and_retries_same_bytes() {
+        let expected = SumeragiNposParameters::default();
+        let custom = expected.clone().into_custom_parameter();
+        let original = custom.payload().get().clone();
+        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 64);
+        let error = norito::with_decode_limits_scope(limits, || {
+            SumeragiNposParameters::from_custom_parameter(&custom)
+        })
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            norito::json::Error::DecodeResource(
+                norito::core::DecodeResourceError::TotalAllocationExceeded { limit: 0, .. }
+            )
+        ));
+        assert_eq!(custom.payload().get(), &original);
+        assert_eq!(
+            SumeragiNposParameters::from_custom_parameter(&custom).unwrap(),
+            Some(expected)
+        );
+        let foreign =
+            CustomParameter::new("unrelated_parameter".parse().unwrap(), Json::new(false));
+        assert!(
+            norito::with_decode_limits_scope(limits, || {
+                SumeragiNposParameters::from_custom_parameter(&foreign)
+            })
+            .unwrap()
+            .is_none()
+        );
+        let malformed =
+            CustomParameter::new(SumeragiNposParameters::parameter_id(), Json::new(false));
+        assert!(
+            matches!(SumeragiNposParameters::from_custom_parameter(&malformed), Err(error)
+            if !error.is_decode_resource_limit())
+        );
+        let invalid = SumeragiNposParameters {
+            max_validators: 5,
+            ..SumeragiNposParameters::default()
+        };
+        assert!(matches!(
+            SumeragiNposParameters::from_custom_parameter(&invalid.into_custom_parameter()),
+            Err(norito::json::Error::InvalidField { .. })
+        ));
+    }
+
+    #[test]
+    fn sumeragi_npos_synthetic_identity_is_exact_and_validation_never_allocates() {
+        use crate::{
+            amx_prepare_streaming_allocations::PhysicalObservation, asset::AssetDefinitionId,
+        };
+
+        let synthetic = AssetDefinitionId::derive_from_components(
+            iroha_model_base::domain::DomainId::parse_fully_qualified("nexus.universal").unwrap(),
+            "xor".parse().unwrap(),
+        );
+        assert_eq!(
+            AssetDefinitionId::from_uuid_bytes(
+                SumeragiNposParameters::REJECTED_SYNTHETIC_XOR_ASSET_BYTES,
+            )
+            .unwrap(),
+            synthetic
+        );
+        let valid = SumeragiNposParameters::default();
+        let zero_seed = SumeragiNposParameters {
+            epoch_seed: [0; 32],
+            ..valid.clone()
+        };
+        let synthetic_and_zero_seed = SumeragiNposParameters {
+            xor_asset_definition_id: synthetic,
+            ..zero_seed.clone()
+        };
+        for (parameters, expected) in [
+            (&valid, Ok(())),
+            (&zero_seed, Err("epoch_seed must not be all zero")),
+            (
+                &synthetic_and_zero_seed,
+                Err(
+                    "NPoS must use the network's canonical XOR asset, not synthetic nexus.universal/xor",
+                ),
+            ),
+        ] {
+            let observation = PhysicalObservation::start();
+            let result = parameters.validate();
+            let requests = observation.snapshot().requests();
+            drop(observation);
+            assert_eq!(requests, [0; 3]);
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[test]
+    fn sumeragi_npos_rejects_retired_unsupported_election_controls() {
+        let expected = SumeragiNposParameters::default();
+        let canonical = norito::json::to_value(&expected).expect("canonical NPoS parameters");
+        let custom = CustomParameter::new(
+            SumeragiNposParameters::parameter_id(),
+            Json::from_norito_value_ref(&canonical).unwrap(),
+        );
+        assert_eq!(
+            SumeragiNposParameters::from_custom_parameter(&custom).unwrap(),
+            Some(expected)
+        );
+        for field in [
+            "max_nominator_concentration_pct",
+            "seat_band_pct",
+            "max_entity_correlation_pct",
+        ] {
+            for value in [0_u64, 25, 100] {
+                let mut retired = canonical.clone();
+                retired
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(field.into(), value.into());
+                let custom = CustomParameter::new(
+                    SumeragiNposParameters::parameter_id(),
+                    Json::from_norito_value_ref(&retired).unwrap(),
+                );
+                assert!(
+                    SumeragiNposParameters::from_custom_parameter(&custom).is_err(),
+                    "unsupported signed policy {field}={value} must not be ignored"
+                );
+            }
+        }
+    }
     #[test]
     fn sumeragi_npos_from_custom_parameter_rejects_string_wrapped_payload() {
         let expected = SumeragiNposParameters::default();
         let wrapped = Json::new(norito::json::to_json(&expected).expect("serialize npos payload"));
         let custom = CustomParameter::new(SumeragiNposParameters::parameter_id(), wrapped);
-
         assert!(
-            SumeragiNposParameters::from_custom_parameter(&custom).is_none(),
+            SumeragiNposParameters::from_custom_parameter(&custom).is_err(),
             "string-wrapped compatibility payload must be rejected"
         );
     }
-
     #[test]
     fn sumeragi_npos_from_custom_parameter_rejects_numeric_string_payload() {
         let expected = SumeragiNposParameters::default();
@@ -2444,16 +3294,7 @@ mod tests {
             .as_object_mut()
             .expect("npos payload should serialize as object");
         for field in [
-            "k_aggregators",
-            "redundant_send_r",
-            "vrf_commit_window_blocks",
-            "vrf_reveal_window_blocks",
             "max_validators",
-            "min_self_bond",
-            "min_nomination_bond",
-            "max_nominator_concentration_pct",
-            "seat_band_pct",
-            "max_entity_correlation_pct",
             "finality_margin_blocks",
             "evidence_horizon_blocks",
             "activation_lag_blocks",
@@ -2468,17 +3309,23 @@ mod tests {
                 .unwrap_or_else(|| panic!("`{field}` should serialize as number"));
             *value = norito::json::Value::String(number.to_string());
         }
+        for field in ["min_self_bond", "min_nomination_bond"] {
+            assert!(
+                map.get(field)
+                    .and_then(norito::json::Value::as_str)
+                    .is_some(),
+                "Quantity field `{field}` must retain its canonical JSON string encoding"
+            );
+        }
         let custom = CustomParameter::new(
             SumeragiNposParameters::parameter_id(),
             Json::from_norito_value_ref(&payload).expect("serialize compatibility payload"),
         );
-
         assert!(
-            SumeragiNposParameters::from_custom_parameter(&custom).is_none(),
+            SumeragiNposParameters::from_custom_parameter(&custom).is_err(),
             "numeric-string compatibility payload must be rejected"
         );
     }
-
     #[test]
     fn sumeragi_npos_from_custom_parameter_accepts_epoch_seed_hex_string_payload() {
         let expected = SumeragiNposParameters::default();
@@ -2497,16 +3344,15 @@ mod tests {
             "epoch_seed".to_owned(),
             norito::json::Value::String(hex_seed),
         );
-
         let custom = CustomParameter::new(
             SumeragiNposParameters::parameter_id(),
             Json::from_norito_value_ref(&payload).expect("serialize compatibility payload"),
         );
         let decoded = SumeragiNposParameters::from_custom_parameter(&custom)
-            .expect("decode hex epoch seed payload");
+            .expect("decode hex epoch seed payload")
+            .expect("matching policy identifier");
         assert_eq!(decoded, expected);
     }
-
     #[test]
     fn sumeragi_npos_from_custom_parameter_rejects_epoch_seed_with_nested_quotes() {
         let expected = SumeragiNposParameters::default();
@@ -2525,20 +3371,18 @@ mod tests {
             "epoch_seed".to_owned(),
             norito::json::Value::String(format!("\"{hex_seed}\"")),
         );
-
         let custom = CustomParameter::new(
             SumeragiNposParameters::parameter_id(),
             Json::from_norito_value_ref(&payload).expect("serialize compatibility payload"),
         );
         assert!(
-            SumeragiNposParameters::from_custom_parameter(&custom).is_none(),
+            SumeragiNposParameters::from_custom_parameter(&custom).is_err(),
             "nested-quoted compatibility payload must be rejected"
         );
     }
-
     #[test]
-    fn sumeragi_npos_from_custom_parameter_accepts_real_chain_payload() {
-        let payload = r#"{"epoch_seed":"0000000000000000000000000000000000000000000000000000000000000000","k_aggregators":3,"redundant_send_r":3,"vrf_commit_window_blocks":100,"vrf_reveal_window_blocks":40,"max_validators":128,"min_self_bond":1000,"min_nomination_bond":1,"max_nominator_concentration_pct":25,"seat_band_pct":5,"max_entity_correlation_pct":25,"finality_margin_blocks":8,"evidence_horizon_blocks":7200,"activation_lag_blocks":1,"slashing_delay_blocks":259200,"epoch_length_blocks":3600}"#;
+    fn sumeragi_npos_from_custom_parameter_accepts_valid_payload() {
+        let payload = r#"{"activation_lag_blocks":1,"epoch_length_blocks":3600,"epoch_seed":"1111111111111111111111111111111111111111111111111111111111111111","evidence_horizon_blocks":7200,"finality_margin_blocks":8,"max_validators":31,"min_nomination_bond":"1","min_self_bond":"1000","slashing_delay_blocks":3600,"xor_asset_definition_id":"6TEAJqbb8oEPmLncoNiMRbLEK6tw"}"#;
         let custom = CustomParameter::new(
             SumeragiNposParameters::parameter_id(),
             payload
@@ -2546,21 +3390,167 @@ mod tests {
                 .expect("fixture payload should be valid json"),
         );
         assert!(
-            SumeragiNposParameters::from_custom_parameter(&custom).is_some(),
+            SumeragiNposParameters::from_custom_parameter(&custom)
+                .unwrap()
+                .is_some(),
             "real chain payload should decode"
         );
     }
-
     #[test]
-    fn sumeragi_npos_from_custom_parameter_rejects_trailing_comma_payload() {
-        let payload = r#"{"epoch_seed":"0000000000000000000000000000000000000000000000000000000000000000","k_aggregators":3,"redundant_send_r":3,"vrf_commit_window_blocks":100,"vrf_reveal_window_blocks":40,"max_validators":128,"min_self_bond":1,"min_nomination_bond":1,"max_nominator_concentration_pct":25,"seat_band_pct":100,"max_entity_correlation_pct":25,"finality_margin_blocks":8,"evidence_horizon_blocks":7200,"activation_lag_blocks":1,"slashing_delay_blocks":259200,"epoch_length_blocks":3600,}"#;
-        let custom = CustomParameter::new(
-            SumeragiNposParameters::parameter_id(),
-            Json::from_string_unchecked(payload.to_owned()),
+    fn sumeragi_npos_rejects_accountability_window_beyond_committed_capacity() {
+        let mut parameters = SumeragiNposParameters {
+            slashing_delay_blocks: 3_601,
+            ..SumeragiNposParameters::default()
+        };
+        assert_eq!(
+            parameters.validate(),
+            Err(
+                "evidence_horizon_blocks + slashing_delay_blocks must not exceed three epoch lengths"
+            )
+        );
+
+        parameters.slashing_delay_blocks = 3_600;
+        parameters
+            .validate()
+            .expect("four complete validator rosters fit the committed evidence table");
+    }
+    #[test]
+    fn sumeragi_npos_json_rejects_missing_and_zero_epoch_seed() {
+        let valid = norito::json::to_value(&SumeragiNposParameters::default())
+            .expect("serialize valid NPoS parameters");
+        for retired in ["k_aggregators", "redundant_send_r", "unknown"] {
+            let mut payload = valid.clone();
+            payload
+                .as_object_mut()
+                .expect("NPoS payload object")
+                .insert(retired.to_owned(), norito::json::Value::from(1_u64));
+            assert!(
+                norito::json::value::from_value::<SumeragiNposParameters>(payload).is_err(),
+                "unknown or retired field `{retired}` must fail closed"
+            );
+        }
+        let mut missing = valid.clone();
+        missing
+            .as_object_mut()
+            .expect("NPoS payload object")
+            .remove("epoch_seed");
+        assert!(
+            norito::json::value::from_value::<SumeragiNposParameters>(missing).is_err(),
+            "missing signed epoch seed must fail"
+        );
+        let mut zero = valid;
+        zero.as_object_mut().expect("NPoS payload object").insert(
+            "epoch_seed".to_owned(),
+            norito::json::Value::String("00".repeat(32)),
         );
         assert!(
-            SumeragiNposParameters::from_custom_parameter(&custom).is_none(),
-            "trailing-comma compatibility payload must be rejected"
+            norito::json::value::from_value::<SumeragiNposParameters>(zero).is_err(),
+            "all-zero signed epoch seed must fail"
+        );
+    }
+
+    fn handshake_metadata_fixture() -> ConsensusHandshakeMetadata {
+        ConsensusHandshakeMetadata {
+            mode: SumeragiConsensusMode::Permissioned,
+            block_cadence_ms: NonZeroU64::new(1_000).unwrap(),
+            wire_protocol_version: u32::from(crate::sumeragi::PROTOCOL_VERSION),
+            consensus_fingerprint: ConsensusFingerprint::new([0xab; 32]),
+            sumeragi_context:
+                crate::block::consensus::SumeragiGenesisContextParameters::recommended(),
+        }
+    }
+
+    #[test]
+    fn handshake_metadata_rejects_arbitrary_bls_domain() {
+        let mut value = norito::json::to_value(&handshake_metadata_fixture())
+            .expect("serialize handshake metadata");
+        value.as_object_mut().expect("metadata object").insert(
+            "bls_domain".to_owned(),
+            Value::String("attacker-selected-domain".to_owned()),
+        );
+        norito::json::value::from_value::<ConsensusHandshakeMetadata>(value)
+            .expect_err("BLS domain is mode-derived and must not be accepted from genesis");
+    }
+
+    #[test]
+    fn handshake_metadata_requires_signed_sumeragi_context_and_rejects_retired_authority() {
+        let fixture = handshake_metadata_fixture();
+        let value = norito::json::to_value(&fixture).expect("serialize handshake metadata");
+        let mut missing = value.clone();
+        missing
+            .as_object_mut()
+            .expect("metadata object")
+            .remove("sumeragi_context");
+        norito::json::value::from_value::<ConsensusHandshakeMetadata>(missing)
+            .expect_err("signed Sumeragi context must be mandatory");
+        let mut retired = value;
+        retired.as_object_mut().expect("metadata object").insert(
+            "kagemusha_mint_finality".to_owned(),
+            Value::Object(std::collections::BTreeMap::default()),
+        );
+        norito::json::value::from_value::<ConsensusHandshakeMetadata>(retired)
+            .expect_err("the retired mint-finality authority is an unknown field");
+    }
+
+    #[test]
+    fn handshake_metadata_validation_is_strict() {
+        let baseline = handshake_metadata_fixture();
+        baseline.validate().expect("canonical metadata");
+        for version in [0, 2, 3, 4, 5, 7, 8, 99] {
+            let mut bad_version = baseline;
+            bad_version.wire_protocol_version = version;
+            assert!(
+                bad_version.validate().is_err(),
+                "retired or unsupported version {version}"
+            );
+        }
+        let mut bad_context = baseline;
+        bad_context.sumeragi_context.da_layout.parity_shards = 0;
+        assert!(bad_context.validate().is_err());
+    }
+
+    #[test]
+    fn handshake_metadata_rejects_legacy_and_noncanonical_fingerprint_shapes() {
+        let baseline = handshake_metadata_fixture();
+        for malformed in [
+            "ab".repeat(32),
+            format!("0x{}", "AB".repeat(32)),
+            format!("0x{}", "ab".repeat(31)),
+        ] {
+            let mut value = norito::json::to_value(&baseline).expect("serialize metadata");
+            value
+                .as_object_mut()
+                .expect("metadata object")
+                .insert("consensus_fingerprint".to_owned(), Value::String(malformed));
+            norito::json::value::from_value::<ConsensusHandshakeMetadata>(value)
+                .expect_err("noncanonical fingerprint must fail");
+        }
+        let mut legacy = norito::json::to_value(&baseline).expect("serialize metadata");
+        let fields = legacy.as_object_mut().expect("metadata object");
+        fields.insert(
+            "wire_proto_versions".to_owned(),
+            Value::Array(vec![Value::Number(Number::U64(u64::from(
+                crate::sumeragi::PROTOCOL_VERSION,
+            )))]),
+        );
+        norito::json::value::from_value::<ConsensusHandshakeMetadata>(legacy)
+            .expect_err("legacy plural protocol list must fail");
+    }
+    #[test]
+    fn default_ivm_heap_limits_fill_the_abi_v1_window() {
+        let parameters = Parameters::default();
+        assert_eq!(
+            parameters.smart_contract().memory().get(),
+            IVM_HEAP_MAX_BYTES
+        );
+        assert_eq!(parameters.executor().memory().get(), IVM_HEAP_MAX_BYTES);
+    }
+    #[test]
+    fn sumeragi_npos_from_custom_parameter_rejects_trailing_comma_payload() {
+        let payload = r#"{"xor_asset_definition_id":"6TEAJqbb8oEPmLncoNiMRbLEK6tw","epoch_seed":"1111111111111111111111111111111111111111111111111111111111111111","max_validators":31,"min_self_bond":"1","min_nomination_bond":"1","finality_margin_blocks":8,"evidence_horizon_blocks":7200,"activation_lag_blocks":1,"slashing_delay_blocks":3600,"epoch_length_blocks":3600,}"#;
+        assert!(
+            Json::from_raw_json(payload.to_owned()).is_err(),
+            "invalid JSON must be rejected before it can enter a custom parameter"
         );
     }
 }

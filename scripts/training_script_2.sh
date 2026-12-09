@@ -205,11 +205,11 @@ TARGET_DIR="$(resolve_dir "${CARGO_TARGET_DIR:-target}")"
 export CARGO_TARGET_DIR="${TARGET_DIR}"
 
 if [[ "$DO_BUILD" == true ]]; then
-  echo "Building kagami/irohad/iroha ($PROFILE)..."
+  echo "Building kagami/iroha3d/iroha ($PROFILE)..."
   if [[ "$PROFILE" == "release" ]]; then
-    (cd "$REPO_ROOT" && "${cargo_runner[@]}" -- build --release --bin kagami --bin irohad --bin iroha)
+    (cd "$REPO_ROOT" && "${cargo_runner[@]}" -- build --release --bin kagami --bin iroha3d --bin iroha)
   else
-    (cd "$REPO_ROOT" && "${cargo_runner[@]}" -- build --bin kagami --bin irohad --bin iroha)
+    (cd "$REPO_ROOT" && "${cargo_runner[@]}" -- build --bin kagami --bin iroha3d --bin iroha)
   fi
 fi
 
@@ -225,7 +225,7 @@ else
   KAGAMI_BIN=""
 fi
 
-IROHAD_BIN="${IROHAD_BIN:-"$TARGET_DIR/$PROFILE/irohad"}"
+IROHAD_BIN="${IROHAD_BIN:-"$TARGET_DIR/$PROFILE/iroha3d"}"
 IROHA_BIN="${IROHA_BIN:-"$TARGET_DIR/$PROFILE/iroha"}"
 PEER_STATUS_NAMES=()
 PEER_STATUS_URLS=()
@@ -530,7 +530,7 @@ dump_reuse_stall_diagnostics() {
     local pid
     pid="$(cat "$pidfile" 2>/dev/null || true)"
     [[ -n "$pid" ]] || continue
-    if kill -0 "$pid" 2>/dev/null; then
+    if pid_is_running "$pid"; then
       echo "[run $run] $(basename "$pidfile") pid=${pid} state=alive" >&2
     else
       echo "[run $run] $(basename "$pidfile") pid=${pid} state=stale" >&2
@@ -540,7 +540,7 @@ dump_reuse_stall_diagnostics() {
   for log in "$run_dir"/peer*.log; do
     [[ -f "$log" ]] || continue
     echo "[run $run] $(basename "$log") recent relevant lines:" >&2
-    if ! rg -n "queue_size|view change|view_changes|timeout|stall|panic|error|warn|availability|RBC|consensus" "$log" | tail -n 20 >&2; then
+    if ! rg -n "queue_size|view change|view_changes|timeout|stall|panic|error|warn|availability|consensus" "$log" | tail -n 20 >&2; then
       tail -n 20 "$log" >&2 || true
     fi
   done
@@ -664,13 +664,13 @@ resolve_multisig_account_by_spec() {
   local expected_spec_json="$2"
   local accounts_json=""
   accounts_json="$(retry_list_json "multisig account discovery" 3 1 \
-    "$IROHA_BIN" --config "$cfg" ledger account list all --verbose)" || return 1
+    "$IROHA_BIN" --config "$cfg" --output-format json account list --all)" || return 1
   ACCOUNTS_PAYLOAD="$accounts_json" EXPECTED_SPEC_JSON="$expected_spec_json" python3 - <<'PY'
 import json
 import os
 import sys
 
-accounts = json.loads(os.environ["ACCOUNTS_PAYLOAD"])
+accounts = json.loads(os.environ["ACCOUNTS_PAYLOAD"])["items"]
 expected = json.loads(os.environ["EXPECTED_SPEC_JSON"])
 matches = []
 for account in accounts:
@@ -793,21 +793,23 @@ print(data["i105"]["value"])
 PY
 }
 
-read_domain() {
-  read_toml_string "domain" "$1"
-}
-
 generate_client_configs() {
   local base_config="$1"
   local out_dir="$2"
-  local domain="$3"
-  local seed_prefix="$4"
-  local names_csv="$5"
+  local seed_material="$3"
+  local names_csv="$4"
+  local seed_hex
+  seed_hex="$(python3 - "$seed_material" <<'PY'
+import hashlib
+import sys
+
+print(hashlib.sha256(sys.argv[1].encode("utf-8")).hexdigest())
+PY
+)"
   "$KAGAMI_BIN" advanced client-configs \
     --base-config "$base_config" \
     --out-dir "$out_dir" \
-    --domain "$domain" \
-    --seed-prefix "$seed_prefix" \
+    --seed-hex "$seed_hex" \
     --names "$names_csv"
 }
 
@@ -819,11 +821,35 @@ require_kagami_bin() {
   return 1
 }
 
+pid_matches_localnet_peer() {
+  local pid="$1"
+  local config_path="$2"
+  local command_line
+
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  command -v ps >/dev/null 2>&1 || return 1
+  command_line="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+  [[ -n "$command_line" ]] || return 1
+  printf '%s' "$command_line" | grep -F -- "--config $config_path" >/dev/null \
+    || printf '%s' "$command_line" | grep -F -- "--config=$config_path" >/dev/null
+}
+
+pid_is_running() {
+  local pid="$1"
+
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  command -v ps >/dev/null 2>&1 || return 0
+  ps -p "$pid" -o pid= >/dev/null 2>&1
+}
+
 stop_localnet() {
   local run_dir="$1"
-  if [[ -f "$run_dir/stop.sh" ]]; then
-    (cd "$run_dir" && ./stop.sh) || true
-  fi
+  local run_dir_abs
+  local had_live=0
+  local had_error=0
+  local pidfile pid peer_name config_path
+
+  run_dir_abs="$(cd "$run_dir" 2>/dev/null && pwd || printf '%s' "$run_dir")"
   for pidfile in "$run_dir"/peer*.pid; do
     [[ -f "$pidfile" ]] || continue
     pid="$(cat "$pidfile" 2>/dev/null || true)"
@@ -831,18 +857,41 @@ stop_localnet() {
       rm -f "$pidfile"
       continue
     fi
+    if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
+      echo "[localnet] removing malformed pidfile $pidfile (pid=$pid)" >&2
+      rm -f "$pidfile"
+      continue
+    fi
+    if ! pid_is_running "$pid"; then
+      rm -f "$pidfile"
+      continue
+    fi
+    peer_name="$(basename "$pidfile" .pid)"
+    config_path="$run_dir_abs/${peer_name}.toml"
+    if ! pid_matches_localnet_peer "$pid" "$config_path"; then
+      echo "[localnet] leaving $pidfile in place: live pid $pid does not match $config_path" >&2
+      had_error=1
+      continue
+    fi
+    kill "$pid" 2>/dev/null || true
     for _ in {1..40}; do
-      if kill -0 "$pid" 2>/dev/null; then
+      if pid_is_running "$pid"; then
         sleep 0.25
       else
         break
       fi
     done
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -9 "$pid" 2>/dev/null || true
+    if pid_is_running "$pid"; then
+      echo "[localnet] refusing to remove $run_dir while peer $peer_name pid $pid is still running" >&2
+      had_live=1
+      continue
     fi
     rm -f "$pidfile"
   done
+
+  if [[ "$had_live" -ne 0 || "$had_error" -ne 0 ]]; then
+    return 1
+  fi
 }
 
 port_is_free() {
@@ -927,7 +976,7 @@ verify_peers_started() {
     [[ -f "$pidfile" ]] || continue
     pid="$(cat "$pidfile" 2>/dev/null || true)"
     [[ -n "$pid" ]] || continue
-    if ! kill -0 "$pid" 2>/dev/null; then
+    if ! pid_is_running "$pid"; then
       dead_peers+=("$(basename "$pidfile" .pid)")
     fi
   done
@@ -947,7 +996,7 @@ verify_peers_started() {
 }
 
 cleanup_run_dir=""
-trap 'if [[ -n "${cleanup_run_dir:-}" ]]; then stop_localnet "$cleanup_run_dir"; fi' EXIT
+trap 'if [[ -n "${cleanup_run_dir:-}" ]]; then stop_localnet "$cleanup_run_dir" || true; fi' EXIT
 
 successes=0
 failures=0
@@ -960,7 +1009,11 @@ for run in $(seq 1 "$RUNS"); do
   reuse_existing_run=false
   echo ""
   echo "[run $run/$RUNS] generating localnet..."
-  stop_localnet "$run_dir"
+  if ! stop_localnet "$run_dir"; then
+    echo "[run $run] run dir has live or mismatched pidfiles; not regenerating $run_dir" >&2
+    failures=$((failures + 1))
+    continue
+  fi
   if [[ -e "$run_dir" ]]; then
     if [[ "$FORCE" == true ]]; then
       rm -rf "$run_dir"
@@ -986,8 +1039,7 @@ for run in $(seq 1 "$RUNS"); do
       continue
     fi
 
-    if ! "$KAGAMI_BIN" localnet \
-        --build-line "iroha3" \
+    if ! "$KAGAMI_BIN" localnet generate \
         --out-dir "$run_dir" \
         --peers "$PEERS" \
         --seed "$SEED" \
@@ -1063,7 +1115,6 @@ for run in $(seq 1 "$RUNS"); do
   fi
 
   client_cfg="$run_dir/client.toml"
-  domain="$(read_domain "$client_cfg")"
   sender_pub="$(read_public_key "$client_cfg")"
   sender_account="$(public_key_to_i105 "$sender_pub")"
   asset_def="$TRAINING_ASSET_DEFINITION_ID"
@@ -1071,7 +1122,7 @@ for run in $(seq 1 "$RUNS"); do
 
   clients_dir="$run_dir/clients"
   if [[ "$reuse_existing_run" == true ]]; then
-    if [[ ! -f "$clients_dir/sig1.toml" ]] || [[ ! -f "$clients_dir/sig2.toml" ]] || [[ ! -f "$clients_dir/sig3.toml" ]] || [[ ! -f "$clients_dir/multisig.toml" ]]; then
+    if [[ ! -f "$clients_dir/sig1.toml" ]] || [[ ! -f "$clients_dir/sig2.toml" ]] || [[ ! -f "$clients_dir/sig3.toml" ]]; then
       echo "[run $run] existing run dir is missing generated client configs under $clients_dir" >&2
       stop_localnet "$run_dir"
       cleanup_run_dir=""
@@ -1081,9 +1132,9 @@ for run in $(seq 1 "$RUNS"); do
   else
     rm -rf "$clients_dir"
     mkdir -p "$clients_dir"
-    client_seed_prefix="${SEED}-clients-${run}"
+    client_seed_material="${SEED}-clients-${run}"
     client_names="recipient,sig1,sig2,sig3,multisig"
-    if ! generate_client_configs "$client_cfg" "$clients_dir" "$domain" "$client_seed_prefix" "$client_names"; then
+    if ! generate_client_configs "$client_cfg" "$clients_dir" "$client_seed_material" "$client_names"; then
       echo "[run $run] kagami client-configs failed" >&2
       stop_localnet "$run_dir"
       cleanup_run_dir=""
@@ -1117,7 +1168,7 @@ for run in $(seq 1 "$RUNS"); do
   fi
   recipient_account="$(public_key_to_i105 "$recipient_pub")"
   if ! retry_cmd_allow_existing "$reuse_existing_run" "recipient account register" 3 2 \
-      "$IROHA_BIN" --config "$client_cfg" ledger account register --id "$recipient_account"; then
+      "$IROHA_BIN" --config "$client_cfg" account register --id "$recipient_account"; then
     asset_ok=false
   elif ! wait_for_account "$client_cfg" "$recipient_account"; then
     asset_ok=false
@@ -1136,7 +1187,6 @@ for run in $(seq 1 "$RUNS"); do
   sig1_cfg="$clients_dir/sig1.toml"
   sig2_cfg="$clients_dir/sig2.toml"
   sig3_cfg="$clients_dir/sig3.toml"
-  multisig_cfg="$clients_dir/multisig.toml"
   if ! sig1_pub="$(read_public_key "$sig1_cfg")"; then
     echo "[run $run] failed to read sig1 public key" >&2
     multisig_ok=false
@@ -1149,29 +1199,23 @@ for run in $(seq 1 "$RUNS"); do
     echo "[run $run] failed to read sig3 public key" >&2
     multisig_ok=false
   fi
-  if ! multisig_pub="$(read_public_key "$multisig_cfg")"; then
-    echo "[run $run] failed to read multisig public key" >&2
-    multisig_ok=false
-  fi
   sig1_account="$(public_key_to_i105 "$sig1_pub")"
   sig2_account="$(public_key_to_i105 "$sig2_pub")"
   sig3_account="$(public_key_to_i105 "$sig3_pub")"
 
   for acct in "$sig1_account" "$sig2_account" "$sig3_account"; do
     if ! retry_cmd_allow_existing "$reuse_existing_run" "signatory account register" 3 2 \
-        "$IROHA_BIN" --config "$client_cfg" ledger account register --id "$acct"; then
+        "$IROHA_BIN" --config "$client_cfg" account register --id "$acct"; then
       multisig_ok=false
     elif ! wait_for_account "$client_cfg" "$acct"; then
       multisig_ok=false
     fi
   done
 
-  multisig_seed_account="$(public_key_to_i105 "$multisig_pub")"
   multisig_spec_json="$(build_multisig_spec_json 3 120000 "$sig1_account" "$sig2_account" "$sig3_account")"
 
   if ! retry_cmd_allow_existing "$reuse_existing_run" "multisig register" 3 2 \
       "$IROHA_BIN" --config "$client_cfg" ledger multisig register \
-      --account "$multisig_seed_account" \
       --signatories "$sig1_account" "$sig2_account" "$sig3_account" \
       --weights 1 1 1 \
       --quorum 3 \
@@ -1186,7 +1230,7 @@ for run in $(seq 1 "$RUNS"); do
   propose_output=""
   instructions_hash=""
   if propose_output="$(retry_cmd_output "multisig propose" 3 2 bash -c \
-    "echo '\"congratulations\"' | \"$IROHA_BIN\" --machine --config \"$sig1_cfg\" -o --output-format json ledger account meta set --id \"$multisig_account\" --key success_marker | \"$IROHA_BIN\" --machine --config \"$sig1_cfg\" --output-format text ledger multisig propose --account \"$multisig_account\"")"; then
+    "echo '\"congratulations\"' | \"$IROHA_BIN\" --machine --config \"$sig1_cfg\" --emit-instructions --output-format json account meta set --id \"$multisig_account\" --key success_marker | \"$IROHA_BIN\" --machine --config \"$sig1_cfg\" --output-format text ledger multisig propose --account \"$multisig_account\"")"; then
     instructions_hash="$(printf '%s\n' "$propose_output" | sed -n 's/^instructions_hash: //p' | head -n 1)"
     if [[ -z "$instructions_hash" ]]; then
       echo "[run $run] failed to parse multisig instructions hash" >&2
@@ -1245,9 +1289,9 @@ for run in $(seq 1 "$RUNS"); do
     fi
   fi
 
-  if rg -n "DA availability still missing \\(advisory\\)" "$run_dir"/peer*.log >/dev/null 2>&1; then
+  if rg -n "DA availability gate still active|DA availability still missing \\(advisory\\)" "$run_dir"/peer*.log >/dev/null 2>&1; then
     warn_availability=$((warn_availability + 1))
-    echo "[run $run] warning: DA availability still missing (advisory) detected"
+    echo "[run $run] warning: DA availability gate still active detected"
   fi
   if rg -n "DAG fingerprint mismatch" "$run_dir"/peer*.log >/dev/null 2>&1; then
     warn_dag=$((warn_dag + 1))

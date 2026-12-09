@@ -1,46 +1,48 @@
 [package]
 name = "mochi-core"
+autotests = false
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
-description = "Core supervisor library for the MOCHI local Iroha network GUI."
+description = "Shared-workspace desktop observations and transaction composition."
 
 [lib]
 path = "src/lib.rs"
 
 [features]
-default = ["governance", "bridge", "fast_dsl"]
-governance = []
-bridge = []
-fast_dsl = ["iroha_data_model/fast_dsl"]
-schema-structural = []
-compact-len = []
-packed-struct = []
+test = []
 
 [dependencies]
-iroha_crypto = { workspace = true, features = ["std", "rand"] }
-iroha_data_model = { workspace = true, features = ["http", "transparent_api"] }
+iroha_model_base = { workspace = true }
+iroha_config.workspace = true
+iroha = { workspace = true }
+iroha_deploy = { workspace = true }
+iroha_contract_deploy = { path = "../../crates/iroha_contract_deploy" }
+musubi = { path = "../../crates/musubi" }
+iroha_crypto = { workspace = true, features = ["consensus"], default-features = false }
+iroha_data_model = { workspace = true, features = ["application-model", "http", "transparent_api"], default-features = false }
 iroha_executor_data_model = { workspace = true }
-iroha_genesis = { workspace = true }
 iroha_primitives = { workspace = true }
 iroha_test_samples = { workspace = true }
-iroha_telemetry = { workspace = true }
-norito = { workspace = true }
+iroha_torii_shared = { workspace = true }
+kotodama_lang = { path = "../../crates/kotodama_lang" }
+norito = { workspace = true, default-features = false, features = ["node-codec"] }
 thiserror = { workspace = true }
-toml = { workspace = true }
 color-eyre = { workspace = true }
-reqwest = { workspace = true, features = ["rustls-tls"] }
+reqwest = { workspace = true, features = ["rustls", "query"] }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
-tokio-tungstenite = { workspace = true }
-tokio-stream = { workspace = true }
+futures = { workspace = true, features = ["std", "async-await"] }
 url = { workspace = true }
 iroha_version = { workspace = true }
-once_cell = { workspace = true }
 base64 = { workspace = true }
-izanami = { path = "../../crates/izanami" }
+rand = { workspace = true }
+tempfile = { workspace = true }
 
 [dev-dependencies]
-futures = { workspace = true, features = ["std", "async-await"] }
-tempfile = { workspace = true }
-httpmock = "0.8.2"
+tokio-tungstenite = { workspace = true }
+httpmock = "0.9.0"
+
+[[test]]
+name = "composer_drafts"
+path = "tests/composer_drafts.rs"

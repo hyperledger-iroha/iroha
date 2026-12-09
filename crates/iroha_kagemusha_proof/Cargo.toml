@@ -1,0 +1,55 @@
+[package]
+name = "iroha_kagemusha_proof"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+description = "Native-only KAGEMUSHA relations on the PIPA-R engine: the split-lineage step relations sigma_send and sigma_recv in the G1 wallet layout, their native consumer checks and verifying-key allowlist selection, shape selector and keygen, prove and verify entry points"
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories = ["cryptography"]
+
+[lints]
+workspace = true
+
+# The native-only compilation boundary for KAGEMUSHA relations: this crate
+# links the native engine (`iroha_pasta`, `iroha_plonk`) and its chips
+# (`iroha_plonk_gadgets`), never the vendored halo2 stack or
+# `iroha_core_zk`. Every entry below is already in the workspace lockfile.
+[dependencies]
+# Fields, curves and the pinned RP57 Poseidon the native reference hashes with.
+iroha_pasta = { workspace = true }
+# Constraint systems, keys, the prover and the verifier.
+iroha_plonk = { workspace = true }
+# Pow5 sponge lanes, running-sum range checks, checked u128 and glue chips,
+# and the G1rev4 26-element statement encoding.
+iroha_plonk_gadgets = { workspace = true }
+# Descriptor-fixed recursive verifier and local accumulation lanes for Q_sigma.
+iroha_plonk_recursion = { workspace = true }
+# Folding accumulators, multilinear deciders and their in-circuit verifiers
+# for the compression wraps (`fold_wrap`).
+iroha_fold = { workspace = true }
+# Canonical source-bound native checkpoint payloads and shared fixture codecs.
+norito = { workspace = true, default-features = false, features = ["base-codec"] }
+# `Field`/`PrimeField` traits of the iroha_pasta field types.
+ff = "0.14.0"
+# Curve::to_affine for canonical transported incoming correction points.
+group = "0.14.0"
+
+[dev-dependencies]
+# Deterministic fold randomness for the fold_wrap tests (already in the lockfile).
+rand_chacha = "0.10.0"
+# Test-only fallible process CPU and kernel lifetime peak RSS probes.
+iroha_measurement = { workspace = true }
+sha2 = "0.11.1"
+# Native signed-genesis, certificate and receipt admission for captured Load fixtures.
+iroha_data_model = { workspace = true, default-features = false }
+# Independent native normal-validator signature and BLS program oracles.
+iroha_crypto = { workspace = true, default-features = false, features = ["bls"] }
+# Thread pools for the measurement harness and the parallel tamper sweep.
+rayon = { workspace = true }
+# High-resolution process CPU time (`CLOCK_PROCESS_CPUTIME_ID`) for the
+# measurement harness, without `unsafe`.
+rustix = { version = "1.1.4", features = ["time"] }

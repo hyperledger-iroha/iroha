@@ -1,0 +1,216 @@
+{
+  "schema": "sorafs.reference_sdk.governance_fixture_inventory.v1",
+  "scope": "governance_sdk_subset",
+  "signing_domain": "sorafs.reference_sdk.governance_fixture_inventory.v1",
+  "payloads": [
+    {
+      "path": "dag_block_0_v1.json",
+      "kind": "governance_dag_block",
+      "encoding": "json",
+      "signature_expectation": "valid",
+      "byte_length": 1030,
+      "sha256": "c9e2bd86ba3dffcc00af5bcecdd35697d1a1cbab4b03f9af7e40e9e73a3d14ca"
+    },
+    {
+      "path": "dag_block_0_v1.to",
+      "kind": "governance_dag_block",
+      "encoding": "norito",
+      "signature_expectation": "valid",
+      "byte_length": 1202,
+      "sha256": "bc0a410e0104db89bcd8bc20d9a21af908dcfe3babf29722023ccf0acf5fc742"
+    },
+    {
+      "path": "dag_block_1_bad_predecessor_v1.json",
+      "kind": "governance_dag_block",
+      "encoding": "json",
+      "signature_expectation": "valid",
+      "byte_length": 1154,
+      "sha256": "c0fa55ed1d48430616bb822b8a7eecc2d5a509e3d2aa8e0631b2c07f5bfa0f91"
+    },
+    {
+      "path": "dag_block_1_bad_predecessor_v1.to",
+      "kind": "governance_dag_block",
+      "encoding": "norito",
+      "signature_expectation": "valid",
+      "byte_length": 1284,
+      "sha256": "f88b674051b39a1146303c1867232d651a9ccf09ef860e49f43be5b9b7240304"
+    },
+    {
+      "path": "dag_block_1_v1.json",
+      "kind": "governance_dag_block",
+      "encoding": "json",
+      "signature_expectation": "valid",
+      "byte_length": 1154,
+      "sha256": "eebb91a7f9424a212761490c8b85ab1058c72dfb32cfd6b556d61a5d8d956596"
+    },
+    {
+      "path": "dag_block_1_v1.to",
+      "kind": "governance_dag_block",
+      "encoding": "norito",
+      "signature_expectation": "valid",
+      "byte_length": 1284,
+      "sha256": "a25ed4835e41bd12e3f5f39a7f1616535fa60420288e01e1bfc702829bcd9679"
+    },
+    {
+      "path": "dag_block_bad_signature_v1.json",
+      "kind": "governance_dag_block",
+      "encoding": "json",
+      "signature_expectation": "invalid_signature",
+      "byte_length": 1030,
+      "sha256": "df439182b2b86cbafc722a423b4b9534cf16267d40af6164ce7f56f133063ae9"
+    },
+    {
+      "path": "dag_block_bad_signature_v1.to",
+      "kind": "governance_dag_block",
+      "encoding": "norito",
+      "signature_expectation": "invalid_signature",
+      "byte_length": 1202,
+      "sha256": "d2a540d166e8ace7ad212533a5f02871b0860ade44b3ecfc4922b00142991c8d"
+    },
+    {
+      "path": "dag_block_trailing_bytes_v1.to",
+      "kind": "governance_dag_block",
+      "encoding": "norito",
+      "signature_expectation": "noncanonical_trailing_bytes",
+      "byte_length": 1203,
+      "sha256": "7e4f8b78af1b70d9eeb6cc0357d3d5653a7162a1ca6be50b46fb3c7506b69ae0"
+    },
+    {
+      "path": "dag_head_bad_predecessor_v1.json",
+      "kind": "governance_dag_head",
+      "encoding": "json",
+      "signature_expectation": "valid",
+      "byte_length": 532,
+      "sha256": "8335e922044f7ea48ea4f583d2573715e767b40373070135ddfaef795d43ef93"
+    },
+    {
+      "path": "dag_head_bad_predecessor_v1.to",
+      "kind": "governance_dag_head",
+      "encoding": "norito",
+      "signature_expectation": "valid",
+      "byte_length": 262,
+      "sha256": "ec5880f85fd238f39ec9ba7163b40e12ef5a538a67559cef23d1b67a33aa8068"
+    },
+    {
+      "path": "dag_head_bad_signature_v1.json",
+      "kind": "governance_dag_head",
+      "encoding": "json",
+      "signature_expectation": "invalid_signature",
+      "byte_length": 532,
+      "sha256": "f6b8e374a6814529762bd7d162d548b5b519bd51c881b8f2b6d65578c6e63653"
+    },
+    {
+      "path": "dag_head_bad_signature_v1.to",
+      "kind": "governance_dag_head",
+      "encoding": "norito",
+      "signature_expectation": "invalid_signature",
+      "byte_length": 262,
+      "sha256": "0c54b6cd47c96214a32a11262b6cc91ea98988a94c5cdd618934b89dd7666584"
+    },
+    {
+      "path": "dag_head_v1.json",
+      "kind": "governance_dag_head",
+      "encoding": "json",
+      "signature_expectation": "valid",
+      "byte_length": 532,
+      "sha256": "97dec71dcc50768764be786e278c5ab9b08485ea7f68810d8a8748d7c1bc4217"
+    },
+    {
+      "path": "dag_head_v1.to",
+      "kind": "governance_dag_head",
+      "encoding": "norito",
+      "signature_expectation": "valid",
+      "byte_length": 262,
+      "sha256": "57a734402455caf7a80a5d466fa7337104f6d78300a965f0b86d70f760fa7dcb"
+    },
+    {
+      "path": "node_v1.json",
+      "kind": "governance_log_node",
+      "encoding": "json",
+      "signature_expectation": "valid",
+      "byte_length": 11069,
+      "sha256": "0917cdb313edea53468e58cc21bbc3c987769667203ac8eca71c02a8776cced1"
+    },
+    {
+      "path": "node_v1.to",
+      "kind": "governance_log_node",
+      "encoding": "norito",
+      "signature_expectation": "valid",
+      "byte_length": 6184,
+      "sha256": "a4924cd97c143cf2c7e3f5bb20cf29f89f3cde1a4a8a2630e1b0ad7ffd10d74d"
+    }
+  ],
+  "outcomes": [
+    {
+      "path": "dag_block_bad_signature_validation_outcome_v1.json",
+      "scenario": "block_bad_signature",
+      "status": "Error",
+      "code": "SFS-SIG-006",
+      "byte_length": 2122,
+      "sha256": "97f8e2dbad6ef2b682026702492574c78fef35b7d305ea9d095ffaa28b1fb4ec"
+    },
+    {
+      "path": "dag_block_cid_mismatch_validation_outcome_v1.json",
+      "scenario": "block_expected_cid_mismatch",
+      "status": "Error",
+      "code": "SFS-GOV-004",
+      "byte_length": 1894,
+      "sha256": "afca8475ac0801805cab56dfebf502b2dd05856d2ecae212bb64499c30e36cd5"
+    },
+    {
+      "path": "dag_block_trailing_bytes_validation_outcome_v1.json",
+      "scenario": "block_noncanonical_trailing_bytes",
+      "status": "Error",
+      "code": "SFS-NORITO-001",
+      "byte_length": 658,
+      "sha256": "c7df8bfe9fe2869afda8af9351c1dda41790160b19abb0b4bb5c4994e9394384"
+    },
+    {
+      "path": "dag_block_validation_outcome_v1.json",
+      "scenario": "block_valid",
+      "status": "Ok",
+      "code": "SFS-OK-000",
+      "byte_length": 1538,
+      "sha256": "da11380e0a7be6d8d125302571359084a54339da3b687be7009fe2b4652857f8"
+    },
+    {
+      "path": "dag_head_bad_predecessor_validation_outcome_v1.json",
+      "scenario": "head_bad_predecessor",
+      "status": "Error",
+      "code": "SFS-GOV-006",
+      "byte_length": 2165,
+      "sha256": "97df7147492bb6730739dac2092533e2a3a73e49b7034fb231581d19ff83d3e8"
+    },
+    {
+      "path": "dag_head_bad_signature_validation_outcome_v1.json",
+      "scenario": "head_bad_signature",
+      "status": "Error",
+      "code": "SFS-SIG-007",
+      "byte_length": 2398,
+      "sha256": "75bcb43ee84b11eb4decc5dd7783e478cfb9bdbffb2a4b9b993216dfa53675b0"
+    },
+    {
+      "path": "dag_head_reordered_validation_outcome_v1.json",
+      "scenario": "head_reordered_blocks",
+      "status": "Error",
+      "code": "SFS-GOV-006",
+      "byte_length": 2157,
+      "sha256": "dc7330b3d85ae6604362b8d448266e0b8350ade0ecfb4182e502470b8ce02d3f"
+    },
+    {
+      "path": "dag_head_validation_outcome_v1.json",
+      "scenario": "head_valid",
+      "status": "Ok",
+      "code": "SFS-OK-000",
+      "byte_length": 1776,
+      "sha256": "37536da735187d7de4ba378db3e586b6143bf421246b72ecc4d8581d8b1a42cb"
+    }
+  ],
+  "signature": {
+    "algorithm": "ed25519",
+    "key_usage": "test_only_governance_fixture",
+    "public_key_hex": "d5af25e204ad03d0a26e236996404f1be51a60948bcc026cd084a83690b756d3",
+    "public_key_fingerprint_sha256": "1a09a6a1b85cec77787ba6ce26f18500a2434865cee04d79c69a481888f52fff",
+    "signature_hex": "82361fdd94d558e43f1787a73ce0530a0e6162c6351a323bf58f3378a342bcb4e651694d27a5d6aa1d7c9ee20720707df5106eeb9b63606a880967d8342c720b"
+  }
+}

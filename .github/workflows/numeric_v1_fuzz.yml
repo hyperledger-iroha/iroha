@@ -1,0 +1,105 @@
+name: Numeric V1 strict fuzz smoke
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/numeric_v1_fuzz.yml"
+      - "ci/provision_hosted_build_swap.py"
+      - "crates/iroha_crypto/Cargo.toml"
+      - "crates/iroha_derive/src/**"
+      - "crates/iroha_data_model_derive/src/**"
+      - "crates/iroha_schema_derive/src/**"
+      - "crates/iroha_primitives/src/bigint.rs"
+      - "crates/iroha_primitives/src/numeric.rs"
+      - "crates/iroha_primitives/src/numeric/**"
+      - "crates/iroha_primitives/src/numeric_abi.rs"
+      - "crates/kotodama_lang/src/**"
+      - "crates/kotodama_surface/src/**"
+      - "crates/kotodama_lang/tests/**"
+      - "crates/ivm/fuzz/**"
+      - "crates/ivm/build.rs"
+      - "crates/ivm/examples/numeric_v1_fixture.rs"
+      - "crates/ivm/src/numeric_v1.rs"
+      - "crates/ivm/src/numeric_gas.rs"
+      - "crates/ivm/src/numeric_tlv.rs"
+      - "crates/ivm/src/pointer_abi.rs"
+      - "crates/ivm/src/syscalls.rs"
+      - "crates/ivm/spec/syscalls.toml"
+      - "crates/ivm/tests/**"
+      - "crates/ivm_abi/src/**"
+      - "specs/kotodama_numeric_v1.md"
+      - "fixtures/numeric_v1_golden.json"
+      - "pytests/scripts/fuzz_smoke_test.py"
+      - "scripts/fuzz_smoke.sh"
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: numeric-v1-fuzz-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  numeric_v1_fuzz:
+    name: Numeric V1 libFuzzer gate
+    runs-on: ubuntu-24.04
+    # A clean sanitizer build of the IVM graph can exceed 45 minutes even
+    # though the libFuzzer execution itself is capped at 60 seconds.
+    timeout-minutes: 120
+    env:
+      RUNS: "10000"
+      FUZZ_MAX_TOTAL_TIME: "60"
+      FUZZ_RSS_LIMIT_MB: "3072"
+      FUZZ_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Verify exact source commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Reserve capacity for the sanitized IVM build
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo rm -rf -- /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          python3 -I -S ci/provision_hosted_build_swap.py
+
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          toolchain: nightly-2026-10-23
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          cache-on-failure: "true"
+          shared-key: numeric-v1-fuzz-nightly-2026-10-23
+          workspaces: "crates/ivm/fuzz -> target"
+
+      - name: Install pinned cargo-fuzz
+        run: |
+          cargo +nightly-2026-10-23 install cargo-fuzz \
+            --version 0.13.2 \
+            --locked
+          cargo-fuzz --version
+
+      - name: Run fail-closed Numeric V1 fuzz smoke
+        run: scripts/fuzz_smoke.sh --strict --numeric-v1-only
+
+      - name: Archive crash artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: numeric-v1-fuzz-artifacts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: crates/ivm/fuzz/artifacts/numeric_v1
+          if-no-files-found: ignore
+          retention-days: 30

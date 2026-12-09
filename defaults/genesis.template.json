@@ -1,0 +1,379 @@
+{
+  "chain": "00000000-0000-0000-0000-000000000000",
+  "chain_discriminant": 753,
+  "executor": null,
+  "ivm_dir": ".",
+  "transactions": [
+    {
+      "instructions": [
+        {
+          "Register": {
+            "Domain": {
+              "id": "wonderland.universal",
+              "logo": null,
+              "metadata": {}
+            }
+          }
+        },
+        {
+          "Register": {
+            "Account": {
+              "id": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "label": null,
+              "metadata": {},
+              "opaque_ids": [],
+              "uaid": null
+            }
+          }
+        },
+        {
+          "Register": {
+            "AssetDefinition": {
+              "alias": null,
+              "balance_scope_policy": "Global",
+              "description": null,
+              "id": "6pEP9RjNoZ7beWkT3pLfKoM1dyfi",
+              "logo": null,
+              "metadata": {},
+              "mintable": "Infinitely",
+              "name": "rose",
+              "owning_domain": null,
+              "spec": {
+                "scale": null
+              }
+            }
+          }
+        },
+        {
+          "Register": {
+            "Domain": {
+              "id": "garden_of_live_flowers.universal",
+              "logo": null,
+              "metadata": {}
+            }
+          }
+        },
+        {
+          "Register": {
+            "Account": {
+              "id": "sorauﾛ1PｽNgｿﾘ9ﾏﾕ2ﾕ9ﾄZﾀﾃﾌWwNｸｾヰﾄﾂT3WｺTxｶｵﾎKﾓﾛmｷ4Y6PLN",
+              "label": null,
+              "metadata": {},
+              "opaque_ids": [],
+              "uaid": null
+            }
+          }
+        },
+        {
+          "Register": {
+            "AssetDefinition": {
+              "alias": null,
+              "balance_scope_policy": "Global",
+              "description": null,
+              "id": "7juDbiprDn46sQ8YRdmM4VbUMYot",
+              "logo": null,
+              "metadata": {},
+              "mintable": "Infinitely",
+              "name": "cabbage",
+              "owning_domain": null,
+              "spec": {
+                "scale": null
+              }
+            }
+          }
+        }
+      ],
+      "ivm_triggers": [],
+      "parameters": {
+        "sumeragi": {
+          "block_cadence_ms": 100,
+          "due_work_max_lag_ms": 60000,
+          "max_clock_drift_ms": 1000,
+          "key_activation_lead_blocks": 1,
+          "key_overlap_grace_blocks": 8,
+          "key_expiry_grace_blocks": 0,
+          "key_allowed_algorithms": [
+            "bls_normal"
+          ]
+        },
+        "block": {
+          "max_transactions": 512,
+          "max_time_trigger_invocations": 512,
+          "execution_output": {
+            "max_outputs": 65536,
+            "max_output_bytes": 1048576,
+            "max_total_output_bytes": 67108864,
+            "max_executed_wire_bytes": 268435456,
+            "max_pipeline_triggers": 256,
+            "max_time_triggers": 4096,
+            "max_time_invocations": 512
+          },
+          "fastpq_source": {
+            "intrinsic": {
+              "max_executed_entries": 1,
+              "max_transcripts": 16,
+              "max_deltas": 16,
+              "max_input_transcript_bytes": 137200,
+              "max_statement_bytes": 272175,
+              "max_total_statement_bytes": 272175
+            },
+            "block": {
+              "max_executed_entries": 3723,
+              "max_transcripts": 58608,
+              "max_deltas": 58608,
+              "max_input_transcript_bytes": 510095248,
+              "max_statement_bytes": 272175,
+              "max_total_statement_bytes": 1012055813
+            },
+            "max_native_maintenance_invocations": 64,
+            "mandatory": {
+              "max_retained_obligations": 64,
+              "per_obligation": {
+                "max_executed_entries": 1,
+                "max_transcripts": 1,
+                "max_deltas": 1,
+                "max_input_transcript_bytes": 126257,
+                "max_statement_bytes": 252617,
+                "max_total_statement_bytes": 252617
+              }
+            }
+          }
+        },
+        "transaction": {
+          "max_signatures": 16,
+          "max_instructions": 100000,
+          "ivm_bytecode_size": 4194304,
+          "max_tx_bytes": 10485760,
+          "max_decompressed_bytes": 10485760,
+          "max_metadata_depth": 8,
+          "max_time_to_live_ms": 86400000,
+          "require_height_ttl": false,
+          "require_sequence": false
+        },
+        "executor": {
+          "fuel": 55000000,
+          "memory": 1048576,
+          "execution_depth": 3,
+          "max_output_items": 4096,
+          "max_output_bytes": 8388608
+        },
+        "smart_contract": {
+          "fuel": 55000000,
+          "memory": 1048576,
+          "execution_depth": 3,
+          "max_output_items": 4096,
+          "max_output_bytes": 8388608
+        },
+        "custom": {
+          "iroha:hijiri_parameters_v1": {
+            "id": "iroha:hijiri_parameters_v1",
+            "payload": {
+              "version": 1,
+              "revision": 1,
+              "previous_digest": null,
+              "fee_policy": {
+                "bands": [
+                  {
+                    "max_risk": [
+                      65536
+                    ],
+                    "multiplier": [
+                      65536
+                    ]
+                  }
+                ],
+                "penalty_cap": [
+                  65536
+                ]
+              },
+              "default_account_risk": [
+                0
+              ]
+            }
+          },
+          "ivm_gas_limit_per_block": {
+            "id": "ivm_gas_limit_per_block",
+            "payload": 1680000
+          },
+          "sumeragi_npos_parameters": {
+            "id": "sumeragi_npos_parameters",
+            "payload": {
+              "epoch_seed": "A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5",
+              "max_validators": 31,
+              "min_self_bond": "1000",
+              "min_nomination_bond": "1",
+              "finality_margin_blocks": 8,
+              "evidence_horizon_blocks": 7200,
+              "activation_lag_blocks": 1,
+              "xor_asset_definition_id": null,
+              "slashing_delay_blocks": 3600,
+              "epoch_length_blocks": 3600
+            }
+          },
+          "root_fees_v1": {
+            "id": "root_fees_v1",
+            "payload": {
+              "fee_asset_id": "6TEAJqbb8oEPmLncoNiMRbLEK6tw",
+              "fee_sink_account_id": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "sponsor_vault_custody_account_id": "sorauﾛ1NｱｻｸYSafﾇｷヰc5ﾇﾄVxﾏ9jLZヱﾋzsKqurﾊﾘ9ｸ3eｴAｶD54TDT",
+              "successful_claim_fee_exempt_authorities": [],
+              "base_fee": "0",
+              "per_byte_fee": "0",
+              "per_instruction_fee": "0.001",
+              "per_gas_unit_fee": "0.00005"
+            }
+          },
+          "public_lane_staking_v1": {
+            "id": "public_lane_staking_v1",
+            "payload": {
+              "min_validator_stake": "1",
+              "max_stake_shares_per_validator": 256,
+              "max_pending_unbonds_per_share": 8,
+              "unbonding_delay_ms": 0,
+              "max_slash_bps": 10000,
+              "stake_asset_id": null,
+              "stake_escrow_account_id": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "slash_sink_account_id": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+            }
+          }
+        }
+      },
+      "topology": []
+    },
+    {
+      "instructions": [
+        {
+          "Grant": {
+            "Permission": {
+              "destination": "sorauﾛ1Nﾉﾏ2ｽﾍﾈdmcLfDBwoｽﾘｼoF5sHeｶdｶQbﾈxGVヰ8tCﾎ4P4KX7",
+              "object": {
+                "name": "CanManageVerifyingKeys",
+                "payload": null
+              }
+            }
+          }
+        }
+      ],
+      "ivm_triggers": [],
+      "topology": []
+    },
+    {
+      "instructions": [
+        {
+          "Mint": {
+            "Asset": {
+              "destination": "6pEP9RjNoZ7beWkT3pLfKoM1dyfi#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "object": "13"
+            }
+          }
+        },
+        {
+          "Mint": {
+            "Asset": {
+              "destination": "7juDbiprDn46sQ8YRdmM4VbUMYot#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "object": "44"
+            }
+          }
+        },
+        {
+          "Transfer": {
+            "AssetDefinition": {
+              "destination": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "object": "6pEP9RjNoZ7beWkT3pLfKoM1dyfi",
+              "source": "sorauﾛ1Nﾉﾏ2ｽﾍﾈdmcLfDBwoｽﾘｼoF5sHeｶdｶQbﾈxGVヰ8tCﾎ4P4KX7"
+            }
+          }
+        },
+        {
+          "Grant": {
+            "Permission": {
+              "destination": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "object": {
+                "name": "CanSetParameters",
+                "payload": null
+              }
+            }
+          }
+        },
+        {
+          "Grant": {
+            "Permission": {
+              "destination": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "object": {
+                "name": "CanSetHijiriParameters",
+                "payload": null
+              }
+            }
+          }
+        },
+        {
+          "Grant": {
+            "Permission": {
+              "destination": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "object": {
+                "name": "CanReadAllLedgerData",
+                "payload": null
+              }
+            }
+          }
+        },
+        {
+          "Grant": {
+            "Permission": {
+              "destination": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "object": {
+                "name": "CanManageSoracloud",
+                "payload": null
+              }
+            }
+          }
+        },
+        {
+          "Grant": {
+            "Permission": {
+              "destination": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+              "object": {
+                "name": "CanRegisterAccount",
+                "payload": {
+                  "domain": "wonderland.universal"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "ivm_triggers": [],
+      "topology": []
+    }
+  ],
+  "consensus_mode": "Npos",
+  "wire_protocol_version": 1,
+  "consensus_fingerprint": null,
+  "sumeragi_context": {
+    "root_scope": {
+      "kind": "global",
+      "value": null
+    },
+    "da_layout": {
+      "encoding": {
+        "encoding": "reed_solomon16",
+        "details": null
+      },
+      "chunk_size_bytes": 262144,
+      "data_shards": 4,
+      "parity_shards": 2,
+      "max_payload_size_bytes": 16777216,
+      "max_chunk_count": 1024
+    },
+    "nexus_amx_context_hash": "EA6A4CF07D275F1EFD034FC82449967713410C6C13DFF7CD1BABB51F38C8705B",
+    "execution_policy_hash": "3F947453758F8EE90B2C66437A128FC22D93C4D2E0CA60C261D828B7E0B897C3"
+  },
+  "crypto_admission_policy": {
+    "allowed_algorithms": [
+      "ed25519",
+      "secp256k1",
+      "bls_normal",
+      "ml-dsa"
+    ]
+  }
+}

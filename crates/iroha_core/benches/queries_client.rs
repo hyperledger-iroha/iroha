@@ -1,6 +1,5 @@
 //! Client-path-like query builder benches using a mock, in-process `QueryExecutor` (no network).
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
-#![allow(clippy::all)]
+
 use criterion::Criterion;
 use iroha_crypto::KeyPair;
 use iroha_data_model::{
@@ -8,18 +7,16 @@ use iroha_data_model::{
     query::{
         QueryOutputBatchBox, QueryOutputBatchBoxTuple, QueryWithParams,
         account::prelude::FindAccounts,
-        builder::{QueryBuilder, QueryExecutor},
+        builder::{QueryBuilder, QueryExecutor, TypedBatchDowncastError},
         parameters::FetchSize,
     },
 };
-use nonzero_ext::nonzero;
-
+use iroha_primitives::nonzero;
 #[derive(Clone)]
 struct MockExec {
     data: Vec<Account>,
     page: usize,
 }
-
 impl MockExec {
     fn new(total: usize, page: usize) -> Self {
         let mut v = Vec::with_capacity(total);
@@ -32,46 +29,40 @@ impl MockExec {
         Self { data: v, page }
     }
 }
-
 impl QueryExecutor for MockExec {
     type Cursor = usize; // index of next element
-    type Error = ();
-
+    type Error = TypedBatchDowncastError;
     fn execute_singular_query(
         &self,
         _query: iroha_data_model::query::SingularQueryBox,
     ) -> Result<iroha_data_model::query::SingularQueryOutputBox, Self::Error> {
-        Err(())
+        Err(TypedBatchDowncastError::ColumnCountMismatch {
+            expected: 1,
+            actual: 0,
+        })
     }
-
     fn start_query(
         &self,
         _query: QueryWithParams,
-    ) -> Result<(QueryOutputBatchBoxTuple, u64, Option<Self::Cursor>), Self::Error> {
+    ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error> {
         let end = self.page.min(self.data.len());
         let batch = self.data[..end].to_vec();
-        let tuple = QueryOutputBatchBoxTuple {
-            tuple: vec![QueryOutputBatchBox::Account(batch)],
-        };
+        let tuple = QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Account(batch));
         let remaining = (self.data.len() - end) as u64;
         let cursor = if end < self.data.len() {
             Some(end)
         } else {
             None
         };
-        Ok((tuple, remaining, cursor))
+        Ok((tuple, Some(remaining), cursor))
     }
-
     fn continue_query(
         _cursor: Self::Cursor,
-    ) -> Result<(QueryOutputBatchBoxTuple, u64, Option<Self::Cursor>), Self::Error> {
-        let tuple = QueryOutputBatchBoxTuple {
-            tuple: vec![QueryOutputBatchBox::Account(Vec::new())],
-        };
-        Ok((tuple, 0, None))
+    ) -> Result<(QueryOutputBatchBoxTuple, Option<u64>, Option<Self::Cursor>), Self::Error> {
+        let tuple = QueryOutputBatchBoxTuple::from_batch(QueryOutputBatchBox::Account(Vec::new()));
+        Ok((tuple, Some(0), None))
     }
 }
-
 fn bench_builder_iter_1k_fetch_100(c: &mut Criterion) {
     let exec = MockExec::new(1_000, 100);
     c.bench_function("builder_iter_accounts_1k_fetch100", |b| {
@@ -83,7 +74,6 @@ fn bench_builder_iter_1k_fetch_100(c: &mut Criterion) {
         })
     });
 }
-
 fn bench_builder_iter_10k_fetch_500(c: &mut Criterion) {
     let exec = MockExec::new(10_000, 500);
     c.bench_function("builder_iter_accounts_10k_fetch500", |b| {
@@ -95,7 +85,6 @@ fn bench_builder_iter_10k_fetch_500(c: &mut Criterion) {
         })
     });
 }
-
 fn main() {
     // Silence IVM banner if lower layers create it.
     #[allow(unused_imports)]

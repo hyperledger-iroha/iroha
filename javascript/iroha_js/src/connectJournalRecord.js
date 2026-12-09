@@ -1,3 +1,4 @@
+import { sha256 } from "@noble/hashes/sha2.js";
 import { blake2b256 } from "./blake2b.js";
 import { crc64 } from "./crc64.js";
 
@@ -34,31 +35,18 @@ export class ConnectJournalError extends Error {
 }
 
 function computeSchemaHash(typeName) {
-  const input = new TextEncoder().encode(typeName);
-  const offsetBasis = 0xcbf29ce484222325n;
-  const fnvPrime = 0x100000001b3n;
-  let hash = offsetBasis;
-  for (const byte of input) {
-    hash ^= BigInt(byte);
-    hash = (hash * fnvPrime) & 0xffffffffffffffffn;
-  }
-  const buffer = new Uint8Array(16);
-  writeUint64LE(buffer, 0, hash);
-  writeUint64LE(buffer, 8, hash);
-  return buffer;
+  const encoder = new TextEncoder();
+  const domain = encoder.encode("norito:v1:type-name\0");
+  const typeNameBytes = encoder.encode(typeName);
+  const input = new Uint8Array(domain.length + typeNameBytes.length);
+  input.set(domain, 0);
+  input.set(typeNameBytes, domain.length);
+  return sha256(input).subarray(0, 16);
 }
 
 function writeUint64LE(buffer, offset, value) {
   let remaining = BigInt(value);
   for (let index = 0; index < 8; index += 1) {
-    buffer[offset + index] = Number(remaining & 0xffn);
-    remaining >>= 8n;
-  }
-}
-
-function writeUint64BE(buffer, offset, value) {
-  let remaining = BigInt(value);
-  for (let index = 7; index >= 0; index -= 1) {
     buffer[offset + index] = Number(remaining & 0xffn);
     remaining >>= 8n;
   }
@@ -110,13 +98,17 @@ function asUint8Array(value, name) {
 function normalizeByteArray(value, name) {
   const bytes = Array.from(value);
   const normalized = bytes.map((entry, index) => {
-    const numeric = Number(entry);
-    if (!Number.isInteger(numeric) || numeric < 0 || numeric > 0xff) {
+    if (
+      typeof entry !== "number"
+      || !Number.isInteger(entry)
+      || entry < 0
+      || entry > 0xff
+    ) {
       throw new ConnectJournalError(
         `${name ?? "data"}[${index}] must be a byte`,
       );
     }
-    return numeric;
+    return entry;
   });
   return new Uint8Array(normalized);
 }
@@ -177,14 +169,30 @@ function normalizeUint64(value, name) {
 }
 
 function normalizeTimestampMs(value, name) {
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric) || !Number.isInteger(numeric) || numeric < 0) {
+  if (
+    typeof value !== "number"
+    || !Number.isFinite(value)
+    || !Number.isInteger(value)
+    || value < 0
+  ) {
     throw new ConnectJournalError(`${name} must be a non-negative integer`);
   }
-  if (!Number.isSafeInteger(numeric)) {
+  if (!Number.isSafeInteger(value)) {
     throw new ConnectJournalError(`${name} must be a safe integer`);
   }
-  return numeric;
+  return value;
+}
+
+function normalizePositiveInteger(value, name) {
+  if (
+    typeof value !== "number"
+    || !Number.isFinite(value)
+    || !Number.isSafeInteger(value)
+    || value <= 0
+  ) {
+    throw new ConnectJournalError(`${name} must be a positive safe integer`);
+  }
+  return value;
 }
 
 function ensurePayloadHash(bytes) {
@@ -221,8 +229,8 @@ export class ConnectJournalRecord {
   }
 
   static fromCiphertext(options) {
-    const retentionMs = Math.max(Number(options.retentionMs ?? 0), 1);
-    const receivedAtMs = Number(options.receivedAtMs ?? Date.now());
+    const retentionMs = normalizePositiveInteger(options.retentionMs ?? 1, "retentionMs");
+    const receivedAtMs = options.receivedAtMs ?? Date.now();
     const expiresAtMs = receivedAtMs + retentionMs;
     return new ConnectJournalRecord({
       direction: options.direction,
@@ -250,7 +258,7 @@ export class ConnectJournalRecord {
     frame.set(SCHEMA_HASH, 6);
     frame[22] = NORITO_COMPRESSION_NONE;
     writeUint64LE(frame, 23, BigInt(payloadLen));
-    // checksum placeholder (filled later)
+    // Header checksum is written after the payload bytes are available.
     frame[39] = NORITO_FLAGS_NONE;
     const payloadStart = NORITO_HEADER_LEN;
     let cursor = payloadStart;

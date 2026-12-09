@@ -6,49 +6,96 @@ import org.hyperledger.iroha.sdk.address.MultisigMemberPayload
 import org.hyperledger.iroha.sdk.address.MultisigPolicyPayload
 import org.hyperledger.iroha.sdk.address.PublicKeyPayload
 import org.hyperledger.iroha.sdk.address.algorithmForCurveId
+import org.hyperledger.iroha.sdk.address.compactPublicKeyPayload
 import org.hyperledger.iroha.sdk.address.decodePublicKeyLiteral
 import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
+import org.hyperledger.iroha.sdk.client.TairaTestnetProfile
+import org.hyperledger.iroha.sdk.core.model.ContractInvocation
 import org.hyperledger.iroha.sdk.core.model.Executable
+import org.hyperledger.iroha.sdk.core.model.ExecutableBatchItem
+import org.hyperledger.iroha.sdk.core.model.FeePaymentIntent
+import org.hyperledger.iroha.sdk.core.model.FeeSponsorProgramId
 import org.hyperledger.iroha.sdk.core.model.InstructionBox
+import org.hyperledger.iroha.sdk.core.model.JsonValue
+import org.hyperledger.iroha.sdk.core.model.NetworkId
 import org.hyperledger.iroha.sdk.core.model.TransactionPayload
 import org.hyperledger.iroha.sdk.core.model.WirePayload
+import org.hyperledger.iroha.sdk.core.model.instructions.TransferWirePayloadEncoder
+import org.hyperledger.iroha.sdk.core.util.HashLiteral
 import org.hyperledger.iroha.sdk.norito.NoritoAdapters
 import org.hyperledger.iroha.sdk.norito.NoritoCodec
 import org.hyperledger.iroha.sdk.norito.NoritoDecoder
 import org.hyperledger.iroha.sdk.norito.NoritoHeader
 import org.hyperledger.iroha.sdk.norito.TypeAdapter
+import org.hyperledger.iroha.sdk.testing.TestEd25519Keys
 import org.hyperledger.iroha.sdk.tx.MultisigSignature
 import org.hyperledger.iroha.sdk.tx.MultisigSignatures
 import org.hyperledger.iroha.sdk.tx.SignedTransaction
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class NoritoJavaCodecAdapterParityTest {
-    private val adapter = NoritoJavaCodecAdapter()
+    private val adapter = NoritoJavaCodecAdapter(TairaTestnetProfile.I105_DISCRIMINANT)
+    private val testFeePayment = FeePaymentIntent.authority(emptyList())
+    private val testIvmFeePayment = FeePaymentIntent.authority(emptyList(), 1L)
+
+    @Test
+    fun canonicalLogInstructionPreservesEveryLevelAndMessage() {
+        val message = "sample preview: こんにちは / \u0000"
+        for (level in 0L..4L) {
+            val instruction = NoritoJavaCodecAdapter.logInstruction(level, message)
+            assertEquals("iroha.log", instruction.name)
+            val encoded = NoritoJavaCodecAdapter.encodeInstructionBox(instruction)
+            val decoded = TransactionPayloadAdapter.decodeCanonicalLogInstruction(encoded)
+            assertEquals(level, decoded.level)
+            assertEquals(message, decoded.message)
+            assertContentEquals(
+                TransactionPayloadAdapter.encodeCanonicalLogInstruction(level, message),
+                encoded,
+            )
+            assertContentEquals(
+                encoded,
+                NoritoJavaCodecAdapter.encodeInstructionBox(
+                    NoritoJavaCodecAdapter.decodeInstructionBox(encoded),
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun canonicalLogInstructionRejectsUnknownLevelTags() {
+        for (level in listOf(-1L, 5L, Long.MIN_VALUE, Long.MAX_VALUE)) {
+            val failure = assertFailsWith<NoritoException> {
+                NoritoJavaCodecAdapter.logInstruction(level, "sample preview")
+            }
+            assertTrue(failure.cause?.message.orEmpty().contains("canonical Level tag"))
+        }
+    }
 
     @Test
     fun `codec round-trips payload as bare payload`() {
         val instructions = "android-instructions".toByteArray()
         val payload = TransactionPayload(
-            chainId = "00000001",
+            feePayment = testIvmFeePayment,
+            networkId = TEST_NETWORK_ID,
             authority = sampleAuthority(0x11),
             creationTimeMs = 1_735_000_000_123L,
             executable = Executable.ivm(instructions),
             timeToLiveMs = 5_000L,
             nonce = 42,
-            metadata = mapOf("purpose" to "unit-test"),
+            metadata = mapOf("purpose" to JsonValue.string("unit-test")),
         )
 
         val encoded = adapter.encodeTransaction(payload)
         val decoded = adapter.decodeTransaction(encoded)
 
-        assertEquals(payload.chainId, decoded.chainId)
+        assertEquals(payload.networkId, decoded.networkId)
         assertEquals(payload.authority, decoded.authority)
         assertEquals(payload.creationTimeMs, decoded.creationTimeMs)
         assertContentEquals(instructions, (decoded.executable as Executable.Ivm).ivmBytes)
@@ -59,13 +106,116 @@ class NoritoJavaCodecAdapterParityTest {
     }
 
     @Test
+    fun transactionPayloadAdapterRejectsLegacyChainIdArchive() {
+        val payload = TransactionPayload(
+            feePayment = testIvmFeePayment,
+            networkId = TEST_NETWORK_ID,
+            authority = sampleAuthority(0x12),
+            creationTimeMs = 1_735_000_000_124L,
+            executable = Executable.ivm(byteArrayOf(0x01)),
+        )
+        val canonical = adapter.encodeTransaction(payload)
+        val legacyText = "legacy".toByteArray(StandardCharsets.UTF_8)
+        val legacyString = byteArrayOf(legacyText.size.toByte()) + legacyText
+        val legacyChainId = byteArrayOf(legacyString.size.toByte()) + legacyString
+        val decoder = canonicalDecoder(canonical)
+        readField(decoder, "payload.domain")
+        val trailingFields = decoder.readBytes(decoder.remaining())
+        val legacyArchive = byteArrayOf(legacyChainId.size.toByte()) + legacyChainId + trailingFields
+
+        val failure = assertFailsWith<NoritoException> {
+            adapter.decodeTransaction(legacyArchive)
+        }
+        assertTrue(
+            failure.cause?.message.orEmpty().contains("Unknown TransactionDomain discriminant"),
+            "legacy ChainId bytes must be rejected as a non-domain discriminant",
+        )
+    }
+
+    @Test
+    fun `signed Taira DS transfer preserves exact authority and destination`() {
+        val authority = sampleAuthority(0x39)
+        val destination = sampleAuthority(0x3A)
+        assertEquals(TairaTestnetProfile.I105_DISCRIMINANT, AccountAddress.detectI105Discriminant(authority))
+        assertEquals(TairaTestnetProfile.I105_DISCRIMINANT, AccountAddress.detectI105Discriminant(destination))
+        val transfer = TransferWirePayloadEncoder.encodeAssetTransfer(
+            "$DS_ASSET_DEFINITION_ID#$authority",
+            "10",
+            destination,
+        )
+        val payload = TransactionPayload(
+            feePayment = testFeePayment,
+            networkId = TEST_NETWORK_ID,
+            authority = authority,
+            creationTimeMs = 1_735_369_000_000L,
+            executable = Executable.instructions(listOf(transfer)),
+        )
+        val signed = SignedTransaction(
+            adapter.encodeTransaction(payload),
+            fill(0x44, 64),
+            TestEd25519Keys.publicKey(0x39),
+            adapter.schemaName(),
+        )
+
+        val decodedSigned = SignedTransactionEncoder.decodeVersioned(
+            SignedTransactionEncoder.encodeVersioned(signed),
+        )
+        val decodedPayload = adapter.decodeTransaction(decodedSigned.encodedPayload())
+        assertEquals(authority, decodedPayload.authority)
+        val decodedInstruction = assertIs<Executable.Instructions>(decodedPayload.executable).instructions.single()
+        val wirePayload = assertIs<WirePayload>(decodedInstruction.payload)
+        val decodedTransfer =
+            TransferWirePayloadEncoder.decodeAssetTransferPayload(
+                wirePayload.payloadBytes,
+                TairaTestnetProfile.I105_DISCRIMINANT,
+            )
+        assertEquals("$DS_ASSET_DEFINITION_ID#$authority", decodedTransfer.assetId)
+        assertEquals(destination, decodedTransfer.destinationAccountId)
+    }
+
+    @Test
+    fun transactionCodecPreservesExactTairaSponsorAcrossControllerOnlyWireIdentity() {
+        val selector =
+            "testuﾛ1PｵEmｷjMZZﾑﾙeｱﾁﾎﾅﾂﾊmECepdbﾎｳ2uWﾃｸﾊﾘvｵi2ｦP1Y18A/cbsi_web"
+        val program = FeeSponsorProgramId.parse(selector)
+        val expectedFeePayment = FeePaymentIntent.sponsor(
+            programId = program,
+            programRevision = 1,
+            chargeLimits = emptyList(),
+            gasLimit = 9,
+        )
+        val encoded = adapter.encodeTransaction(
+            TransactionPayload(
+                networkId = TAIRA_NETWORK_ID,
+                authority = sampleAuthority(0x11),
+                creationTimeMs = 7,
+                executable = Executable.instructions(emptyList()),
+                feePayment = expectedFeePayment,
+            ),
+        )
+        val decoded = adapter.decodeTransaction(encoded)
+        val decodedSponsor = decoded.feePayment as FeePaymentIntent.Sponsor
+        assertEquals(
+            TairaTestnetProfile.I105_DISCRIMINANT,
+            AccountAddress.detectI105Discriminant(decodedSponsor.programId.sponsor),
+        )
+        assertTrue(adapter.encodeTransaction(decoded).contentEquals(encoded))
+        assertEquals(selector, program.literal())
+
+        assertFailsWith<IllegalArgumentException> {
+            FeeSponsorProgramId(program.sponsor, "cbsi_e\u0301")
+        }
+    }
+
+    @Test
     fun `codec encodes account id authority as struct`() {
-        val publicKey = ByteArray(32) { 0x3A.toByte() }
+        val publicKey = TestEd25519Keys.publicKey(0x3A)
         val authority = AccountAddress
             .fromAccount(publicKey, "ed25519")
-            .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT)
+            .toI105(TairaTestnetProfile.I105_DISCRIMINANT)
         val payload = TransactionPayload(
-            chainId = "00000002",
+            feePayment = testIvmFeePayment,
+            networkId = TEST_NETWORK_ID,
             authority = authority,
             creationTimeMs = 1_735_000_000_456L,
             executable = Executable.ivm(byteArrayOf(0x01, 0x02, 0x03)),
@@ -76,7 +226,7 @@ class NoritoJavaCodecAdapterParityTest {
         assertEquals(authority, decoded.authority)
 
         val decoder = canonicalDecoder(encoded)
-        readField(decoder, "payload.chain_id")
+        readField(decoder, "payload.domain")
         val authorityField = readField(decoder, "payload.authority")
         val expectedStringPayloadLen = 8 + authority.toByteArray(StandardCharsets.UTF_8).size
         assertFalse(authorityField.size == expectedStringPayloadLen, "authority must not use string layout")
@@ -85,31 +235,36 @@ class NoritoJavaCodecAdapterParityTest {
         val controllerTag = NoritoAdapters.uint(32).decode(authorityDecoder)
         assertEquals(0L, controllerTag)
         val publicKeyField = readField(authorityDecoder, "authority.controller.public_key")
-        val publicKeyLiteral = decodeFieldPayload(publicKeyField, NoritoAdapters.stringAdapter(), "authority.controller.public_key")
-        assertEquals(encodePublicKeyMultihash(0x01, publicKey), publicKeyLiteral)
+        val publicKeyPayload = decodeFieldPayload(
+            publicKeyField,
+            BYTE_VECTOR_ADAPTER,
+            "authority.controller.public_key",
+        )
+        assertContentEquals(compactPublicKeyPayload(0x01, publicKey), publicKeyPayload)
         assertEquals(0, authorityDecoder.remaining())
     }
 
     @Test
     fun `codec encodes multisig authority and signatures`() {
-        val memberKeyA = ByteArray(32) { 0x11.toByte() }
-        val memberKeyB = ByteArray(32) { 0x22.toByte() }
+        val memberKeyA = TestEd25519Keys.publicKey(0x11)
+        val memberKeyB = TestEd25519Keys.publicKey(0x22)
         val memberA = MultisigMemberPayload(0x01, 1, memberKeyA)
         val memberB = MultisigMemberPayload(0x01, 2, memberKeyB)
         val policy = MultisigPolicyPayload.of(1, 2, listOf(memberA, memberB))
         val authority = AccountAddress
             .fromMultisigPolicy(policy)
-            .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT)
+            .toI105(TairaTestnetProfile.I105_DISCRIMINANT)
 
         val payload = TransactionPayload(
-            chainId = "00000003",
+            feePayment = testIvmFeePayment,
+            networkId = TEST_NETWORK_ID,
             authority = authority,
             creationTimeMs = 1_735_000_000_789L,
             executable = Executable.ivm(byteArrayOf(0x0A, 0x0B)),
         )
         val encodedPayload = adapter.encodeTransaction(payload)
-        val sigA = MultisigSignature.fromCurveId(0x01, fill(0x11, 32), fill(0x22, 64))
-        val sigBKeyLiteral = encodePublicKeyMultihash(0x01, fill(0x33, 32))
+        val sigA = MultisigSignature.fromCurveId(0x01, TestEd25519Keys.publicKey(0x11), fill(0x22, 64))
+        val sigBKeyLiteral = encodePublicKeyMultihash(0x01, TestEd25519Keys.publicKey(0x33))
         val sigB = MultisigSignature.fromPublicKeyLiteral(sigBKeyLiteral, fill(0x44, 64))
         val signed = SignedTransaction(encodedPayload, fill(0x44, 64), fill(0x55, 32), adapter.schemaName())
             .toBuilder()
@@ -121,7 +276,7 @@ class NoritoJavaCodecAdapterParityTest {
         assertEquals(authority, decodedAuthorityPayload.authority)
 
         val authorityDecoder = canonicalDecoder(encodedAuthorityPayload)
-        readField(authorityDecoder, "payload.chain_id")
+        readField(authorityDecoder, "payload.domain")
         val authorityField = readField(authorityDecoder, "payload.authority")
         val controllerDecoder = canonicalDecoder(authorityField)
         val controllerTag = NoritoAdapters.uint(32).decode(controllerDecoder)
@@ -129,39 +284,47 @@ class NoritoJavaCodecAdapterParityTest {
         val policyField = readField(controllerDecoder, "authority.controller.policy")
         assertEquals(0, controllerDecoder.remaining())
 
+        // The Rust-pinned AccountId owner (fixtures/account/multisig_wire_v1.json) gives the exact bytes.
+        assertContentEquals(TransferWirePayloadEncoder.encodeAccountIdPayload(authority), authorityField)
+
+        // Rust `MultisigPolicy { version, threshold, members }` frames each named field.
         val policyDecoder = canonicalDecoder(policyField)
-        val version = NoritoAdapters.uint(8).decode(policyDecoder).toInt()
-        val threshold = NoritoAdapters.uint(16).decode(policyDecoder).toInt()
-        val memberCount = policyDecoder.readLength(false)
+        val version = decodeFieldPayload(readField(policyDecoder, "policy.version"), NoritoAdapters.uint(8), "policy.version").toInt()
+        val threshold = decodeFieldPayload(readField(policyDecoder, "policy.threshold"), NoritoAdapters.uint(16), "policy.threshold").toInt()
+        val membersDecoder = canonicalDecoder(readField(policyDecoder, "policy.members"))
+        assertEquals(0, policyDecoder.remaining())
+        val memberCount = membersDecoder.readLength(false)
         assertEquals(1, version)
         assertEquals(2, threshold)
         assertEquals(2L, memberCount)
 
+        // Unsigned public-key order places seed 0x22 (a09a...) before seed 0x11 (d04a...).
         assertMultisigMember(
-            policyDecoder,
-            encodePublicKeyMultihash(0x01, memberKeyA),
-            1,
+            membersDecoder,
+            compactPublicKeyPayload(0x01, memberKeyB),
+            2,
             "member[0]",
         )
         assertMultisigMember(
-            policyDecoder,
-            encodePublicKeyMultihash(0x01, memberKeyB),
-            2,
+            membersDecoder,
+            compactPublicKeyPayload(0x01, memberKeyA),
+            1,
             "member[1]",
         )
-        assertEquals(0, policyDecoder.remaining())
+        assertEquals(0, membersDecoder.remaining())
 
         val encodedSigned = SignedTransactionEncoder.encode(signed)
         val signedDecoder = canonicalDecoder(encodedSigned)
         readField(signedDecoder, "signed.signature")
         readField(signedDecoder, "signed.payload")
-        val attachmentsField = readField(signedDecoder, "signed.attachments")
         val multisigField = readField(signedDecoder, "signed.multisig_signatures")
-        assertNull(decodeOptionPayload(attachmentsField, "signed.attachments"))
         val multisigPayload = assertNotNull(decodeOptionPayload(multisigField, "signed.multisig_signatures"))
         assertEquals(0, signedDecoder.remaining())
 
-        val multisigDecoder = canonicalDecoder(multisigPayload)
+        // Rust `MultisigSignatures { signatures }` frames its one named field.
+        val bundleDecoder = canonicalDecoder(multisigPayload)
+        val multisigDecoder = canonicalDecoder(readField(bundleDecoder, "multisig.signatures"))
+        assertEquals(0, bundleDecoder.remaining())
         val count = multisigDecoder.readLength(false)
         assertEquals(2L, count)
         val compact = multisigDecoder.compactLenActive()
@@ -191,7 +354,8 @@ class NoritoJavaCodecAdapterParityTest {
             NoritoAdapters.stringAdapter(),
         )
         val payload = TransactionPayload(
-            chainId = "00000009",
+            feePayment = testFeePayment,
+            networkId = TEST_NETWORK_ID,
             authority = sampleAuthority(0x41),
             creationTimeMs = 1_735_111_111_000L,
             executable = Executable.instructions(
@@ -217,39 +381,125 @@ class NoritoJavaCodecAdapterParityTest {
     }
 
     @Test
-    fun `codec encodes chain id ivm and instruction layouts`() {
-        val chainId = "00000003"
-        val chainPayload = TransactionPayload(
-            chainId = chainId,
+    fun `codec round-trips standalone contract calls`() {
+        val invocation = ContractInvocation(
+            contractAddress = CONTRACT_ADDRESS,
+            expectedCodeHash = fill(0x61, 32),
+            entrypoint = "contribute",
+            arguments = byteArrayOf(0x4B, 0x4F, 0x54, 0x4F),
+        )
+        val payload = TransactionPayload(
+            feePayment = FeePaymentIntent.authority(emptyList(), 50_000L),
+            networkId = TEST_NETWORK_ID,
+            authority = sampleAuthority(0x45),
+            creationTimeMs = 1_735_222_444_123L,
+            executable = Executable.contractCall(invocation),
+        )
+
+        val encoded = adapter.encodeTransaction(payload)
+        val decoded = adapter.decodeTransaction(encoded)
+
+        assertEquals(
+            invocation,
+            assertIs<Executable.ContractCall>(decoded.executable).invocation,
+        )
+        val executableDecoder = executableDecoder(encoded)
+        assertEquals(1L, NoritoAdapters.uint(32).decode(executableDecoder))
+    }
+
+    @Test
+    fun `codec round-trips mixed batches without reordering items`() {
+        val wirePayloadA = NoritoCodec.encode(
+            "batch-A",
+            "iroha.test.BatchA",
+            NoritoAdapters.stringAdapter(),
+        )
+        val wirePayloadB = NoritoCodec.encode(
+            "batch-B",
+            "iroha.test.BatchB",
+            NoritoAdapters.stringAdapter(),
+        )
+        val instructionA = InstructionBox.fromWirePayload("iroha.custom.batch.a", wirePayloadA)
+        val instructionB = InstructionBox.fromWirePayload("iroha.custom.batch.b", wirePayloadB)
+        val invocation = ContractInvocation(
+            contractAddress = CONTRACT_ADDRESS,
+            expectedCodeHash = fill(0x63, 32),
+            entrypoint = "mixed",
+            arguments = byteArrayOf(1, 3, 3, 7),
+        )
+        val payload = TransactionPayload(
+            feePayment = FeePaymentIntent.authority(emptyList(), 75_000L),
+            networkId = TEST_NETWORK_ID,
+            authority = sampleAuthority(0x46),
+            creationTimeMs = 1_735_222_555_123L,
+            executable = Executable.batchBuilder()
+                .addInstruction(instructionA)
+                .addContractCall(invocation)
+                .addInstruction(instructionB)
+                .build(),
+        )
+
+        val encoded = adapter.encodeTransaction(payload)
+        val decoded = adapter.decodeTransaction(encoded)
+        val entries = assertIs<Executable.Batch>(decoded.executable).entries
+
+        assertEquals(3, entries.size)
+        assertEquals(instructionA, assertIs<ExecutableBatchItem.Instruction>(entries[0]).instruction)
+        assertEquals(invocation, assertIs<ExecutableBatchItem.ContractCall>(entries[1]).invocation)
+        assertEquals(instructionB, assertIs<ExecutableBatchItem.Instruction>(entries[2]).instruction)
+
+        val executableDecoder = executableDecoder(encoded)
+        assertEquals(4L, NoritoAdapters.uint(32).decode(executableDecoder))
+        val batchField = readField(executableDecoder, "payload.executable.batch")
+        assertEquals(0, executableDecoder.remaining())
+        val batchDecoder = canonicalDecoder(batchField)
+        assertEquals(3L, batchDecoder.readLength(false))
+        assertBatchItemTag(batchDecoder, 0L, "batch[0]")
+        assertBatchItemTag(batchDecoder, 1L, "batch[1]")
+        assertBatchItemTag(batchDecoder, 0L, "batch[2]")
+        assertEquals(0, batchDecoder.remaining())
+    }
+
+    @Test
+    fun `codec encodes network id ivm and instruction layouts`() {
+        val networkPayload = TransactionPayload(
+            feePayment = testIvmFeePayment,
+            networkId = TEST_NETWORK_ID,
             authority = sampleAuthority(0x42),
             creationTimeMs = 1_735_000_000_789L,
             executable = Executable.ivm(byteArrayOf(0x01)),
         )
-        val chainEncoded = adapter.encodeTransaction(chainPayload)
-        val chainDecoder = canonicalDecoder(chainEncoded)
-        val chainField = readField(chainDecoder, "payload.chain_id")
-        val chainPayloadDecoder = canonicalDecoder(chainField)
-        val stringField = readField(chainPayloadDecoder, "payload.chain_id.string")
-        assertEquals(0, chainPayloadDecoder.remaining())
-        val decodedChain = decodeFieldPayload(stringField, NoritoAdapters.stringAdapter(), "payload.chain_id.string")
-        assertEquals(chainId, decodedChain)
+        val networkEncoded = adapter.encodeTransaction(networkPayload)
+        val networkDecoder = canonicalDecoder(networkEncoded)
+        val networkField = readField(networkDecoder, "payload.domain")
+        assertEquals(37, networkField.size, "Network tag plus one compact-sized 32-byte hash")
+        assertEquals(32, networkField[4].toInt() and 0xff, "NetworkId must use one-byte compact size")
+        val domainDecoder = canonicalDecoder(networkField)
+        assertEquals(0L, NoritoAdapters.uint(32).decode(domainDecoder))
+        val networkHashField = readField(domainDecoder, "payload.domain.network.value")
+        assertEquals(0, domainDecoder.remaining())
+        assertContentEquals(TEST_NETWORK_ID.bytes(), networkHashField)
 
         val ivmBytes = byteArrayOf(0x01, 0x02, 0x03, 0x04)
         val ivmPayload = TransactionPayload(
-            chainId = "00000012",
+            feePayment = testIvmFeePayment,
+            networkId = TEST_NETWORK_ID,
             authority = sampleAuthority(0x43),
             creationTimeMs = 1_735_222_222_123L,
             executable = Executable.ivm(ivmBytes),
         )
         val ivmEncoded = adapter.encodeTransaction(ivmPayload)
         val ivmDecoder = canonicalDecoder(ivmEncoded)
-        readField(ivmDecoder, "payload.chain_id")
+        readField(ivmDecoder, "payload.domain")
         readField(ivmDecoder, "payload.authority")
         readField(ivmDecoder, "payload.creation_time_ms")
         val ivmExecutableField = readField(ivmDecoder, "payload.executable")
         readField(ivmDecoder, "payload.time_to_live_ms")
         readField(ivmDecoder, "payload.nonce")
+        readField(ivmDecoder, "payload.fee_payment")
         readField(ivmDecoder, "payload.metadata")
+        val ivmAttachments = readField(ivmDecoder, "payload.attachments")
+        assertEquals(null, decodeOptionPayload(ivmAttachments, "payload.attachments"))
         assertEquals(0, ivmDecoder.remaining())
 
         val executableDecoder = canonicalDecoder(ivmExecutableField)
@@ -272,7 +522,8 @@ class NoritoJavaCodecAdapterParityTest {
             NoritoAdapters.stringAdapter(),
         )
         val instructionPayload = TransactionPayload(
-            chainId = "00000013",
+            feePayment = testFeePayment,
+            networkId = TEST_NETWORK_ID,
             authority = sampleAuthority(0x44),
             creationTimeMs = 1_735_222_333_123L,
             executable = Executable.instructions(
@@ -281,13 +532,19 @@ class NoritoJavaCodecAdapterParityTest {
         )
         val instructionEncoded = adapter.encodeTransaction(instructionPayload)
         val instructionDecoder = canonicalDecoder(instructionEncoded)
-        readField(instructionDecoder, "payload.chain_id")
+        readField(instructionDecoder, "payload.domain")
         readField(instructionDecoder, "payload.authority")
         readField(instructionDecoder, "payload.creation_time_ms")
         val instructionExecutableField = readField(instructionDecoder, "payload.executable")
         readField(instructionDecoder, "payload.time_to_live_ms")
         readField(instructionDecoder, "payload.nonce")
+        readField(instructionDecoder, "payload.fee_payment")
         readField(instructionDecoder, "payload.metadata")
+        val instructionAttachments = readField(instructionDecoder, "payload.attachments")
+        assertEquals(
+            null,
+            decodeOptionPayload(instructionAttachments, "payload.attachments"),
+        )
         assertEquals(0, instructionDecoder.remaining())
 
         val listFieldDecoder = canonicalDecoder(instructionExecutableField)
@@ -317,6 +574,22 @@ class NoritoJavaCodecAdapterParityTest {
         return decoder.readBytes(length.toInt())
     }
 
+    private fun executableDecoder(encodedPayload: ByteArray): NoritoDecoder {
+        val payloadDecoder = canonicalDecoder(encodedPayload)
+        readField(payloadDecoder, "payload.domain")
+        readField(payloadDecoder, "payload.authority")
+        readField(payloadDecoder, "payload.creation_time_ms")
+        return canonicalDecoder(readField(payloadDecoder, "payload.executable"))
+    }
+
+    private fun assertBatchItemTag(decoder: NoritoDecoder, expectedTag: Long, field: String) {
+        val itemPayload = readSequenceElement(decoder, decoder.compactLenActive(), field)
+        val itemDecoder = canonicalDecoder(itemPayload)
+        assertEquals(expectedTag, NoritoAdapters.uint(32).decode(itemDecoder), "$field tag")
+        readField(itemDecoder, "$field payload")
+        assertEquals(0, itemDecoder.remaining(), "$field should contain one variant payload")
+    }
+
     private fun readSequenceElement(decoder: NoritoDecoder, compact: Boolean, field: String): ByteArray {
         val length = decoder.readLength(compact)
         require(length <= Int.MAX_VALUE) { "$field length too large: $length" }
@@ -324,7 +597,7 @@ class NoritoJavaCodecAdapterParityTest {
     }
 
     private fun canonicalDecoder(payload: ByteArray): NoritoDecoder =
-        NoritoDecoder(payload, NoritoCodec.DEFAULT_FLAGS, NoritoHeader.MINOR_VERSION)
+        NoritoDecoder(payload, NoritoCodec.DEFAULT_FLAGS)
 
     private fun readU64(payload: ByteArray, offset: Int, field: String): Long {
         require(offset >= 0 && payload.size - offset >= 8) { "$field missing u64 payload" }
@@ -351,16 +624,17 @@ class NoritoJavaCodecAdapterParityTest {
 
     private fun assertMultisigMember(
         decoder: NoritoDecoder,
-        expectedPublicKey: String,
+        expectedPublicKey: ByteArray,
         expectedWeight: Int,
         label: String,
     ) {
         val memberPayload = readSequenceElement(decoder, decoder.compactLenActive(), label)
         val memberDecoder = canonicalDecoder(memberPayload)
-        val publicKey = NoritoAdapters.stringAdapter().decode(memberDecoder)
-        val weight = NoritoAdapters.uint(16).decode(memberDecoder).toInt()
+        // Rust `MultisigMember { public_key, weight }` frames each named field.
+        val publicKey = decodeFieldPayload(readField(memberDecoder, "$label.public_key"), BYTE_VECTOR_ADAPTER, "$label.public_key")
+        val weight = decodeFieldPayload(readField(memberDecoder, "$label.weight"), NoritoAdapters.uint(16), "$label.weight").toInt()
         assertEquals(0, memberDecoder.remaining(), "$label payload should not have trailing bytes")
-        assertEquals(expectedPublicKey, publicKey)
+        assertContentEquals(expectedPublicKey, publicKey)
         assertEquals(expectedWeight, weight)
     }
 
@@ -406,8 +680,9 @@ class NoritoJavaCodecAdapterParityTest {
         signature: MultisigSignature,
         field: String,
     ) {
-        val publicKeyPayload = BYTE_VECTOR_ADAPTER.decode(decoder)
-        val signaturePayload = BYTE_VECTOR_ADAPTER.decode(decoder)
+        // Rust `MultisigSignature { signer, signature }` frames each named field.
+        val publicKeyPayload = decodeFieldPayload(readField(decoder, "$field.signer"), BYTE_VECTOR_ADAPTER, "$field.signer")
+        val signaturePayload = decodeFieldPayload(readField(decoder, "$field.signature"), BYTE_VECTOR_ADAPTER, "$field.signature")
         assertEquals(signature.publicKey().size + 1, publicKeyPayload.size, "$field public key payload length mismatch")
         assertEquals(signature.algorithmTag, publicKeyPayload[0].toInt() and 0xFF, "$field algorithm tag mismatch")
         assertContentEquals(signature.publicKey(), publicKeyPayload.copyOfRange(1, publicKeyPayload.size))
@@ -418,10 +693,19 @@ class NoritoJavaCodecAdapterParityTest {
     private fun fill(value: Int, length: Int): ByteArray = ByteArray(length) { value.toByte() }
 
     private fun sampleAuthority(fill: Int): String = AccountAddress
-        .fromAccount(ByteArray(32) { fill.toByte() }, "ed25519")
-        .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT)
+        .fromAccount(TestEd25519Keys.publicKey(fill), "ed25519")
+        .toI105(TairaTestnetProfile.I105_DISCRIMINANT)
 
     companion object {
+        private const val DS_ASSET_DEFINITION_ID = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv"
+        private const val CONTRACT_ADDRESS =
+            "irohac1qyqqqqqqqqqqqqputuv64zhf0a0a4hhlqdj2lhnwuzq4xjq3qexfh"
+        private val TEST_NETWORK_ID = NetworkId.parse(
+            "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
+        )
+        private val TAIRA_NETWORK_ID = NetworkId.parse(
+            "hash:82531CE8EAE8BFF6BEECA4698BFD13A3BC8BEC5F0EE0D23D428C97FC17AB0F3B#3E94",
+        )
         private val BYTE_VECTOR_ADAPTER: TypeAdapter<ByteArray> = NoritoAdapters.byteVecAdapter()
         private val RAW_BYTE_VECTOR_ADAPTER: TypeAdapter<ByteArray> = NoritoAdapters.rawByteVecAdapter()
     }

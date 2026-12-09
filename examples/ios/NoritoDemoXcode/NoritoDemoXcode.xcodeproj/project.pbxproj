@@ -6,12 +6,43 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		3F1C3AD12C7F4F7A00C1C001 /* IrohaSwift in Frameworks */ = {isa = PBXBuildFile; productRef = 3F1C3AD32C7F4F7A00C1C001 /* IrohaSwift */; };
+		3F1C3AD22C7F4F7A00C1C001 /* IrohaSwift in Frameworks */ = {isa = PBXBuildFile; productRef = 3F1C3AD42C7F4F7A00C1C001 /* IrohaSwift */; };
 		3F1C3A922C7F000600C1C001 /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F1C3A912C7F000600C1C001 /* App.swift */; };
 		3F1C3A942C7F000600C1C001 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F1C3A932C7F000600C1C001 /* ContentView.swift */; };
 		3F1C3AA02C7F05AA00C1C001 /* NoritoBridgeKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F1C3A9F2C7F05AA00C1C001 /* NoritoBridgeKit.swift */; };
 		3F1C3AAE2C7F11B500C1C001 /* ConnectViewModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F1C3AAD2C7F11B500C1C001 /* ConnectViewModelTests.swift */; };
 		3F1C3AC52C7F4F7A00C1C001 /* AccelerationConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F1C3AC42C7F4F7A00C1C001 /* AccelerationConfig.swift */; };
 		3F1C3AC72C7F4F7A00C1C001 /* AccelerationConfigLoaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F1C3AC62C7F4F7A00C1C001 /* AccelerationConfigLoaderTests.swift */; };
+		BF0250000000000000000002 /* NativePrivacyPhysicalDeviceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0250000000000000000001 /* NativePrivacyPhysicalDeviceTests.swift */; };
+		BF0250000000000000000004 /* KagemushaStoragePhysicalDeviceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0250000000000000000003 /* KagemushaStoragePhysicalDeviceTests.swift */; };
+		BF0250000000000000000106 /* KagemushaEnrollmentProbeFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0250000000000000000105 /* KagemushaEnrollmentProbeFiles.swift */; };
+		BF0250000000000000000108 /* KagemushaEnrollmentDeviceActor.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0250000000000000000107 /* KagemushaEnrollmentDeviceActor.swift */; };
+		BF025000000000000000010A /* KagemushaEnrollmentPhysicalDeviceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0250000000000000000109 /* KagemushaEnrollmentPhysicalDeviceTests.swift */; };
+		BF025000000000000000010C /* KagemushaEnrollmentProbeFilesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF025000000000000000010B /* KagemushaEnrollmentProbeFilesTests.swift */; };
+		BF025000000000000000010E /* KagemushaMonetaryProbeManifest.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF025000000000000000010D /* KagemushaMonetaryProbeManifest.swift */; };
+		BF0250000000000000000110 /* KagemushaWalletDeviceStages.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF025000000000000000010F /* KagemushaWalletDeviceStages.swift */; };
+		BF0250000000000000000112 /* KagemushaMonetaryProbeManifestTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0250000000000000000111 /* KagemushaMonetaryProbeManifestTests.swift */; };
+		BF0250000000000000000201 /* KagemushaNearbyAttemptGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0250000000000000000200 /* KagemushaNearbyAttemptGate.swift */; };
+		BF0250000000000000000203 /* KagemushaNearbyPrompt.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0250000000000000000202 /* KagemushaNearbyPrompt.swift */; };
+		BF0250000000000000000205 /* KagemushaNearbyDiagnostic.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0250000000000000000204 /* KagemushaNearbyDiagnostic.swift */; };
+		BF0250000000000000000207 /* KagemushaNearbyDeviceStages.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0250000000000000000206 /* KagemushaNearbyDeviceStages.swift */; };
+		BF0250000000000000000209 /* KagemushaNearbyAttemptGateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0250000000000000000208 /* KagemushaNearbyAttemptGateTests.swift */; };
+		BF0250000000000000000211 /* IrohaSwiftMobileTransports in Frameworks */ = {isa = PBXBuildFile; productRef = BF0250000000000000000210 /* IrohaSwiftMobileTransports */; };
+		BF0250000000000000000213 /* KagemushaEnrollmentProbeStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0250000000000000000212 /* KagemushaEnrollmentProbeStage.swift */; };
+		BF0250000000000000000215 /* KagemushaEnrollmentProbeStageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0250000000000000000214 /* KagemushaEnrollmentProbeStageTests.swift */; };
+		BF0260000000000000000301 /* KagemushaQRRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0260000000000000000300 /* KagemushaQRRenderer.swift */; };
+		BF0260000000000000000303 /* KagemushaQRRendererTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0260000000000000000302 /* KagemushaQRRendererTests.swift */; };
+		BF0260000000000000000305 /* KagemushaQRPlatform.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0260000000000000000304 /* KagemushaQRPlatform.swift */; };
+		BF0260000000000000000307 /* KagemushaQRAttemptGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0260000000000000000306 /* KagemushaQRAttemptGate.swift */; };
+		BF0260000000000000000309 /* KagemushaQRAttemptGateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0260000000000000000308 /* KagemushaQRAttemptGateTests.swift */; };
+		BF026000000000000000030B /* KagemushaQRDiagnostic.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF026000000000000000030A /* KagemushaQRDiagnostic.swift */; };
+		BF026000000000000000030D /* KagemushaQRDeviceStages.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF026000000000000000030C /* KagemushaQRDeviceStages.swift */; };
+		BF0260000000000000000321 /* KagemushaQRProbeManifest.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0260000000000000000320 /* KagemushaQRProbeManifest.swift */; };
+		BF0260000000000000000323 /* KagemushaQRProbeManifestTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0260000000000000000322 /* KagemushaQRProbeManifestTests.swift */; };
+		BF0260000000000000000341 /* KagemushaProbeActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0260000000000000000340 /* KagemushaProbeActivity.swift */; };
+		BF0260000000000000000361 /* KagemushaProbeExchange.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0260000000000000000360 /* KagemushaProbeExchange.swift */; };
+		BF0260000000000000000343 /* KagemushaProbeActivityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF0260000000000000000342 /* KagemushaProbeActivityTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -25,11 +56,39 @@
 		3F1C3AB02C7F11B500C1C001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		3F1C3AC42C7F4F7A00C1C001 /* AccelerationConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccelerationConfig.swift; sourceTree = "<group>"; };
 		3F1C3AC62C7F4F7A00C1C001 /* AccelerationConfigLoaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccelerationConfigLoaderTests.swift; sourceTree = "<group>"; };
+		BF0250000000000000000001 /* NativePrivacyPhysicalDeviceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativePrivacyPhysicalDeviceTests.swift; sourceTree = "<group>"; };
+		BF0250000000000000000003 /* KagemushaStoragePhysicalDeviceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaStoragePhysicalDeviceTests.swift; sourceTree = "<group>"; };
+		BF0250000000000000000105 /* KagemushaEnrollmentProbeFiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaEnrollmentProbeFiles.swift; sourceTree = "<group>"; };
+		BF0250000000000000000107 /* KagemushaEnrollmentDeviceActor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaEnrollmentDeviceActor.swift; sourceTree = "<group>"; };
+		BF0250000000000000000109 /* KagemushaEnrollmentPhysicalDeviceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaEnrollmentPhysicalDeviceTests.swift; sourceTree = "<group>"; };
+		BF025000000000000000010B /* KagemushaEnrollmentProbeFilesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaEnrollmentProbeFilesTests.swift; sourceTree = "<group>"; };
+		BF025000000000000000010D /* KagemushaMonetaryProbeManifest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaMonetaryProbeManifest.swift; sourceTree = "<group>"; };
+		BF025000000000000000010F /* KagemushaWalletDeviceStages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaWalletDeviceStages.swift; sourceTree = "<group>"; };
+		BF0250000000000000000111 /* KagemushaMonetaryProbeManifestTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaMonetaryProbeManifestTests.swift; sourceTree = "<group>"; };
+		BF0250000000000000000200 /* KagemushaNearbyAttemptGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaNearbyAttemptGate.swift; sourceTree = "<group>"; };
+		BF0250000000000000000202 /* KagemushaNearbyPrompt.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaNearbyPrompt.swift; sourceTree = "<group>"; };
+		BF0250000000000000000204 /* KagemushaNearbyDiagnostic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaNearbyDiagnostic.swift; sourceTree = "<group>"; };
+		BF0250000000000000000206 /* KagemushaNearbyDeviceStages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaNearbyDeviceStages.swift; sourceTree = "<group>"; };
+		BF0250000000000000000208 /* KagemushaNearbyAttemptGateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaNearbyAttemptGateTests.swift; sourceTree = "<group>"; };
+		BF0250000000000000000212 /* KagemushaEnrollmentProbeStage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaEnrollmentProbeStage.swift; sourceTree = "<group>"; };
+		BF0250000000000000000214 /* KagemushaEnrollmentProbeStageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaEnrollmentProbeStageTests.swift; sourceTree = "<group>"; };
+		BF0260000000000000000300 /* KagemushaQRRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaQRRenderer.swift; sourceTree = "<group>"; };
+		BF0260000000000000000302 /* KagemushaQRRendererTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaQRRendererTests.swift; sourceTree = "<group>"; };
+		BF0260000000000000000304 /* KagemushaQRPlatform.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaQRPlatform.swift; sourceTree = "<group>"; };
+		BF0260000000000000000306 /* KagemushaQRAttemptGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaQRAttemptGate.swift; sourceTree = "<group>"; };
+		BF0260000000000000000308 /* KagemushaQRAttemptGateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaQRAttemptGateTests.swift; sourceTree = "<group>"; };
+		BF026000000000000000030A /* KagemushaQRDiagnostic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaQRDiagnostic.swift; sourceTree = "<group>"; };
+		BF026000000000000000030C /* KagemushaQRDeviceStages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaQRDeviceStages.swift; sourceTree = "<group>"; };
+		BF0260000000000000000320 /* KagemushaQRProbeManifest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaQRProbeManifest.swift; sourceTree = "<group>"; };
+		BF0260000000000000000322 /* KagemushaQRProbeManifestTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaQRProbeManifestTests.swift; sourceTree = "<group>"; };
+		BF0260000000000000000340 /* KagemushaProbeActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaProbeActivity.swift; sourceTree = "<group>"; };
+		BF0260000000000000000360 /* KagemushaProbeExchange.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaProbeExchange.swift; sourceTree = "<group>"; };
+		BF0260000000000000000342 /* KagemushaProbeActivityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KagemushaProbeActivityTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
-		3F1C3A872C7EFFD900C1C001 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; };
-		3F1C3AB32C7F11B500C1C001 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; };
+		3F1C3A872C7EFFD900C1C001 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ( 3F1C3AD12C7F4F7A00C1C001 /* IrohaSwift in Frameworks */, ); runOnlyForDeploymentPostprocessing = 0; };
+		3F1C3AB32C7F11B500C1C001 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ( 3F1C3AD22C7F4F7A00C1C001 /* IrohaSwift in Frameworks */, BF0250000000000000000211 /* IrohaSwiftMobileTransports in Frameworks */, ); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -52,6 +111,34 @@
 		3F1C3AB12C7F11B500C1C001 /* NoritoDemoXcodeTests */ = {isa = PBXGroup; children = (
 			3F1C3AAD2C7F11B500C1C001 /* ConnectViewModelTests.swift */,
 			3F1C3AC62C7F4F7A00C1C001 /* AccelerationConfigLoaderTests.swift */,
+			BF0250000000000000000001 /* NativePrivacyPhysicalDeviceTests.swift */,
+			BF0250000000000000000003 /* KagemushaStoragePhysicalDeviceTests.swift */,
+			BF0260000000000000000300 /* KagemushaQRRenderer.swift */,
+			BF0260000000000000000302 /* KagemushaQRRendererTests.swift */,
+			BF0260000000000000000304 /* KagemushaQRPlatform.swift */,
+			BF0260000000000000000306 /* KagemushaQRAttemptGate.swift */,
+			BF0260000000000000000308 /* KagemushaQRAttemptGateTests.swift */,
+			BF026000000000000000030A /* KagemushaQRDiagnostic.swift */,
+			BF026000000000000000030C /* KagemushaQRDeviceStages.swift */,
+			BF0260000000000000000320 /* KagemushaQRProbeManifest.swift */,
+			BF0260000000000000000322 /* KagemushaQRProbeManifestTests.swift */,
+			BF0250000000000000000200 /* KagemushaNearbyAttemptGate.swift */,
+			BF0250000000000000000202 /* KagemushaNearbyPrompt.swift */,
+			BF0250000000000000000204 /* KagemushaNearbyDiagnostic.swift */,
+			BF0250000000000000000206 /* KagemushaNearbyDeviceStages.swift */,
+			BF0250000000000000000208 /* KagemushaNearbyAttemptGateTests.swift */,
+			BF025000000000000000010D /* KagemushaMonetaryProbeManifest.swift */,
+			BF025000000000000000010F /* KagemushaWalletDeviceStages.swift */,
+			BF0250000000000000000111 /* KagemushaMonetaryProbeManifestTests.swift */,
+			BF025000000000000000010B /* KagemushaEnrollmentProbeFilesTests.swift */,
+			BF0250000000000000000109 /* KagemushaEnrollmentPhysicalDeviceTests.swift */,
+			BF0250000000000000000212 /* KagemushaEnrollmentProbeStage.swift */,
+			BF0250000000000000000214 /* KagemushaEnrollmentProbeStageTests.swift */,
+			BF0260000000000000000340 /* KagemushaProbeActivity.swift */,
+			BF0260000000000000000360 /* KagemushaProbeExchange.swift */,
+			BF0260000000000000000342 /* KagemushaProbeActivityTests.swift */,
+			BF0250000000000000000107 /* KagemushaEnrollmentDeviceActor.swift */,
+			BF0250000000000000000105 /* KagemushaEnrollmentProbeFiles.swift */,
 			3F1C3AB02C7F11B500C1C001 /* Info.plist */,
 		); path = NoritoDemoXcodeTests; sourceTree = "<group>"; };
 /* End PBXGroup section */
@@ -61,21 +148,21 @@
 			3F1C3A862C7EFFD900C1C001 /* Sources */,
 			3F1C3A872C7EFFD900C1C001 /* Frameworks */,
 			3F1C3A882C7EFFD900C1C001 /* Resources */,
-		); buildRules = ( ); dependencies = ( ); name = NoritoDemoXcode; productName = NoritoDemoXcode; productReference = 3F1C3A8C2C7EFFD900C1C001 /* NoritoDemoXcode.app */; productType = "com.apple.product-type.application"; };
+		); buildRules = ( ); dependencies = ( ); name = NoritoDemoXcode; packageProductDependencies = ( 3F1C3AD32C7F4F7A00C1C001 /* IrohaSwift */, ); productName = NoritoDemoXcode; productReference = 3F1C3A8C2C7EFFD900C1C001 /* NoritoDemoXcode.app */; productType = "com.apple.product-type.application"; };
 		3F1C3AB52C7F11B500C1C001 /* NoritoDemoXcodeTests */ = {isa = PBXNativeTarget; buildConfigurationList = 3F1C3AB92C7F11B500C1C001 /* Build configuration list for PBXNativeTarget "NoritoDemoXcodeTests" */; buildPhases = (
 			3F1C3AB22C7F11B500C1C001 /* Sources */,
 			3F1C3AB32C7F11B500C1C001 /* Frameworks */,
 			3F1C3AB42C7F11B500C1C001 /* Resources */,
 		); buildRules = ( ); dependencies = (
 			3F1C3AB82C7F11B500C1C001 /* PBXTargetDependency */,
-		); name = NoritoDemoXcodeTests; productName = NoritoDemoXcodeTests; productReference = 3F1C3AAF2C7F11B500C1C001 /* NoritoDemoXcodeTests.xctest */; productType = "com.apple.product-type.bundle.unit-test"; };
+		); name = NoritoDemoXcodeTests; packageProductDependencies = ( 3F1C3AD42C7F4F7A00C1C001 /* IrohaSwift */, BF0250000000000000000210 /* IrohaSwiftMobileTransports */, ); productName = NoritoDemoXcodeTests; productReference = 3F1C3AAF2C7F11B500C1C001 /* NoritoDemoXcodeTests.xctest */; productType = "com.apple.product-type.bundle.unit-test"; };
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
 		3F1C3A822C7EFFD900C1C001 /* Project object */ = {isa = PBXProject; attributes = { LastSwiftUpdateCheck = 1530; LastUpgradeCheck = 1530; ORGANIZATIONNAME = "Iroha"; TargetAttributes = { 3F1C3A8B2C7EFFD900C1C001 = { CreatedOnToolsVersion = 15.3; }; 3F1C3AB52C7F11B500C1C001 = { CreatedOnToolsVersion = 15.3; }; }; }; buildConfigurationList = 3F1C3A852C7EFFD900C1C001 /* Build configuration list for PBXProject "NoritoDemoXcode" */; compatibilityVersion = "Xcode 15.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = ( en ); mainGroup = 3F1C3A812C7EFFD900C1C001; productRefGroup = 3F1C3A8D2C7EFFD900C1C001 /* Products */; projectDirPath = ""; projectRoot = ""; targets = (
 			3F1C3A8B2C7EFFD900C1C001 /* NoritoDemoXcode */,
 			3F1C3AB52C7F11B500C1C001 /* NoritoDemoXcodeTests */,
-		); };
+		); packageReferences = ( 3F1C3AD52C7F4F7A00C1C001 /* XCLocalSwiftPackageReference "../../../IrohaSwift" */, ); };
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
@@ -93,6 +180,34 @@
 		3F1C3AB22C7F11B500C1C001 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (
 			3F1C3AAE2C7F11B500C1C001 /* ConnectViewModelTests.swift in Sources */,
 			3F1C3AC72C7F4F7A00C1C001 /* AccelerationConfigLoaderTests.swift in Sources */,
+			BF0250000000000000000002 /* NativePrivacyPhysicalDeviceTests.swift in Sources */,
+			BF0250000000000000000004 /* KagemushaStoragePhysicalDeviceTests.swift in Sources */,
+			BF0260000000000000000301 /* KagemushaQRRenderer.swift in Sources */,
+			BF0260000000000000000303 /* KagemushaQRRendererTests.swift in Sources */,
+			BF0260000000000000000305 /* KagemushaQRPlatform.swift in Sources */,
+			BF0260000000000000000307 /* KagemushaQRAttemptGate.swift in Sources */,
+			BF0260000000000000000309 /* KagemushaQRAttemptGateTests.swift in Sources */,
+			BF026000000000000000030B /* KagemushaQRDiagnostic.swift in Sources */,
+			BF026000000000000000030D /* KagemushaQRDeviceStages.swift in Sources */,
+			BF0260000000000000000321 /* KagemushaQRProbeManifest.swift in Sources */,
+			BF0260000000000000000323 /* KagemushaQRProbeManifestTests.swift in Sources */,
+			BF0250000000000000000201 /* KagemushaNearbyAttemptGate.swift in Sources */,
+			BF0250000000000000000203 /* KagemushaNearbyPrompt.swift in Sources */,
+			BF0250000000000000000205 /* KagemushaNearbyDiagnostic.swift in Sources */,
+			BF0250000000000000000207 /* KagemushaNearbyDeviceStages.swift in Sources */,
+			BF0250000000000000000209 /* KagemushaNearbyAttemptGateTests.swift in Sources */,
+			BF025000000000000000010E /* KagemushaMonetaryProbeManifest.swift in Sources */,
+			BF0250000000000000000110 /* KagemushaWalletDeviceStages.swift in Sources */,
+			BF0250000000000000000112 /* KagemushaMonetaryProbeManifestTests.swift in Sources */,
+			BF025000000000000000010C /* KagemushaEnrollmentProbeFilesTests.swift in Sources */,
+			BF025000000000000000010A /* KagemushaEnrollmentPhysicalDeviceTests.swift in Sources */,
+			BF0250000000000000000213 /* KagemushaEnrollmentProbeStage.swift in Sources */,
+			BF0250000000000000000215 /* KagemushaEnrollmentProbeStageTests.swift in Sources */,
+			BF0260000000000000000341 /* KagemushaProbeActivity.swift in Sources */,
+			BF0260000000000000000361 /* KagemushaProbeExchange.swift in Sources */,
+			BF0260000000000000000343 /* KagemushaProbeActivityTests.swift in Sources */,
+			BF0250000000000000000108 /* KagemushaEnrollmentDeviceActor.swift in Sources */,
+			BF0250000000000000000106 /* KagemushaEnrollmentProbeFiles.swift in Sources */,
 		); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
@@ -115,7 +230,7 @@
 			GCC_C_LANGUAGE_STANDARD = gnu11;
 			GENERATE_INFOPLIST_FILE = NO;
 			INFOPLIST_FILE = NoritoDemoXcode/Info.plist;
-			IPHONEOS_DEPLOYMENT_TARGET = 14.0;
+			IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 			LD_RUNPATH_SEARCH_PATHS = (
 				"$(inherited)",
 				"@executable_path/Frameworks",
@@ -125,7 +240,7 @@
 			SDKROOT = iphoneos;
 			SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 			SWIFT_EMIT_LOC_STRINGS = NO;
-			SWIFT_VERSION = 5.9;
+			SWIFT_VERSION = 5;
 			TARGETED_DEVICE_FAMILY = "1";
 		}; name = Debug; };
 		3F1C3A8A2C7EFFD900C1C001 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {
@@ -137,7 +252,7 @@
 			GCC_C_LANGUAGE_STANDARD = gnu11;
 			GENERATE_INFOPLIST_FILE = NO;
 			INFOPLIST_FILE = NoritoDemoXcode/Info.plist;
-			IPHONEOS_DEPLOYMENT_TARGET = 14.0;
+			IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 			LD_RUNPATH_SEARCH_PATHS = (
 				"$(inherited)",
 				"@executable_path/Frameworks",
@@ -147,10 +262,11 @@
 			SDKROOT = iphoneos;
 			SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 			SWIFT_EMIT_LOC_STRINGS = NO;
-			SWIFT_VERSION = 5.9;
+			SWIFT_VERSION = 5;
 			TARGETED_DEVICE_FAMILY = "1";
 		}; name = Release; };
 		3F1C3A912C7EFFD900C1C001 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {
+			ONLY_ACTIVE_ARCH = YES;
 			ALWAYS_SEARCH_USER_PATHS = NO;
 			CLANG_ANALYZER_LOCALIZABILITY_NONLOCALIZED = YES;
 			CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
@@ -196,7 +312,7 @@
 			CODE_SIGN_STYLE = Automatic;
 			DEVELOPMENT_TEAM = "";
 			INFOPLIST_FILE = NoritoDemoXcodeTests/Info.plist;
-			IPHONEOS_DEPLOYMENT_TARGET = 14.0;
+			IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 			LD_RUNPATH_SEARCH_PATHS = (
 				"$(inherited)",
 				"@executable_path/Frameworks",
@@ -206,7 +322,7 @@
 			PRODUCT_NAME = "$(TARGET_NAME)";
 			SDKROOT = iphoneos;
 			SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
-			SWIFT_VERSION = 5.9;
+			SWIFT_VERSION = 5;
 			TARGETED_DEVICE_FAMILY = "1";
 			TEST_HOST = "$(BUILT_PRODUCTS_DIR)/NoritoDemoXcode.app/NoritoDemoXcode";
 		}; name = Debug; };
@@ -215,7 +331,7 @@
 			CODE_SIGN_STYLE = Automatic;
 			DEVELOPMENT_TEAM = "";
 			INFOPLIST_FILE = NoritoDemoXcodeTests/Info.plist;
-			IPHONEOS_DEPLOYMENT_TARGET = 14.0;
+			IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 			LD_RUNPATH_SEARCH_PATHS = (
 				"$(inherited)",
 				"@executable_path/Frameworks",
@@ -225,7 +341,7 @@
 			PRODUCT_NAME = "$(TARGET_NAME)";
 			SDKROOT = iphoneos;
 			SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
-			SWIFT_VERSION = 5.9;
+			SWIFT_VERSION = 5;
 			TARGETED_DEVICE_FAMILY = "1";
 			TEST_HOST = "$(BUILT_PRODUCTS_DIR)/NoritoDemoXcode.app/NoritoDemoXcode";
 		}; name = Release; };
@@ -245,6 +361,16 @@
 			3F1C3ABB2C7F11B500C1C001 /* Release */,
 		); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 /* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		3F1C3AD52C7F4F7A00C1C001 /* XCLocalSwiftPackageReference "../../../IrohaSwift" */ = {isa = XCLocalSwiftPackageReference; relativePath = ../../../IrohaSwift; };
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		3F1C3AD32C7F4F7A00C1C001 /* IrohaSwift */ = {isa = XCSwiftPackageProductDependency; package = 3F1C3AD52C7F4F7A00C1C001 /* XCLocalSwiftPackageReference "../../../IrohaSwift" */; productName = IrohaSwift; };
+		3F1C3AD42C7F4F7A00C1C001 /* IrohaSwift */ = {isa = XCSwiftPackageProductDependency; package = 3F1C3AD52C7F4F7A00C1C001 /* XCLocalSwiftPackageReference "../../../IrohaSwift" */; productName = IrohaSwift; };
+		BF0250000000000000000210 /* IrohaSwiftMobileTransports */ = {isa = XCSwiftPackageProductDependency; package = 3F1C3AD52C7F4F7A00C1C001; productName = IrohaSwiftMobileTransports; };
+/* End XCSwiftPackageProductDependency section */
 
 	};
 	rootObject = 3F1C3A822C7EFFD900C1C001 /* Project object */;

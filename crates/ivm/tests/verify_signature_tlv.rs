@@ -1,11 +1,19 @@
-//! Signature verification opcode/syscall tests using TLVs.
-
-use ivm::signature::{Ed25519BatchEntry, Ed25519BatchRequest};
-use ivm::{IVM, Memory, PointerType, encoding, instruction};
-
-mod common;
+//! Signature verification helper and syscall tests using TLVs.
+use crate::common;
 use common::assemble;
-
+use ivm::{IVM, Memory, PointerType, VMError, encoding};
+use ivm_abi::error::VmTrap;
+const ED25519_SMALL_ORDER_POINT: [u8; 32] = [
+    1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+const ED25519_NON_CANONICAL_IDENTITY: [u8; 32] = [
+    0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+];
+const ED25519_NON_CANONICAL_NON_SMALL_ORDER_POINT: [u8; 32] = [
+    0xf0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+];
 fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
     use iroha_crypto::Hash;
     let mut out = Vec::with_capacity(7 + payload.len() + 32);
@@ -17,30 +25,28 @@ fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&h);
     out
 }
-
 fn ed25519_test_key(tag: u8) -> ed25519_dalek::SigningKey {
     ed25519_dalek::SigningKey::from_bytes(&[tag; 32])
 }
-
-fn run_syscall_verify_signature_ed25519(message_type: PointerType, message: &[u8], key_tag: u8) {
+fn ed25519_signature_with_replacement_r(
+    signing_key: &ed25519_dalek::SigningKey,
+    message: &[u8],
+    replacement_r: &[u8; 32],
+) -> [u8; 64] {
     use ed25519_dalek::Signer;
-
-    let sk = ed25519_test_key(key_tag);
-    let pk_bytes = sk.verifying_key().to_bytes();
-    let sig = sk.sign(message);
-    let msg_payload = match message_type {
-        PointerType::Json => {
-            let raw = std::str::from_utf8(message).expect("json message utf8");
-            let json = iroha_primitives::json::Json::from_str_norito(raw).expect("valid json");
-            norito::to_bytes(&json).expect("encode json payload")
-        }
-        _ => message.to_vec(),
-    };
-
-    let msg_tlv = make_tlv(message_type as u16, &msg_payload);
-    let sig_tlv = make_tlv(PointerType::Blob as u16, &sig.to_bytes());
-    let pk_tlv = make_tlv(PointerType::Blob as u16, &pk_bytes);
-
+    let mut signature = signing_key.sign(message).to_bytes();
+    signature[..32].copy_from_slice(replacement_r);
+    signature
+}
+fn run_syscall_verify_signature_blob(
+    message: &[u8],
+    signature: &[u8],
+    public_key: &[u8],
+    scheme: u64,
+) -> u64 {
+    let msg_tlv = make_tlv(PointerType::Blob as u16, message);
+    let sig_tlv = make_tlv(PointerType::Blob as u16, signature);
+    let pk_tlv = make_tlv(PointerType::Blob as u16, public_key);
     let mut vm = IVM::new(10_000);
     vm.memory.preload_input(0, &msg_tlv).expect("preload input");
     let p_msg = Memory::INPUT_START;
@@ -52,39 +58,196 @@ fn run_syscall_verify_signature_ed25519(message_type: PointerType, message: &[u8
     vm.memory
         .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
         .expect("preload input");
-
     vm.set_register(10, p_msg);
     vm.set_register(11, p_sig);
     vm.set_register(12, p_pk);
-    vm.set_register(13, 1); // scheme 1 = Ed25519
-
+    vm.set_register(13, scheme);
     let halt = encoding::wide::encode_halt();
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_VERIFY_SIGNATURE as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_VERIFY_SIGNATURE);
     let mut prog = Vec::new();
     prog.extend_from_slice(&syscall.to_le_bytes());
     prog.extend_from_slice(&halt.to_le_bytes());
     let prog = assemble(&prog);
     vm.load_program(&prog).unwrap();
     vm.run().unwrap();
-    assert_eq!(vm.register(10), 1);
+    vm.register(10)
 }
-
+fn run_syscall_verify_signature_ed25519(
+    message_type: PointerType,
+    message: &[u8],
+    key_tag: u8,
+) -> Result<u64, VMError> {
+    use ed25519_dalek::Signer;
+    let sk = ed25519_test_key(key_tag);
+    let pk_bytes = sk.verifying_key().to_bytes();
+    let sig = sk.sign(message);
+    let msg_payload = match message_type {
+        PointerType::Json => {
+            let raw = std::str::from_utf8(message).expect("json message utf8");
+            let json = iroha_primitives::json::Json::from_str_norito(raw).expect("valid json");
+            norito::to_bytes(&json).expect("encode json payload")
+        }
+        _ => message.to_vec(),
+    };
+    let msg_tlv = make_tlv(message_type as u16, &msg_payload);
+    let sig_tlv = make_tlv(PointerType::Blob as u16, &sig.to_bytes());
+    let pk_tlv = make_tlv(PointerType::Blob as u16, &pk_bytes);
+    let mut vm = IVM::new(10_000);
+    vm.memory.preload_input(0, &msg_tlv).expect("preload input");
+    let p_msg = Memory::INPUT_START;
+    let p_sig = p_msg + msg_tlv.len() as u64 + 8;
+    let p_pk = p_sig + sig_tlv.len() as u64 + 8;
+    vm.memory
+        .preload_input(msg_tlv.len() as u64 + 8, &sig_tlv)
+        .expect("preload input");
+    vm.memory
+        .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
+        .expect("preload input");
+    vm.set_register(10, p_msg);
+    vm.set_register(11, p_sig);
+    vm.set_register(12, p_pk);
+    vm.set_register(13, 1); // scheme 1 = Ed25519
+    let halt = encoding::wide::encode_halt();
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_VERIFY_SIGNATURE);
+    let mut prog = Vec::new();
+    prog.extend_from_slice(&syscall.to_le_bytes());
+    prog.extend_from_slice(&halt.to_le_bytes());
+    let prog = assemble(&prog);
+    vm.load_program(&prog).unwrap();
+    vm.run()?;
+    Ok(vm.register(10))
+}
+#[test]
+fn verify_signature_helper_rejects_all_zero_signature_material() {
+    use ivm::signature::{SignatureScheme, verify_signature};
+    let ed_key = ed25519_test_key(0x41);
+    assert!(
+        !verify_signature(
+            SignatureScheme::Ed25519,
+            b"ivm-ed25519-zero",
+            &[0u8; 64],
+            &ed_key.verifying_key().to_bytes(),
+        ),
+        "all-zero Ed25519 signature material must fail"
+    );
+    let keypair =
+        iroha_crypto::KeyPair::try_from_seed(vec![0x65; 32], iroha_crypto::Algorithm::MlDsa)
+            .expect("seeded ML-DSA fixture");
+    let ml_public_key = keypair
+        .public_key()
+        .try_to_bytes()
+        .expect("ML-DSA public key")
+        .1;
+    let _ = keypair.private_key();
+    let ml_signature = vec![0u8; iroha_crypto::ML_DSA_65_SIGNATURE_BYTES];
+    assert!(
+        !verify_signature(
+            SignatureScheme::MlDsa,
+            b"ivm-mldsa-zero",
+            &ml_signature,
+            ml_public_key,
+        ),
+        "all-zero ML-DSA signature material must fail"
+    );
+}
+#[test]
+fn verify_signature_helper_rejects_all_zero_mldsa_public_key_material() {
+    use ivm::signature::{SignatureScheme, verify_signature};
+    let keypair =
+        iroha_crypto::KeyPair::try_from_seed(vec![0x66; 32], iroha_crypto::Algorithm::MlDsa)
+            .expect("seeded ML-DSA fixture");
+    let secret_key = keypair.private_key();
+    let message = b"ivm-mldsa-zero-public-key";
+    let signature =
+        iroha_crypto::Signature::try_new(secret_key, message).expect("sign ML-DSA fixture");
+    let public_key = vec![0u8; iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES];
+    assert!(
+        !verify_signature(
+            SignatureScheme::MlDsa,
+            message,
+            signature.payload(),
+            &public_key,
+        ),
+        "all-zero ML-DSA public-key material must fail"
+    );
+}
+#[test]
+fn syscall_verify_signature_ed25519_rejects_weak_public_key_material() {
+    use ed25519_dalek::Signer;
+    let message = b"ivm-ed25519-weak-public-key";
+    let signing_key = ed25519_test_key(0x42);
+    let signature = signing_key.sign(message);
+    assert_eq!(
+        run_syscall_verify_signature_blob(message, &signature.to_bytes(), &[0u8; 32], 1),
+        0
+    );
+}
+#[test]
+fn syscall_verify_signature_ed25519_rejects_malformed_public_key_material() {
+    use ed25519_dalek::Signer;
+    let message = b"ivm-ed25519-malformed-public-key";
+    let signing_key = ed25519_test_key(0x47);
+    let signature = signing_key.sign(message).to_bytes();
+    for (label, public_key) in [
+        ("small-order", ED25519_SMALL_ORDER_POINT),
+        ("noncanonical", ED25519_NON_CANONICAL_IDENTITY),
+        (
+            "noncanonical-non-small-order",
+            ED25519_NON_CANONICAL_NON_SMALL_ORDER_POINT,
+        ),
+    ] {
+        assert_eq!(
+            run_syscall_verify_signature_blob(message, &signature, &public_key, 1),
+            0,
+            "{label} public key must reject"
+        );
+    }
+}
+#[test]
+fn syscall_verify_signature_ed25519_rejects_malformed_signature_r() {
+    let message = b"ivm-ed25519-malformed-r";
+    let signing_key = ed25519_test_key(0x45);
+    let public_key = signing_key.verifying_key().to_bytes();
+    for (label, replacement_r) in [
+        ("small-order", ED25519_SMALL_ORDER_POINT),
+        ("noncanonical", ED25519_NON_CANONICAL_IDENTITY),
+    ] {
+        let signature = ed25519_signature_with_replacement_r(&signing_key, message, &replacement_r);
+        assert_eq!(
+            run_syscall_verify_signature_blob(message, &signature, &public_key, 1),
+            0,
+            "{label} signature R must reject"
+        );
+    }
+}
+#[test]
+fn syscall_verify_signature_rejects_wide_scheme_code_without_truncation() {
+    use ed25519_dalek::Signer;
+    let message = b"ivm-ed25519-wide-scheme-code";
+    let signing_key = ed25519_test_key(0x46);
+    let public_key = signing_key.verifying_key().to_bytes();
+    let signature = signing_key.sign(message).to_bytes();
+    assert_eq!(
+        run_syscall_verify_signature_blob(message, &signature, &public_key, 1),
+        1,
+        "control signature must verify under the canonical scheme code"
+    );
+    assert_eq!(
+        run_syscall_verify_signature_blob(message, &signature, &public_key, 0x101),
+        0,
+        "a wide register value must not alias the Ed25519 scheme after narrowing"
+    );
+}
 #[test]
 fn syscall_verify_signature_secp256k1_via_tlv() {
     use iroha_crypto::{EcdsaSecp256k1Sha256, KeyGenOption};
-
     let (pk, sk) = EcdsaSecp256k1Sha256::keypair(KeyGenOption::UseSeed(vec![0x11; 32]));
     let pk_bytes = pk.to_sec1_bytes();
     let msg = b"ivm-secp256k1";
     let sig_bytes = EcdsaSecp256k1Sha256::sign(msg, &sk);
-
     let msg_tlv = make_tlv(PointerType::Blob as u16, msg);
     let sig_tlv = make_tlv(PointerType::Blob as u16, &sig_bytes);
     let pk_tlv = make_tlv(PointerType::Blob as u16, &pk_bytes);
-
     let mut vm = IVM::new(10_000);
     vm.memory.preload_input(0, &msg_tlv).expect("preload input");
     let p_msg = Memory::INPUT_START;
@@ -101,10 +264,7 @@ fn syscall_verify_signature_secp256k1_via_tlv() {
     vm.set_register(12, p_pk);
     vm.set_register(13, 2); // scheme 2 = Secp256k1
     let halt = encoding::wide::encode_halt();
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_VERIFY_SIGNATURE as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_VERIFY_SIGNATURE);
     let mut prog = Vec::new();
     prog.extend_from_slice(&syscall.to_le_bytes());
     prog.extend_from_slice(&halt.to_le_bytes());
@@ -113,19 +273,62 @@ fn syscall_verify_signature_secp256k1_via_tlv() {
     vm.run().unwrap();
     assert_eq!(vm.register(10), 1);
 }
-
+#[test]
+fn syscall_verify_signature_rejects_all_zero_ed25519_signature_material() {
+    let key = ed25519_test_key(0x42);
+    let result = run_syscall_verify_signature_blob(
+        b"ivm-ed25519-zero-syscall",
+        &[0u8; 64],
+        &key.verifying_key().to_bytes(),
+        1,
+    );
+    assert_eq!(result, 0);
+}
+#[test]
+fn syscall_verify_signature_rejects_all_zero_mldsa_signature_material() {
+    let keypair =
+        iroha_crypto::KeyPair::try_from_seed(vec![0x65; 32], iroha_crypto::Algorithm::MlDsa)
+            .expect("seeded ML-DSA fixture");
+    let public_key = keypair
+        .public_key()
+        .try_to_bytes()
+        .expect("ML-DSA public key")
+        .1;
+    let _ = keypair.private_key();
+    let signature = vec![0u8; iroha_crypto::ML_DSA_65_SIGNATURE_BYTES];
+    let result =
+        run_syscall_verify_signature_blob(b"ivm-mldsa-zero-syscall", &signature, public_key, 3);
+    assert_eq!(result, 0);
+}
+#[test]
+fn syscall_verify_signature_rejects_all_zero_mldsa_public_key_material() {
+    let keypair =
+        iroha_crypto::KeyPair::try_from_seed(vec![0x66; 32], iroha_crypto::Algorithm::MlDsa)
+            .expect("seeded ML-DSA fixture");
+    let secret_key = keypair.private_key();
+    let message = b"ivm-mldsa-zero-public-key-syscall";
+    let signature =
+        iroha_crypto::Signature::try_new(secret_key, message).expect("sign ML-DSA fixture");
+    let public_key = vec![0u8; iroha_crypto::ML_DSA_65_PUBLIC_KEY_BYTES];
+    let result = run_syscall_verify_signature_blob(message, signature.payload(), &public_key, 3);
+    assert_eq!(result, 0);
+}
 #[test]
 fn syscall_verify_signature_dilithium_via_tlv() {
-    use pqcrypto_mldsa::mldsa65 as dilithium;
-    use pqcrypto_traits::sign::{DetachedSignature, PublicKey};
-    let (pk, sk) = dilithium::keypair();
+    let keypair =
+        iroha_crypto::KeyPair::try_from_seed(vec![0x65; 32], iroha_crypto::Algorithm::MlDsa)
+            .expect("seeded ML-DSA fixture");
+    let pk = keypair
+        .public_key()
+        .try_to_bytes()
+        .expect("ML-DSA public key")
+        .1;
+    let sk = keypair.private_key();
     let msg = b"ivm-dilithium";
-    let sig = dilithium::detached_sign(msg, &sk);
-
+    let sig = iroha_crypto::Signature::try_new(sk, msg).expect("sign ML-DSA fixture");
     let msg_tlv = make_tlv(PointerType::Blob as u16, msg);
-    let sig_tlv = make_tlv(PointerType::Blob as u16, sig.as_bytes());
-    let pk_tlv = make_tlv(PointerType::Blob as u16, pk.as_bytes());
-
+    let sig_tlv = make_tlv(PointerType::Blob as u16, sig.payload());
+    let pk_tlv = make_tlv(PointerType::Blob as u16, pk);
     let mut vm = IVM::new(10_000);
     vm.memory.preload_input(0, &msg_tlv).expect("preload input");
     let p_msg = Memory::INPUT_START;
@@ -142,10 +345,7 @@ fn syscall_verify_signature_dilithium_via_tlv() {
     vm.set_register(12, p_pk);
     vm.set_register(13, 3); // scheme 3 = Dilithium
     let halt = encoding::wide::encode_halt();
-    let syscall = encoding::wide::encode_sys(
-        instruction::wide::system::SCALL,
-        ivm::syscalls::SYSCALL_VERIFY_SIGNATURE as u8,
-    );
+    let syscall = encoding::wide::encode_scall(ivm::syscalls::SYSCALL_VERIFY_SIGNATURE);
     let mut prog = Vec::new();
     prog.extend_from_slice(&syscall.to_le_bytes());
     prog.extend_from_slice(&halt.to_le_bytes());
@@ -154,170 +354,17 @@ fn syscall_verify_signature_dilithium_via_tlv() {
     vm.run().unwrap();
     assert_eq!(vm.register(10), 1);
 }
-
-#[test]
-fn opcode_verify_ed25519_via_tlv() {
-    use ed25519_dalek::Signer;
-    let sk = ed25519_test_key(1);
-    let pk_bytes = sk.verifying_key().to_bytes();
-    let msg = b"ivm-op-ed25519";
-    let sig = sk.sign(msg);
-    let msg_tlv = make_tlv(PointerType::Blob as u16, msg);
-    let sig_tlv = make_tlv(PointerType::Blob as u16, &sig.to_bytes());
-    let pk_tlv = make_tlv(PointerType::Blob as u16, &pk_bytes);
-    let mut vm = IVM::new(10_000);
-    vm.memory.preload_input(0, &msg_tlv).expect("preload input");
-    let p_msg = Memory::INPUT_START;
-    let p_sig = p_msg + msg_tlv.len() as u64 + 8;
-    let p_pk = p_sig + sig_tlv.len() as u64 + 8;
-    vm.memory
-        .preload_input(msg_tlv.len() as u64 + 8, &sig_tlv)
-        .expect("preload input");
-    vm.memory
-        .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
-        .expect("preload input");
-    vm.set_register(1, p_msg);
-    vm.set_register(2, p_sig);
-    vm.set_register(3, p_pk);
-    let op = instruction::wide::crypto::ED25519VERIFY;
-    let word = encoding::wide::encode_rr(op, 3, 1, 2); // rd holds pk pointer initially
-    let halt = encoding::wide::encode_halt().to_le_bytes();
-    let mut code = Vec::new();
-    code.extend_from_slice(&word.to_le_bytes());
-    code.extend_from_slice(&halt);
-    vm.memory.load_code(&code);
-    vm.run().unwrap();
-    assert_eq!(vm.register(3), 1);
-}
-
-#[test]
-fn opcode_verify_ed25519_batch_via_tlv_success() {
-    use ed25519_dalek::Signer;
-    let sk = ed25519_test_key(2);
-    let pk_bytes = sk.verifying_key().to_bytes();
-    let entries = ["entry-a", "entry-b"]
-        .iter()
-        .map(|msg| {
-            let msg_bytes = msg.as_bytes();
-            let sig = sk.sign(msg_bytes);
-            Ed25519BatchEntry {
-                message: msg_bytes.to_vec(),
-                signature: sig.to_bytes().to_vec(),
-                public_key: pk_bytes.to_vec(),
-            }
-        })
-        .collect();
-    let request = Ed25519BatchRequest {
-        seed: [0u8; 32],
-        entries,
-    };
-    let payload = norito::to_bytes(&request).expect("encode request");
-    let tlv = make_tlv(PointerType::NoritoBytes as u16, &payload);
-
-    let mut vm = IVM::new(10_000);
-    let ptr = vm.alloc_input_tlv(&tlv).expect("alloc request");
-    vm.set_register(1, ptr);
-    vm.set_register(2, 9); // failure index register
-    let word = encoding::wide::encode_rr(instruction::wide::crypto::ED25519BATCHVERIFY, 5, 1, 2);
-    let halt = encoding::wide::encode_halt().to_le_bytes();
-    let mut code = Vec::new();
-    code.extend_from_slice(&word.to_le_bytes());
-    code.extend_from_slice(&halt);
-    vm.memory.load_code(&code);
-    vm.run().unwrap();
-    assert_eq!(vm.register(5), 1, "batch should verify");
-    assert_eq!(vm.register(2), 0, "failure index cleared on success");
-}
-
-#[test]
-fn opcode_verify_ed25519_batch_via_tlv_reports_failure_index() {
-    use ed25519_dalek::Signer;
-    let sk = ed25519_test_key(3);
-    let pk_bytes = sk.verifying_key().to_bytes();
-    let mut bad_sig = sk.sign(b"entry-bad").to_bytes().to_vec();
-    bad_sig[0] ^= 0x42;
-    let entries = vec![
-        Ed25519BatchEntry {
-            message: b"ok-a".to_vec(),
-            signature: sk.sign(b"ok-a").to_bytes().to_vec(),
-            public_key: pk_bytes.to_vec(),
-        },
-        Ed25519BatchEntry {
-            message: b"bad-b".to_vec(),
-            signature: bad_sig,
-            public_key: pk_bytes.to_vec(),
-        },
-    ];
-    let request = Ed25519BatchRequest {
-        seed: [1u8; 32],
-        entries,
-    };
-    let payload = norito::to_bytes(&request).expect("encode request");
-    let tlv = make_tlv(PointerType::NoritoBytes as u16, &payload);
-
-    let mut vm = IVM::new(10_000);
-    let ptr = vm.alloc_input_tlv(&tlv).expect("alloc request");
-    vm.set_register(1, ptr);
-    vm.set_register(2, 123);
-    let word = encoding::wide::encode_rr(instruction::wide::crypto::ED25519BATCHVERIFY, 6, 1, 2);
-    let halt = encoding::wide::encode_halt().to_le_bytes();
-    let mut code = Vec::new();
-    code.extend_from_slice(&word.to_le_bytes());
-    code.extend_from_slice(&halt);
-    vm.memory.load_code(&code);
-    vm.run().unwrap();
-    assert_eq!(vm.register(6), 0, "batch should fail");
-    assert_eq!(vm.register(2), 1, "second entry flagged as failing");
-}
-
-#[test]
-fn opcode_verify_secp256k1_via_tlv() {
-    use iroha_crypto::{EcdsaSecp256k1Sha256, KeyGenOption};
-    let (pk, sk) = EcdsaSecp256k1Sha256::keypair(KeyGenOption::UseSeed(vec![0x22; 32]));
-    let pk_bytes = pk.to_sec1_bytes();
-    let msg = b"ivm-op-secp256k1";
-    let sig_bytes = EcdsaSecp256k1Sha256::sign(msg, &sk);
-    let msg_tlv = make_tlv(PointerType::Blob as u16, msg);
-    let sig_tlv = make_tlv(PointerType::Blob as u16, &sig_bytes);
-    let pk_tlv = make_tlv(PointerType::Blob as u16, &pk_bytes);
-    let mut vm = IVM::new(10_000);
-    vm.memory.preload_input(0, &msg_tlv).expect("preload input");
-    let p_msg = Memory::INPUT_START;
-    let p_sig = p_msg + msg_tlv.len() as u64 + 8;
-    let p_pk = p_sig + sig_tlv.len() as u64 + 8;
-    vm.memory
-        .preload_input(msg_tlv.len() as u64 + 8, &sig_tlv)
-        .expect("preload input");
-    vm.memory
-        .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
-        .expect("preload input");
-    vm.set_register(1, p_msg);
-    vm.set_register(2, p_sig);
-    vm.set_register(3, p_pk);
-    let op = instruction::wide::crypto::ECDSAVERIFY;
-    let word = encoding::wide::encode_rr(op, 3, 1, 2);
-    let halt = encoding::wide::encode_halt().to_le_bytes();
-    let mut code = Vec::new();
-    code.extend_from_slice(&word.to_le_bytes());
-    code.extend_from_slice(&halt);
-    vm.memory.load_code(&code);
-    vm.run().unwrap();
-    assert_eq!(vm.register(3), 1);
-}
-
 #[test]
 fn secp256k1_verify_rejects_high_s_signature() {
     use iroha_crypto::{EcdsaSecp256k1Sha256, KeyGenOption};
     use ivm::signature::{SignatureScheme, verify_signature};
     use k256::ecdsa::Signature;
-
     let (pk, sk) = EcdsaSecp256k1Sha256::keypair(KeyGenOption::UseSeed(vec![0x33; 32]));
     let msg = b"ivm-high-s";
     let sig = EcdsaSecp256k1Sha256::sign(msg, &sk);
     let signature = Signature::from_slice(&sig).expect("signature parse");
     let high_s = Signature::from_scalars(signature.r(), -signature.s()).expect("high-S signature");
     let high_s_bytes = high_s.to_vec();
-
     assert!(
         !verify_signature(
             SignatureScheme::Secp256k1,
@@ -328,56 +375,28 @@ fn secp256k1_verify_rejects_high_s_signature() {
         "high-S signatures must be rejected"
     );
 }
-
-#[test]
-fn opcode_verify_dilithium_via_tlv() {
-    use pqcrypto_mldsa::mldsa65 as dilithium;
-    use pqcrypto_traits::sign::{DetachedSignature, PublicKey};
-    let (pk, sk) = dilithium::keypair();
-    let msg = b"ivm-op-dilithium";
-    let sig = dilithium::detached_sign(msg, &sk);
-    let msg_tlv = make_tlv(PointerType::Blob as u16, msg);
-    let sig_tlv = make_tlv(PointerType::Blob as u16, sig.as_bytes());
-    let pk_tlv = make_tlv(PointerType::Blob as u16, pk.as_bytes());
-    let mut vm = IVM::new(10_000);
-    vm.memory.preload_input(0, &msg_tlv).expect("preload input");
-    let p_msg = Memory::INPUT_START;
-    let p_sig = p_msg + msg_tlv.len() as u64 + 8;
-    let p_pk = p_sig + sig_tlv.len() as u64 + 8;
-    vm.memory
-        .preload_input(msg_tlv.len() as u64 + 8, &sig_tlv)
-        .expect("preload input");
-    vm.memory
-        .preload_input((msg_tlv.len() + sig_tlv.len()) as u64 + 16, &pk_tlv)
-        .expect("preload input");
-    vm.set_register(1, p_msg);
-    vm.set_register(2, p_sig);
-    vm.set_register(3, p_pk);
-    let op = instruction::wide::crypto::DILITHIUMVERIFY;
-    let word = encoding::wide::encode_rr(op, 3, 1, 2);
-    let halt = encoding::wide::encode_halt().to_le_bytes();
-    let mut code = Vec::new();
-    code.extend_from_slice(&word.to_le_bytes());
-    code.extend_from_slice(&halt);
-    vm.memory.load_code(&code);
-    vm.run().unwrap();
-    assert_eq!(vm.register(3), 1);
-}
-
 #[test]
 fn syscall_verify_signature_ed25519_via_tlv() {
     let msg = b"ivm-ed25519";
-    run_syscall_verify_signature_ed25519(PointerType::Blob, msg, 5);
+    assert_eq!(
+        run_syscall_verify_signature_ed25519(PointerType::Blob, msg, 5)
+            .expect("canonical Blob message must verify"),
+        1
+    );
 }
-
 #[test]
-fn syscall_verify_signature_accepts_norito_message_tlv() {
+fn syscall_verify_signature_rejects_norito_message_tlv() {
     let message = br#"{"amount":123,"dpn_id":"dpn-live"}"#;
-    run_syscall_verify_signature_ed25519(PointerType::NoritoBytes, message, 6);
+    assert!(matches!(
+        run_syscall_verify_signature_ed25519(PointerType::NoritoBytes, message, 6),
+        Err(VMError::Trap(VmTrap::NoritoInvalid))
+    ));
 }
-
 #[test]
-fn syscall_verify_signature_accepts_json_message_tlv() {
+fn syscall_verify_signature_rejects_json_message_tlv() {
     let message = br#"{"amount":456,"dpn_id":"dpn-json"}"#;
-    run_syscall_verify_signature_ed25519(PointerType::Json, message, 7);
+    assert!(matches!(
+        run_syscall_verify_signature_ed25519(PointerType::Json, message, 7),
+        Err(VMError::Trap(VmTrap::NoritoInvalid))
+    ));
 }

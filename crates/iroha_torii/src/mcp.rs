@@ -1,85 +1,662 @@
 //! Native MCP endpoint support for Torii.
 //!
-//! This module exposes a lightweight JSON-RPC bridge that maps MCP tool calls to
-//! existing Torii HTTP routes. Tool definitions are derived from Torii's OpenAPI
-//! document so the MCP surface tracks the documented API.
-
-use std::{
-    fmt::Write as _,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::LazyLock,
-    time::{Duration, Instant},
+//! This module exposes a lightweight JSON-RPC bridge that maps MCP tool calls to existing Torii
+//! HTTP routes. `OpenAPI` supplies operation schemas, but an HTTP operation becomes an MCP tool only
+//! after its exact method/path pair opts into the catalog's MCP projection. Purpose-built `iroha.*`
+//! tools form a separate, explicit allowlist.
+//!
+//! Route response bytes never become raw MCP JSON or free-form success text. JSON responses are
+//! parsed into [`norito::json::Value`], other response bodies become JSON strings, and the typed
+//! value is placed under `structuredContent`. This keeps ledger-controlled content in the data
+//! plane instead of promoting it into the MCP result's text summary.
+use crate::{
+    ReviewedMcpJsonRpcError, ReviewedProtocolNativeError, SharedAppState, limits, openapi,
 };
-
 use axum::{
     body::Body,
+    extract::ConnectInfo,
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use base64::Engine as _;
 use blake3::Hasher as Blake3Hasher;
-use dashmap::DashMap;
-use http_body_util::BodyExt as _;
-use norito::json::{self, Map, Value};
-use rand::{rand_core::TryRngCore as _, rngs::OsRng};
+use iroha_crypto::PublicKey;
+use iroha_data_model::{
+    account::AccountAddress, governance::types::MAX_PARLIAMENT_GOVERNANCE_ATTEMPT_RETRIES_V1,
+};
+use iroha_torii_shared::{
+    PipelineTransactionStatusResponse,
+    route_catalog::{
+        self, AdmissionPolicy, ApiSurface, AuthenticationPolicy, CatalogProjection,
+        EnabledFeatures, HttpMethod as CatalogHttpMethod, RouteCatalog, RouteDescriptor,
+        RouteEffect,
+    },
+};
+use norito::json::{self, BoundedJsonError, FastJsonWrite, JsonWriteSink, Map, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fmt::Write as _,
+    future::Future,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::{Arc, LazyLock, Mutex, OnceLock, RwLock},
+    time::Duration,
+};
 use tower::ServiceExt as _;
-
-use crate::{SharedAppState, limits, openapi};
-
+mod collection_query_tools;
+mod connect_session_tools;
+mod contract_view_tools;
+mod dispatch_routes;
+mod governance_ballot_tools;
+mod protocol;
+mod registry;
+mod resources;
+mod response;
+mod tool_pages;
+mod transaction_artifacts;
+use collection_query_tools::{
+    CollectionQueryShape, collection_get_route, collection_post_body, collection_query_tool,
+    expand_collection_query_schema,
+};
+use connect_session_tools::{build_connect_session_create_body, decode_canonical, required_string};
+use contract_view_tools::{dispatch_contract_view, iroha_contracts_view_tool};
+use governance_ballot_tools::{
+    governance_selector_v1_schema, iroha_gov_ballots_plain_tool,
+    iroha_gov_ballots_zk_v1_ballot_proof_tool, iroha_gov_ballots_zk_v1_tool,
+};
+pub use protocol::{
+    ValidatedRequest as ValidatedProtocolRequest, ValidationErrorKind, decorate_modern_response,
+    validate_request as validate_protocol_request,
+};
+use registry::semantics::{
+    AuthorityClass, MutationNature, OperationKind, RetrySemantics, Sensitivity, ToolSemantics,
+    WorldBoundary, authority_for_route, mutation_nature_for_operation, sensitivity_for,
+    world_boundary_for_tool,
+};
+pub use response::{
+    BoundedJsonArray, bounded_modern_jsonrpc_http_response, jsonrpc_response_too_large,
+};
+use response::{
+    bounded_json_value_len, error_envelope_value, http_status_error_code, jsonrpc_error_response,
+    jsonrpc_result_response,
+};
 const JSONRPC_VERSION: &str = "2.0";
-const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
-
 const JSONRPC_PARSE_ERROR: i64 = -32700;
 const JSONRPC_INVALID_REQUEST: i64 = -32600;
-const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
+pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 const JSONRPC_INVALID_PARAMS: i64 = -32602;
 const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 const MCP_TOOL_EXECUTION_ERROR: i64 = -32001;
+const MCP_RESPONSE_TOO_LARGE: i64 = -32002;
+const MCP_REQUEST_TIMEOUT: i64 = -32003;
+const MCP_DISPATCH_CAPACITY_EXHAUSTED: i64 = -32004;
 const MCP_RATE_LIMITED: i64 = -32029;
+const MODERN_IROHA_TOOL_EXECUTION_ERROR: i64 = 1_001;
+const MODERN_IROHA_RESPONSE_TOO_LARGE: i64 = 1_002;
+const MODERN_IROHA_REQUEST_TIMEOUT: i64 = 1_003;
+const MODERN_IROHA_DISPATCH_CAPACITY_EXHAUSTED: i64 = 1_004;
+const MODERN_IROHA_RATE_LIMITED: i64 = 1_029;
+const MCP_CANCELLATION_FINGERPRINT_DOMAIN: &[u8] = b"iroha.mcp.cancellation.client.v1\0";
+const MCP_CANCELLATION_NONCE_META_KEY: &str = "iroha/cancellationNonce";
+const MAX_MCP_PROJECTION_KEYS: usize = 64;
+const MAX_MCP_PROJECTION_KEY_CHARS: usize = 128;
+/// First-release ceiling for the explicitly advertised `tools/call_batch` extension.
+pub const MAX_JSONRPC_BATCH_DISPATCHES: usize = 64;
+const MAX_MCP_LONG_POLL_DISPATCHES: usize = 8;
+/// Reserve most dispatch slots for bounded tools instead of ten-minute transaction waits.
+pub fn long_poll_dispatch_capacity(max_inflight_dispatches: usize) -> usize {
+    if max_inflight_dispatches < 2 {
+        return 0;
+    }
+    (max_inflight_dispatches / 4)
+        .clamp(1, MAX_MCP_LONG_POLL_DISPATCHES)
+        .min(max_inflight_dispatches - 1)
+}
+fn is_long_poll_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "iroha.transactions.wait"
+            | "iroha.transactions.submit_and_wait"
+            | "iroha.contracts.call_and_wait"
+    )
+}
+/// Absolute deadline for collecting one MCP request or nested-route response body.
+pub const MCP_BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Listener deadline covering the longest supported tool wait plus body collection and margin.
+pub const MCP_ROUTE_EXECUTION_TIMEOUT: Duration = Duration::from_secs(10 * 60 + 15);
 const MCP_TOOL_NOT_ALLOWED: &str = "tool_not_allowed";
 const MCP_TOOL_NOT_FOUND: &str = "tool_not_found";
+const MCP_TOOL_UNAVAILABLE: &str = "tool_unavailable";
 const MCP_TOOL_EXECUTION_ERROR_CODE: &str = "tool_execution_error";
-const MCP_JOB_NOT_FOUND: &str = "job_not_found";
-
+const MCP_BATCH_TOO_LARGE_CODE: &str = "batch_too_large";
+const MCP_RESPONSE_TOO_LARGE_CODE: &str = "response_too_large";
+const MCP_RESPONSE_READ_FAILED_CODE: &str = "response_read_failed";
+const MCP_RESPONSE_TIMEOUT_CODE: &str = "response_timeout";
+const TARGET_RESPONSE_TOO_LARGE_MESSAGE: &str =
+    "target response body exceeds the configured MCP envelope byte limit";
+const TARGET_RESPONSE_READ_FAILED_MESSAGE: &str = "target response body could not be read";
+const TARGET_RESPONSE_TIMEOUT_MESSAGE: &str = "target response body read timed out";
+const MCP_STRICT_BODY_SCHEMA_EXTENSION: &str = "x-iroha-mcp-strict-body";
+const NONZERO_UPPER_HEX_PATTERN: &str = "^(?!0+$)(?:[0-9A-F]{2})+$";
+const GOVERNANCE_PROPOSAL_ID_V1_PATTERN: &str = "^[0-9a-f]{64}$";
 const HEADER_X_API_TOKEN: &str = "x-api-token";
+const HEADER_MCP_PROTOCOL_VERSION: &str = protocol::HEADER_PROTOCOL_VERSION;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct ExactJsonRpcId {
+    kind: ExactJsonRpcIdKind,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum ExactJsonRpcIdKind {
+    String(String),
+    I64(i64),
+    U64(u64),
+}
+
+impl ExactJsonRpcId {
+    fn from_value(value: &Value) -> Option<Self> {
+        let kind = match value {
+            Value::String(value) => ExactJsonRpcIdKind::String(value.clone()),
+            Value::Number(json::native::Number::I64(value)) => ExactJsonRpcIdKind::I64(*value),
+            Value::Number(json::native::Number::U64(value)) => ExactJsonRpcIdKind::U64(*value),
+            Value::Number(json::native::Number::U128(value)) => {
+                ExactJsonRpcIdKind::U64(u64::try_from(*value).ok()?)
+            }
+            _ => return None,
+        };
+        Some(Self { kind })
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct McpInflightKey {
+    client_fingerprint: [u8; 32],
+    request_id: ExactJsonRpcId,
+}
+
+struct McpInflightEntry {
+    cancellation_nonce: [u8; 32],
+    cancellation: tokio::sync::watch::Sender<bool>,
+}
+
+/// Process-local registry for best-effort cancellation of exact authenticated MCP calls.
+#[derive(Default)]
+pub struct McpInflightRegistry {
+    entries: Mutex<HashMap<McpInflightKey, McpInflightEntry>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum McpInflightRegistrationError {
+    Duplicate,
+    Capacity,
+    InvalidNonce,
+}
+
+struct McpInflightRegistration {
+    registry: Arc<McpInflightRegistry>,
+    key: McpInflightKey,
+    cancellation: tokio::sync::watch::Receiver<bool>,
+}
+
+impl McpInflightRegistry {
+    fn register(
+        self: &Arc<Self>,
+        key: McpInflightKey,
+        cancellation_nonce: [u8; 32],
+        capacity: usize,
+    ) -> Result<McpInflightRegistration, McpInflightRegistrationError> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries.contains_key(&key) {
+            return Err(McpInflightRegistrationError::Duplicate);
+        }
+        if entries.len() >= capacity {
+            return Err(McpInflightRegistrationError::Capacity);
+        }
+        let (cancellation, receiver) = tokio::sync::watch::channel(false);
+        entries.insert(
+            key.clone(),
+            McpInflightEntry {
+                cancellation_nonce,
+                cancellation,
+            },
+        );
+        drop(entries);
+        Ok(McpInflightRegistration {
+            registry: Arc::clone(self),
+            key,
+            cancellation: receiver,
+        })
+    }
+
+    fn cancel(&self, key: &McpInflightKey, cancellation_nonce: &[u8; 32]) -> bool {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = entries.get(key) else {
+            return false;
+        };
+        if entry.cancellation_nonce != *cancellation_nonce {
+            return false;
+        }
+        entry.cancellation.send_replace(true);
+        true
+    }
+}
+
+impl McpInflightRegistration {
+    async fn cancelled(&mut self) {
+        if *self.cancellation.borrow() {
+            return;
+        }
+        while self.cancellation.changed().await.is_ok() {
+            if *self.cancellation.borrow() {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for McpInflightRegistration {
+    fn drop(&mut self) {
+        let mut entries = self
+            .registry
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.remove(&self.key);
+    }
+}
+
+/// Result of executing one request-bearing MCP JSON-RPC message.
+pub enum JsonRpcRequestOutcome {
+    /// A JSON-RPC response must be returned to the caller.
+    Response(Value),
+    /// A completed bounded JSON response, ready for the stateless transport.
+    Encoded(Response),
+    /// The exact authenticated request was cancelled; no JSON-RPC response is emitted.
+    Cancelled,
+}
+static ADVERTISED_REGEX_CACHE: LazyLock<RwLock<BTreeMap<String, regex::Regex>>> =
+    LazyLock::new(|| RwLock::new(BTreeMap::new()));
+#[cfg(test)]
+static ADVERTISED_REGEX_COMPILE_COUNTS: LazyLock<RwLock<BTreeMap<String, usize>>> =
+    LazyLock::new(|| RwLock::new(BTreeMap::new()));
 const HEADER_X_IROHA_ACCOUNT: &str = "x-iroha-account";
 const HEADER_X_IROHA_SIGNATURE: &str = "x-iroha-signature";
-const HEADER_X_IROHA_API_VERSION: &str = "x-iroha-api-version";
-const HEADER_X_FORWARDED_PROTO: &str = "x-forwarded-proto";
+const HEADER_X_IROHA_TIMESTAMP_MS: &str = "x-iroha-timestamp-ms";
+const HEADER_X_IROHA_NONCE: &str = "x-iroha-nonce";
+const HEADER_X_IROHA_WITNESS: &str = "x-iroha-witness";
+const CANONICAL_PADDED_BASE64_PATTERN: &str =
+    "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$";
+const CANONICAL_ACCOUNT_HEADER_PATTERN: &str = "^(?:0x(?:[0-9a-f]{2})+|[!-~]+@[!-~]+)$";
+const CANONICAL_SIGNATURE_MAX_ENCODED_BYTES: usize =
+    crate::app_auth::CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1.div_ceil(3) * 4;
+const CANONICAL_WITNESS_MAX_ENCODED_BYTES: usize =
+    crate::app_auth::CANONICAL_REQUEST_WITNESS_MAX_DECODED_BYTES_V1.div_ceil(3) * 4;
+// Canonical public keys allow the longest 28-byte algorithm prefix, a colon,
+// two at-most-two-byte multihash varints, and the bounded hex payload.
+const OPERATOR_PUBLIC_KEY_MAX_LITERAL_BYTES: usize =
+    28 + 1 + 2 * (2 + 2 + iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES);
 const DEFAULT_TX_SUBMIT_WAIT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TX_SUBMIT_WAIT_TIMEOUT_MS: u64 = 600_000;
 const DEFAULT_TX_SUBMIT_WAIT_POLL_INTERVAL_MS: u64 = 500;
 const MIN_TX_SUBMIT_WAIT_POLL_INTERVAL_MS: u64 = 50;
-const DEFAULT_TX_SUBMIT_WAIT_TERMINAL_STATUSES: &[&str] =
-    &["Committed", "Applied", "Rejected", "Expired"];
-const SUPPORTED_PIPELINE_STATUS_KINDS: &[&str] = &[
-    "Queued",
-    "Approved",
-    "Committed",
-    "Applied",
-    "Rejected",
-    "Expired",
-];
-
+const CANONICAL_TRANSACTION_HASH_HEX_BYTES: usize = iroha_crypto::Hash::LENGTH * 2;
+const QUERY_PROJECTION_SHARD_CATALOG_FIELDS: &[&str] = &["asset_definition_id", "limit", "offset"];
+/// Metadata and exact execution backing used for MCP dispatch.
 #[derive(Debug, Clone)]
-struct AsyncJobRecord {
-    state: Value,
-    updated_at: Instant,
-}
-
-static MCP_ASYNC_JOBS: LazyLock<DashMap<String, AsyncJobRecord>> = LazyLock::new(DashMap::new);
-
-/// OpenAPI-derived tool metadata used for MCP dispatch.
-#[derive(Debug, Clone)]
-pub(crate) struct ToolSpec {
+pub struct ToolSpec {
     pub(crate) name: String,
     pub(crate) description: String,
-    pub(crate) method: Method,
-    pub(crate) path_template: String,
-    pub(crate) input_schema: Value,
+    backing: ToolBacking,
+    input_schema: ToolInputSchema,
 }
 
+/// Registry overlays edit the source. Dispatch and discovery share its prepared validation schema.
+#[derive(Debug, Clone)]
+struct ToolInputSchema {
+    source: Value,
+    validation: OnceLock<Value>,
+}
+
+impl ToolInputSchema {
+    fn new(source: Value) -> Self {
+        Self {
+            source,
+            validation: OnceLock::new(),
+        }
+    }
+
+    /// A catalog overlay can change both the advertised and enforced constraints.
+    fn source_mut(&mut self) -> &mut Value {
+        let _ = self.validation.take();
+        &mut self.source
+    }
+}
+
+impl std::ops::Deref for ToolInputSchema {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.source
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolEffect {
+    Read,
+    BuildInstruction,
+    Write,
+    Operator,
+}
+
+/// Purpose-built capabilities that execute locally inside the existing Torii
+/// MCP handler instead of projecting another HTTP route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InProcessTool {
+    TransactionsPrepare,
+    TransactionsInspect,
+}
+
+impl InProcessTool {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::TransactionsPrepare => "iroha.transactions.prepare",
+            Self::TransactionsInspect => "iroha.transactions.inspect",
+        }
+    }
+
+    fn semantics(self) -> ToolSemantics {
+        let (operation, requires_external_signature) = match self {
+            Self::TransactionsPrepare => (OperationKind::Construct, true),
+            Self::TransactionsInspect => (OperationKind::Observe, false),
+        };
+        ToolSemantics::try_new(
+            operation,
+            AuthorityClass::ListenerCredential,
+            MutationNature::None,
+            RetrySemantics::Safe,
+            WorldBoundary::ToriiLocal,
+            Sensitivity::Sensitive,
+            requires_external_signature,
+        )
+        .expect("in-process transaction tools have non-mutating semantics")
+    }
+}
+
+/// Exact execution backing for one advertised capability.
+#[derive(Clone, Debug)]
+enum ToolBacking {
+    /// Re-enter one exact route through Torii's authoritative in-process router.
+    Route {
+        /// Compatibility effect used while route-backed tools migrate to explicit semantics.
+        effect: ToolEffect,
+        /// Exact target method.
+        method: Method,
+        /// Exact target path template.
+        path_template: String,
+    },
+    /// Execute a pure bounded helper in the current Torii process.
+    InProcess(InProcessTool),
+}
+/// Unforgeable-over-HTTP marker for a route request dispatched internally by MCP.
+#[derive(Debug, Clone, Copy)]
+pub struct InternalMcpDispatch;
+#[derive(Debug, Clone, Copy)]
+struct MusubiV1ToolDefinition {
+    name: &'static str,
+    description: &'static str,
+    path: &'static str,
+    effect: ToolEffect,
+}
+const MUSUBI_V1_TOOL_DEFINITIONS: &[MusubiV1ToolDefinition] = &[
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.queries.exact_package",
+        description: "Fetch one exact structural Musubi V1 package record.",
+        path: route_catalog::musubi::EXACT_PACKAGE.path(),
+        effect: ToolEffect::Read,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.queries.exact_release",
+        description: "Fetch one coherent finalized Musubi V1 home/universal release snapshot.",
+        path: route_catalog::musubi::EXACT_RELEASE.path(),
+        effect: ToolEffect::Read,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.queries.provider_bundle_attestation",
+        description: "Audit one exact immutable Musubi V1 provider bundle attestation.",
+        path: route_catalog::musubi::PROVIDER_BUNDLE_ATTESTATION.path(),
+        effect: ToolEffect::Read,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.queries.resolver_index",
+        description: "Fetch a finalized page from the universal Musubi V1 resolver index.",
+        path: route_catalog::musubi::RESOLVER_INDEX.path(),
+        effect: ToolEffect::Read,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.queries.versions",
+        description: "Fetch a finalized page of structured Musubi V1 versions.",
+        path: route_catalog::musubi::VERSIONS.path(),
+        effect: ToolEffect::Read,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.queries.maintainers",
+        description: "Fetch accepted Musubi V1 package members and pending maintainer invitations.",
+        path: route_catalog::musubi::MAINTAINERS.path(),
+        effect: ToolEffect::Read,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.queries.archive_locations",
+        description: "Fetch a finalized page of renewable Musubi V1 archive locations.",
+        path: route_catalog::musubi::ARCHIVE_LOCATIONS.path(),
+        effect: ToolEffect::Read,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.queries.archive_retention",
+        description: "Classify a bounded exact batch of Musubi V1 archives for safe cache retention with its consensus-finalized block time.",
+        path: route_catalog::musubi::ARCHIVE_RETENTION.path(),
+        effect: ToolEffect::Read,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.queries.alias",
+        description: "Fetch one exact permanent Musubi V1 global alias record.",
+        path: route_catalog::musubi::ALIAS.path(),
+        effect: ToolEffect::Read,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.queries.alias_history",
+        description: "Fetch a finalized page of permanent Musubi V1 alias history.",
+        path: route_catalog::musubi::ALIAS_HISTORY.path(),
+        effect: ToolEffect::Read,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.queries.ordered_prefix",
+        description: "Fetch a finalized byte-ordered Musubi V1 package-prefix page.",
+        path: route_catalog::musubi::ORDERED_PREFIX.path(),
+        effect: ToolEffect::Read,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.queries.search",
+        description: "Search finalized Musubi V1 package metadata by exact normalized terms.",
+        path: route_catalog::musubi::SEARCH.path(),
+        effect: ToolEffect::Read,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.namespace_binding_register",
+        description: "Build an unsigned Musubi V1 namespace-binding registration.",
+        path: route_catalog::musubi::NAMESPACE_BINDING_REGISTER.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.archive_register",
+        description: "Build an unsigned Musubi V1 archive registration.",
+        path: route_catalog::musubi::ARCHIVE_REGISTER.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.provider_bundle_attestation_register",
+        description: "Build an unsigned immutable Musubi V1 provider bundle-attestation registration.",
+        path: route_catalog::musubi::PROVIDER_BUNDLE_ATTESTATION_REGISTER.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.archive_location_add",
+        description: "Build an unsigned Musubi V1 archive-location add or renewal.",
+        path: route_catalog::musubi::ARCHIVE_LOCATION_ADD.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.archive_location_retire",
+        description: "Build an unsigned Musubi V1 archive-location retirement.",
+        path: route_catalog::musubi::ARCHIVE_LOCATION_RETIRE.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.release_publish",
+        description: "Build an unsigned Musubi V1 release publication.",
+        path: route_catalog::musubi::RELEASE_PUBLISH.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.release_yank_set",
+        description: "Build an unsigned reversible Musubi V1 yank transition.",
+        path: route_catalog::musubi::RELEASE_YANK_SET.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.package_metadata_set",
+        description: "Build an unsigned Musubi V1 package metadata replacement.",
+        path: route_catalog::musubi::PACKAGE_METADATA_SET.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.package_member_invite",
+        description: "Build an unsigned Musubi V1 package-member invitation.",
+        path: route_catalog::musubi::PACKAGE_MEMBER_INVITE.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.package_member_accept",
+        description: "Build an unsigned Musubi V1 package-member invitation acceptance.",
+        path: route_catalog::musubi::PACKAGE_MEMBER_ACCEPT.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.package_member_invitation_revoke",
+        description: "Build an unsigned Musubi V1 pending package-member invitation revocation.",
+        path: route_catalog::musubi::PACKAGE_MEMBER_INVITATION_REVOKE.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.package_member_set_role",
+        description: "Build an unsigned Musubi V1 package-member role replacement.",
+        path: route_catalog::musubi::PACKAGE_MEMBER_SET_ROLE.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.package_member_remove",
+        description: "Build an unsigned Musubi V1 package-member removal.",
+        path: route_catalog::musubi::PACKAGE_MEMBER_REMOVE.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.alias_register",
+        description: "Build an unsigned paid permanent Musubi V1 alias registration.",
+        path: route_catalog::musubi::ALIAS_REGISTER.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.package_recover",
+        description: "Build an unsigned Parliament-enacted Musubi V1 package recovery.",
+        path: route_catalog::musubi::PACKAGE_RECOVER.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.alias_retarget",
+        description: "Build an unsigned Parliament-enacted Musubi V1 alias retarget.",
+        path: route_catalog::musubi::ALIAS_RETARGET.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.artifact_takedown",
+        description: "Build an unsigned Parliament-enacted Musubi V1 artifact takedown.",
+        path: route_catalog::musubi::ARTIFACT_TAKEDOWN.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.registry_policy_set",
+        description: "Build an unsigned Parliament-enacted Musubi V1 registry-policy update.",
+        path: route_catalog::musubi::REGISTRY_POLICY_SET.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+    MusubiV1ToolDefinition {
+        name: "iroha.musubi.instructions.release_digest_assert",
+        description: "Build an unsigned exact Musubi V1 release-digest assertion.",
+        path: route_catalog::musubi::RELEASE_DIGEST_ASSERT.path(),
+        effect: ToolEffect::BuildInstruction,
+    },
+];
+fn musubi_v1_tool_definition(name: &str) -> Option<&'static MusubiV1ToolDefinition> {
+    MUSUBI_V1_TOOL_DEFINITIONS
+        .iter()
+        .find(|definition| definition.name == name)
+}
 impl ToolSpec {
+    fn route(
+        name: String,
+        description: String,
+        effect: ToolEffect,
+        method: Method,
+        path_template: String,
+        input_schema: Value,
+    ) -> Self {
+        Self {
+            name,
+            description,
+            backing: ToolBacking::Route {
+                effect,
+                method,
+                path_template,
+            },
+            input_schema: ToolInputSchema::new(input_schema),
+        }
+    }
+
+    fn in_process(tool: InProcessTool, description: String, input_schema: Value) -> Self {
+        Self {
+            name: tool.name().to_owned(),
+            description,
+            backing: ToolBacking::InProcess(tool),
+            input_schema: ToolInputSchema::new(input_schema),
+        }
+    }
+
+    const fn backing(&self) -> &ToolBacking {
+        &self.backing
+    }
+
+    fn route_backing(&self) -> Option<(ToolEffect, &Method, &str)> {
+        let ToolBacking::Route {
+            effect,
+            method,
+            path_template,
+        } = &self.backing
+        else {
+            return None;
+        };
+        Some((*effect, method, path_template.as_str()))
+    }
+
+    fn validation_schema(&self) -> &Value {
+        self.input_schema
+            .validation
+            .get_or_init(|| sanitize_tool_input_schema(&self.input_schema))
+    }
+
     pub(crate) fn descriptor(&self) -> Value {
         let mut obj = Map::new();
         obj.insert("name".into(), Value::String(self.name.clone()));
@@ -89,11 +666,230 @@ impl ToolSpec {
         );
         obj.insert(
             "inputSchema".into(),
-            sanitize_tool_input_schema(&self.input_schema),
+            advertised_tool_input_schema(self.validation_schema()),
         );
         obj.insert("outputSchema".into(), default_tool_output_schema());
+        let semantics = tool_semantics(self);
+        obj.insert("annotations".into(), semantics.annotations().into_value());
+        let mut meta = Map::new();
+        meta.insert("iroha/semantics".into(), semantics.metadata());
+        if let Some(route_auth) = tool_route_auth_metadata(self) {
+            meta.insert("iroha/routeAuth".into(), route_auth);
+        }
+        obj.insert("_meta".into(), Value::Object(meta));
         Value::Object(obj)
     }
+}
+
+fn tool_route_auth_metadata(tool: &ToolSpec) -> Option<Value> {
+    let (_, method, path_template) = tool.route_backing()?;
+    let descriptor = DISPATCH_ROUTE_INDEX.exact(method, path_template)?;
+    Some(norito::json!({
+        "schemaVersion": (descriptor.auth_metadata_schema_version()),
+        "stableRouteId": (descriptor.stable_route_id()),
+        "authentication": (descriptor.authentication().as_str()),
+        "admission": (descriptor.admission().as_str())
+    }))
+}
+fn tool_semantics(tool: &ToolSpec) -> ToolSemantics {
+    let (effect, method, path_template) = match tool.backing() {
+        ToolBacking::InProcess(tool) => return tool.semantics(),
+        ToolBacking::Route {
+            effect,
+            method,
+            path_template,
+        } => (*effect, method, path_template.as_str()),
+    };
+    let route = DISPATCH_ROUTE_INDEX.exact(method, path_template);
+    let operation = match effect {
+        ToolEffect::Read => OperationKind::Observe,
+        ToolEffect::BuildInstruction => OperationKind::Construct,
+        ToolEffect::Write => OperationKind::Mutate,
+        ToolEffect::Operator => match route.map(|route| route.effect()) {
+            Some(
+                RouteEffect::ReadOnly
+                | RouteEffect::ExpensiveCompute
+                | RouteEffect::LongLivedStream,
+            ) => OperationKind::Observe,
+            Some(RouteEffect::Mutation) | None => OperationKind::Mutate,
+        },
+    };
+    let authority = if effect == ToolEffect::Operator {
+        AuthorityClass::Operator
+    } else {
+        route.map_or(AuthorityClass::ListenerCredential, authority_for_route)
+    };
+    // TODO: Move audited `AdditiveOnly` declarations into explicit curated capability entries as
+    // each legacy `ToolEffect` descriptor is migrated. Unknown mutations stay destructive.
+    let mutation = mutation_nature_for_operation(operation, false);
+    let retry = match operation {
+        OperationKind::Observe | OperationKind::Construct => RetrySemantics::Safe,
+        OperationKind::Mutate
+            if path_template == iroha_torii_shared::route_catalog::pipeline::TRANSACTION.path() =>
+        {
+            RetrySemantics::ExactIdentityDeduplicated
+        }
+        OperationKind::Mutate => RetrySemantics::Unsafe,
+    };
+    let world = world_boundary_for_tool(&tool.name, path_template);
+    let sensitivity = sensitivity_for(authority, world, route.map(|route| route.surface()));
+    let requires_external_signature = operation == OperationKind::Construct
+        || authority.requires_external_signature()
+        || path_template == iroha_torii_shared::route_catalog::pipeline::TRANSACTION.path();
+    ToolSemantics::try_new(
+        operation,
+        authority,
+        mutation,
+        retry,
+        world,
+        sensitivity,
+        requires_external_signature,
+    )
+    .expect("MCP semantic classifier must preserve operation/mutation invariants")
+}
+// Visit only JSON Schema subschemas. Values of const/enum/default/examples and
+// extension metadata are application data, even when they contain schema keys.
+fn visit_schema_children(schema: &mut Map, depth: usize, mut visit: impl FnMut(&mut Value, usize)) {
+    for (keyword, value) in schema {
+        match keyword.as_str() {
+            "properties" | "patternProperties" | "dependentSchemas" | "$defs" | "definitions"
+            | "dependencies" => {
+                if let Some(children) = value.as_object_mut() {
+                    for child in children.values_mut() {
+                        // Legacy dependencies can also contain property-name arrays.
+                        if child.is_object() || matches!(child, Value::Bool(_)) {
+                            visit(child, depth + 2);
+                        }
+                    }
+                }
+            }
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                if let Some(children) = value.as_array_mut() {
+                    for child in children {
+                        visit(child, depth + 2);
+                    }
+                }
+            }
+            "items" if value.is_array() => {
+                for child in value.as_array_mut().expect("schema array") {
+                    visit(child, depth + 2);
+                }
+            }
+            "additionalProperties"
+            | "additionalItems"
+            | "items"
+            | "contains"
+            | "propertyNames"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "unevaluatedProperties"
+            | "unevaluatedItems"
+            | "contentSchema" => {
+                visit(value, depth + 1);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn advertised_tool_input_schema(sanitized: &Value) -> Value {
+    // Norito permits 32 nested JSON containers. Keep each schema segment within
+    // 12 containers, including its root/$defs placement, leaving space for the
+    // descriptor, JSON-RPC envelope, and literal keyword values. Literal data
+    // remains subject to the final serializer's unchanged depth/byte bounds.
+    const MAX_SCHEMA_SEGMENT_DEPTH: usize = 12;
+
+    fn factor(
+        schema: &mut Value,
+        depth: usize,
+        definitions: &mut Map,
+        reserved: &mut BTreeSet<String>,
+        next: &mut usize,
+        scoped_references: &mut bool,
+    ) {
+        let Some(object) = schema.as_object_mut() else {
+            return;
+        };
+        *scoped_references |= [
+            "$id",
+            "id",
+            "$anchor",
+            "$dynamicAnchor",
+            "$ref",
+            "$dynamicRef",
+            "$recursiveRef",
+        ]
+        .iter()
+        .any(|keyword| object.contains_key(*keyword));
+        *scoped_references |= object.get("$defs").is_some_and(|value| !value.is_object());
+        if depth >= MAX_SCHEMA_SEGMENT_DEPTH {
+            let name = loop {
+                let name = format!("mcp_schema_{next}");
+                *next += 1;
+                if reserved.insert(name.clone()) {
+                    break name;
+                }
+            };
+            let mut definition = std::mem::replace(schema, Value::Null);
+            // inputSchema -> $defs -> definition: three JSON containers.
+            factor(
+                &mut definition,
+                3,
+                definitions,
+                reserved,
+                next,
+                scoped_references,
+            );
+            definitions.insert(name.clone(), definition);
+            *schema = norito::json!({ "$ref": (format!("#/$defs/{name}")) });
+        } else {
+            visit_schema_children(object, depth, |child, child_depth| {
+                factor(
+                    child,
+                    child_depth,
+                    definitions,
+                    reserved,
+                    next,
+                    scoped_references,
+                );
+            });
+        }
+    }
+
+    let mut advertised = sanitized.clone();
+    let mut reserved = advertised
+        .get("$defs")
+        .and_then(Value::as_object)
+        .map(|definitions| definitions.keys().cloned().collect())
+        .unwrap_or_default();
+    let mut definitions = Map::new();
+    let mut scoped_references = false;
+    factor(
+        &mut advertised,
+        1,
+        &mut definitions,
+        &mut reserved,
+        &mut 0,
+        &mut scoped_references,
+    );
+    // Registry schemas are expanded and ref-free. Preserve any future resource
+    // identifiers verbatim rather than changing their reference resolution base.
+    if scoped_references {
+        return sanitized.clone();
+    }
+    if !definitions.is_empty() {
+        let root = advertised.as_object_mut().expect("factored schema object");
+        let existing = root
+            .entry("$defs".into())
+            .or_insert_with(|| Value::Object(Map::new()));
+        existing
+            .as_object_mut()
+            .expect("schema definitions object")
+            .extend(definitions);
+    }
+    advertised
 }
 
 fn sanitize_tool_input_schema(schema: &Value) -> Value {
@@ -107,56 +903,83 @@ fn sanitize_tool_input_schema(schema: &Value) -> Value {
             });
         }
     };
-
-    let has_disallowed_top_level_keywords = ["anyOf", "oneOf", "allOf", "enum", "not"]
-        .iter()
-        .any(|key| root.contains_key(*key));
+    let strict_body = root
+        .get(MCP_STRICT_BODY_SCHEMA_EXTENSION)
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let is_object_schema = root.get("type").and_then(Value::as_str) == Some("object");
-    if is_object_schema && !has_disallowed_top_level_keywords {
-        return schema.clone();
+    if is_object_schema {
+        let mut strict = schema.clone();
+        if let Some(object) = strict.as_object_mut() {
+            object.remove(MCP_STRICT_BODY_SCHEMA_EXTENSION);
+        }
+        stricten_tool_input_schema(&mut strict, false, strict_body);
+        return strict;
     }
-
-    let mut schema_obj = root.clone();
-    let mut properties = schema_obj
-        .get("properties")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-
+    norito::json!({
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+    })
+}
+fn stricten_tool_input_schema(schema: &mut Value, inside_body: bool, strict_body: bool) {
+    stricten_tool_input_schema_inner(schema, inside_body, strict_body, true);
+}
+fn stricten_tool_input_schema_inner(
+    schema: &mut Value,
+    inside_body: bool,
+    strict_body: bool,
+    close_current_object: bool,
+) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    let is_object_schema = object.get("type").and_then(Value::as_str) == Some("object")
+        || object.contains_key("properties");
+    if is_object_schema && close_current_object {
+        if inside_body && strict_body {
+            object.insert("additionalProperties".into(), Value::Bool(false));
+        } else {
+            object.insert("additionalProperties".into(), Value::Bool(inside_body));
+        }
+    }
+    if let Some(properties) = object.get_mut("properties").and_then(Value::as_object_mut) {
+        for (name, value) in properties {
+            stricten_tool_input_schema_inner(
+                value,
+                inside_body || name == "body",
+                strict_body,
+                true,
+            );
+        }
+    }
+    for keyword in ["items", "additionalItems", "contains"] {
+        if let Some(value) = object.get_mut(keyword) {
+            stricten_tool_input_schema_inner(value, inside_body, strict_body, true);
+        }
+    }
     for keyword in ["anyOf", "oneOf", "allOf"] {
-        let Some(branches) = root.get(keyword).and_then(Value::as_array) else {
-            continue;
-        };
-        for branch in branches {
-            let Some(branch_obj) = branch.as_object() else {
-                continue;
-            };
-            let Some(branch_properties) = branch_obj.get("properties").and_then(Value::as_object)
-            else {
-                continue;
-            };
-            for (name, value) in branch_properties {
-                properties
-                    .entry(name.clone())
-                    .or_insert_with(|| value.clone());
+        if let Some(values) = object.get_mut(keyword).and_then(Value::as_array_mut) {
+            for value in values {
+                // Applicator branches constrain the same instance as their
+                // parent. Do not synthesize a closed object around a partial
+                // branch, but continue tightening objects declared below it.
+                stricten_tool_input_schema_inner(value, inside_body, strict_body, false);
             }
         }
     }
-
-    schema_obj.remove("anyOf");
-    schema_obj.remove("oneOf");
-    schema_obj.remove("allOf");
-    schema_obj.remove("enum");
-    schema_obj.remove("not");
-    schema_obj.insert("type".into(), Value::String("object".to_owned()));
-    schema_obj.insert("properties".into(), Value::Object(properties));
-    schema_obj
-        .entry("additionalProperties".into())
-        .or_insert(Value::Bool(false));
-
-    Value::Object(schema_obj)
+    if let Some(value) = object.get_mut("not") {
+        stricten_tool_input_schema_inner(value, inside_body, strict_body, false);
+    }
+    for keyword in ["if", "then", "else"] {
+        if let Some(value) = object.get_mut(keyword) {
+            // Conditional schemas constrain the same instance as their parent.
+            // Preserve their own open-world semantics while still tightening
+            // any nested object properties they describe.
+            stricten_tool_input_schema_inner(value, inside_body, strict_body, false);
+        }
+    }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParameterInfo {
     name: String,
@@ -164,24 +987,52 @@ struct ParameterInfo {
     required: bool,
     schema: Value,
 }
-
-/// Build the MCP tool registry from OpenAPI operations.
-pub(crate) fn build_tool_specs(cfg: &iroha_config::parameters::actual::ToriiMcp) -> Vec<ToolSpec> {
+#[derive(Debug, Clone, Copy)]
+struct CatalogProjectionGroup {
+    routes: &'static [RouteDescriptor],
+    enabled_features: EnabledFeatures<'static>,
+}
+const COMPILED_CATALOG_FEATURES: &[&str] = &[
+    #[cfg(feature = "app_api")]
+    "app_api",
+    #[cfg(feature = "profiling")]
+    "profiling",
+    #[cfg(feature = "schema")]
+    "schema",
+    #[cfg(feature = "telemetry")]
+    "telemetry",
+    #[cfg(feature = "connect")]
+    "connect",
+];
+// OpenAPI-derived tools fail closed against this catalog. A route which has not
+// entered the authoritative catalog is not an MCP operation; adding it to
+// OpenAPI alone can never expand the agent-facing tool surface.
+const CATALOG_PROJECTION_GROUPS: &[CatalogProjectionGroup] = &[CatalogProjectionGroup {
+    routes: route_catalog::CATALOGED_ROUTES,
+    enabled_features: EnabledFeatures::new(COMPILED_CATALOG_FEATURES),
+}];
+static VALIDATED_MCP_ROUTE_CATALOG: LazyLock<()> = LazyLock::new(|| {
+    for group in CATALOG_PROJECTION_GROUPS {
+        if let Err(errors) = RouteCatalog::new(group.routes).validate() {
+            panic!("invalid Torii route catalog used for MCP projection: {errors:?}");
+        }
+    }
+});
+/// Build the MCP tool registry in strictly increasing tool-name order for dispatch and pagination.
+pub fn build_tool_specs(cfg: &iroha_config::parameters::actual::ToriiMcp) -> Vec<ToolSpec> {
+    LazyLock::force(&VALIDATED_MCP_ROUTE_CATALOG);
     let mut tools = Vec::new();
-    let spec = openapi::generate_spec();
+    let spec = openapi::compiled_spec();
     let Some(paths) = spec.get("paths").and_then(Value::as_object) else {
         return tools;
     };
     let allow_operator_routes = cfg.expose_operator_routes
-        || cfg.profile == iroha_config::parameters::actual::ToriiMcpProfile::Operator;
-
+        && cfg.profile == iroha_config::parameters::actual::ToriiMcpProfile::Operator;
     for (path, path_item) in paths {
         let Some(path_map) = path_item.as_object() else {
             continue;
         };
-
-        let path_parameters = parse_parameters(&spec, path_map.get("parameters"));
-
+        let path_parameters = parse_parameters(spec, path_map.get("parameters"));
         for method_key in ["get", "post", "put", "patch", "delete", "head", "options"] {
             let Some(operation) = path_map.get(method_key).and_then(Value::as_object) else {
                 continue;
@@ -189,10 +1040,25 @@ pub(crate) fn build_tool_specs(cfg: &iroha_config::parameters::actual::ToriiMcp)
             let Some(method) = method_from_key(method_key) else {
                 continue;
             };
-            if should_skip_operation(path, operation, allow_operator_routes) {
+            let catalog_descriptor = catalog_descriptor_for_method_path(
+                CATALOG_PROJECTION_GROUPS,
+                &method,
+                path.as_str(),
+            );
+            if catalog_descriptor.is_some_and(catalog_route_requires_operator)
+                && !allow_operator_routes
+            {
                 continue;
             }
-
+            if should_skip_operation(spec, path, operation, allow_operator_routes)
+                || catalog_mcp_projection_decision(
+                    CATALOG_PROJECTION_GROUPS,
+                    &method,
+                    path.as_str(),
+                ) != Some(true)
+            {
+                continue;
+            }
             // Keep OpenAPI-derived names stable regardless of mutable `operationId` fields.
             let operation_id = generated_operation_id(method_key, path);
             let description = operation
@@ -201,84 +1067,45 @@ pub(crate) fn build_tool_specs(cfg: &iroha_config::parameters::actual::ToriiMcp)
                 .or_else(|| operation.get("description").and_then(Value::as_str))
                 .unwrap_or("Torii API operation")
                 .to_owned();
-
             let mut parameters = path_parameters.clone();
-            parameters.extend(parse_parameters(&spec, operation.get("parameters")));
-            let input_schema =
-                build_input_schema(&spec, path, &parameters, operation.get("requestBody"));
-
-            tools.push(ToolSpec {
-                name: format!("torii.{operation_id}"),
+            parameters.extend(parse_parameters(spec, operation.get("parameters")));
+            let mut input_schema =
+                build_input_schema(spec, path, &parameters, operation.get("requestBody"));
+            harden_governance_openapi_input_schema(
+                spec,
+                operation.get("requestBody"),
+                &method,
+                path,
+                &mut input_schema,
+            );
+            let effect = openapi_tool_effect(path, method_key, operation);
+            tools.push(ToolSpec::route(
+                format!("torii.{operation_id}"),
                 description,
+                effect,
                 method,
-                path_template: path.clone(),
+                path.clone(),
                 input_schema,
-            });
+            ));
         }
     }
-
-    tools.push(connect_ws_ticket_tool());
-    tools.push(connect_session_create_tool());
-    tools.push(connect_session_create_and_ticket_tool());
-    tools.push(connect_session_delete_tool());
-    tools.push(connect_status_tool());
     tools.push(iroha_connect_ws_ticket_tool());
     tools.push(iroha_connect_session_create_tool());
-    tools.push(iroha_connect_session_create_and_ticket_tool());
     tools.push(iroha_connect_session_delete_tool());
-    tools.push(iroha_connect_status_tool());
+    tools.push(iroha_connect_session_status_tool());
     tools.push(iroha_vpn_profile_tool());
+    tools.push(iroha_vpn_quotes_create_tool());
     tools.push(iroha_vpn_sessions_create_tool());
     tools.push(iroha_vpn_sessions_get_tool());
-    tools.push(iroha_vpn_sessions_delete_tool());
     tools.push(iroha_vpn_receipts_list_tool());
+    tools.push(iroha_vpn_receipts_submit_tool());
     tools.push(iroha_health_tool());
-    tools.push(iroha_status_tool());
     tools.push(iroha_parameters_get_tool());
     tools.push(iroha_node_capabilities_tool());
-    tools.push(iroha_node_query_projection_checkpoint_plan_tool());
-    tools.push(iroha_node_query_projection_checkpoint_publish_tool());
     tools.push(iroha_node_query_projection_shard_catalog_tool());
     tools.push(iroha_node_query_projection_checkpoint_tool());
-    tools.push(iroha_time_now_tool());
-    tools.push(iroha_time_status_tool());
-    tools.push(iroha_api_versions_tool());
-    tools.push(iroha_offline_transfers_list_tool());
-    tools.push(iroha_offline_transfers_get_tool());
-    tools.push(iroha_offline_transfers_query_tool());
-    tools.push(iroha_offline_revocations_list_tool());
-    tools.push(iroha_offline_revocations_bundle_tool());
-    tools.push(iroha_sumeragi_commit_certificates_tool());
-    tools.push(iroha_sumeragi_validator_sets_list_tool());
-    tools.push(iroha_sumeragi_validator_sets_get_tool());
-    tools.push(iroha_sumeragi_rbc_tool());
-    tools.push(iroha_sumeragi_pacemaker_tool());
-    tools.push(iroha_sumeragi_phases_tool());
-    tools.push(iroha_sumeragi_params_tool());
-    tools.push(iroha_sumeragi_status_tool());
-    tools.push(iroha_sumeragi_leader_tool());
-    tools.push(iroha_sumeragi_qc_tool());
-    tools.push(iroha_sumeragi_checkpoints_tool());
-    tools.push(iroha_sumeragi_consensus_keys_tool());
-    tools.push(iroha_sumeragi_bls_keys_tool());
-    tools.push(iroha_sumeragi_key_lifecycle_tool());
-    tools.push(iroha_sumeragi_telemetry_tool());
-    tools.push(iroha_sumeragi_rbc_sessions_tool());
-    tools.push(iroha_sumeragi_commit_qc_get_tool());
-    tools.push(iroha_sumeragi_collectors_tool());
-    tools.push(iroha_sumeragi_evidence_count_tool());
-    tools.push(iroha_sumeragi_evidence_list_tool());
-    tools.push(iroha_sumeragi_evidence_submit_tool());
-    tools.push(iroha_sumeragi_new_view_tool());
-    tools.push(iroha_sumeragi_rbc_delivered_tool());
-    tools.push(iroha_sumeragi_vrf_penalties_tool());
-    tools.push(iroha_sumeragi_vrf_epoch_tool());
-    tools.push(iroha_sumeragi_vrf_commit_tool());
-    tools.push(iroha_sumeragi_vrf_reveal_tool());
-    tools.push(iroha_sumeragi_rbc_sample_tool());
     tools.push(iroha_da_ingest_tool());
     tools.push(iroha_da_proof_policies_tool());
-    tools.push(iroha_da_proof_policy_snapshot_tool());
     tools.push(iroha_da_manifests_get_tool());
     tools.push(iroha_da_commitments_list_tool());
     tools.push(iroha_da_commitments_prove_tool());
@@ -291,73 +1118,82 @@ pub(crate) fn build_tool_specs(cfg: &iroha_config::parameters::actual::ToriiMcp)
     tools.push(iroha_runtime_metrics_tool());
     tools.push(iroha_runtime_upgrades_list_tool());
     tools.push(iroha_runtime_upgrades_propose_tool());
-    tools.push(iroha_runtime_upgrades_activate_tool());
     tools.push(iroha_runtime_upgrades_cancel_tool());
-    tools.push(iroha_ledger_headers_tool());
-    tools.push(iroha_ledger_state_root_tool());
-    tools.push(iroha_ledger_state_proof_tool());
-    tools.push(iroha_ledger_block_proof_tool());
     tools.push(iroha_bridge_finality_proof_tool());
     tools.push(iroha_bridge_finality_bundle_tool());
-    tools.push(iroha_proofs_get_tool());
     tools.push(iroha_proofs_query_tool());
-    tools.push(iroha_proofs_retention_tool());
     tools.push(iroha_gov_contract_get_tool());
     tools.push(iroha_gov_proposals_deploy_contract_tool());
+    tools.push(iroha_gov_parliament_attempt_draft_tool());
+    tools.push(iroha_gov_parliament_attempt_get_tool());
+    tools.push(iroha_gov_parliament_transition_draft_tool());
     tools.push(iroha_gov_proposals_get_tool());
     tools.push(iroha_gov_locks_get_tool());
     tools.push(iroha_gov_referenda_get_tool());
     tools.push(iroha_gov_tally_get_tool());
-    tools.push(iroha_gov_ballots_zk_tool());
     tools.push(iroha_gov_ballots_zk_v1_tool());
     tools.push(iroha_gov_ballots_zk_v1_ballot_proof_tool());
     tools.push(iroha_gov_ballots_plain_tool());
     tools.push(iroha_gov_protected_namespaces_list_tool());
     tools.push(iroha_gov_protected_namespaces_update_tool());
     tools.push(iroha_gov_unlocks_stats_tool());
-    tools.push(iroha_gov_council_current_tool());
     tools.push(iroha_gov_citizens_count_tool());
-    tools.push(iroha_gov_council_persist_tool());
-    tools.push(iroha_gov_council_replace_tool());
-    tools.push(iroha_gov_council_audit_tool());
-    tools.push(iroha_gov_council_derive_vrf_tool());
-    tools.push(iroha_gov_enact_tool());
-    tools.push(iroha_gov_finalize_tool());
     tools.push(iroha_aliases_resolve_tool());
     tools.push(iroha_aliases_resolve_index_tool());
     tools.push(iroha_aliases_by_account_tool());
     tools.push(iroha_contracts_code_get_tool());
     tools.push(iroha_contracts_code_bytes_get_tool());
-    tools.push(iroha_contracts_deploy_tool());
-    tools.push(iroha_contracts_deploy_bundle_tool());
-    tools.push(iroha_contracts_deploy_bundles_get_tool());
     tools.push(iroha_contracts_call_tool());
+    tools.push(iroha_contracts_view_tool());
     tools.push(iroha_contracts_call_and_wait_tool());
     tools.push(iroha_contracts_state_get_tool());
     tools.push(iroha_accounts_list_tool());
     tools.push(iroha_accounts_get_tool());
     tools.push(iroha_accounts_qr_tool());
     tools.push(iroha_accounts_query_tool());
-    tools.push(iroha_accounts_onboard_tool());
-    tools.push(iroha_accounts_faucet_tool());
+    tools.push(iroha_accounts_onboard_plan_tool());
+    tools.push(iroha_accounts_onboard_prepare_tool());
+    tools.push(iroha_accounts_onboard_submit_tool());
+    if paths.contains_key("/v1/accounts/faucet/policy") {
+        tools.push(iroha_accounts_faucet_policy_tool());
+    }
+    if paths.contains_key("/v1/accounts/faucet/prepare")
+        && paths.contains_key("/v1/accounts/faucet")
+    {
+        tools.push(iroha_accounts_faucet_prepare_tool());
+        tools.push(iroha_accounts_faucet_submit_tool());
+    }
     tools.push(iroha_account_transactions_tool());
+    tools.push(iroha_account_history_tool());
+    tools.push(iroha_account_history_query_tool());
+    tools.push(iroha_contracts_activity_query_tool());
+    tools.push(iroha_contracts_events_query_tool());
+    tools.push(iroha_explorer_accounts_query_tool());
+    tools.push(iroha_explorer_domains_query_tool());
+    tools.push(iroha_explorer_asset_definitions_query_tool());
+    tools.push(iroha_explorer_assets_query_tool());
+    tools.push(iroha_explorer_nfts_query_tool());
+    tools.push(iroha_explorer_rwas_query_tool());
+    tools.push(iroha_explorer_blocks_query_tool());
+    tools.push(iroha_explorer_transactions_query_tool());
+    tools.push(iroha_explorer_transactions_latest_query_tool());
+    tools.push(iroha_explorer_instructions_query_tool());
+    tools.push(iroha_explorer_instructions_latest_query_tool());
     tools.push(iroha_account_transactions_query_tool());
+    tools.push(iroha_transactions_query_tool());
     tools.push(iroha_account_assets_tool());
     tools.push(iroha_account_assets_query_tool());
     tools.push(iroha_account_permissions_tool());
+    tools.push(iroha_account_permissions_query_tool());
+    tools.push(iroha_subscriptions_plans_query_tool());
+    tools.push(iroha_subscriptions_query_tool());
+    tools.push(iroha_uaid_manifests_tool());
+    tools.push(iroha_uaid_manifests_query_tool());
     tools.push(iroha_account_portfolio_tool());
     tools.push(iroha_domains_list_tool());
     tools.push(iroha_domains_get_tool());
     tools.push(iroha_domains_query_tool());
-    tools.push(iroha_musubi_search_tool());
-    tools.push(iroha_musubi_release_get_tool());
-    tools.push(iroha_musubi_package_releases_tool());
-    tools.push(iroha_musubi_package_versions_tool());
-    tools.push(iroha_musubi_alias_resolve_tool());
-    tools.push(iroha_musubi_instructions_publish_release_tool());
-    tools.push(iroha_musubi_instructions_yank_release_tool());
-    tools.push(iroha_musubi_instructions_set_alias_tool());
-    tools.push(iroha_musubi_instructions_assert_release_exists_tool());
+    tools.extend(iroha_musubi_v1_tools(spec));
     tools.push(iroha_subscriptions_plans_list_tool());
     tools.push(iroha_subscriptions_plans_create_tool());
     tools.push(iroha_subscriptions_list_tool());
@@ -386,6 +1222,13 @@ pub(crate) fn build_tool_specs(cfg: &iroha_config::parameters::actual::ToriiMcp)
     tools.push(iroha_rwas_query_tool());
     tools.push(iroha_iso20022_pacs008_submit_tool());
     tools.push(iroha_iso20022_pacs009_submit_tool());
+    tools.push(iroha_iso20022_pacs002_submit_tool());
+    tools.push(iroha_iso20022_pacs004_submit_tool());
+    tools.push(iroha_iso20022_camt056_submit_tool());
+    tools.push(iroha_iso20022_sese023_submit_tool());
+    tools.push(iroha_iso20022_sese024_submit_tool());
+    tools.push(iroha_iso20022_sese025_submit_tool());
+    tools.push(iroha_iso20022_colr012_submit_tool());
     tools.push(iroha_iso20022_status_get_tool());
     tools.push(iroha_queries_submit_tool());
     tools.push(iroha_transactions_list_tool());
@@ -394,54 +1237,215 @@ pub(crate) fn build_tool_specs(cfg: &iroha_config::parameters::actual::ToriiMcp)
     tools.push(iroha_instructions_get_tool());
     tools.push(iroha_blocks_list_tool());
     tools.push(iroha_blocks_get_tool());
+    tools.push(iroha_transactions_prepare_tool());
+    tools.push(iroha_transactions_inspect_tool());
     tools.push(iroha_transactions_submit_tool());
     tools.push(iroha_transactions_submit_and_wait_tool());
     tools.push(iroha_transactions_wait_tool());
     tools.push(iroha_transactions_status_tool());
-
+    // Generated OpenAPI tools require an explicit MCP projection. Purpose-built
+    // iroha.* tools form a separate audited allowlist and still follow catalog
+    // feature gates.
+    retain_catalog_mcp_tools(&mut tools, CATALOG_PROJECTION_GROUPS);
+    apply_catalog_auth_schemas_to_tools(&mut tools, CATALOG_PROJECTION_GROUPS);
     tools.sort_by(|a, b| a.name.cmp(&b.name));
+    if let Err(error) = validate_tool_registry(&tools, CATALOG_PROJECTION_GROUPS) {
+        panic!("invalid Torii MCP tool registry: {error}");
+    }
     tools
 }
 
-fn visible_tools_for_policy<'a>(
-    cfg: &iroha_config::parameters::actual::ToriiMcp,
-    tools: &'a [ToolSpec],
-) -> Vec<&'a ToolSpec> {
-    tools
-        .iter()
-        .filter(|tool| is_tool_allowed_by_policy(cfg, tool))
-        .collect()
+fn canonical_signature_tuple_headers_schema(description: &str) -> Value {
+    norito::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "X-Iroha-Account",
+            "X-Iroha-Signature",
+            "X-Iroha-Timestamp-Ms",
+            "X-Iroha-Nonce"
+        ],
+        "properties": {
+            "X-Iroha-Account": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": (crate::app_auth::CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1),
+                "pattern": (CANONICAL_ACCOUNT_HEADER_PATTERN),
+                "description": "Exact lowercase canonical 0x account-address hex or exact canonical printable-ASCII account alias; I105 is not an HTTP header encoding. The pattern is a lexical prefilter; Torii performs exact canonical address or alias parsing before dispatch."
+            },
+            "X-Iroha-Signature": {
+                "type": "string",
+                "minLength": 4,
+                "maxLength": (CANONICAL_SIGNATURE_MAX_ENCODED_BYTES),
+                "pattern": (CANONICAL_PADDED_BASE64_PATTERN)
+            },
+            "X-Iroha-Timestamp-Ms": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 20,
+                "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            "X-Iroha-Nonce": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[!-~]+$"
+            }
+        },
+        "description": description
+    })
 }
 
-pub(crate) fn capabilities_payload(tools: &[&ToolSpec]) -> Value {
-    let toolset_version = compute_toolset_version(tools);
+fn canonical_account_auth_headers_schema(description: &str) -> Value {
+    let mut schema = canonical_signature_tuple_headers_schema(description);
+    let object = schema
+        .as_object_mut()
+        .expect("canonical authentication header schema is an object");
+    object.remove("required");
+    let properties = object
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .expect("canonical authentication header properties are an object");
+    properties.insert(
+        crate::HEADER_WITNESS.to_owned(),
+        norito::json!({
+            "type": "string",
+            "minLength": 4,
+            "maxLength": (CANONICAL_WITNESS_MAX_ENCODED_BYTES),
+            "pattern": (CANONICAL_PADDED_BASE64_PATTERN),
+            "description": "Canonical padded-base64 Norito V1 canonical-request witness."
+        }),
+    );
+    object.insert(
+        "oneOf".to_owned(),
+        norito::json!([
+            {
+                "required": [
+                    "X-Iroha-Account",
+                    "X-Iroha-Signature",
+                    "X-Iroha-Timestamp-Ms",
+                    "X-Iroha-Nonce"
+                ],
+                "not": { "required": ["X-Iroha-Witness"] }
+            },
+            {
+                "required": ["X-Iroha-Witness"],
+                "not": {
+                    "anyOf": [
+                        { "required": ["X-Iroha-Signature"] },
+                        { "required": ["X-Iroha-Timestamp-Ms"] },
+                        { "required": ["X-Iroha-Nonce"] }
+                    ]
+                }
+            }
+        ]),
+    );
+    schema
+}
+fn operator_auth_headers_schema() -> Value {
+    norito::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "X-Iroha-Operator-Public-Key",
+            "X-Iroha-Operator-Timestamp-Ms",
+            "X-Iroha-Operator-Nonce",
+            "X-Iroha-Operator-Signature"
+        ],
+        "properties": {
+            "X-Iroha-Operator-Public-Key": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": (OPERATOR_PUBLIC_KEY_MAX_LITERAL_BYTES),
+                "pattern": "^[!-~]+$",
+                "description": "Canonical Iroha multihash public-key literal. The pattern is a lexical prefilter; Torii performs exact canonical public-key parsing."
+            },
+            "X-Iroha-Operator-Timestamp-Ms": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 20,
+                "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            "X-Iroha-Operator-Nonce": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[!-~]+$"
+            },
+            "X-Iroha-Operator-Signature": {
+                "type": "string",
+                "minLength": 4,
+                "maxLength": (CANONICAL_SIGNATURE_MAX_ENCODED_BYTES),
+                "pattern": (CANONICAL_PADDED_BASE64_PATTERN)
+            }
+        },
+        "description": "Complete exact-network operator signature tuple for the exact target method, path, query, and body."
+    })
+}
+fn tool_is_runtime_available(app: &SharedAppState, tool: &ToolSpec) -> bool {
+    if matches!(
+        tool.name.as_str(),
+        "iroha.accounts.faucet.policy"
+            | "iroha.accounts.faucet.prepare"
+            | "iroha.accounts.faucet.submit"
+    ) {
+        #[cfg(feature = "app_api")]
+        return app.account_faucet.is_some();
+        #[cfg(not(feature = "app_api"))]
+        return false;
+    }
+    true
+}
+
+fn visible_tools_for_app(app: &SharedAppState) -> impl Iterator<Item = &ToolSpec> {
+    app.mcp_tools.iter().filter(|tool| {
+        is_tool_allowed_by_policy(&app.mcp, tool) && tool_is_runtime_available(app, tool)
+    })
+}
+
+pub(super) use tool_pages::DiscoveryCatalog;
+
+fn discovery_catalog(app: &SharedAppState) -> &DiscoveryCatalog {
+    app.mcp_discovery_catalog
+        .get_or_init(|| DiscoveryCatalog::new(visible_tools_for_app(app).map(ToolSpec::descriptor)))
+}
+
+fn server_info_payload() -> Map {
     let mut server_info = Map::new();
     server_info.insert("name".into(), Value::String("iroha-torii-mcp".to_owned()));
-    server_info.insert("version".into(), Value::String("0.0.0-dev".to_owned()));
-
-    let mut tools_cap = Map::new();
-    tools_cap.insert("listChanged".into(), Value::Bool(false));
-    tools_cap.insert("count".into(), Value::from(tools.len() as u64));
-    tools_cap.insert("toolsetVersion".into(), Value::String(toolset_version));
-
-    let mut capabilities = Map::new();
-    capabilities.insert("tools".into(), Value::Object(tools_cap));
-
-    let mut out = Map::new();
-    out.insert(
-        "protocolVersion".into(),
-        Value::String(MCP_PROTOCOL_VERSION.to_owned()),
+    server_info.insert(
+        "version".into(),
+        Value::String(env!("CARGO_PKG_VERSION").to_owned()),
     );
-    out.insert("serverInfo".into(), Value::Object(server_info));
-    out.insert("capabilities".into(), Value::Object(capabilities));
-    Value::Object(out)
+    server_info
 }
-
-pub(crate) fn capabilities_payload_for_state(app: &SharedAppState) -> Value {
-    let visible_tools = visible_tools_for_policy(&app.mcp, app.mcp_tools.as_slice());
-    capabilities_payload(&visible_tools)
+fn modern_discovery_payload(toolset_version: &str) -> Value {
+    let mut tools_capability = Map::new();
+    tools_capability.insert("listChanged".into(), Value::Bool(false));
+    let mut capabilities = Map::new();
+    capabilities.insert("tools".into(), Value::Object(tools_capability));
+    capabilities.insert("resources".into(), resources::resources_capability());
+    capabilities.insert(
+        "extensions".into(),
+        norito::json!({
+            "org.hyperledger.iroha/tools": {
+                "toolsetVersion": (toolset_version),
+                "callBatch": {
+                    "method": "tools/call_batch",
+                    "maxDispatches": MAX_JSONRPC_BATCH_DISPATCHES
+                }
+            }
+        }),
+    );
+    norito::json!({
+        "supportedVersions": [(protocol::MODERN_PROTOCOL_VERSION)],
+        "capabilities": (Value::Object(capabilities)),
+        "instructions": "Prefer curated iroha.* capabilities and rediscover schemas before each workflow. Keep signing keys and authentication secrets outside MCP. Prepare and inspect unsigned operations, sign with an external wallet or deployment-owned signer, then submit only the signed envelope.",
+        "_meta": {
+            "io.modelcontextprotocol/serverInfo": (Value::Object(server_info_payload()))
+        }
+    })
 }
-
 fn default_tool_output_schema() -> Value {
     norito::json!({
         "type": "object",
@@ -460,50 +1464,26 @@ fn default_tool_output_schema() -> Value {
         "additionalProperties": true
     })
 }
-
-fn compute_toolset_version(tools: &[&ToolSpec]) -> String {
-    let mut hasher = Blake3Hasher::new();
-    for tool in tools {
-        let rendered =
-            norito::json::to_string(&tool.descriptor()).unwrap_or_else(|_| tool.name.clone());
-        hasher.update(rendered.as_bytes());
-        hasher.update(&[0x0a]);
-    }
-    hasher.finalize().to_hex().to_string()
-}
-
 fn is_tool_allowed_by_policy(
     cfg: &iroha_config::parameters::actual::ToriiMcp,
     tool: &ToolSpec,
 ) -> bool {
     use iroha_config::parameters::actual::ToriiMcpProfile;
-
-    let profile_allowed = match cfg.profile {
-        ToriiMcpProfile::Operator => true,
-        ToriiMcpProfile::Writer => true,
-        ToriiMcpProfile::ReadOnly => {
-            matches!(tool.method, Method::GET | Method::HEAD | Method::OPTIONS)
-                || is_musubi_pre_signing_instruction_tool(&tool.name)
-                || tool.name.contains(".query")
-                || tool.name.ends_with(".get")
-                || tool.name.ends_with(".list")
-                || tool.name.ends_with(".status")
-                || tool.name.ends_with(".health")
-                || tool.name.ends_with(".now")
-                || tool.name.ends_with(".capabilities")
-                || tool.name.ends_with(".leader")
-                || tool.name.ends_with(".phases")
-                || tool.name.ends_with(".params")
-                || tool.name.ends_with(".qc")
-                || tool.name.ends_with(".headers")
-                || tool.name.ends_with(".proof")
-                || is_offline_v2_compatibility_tool(&tool.name)
-        }
+    let semantics = tool_semantics(tool);
+    if semantics.authority() == AuthorityClass::Operator
+        && !(cfg.expose_operator_routes && cfg.profile == ToriiMcpProfile::Operator)
+    {
+        return false;
+    }
+    let profile_allowed = match (cfg.profile, semantics.operation(), semantics.authority()) {
+        (ToriiMcpProfile::Writer, _, AuthorityClass::Operator)
+        | (ToriiMcpProfile::ReadOnly, OperationKind::Mutate, _) => false,
+        (ToriiMcpProfile::Operator | ToriiMcpProfile::Writer, _, _)
+        | (ToriiMcpProfile::ReadOnly, OperationKind::Observe | OperationKind::Construct, _) => true,
     };
     if !profile_allowed {
         return false;
     }
-
     if cfg
         .deny_tool_prefixes
         .iter()
@@ -513,48 +1493,148 @@ fn is_tool_allowed_by_policy(
     {
         return false;
     }
-
     if cfg.allow_tool_prefixes.is_empty() {
         return true;
     }
-
     cfg.allow_tool_prefixes
         .iter()
         .map(String::as_str)
         .map(str::trim)
         .any(|prefix| !prefix.is_empty() && tool.name.starts_with(prefix))
 }
-
-fn is_offline_v2_compatibility_tool(name: &str) -> bool {
+fn openapi_tool_effect(path: &str, method_key: &str, operation: &Map) -> ToolEffect {
+    let value = operation
+        .get(openapi::TOOL_EFFECT_EXTENSION)
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            panic!(
+                "OpenAPI operation {method_key} {path} is missing `{}`",
+                openapi::TOOL_EFFECT_EXTENSION
+            )
+        });
+    parse_tool_effect(value).unwrap_or_else(|| {
+        panic!(
+            "OpenAPI operation {method_key} {path} has invalid `{}` value `{value}`",
+            openapi::TOOL_EFFECT_EXTENSION
+        )
+    })
+}
+fn parse_tool_effect(value: &str) -> Option<ToolEffect> {
+    match value {
+        "read" => Some(ToolEffect::Read),
+        "build_instruction" => Some(ToolEffect::BuildInstruction),
+        "write" => Some(ToolEffect::Write),
+        "operator" => Some(ToolEffect::Operator),
+        _ => None,
+    }
+}
+fn manual_tool_effect_from_name(name: &str) -> ToolEffect {
+    if is_operator_tool_name(name) {
+        return ToolEffect::Operator;
+    }
+    if let Some(definition) = musubi_v1_tool_definition(name) {
+        return definition.effect;
+    }
+    if is_audited_manual_read_tool_name(name) {
+        return ToolEffect::Read;
+    }
+    ToolEffect::Write
+}
+fn is_operator_tool_name(name: &str) -> bool {
+    name == "iroha.gov.protected_namespaces.update"
+}
+fn is_audited_manual_read_tool_name(name: &str) -> bool {
     matches!(
         name,
-        "iroha.offline.transfers.list"
-            | "iroha.offline.transfers.get"
-            | "iroha.offline.transfers.query"
-            | "iroha.offline.revocations.list"
-            | "iroha.offline.revocations.bundle"
+        "iroha.connect.session.status"
+            | "iroha.contracts.view"
+            | "iroha.vpn.profile"
+            | "iroha.vpn.sessions.get"
+            | "iroha.vpn.receipts.list"
+            | "iroha.health"
+            | "iroha.accounts.faucet.policy"
+            | "iroha.parameters.get"
+            | "iroha.node.capabilities"
+            | "iroha.node.query_projection_checkpoint"
+            | "iroha.da.proof_policies"
+            | "iroha.runtime.abi.active"
+            | "iroha.runtime.abi.hash"
+            | "iroha.runtime.metrics"
+            | "iroha.runtime.upgrades.list"
+            | "iroha.gov.proposals.get"
+            | "iroha.gov.locks.get"
+            | "iroha.gov.referenda.get"
+            | "iroha.gov.tally.get"
+            | "iroha.gov.protected_namespaces.list"
+            | "iroha.gov.unlocks.stats"
+            | "iroha.gov.citizens.count"
+            | "iroha.nfts.chain.list"
+            | "iroha.rwas.chain.list"
+            | "iroha.iso20022.status.get"
+            | "iroha.da.commitments.list"
+            | "iroha.da.commitments.prove"
+            | "iroha.da.commitments.verify"
+            | "iroha.da.pin_intents.list"
+            | "iroha.da.pin_intents.prove"
+            | "iroha.da.pin_intents.verify"
+            | "iroha.proofs.query"
+            | "iroha.gov.ballots.zk_v1"
+            | "iroha.gov.ballots.zk_v1.ballot_proof"
+            | "iroha.gov.ballots.plain"
+            | "iroha.transactions.query"
+            | "iroha.accounts.history.query"
+            | "iroha.contracts.activity.query"
+            | "iroha.contracts.events.query"
+            | "iroha.queries.submit"
     )
 }
-
-fn is_musubi_pre_signing_instruction_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "iroha.musubi.instructions.publish_release"
-            | "iroha.musubi.instructions.yank_release"
-            | "iroha.musubi.instructions.set_alias"
-            | "iroha.musubi.instructions.assert_release_exists"
-    )
-}
-
-pub(crate) fn jsonrpc_invalid_request(message: &str) -> Value {
+pub fn jsonrpc_invalid_request(message: &str) -> Value {
     jsonrpc_error_response(None, JSONRPC_INVALID_REQUEST, message, None)
 }
-
-pub(crate) fn jsonrpc_parse_error(message: &str) -> Value {
-    jsonrpc_error_response(None, JSONRPC_PARSE_ERROR, message, None)
+/// Return the number of rate-limit tokens represented by one parsed MCP request.
+///
+/// The explicitly advertised `tools/call_batch` extension is charged for every
+/// requested tool dispatch. Other values cost one token, including malformed
+/// values, so the extension cannot amplify work relative to the caller's budget.
+pub fn jsonrpc_dispatch_cost(payload: &Value) -> usize {
+    payload
+        .as_object()
+        .filter(|request| request.get("method").and_then(Value::as_str) == Some("tools/call_batch"))
+        .and_then(|request| request.get("params"))
+        .and_then(Value::as_object)
+        .and_then(|params| params.get("calls"))
+        .and_then(Value::as_array)
+        .map_or(1, |calls| calls.len().max(1))
 }
-
-pub(crate) fn jsonrpc_rate_limited() -> Value {
+/// Return a typed JSON-RPC payload for a request body that stalled while being
+/// collected.
+pub fn jsonrpc_request_timeout() -> Value {
+    let timeout_ms = u64::try_from(MCP_BODY_READ_TIMEOUT.as_millis()).unwrap_or(u64::MAX);
+    jsonrpc_error_response(
+        None,
+        MCP_REQUEST_TIMEOUT,
+        "mcp request body read timed out",
+        Some(norito::json!({
+            "error_code": "request_timeout",
+            "timeout_ms": (timeout_ms)
+        })),
+    )
+}
+pub fn jsonrpc_request_timeout_for_headers(_headers: &HeaderMap) -> Value {
+    let mut response = jsonrpc_request_timeout();
+    remap_modern_application_error(&mut response);
+    response
+}
+/// Return a typed JSON-RPC payload for a request-body transport failure.
+pub fn jsonrpc_request_body_read_failed() -> Value {
+    jsonrpc_error_response(
+        None,
+        JSONRPC_INVALID_REQUEST,
+        "mcp request body could not be read",
+        Some(norito::json!({ "error_code": "request_body_read_failed" })),
+    )
+}
+pub fn jsonrpc_rate_limited() -> Value {
     jsonrpc_error_response(
         None,
         MCP_RATE_LIMITED,
@@ -564,119 +1644,677 @@ pub(crate) fn jsonrpc_rate_limited() -> Value {
         })),
     )
 }
+pub fn jsonrpc_rate_limited_for_headers(_headers: &HeaderMap) -> Value {
+    let mut response = jsonrpc_rate_limited();
+    remap_modern_application_error(&mut response);
+    response
+}
+/// Return whether an optional browser Origin is trusted for MCP transport use.
+///
+/// Non-browser clients normally omit Origin and remain supported. When Origin
+/// is present, exactly one value must match Torii's explicit CORS allowlist;
+/// CORS response headers alone do not prevent DNS-rebinding requests.
+pub fn origin_is_allowed(headers: &HeaderMap, allowed_origins: &[HeaderValue]) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        return true;
+    };
+    if origins.next().is_some() {
+        return false;
+    }
+    allowed_origins.iter().any(|allowed| allowed == origin)
+}
+pub fn jsonrpc_origin_forbidden() -> Value {
+    jsonrpc_error_response(
+        None,
+        JSONRPC_INVALID_REQUEST,
+        "mcp request origin is not allowed",
+        Some(norito::json!({ "error_code": "origin_forbidden" })),
+    )
+}
+/// Wrap one handler-owned MCP transport failure without losing JSON-RPC framing
+/// at Torii's global typed-error boundary.
+pub fn jsonrpc_transport_error_response(kind: ReviewedMcpJsonRpcError, payload: Value) -> Response {
+    let mut response = private_no_store_response((kind.status(), crate::utils::JsonBody(payload)));
+    response.headers_mut().insert(
+        HeaderName::from_static(crate::MCP_NATIVE_ERROR_HEADER),
+        HeaderValue::from_static(kind.code()),
+    );
+    if kind == ReviewedMcpJsonRpcError::RateLimited {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    response
+        .extensions_mut()
+        .insert(ReviewedProtocolNativeError::McpJsonRpc(kind));
+    response
+}
 
-/// Execute one MCP JSON-RPC request value.
-pub(crate) async fn handle_jsonrpc_request(
+/// Apply the stateless protocol's early-error envelope rules before returning
+/// one handler-owned transport failure.
+pub fn jsonrpc_transport_error_response_for_headers(
+    _headers: &HeaderMap,
+    kind: ReviewedMcpJsonRpcError,
+    mut payload: Value,
+) -> Response {
+    adapt_transport_error(&mut payload);
+    jsonrpc_transport_error_response(kind, payload)
+}
+
+fn adapt_transport_error(payload: &mut Value) {
+    remap_modern_application_error(payload);
+    if payload.get("id").is_some_and(Value::is_null)
+        && let Some(payload) = payload.as_object_mut()
+    {
+        payload.remove("id");
+    }
+}
+pub fn protocol_version_is_supported(headers: &HeaderMap) -> bool {
+    let mut versions = headers.get_all(HEADER_MCP_PROTOCOL_VERSION).iter();
+    let Some(version) = versions.next() else {
+        return false;
+    };
+    versions.next().is_none() && version.as_bytes() == protocol::MODERN_PROTOCOL_VERSION.as_bytes()
+}
+
+fn authenticated_cancellation_client_fingerprint(
+    app: &SharedAppState,
+    headers: &HeaderMap,
+) -> Option<[u8; 32]> {
+    let principal = app.authenticated_api_token_principal(headers)?;
+    let mut hasher = Blake3Hasher::new();
+    hasher.update(MCP_CANCELLATION_FINGERPRINT_DOMAIN);
+    hasher.update(principal.as_bytes());
+    Some(*hasher.finalize().as_bytes())
+}
+
+fn cancellation_nonce_from_params(params: &Map) -> Result<Option<[u8; 32]>, ()> {
+    let Some(meta) = params.get("_meta") else {
+        return Ok(None);
+    };
+    let Some(meta) = meta.as_object() else {
+        return Err(());
+    };
+    let Some(encoded) = meta.get(MCP_CANCELLATION_NONCE_META_KEY) else {
+        return Ok(None);
+    };
+    let Some(encoded) = encoded.as_str() else {
+        return Err(());
+    };
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| ())?;
+    let nonce: [u8; 32] = decoded.try_into().map_err(|_| ())?;
+    if base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce) != encoded {
+        return Err(());
+    }
+    Ok(Some(nonce))
+}
+
+fn register_authenticated_inflight_request(
+    app: &SharedAppState,
+    headers: &HeaderMap,
+    id: Option<&Value>,
+    params: &Map,
+) -> Result<Option<McpInflightRegistration>, McpInflightRegistrationError> {
+    let Some(client_fingerprint) = authenticated_cancellation_client_fingerprint(app, headers)
+    else {
+        return Ok(None);
+    };
+    let cancellation_nonce = cancellation_nonce_from_params(params)
+        .map_err(|()| McpInflightRegistrationError::InvalidNonce)?;
+    let Some(cancellation_nonce) = cancellation_nonce else {
+        return Ok(None);
+    };
+    let Some(request_id) = id.and_then(ExactJsonRpcId::from_value) else {
+        return Ok(None);
+    };
+    app.mcp_inflight_requests
+        .register(
+            McpInflightKey {
+                client_fingerprint,
+                request_id,
+            },
+            cancellation_nonce,
+            app.mcp.max_inflight_dispatches.get(),
+        )
+        .map(Some)
+}
+
+async fn finish_cancellable_dispatch<F>(
+    mut registration: Option<McpInflightRegistration>,
+    dispatch: F,
+) -> JsonRpcRequestOutcome
+where
+    F: Future<Output = Value>,
+{
+    let Some(registration) = registration.as_mut() else {
+        return JsonRpcRequestOutcome::Response(dispatch.await);
+    };
+    tokio::pin!(dispatch);
+    tokio::select! {
+        biased;
+        () = registration.cancelled() => JsonRpcRequestOutcome::Cancelled,
+        response = &mut dispatch => JsonRpcRequestOutcome::Response(response),
+    }
+}
+
+fn cancellation_registration_error(
+    id: Option<Value>,
+    error: McpInflightRegistrationError,
+    capacity: usize,
+) -> JsonRpcRequestOutcome {
+    if error == McpInflightRegistrationError::InvalidNonce {
+        return JsonRpcRequestOutcome::Response(jsonrpc_error_response(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            "cancellation nonce must be canonical unpadded base64url encoding exactly 32 bytes",
+            Some(norito::json!({
+                "error_code": "invalid_cancellation_nonce",
+                "meta_key": (MCP_CANCELLATION_NONCE_META_KEY)
+            })),
+        ));
+    }
+    let (message, error_code) = match error {
+        McpInflightRegistrationError::Duplicate => (
+            "an authenticated MCP request with this id is already in flight",
+            "request_id_in_use",
+        ),
+        McpInflightRegistrationError::Capacity => (
+            "the authenticated MCP cancellation registry is at capacity",
+            "cancellation_registry_capacity_exhausted",
+        ),
+        McpInflightRegistrationError::InvalidNonce => unreachable!("handled above"),
+    };
+    JsonRpcRequestOutcome::Response(jsonrpc_error_response(
+        id,
+        MCP_DISPATCH_CAPACITY_EXHAUSTED,
+        message,
+        Some(norito::json!({
+            "error_code": (error_code),
+            "max_inflight_dispatches": (capacity),
+            "retryable": true
+        })),
+    ))
+}
+
+/// Execute a validated tool call, including cancellation registration.
+pub async fn handle_tool_call_request(
     app: SharedAppState,
     inbound_headers: &HeaderMap,
     request: Value,
-) -> Value {
-    let Some(req_obj) = request.as_object() else {
-        return jsonrpc_invalid_request("request must be an object");
+) -> JsonRpcRequestOutcome {
+    let Value::Object(mut req_obj) = request else {
+        return JsonRpcRequestOutcome::Response(jsonrpc_invalid_request(
+            "request must be an object",
+        ));
     };
-    if req_obj
-        .get("jsonrpc")
-        .and_then(Value::as_str)
-        .is_some_and(|v| v != JSONRPC_VERSION)
-    {
-        return jsonrpc_error_response(
-            req_obj.get("id").cloned(),
+    let id = req_obj.remove("id");
+    if id.as_ref().is_some_and(|id| !is_jsonrpc_id(id)) {
+        return JsonRpcRequestOutcome::Response(jsonrpc_error_response(
+            None,
+            JSONRPC_INVALID_REQUEST,
+            "id must be a non-null string or number",
+            None,
+        ));
+    }
+    if req_obj.get("jsonrpc").and_then(Value::as_str) != Some(JSONRPC_VERSION) {
+        return JsonRpcRequestOutcome::Response(jsonrpc_error_response(
+            id,
             JSONRPC_INVALID_REQUEST,
             "jsonrpc must be \"2.0\"",
             None,
-        );
+        ));
     }
-
-    let id = req_obj.get("id").cloned();
-    let Some(method) = req_obj.get("method").and_then(Value::as_str) else {
-        return jsonrpc_error_response(
+    let Some(Value::String(method)) = req_obj.remove("method") else {
+        return JsonRpcRequestOutcome::Response(jsonrpc_error_response(
             id,
             JSONRPC_INVALID_REQUEST,
             "method must be a string",
             None,
-        );
+        ));
     };
-    let params = req_obj
-        .get("params")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-
-    match method {
-        "initialize" => {
-            let visible_tools = visible_tools_for_policy(&app.mcp, app.mcp_tools.as_slice());
-            jsonrpc_result_response(id, capabilities_payload(&visible_tools))
+    let params = match req_obj.remove("params") {
+        Some(Value::Object(params)) => params,
+        None => Map::new(),
+        Some(_) => {
+            return JsonRpcRequestOutcome::Response(jsonrpc_error_response(
+                id,
+                JSONRPC_INVALID_PARAMS,
+                "params must be an object when present",
+                None,
+            ));
         }
-        "ping" => jsonrpc_result_response(id, Value::Object(Map::new())),
-        "tools/list" => handle_tools_list(id, &app, &params),
-        "tools/call_batch" => handle_tools_call_batch(id, app, inbound_headers, &params).await,
-        "tools/call_async" => handle_tools_call_async(id, app, inbound_headers, &params).await,
-        "tools/jobs/get" => handle_tools_jobs_get(id, &app.mcp, &params),
-        "tools/call" => handle_tools_call(id, app, inbound_headers, &params).await,
-        _ => jsonrpc_error_response(
+    };
+    match method.as_str() {
+        "tools/call_batch" | "tools/call" => {
+            let registration = match register_authenticated_inflight_request(
+                &app,
+                inbound_headers,
+                id.as_ref(),
+                &params,
+            ) {
+                Ok(registration) => registration,
+                Err(error) => {
+                    return cancellation_registration_error(
+                        id,
+                        error,
+                        app.mcp.max_inflight_dispatches.get(),
+                    );
+                }
+            };
+            if method == "tools/call_batch" {
+                finish_cancellable_dispatch(
+                    registration,
+                    handle_tools_call_batch(id, app, inbound_headers, &params),
+                )
+                .await
+            } else {
+                finish_cancellable_dispatch(
+                    registration,
+                    handle_tools_call(id, app, inbound_headers, &params),
+                )
+                .await
+            }
+        }
+        _ => JsonRpcRequestOutcome::Response(jsonrpc_error_response(
             id,
             JSONRPC_METHOD_NOT_FOUND,
             "method not found",
             Some(norito::json!({ "method": method })),
+        )),
+    }
+}
+/// Dispatch one validated stateless MCP request.
+pub async fn handle_validated_jsonrpc_request(
+    app: SharedAppState,
+    inbound_headers: &HeaderMap,
+    request: Value,
+    validated: &ValidatedProtocolRequest,
+) -> JsonRpcRequestOutcome {
+    let id = request
+        .as_object()
+        .and_then(|request| request.get("id"))
+        .cloned();
+    let mut outcome = match validated.method.as_str() {
+        "server/discover" => {
+            let only_meta = request
+                .as_object()
+                .and_then(|request| request.get("params"))
+                .and_then(Value::as_object)
+                .is_some_and(|params| params.len() == 1 && params.contains_key("_meta"));
+            if only_meta {
+                JsonRpcRequestOutcome::Response(jsonrpc_result_response(
+                    id,
+                    modern_discovery_payload(&discovery_catalog(&app).toolset_version),
+                ))
+            } else {
+                JsonRpcRequestOutcome::Response(jsonrpc_error_response(
+                    id,
+                    JSONRPC_INVALID_PARAMS,
+                    "server/discover accepts no params beyond standard _meta",
+                    None,
+                ))
+            }
+        }
+        "tools/list" => {
+            match tools_list_page(id, &app, validated_modern_request_params(&request)) {
+                Ok(page) => JsonRpcRequestOutcome::Encoded(response::bounded_jsonrpc_payload(
+                    &page,
+                    page.envelope.get("id"),
+                    app.mcp.max_request_bytes,
+                )),
+                Err(error) => JsonRpcRequestOutcome::Response(error),
+            }
+        }
+        "tools/call" | "tools/call_batch" => {
+            handle_tool_call_request(app, inbound_headers, request).await
+        }
+        "resources/list" => {
+            let params = validated_modern_request_params(&request);
+            JsonRpcRequestOutcome::Response(handle_resources_list(id, params))
+        }
+        "resources/read" => {
+            let params = validated_modern_request_params(&request);
+            JsonRpcRequestOutcome::Response(
+                handle_resources_read(id, &app, inbound_headers, params).await,
+            )
+        }
+        _ => JsonRpcRequestOutcome::Response(jsonrpc_error_response(
+            id,
+            JSONRPC_METHOD_NOT_FOUND,
+            "method not found",
+            Some(norito::json!({ "method": (validated.method.as_str()) })),
+        )),
+    };
+    if let JsonRpcRequestOutcome::Response(response) = &mut outcome {
+        decorate_modern_response(validated.method.as_str(), response);
+        remap_modern_application_error(response);
+    }
+    outcome
+}
+
+fn validated_modern_request_params(request: &Value) -> &Map {
+    request
+        .get("params")
+        .and_then(Value::as_object)
+        .expect("modern protocol validation requires object params")
+}
+
+fn handle_resources_list(id: Option<Value>, params: &Map) -> Value {
+    if let Err(message) = reject_unknown_arguments(params, &["_meta", "cursor"], "resources/list") {
+        return jsonrpc_error_response(id, JSONRPC_INVALID_PARAMS, &message, None);
+    }
+    if params.contains_key("cursor") {
+        return jsonrpc_error_response(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            "resources/list cursor is invalid for the complete fixed resource catalogue",
+            Some(norito::json!({ "error_code": "invalid_resource_cursor" })),
+        );
+    }
+    match resources::resources_list_result() {
+        Ok(result) => jsonrpc_result_response(id, result),
+        Err(_) => jsonrpc_error_response(
+            id,
+            JSONRPC_INTERNAL_ERROR,
+            "MCP resource catalogue is unavailable",
+            Some(norito::json!({ "error_code": "resource_registry_invalid" })),
         ),
     }
 }
 
-/// Return true when the payload is the MCP post-initialize notification.
-pub(crate) fn is_initialized_notification(request: &Value) -> bool {
+async fn handle_resources_read(
+    id: Option<Value>,
+    app: &SharedAppState,
+    inbound_headers: &HeaderMap,
+    params: &Map,
+) -> Value {
+    if let Err(message) = reject_unknown_arguments(params, &["_meta", "uri"], "resources/read") {
+        return jsonrpc_error_response(id, JSONRPC_INVALID_PARAMS, &message, None);
+    }
+    let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+        return jsonrpc_error_response(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            "resources/read params.uri must be a string",
+            None,
+        );
+    };
+    match resources::read_resource(app, inbound_headers, uri).await {
+        Ok(result) => jsonrpc_result_response(id, result),
+        Err(resources::ResourceReadError::UnknownUri(uri)) => jsonrpc_error_response(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            "Resource not found",
+            Some(norito::json!({ "uri": uri })),
+        ),
+        Err(resources::ResourceReadError::CapacityExhausted) => jsonrpc_error_response(
+            id,
+            MCP_DISPATCH_CAPACITY_EXHAUSTED,
+            "mcp resource dispatch capacity is exhausted",
+            Some(norito::json!({
+                "error_code": "dispatch_capacity_exhausted",
+                "max_inflight_dispatches": (app.mcp.max_inflight_dispatches.get()),
+                "retryable": true
+            })),
+        ),
+        Err(resources::ResourceReadError::RouteStatus(status)) => jsonrpc_error_response(
+            id,
+            JSONRPC_INTERNAL_ERROR,
+            "MCP resource route rejected the read",
+            Some(norito::json!({
+                "error_code": "resource_route_failed",
+                "target_status": status
+            })),
+        ),
+        Err(
+            resources::ResourceReadError::InvalidRegistry(_)
+            | resources::ResourceReadError::DispatchFailed(_)
+            | resources::ResourceReadError::MalformedRouteResponse(_)
+            | resources::ResourceReadError::BodyEncodingFailed(_),
+        ) => jsonrpc_error_response(
+            id,
+            JSONRPC_INTERNAL_ERROR,
+            "MCP resource read failed",
+            Some(norito::json!({ "error_code": "resource_read_failed" })),
+        ),
+    }
+}
+
+fn remap_modern_application_error(response: &mut Value) {
+    remap_modern_error_code(response);
+    if let Some(results) = response
+        .pointer_mut("/result/results")
+        .and_then(Value::as_array_mut)
+    {
+        for result in results {
+            remap_modern_error_code(result);
+        }
+    }
+}
+
+fn remap_modern_error_code(response: &mut Value) {
+    let Some(code) = response
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_i64)
+    else {
+        return;
+    };
+    let modern = match code {
+        MCP_TOOL_EXECUTION_ERROR => MODERN_IROHA_TOOL_EXECUTION_ERROR,
+        MCP_RESPONSE_TOO_LARGE => MODERN_IROHA_RESPONSE_TOO_LARGE,
+        MCP_REQUEST_TIMEOUT => MODERN_IROHA_REQUEST_TIMEOUT,
+        MCP_DISPATCH_CAPACITY_EXHAUSTED => MODERN_IROHA_DISPATCH_CAPACITY_EXHAUSTED,
+        MCP_RATE_LIMITED => MODERN_IROHA_RATE_LIMITED,
+        _ => return,
+    };
+    if let Some(code) = response
+        .get_mut("error")
+        .and_then(|error| error.get_mut("code"))
+    {
+        *code = Value::from(modern);
+    }
+}
+
+/// Return the top-level JSON-RPC error code, if the value is an error response.
+pub fn jsonrpc_response_error_code(response: &Value) -> Option<i64> {
+    response
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(Value::as_i64)
+}
+/// Return true when a payload is a syntactically valid JSON-RPC notification.
+pub fn is_jsonrpc_notification(request: &Value) -> bool {
     let Some(req_obj) = request.as_object() else {
         return false;
     };
-    if req_obj
-        .get("jsonrpc")
-        .and_then(Value::as_str)
-        .is_some_and(|version| version != JSONRPC_VERSION)
-    {
+    if req_obj.get("jsonrpc").and_then(Value::as_str) != Some(JSONRPC_VERSION) {
         return false;
     }
-
-    req_obj.get("id").is_none()
-        && req_obj.get("method").and_then(Value::as_str) == Some("notifications/initialized")
+    req_obj.get("id").is_none() && req_obj.get("method").and_then(Value::as_str).is_some()
 }
 
-fn handle_tools_list(id: Option<Value>, app: &SharedAppState, params: &Map) -> Value {
-    let visible_tools = visible_tools_for_policy(&app.mcp, app.mcp_tools.as_slice());
-    let toolset_version = compute_toolset_version(&visible_tools);
+/// Return true for the standard best-effort cancellation notification.
+pub fn is_cancelled_notification(request: &Value) -> bool {
+    is_jsonrpc_notification(request)
+        && request
+            .as_object()
+            .and_then(|request| request.get("method"))
+            .and_then(Value::as_str)
+            == Some("notifications/cancelled")
+}
+
+/// Best-effort cancel one exact request owned by the same authenticated API-token principal.
+///
+/// Malformed, unknown, completed, anonymous, and cross-principal notifications are deliberately
+/// indistinguishable to the caller. Notifications never receive a JSON-RPC response.
+pub fn handle_cancelled_notification(
+    app: &SharedAppState,
+    headers: &HeaderMap,
+    notification: &Value,
+) {
+    let Some(client_fingerprint) = authenticated_cancellation_client_fingerprint(app, headers)
+    else {
+        return;
+    };
+    let Some(params) = notification
+        .as_object()
+        .and_then(|notification| notification.get("params"))
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    if params
+        .get("reason")
+        .is_some_and(|reason| !reason.is_string())
+    {
+        return;
+    }
+    let Some(request_id) = params.get("requestId").and_then(ExactJsonRpcId::from_value) else {
+        return;
+    };
+    let Ok(Some(cancellation_nonce)) = cancellation_nonce_from_params(params) else {
+        return;
+    };
+    let _ = app.mcp_inflight_requests.cancel(
+        &McpInflightKey {
+            client_fingerprint,
+            request_id,
+        },
+        &cancellation_nonce,
+    );
+}
+
+fn is_jsonrpc_id(id: &Value) -> bool {
+    match id {
+        Value::Number(json::native::Number::U128(value)) => u64::try_from(*value).is_ok(),
+        Value::String(_) | Value::Number(_) => true,
+        _ => false,
+    }
+}
+fn tools_list_page<'a>(
+    id: Option<Value>,
+    app: &'a SharedAppState,
+    params: &Map,
+) -> Result<tool_pages::ToolPage<'a>, Value> {
+    let catalog = discovery_catalog(app);
+    let toolset_version = catalog.toolset_version.as_str();
     let list_changed = params
-        .get("toolset_version")
-        .or_else(|| params.get("toolsetVersion"))
+        .get("toolsetVersion")
         .and_then(Value::as_str)
         .is_some_and(|client| client != toolset_version);
-    let requested_start = params
-        .get("cursor")
-        .and_then(Value::as_str)
-        .and_then(|cursor| cursor.parse::<usize>().ok())
-        .unwrap_or(0);
-    let start = requested_start.min(visible_tools.len());
-    let page_size = app.mcp.max_tools_per_list.max(1);
-    let end = start.saturating_add(page_size).min(visible_tools.len());
-
-    let tools = visible_tools[start..end]
-        .iter()
-        .map(|tool| tool.descriptor())
-        .collect::<Vec<_>>();
-    let next_cursor = if end < visible_tools.len() {
-        Value::String(end.to_string())
-    } else {
-        Value::Null
+    let start = match params.get("cursor") {
+        None => 0,
+        Some(Value::String(cursor)) => match cursor.parse::<usize>() {
+            Ok(start) if start <= catalog.len() => start,
+            _ => {
+                return Err(jsonrpc_error_response(
+                    id,
+                    JSONRPC_INVALID_PARAMS,
+                    "tools/list params.cursor is invalid or out of range",
+                    Some(norito::json!({ "error_code": "invalid_cursor" })),
+                ));
+            }
+        },
+        Some(_) => {
+            return Err(jsonrpc_error_response(
+                id,
+                JSONRPC_INVALID_PARAMS,
+                "tools/list params.cursor must be a string",
+                Some(norito::json!({ "error_code": "invalid_cursor" })),
+            ));
+        }
     };
+    let mut response =
+        tools_list_page_response(id.clone(), Vec::new(), None, toolset_version, list_changed);
+    if start == catalog.len() {
+        return Ok(catalog.page(response, start, start));
+    }
+    let max_bytes = app.mcp.max_request_bytes;
+    let limit = start
+        .saturating_add(app.mcp.max_tools_per_list.max(1))
+        .min(catalog.len());
+    let envelope_bytes = bounded_json_value_len(&response, usize::MAX)
+        .expect("tools/list envelope contains only fixed metadata and a validated scalar id");
+    let end = catalog.fitting_end(start, limit, max_bytes.saturating_sub(envelope_bytes));
 
-    jsonrpc_result_response(
-        id,
-        norito::json!({
-            "tools": tools,
-            "nextCursor": next_cursor,
-            "listChanged": list_changed,
-            "toolsetVersion": toolset_version
-        }),
-    )
+    if end < limit
+        && let Some(descriptor) = catalog.unmeasurable(end)
+    {
+        // Preserve the first refusal from the bounded writer: a small byte cap
+        // can be reached before an unsupported nested value in the same tool.
+        let candidate = tools_list_page_response(
+            id.clone(),
+            vec![descriptor.clone()],
+            (end + 1 < catalog.len()).then_some(end + 1),
+            toolset_version,
+            list_changed,
+        );
+        let remaining = max_bytes - catalog.bytes_before_next(start, end);
+        let error = bounded_json_value_len(&candidate, remaining)
+            .expect_err("unmeasurable descriptor in its tools/list envelope");
+        let error_class = match error {
+            BoundedJsonError::BodyTooLarge => None,
+            BoundedJsonError::Unsupported => Some("unsupported"),
+            BoundedJsonError::LengthMismatch => Some("length_mismatch"),
+            BoundedJsonError::AllocationFailed
+            | BoundedJsonError::DecodeResource(_)
+            | BoundedJsonError::ScopedDecodeResource(_) => Some("allocation_failed"),
+        };
+        if let Some(error_class) = error_class {
+            return Err(jsonrpc_error_response(
+                id,
+                JSONRPC_INTERNAL_ERROR,
+                "MCP tool descriptor cannot be serialized within its response envelope",
+                Some(norito::json!({
+                    "error_code": "response_serialization_failed",
+                    "tool": (descriptor["name"].as_str().expect("advertised tool name")),
+                    "serialization_error": error_class
+                })),
+            ));
+        }
+    }
+    if end == start {
+        return Err(jsonrpc_response_too_large(id, max_bytes));
+    }
+    if end < catalog.len() {
+        response
+            .get_mut("result")
+            .and_then(Value::as_object_mut)
+            .expect("tools/list result")
+            .insert("nextCursor".into(), Value::String(end.to_string()));
+    }
+    Ok(catalog.page(response, start, end))
 }
 
+fn tools_list_page_response(
+    id: Option<Value>,
+    tools: Vec<Value>,
+    next_cursor: Option<usize>,
+    toolset_version: &str,
+    list_changed: bool,
+) -> Value {
+    let mut result = Map::new();
+    result.insert("tools".into(), Value::Array(tools));
+    if let Some(end) = next_cursor {
+        result.insert("nextCursor".into(), Value::String(end.to_string()));
+    }
+    result.insert(
+        "_meta".into(),
+        norito::json!({
+            "iroha": {
+                "listChanged": list_changed,
+                "toolsetVersion": toolset_version
+            }
+        }),
+    );
+    let mut response = jsonrpc_result_response(id, Value::Object(result));
+    decorate_modern_response("tools/list", &mut response);
+    response
+}
 async fn handle_tools_call(
     id: Option<Value>,
     app: SharedAppState,
@@ -691,12 +2329,35 @@ async fn handle_tools_call(
             None,
         );
     };
+    let empty_arguments = Value::Object(Map::new());
+    let arguments = match params.get("arguments") {
+        None => &empty_arguments,
+        Some(arguments @ Value::Object(_)) => arguments,
+        Some(_) => {
+            return jsonrpc_error_response(
+                id,
+                JSONRPC_INVALID_PARAMS,
+                "tools/call params.arguments must be an object",
+                None,
+            );
+        }
+    };
+    handle_named_tool_call(id, app, inbound_headers, name, arguments).await
+}
+
+async fn handle_named_tool_call(
+    id: Option<Value>,
+    app: SharedAppState,
+    inbound_headers: &HeaderMap,
+    name: &str,
+    arguments: &Value,
+) -> Value {
     let Some(tool_spec) = find_tool_spec_by_name(app.mcp_tools.as_slice(), name) else {
         return jsonrpc_error_response(
             id,
             JSONRPC_INVALID_PARAMS,
             "tool not found",
-            Some(norito::json!({ "name": name, "error_code": MCP_TOOL_NOT_FOUND })),
+            Some(norito::json!({ "name": (name), "error_code": (MCP_TOOL_NOT_FOUND) })),
         );
     };
     if !is_tool_allowed_by_policy(&app.mcp, tool_spec) {
@@ -704,1131 +2365,1105 @@ async fn handle_tools_call(
             id,
             JSONRPC_INVALID_PARAMS,
             "tool is not enabled by MCP policy",
-            Some(norito::json!({ "name": name, "error_code": MCP_TOOL_NOT_ALLOWED })),
+            Some(norito::json!({ "name": (name), "error_code": (MCP_TOOL_NOT_ALLOWED) })),
         );
     }
-    let arguments = params
-        .get("arguments")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-
-    let tool_result = match name {
-        "connect.ws.ticket" | "iroha.connect.ws.ticket" => {
-            build_connect_ws_ticket(&arguments, inbound_headers)
-                .map(mcp_tool_success)
-                .unwrap_or_else(mcp_tool_error)
-        }
-        "connect.session.create" | "iroha.connect.session.create" => {
-            match dispatch_connect_session_create(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "connect.session.create_and_ticket" | "iroha.connect.session.create_and_ticket" => {
-            match dispatch_connect_session_create_and_ticket(&app, inbound_headers, &arguments)
-                .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "connect.session.delete" | "iroha.connect.session.delete" => {
-            match dispatch_connect_session_delete(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "connect.status" | "iroha.connect.status" => {
-            match dispatch_connect_status(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.vpn.profile" => {
-            match dispatch_iroha_vpn_profile(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.vpn.sessions.create" => {
-            match dispatch_iroha_vpn_sessions_create(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.vpn.sessions.get" => {
-            match dispatch_iroha_vpn_sessions_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.vpn.sessions.delete" => {
-            match dispatch_iroha_vpn_sessions_delete(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.vpn.receipts.list" => {
-            match dispatch_iroha_vpn_receipts_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.health" => match dispatch_iroha_health(&app, inbound_headers, &arguments).await {
-            Ok(result) => mcp_tool_success(result),
-            Err(err) => mcp_tool_error(err),
-        },
-        "iroha.status" => match dispatch_iroha_status(&app, inbound_headers, &arguments).await {
-            Ok(result) => mcp_tool_success(result),
-            Err(err) => mcp_tool_error(err),
-        },
-        "iroha.parameters.get" => {
-            match dispatch_iroha_parameters_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.node.capabilities" => {
-            match dispatch_iroha_node_capabilities(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.node.query_projection_checkpoint_plan" => {
-            match dispatch_iroha_node_query_projection_checkpoint_plan(
-                &app,
-                inbound_headers,
-                &arguments,
-            )
-            .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.node.query_projection_checkpoint_publish" => {
-            match dispatch_iroha_node_query_projection_checkpoint_publish(
-                &app,
-                inbound_headers,
-                &arguments,
-            )
-            .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.node.query_projection_shard_catalog" => {
-            match dispatch_iroha_node_query_projection_shard_catalog(
-                &app,
-                inbound_headers,
-                &arguments,
-            )
-            .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.node.query_projection_checkpoint" => {
-            match dispatch_iroha_node_query_projection_checkpoint(&app, inbound_headers, &arguments)
-                .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.time.now" => {
-            match dispatch_iroha_time_now(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.time.status" => {
-            match dispatch_iroha_time_status(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.api.versions" => {
-            match dispatch_iroha_api_versions(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.offline.transfers.list" => match dispatch_iroha_offline_transfers_list(&arguments) {
-            Ok(result) => mcp_tool_success(result),
-            Err(err) => mcp_tool_error(err),
-        },
-        "iroha.offline.transfers.get" => match dispatch_iroha_offline_transfers_get(&arguments) {
-            Ok(result) => mcp_tool_success(result),
-            Err(err) => mcp_tool_error(err),
-        },
-        "iroha.offline.transfers.query" => {
-            match dispatch_iroha_offline_transfers_query(&arguments) {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.offline.revocations.list" => {
-            match dispatch_iroha_offline_revocations_list(&arguments) {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.offline.revocations.bundle" => {
-            match dispatch_iroha_offline_revocations_bundle(&arguments) {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.commit_certificates" => {
-            match dispatch_iroha_sumeragi_commit_certificates(&app, inbound_headers, &arguments)
-                .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.validator_sets.list" => {
-            match dispatch_iroha_sumeragi_validator_sets_list(&app, inbound_headers, &arguments)
-                .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.validator_sets.get" => {
-            match dispatch_iroha_sumeragi_validator_sets_get(&app, inbound_headers, &arguments)
-                .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.rbc" => {
-            match dispatch_iroha_sumeragi_rbc(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.pacemaker" => {
-            match dispatch_iroha_sumeragi_pacemaker(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.phases" => {
-            match dispatch_iroha_sumeragi_phases(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.params" => {
-            match dispatch_iroha_sumeragi_params(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.status" => {
-            match dispatch_iroha_sumeragi_status(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.leader" => {
-            match dispatch_iroha_sumeragi_leader(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.qc" => {
-            match dispatch_iroha_sumeragi_qc(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.checkpoints" => {
-            match dispatch_iroha_sumeragi_checkpoints(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.consensus_keys" => {
-            match dispatch_iroha_sumeragi_consensus_keys(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.bls_keys" => {
-            match dispatch_iroha_sumeragi_bls_keys(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.key_lifecycle" => {
-            match dispatch_iroha_sumeragi_key_lifecycle(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.telemetry" => {
-            match dispatch_iroha_sumeragi_telemetry(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.rbc.sessions" => {
-            match dispatch_iroha_sumeragi_rbc_sessions(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.commit_qc.get" => {
-            match dispatch_iroha_sumeragi_commit_qc_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.collectors" => {
-            match dispatch_iroha_sumeragi_collectors(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.evidence.count" => {
-            match dispatch_iroha_sumeragi_evidence_count(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.evidence.list" => {
-            match dispatch_iroha_sumeragi_evidence_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.evidence.submit" => {
-            match dispatch_iroha_sumeragi_evidence_submit(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.new_view" => {
-            match dispatch_iroha_sumeragi_new_view(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.rbc.delivered" => {
-            match dispatch_iroha_sumeragi_rbc_delivered(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.vrf.penalties" => {
-            match dispatch_iroha_sumeragi_vrf_penalties(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.vrf.epoch" => {
-            match dispatch_iroha_sumeragi_vrf_epoch(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.vrf.commit" => {
-            match dispatch_iroha_sumeragi_vrf_commit(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.vrf.reveal" => {
-            match dispatch_iroha_sumeragi_vrf_reveal(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.sumeragi.rbc.sample" => {
-            match dispatch_iroha_sumeragi_rbc_sample(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.da.ingest" => {
-            match dispatch_iroha_da_ingest(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.da.proof_policies" => {
-            match dispatch_iroha_da_proof_policies(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.da.proof_policy_snapshot" => {
-            match dispatch_iroha_da_proof_policy_snapshot(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.da.manifests.get" => {
-            match dispatch_iroha_da_manifests_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.da.commitments.list" => {
-            match dispatch_iroha_da_commitments_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.da.commitments.prove" => {
-            match dispatch_iroha_da_commitments_prove(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.da.commitments.verify" => {
-            match dispatch_iroha_da_commitments_verify(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.da.pin_intents.list" => {
-            match dispatch_iroha_da_pin_intents_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.da.pin_intents.prove" => {
-            match dispatch_iroha_da_pin_intents_prove(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.da.pin_intents.verify" => {
-            match dispatch_iroha_da_pin_intents_verify(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.runtime.abi.active" => {
-            match dispatch_iroha_runtime_abi_active(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.runtime.abi.hash" => {
-            match dispatch_iroha_runtime_abi_hash(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.runtime.metrics" => {
-            match dispatch_iroha_runtime_metrics(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.runtime.upgrades.list" => {
-            match dispatch_iroha_runtime_upgrades_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.runtime.upgrades.propose" => {
-            match dispatch_iroha_runtime_upgrades_propose(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.runtime.upgrades.activate" => {
-            match dispatch_iroha_runtime_upgrades_activate(&app, inbound_headers, &arguments).await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.runtime.upgrades.cancel" => {
-            match dispatch_iroha_runtime_upgrades_cancel(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.ledger.headers" => {
-            match dispatch_iroha_ledger_headers(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.ledger.state_root" => {
-            match dispatch_iroha_ledger_state_root(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.ledger.state_proof" => {
-            match dispatch_iroha_ledger_state_proof(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.ledger.block_proof" => {
-            match dispatch_iroha_ledger_block_proof(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.bridge.finality.proof" => {
-            match dispatch_iroha_bridge_finality_proof(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.bridge.finality.bundle" => {
-            match dispatch_iroha_bridge_finality_bundle(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.proofs.get" => {
-            match dispatch_iroha_proofs_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.proofs.query" => {
-            match dispatch_iroha_proofs_query(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.proofs.retention" => {
-            match dispatch_iroha_proofs_retention(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.contract.get" => {
-            match dispatch_iroha_gov_contract_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.proposals.deploy_contract" => {
-            match dispatch_iroha_gov_proposals_deploy_contract(&app, inbound_headers, &arguments)
-                .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.proposals.get" => {
-            match dispatch_iroha_gov_proposals_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.locks.get" => {
-            match dispatch_iroha_gov_locks_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.referenda.get" => {
-            match dispatch_iroha_gov_referenda_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.tally.get" => {
-            match dispatch_iroha_gov_tally_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.ballots.zk" => {
-            match dispatch_iroha_gov_ballots_zk(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.ballots.zk_v1" => {
-            match dispatch_iroha_gov_ballots_zk_v1(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.ballots.zk_v1.ballot_proof" => {
-            match dispatch_iroha_gov_ballots_zk_v1_ballot_proof(&app, inbound_headers, &arguments)
-                .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.ballots.plain" => {
-            match dispatch_iroha_gov_ballots_plain(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.protected_namespaces.list" => {
-            match dispatch_iroha_gov_protected_namespaces_list(&app, inbound_headers, &arguments)
-                .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.protected_namespaces.update" => {
-            match dispatch_iroha_gov_protected_namespaces_update(&app, inbound_headers, &arguments)
-                .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.unlocks.stats" => {
-            match dispatch_iroha_gov_unlocks_stats(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.council.current" => {
-            match dispatch_iroha_gov_council_current(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.citizens.count" => {
-            match dispatch_iroha_gov_citizens_count(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.council.persist" => {
-            match dispatch_iroha_gov_council_persist(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.council.replace" => {
-            match dispatch_iroha_gov_council_replace(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.council.audit" => {
-            match dispatch_iroha_gov_council_audit(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.council.derive_vrf" => {
-            match dispatch_iroha_gov_council_derive_vrf(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.enact" => {
-            match dispatch_iroha_gov_enact(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.gov.finalize" => {
-            match dispatch_iroha_gov_finalize(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.aliases.resolve" => {
-            match dispatch_iroha_aliases_resolve(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.aliases.resolve_index" => {
-            match dispatch_iroha_aliases_resolve_index(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.aliases.by_account" => {
-            match dispatch_iroha_aliases_by_account(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.contracts.code.get" => {
-            match dispatch_iroha_contracts_code_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.contracts.code.bytes.get" => {
-            match dispatch_iroha_contracts_code_bytes_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.contracts.deploy" => {
-            match dispatch_iroha_contracts_deploy(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.contracts.deploy_bundle" => {
-            match dispatch_iroha_contracts_deploy_bundle(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.contracts.deploy_bundles.get" => {
-            match dispatch_iroha_contracts_deploy_bundles_get(&app, inbound_headers, &arguments)
-                .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.contracts.call" => {
-            match dispatch_iroha_contracts_call(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.contracts.call_and_wait" => {
-            match dispatch_iroha_contracts_call_and_wait(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.contracts.state.get" => {
-            match dispatch_iroha_contracts_state_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.accounts.list" => {
-            match dispatch_iroha_accounts_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.accounts.get" => {
-            match dispatch_iroha_accounts_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.accounts.qr" => {
-            match dispatch_iroha_accounts_qr(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.accounts.query" => {
-            match dispatch_iroha_accounts_query(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.accounts.onboard" => {
-            match dispatch_iroha_accounts_onboard(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.accounts.faucet" => {
-            match dispatch_iroha_accounts_faucet(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.accounts.transactions" => {
-            match dispatch_iroha_account_transactions(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.accounts.transactions.query" => {
-            match dispatch_iroha_account_transactions_query(&app, inbound_headers, &arguments).await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.accounts.assets" => {
-            match dispatch_iroha_account_assets(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.accounts.assets.query" => {
-            match dispatch_iroha_account_assets_query(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.accounts.permissions" => {
-            match dispatch_iroha_account_permissions(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.accounts.portfolio" => {
-            match dispatch_iroha_account_portfolio(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.domains.list" => {
-            match dispatch_iroha_domains_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.domains.get" => {
-            match dispatch_iroha_domains_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.domains.query" => {
-            match dispatch_iroha_domains_query(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.musubi.search" => {
-            match dispatch_iroha_musubi_search(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.musubi.release.get" => {
-            match dispatch_iroha_musubi_release_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.musubi.package.releases" => {
-            match dispatch_iroha_musubi_package_releases(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.musubi.package.versions" => {
-            match dispatch_iroha_musubi_package_versions(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.musubi.alias.resolve" => {
-            match dispatch_iroha_musubi_alias_resolve(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.musubi.instructions.publish_release" => {
-            match dispatch_iroha_musubi_instructions_publish_release(
-                &app,
-                inbound_headers,
-                &arguments,
-            )
-            .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.musubi.instructions.yank_release" => {
-            match dispatch_iroha_musubi_instructions_yank_release(&app, inbound_headers, &arguments)
-                .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.musubi.instructions.set_alias" => {
-            match dispatch_iroha_musubi_instructions_set_alias(&app, inbound_headers, &arguments)
-                .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.musubi.instructions.assert_release_exists" => {
-            match dispatch_iroha_musubi_instructions_assert_release_exists(
-                &app,
-                inbound_headers,
-                &arguments,
-            )
-            .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.subscriptions.plans.list" => {
-            match dispatch_iroha_subscriptions_plans_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.subscriptions.plans.create" => {
-            match dispatch_iroha_subscriptions_plans_create(&app, inbound_headers, &arguments).await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.subscriptions.list" => {
-            match dispatch_iroha_subscriptions_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.subscriptions.create" => {
-            match dispatch_iroha_subscriptions_create(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.subscriptions.get" => {
-            match dispatch_iroha_subscriptions_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.subscriptions.pause" => {
-            match dispatch_iroha_subscriptions_pause(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.subscriptions.resume" => {
-            match dispatch_iroha_subscriptions_resume(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.subscriptions.cancel" => {
-            match dispatch_iroha_subscriptions_cancel(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.subscriptions.keep" => {
-            match dispatch_iroha_subscriptions_keep(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.subscriptions.usage" => {
-            match dispatch_iroha_subscriptions_usage(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.subscriptions.charge_now" => {
-            match dispatch_iroha_subscriptions_charge_now(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.assets.definitions" => {
-            match dispatch_iroha_asset_definitions(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.assets.definitions.get" => {
-            match dispatch_iroha_asset_definitions_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.assets.definitions.query" => {
-            match dispatch_iroha_asset_definitions_query(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.assets.holders" => {
-            match dispatch_iroha_asset_holders(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.assets.holders.query" => {
-            match dispatch_iroha_asset_holders_query(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.assets.list" => {
-            match dispatch_iroha_assets_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.assets.get" => {
-            match dispatch_iroha_assets_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.nfts.chain.list" => {
-            match dispatch_iroha_nfts_chain_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.nfts.list" => {
-            match dispatch_iroha_nfts_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.nfts.get" => {
-            match dispatch_iroha_nfts_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.nfts.query" => {
-            match dispatch_iroha_nfts_query(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.rwas.chain.list" => {
-            match dispatch_iroha_rwas_chain_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.rwas.list" => {
-            match dispatch_iroha_rwas_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.rwas.get" => {
-            match dispatch_iroha_rwas_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.rwas.query" => {
-            match dispatch_iroha_rwas_query(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.iso20022.pacs008.submit" => {
-            match dispatch_iroha_iso20022_pacs008_submit(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.iso20022.pacs009.submit" => {
-            match dispatch_iroha_iso20022_pacs009_submit(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.iso20022.status.get" => {
-            match dispatch_iroha_iso20022_status_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.queries.submit" => {
-            match dispatch_iroha_queries_submit(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.transactions.list" => {
-            match dispatch_iroha_transactions_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.transactions.get" => {
-            match dispatch_iroha_transactions_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.instructions.list" => {
-            match dispatch_iroha_instructions_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.instructions.get" => {
-            match dispatch_iroha_instructions_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.blocks.list" => {
-            match dispatch_iroha_blocks_list(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.blocks.get" => {
-            match dispatch_iroha_blocks_get(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.transactions.submit" => {
-            match dispatch_iroha_transactions_submit(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.transactions.submit_and_wait" => {
-            match dispatch_iroha_transactions_submit_and_wait(&app, inbound_headers, &arguments)
-                .await
-            {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.transactions.wait" => {
-            match dispatch_iroha_transactions_wait(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        "iroha.transactions.status" => {
-            match dispatch_iroha_transactions_status(&app, inbound_headers, &arguments).await {
-                Ok(result) => mcp_tool_success(result),
-                Err(err) => mcp_tool_error(err),
-            }
-        }
-        _ => match dispatch_openapi_tool(&app, inbound_headers, tool_spec, &arguments).await {
-            Ok(result) => mcp_tool_success(result),
-            Err(err) => mcp_tool_error(err),
-        },
+    if !tool_is_runtime_available(&app, tool_spec) {
+        return jsonrpc_error_response(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            "tool is unavailable in this node's runtime configuration",
+            Some(norito::json!({ "name": (name), "error_code": (MCP_TOOL_UNAVAILABLE) })),
+        );
+    }
+    if let Err(message) = validate_tool_arguments(tool_spec, arguments) {
+        return jsonrpc_error_response(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            message.as_str(),
+            Some(norito::json!({
+                "name": name,
+                "error_code": "tool_schema_validation_failed"
+            })),
+        );
+    }
+    let arguments = arguments
+        .as_object()
+        .expect("validated tool arguments are an object");
+    let _long_poll_permit = if is_long_poll_tool(name) {
+        match app.mcp_long_poll_inflight.clone().try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                return jsonrpc_error_response(
+                    id,
+                    MCP_DISPATCH_CAPACITY_EXHAUSTED,
+                    "mcp long-poll dispatch capacity is exhausted",
+                    Some(norito::json!({
+                        "error_code": "long_poll_capacity_exhausted",
+                        "retryable": true
+                    })),
+                );
+            }
+        }
+    } else {
+        None
     };
-
+    let _dispatch_permit = match app.mcp_dispatch_inflight.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return jsonrpc_error_response(
+                id,
+                MCP_DISPATCH_CAPACITY_EXHAUSTED,
+                "mcp tool dispatch capacity is exhausted",
+                Some(norito::json!({
+                    "error_code": "dispatch_capacity_exhausted",
+                    "max_inflight_dispatches": (app.mcp.max_inflight_dispatches.get()),
+                    "retryable": true
+                })),
+            );
+        }
+    };
+    if let ToolBacking::InProcess(in_process) = tool_spec.backing() {
+        let tool_result = match in_process {
+            InProcessTool::TransactionsPrepare => {
+                dispatch_iroha_transactions_prepare(&app, arguments)
+            }
+            InProcessTool::TransactionsInspect => {
+                dispatch_iroha_transactions_inspect(&app, arguments)
+            }
+        }
+        .map_or_else(|value| mcp_tool_error(&value), mcp_tool_success);
+        return jsonrpc_result_response(id, tool_result);
+    }
+    let purpose_built_dispatch = match validate_purpose_built_dispatch_backing(tool_spec) {
+        Ok(purpose_built_dispatch) => purpose_built_dispatch,
+        Err(error) => {
+            return jsonrpc_result_response(id, mcp_tool_error(&(error)));
+        }
+    };
+    if !purpose_built_dispatch {
+        let tool_result = dispatch_openapi_tool(&app, inbound_headers, tool_spec, arguments)
+            .await
+            .map_or_else(|value| mcp_tool_error(&value), mcp_tool_success);
+        return jsonrpc_result_response(id, tool_result);
+    }
+    let result = select_purpose_built_tool_dispatch(&app, inbound_headers, name, arguments).await;
+    let tool_result = result.map_or_else(|value| mcp_tool_error(&value), mcp_tool_success);
     jsonrpc_result_response(id, tool_result)
 }
-
+/// Select one heap-owned handler before polling its forwarded HTTP route.
+/// Selection scratch space is released before the nested router and Core reader run.
+fn select_purpose_built_tool_dispatch<'a>(
+    app: &'a SharedAppState,
+    inbound_headers: &'a HeaderMap,
+    name: &'a str,
+    arguments: &'a Map,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+    match name {
+        "iroha.connect.ws.ticket" => {
+            Box::pin(async move { build_connect_ws_ticket(arguments, inbound_headers) })
+        }
+        "iroha.connect.session.create" => Box::pin(dispatch_connect_session_create(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.connect.session.delete" => Box::pin(dispatch_connect_session_delete(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.connect.session.status" => Box::pin(dispatch_connect_session_status(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.vpn.profile" => {
+            Box::pin(dispatch_iroha_vpn_profile(app, inbound_headers, arguments))
+        }
+        "iroha.vpn.quotes.create" => Box::pin(dispatch_iroha_vpn_quotes_create(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.vpn.sessions.create" => Box::pin(dispatch_iroha_vpn_sessions_create(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.vpn.sessions.get" => Box::pin(dispatch_iroha_vpn_sessions_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.vpn.receipts.list" => Box::pin(dispatch_iroha_vpn_receipts_list(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.vpn.receipts.submit" => Box::pin(dispatch_iroha_vpn_receipts_submit(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.health" => Box::pin(dispatch_iroha_health(app, inbound_headers, arguments)),
+        "iroha.parameters.get" => Box::pin(dispatch_iroha_parameters_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.node.capabilities" => Box::pin(dispatch_iroha_node_capabilities(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.node.query_projection_shard_catalog" => Box::pin(
+            dispatch_iroha_node_query_projection_shard_catalog(app, inbound_headers, arguments),
+        ),
+        "iroha.node.query_projection_checkpoint" => Box::pin(
+            dispatch_iroha_node_query_projection_checkpoint(app, inbound_headers, arguments),
+        ),
+        "iroha.da.ingest" => Box::pin(dispatch_iroha_da_ingest(app, inbound_headers, arguments)),
+        "iroha.da.proof_policies" => Box::pin(dispatch_iroha_da_proof_policies(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.da.manifests.get" => Box::pin(dispatch_iroha_da_manifests_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.da.commitments.list" => Box::pin(dispatch_iroha_da_commitments_list(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.da.commitments.prove" => Box::pin(dispatch_iroha_da_commitments_prove(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.da.commitments.verify" => Box::pin(dispatch_iroha_da_commitments_verify(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.da.pin_intents.list" => Box::pin(dispatch_iroha_da_pin_intents_list(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.da.pin_intents.prove" => Box::pin(dispatch_iroha_da_pin_intents_prove(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.da.pin_intents.verify" => Box::pin(dispatch_iroha_da_pin_intents_verify(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.runtime.abi.active" => Box::pin(dispatch_iroha_runtime_abi_active(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.runtime.abi.hash" => Box::pin(dispatch_iroha_runtime_abi_hash(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.runtime.metrics" => Box::pin(dispatch_iroha_runtime_metrics(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.runtime.upgrades.list" => Box::pin(dispatch_iroha_runtime_upgrades_list(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.runtime.upgrades.propose" => Box::pin(dispatch_iroha_runtime_upgrades_propose(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.runtime.upgrades.cancel" => Box::pin(dispatch_iroha_runtime_upgrades_cancel(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.bridge.finality.proof" => Box::pin(dispatch_iroha_bridge_finality_proof(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.bridge.finality.bundle" => Box::pin(dispatch_iroha_bridge_finality_bundle(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.proofs.query" => {
+            Box::pin(dispatch_iroha_proofs_query(app, inbound_headers, arguments))
+        }
+        "iroha.gov.contract.get" => Box::pin(dispatch_iroha_gov_contract_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.gov.proposals.deploy_contract" => Box::pin(
+            dispatch_iroha_gov_proposals_deploy_contract(app, inbound_headers, arguments),
+        ),
+        "iroha.gov.parliament.attempts.draft" => Box::pin(
+            dispatch_iroha_gov_parliament_attempt_draft(app, inbound_headers, arguments),
+        ),
+        "iroha.gov.parliament.attempts.get" => Box::pin(dispatch_iroha_gov_parliament_attempt_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.gov.parliament.transitions.draft" => Box::pin(
+            dispatch_iroha_gov_parliament_transition_draft(app, inbound_headers, arguments),
+        ),
+        "iroha.gov.proposals.get" => Box::pin(dispatch_iroha_gov_proposals_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.gov.locks.get" => Box::pin(dispatch_iroha_gov_locks_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.gov.referenda.get" => Box::pin(dispatch_iroha_gov_referenda_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.gov.tally.get" => Box::pin(dispatch_iroha_gov_tally_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.gov.ballots.zk_v1" => Box::pin(dispatch_iroha_gov_ballots_zk_v1(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.gov.ballots.zk_v1.ballot_proof" => Box::pin(
+            dispatch_iroha_gov_ballots_zk_v1_ballot_proof(app, inbound_headers, arguments),
+        ),
+        "iroha.gov.ballots.plain" => Box::pin(dispatch_iroha_gov_ballots_plain(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.gov.protected_namespaces.list" => Box::pin(
+            dispatch_iroha_gov_protected_namespaces_list(app, inbound_headers, arguments),
+        ),
+        "iroha.gov.protected_namespaces.update" => Box::pin(
+            dispatch_iroha_gov_protected_namespaces_update(app, inbound_headers, arguments),
+        ),
+        "iroha.gov.unlocks.stats" => Box::pin(dispatch_iroha_gov_unlocks_stats(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.gov.citizens.count" => Box::pin(dispatch_iroha_gov_citizens_count(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.aliases.resolve" => Box::pin(dispatch_iroha_aliases_resolve(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.aliases.resolve_index" => Box::pin(dispatch_iroha_aliases_resolve_index(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.aliases.by_account" => Box::pin(dispatch_iroha_aliases_by_account(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.contracts.code.get" => Box::pin(dispatch_iroha_contracts_code_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.contracts.code.bytes.get" => Box::pin(dispatch_iroha_contracts_code_bytes_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.contracts.call" => Box::pin(dispatch_iroha_contracts_call(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.contracts.view" => Box::pin(dispatch_contract_view(app, inbound_headers, arguments)),
+        "iroha.contracts.call_and_wait" => Box::pin(dispatch_iroha_contracts_call_and_wait(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.contracts.state.get" => Box::pin(dispatch_iroha_contracts_state_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.list" => Box::pin(dispatch_iroha_accounts_list(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.get" => {
+            Box::pin(dispatch_iroha_accounts_get(app, inbound_headers, arguments))
+        }
+        "iroha.accounts.qr" => {
+            Box::pin(dispatch_iroha_accounts_qr(app, inbound_headers, arguments))
+        }
+        "iroha.accounts.query" => Box::pin(dispatch_iroha_accounts_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.onboard.submit" => Box::pin(dispatch_iroha_accounts_onboard_submit(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.onboard.plan" => Box::pin(dispatch_iroha_accounts_onboard_plan(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.onboard.prepare" => Box::pin(dispatch_iroha_accounts_onboard_prepare(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.faucet.policy" => Box::pin(dispatch_iroha_accounts_faucet_policy(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.faucet.prepare" => Box::pin(dispatch_iroha_accounts_faucet_prepare(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.faucet.submit" => Box::pin(dispatch_iroha_accounts_faucet_submit(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.transactions" => Box::pin(dispatch_iroha_account_transactions(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.history" => Box::pin(dispatch_iroha_account_history(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.transactions.query" => Box::pin(dispatch_iroha_account_transactions_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.history.query" => Box::pin(dispatch_iroha_account_history_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.contracts.activity.query" => Box::pin(dispatch_iroha_contracts_activity_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.contracts.events.query" => Box::pin(dispatch_iroha_contracts_events_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.explorer.accounts.query" => Box::pin(dispatch_iroha_explorer_accounts_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.explorer.domains.query" => Box::pin(dispatch_iroha_explorer_domains_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.explorer.asset_definitions.query" => Box::pin(
+            dispatch_iroha_explorer_asset_definitions_query(app, inbound_headers, arguments),
+        ),
+        "iroha.explorer.assets.query" => Box::pin(dispatch_iroha_explorer_assets_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.explorer.nfts.query" => Box::pin(dispatch_iroha_explorer_nfts_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.explorer.rwas.query" => Box::pin(dispatch_iroha_explorer_rwas_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.explorer.blocks.query" => Box::pin(dispatch_iroha_explorer_blocks_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.explorer.transactions.query" => Box::pin(
+            dispatch_iroha_explorer_transactions_query(app, inbound_headers, arguments),
+        ),
+        "iroha.explorer.transactions.latest.query" => Box::pin(
+            dispatch_iroha_explorer_transactions_latest_query(app, inbound_headers, arguments),
+        ),
+        "iroha.explorer.instructions.query" => Box::pin(
+            dispatch_iroha_explorer_instructions_query(app, inbound_headers, arguments),
+        ),
+        "iroha.explorer.instructions.latest.query" => Box::pin(
+            dispatch_iroha_explorer_instructions_latest_query(app, inbound_headers, arguments),
+        ),
+        "iroha.transactions.query" => Box::pin(dispatch_iroha_transactions_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.assets" => Box::pin(dispatch_iroha_account_assets(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.assets.query" => Box::pin(dispatch_iroha_account_assets_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.permissions.query" => Box::pin(dispatch_iroha_account_permissions_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.subscriptions.plans.query" => Box::pin(dispatch_iroha_subscriptions_plans_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.subscriptions.query" => Box::pin(dispatch_iroha_subscriptions_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.space_directory.manifests" => Box::pin(dispatch_iroha_uaid_manifests(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.space_directory.manifests.query" => Box::pin(dispatch_iroha_uaid_manifests_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.permissions" => Box::pin(dispatch_iroha_account_permissions(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.accounts.portfolio" => Box::pin(dispatch_iroha_account_portfolio(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.domains.list" => {
+            Box::pin(dispatch_iroha_domains_list(app, inbound_headers, arguments))
+        }
+        "iroha.domains.get" => {
+            Box::pin(dispatch_iroha_domains_get(app, inbound_headers, arguments))
+        }
+        "iroha.domains.query" => Box::pin(dispatch_iroha_domains_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        name if musubi_v1_tool_definition(name).is_some() => Box::pin(dispatch_iroha_musubi_v1(
+            app,
+            inbound_headers,
+            name,
+            arguments,
+        )),
+        "iroha.subscriptions.plans.list" => Box::pin(dispatch_iroha_subscriptions_plans_list(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.subscriptions.plans.create" => Box::pin(dispatch_iroha_subscriptions_plans_create(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.subscriptions.list" => Box::pin(dispatch_iroha_subscriptions_list(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.subscriptions.create" => Box::pin(dispatch_iroha_subscriptions_create(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.subscriptions.get" => Box::pin(dispatch_iroha_subscriptions_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.subscriptions.pause" => Box::pin(dispatch_iroha_subscriptions_pause(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.subscriptions.resume" => Box::pin(dispatch_iroha_subscriptions_resume(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.subscriptions.cancel" => Box::pin(dispatch_iroha_subscriptions_cancel(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.subscriptions.keep" => Box::pin(dispatch_iroha_subscriptions_keep(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.subscriptions.usage" => Box::pin(dispatch_iroha_subscriptions_usage(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.subscriptions.charge_now" => Box::pin(dispatch_iroha_subscriptions_charge_now(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.assets.definitions" => Box::pin(dispatch_iroha_asset_definitions(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.assets.definitions.get" => Box::pin(dispatch_iroha_asset_definitions_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.assets.definitions.query" => Box::pin(dispatch_iroha_asset_definitions_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.assets.holders" => Box::pin(dispatch_iroha_asset_holders(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.assets.holders.query" => Box::pin(dispatch_iroha_asset_holders_query(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.assets.list" => {
+            Box::pin(dispatch_iroha_assets_list(app, inbound_headers, arguments))
+        }
+        "iroha.assets.get" => Box::pin(dispatch_iroha_assets_get(app, inbound_headers, arguments)),
+        "iroha.nfts.chain.list" => Box::pin(dispatch_iroha_nfts_chain_list(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.nfts.list" => Box::pin(dispatch_iroha_nfts_list(app, inbound_headers, arguments)),
+        "iroha.nfts.get" => Box::pin(dispatch_iroha_nfts_get(app, inbound_headers, arguments)),
+        "iroha.nfts.query" => Box::pin(dispatch_iroha_nfts_query(app, inbound_headers, arguments)),
+        "iroha.rwas.chain.list" => Box::pin(dispatch_iroha_rwas_chain_list(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.rwas.list" => Box::pin(dispatch_iroha_rwas_list(app, inbound_headers, arguments)),
+        "iroha.rwas.get" => Box::pin(dispatch_iroha_rwas_get(app, inbound_headers, arguments)),
+        "iroha.rwas.query" => Box::pin(dispatch_iroha_rwas_query(app, inbound_headers, arguments)),
+        "iroha.iso20022.pacs008.submit" => Box::pin(dispatch_iroha_iso20022_pacs008_submit(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.iso20022.pacs009.submit" => Box::pin(dispatch_iroha_iso20022_pacs009_submit(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.iso20022.pacs002.submit" => Box::pin(dispatch_iroha_iso20022_lifecycle_submit(
+            app,
+            inbound_headers,
+            arguments,
+            "/v1/iso20022/pacs002",
+        )),
+        "iroha.iso20022.pacs004.submit" => Box::pin(dispatch_iroha_iso20022_lifecycle_submit(
+            app,
+            inbound_headers,
+            arguments,
+            "/v1/iso20022/pacs004",
+        )),
+        "iroha.iso20022.camt056.submit" => Box::pin(dispatch_iroha_iso20022_lifecycle_submit(
+            app,
+            inbound_headers,
+            arguments,
+            "/v1/iso20022/camt056",
+        )),
+        "iroha.iso20022.sese023.submit" => Box::pin(dispatch_iroha_iso20022_lifecycle_submit(
+            app,
+            inbound_headers,
+            arguments,
+            "/v1/iso20022/sese023",
+        )),
+        "iroha.iso20022.sese024.submit" => Box::pin(dispatch_iroha_iso20022_lifecycle_submit(
+            app,
+            inbound_headers,
+            arguments,
+            "/v1/iso20022/sese024",
+        )),
+        "iroha.iso20022.sese025.submit" => Box::pin(dispatch_iroha_iso20022_lifecycle_submit(
+            app,
+            inbound_headers,
+            arguments,
+            "/v1/iso20022/sese025",
+        )),
+        "iroha.iso20022.colr012.submit" => Box::pin(dispatch_iroha_iso20022_lifecycle_submit(
+            app,
+            inbound_headers,
+            arguments,
+            "/v1/iso20022/colr012",
+        )),
+        "iroha.iso20022.status.get" => Box::pin(dispatch_iroha_iso20022_status_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.queries.submit" => Box::pin(dispatch_iroha_queries_submit(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.transactions.list" => Box::pin(dispatch_iroha_transactions_list(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.transactions.get" => Box::pin(dispatch_iroha_transactions_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.instructions.list" => Box::pin(dispatch_iroha_instructions_list(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.instructions.get" => Box::pin(dispatch_iroha_instructions_get(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.blocks.list" => {
+            Box::pin(dispatch_iroha_blocks_list(app, inbound_headers, arguments))
+        }
+        "iroha.blocks.get" => Box::pin(dispatch_iroha_blocks_get(app, inbound_headers, arguments)),
+        "iroha.transactions.submit" => Box::pin(dispatch_iroha_transactions_submit(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.transactions.submit_and_wait" => Box::pin(
+            dispatch_iroha_transactions_submit_and_wait(app, inbound_headers, arguments),
+        ),
+        "iroha.transactions.wait" => Box::pin(dispatch_iroha_transactions_wait(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        "iroha.transactions.status" => Box::pin(dispatch_iroha_transactions_status(
+            app,
+            inbound_headers,
+            arguments,
+        )),
+        _ => Box::pin(async move {
+            Err(format!(
+                "purpose-built dispatch contract `{name}` has no implementation"
+            ))
+        }),
+    }
+}
+fn validate_tool_arguments(tool: &ToolSpec, arguments: &Value) -> Result<(), String> {
+    validate_json_schema_value(tool.validation_schema(), arguments, "arguments")
+}
+fn validate_json_schema_value(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+    let Some(schema) = schema.as_object() else {
+        return Ok(());
+    };
+    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+        for branch in branches {
+            validate_json_schema_value(branch, value, path)?;
+        }
+    }
+    if let Some(branches) = schema.get("anyOf").and_then(Value::as_array)
+        && !branches
+            .iter()
+            .any(|branch| validate_json_schema_value(branch, value, path).is_ok())
+    {
+        return Err(format!("{path} does not match any advertised schema"));
+    }
+    if let Some(branches) = schema.get("oneOf").and_then(Value::as_array)
+        && branches
+            .iter()
+            .filter(|branch| validate_json_schema_value(branch, value, path).is_ok())
+            .take(2)
+            .count()
+            != 1
+    {
+        return Err(format!("{path} must match exactly one advertised schema"));
+    }
+    if schema
+        .get("not")
+        .is_some_and(|branch| validate_json_schema_value(branch, value, path).is_ok())
+    {
+        return Err(format!("{path} matches a forbidden advertised schema"));
+    }
+    if let Some(condition) = schema.get("if") {
+        let condition_matches = validate_json_schema_value(condition, value, path).is_ok();
+        let branch = if condition_matches {
+            schema.get("then")
+        } else {
+            schema.get("else")
+        };
+        if let Some(branch) = branch {
+            validate_json_schema_value(branch, value, path)?;
+        }
+    }
+    if let Some(allowed) = schema.get("enum").and_then(Value::as_array)
+        && !allowed.iter().any(|candidate| candidate == value)
+    {
+        return Err(format!("{path} is not one of the advertised values"));
+    }
+    if let Some(constant) = schema.get("const")
+        && constant != value
+    {
+        return Err(format!("{path} does not match the advertised constant"));
+    }
+    if let Some(expected) = schema.get("type") {
+        let matches = match expected {
+            Value::String(expected) => schema_type_matches(expected, value),
+            Value::Array(expected) => expected
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|expected| schema_type_matches(expected, value)),
+            _ => true,
+        };
+        if !matches {
+            return Err(format!("{path} has the wrong advertised JSON type"));
+        }
+    }
+    if let Some(text) = value.as_str() {
+        // A UTF-8 scalar occupies one to four bytes. Count scalars only when
+        // the interval [ceil(bytes / 4), bytes] straddles a requested bound.
+        let bytes = text.len() as u64;
+        let lower = bytes.div_ceil(4);
+        let mut exact = None;
+        let mut scalars = || *exact.get_or_insert_with(|| text.chars().count() as u64);
+        if let Some(minimum) = schema.get("minLength").and_then(Value::as_u64)
+            && minimum > lower
+            && (minimum > bytes || scalars() < minimum)
+        {
+            return Err(format!("{path} is shorter than the advertised minimum"));
+        }
+        if let Some(maximum) = schema.get("maxLength").and_then(Value::as_u64)
+            && maximum < bytes
+            && (maximum < lower || scalars() > maximum)
+        {
+            return Err(format!("{path} is longer than the advertised maximum"));
+        }
+        if let Some(pattern) = schema.get("pattern").and_then(Value::as_str) {
+            match advertised_pattern_matches(pattern, text) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(format!("{path} does not match the advertised pattern"));
+                }
+                Err(message) => return Err(message),
+            }
+        }
+    }
+    if let Some(number) = value.as_f64() {
+        if schema
+            .get("minimum")
+            .and_then(Value::as_f64)
+            .is_some_and(|minimum| number < minimum)
+        {
+            return Err(format!("{path} is below the advertised minimum"));
+        }
+        if schema
+            .get("maximum")
+            .and_then(Value::as_f64)
+            .is_some_and(|maximum| number > maximum)
+        {
+            return Err(format!("{path} is above the advertised maximum"));
+        }
+        if schema
+            .get("exclusiveMinimum")
+            .and_then(Value::as_f64)
+            .is_some_and(|minimum| number <= minimum)
+        {
+            return Err(format!(
+                "{path} is not above the advertised exclusive minimum"
+            ));
+        }
+        if schema
+            .get("exclusiveMaximum")
+            .and_then(Value::as_f64)
+            .is_some_and(|maximum| number >= maximum)
+        {
+            return Err(format!(
+                "{path} is not below the advertised exclusive maximum"
+            ));
+        }
+    }
+    if let Some(items) = value.as_array() {
+        let length = items.len() as u64;
+        if schema
+            .get("minItems")
+            .and_then(Value::as_u64)
+            .is_some_and(|minimum| length < minimum)
+        {
+            return Err(format!("{path} has fewer items than advertised"));
+        }
+        if schema
+            .get("maxItems")
+            .and_then(Value::as_u64)
+            .is_some_and(|maximum| length > maximum)
+        {
+            return Err(format!("{path} has more items than advertised"));
+        }
+        if let Some(item_schema) = schema.get("items") {
+            for (index, item) in items.iter().enumerate() {
+                validate_json_schema_value(item_schema, item, &format!("{path}[{index}]"))?;
+            }
+        }
+        if schema.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
+            let mut seen = BTreeSet::new();
+            for item in items {
+                let encoded = json::to_string(item).map_err(|error| {
+                    format!("{path} could not be canonicalized for uniqueness: {error}")
+                })?;
+                if !seen.insert(encoded) {
+                    return Err(format!("{path} contains duplicate items"));
+                }
+            }
+        }
+    }
+    if let Some(object) = value.as_object() {
+        let length = object.len() as u64;
+        if schema
+            .get("minProperties")
+            .and_then(Value::as_u64)
+            .is_some_and(|minimum| length < minimum)
+        {
+            return Err(format!("{path} has fewer properties than advertised"));
+        }
+        if schema
+            .get("maxProperties")
+            .and_then(Value::as_u64)
+            .is_some_and(|maximum| length > maximum)
+        {
+            return Err(format!("{path} has more properties than advertised"));
+        }
+        if let Some(required) = schema.get("required").and_then(Value::as_array) {
+            for field in required.iter().filter_map(Value::as_str) {
+                if !object.contains_key(field) {
+                    return Err(format!("{path}.{field} is required"));
+                }
+            }
+        }
+        let properties = schema.get("properties").and_then(Value::as_object);
+        for (field, field_value) in object {
+            let field_path = format!("{path}.{field}");
+            if let Some(field_schema) = properties.and_then(|properties| properties.get(field)) {
+                validate_json_schema_value(field_schema, field_value, &field_path)?;
+                continue;
+            }
+            match schema.get("additionalProperties") {
+                Some(Value::Bool(false)) => {
+                    return Err(format!("{field_path} is not an advertised argument"));
+                }
+                Some(additional_schema @ Value::Object(_)) => {
+                    validate_json_schema_value(additional_schema, field_value, &field_path)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+fn advertised_pattern_matches(pattern: &str, value: &str) -> Result<bool, String> {
+    if let Some(matches) = custom_advertised_pattern_matches(pattern, value) {
+        return Ok(matches);
+    }
+    compiled_advertised_pattern(pattern)
+        .map(|pattern| pattern.is_match(value))
+        .map_err(|error| {
+            format!("advertised schema contains unsupported pattern `{pattern}`: {error}")
+        })
+}
+fn compiled_advertised_pattern(pattern: &str) -> Result<regex::Regex, regex::Error> {
+    if let Some(compiled) = ADVERTISED_REGEX_CACHE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(pattern)
+        .cloned()
+    {
+        return Ok(compiled);
+    }
+    let mut cache = ADVERTISED_REGEX_CACHE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(compiled) = cache.get(pattern).cloned() {
+        return Ok(compiled);
+    }
+    let compiled = regex::Regex::new(pattern)?;
+    #[cfg(test)]
+    {
+        let mut counts = ADVERTISED_REGEX_COMPILE_COUNTS
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *counts.entry(pattern.to_owned()).or_default() += 1;
+    }
+    cache.insert(pattern.to_owned(), compiled.clone());
+    Ok(compiled)
+}
+fn custom_advertised_pattern_matches(pattern: &str, value: &str) -> Option<bool> {
+    let lower_hex_is_nonzero = |value: &str, digits: usize| {
+        value.len() == digits
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            && value.bytes().any(|byte| byte != b'0')
+    };
+    match pattern {
+        "^[!-~]+$" => Some(!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_graphic())),
+        "^(0|[1-9][0-9]*)$" => Some(
+            value == "0"
+                || value.as_bytes().split_first().is_some_and(|(first, rest)| {
+                    matches!(first, b'1'..=b'9') && rest.iter().all(u8::is_ascii_digit)
+                }),
+        ),
+        NONZERO_UPPER_HEX_PATTERN => Some(
+            value.len() >= 2
+                && value.len().is_multiple_of(2)
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'A'..=b'F'))
+                && value.bytes().any(|byte| byte != b'0'),
+        ),
+        "^(?!0{64}$)[0-9a-f]{64}$" => Some(lower_hex_is_nonzero(value, 64)),
+        "^(?!0{128}$)[0-9a-f]{128}$" => Some(lower_hex_is_nonzero(value, 128)),
+        "^(?!\\s)(?:[^\\u0000-\\u001F\\u007F-\\u009F])*[^\\s\\u0000-\\u001F\\u007F-\\u009F]$" => {
+            let mut chars = value.chars();
+            let Some(first) = chars.next() else {
+                return Some(false);
+            };
+            let is_forbidden_control =
+                |character: char| matches!(character as u32, 0x0000..=0x001f | 0x007f..=0x009f);
+            let last = value
+                .chars()
+                .next_back()
+                .expect("non-empty value has a last char");
+            Some(
+                !first.is_whitespace()
+                    && !last.is_whitespace()
+                    && value
+                        .chars()
+                        .all(|character| !is_forbidden_control(character)),
+            )
+        }
+        _ => None,
+    }
+}
+fn validate_advertised_schema_patterns(schema: &Value, path: &str) -> Result<(), String> {
+    match schema {
+        Value::Object(object) => {
+            if let Some(pattern) = object.get("pattern").and_then(Value::as_str)
+                && custom_advertised_pattern_matches(pattern, "").is_none()
+            {
+                compiled_advertised_pattern(pattern).map_err(|error| {
+                    format!("{path}.pattern uses unsupported regex `{pattern}`: {error}")
+                })?;
+            }
+            for (key, value) in object {
+                validate_advertised_schema_patterns(value, &format!("{path}.{key}"))?;
+            }
+        }
+        Value::Array(values) => {
+            for (index, value) in values.iter().enumerate() {
+                validate_advertised_schema_patterns(value, &format!("{path}[{index}]"))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+fn reject_unresolved_schema_refs(schema: &Value, path: &str) -> Result<(), String> {
+    match schema {
+        Value::Object(object) => {
+            if let Some(reference) = object.get("$ref") {
+                let reference = reference.as_str().unwrap_or("<non-string $ref>");
+                return Err(format!(
+                    "{path} contains unresolved OpenAPI reference `{reference}`"
+                ));
+            }
+            for (key, value) in object {
+                reject_unresolved_schema_refs(value, &format!("{path}.{key}"))?;
+            }
+        }
+        Value::Array(values) => {
+            for (index, value) in values.iter().enumerate() {
+                reject_unresolved_schema_refs(value, &format!("{path}[{index}]"))?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+fn schema_type_matches(expected: &str, value: &Value) -> bool {
+    match expected {
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "string" => value.is_string(),
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+        "number" => value.is_number(),
+        "boolean" => value.is_bool(),
+        "null" => value.is_null(),
+        _ => true,
+    }
+}
 async fn handle_tools_call_batch(
     id: Option<Value>,
     app: SharedAppState,
@@ -1843,226 +3478,106 @@ async fn handle_tools_call_batch(
             None,
         );
     };
-
-    let mut results = Vec::with_capacity(calls.len());
+    if calls.len() > MAX_JSONRPC_BATCH_DISPATCHES {
+        return jsonrpc_error_response(
+            id,
+            JSONRPC_INVALID_PARAMS,
+            "tools/call_batch exceeds the first-release dispatch limit",
+            Some(norito::json!({
+                "error_code": MCP_BATCH_TOO_LARGE_CODE,
+                "max_batch_dispatches": MAX_JSONRPC_BATCH_DISPATCHES
+            })),
+        );
+    }
+    let mut results = match BoundedJsonArray::new(calls.len(), app.mcp.max_request_bytes) {
+        Ok(results) => results,
+        Err(BoundedJsonError::BodyTooLarge) => {
+            return jsonrpc_response_too_large(id, app.mcp.max_request_bytes);
+        }
+        Err(_) => {
+            return jsonrpc_error_response(
+                id,
+                JSONRPC_INTERNAL_ERROR,
+                "failed to reserve MCP batch result storage",
+                Some(norito::json!({ "error_code": "allocation_failed" })),
+            );
+        }
+    };
     for call in calls {
-        let Some(call_obj) = call.as_object() else {
-            results.push(norito::json!({
+        let result = if let Some(call_obj) = call.as_object() {
+            let Some(name) = call_obj.get("name").and_then(Value::as_str) else {
+                let result = norito::json!({
+                    "error": {
+                        "code": JSONRPC_INVALID_PARAMS,
+                        "message": "batch item `name` must be a string",
+                        "data": { "error_code": "invalid_params" }
+                    }
+                });
+                if results.try_push(result).is_err() {
+                    return jsonrpc_response_too_large(id, app.mcp.max_request_bytes);
+                }
+                continue;
+            };
+            let empty_arguments = Value::Object(Map::new());
+            let arguments = match call_obj.get("arguments") {
+                None => &empty_arguments,
+                Some(arguments @ Value::Object(_)) => arguments,
+                Some(_) => {
+                    let result = norito::json!({
+                        "error": {
+                            "code": JSONRPC_INVALID_PARAMS,
+                            "message": "batch item `arguments` must be an object",
+                            "data": { "error_code": "invalid_params" }
+                        }
+                    });
+                    if results.try_push(result).is_err() {
+                        return jsonrpc_response_too_large(id, app.mcp.max_request_bytes);
+                    }
+                    continue;
+                }
+            };
+            let response =
+                handle_named_tool_call(None, app.clone(), inbound_headers, name, arguments).await;
+            let item = match response {
+                Value::Object(mut fields) => fields
+                    .remove_entry("result")
+                    .or_else(|| fields.remove_entry("error")),
+                _ => None,
+            };
+            if let Some(item) = item {
+                Value::Object(Map::from([item]))
+            } else {
+                norito::json!({
+                    "error": {
+                        "code": JSONRPC_INTERNAL_ERROR,
+                        "message": "batch item returned malformed response",
+                        "data": { "error_code": "internal_error" }
+                    }
+                })
+            }
+        } else {
+            norito::json!({
                 "error": {
                     "code": JSONRPC_INVALID_PARAMS,
                     "message": "batch item must be an object",
                     "data": { "error_code": "invalid_params" }
                 }
-            }));
-            continue;
+            })
         };
-
-        let Some(name) = call_obj.get("name").and_then(Value::as_str) else {
-            results.push(norito::json!({
-                "error": {
-                    "code": JSONRPC_INVALID_PARAMS,
-                    "message": "batch item `name` must be a string",
-                    "data": { "error_code": "invalid_params" }
-                }
-            }));
-            continue;
-        };
-
-        let args = call_obj
-            .get("arguments")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let mut call_params = Map::new();
-        call_params.insert("name".into(), Value::String(name.to_owned()));
-        call_params.insert("arguments".into(), Value::Object(args));
-
-        let response = handle_tools_call(None, app.clone(), inbound_headers, &call_params).await;
-        if let Some(result) = response.get("result") {
-            let result_value = result.clone();
-            results.push(norito::json!({ "result": result_value }));
-        } else if let Some(error) = response.get("error") {
-            let error_value = error.clone();
-            results.push(norito::json!({ "error": error_value }));
-        } else {
-            results.push(norito::json!({
-                "error": {
-                    "code": JSONRPC_INTERNAL_ERROR,
-                    "message": "batch item returned malformed response",
-                    "data": { "error_code": "internal_error" }
-                }
-            }));
+        if results.try_push(result).is_err() {
+            return jsonrpc_response_too_large(id, app.mcp.max_request_bytes);
         }
     }
-
-    jsonrpc_result_response(id, norito::json!({ "results": results }))
+    let batch = Map::from([("results".into(), Value::Array(results.into_values()))]);
+    jsonrpc_result_response(id, Value::Object(batch))
 }
-
-async fn handle_tools_call_async(
-    id: Option<Value>,
-    app: SharedAppState,
-    inbound_headers: &HeaderMap,
-    params: &Map,
-) -> Value {
-    let Some(name) = params.get("name").and_then(Value::as_str) else {
-        return jsonrpc_error_response(
-            id,
-            JSONRPC_INVALID_PARAMS,
-            "tools/call_async params.name must be a string",
-            None,
-        );
-    };
-    let arguments = params
-        .get("arguments")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-
-    let job_id = generate_mcp_job_id();
-    upsert_async_job_state(
-        &app.mcp,
-        job_id.clone(),
-        norito::json!({ "status": "pending" }),
-    );
-
-    let mut call_params = Map::new();
-    call_params.insert("name".into(), Value::String(name.to_owned()));
-    call_params.insert("arguments".into(), Value::Object(arguments));
-    let headers = inbound_headers.clone();
-    let app_cloned = app.clone();
-    let job_id_cloned = job_id.clone();
-    tokio::spawn(async move {
-        let response = handle_tools_call(None, app_cloned.clone(), &headers, &call_params).await;
-        let job_state = if let Some(result) = response.get("result") {
-            let result_value = result.clone();
-            norito::json!({
-                "status": "completed",
-                "result": result_value
-            })
-        } else if let Some(error) = response.get("error") {
-            let error_value = error.clone();
-            norito::json!({
-                "status": "failed",
-                "error": error_value
-            })
-        } else {
-            norito::json!({
-                "status": "failed",
-                "error": {
-                    "code": JSONRPC_INTERNAL_ERROR,
-                    "message": "asynchronous call produced malformed response",
-                    "data": { "error_code": "internal_error" }
-                }
-            })
-        };
-        upsert_async_job_state(&app_cloned.mcp, job_id_cloned, job_state);
-    });
-
-    jsonrpc_result_response(
-        id,
-        norito::json!({
-            "job_id": job_id,
-            "status": "pending"
-        }),
-    )
-}
-
-fn handle_tools_jobs_get(
-    id: Option<Value>,
-    mcp_cfg: &iroha_config::parameters::actual::ToriiMcp,
-    params: &Map,
-) -> Value {
-    let Some(job_id) = params
-        .get("job_id")
-        .or_else(|| params.get("jobId"))
-        .and_then(Value::as_str)
-    else {
-        return jsonrpc_error_response(
-            id,
-            JSONRPC_INVALID_PARAMS,
-            "tools/jobs/get params.job_id must be a string",
-            None,
-        );
-    };
-
-    prune_async_jobs(mcp_cfg, Instant::now());
-
-    let Some(state) = MCP_ASYNC_JOBS.get(job_id) else {
-        return jsonrpc_error_response(
-            id,
-            JSONRPC_INVALID_PARAMS,
-            "job not found",
-            Some(norito::json!({
-                "error_code": MCP_JOB_NOT_FOUND,
-                "job_id": job_id
-            })),
-        );
-    };
-    let state_value = state.state.clone();
-
-    jsonrpc_result_response(
-        id,
-        norito::json!({
-            "job_id": job_id,
-            "state": state_value
-        }),
-    )
-}
-
-fn upsert_async_job_state(
-    mcp_cfg: &iroha_config::parameters::actual::ToriiMcp,
-    job_id: String,
-    state: Value,
-) {
-    let now = Instant::now();
-    MCP_ASYNC_JOBS.insert(
-        job_id,
-        AsyncJobRecord {
-            state,
-            updated_at: now,
-        },
-    );
-    prune_async_jobs(mcp_cfg, now);
-}
-
-fn prune_async_jobs(mcp_cfg: &iroha_config::parameters::actual::ToriiMcp, now: Instant) {
-    let ttl = Duration::from_secs(mcp_cfg.async_job_ttl_secs.max(1));
-    MCP_ASYNC_JOBS.retain(|_, entry| now.saturating_duration_since(entry.updated_at) <= ttl);
-
-    let max_entries = mcp_cfg.async_job_max_entries.max(1);
-    let current_len = MCP_ASYNC_JOBS.len();
-    if current_len <= max_entries {
-        return;
-    }
-
-    let mut by_age = MCP_ASYNC_JOBS
-        .iter()
-        .map(|entry| (entry.key().clone(), entry.value().updated_at))
-        .collect::<Vec<_>>();
-    by_age.sort_by_key(|(_, updated_at)| *updated_at);
-
-    let remove_count = current_len.saturating_sub(max_entries);
-    for (job_id, _) in by_age.into_iter().take(remove_count) {
-        MCP_ASYNC_JOBS.remove(&job_id);
-    }
-}
-
-fn generate_mcp_job_id() -> String {
-    let mut bytes = [0_u8; 20];
-    let mut rng = OsRng;
-    rng.try_fill_bytes(&mut bytes)
-        .expect("OS RNG should be available");
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-}
-
 fn mcp_tool_success(structured: Value) -> Value {
     let status = structured.get("status").and_then(Value::as_u64);
     let is_http_error = status.is_some_and(|code| code >= 400);
     let mut structured = structured;
     if is_http_error && let Some(map) = structured.as_object_mut() {
         let error_code = status
-            .map(http_status_error_code)
-            .unwrap_or("http_error")
+            .map_or("http_error", http_status_error_code)
             .to_owned();
         map.entry("error_code".into())
             .or_insert(Value::String(error_code));
@@ -2072,108 +3587,42 @@ fn mcp_tool_success(structured: Value) -> Value {
         Some(code) => format!("http {code}"),
         None => "ok".to_owned(),
     };
-    norito::json!({
-        "content": [
-            {
-                "type": "text",
-                "text": text
-            }
-        ],
-        "isError": is_http_error,
-        "structuredContent": structured
-    })
+    mcp_tool_result(text, is_http_error, structured)
 }
 
-fn mcp_tool_error(message: String) -> Value {
-    let error_message = message.clone();
-    norito::json!({
-        "content": [
-            {
-                "type": "text",
-                "text": message
-            }
-        ],
-        "isError": true,
-        "structuredContent": {
-            "error_code": MCP_TOOL_EXECUTION_ERROR_CODE,
-            "message": error_message
-        }
-    })
-}
-
-fn jsonrpc_result_response(id: Option<Value>, result: Value) -> Value {
-    let mut obj = Map::new();
-    obj.insert("jsonrpc".into(), Value::String(JSONRPC_VERSION.to_owned()));
-    obj.insert("id".into(), id.unwrap_or(Value::Null));
-    obj.insert("result".into(), result);
-    Value::Object(obj)
-}
-
-fn jsonrpc_error_response(
-    id: Option<Value>,
-    code: i64,
-    message: &str,
-    data: Option<Value>,
-) -> Value {
-    let mut data_object = match data {
-        Some(Value::Object(map)) => map,
-        Some(other) => {
-            let mut map = Map::new();
-            map.insert("details".into(), other);
-            map
-        }
-        None => Map::new(),
+fn mcp_tool_error(message: &str) -> Value {
+    let error_code = match message {
+        TARGET_RESPONSE_TOO_LARGE_MESSAGE => MCP_RESPONSE_TOO_LARGE_CODE,
+        TARGET_RESPONSE_READ_FAILED_MESSAGE => MCP_RESPONSE_READ_FAILED_CODE,
+        TARGET_RESPONSE_TIMEOUT_MESSAGE => MCP_RESPONSE_TIMEOUT_CODE,
+        _ => MCP_TOOL_EXECUTION_ERROR_CODE,
     };
-    data_object
-        .entry("error_code".into())
-        .or_insert(Value::String(jsonrpc_error_code_label(code).to_owned()));
-
-    let mut err = Map::new();
-    err.insert("code".into(), Value::from(code));
-    err.insert("message".into(), Value::String(message.to_owned()));
-    err.insert("data".into(), Value::Object(data_object));
-    let mut obj = Map::new();
-    obj.insert("jsonrpc".into(), Value::String(JSONRPC_VERSION.to_owned()));
-    obj.insert("id".into(), id.unwrap_or(Value::Null));
-    obj.insert("error".into(), Value::Object(err));
-    Value::Object(obj)
+    let envelope = error_envelope_value(
+        error_code,
+        message,
+        Some(Value::Object(Map::from([(
+            "layer".into(),
+            Value::from("mcp"),
+        )]))),
+    );
+    mcp_tool_result(message.to_owned(), true, envelope)
 }
 
-fn jsonrpc_error_code_label(code: i64) -> &'static str {
-    match code {
-        JSONRPC_PARSE_ERROR => "parse_error",
-        JSONRPC_INVALID_REQUEST => "invalid_request",
-        JSONRPC_METHOD_NOT_FOUND => "method_not_found",
-        JSONRPC_INVALID_PARAMS => "invalid_params",
-        JSONRPC_INTERNAL_ERROR => "internal_error",
-        MCP_TOOL_EXECUTION_ERROR => MCP_TOOL_EXECUTION_ERROR_CODE,
-        MCP_RATE_LIMITED => "rate_limited",
-        _ => "unknown_error",
-    }
+fn mcp_tool_result(text: String, is_error: bool, structured: Value) -> Value {
+    let content = Value::Object(Map::from([
+        ("type".into(), Value::from("text")),
+        ("text".into(), Value::String(text)),
+    ]));
+    Value::Object(Map::from([
+        ("content".into(), Value::Array(vec![content])),
+        ("isError".into(), Value::Bool(is_error)),
+        ("structuredContent".into(), structured),
+    ]))
 }
-
-fn http_status_error_code(status: u64) -> &'static str {
-    match status {
-        400 => "bad_request",
-        401 => "unauthorized",
-        403 => "forbidden",
-        404 => "not_found",
-        405 => "method_not_allowed",
-        409 => "conflict",
-        413 => "payload_too_large",
-        415 => "unsupported_media_type",
-        422 => "unprocessable_entity",
-        429 => "rate_limited",
-        500..=599 => "server_error",
-        _ => "http_error",
-    }
-}
-
 fn parse_parameters(spec: &Value, value: Option<&Value>) -> Vec<ParameterInfo> {
     let Some(array) = value.and_then(Value::as_array) else {
         return Vec::new();
     };
-
     array
         .iter()
         .map(|param| deref_openapi_value(spec, param))
@@ -2185,10 +3634,9 @@ fn parse_parameters(spec: &Value, value: Option<&Value>) -> Vec<ParameterInfo> {
                 .get("required")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let schema = param
-                .get("schema")
-                .map(|schema| deref_openapi_value(spec, schema).clone())
-                .unwrap_or_else(string_schema);
+            let schema = param.get("schema").map_or_else(string_schema, |schema| {
+                inline_openapi_schema(spec, schema, 0)
+            });
             Some(ParameterInfo {
                 name: name.to_owned(),
                 location: location.to_owned(),
@@ -2198,7 +3646,6 @@ fn parse_parameters(spec: &Value, value: Option<&Value>) -> Vec<ParameterInfo> {
         })
         .collect()
 }
-
 fn build_input_schema(
     spec: &Value,
     path: &str,
@@ -2209,7 +3656,6 @@ fn build_input_schema(
     let mut path_required = Vec::new();
     let mut query_props = Map::new();
     let mut header_props = Map::new();
-
     for param in parameters {
         match param.location.as_str() {
             "path" => {
@@ -2227,10 +3673,11 @@ fn build_input_schema(
             _ => {}
         }
     }
-
     let mut properties = Map::new();
     let mut required = Vec::new();
-
+    let mut has_request_body = false;
+    let mut request_body_required = false;
+    let mut content_type_schema = string_schema();
     if !path_props.is_empty() {
         let mut path_schema = Map::new();
         path_schema.insert("type".into(), Value::String("object".to_owned()));
@@ -2242,7 +3689,6 @@ fn build_input_schema(
         properties.insert("path".into(), Value::Object(path_schema));
         required.push(Value::String("path".to_owned()));
     }
-
     if !query_props.is_empty() {
         let mut query_schema = Map::new();
         query_schema.insert("type".into(), Value::String("object".to_owned()));
@@ -2250,24 +3696,28 @@ fn build_input_schema(
         query_schema.insert("additionalProperties".into(), Value::Bool(false));
         properties.insert("query".into(), Value::Object(query_schema));
     }
-
-    if !header_props.is_empty() {
-        let mut headers_schema = Map::new();
-        headers_schema.insert("type".into(), Value::String("object".to_owned()));
-        headers_schema.insert("properties".into(), Value::Object(header_props));
-        headers_schema.insert("additionalProperties".into(), Value::Bool(true));
-        properties.insert("headers".into(), Value::Object(headers_schema));
-    } else {
+    if header_props.is_empty() {
         properties.insert(
             "headers".into(),
             norito::json!({
                 "type": "object",
-                "additionalProperties": { "type": "string" }
+                "additionalProperties": false
             }),
         );
+    } else {
+        let mut headers_schema = Map::new();
+        headers_schema.insert("type".into(), Value::String("object".to_owned()));
+        headers_schema.insert("properties".into(), Value::Object(header_props));
+        headers_schema.insert("additionalProperties".into(), Value::Bool(false));
+        properties.insert("headers".into(), Value::Object(headers_schema));
     }
-
     if let Some(request_body) = request_body {
+        let request_body_descriptor = deref_openapi_value(spec, request_body);
+        has_request_body = true;
+        request_body_required = request_body_descriptor
+            .get("required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let body_schema = build_request_body_schema(spec, request_body);
         properties.insert(
             "body".into(),
@@ -2284,19 +3734,31 @@ fn build_input_schema(
                 "description": "Base64-encoded request body payload for binary formats."
             }),
         );
+        let media_types = request_body_media_types(spec, request_body);
+        if let [media_type] = media_types.as_slice() {
+            content_type_schema = norito::json!({
+                "type": "string",
+                "const": (media_type),
+                "default": (media_type),
+                "description": "The sole media type accepted by this route. Omission uses this value."
+            });
+        }
     }
-
-    properties.insert("content_type".into(), string_schema());
+    properties.insert("content_type".into(), content_type_schema);
     properties.insert("accept".into(), string_schema());
     properties.insert(
         "project".into(),
         norito::json!({
             "type": "array",
             "description": "Optional projection keys applied to `structuredContent.body` object items.",
-            "items": { "type": "string" }
+            "maxItems": (MAX_MCP_PROJECTION_KEYS),
+            "uniqueItems": true,
+            "items": {
+                "type": "string",
+                "maxLength": (MAX_MCP_PROJECTION_KEY_CHARS)
+            }
         }),
     );
-
     let mut schema = Map::new();
     schema.insert("type".into(), Value::String("object".to_owned()));
     schema.insert("properties".into(), Value::Object(properties));
@@ -2304,9 +3766,33 @@ fn build_input_schema(
     if !required.is_empty() {
         schema.insert("required".into(), Value::Array(required));
     }
+    if has_request_body {
+        schema.insert(
+            "not".into(),
+            norito::json!({ "required": ["body", "body_base64"] }),
+        );
+        if request_body_required {
+            schema.insert(
+                "anyOf".into(),
+                norito::json!([
+                    { "required": ["body"] },
+                    { "required": ["body_base64"] }
+                ]),
+            );
+        }
+    }
     Value::Object(schema)
 }
-
+fn request_body_media_types(spec: &Value, request_body: &Value) -> Vec<String> {
+    let request_body = deref_openapi_value(spec, request_body);
+    let Some(content) = request_body.get("content").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut media_types: Vec<_> = content.keys().cloned().collect();
+    media_types.sort();
+    media_types.dedup();
+    media_types
+}
 fn build_request_body_schema(spec: &Value, request_body: &Value) -> Option<Value> {
     let request_body = deref_openapi_value(spec, request_body);
     let content = request_body.get("content").and_then(Value::as_object)?;
@@ -2318,7 +3804,7 @@ fn build_request_body_schema(spec: &Value, request_body: &Value) -> Option<Value
         let Some(schema) = media_obj.get("schema") else {
             continue;
         };
-        schemas.push(deref_openapi_value(spec, schema).clone());
+        schemas.push(inline_openapi_schema(spec, schema, 0));
     }
     match schemas.len() {
         0 => None,
@@ -2326,7 +3812,107 @@ fn build_request_body_schema(spec: &Value, request_body: &Value) -> Option<Value
         _ => Some(norito::json!({ "oneOf": schemas })),
     }
 }
-
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GovernanceOpenapiValidation {
+    ProposalPath {
+        field: &'static str,
+    },
+    SelectorPath {
+        field: &'static str,
+        label: &'static str,
+    },
+    SelectorBody {
+        field: &'static str,
+    },
+}
+impl GovernanceOpenapiValidation {
+    const fn requires_body(self) -> bool {
+        matches!(self, Self::SelectorBody { .. })
+    }
+}
+fn governance_openapi_validation(
+    method: &Method,
+    path: &str,
+) -> Option<GovernanceOpenapiValidation> {
+    match (method.as_str(), path) {
+        ("GET", "/v1/gov/proposals/{id}") => {
+            Some(GovernanceOpenapiValidation::ProposalPath { field: "id" })
+        }
+        ("GET", "/v1/gov/locks/{rid}") => Some(GovernanceOpenapiValidation::SelectorPath {
+            field: "rid",
+            label: "referendum id",
+        }),
+        ("GET", "/v1/gov/referenda/{id}") => Some(GovernanceOpenapiValidation::SelectorPath {
+            field: "id",
+            label: "referendum id",
+        }),
+        ("GET", "/v1/gov/tally/{id}") => Some(GovernanceOpenapiValidation::SelectorPath {
+            field: "id",
+            label: "tally id",
+        }),
+        (
+            "POST",
+            "/v1/zk/vote/tally" | "/v1/gov/ballots/zk-v1" | "/v1/gov/ballots/zk-v1/ballot-proof",
+        ) => Some(GovernanceOpenapiValidation::SelectorBody {
+            field: "election_id",
+        }),
+        ("POST", "/v1/gov/ballots/plain") => Some(GovernanceOpenapiValidation::SelectorBody {
+            field: "referendum_id",
+        }),
+        _ => None,
+    }
+}
+fn harden_governance_openapi_input_schema(
+    spec: &Value,
+    request_body: Option<&Value>,
+    method: &Method,
+    path: &str,
+    schema: &mut Value,
+) {
+    let Some(validation) = governance_openapi_validation(method, path) else {
+        return;
+    };
+    if !validation.requires_body() {
+        return;
+    }
+    let schema = schema
+        .as_object_mut()
+        .expect("OpenAPI-derived MCP input schema is an object");
+    schema.insert(
+        MCP_STRICT_BODY_SCHEMA_EXTENSION.to_owned(),
+        Value::Bool(true),
+    );
+    let properties = schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .expect("OpenAPI-derived MCP input properties are an object");
+    let json_body_schema = request_body
+        .map(|request_body| deref_openapi_value(spec, request_body))
+        .and_then(|request_body| request_body.get("content"))
+        .and_then(Value::as_object)
+        .and_then(|content| content.get("application/json"))
+        .and_then(|media| media.get("schema"))
+        .map(|schema| inline_openapi_schema(spec, schema, 0))
+        .expect("governance MCP routes must expose one typed application/json body");
+    properties.insert("body".to_owned(), json_body_schema);
+    properties.remove("body_base64");
+    properties.insert(
+        "content_type".to_owned(),
+        norito::json!({
+            "type": "string",
+            "const": "application/json",
+            "description": "Governance identifier preflight requires the exact JSON body representation."
+        }),
+    );
+    let required = schema
+        .entry("required".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .expect("OpenAPI-derived MCP required fields are an array");
+    if !required.iter().any(|field| field.as_str() == Some("body")) {
+        required.push(Value::String("body".to_owned()));
+    }
+}
 fn deref_openapi_value<'a>(spec: &'a Value, value: &'a Value) -> &'a Value {
     let mut current = value;
     for _ in 0..8 {
@@ -2344,7 +3930,35 @@ fn deref_openapi_value<'a>(spec: &'a Value, value: &'a Value) -> &'a Value {
     }
     current
 }
-
+fn inline_openapi_schema(spec: &Value, value: &Value, depth: usize) -> Value {
+    const MAX_INLINE_SCHEMA_DEPTH: usize = 64;
+    if depth >= MAX_INLINE_SCHEMA_DEPTH {
+        return value.clone();
+    }
+    if let Some(reference) = value
+        .as_object()
+        .and_then(|object| object.get("$ref"))
+        .and_then(Value::as_str)
+        && let Some(resolved) = resolve_openapi_ref(spec, reference)
+    {
+        return inline_openapi_schema(spec, resolved, depth + 1);
+    }
+    match value {
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .map(|(name, value)| (name.clone(), inline_openapi_schema(spec, value, depth + 1)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| inline_openapi_schema(spec, item, depth + 1))
+                .collect(),
+        ),
+        _ => value.clone(),
+    }
+}
 fn resolve_openapi_ref<'a>(spec: &'a Value, reference: &str) -> Option<&'a Value> {
     let path = reference.strip_prefix("#/")?;
     let mut current = spec;
@@ -2354,11 +3968,9 @@ fn resolve_openapi_ref<'a>(spec: &'a Value, reference: &str) -> Option<&'a Value
     }
     Some(current)
 }
-
 fn string_schema() -> Value {
     norito::json!({ "type": "string" })
 }
-
 fn method_from_key(key: &str) -> Option<Method> {
     match key {
         "get" => Some(Method::GET),
@@ -2371,18 +3983,741 @@ fn method_from_key(key: &str) -> Option<Method> {
         _ => None,
     }
 }
+fn catalog_method(method: &Method) -> Option<CatalogHttpMethod> {
+    match *method {
+        Method::GET => Some(CatalogHttpMethod::Get),
+        Method::POST => Some(CatalogHttpMethod::Post),
+        Method::PUT => Some(CatalogHttpMethod::Put),
+        Method::PATCH => Some(CatalogHttpMethod::Patch),
+        Method::DELETE => Some(CatalogHttpMethod::Delete),
+        _ => None,
+    }
+}
+include!("mcp/catalog_projection.rs");
+fn catalog_route_requires_operator(route: &RouteDescriptor) -> bool {
+    route.surface() == ApiSurface::Operator
+        || route.admission() == AdmissionPolicy::Operator
+        || matches!(
+            route.authentication(),
+            AuthenticationPolicy::OperatorSignature
+                | AuthenticationPolicy::OperatorCredentialExchange
+        )
+}
+fn is_audited_protocol_handshake_tool(tool: &ToolSpec) -> bool {
+    let Some((_, method, path_template)) = tool.route_backing() else {
+        return false;
+    };
+    matches!(
+        (tool.name.as_str(), method.as_str(), path_template),
+        ("iroha.connect.ws.ticket", "GET", "/v1/connect/ws")
+            | (
+                "iroha.connect.session.create",
+                "POST",
+                "/v1/connect/session"
+            )
+            | (
+                "iroha.connect.session.delete",
+                "DELETE",
+                "/v1/connect/session/{sid}"
+            )
+            | ("iroha.connect.session.status", "GET", "/v1/connect/status")
+            | (
+                "iroha.accounts.faucet.prepare",
+                "POST",
+                "/v1/accounts/faucet/prepare"
+            )
+            | (
+                "iroha.accounts.faucet.submit",
+                "POST",
+                "/v1/accounts/faucet"
+            )
+    )
+}
+fn apply_catalog_auth_schemas_to_tools(tools: &mut [ToolSpec], groups: &[CatalogProjectionGroup]) {
+    for tool in tools {
+        let Some((_, method, path_template)) = tool.route_backing() else {
+            continue;
+        };
+        let Some(descriptor) = catalog_descriptor_for_method_path(groups, method, path_template)
+        else {
+            continue;
+        };
+        let Some(schema) = tool.input_schema.source_mut().as_object_mut() else {
+            continue;
+        };
+        let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        match descriptor.authentication() {
+            AuthenticationPolicy::CanonicalAccountSignature => {
+                // Purpose-built VPN tools carry a typed `canonical_auth`
+                // envelope and normalize it into headers only after bounded
+                // wire preflight.
+                if properties.contains_key("canonical_auth")
+                    || tool.name.starts_with("iroha.gov.ballots.")
+                {
+                    continue;
+                }
+                properties.insert(
+                    "headers".to_owned(),
+                    canonical_account_auth_headers_schema(
+                        "Canonical proof signed for the exact target method, path, query, and body.",
+                    ),
+                );
+            }
+            AuthenticationPolicy::OptionalCanonicalAccountSignature => {
+                properties.insert(
+                    "headers".to_owned(),
+                    canonical_account_auth_headers_schema(
+                        "Optional canonical proof signed for the exact target method, path, query, and body. Omit the envelope for the anonymous public-dataspace view.",
+                    ),
+                );
+                continue;
+            }
+            AuthenticationPolicy::OperatorSignature => {
+                if properties.contains_key("operator_auth") {
+                    continue;
+                }
+                properties.insert("headers".to_owned(), operator_auth_headers_schema());
+            }
+            _ => continue,
+        }
+        let required = schema
+            .entry("required".to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .expect("tool schema `required` is an array");
+        if !required
+            .iter()
+            .any(|value| value.as_str() == Some("headers"))
+        {
+            required.push(Value::String("headers".to_owned()));
+        }
+    }
+}
 
-fn should_skip_operation(path: &str, operation: &Map, expose_operator_routes: bool) -> bool {
-    if matches!(
-        path,
-        "/events" | "/block/stream" | "/p2p" | "/v1/connect/ws" | "/v1/mcp"
+/// Verify that a name-dispatched purpose-built wrapper advertises the exact
+/// method and path template which its implementation executes.
+///
+/// `Ok(false)` identifies route-backed tools which use the generic adapter.
+/// Keeping that distinction explicit makes constructor drift fail closed both
+/// while building the registry and in tests which inject their own tool set.
+fn validate_purpose_built_dispatch_backing(tool: &ToolSpec) -> Result<bool, String> {
+    let Some((expected_method, expected_path_template)) =
+        purpose_built_dispatch_route_contract(&tool.name)
+    else {
+        return Ok(false);
+    };
+    let Some((_, method, path_template)) = tool.route_backing() else {
+        return Err(format!(
+            "purpose-built tool `{}` must use HTTP route backing",
+            tool.name
+        ));
+    };
+    if method.as_str() != expected_method || path_template != expected_path_template {
+        return Err(format!(
+            "purpose-built tool `{}` backing drifted: expected {} {}, got {} {}",
+            tool.name, expected_method, expected_path_template, method, path_template
+        ));
+    }
+    Ok(true)
+}
+
+fn validate_tool_registry(
+    tools: &[ToolSpec],
+    groups: &[CatalogProjectionGroup],
+) -> Result<(), String> {
+    let mut names = BTreeSet::new();
+    for tool in tools {
+        let advertised_schema = tool.validation_schema();
+        validate_advertised_schema_patterns(
+            advertised_schema,
+            &format!("tool `{}` input schema", tool.name),
+        )?;
+        reject_unresolved_schema_refs(
+            advertised_schema,
+            &format!("tool `{}` input schema", tool.name),
+        )?;
+        if !names.insert(tool.name.as_str()) {
+            return Err(format!("duplicate tool name `{}`", tool.name));
+        }
+        let (effect, method, path_template) = match tool.backing() {
+            ToolBacking::InProcess(in_process) => {
+                if tool.name != in_process.name() {
+                    return Err(format!(
+                        "in-process tool `{}` must use its canonical name `{}`",
+                        tool.name,
+                        in_process.name()
+                    ));
+                }
+                if !tool.name.starts_with("iroha.") {
+                    return Err(format!(
+                        "in-process tool `{}` is outside the explicit iroha.* namespace",
+                        tool.name
+                    ));
+                }
+                continue;
+            }
+            ToolBacking::Route {
+                effect,
+                method,
+                path_template,
+            } => {
+                if matches!(
+                    tool.name.as_str(),
+                    "iroha.transactions.prepare" | "iroha.transactions.inspect"
+                ) {
+                    return Err(format!(
+                        "in-process tool name `{}` cannot use HTTP route backing",
+                        tool.name
+                    ));
+                }
+                (*effect, method, path_template.as_str())
+            }
+        };
+        validate_purpose_built_dispatch_backing(tool)?;
+        let descriptor = catalog_descriptor_for_method_path(groups, method, path_template);
+        if let Some(route) = descriptor {
+            if route.authentication() == AuthenticationPolicy::ProtocolHandshake
+                && !is_audited_protocol_handshake_tool(tool)
+            {
+                return Err(format!(
+                    "protocol-handshake route tool `{}` lacks an exact audited MCP wrapper",
+                    tool.name
+                ));
+            }
+            if matches!(
+                route.authentication(),
+                AuthenticationPolicy::OperatorCredentialExchange
+                    | AuthenticationPolicy::NestedRouteAuthentication
+            ) {
+                return Err(format!(
+                    "credential-exchange or nested transport route `{}` cannot be an MCP tool",
+                    tool.name
+                ));
+            }
+            if route.effect() == RouteEffect::Mutation
+                && matches!(effect, ToolEffect::Read | ToolEffect::BuildInstruction)
+            {
+                return Err(format!(
+                    "mutating route tool `{}` cannot advertise a non-mutating effect",
+                    tool.name
+                ));
+            }
+            if route.effect() == RouteEffect::LongLivedStream
+                && !is_audited_protocol_handshake_tool(tool)
+            {
+                return Err(format!(
+                    "long-lived route `{}` cannot be dispatched as a bounded MCP tool",
+                    tool.name
+                ));
+            }
+        }
+        match descriptor.map(|route| route.authentication()) {
+            Some(AuthenticationPolicy::CanonicalAccountSignature) => {
+                validate_canonical_auth_tool_schema(tool)?;
+            }
+            Some(AuthenticationPolicy::OptionalCanonicalAccountSignature) => {
+                validate_optional_canonical_auth_tool_schema(tool)?;
+            }
+            Some(AuthenticationPolicy::OperatorSignature) => {
+                validate_operator_auth_tool_schema(tool)?;
+            }
+            _ => {}
+        }
+        if !tool.name.starts_with("torii.") {
+            if !tool.name.starts_with("iroha.") {
+                return Err(format!(
+                    "purpose-built tool `{}` is outside the explicit iroha.* namespace",
+                    tool.name
+                ));
+            }
+            continue;
+        }
+        if catalog_mcp_projection_decision(groups, method, path_template) != Some(true) {
+            return Err(format!(
+                "OpenAPI-derived tool `{}` lacks an enabled exact catalog MCP projection for {} {}",
+                tool.name, method, path_template
+            ));
+        }
+        descriptor.expect("an enabled catalog MCP projection has an exact descriptor");
+        let Some(method_key) = canonical_tool_method_key(method) else {
+            return Err(format!(
+                "OpenAPI-derived tool `{}` uses unsupported HTTP method {}",
+                tool.name, method
+            ));
+        };
+        let expected = format!(
+            "torii.{}",
+            generated_operation_id(method_key, path_template)
+        );
+        if tool.name != expected {
+            return Err(format!(
+                "OpenAPI-derived tool `{}` is an alias; canonical exact name is `{expected}`",
+                tool.name
+            ));
+        }
+    }
+    Ok(())
+}
+fn validate_canonical_auth_tool_schema(tool: &ToolSpec) -> Result<(), String> {
+    validate_canonical_auth_tool_schema_with_requirement(tool, true)
+}
+fn validate_optional_canonical_auth_tool_schema(tool: &ToolSpec) -> Result<(), String> {
+    validate_canonical_auth_tool_schema_with_requirement(tool, false)
+}
+fn validate_canonical_auth_tool_schema_with_requirement(
+    tool: &ToolSpec,
+    authentication_required: bool,
+) -> Result<(), String> {
+    let schema = tool.input_schema.as_object().ok_or_else(|| {
+        format!(
+            "canonical-auth tool `{}` must publish an object input schema",
+            tool.name
+        )
+    })?;
+    if schema.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(format!(
+            "canonical-auth tool `{}` must publish an object input schema",
+            tool.name
+        ));
+    }
+    let properties = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            format!(
+                "canonical-auth tool `{}` must publish input properties",
+                tool.name
+            )
+        })?;
+    if let Some(auth) = properties.get("canonical_auth").and_then(Value::as_object) {
+        let auth_properties =
+            auth.get("properties")
+                .and_then(Value::as_object)
+                .filter(|properties| {
+                    auth.get("type").and_then(Value::as_str) == Some("object")
+                        && auth.get("additionalProperties").and_then(Value::as_bool) == Some(false)
+                        && object_has_exact_properties(
+                            properties,
+                            &["account", "signature", "timestamp_ms", "nonce", "witness"],
+                        )
+                });
+        let constrained = auth_properties.is_some_and(|properties| {
+            bounded_string_schema(
+                properties.get("account"),
+                1,
+                crate::app_auth::CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1,
+                None,
+            ) && bounded_string_schema(
+                properties.get("signature"),
+                4,
+                CANONICAL_SIGNATURE_MAX_ENCODED_BYTES,
+                Some(CANONICAL_PADDED_BASE64_PATTERN),
+            ) && properties
+                .get("timestamp_ms")
+                .and_then(Value::as_object)
+                .is_some_and(|property| {
+                    property.get("type").and_then(Value::as_str) == Some("integer")
+                        && property.get("minimum").and_then(Value::as_u64) == Some(0)
+                        && property.get("maximum").and_then(Value::as_u64) == Some(u64::MAX)
+                })
+                && bounded_string_schema(properties.get("nonce"), 1, 256, Some("^[!-~]+$"))
+                && bounded_string_schema(
+                    properties.get("witness"),
+                    4,
+                    CANONICAL_WITNESS_MAX_ENCODED_BYTES,
+                    Some(CANONICAL_PADDED_BASE64_PATTERN),
+                )
+        });
+        if schema_requires(schema, "canonical_auth") == authentication_required
+            && constrained
+            && auth_schema_has_exclusive_branches(
+                auth,
+                "account",
+                "signature",
+                "timestamp_ms",
+                "nonce",
+                "witness",
+            )
+        {
+            return Ok(());
+        }
+        return Err(format!(
+            "canonical-auth tool `{}` must require a closed, bounded typed canonical_auth envelope with exclusive signature and witness branches",
+            tool.name
+        ));
+    }
+    let headers = properties
+        .get("headers")
+        .and_then(Value::as_object)
+        .filter(|headers| {
+            headers.get("type").and_then(Value::as_str) == Some("object")
+                && headers.get("additionalProperties").and_then(Value::as_bool) == Some(false)
+        });
+    let Some(header_properties) = headers
+        .and_then(|headers| headers.get("properties"))
+        .and_then(Value::as_object)
+    else {
+        return Err(format!(
+            "canonical-auth tool `{}` must publish closed target header properties",
+            tool.name
+        ));
+    };
+    if !object_has_exact_properties(
+        header_properties,
+        &[
+            crate::HEADER_ACCOUNT,
+            crate::HEADER_SIGNATURE,
+            crate::HEADER_TIMESTAMP_MS,
+            crate::HEADER_NONCE,
+            crate::HEADER_WITNESS,
+        ],
     ) {
+        return Err(format!(
+            "canonical-auth tool `{}` must publish the exact target header properties",
+            tool.name
+        ));
+    }
+    let constrained = bounded_string_schema(
+        header_properties.get(crate::HEADER_ACCOUNT),
+        1,
+        crate::app_auth::CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1,
+        Some(CANONICAL_ACCOUNT_HEADER_PATTERN),
+    ) && bounded_string_schema(
+        header_properties.get(crate::HEADER_SIGNATURE),
+        4,
+        CANONICAL_SIGNATURE_MAX_ENCODED_BYTES,
+        Some(CANONICAL_PADDED_BASE64_PATTERN),
+    ) && bounded_string_schema(
+        header_properties.get(crate::HEADER_TIMESTAMP_MS),
+        1,
+        20,
+        Some("^(0|[1-9][0-9]*)$"),
+    ) && bounded_string_schema(
+        header_properties.get(crate::HEADER_NONCE),
+        1,
+        256,
+        Some("^[!-~]+$"),
+    ) && bounded_string_schema(
+        header_properties.get(crate::HEADER_WITNESS),
+        4,
+        CANONICAL_WITNESS_MAX_ENCODED_BYTES,
+        Some(CANONICAL_PADDED_BASE64_PATTERN),
+    );
+    if schema_requires(schema, "headers") != authentication_required
+        || !constrained
+        || !auth_schema_has_exclusive_branches(
+            headers.expect("closed headers schema exists"),
+            crate::HEADER_ACCOUNT,
+            crate::HEADER_SIGNATURE,
+            crate::HEADER_TIMESTAMP_MS,
+            crate::HEADER_NONCE,
+            crate::HEADER_WITNESS,
+        )
+    {
+        return Err(format!(
+            "canonical-auth tool `{}` must require strict bounded target authentication headers with exclusive signature and witness branches",
+            tool.name
+        ));
+    }
+    Ok(())
+}
+fn validate_operator_auth_tool_schema(tool: &ToolSpec) -> Result<(), String> {
+    let schema = tool.input_schema.as_object().ok_or_else(|| {
+        format!(
+            "operator-auth tool `{}` must publish an object input schema",
+            tool.name
+        )
+    })?;
+    if schema.get("type").and_then(Value::as_str) != Some("object") {
+        return Err(format!(
+            "operator-auth tool `{}` must publish an object input schema",
+            tool.name
+        ));
+    }
+    let properties = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("operator-auth tool `{}` lacks properties", tool.name))?;
+    if let Some(auth) = properties.get("operator_auth").and_then(Value::as_object) {
+        let auth_properties =
+            auth.get("properties")
+                .and_then(Value::as_object)
+                .filter(|properties| {
+                    auth.get("type").and_then(Value::as_str) == Some("object")
+                        && auth.get("additionalProperties").and_then(Value::as_bool) == Some(false)
+                        && object_has_exact_properties(
+                            properties,
+                            &["public_key", "timestamp_ms", "nonce", "signature"],
+                        )
+                });
+        let valid = auth_properties.is_some_and(|properties| {
+            bounded_string_schema(
+                properties.get("public_key"),
+                1,
+                OPERATOR_PUBLIC_KEY_MAX_LITERAL_BYTES,
+                Some("^[!-~]+$"),
+            ) && properties
+                .get("timestamp_ms")
+                .and_then(Value::as_object)
+                .is_some_and(|property| {
+                    property.get("type").and_then(Value::as_str) == Some("integer")
+                        && property.get("minimum").and_then(Value::as_u64) == Some(0)
+                        && property.get("maximum").and_then(Value::as_u64) == Some(u64::MAX)
+                })
+                && bounded_string_schema(properties.get("nonce"), 1, 256, Some("^[!-~]+$"))
+                && bounded_string_schema(
+                    properties.get("signature"),
+                    4,
+                    CANONICAL_SIGNATURE_MAX_ENCODED_BYTES,
+                    Some(CANONICAL_PADDED_BASE64_PATTERN),
+                )
+        }) && schema_has_exact_required(
+            auth,
+            &["public_key", "timestamp_ms", "nonce", "signature"],
+        );
+        if schema_requires(schema, "operator_auth") && valid {
+            return Ok(());
+        }
+    } else if let Some(headers) = properties.get("headers").and_then(Value::as_object) {
+        let header_properties =
+            headers
+                .get("properties")
+                .and_then(Value::as_object)
+                .filter(|properties| {
+                    headers.get("type").and_then(Value::as_str) == Some("object")
+                        && headers.get("additionalProperties").and_then(Value::as_bool)
+                            == Some(false)
+                        && object_has_exact_properties(
+                            properties,
+                            &[
+                                "X-Iroha-Operator-Public-Key",
+                                "X-Iroha-Operator-Timestamp-Ms",
+                                "X-Iroha-Operator-Nonce",
+                                "X-Iroha-Operator-Signature",
+                            ],
+                        )
+                });
+        let valid = header_properties.is_some_and(|properties| {
+            bounded_string_schema(
+                properties.get("X-Iroha-Operator-Public-Key"),
+                1,
+                OPERATOR_PUBLIC_KEY_MAX_LITERAL_BYTES,
+                Some("^[!-~]+$"),
+            ) && bounded_string_schema(
+                properties.get("X-Iroha-Operator-Timestamp-Ms"),
+                1,
+                20,
+                Some("^(0|[1-9][0-9]*)$"),
+            ) && bounded_string_schema(
+                properties.get("X-Iroha-Operator-Nonce"),
+                1,
+                256,
+                Some("^[!-~]+$"),
+            ) && bounded_string_schema(
+                properties.get("X-Iroha-Operator-Signature"),
+                4,
+                CANONICAL_SIGNATURE_MAX_ENCODED_BYTES,
+                Some(CANONICAL_PADDED_BASE64_PATTERN),
+            ) && schema_has_exact_required(
+                headers,
+                &[
+                    "X-Iroha-Operator-Public-Key",
+                    "X-Iroha-Operator-Timestamp-Ms",
+                    "X-Iroha-Operator-Nonce",
+                    "X-Iroha-Operator-Signature",
+                ],
+            )
+        });
+        if schema_requires(schema, "headers") && valid {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "operator-auth tool `{}` must require a complete closed and bounded operator signature tuple",
+        tool.name
+    ))
+}
+fn bounded_string_schema(
+    value: Option<&Value>,
+    min_length: usize,
+    max_length: usize,
+    pattern: Option<&str>,
+) -> bool {
+    value.and_then(Value::as_object).is_some_and(|property| {
+        property.get("type").and_then(Value::as_str) == Some("string")
+            && property.get("minLength").and_then(Value::as_u64) == u64::try_from(min_length).ok()
+            && property.get("maxLength").and_then(Value::as_u64) == u64::try_from(max_length).ok()
+            && pattern.is_none_or(|pattern| {
+                property.get("pattern").and_then(Value::as_str) == Some(pattern)
+            })
+    })
+}
+fn object_has_exact_properties(properties: &Map, expected: &[&str]) -> bool {
+    properties.len() == expected.len() && expected.iter().all(|name| properties.contains_key(*name))
+}
+fn schema_requires(schema: &Map, field: &str) -> bool {
+    schema
+        .get("required")
+        .and_then(Value::as_array)
+        .is_some_and(|required| required.iter().any(|value| value.as_str() == Some(field)))
+}
+fn schema_has_exact_required(schema: &Map, expected: &[&str]) -> bool {
+    schema
+        .get("required")
+        .and_then(Value::as_array)
+        .is_some_and(|required| {
+            required.len() == expected.len()
+                && expected
+                    .iter()
+                    .all(|name| required.iter().any(|value| value.as_str() == Some(*name)))
+        })
+}
+fn auth_schema_has_exclusive_branches(
+    schema: &Map,
+    account: &str,
+    signature: &str,
+    timestamp: &str,
+    nonce: &str,
+    witness: &str,
+) -> bool {
+    let Some(branches) = schema.get("oneOf").and_then(Value::as_array) else {
+        return false;
+    };
+    if branches.len() != 2 {
+        return false;
+    }
+    let signature_branch = branches.iter().find_map(|branch| {
+        let branch = branch.as_object()?;
+        schema_requires(branch, signature).then_some(branch)
+    });
+    let witness_branch = branches.iter().find_map(|branch| {
+        let branch = branch.as_object()?;
+        schema_requires(branch, witness).then_some(branch)
+    });
+    let signature_valid = signature_branch.is_some_and(|branch| {
+        schema_has_exact_required(branch, &[account, signature, timestamp, nonce])
+            && branch
+                .get("not")
+                .and_then(Value::as_object)
+                .is_some_and(|not| schema_has_exact_required(not, &[witness]))
+    });
+    let witness_valid = witness_branch.is_some_and(|branch| {
+        schema_has_exact_required(branch, &[witness])
+            && branch
+                .get("not")
+                .and_then(Value::as_object)
+                .and_then(|not| not.get("anyOf"))
+                .and_then(Value::as_array)
+                .is_some_and(|forbidden| {
+                    forbidden.len() == 3
+                        && [signature, timestamp, nonce].iter().all(|name| {
+                            forbidden.iter().any(|branch| {
+                                branch.as_object().is_some_and(|branch| {
+                                    branch
+                                        .get("required")
+                                        .and_then(Value::as_array)
+                                        .is_some_and(|required| {
+                                            required.len() == 1 && schema_requires(branch, name)
+                                        })
+                                })
+                            })
+                        })
+                })
+    });
+    signature_valid && witness_valid
+}
+fn catalog_descriptor_for_method_path(
+    groups: &[CatalogProjectionGroup],
+    method: &Method,
+    path: &str,
+) -> Option<&'static RouteDescriptor> {
+    let method = catalog_method(method)?;
+    groups
+        .iter()
+        .flat_map(|group| group.routes)
+        .find(|route| route.method() == method && route.path() == path)
+}
+static DISPATCH_ROUTE_INDEX: LazyLock<dispatch_routes::DispatchRouteIndex> = LazyLock::new(|| {
+    LazyLock::force(&VALIDATED_MCP_ROUTE_CATALOG);
+    dispatch_routes::DispatchRouteIndex::new(CATALOG_PROJECTION_GROUPS)
+});
+fn route_template_matches(template: &str, path: &str) -> bool {
+    let mut template_segments = template.trim_start_matches('/').split('/');
+    let mut path_segments = path.trim_start_matches('/').split('/');
+    loop {
+        match (template_segments.next(), path_segments.next()) {
+            (None, None) => return true,
+            (Some(segment), Some(path_segment))
+                if segment.starts_with("{*") && segment.ends_with('}') =>
+            {
+                return !path_segment.is_empty();
+            }
+            (Some(template_segment), Some(path_segment))
+                if template_segment.starts_with('{') && template_segment.ends_with('}') =>
+            {
+                if path_segment.is_empty() {
+                    return false;
+                }
+            }
+            (Some(template_segment), Some(path_segment)) if template_segment == path_segment => {}
+            _ => return false,
+        }
+    }
+}
+fn canonical_tool_method_key(method: &Method) -> Option<&'static str> {
+    match *method {
+        Method::GET => Some("get"),
+        Method::POST => Some("post"),
+        Method::PUT => Some("put"),
+        Method::PATCH => Some("patch"),
+        Method::DELETE => Some("delete"),
+        _ => None,
+    }
+}
+fn operation_uses_streaming_transport(spec: &Value, operation: &Map) -> bool {
+    operation
+        .get("responses")
+        .and_then(Value::as_object)
+        .is_some_and(|responses| {
+            responses.iter().any(|(status, response)| {
+                if status == "101" {
+                    return true;
+                }
+                let response = deref_openapi_value(spec, response);
+                response
+                    .get("content")
+                    .and_then(Value::as_object)
+                    .is_some_and(|content| {
+                        content.keys().any(|media_type| {
+                            media_type.split(';').next().is_some_and(|essence| {
+                                essence.trim().eq_ignore_ascii_case("text/event-stream")
+                            })
+                        })
+                    })
+            })
+        })
+}
+fn should_skip_operation(
+    spec: &Value,
+    path: &str,
+    operation: &Map,
+    expose_operator_routes: bool,
+) -> bool {
+    if path == iroha_torii_shared::route_catalog::streaming::SUBSCRIPTION_WS.path()
+        || path == iroha_torii_shared::route_catalog::streaming::BLOCKS_WS.path()
+        || matches!(path, "/v1/connect/ws" | "/v1/mcp")
+    {
         return true;
     }
     if path.ends_with("/sse") {
         return true;
     }
-    if path.starts_with("/openapi") {
+    if operation_uses_streaming_transport(spec, operation) {
+        return true;
+    }
+    if path == "/openapi.json" {
         return true;
     }
     if !expose_operator_routes {
@@ -2401,7 +4736,6 @@ fn should_skip_operation(path: &str, operation: &Map, expose_operator_routes: bo
     }
     false
 }
-
 fn generated_operation_id(method: &str, path: &str) -> String {
     let mut out = String::new();
     out.push_str(method);
@@ -2418,67 +4752,40 @@ fn generated_operation_id(method: &str, path: &str) -> String {
     }
     out.trim_matches('_').to_owned()
 }
-
-fn method_key(method: &Method) -> &'static str {
-    match *method {
-        Method::GET => "get",
-        Method::POST => "post",
-        Method::PUT => "put",
-        Method::PATCH => "patch",
-        Method::DELETE => "delete",
-        Method::HEAD => "head",
-        Method::OPTIONS => "options",
-        _ => "get",
-    }
-}
-
-fn openapi_operation_alias(tool: &ToolSpec, spec: &Value) -> Option<String> {
-    if !tool.name.starts_with("torii.") {
-        return None;
-    }
-    let paths = spec.get("paths")?.as_object()?;
-    let path_item = paths.get(&tool.path_template)?.as_object()?;
-    let operation = path_item.get(method_key(&tool.method))?.as_object()?;
-    let operation_id = operation.get("operationId")?.as_str()?.trim();
-    if operation_id.is_empty() {
-        return None;
-    }
-    let alias = format!("torii.{operation_id}");
-    (alias != tool.name).then_some(alias)
-}
-
 fn find_tool_spec_by_name<'a>(tools: &'a [ToolSpec], requested_name: &str) -> Option<&'a ToolSpec> {
-    if let Some(tool) = tools.iter().find(|tool| tool.name == requested_name) {
-        return Some(tool);
-    }
-    if !requested_name.starts_with("torii.") {
-        return None;
-    }
-
-    let spec = openapi::generate_spec();
-    tools
-        .iter()
-        .find(|tool| openapi_operation_alias(tool, &spec).as_deref() == Some(requested_name))
+    let index = tools
+        .binary_search_by(|tool| tool.name.as_str().cmp(requested_name))
+        .ok()?;
+    Some(&tools[index])
 }
-
 async fn dispatch_openapi_tool(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     tool: &ToolSpec,
     arguments: &Map,
 ) -> Result<Value, String> {
-    let route = fill_path_template(&tool.path_template, arguments.get("path"))?;
+    let Some((_, method, path_template)) = tool.route_backing() else {
+        return Err(format!(
+            "in-process tool `{}` cannot be dispatched through the HTTP route adapter",
+            tool.name
+        ));
+    };
+    validate_governance_openapi_dispatch(method, path_template, arguments)?;
+    let route = fill_path_template(path_template, arguments.get("path"))?;
     let route = append_query(route, arguments.get("query"))?;
-    let (body, content_type) = build_request_body(arguments)?;
-    let accept = arguments
-        .get("accept")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-
-    let structured = dispatch_route(
+    let default_content_type = tool
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .and_then(|properties| properties.get("content_type"))
+        .and_then(|schema| schema.get("const"))
+        .and_then(Value::as_str);
+    let (body, content_type) = build_request_body(arguments, default_content_type)?;
+    let accept = arguments.get("accept").and_then(Value::as_str);
+    let structured = dispatch_route_borrowed(
         app,
         inbound_headers,
-        tool.method.clone(),
+        method.clone(),
         route.as_str(),
         arguments.get("headers"),
         body,
@@ -2486,17 +4793,15 @@ async fn dispatch_openapi_tool(
         accept,
     )
     .await?;
-
     Ok(apply_body_projection(structured, arguments.get("project")))
 }
-
 async fn dispatch_connect_session_create(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
     let body = build_connect_session_create_body(arguments)?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
     dispatch_route(
         app,
         inbound_headers,
@@ -2512,185 +4817,792 @@ async fn dispatch_connect_session_create(
     )
     .await
 }
-
-fn build_connect_session_create_body(arguments: &Map) -> Result<Value, String> {
-    let node = arguments
-        .get("node")
-        .or_else(|| arguments.get("node_url"))
-        .and_then(Value::as_str);
-
-    let mut body = arguments
-        .get("body")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Map::new()));
-
-    if let Value::Object(payload) = &mut body {
-        if !payload.contains_key("sid") {
-            let sid = arguments
-                .get("sid")
-                .or_else(|| arguments.get("session_id"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(generate_connect_session_sid_b64url);
-            payload.insert("sid".into(), Value::String(sid));
-        }
-        if !payload.contains_key("node") {
-            if let Some(node) = node {
-                payload.insert("node".into(), Value::String(node.to_owned()));
-            }
-        }
-    }
-
-    Ok(body)
-}
-
-fn generate_connect_session_sid_b64url() -> String {
-    let mut sid = [0_u8; 32];
-    let mut rng = OsRng;
-    rng.try_fill_bytes(&mut sid)
-        .expect("operating-system RNG should be available");
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sid)
-}
-
-async fn dispatch_connect_session_create_and_ticket(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let role = arguments
-        .get("role")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "`role` is required".to_owned())?;
-    if role != "app" && role != "wallet" {
-        return Err("`role` must be `app` or `wallet`".to_owned());
-    }
-
-    let create = dispatch_connect_session_create(app, inbound_headers, arguments).await?;
-    let create_status = create.get("status").and_then(Value::as_u64).unwrap_or(0);
-    if !(200..300).contains(&create_status) {
-        return Ok(create);
-    }
-
-    let (sid, token, create_node) = {
-        let create_body = create
-            .get("body")
-            .and_then(Value::as_object)
-            .ok_or_else(|| "connect session create response is missing `body` object".to_owned())?;
-        let sid = create_body
-            .get("sid")
-            .and_then(Value::as_str)
-            .or_else(|| arguments.get("sid").and_then(Value::as_str))
-            .or_else(|| arguments.get("session_id").and_then(Value::as_str))
-            .ok_or_else(|| "connect session create response is missing `body.sid`".to_owned())?
-            .to_owned();
-        let token_key = if role == "app" {
-            "token_app"
-        } else {
-            "token_wallet"
-        };
-        let token = create_body
-            .get(token_key)
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                format!("connect session create response is missing `body.{token_key}`")
-            })?
-            .to_owned();
-        let create_node = create_body
-            .get("node")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        (sid, token, create_node)
-    };
-
-    let mut ticket_arguments = Map::new();
-    ticket_arguments.insert("sid".into(), Value::String(sid.clone()));
-    ticket_arguments.insert("role".into(), Value::String(role.to_owned()));
-    ticket_arguments.insert("token".into(), Value::String(token.clone()));
-    if let Some(node_url) = arguments
-        .get("ticket_node_url")
-        .or_else(|| arguments.get("node_url"))
-        .or_else(|| arguments.get("node"))
-        .and_then(Value::as_str)
-        .or(create_node.as_deref())
-    {
-        ticket_arguments.insert("node_url".into(), Value::String(node_url.to_owned()));
-    }
-
-    let ticket = build_connect_ws_ticket(&ticket_arguments, inbound_headers)?;
-    Ok(norito::json!({
-        "status": create_status,
-        "sid": sid,
-        "role": role,
-        "create": create,
-        "ticket": ticket
-    }))
-}
-
 async fn dispatch_connect_session_delete(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    let sid = extract_connect_sid_argument(arguments)?;
+    reject_unknown_arguments(
+        arguments,
+        &["sid", "token_management", "headers", "accept"],
+        "iroha.connect.session.delete",
+    )?;
+    let sid = canonical_connect_sid_argument(arguments)?;
     let mut path = String::from("/v1/connect/session/");
-    path.push_str(&urlencoding::encode(sid));
-    let extra_headers = connect_management_headers(arguments)?;
-    dispatch_route(
+    try_append_percent_encoded_path_component(&mut path, sid)?;
+    let management_token = arguments
+        .get("token_management")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty());
+    dispatch_route_with_borrowed_headers(
         app,
         inbound_headers,
         Method::DELETE,
         path.as_str(),
-        extra_headers.as_ref(),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_connect_status(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let mut path = String::from("/v1/connect/status");
-    if let Some(sid) = extract_optional_connect_sid_argument(arguments)? {
-        path.push_str("?sid=");
-        path.push_str(&urlencoding::encode(sid));
-    }
-    let extra_headers = connect_management_headers(arguments)?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        path.as_str(),
-        extra_headers.as_ref(),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_vpn_profile(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/vpn/profile",
         arguments.get("headers"),
         Vec::new(),
         None,
+        arguments.get("accept").and_then(Value::as_str),
+        ExtraHeaderPolicy::ConnectManagement,
+        management_token,
+    )
+    .await
+}
+include!("mcp/connect_status_tools.rs");
+include!("mcp/borrowed_dispatch.rs");
+macro_rules! declare_mcp_dispatch_wrappers {
+    (
+        direct_get {
+            $( $direct_get_name:ident => $direct_get_route:literal; )*
+        }
+        object_post {
+            $( $object_post_name:ident => $object_post_route:literal; )*
+        }
+        list_query {
+            $( $list_query_name:ident => $list_query_route:literal; )*
+        }
+        collection_get {
+            $( $collection_get_name:ident => $collection_get_route:literal; )*
+        }
+        collection_post {
+            $( $collection_post_name:ident => $collection_post_route:literal; )*
+        }
+        path_get {
+            $(
+                $path_get_name:ident => (
+                    $path_get_key:literal,
+                    |$path_get_arguments:ident| $path_get_extract:expr,
+                    $path_get_route:literal
+                );
+            )*
+        }
+        path_query_get {
+            $(
+                $path_query_get_name:ident => (
+                    $path_query_get_key:literal,
+                    |$path_query_get_arguments:ident| $path_query_get_extract:expr,
+                    $path_query_get_route:literal
+                );
+            )*
+        }
+        path_collection_get {
+            $(
+                $path_collection_get_name:ident => (
+                    $path_collection_get_key:literal,
+                    |$path_collection_get_arguments:ident| $path_collection_get_extract:expr,
+                    $path_collection_get_route:literal
+                );
+            )*
+        }
+        path_collection_post {
+            $(
+                $path_collection_post_name:ident => (
+                    $path_collection_post_key:literal,
+                    |$path_collection_post_arguments:ident| $path_collection_post_extract:expr,
+                    $path_collection_post_route:literal
+                );
+            )*
+        }
+    ) => {
+        $(
+            async fn $direct_get_name(
+                app: &SharedAppState,
+                inbound_headers: &HeaderMap,
+                arguments: &Map,
+            ) -> Result<Value, String> {
+                dispatch_route(
+                    app,
+                    inbound_headers,
+                    Method::GET,
+                    $direct_get_route,
+                    arguments.get("headers"),
+                    Vec::new(),
+                    None,
+                    arguments
+                        .get("accept")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                )
+                .await
+            }
+        )*
+        $(
+            async fn $object_post_name(
+                app: &SharedAppState,
+                inbound_headers: &HeaderMap,
+                arguments: &Map,
+            ) -> Result<Value, String> {
+                let body =
+                    build_required_object_body(arguments)?;
+                let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
+                dispatch_route(
+                    app,
+                    inbound_headers,
+                    Method::POST,
+                    $object_post_route,
+                    arguments.get("headers"),
+                    body_bytes,
+                    Some("application/json".to_owned()),
+                    arguments
+                        .get("accept")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                )
+                .await
+            }
+        )*
+        $(
+            async fn $list_query_name(
+                app: &SharedAppState,
+                inbound_headers: &HeaderMap,
+                arguments: &Map,
+            ) -> Result<Value, String> {
+                let route = append_query_arguments(
+                    $list_query_route.to_owned(),
+                    arguments,
+                    &["query", "headers", "accept"],
+                )?;
+                dispatch_route(
+                    app,
+                    inbound_headers,
+                    Method::GET,
+                    route.as_str(),
+                    arguments.get("headers"),
+                    Vec::new(),
+                    None,
+                    arguments
+                        .get("accept")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                )
+                .await
+            }
+        )*
+        $(
+            async fn $collection_get_name(
+                app: &SharedAppState,
+                inbound_headers: &HeaderMap,
+                arguments: &Map,
+            ) -> Result<Value, String> {
+                let route = collection_get_route($collection_get_route.to_owned(), arguments)?;
+                dispatch_route(
+                    app,
+                    inbound_headers,
+                    Method::GET,
+                    route.as_str(),
+                    arguments.get("headers"),
+                    Vec::new(),
+                    None,
+                    arguments
+                        .get("accept")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                )
+                .await
+            }
+        )*
+        $(
+            async fn $collection_post_name(
+                app: &SharedAppState,
+                inbound_headers: &HeaderMap,
+                arguments: &Map,
+            ) -> Result<Value, String> {
+                let body = collection_post_body(arguments)?;
+                dispatch_route(
+                    app,
+                    inbound_headers,
+                    Method::POST,
+                    $collection_post_route,
+                    arguments.get("headers"),
+                    body,
+                    Some("application/json".to_owned()),
+                    arguments
+                        .get("accept")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                )
+                .await
+            }
+        )*
+        $(
+            async fn $path_get_name(
+                app: &SharedAppState,
+                inbound_headers: &HeaderMap,
+                arguments: &Map,
+            ) -> Result<Value, String> {
+                let route = {
+                    let $path_get_arguments: &Map = arguments;
+                    single_path_route($path_get_route, $path_get_key, $path_get_extract?)?
+                };
+                dispatch_route(
+                    app,
+                    inbound_headers,
+                    Method::GET,
+                    route.as_str(),
+                    arguments.get("headers"),
+                    Vec::new(),
+                    None,
+                    arguments
+                        .get("accept")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                )
+                .await
+            }
+        )*
+        $(
+            async fn $path_query_get_name(
+                app: &SharedAppState,
+                inbound_headers: &HeaderMap,
+                arguments: &Map,
+            ) -> Result<Value, String> {
+                let route = {
+                    let $path_query_get_arguments: &Map = arguments;
+                    single_path_route(
+                        $path_query_get_route,
+                        $path_query_get_key,
+                        $path_query_get_extract?,
+                    )?
+                };
+                let route = append_query_arguments(
+                    route,
+                    arguments,
+                    &["path", $path_query_get_key, "query", "headers", "accept"],
+                )?;
+                dispatch_route(
+                    app,
+                    inbound_headers,
+                    Method::GET,
+                    route.as_str(),
+                    arguments.get("headers"),
+                    Vec::new(),
+                    None,
+                    arguments
+                        .get("accept")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                )
+                .await
+            }
+        )*
+        $(
+            async fn $path_collection_get_name(
+                app: &SharedAppState,
+                inbound_headers: &HeaderMap,
+                arguments: &Map,
+            ) -> Result<Value, String> {
+                let route = {
+                    let $path_collection_get_arguments: &Map = arguments;
+                    single_path_route(
+                        $path_collection_get_route,
+                        $path_collection_get_key,
+                        $path_collection_get_extract?,
+                    )?
+                };
+                let route = collection_get_route(route, arguments)?;
+                dispatch_route(
+                    app,
+                    inbound_headers,
+                    Method::GET,
+                    route.as_str(),
+                    arguments.get("headers"),
+                    Vec::new(),
+                    None,
+                    arguments
+                        .get("accept")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                )
+                .await
+            }
+        )*
+        $(
+            async fn $path_collection_post_name(
+                app: &SharedAppState,
+                inbound_headers: &HeaderMap,
+                arguments: &Map,
+            ) -> Result<Value, String> {
+                let route = {
+                    let $path_collection_post_arguments: &Map = arguments;
+                    single_path_route(
+                        $path_collection_post_route,
+                        $path_collection_post_key,
+                        $path_collection_post_extract?,
+                    )?
+                };
+                let body = collection_post_body(arguments)?;
+                dispatch_route(
+                    app,
+                    inbound_headers,
+                    Method::POST,
+                    route.as_str(),
+                    arguments.get("headers"),
+                    body,
+                    Some("application/json".to_owned()),
+                    arguments
+                        .get("accept")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                )
+                .await
+            }
+        )*
+    };
+}
+
+declare_mcp_dispatch_wrappers! {
+    direct_get {
+        dispatch_iroha_vpn_profile => "/v1/vpn/profile";
+        dispatch_iroha_health => "/health";
+        dispatch_iroha_accounts_faucet_policy => "/v1/accounts/faucet/policy";
+        dispatch_iroha_parameters_get => "/v1/parameters";
+        dispatch_iroha_node_capabilities => "/v1/node/capabilities";
+        dispatch_iroha_node_query_projection_checkpoint => "/v1/node/query/projection/checkpoint";
+        dispatch_iroha_da_proof_policies => "/v1/da/proof-policies";
+        dispatch_iroha_runtime_abi_active => "/v1/runtime/abi/active";
+        dispatch_iroha_runtime_abi_hash => "/v1/runtime/abi/hash";
+        dispatch_iroha_runtime_metrics => "/v1/runtime/metrics";
+        dispatch_iroha_runtime_upgrades_list => "/v1/runtime/upgrades";
+        dispatch_iroha_gov_protected_namespaces_list => "/v1/gov/protected-namespaces";
+        dispatch_iroha_gov_unlocks_stats => "/v1/gov/unlocks/stats";
+        dispatch_iroha_gov_citizens_count => "/v1/gov/citizens";
+    }
+    object_post {
+        dispatch_iroha_da_ingest => "/v1/da/ingest";
+        dispatch_iroha_da_commitments_list => "/v1/da/commitments";
+        dispatch_iroha_da_commitments_prove => "/v1/da/commitments/prove";
+        dispatch_iroha_da_commitments_verify => "/v1/da/commitments/verify";
+        dispatch_iroha_da_pin_intents_list => "/v1/da/pin-intents";
+        dispatch_iroha_da_pin_intents_prove => "/v1/da/pin-intents/prove";
+        dispatch_iroha_da_pin_intents_verify => "/v1/da/pin-intents/verify";
+        dispatch_iroha_runtime_upgrades_propose => "/v1/runtime/upgrades/propose";
+        dispatch_iroha_proofs_query => "/v1/proofs/query";
+        dispatch_iroha_gov_proposals_deploy_contract => "/v1/gov/proposals/deploy-contract";
+        dispatch_iroha_gov_protected_namespaces_update => "/v1/gov/protected-namespaces";
+        dispatch_iroha_aliases_resolve => "/v1/aliases/resolve";
+        dispatch_iroha_aliases_resolve_index => "/v1/aliases/resolve-index";
+        dispatch_iroha_aliases_by_account => "/v1/aliases/by-account";
+    }
+    list_query {
+        dispatch_iroha_contracts_state_get => "/v1/contracts/state";
+    }
+    collection_get {
+        dispatch_iroha_subscriptions_list => "/v1/subscriptions";
+        dispatch_iroha_subscriptions_plans_list => "/v1/subscriptions/plans";
+        dispatch_iroha_accounts_list => "/v1/accounts";
+        dispatch_iroha_domains_list => "/v1/domains";
+        dispatch_iroha_asset_definitions => "/v1/assets/definitions";
+        dispatch_iroha_nfts_chain_list => "/v1/nfts";
+        dispatch_iroha_rwas_chain_list => "/v1/rwas";
+        dispatch_iroha_assets_list => "/v1/explorer/assets";
+        dispatch_iroha_nfts_list => "/v1/explorer/nfts";
+        dispatch_iroha_rwas_list => "/v1/explorer/rwas";
+        dispatch_iroha_transactions_list => "/v1/explorer/transactions";
+        dispatch_iroha_instructions_list => "/v1/explorer/instructions";
+        dispatch_iroha_blocks_list => "/v1/explorer/blocks";
+    }
+    collection_post {
+        dispatch_iroha_subscriptions_plans_query => "/v1/subscriptions/plans/query";
+        dispatch_iroha_subscriptions_query => "/v1/subscriptions/query";
+        dispatch_iroha_accounts_query => "/v1/accounts/query";
+        dispatch_iroha_domains_query => "/v1/domains/query";
+        dispatch_iroha_asset_definitions_query => "/v1/assets/definitions/query";
+        dispatch_iroha_nfts_query => "/v1/nfts/query";
+        dispatch_iroha_rwas_query => "/v1/rwas/query";
+        dispatch_iroha_transactions_query => "/v1/transactions/query";
+        dispatch_iroha_contracts_activity_query => "/v1/contracts/activity/query";
+        dispatch_iroha_contracts_events_query => "/v1/contracts/events/query";
+        dispatch_iroha_explorer_accounts_query => "/v1/explorer/accounts/query";
+        dispatch_iroha_explorer_domains_query => "/v1/explorer/domains/query";
+        dispatch_iroha_explorer_asset_definitions_query => "/v1/explorer/asset-definitions/query";
+        dispatch_iroha_explorer_assets_query => "/v1/explorer/assets/query";
+        dispatch_iroha_explorer_nfts_query => "/v1/explorer/nfts/query";
+        dispatch_iroha_explorer_rwas_query => "/v1/explorer/rwas/query";
+        dispatch_iroha_explorer_blocks_query => "/v1/explorer/blocks/query";
+        dispatch_iroha_explorer_transactions_query => "/v1/explorer/transactions/query";
+        dispatch_iroha_explorer_transactions_latest_query => "/v1/explorer/transactions/latest/query";
+        dispatch_iroha_explorer_instructions_query => "/v1/explorer/instructions/query";
+        dispatch_iroha_explorer_instructions_latest_query => "/v1/explorer/instructions/latest/query";
+    }
+    path_get {
+        dispatch_iroha_bridge_finality_proof => (
+            "height",
+            |arguments| extract_height_argument(arguments),
+            "/v1/bridge/finality/{height}"
+        );
+        dispatch_iroha_bridge_finality_bundle => (
+            "height",
+            |arguments| extract_height_argument(arguments),
+            "/v1/bridge/finality/bundle/{height}"
+        );
+        dispatch_iroha_da_manifests_get => (
+            "ticket",
+            |arguments| extract_ticket_argument(arguments),
+            "/v1/da/manifests/{ticket}"
+        );
+        dispatch_iroha_gov_contract_get => (
+            "contract_address",
+            |arguments| extract_contract_address_argument(arguments),
+            "/v1/gov/contracts/{contract_address}"
+        );
+        dispatch_iroha_gov_proposals_get => (
+            "id",
+            |arguments| extract_governance_proposal_id_argument(arguments),
+            "/v1/gov/proposals/{id}"
+        );
+        dispatch_iroha_gov_locks_get => (
+            "rid",
+            |arguments| extract_governance_selector_argument(arguments, "rid", "referendum id"),
+            "/v1/gov/locks/{rid}"
+        );
+        dispatch_iroha_gov_referenda_get => (
+            "id",
+            |arguments| extract_governance_selector_argument(arguments, "id", "referendum id"),
+            "/v1/gov/referenda/{id}"
+        );
+        dispatch_iroha_gov_tally_get => (
+            "id",
+            |arguments| extract_governance_selector_argument(arguments, "id", "tally id"),
+            "/v1/gov/tally/{id}"
+        );
+        dispatch_iroha_accounts_get => (
+            "account_id",
+            |arguments| extract_account_id_argument(arguments),
+            "/v1/accounts/{account_id}"
+        );
+        dispatch_iroha_accounts_qr => (
+            "account_id",
+            |arguments| extract_account_id_argument(arguments),
+            "/v1/explorer/accounts/{account_id}/qr"
+        );
+        dispatch_iroha_domains_get => (
+            "domain_id",
+            |arguments| extract_domain_id_argument(arguments),
+            "/v1/explorer/domains/{domain_id}"
+        );
+        dispatch_iroha_subscriptions_get => (
+            "subscription_id",
+            |arguments| extract_subscription_id_argument(arguments),
+            "/v1/subscriptions/{subscription_id}"
+        );
+        dispatch_iroha_assets_get => (
+            "asset_id",
+            |arguments| extract_asset_id_argument(arguments),
+            "/v1/explorer/assets/{asset_id}"
+        );
+        dispatch_iroha_nfts_get => (
+            "nft_id",
+            |arguments| extract_nft_id_argument(arguments),
+            "/v1/explorer/nfts/{nft_id}"
+        );
+        dispatch_iroha_rwas_get => (
+            "rwa_id",
+            |arguments| extract_rwa_id_argument(arguments),
+            "/v1/explorer/rwas/{rwa_id}"
+        );
+        dispatch_iroha_transactions_get => (
+            "hash",
+            |arguments| extract_transaction_hash_argument(arguments),
+            "/v1/explorer/transactions/{hash}"
+        );
+        dispatch_iroha_blocks_get => (
+            "identifier",
+            |arguments| extract_block_identifier_argument(arguments),
+            "/v1/explorer/blocks/{identifier}"
+        );
+    }
+    path_query_get {
+        dispatch_iroha_account_portfolio => (
+            "uaid",
+            |arguments| extract_uaid_argument(arguments),
+            "/v1/accounts/{uaid}/portfolio"
+        );
+    }
+    path_collection_get {
+        dispatch_iroha_account_history => (
+            "account_id",
+            |arguments| extract_account_id_argument(arguments),
+            "/v1/accounts/{account_id}/history"
+        );
+
+        dispatch_iroha_account_permissions => (
+            "account_id",
+            |arguments| extract_account_id_argument(arguments),
+            "/v1/accounts/{account_id}/permissions"
+        );
+        dispatch_iroha_uaid_manifests => (
+            "uaid", |arguments| extract_uaid_argument(arguments),
+            "/v1/space-directory/uaids/{uaid}/manifests"
+        );
+        dispatch_iroha_account_transactions => (
+            "account_id",
+            |arguments| extract_account_id_argument(arguments),
+            "/v1/accounts/{account_id}/transactions"
+        );
+        dispatch_iroha_account_assets => (
+            "account_id",
+            |arguments| extract_account_id_argument(arguments),
+            "/v1/accounts/{account_id}/assets"
+        );
+        dispatch_iroha_asset_holders => (
+            "definition_id",
+            |arguments| extract_definition_id_argument(arguments),
+            "/v1/assets/{definition_id}/holders"
+        );
+    }
+    path_collection_post {
+        dispatch_iroha_account_history_query => (
+            "account_id",
+            |arguments| extract_account_id_argument(arguments),
+            "/v1/accounts/{account_id}/history/query"
+        );
+
+        dispatch_iroha_account_permissions_query => (
+            "account_id", |arguments| extract_account_id_argument(arguments),
+            "/v1/accounts/{account_id}/permissions/query"
+        );
+        dispatch_iroha_uaid_manifests_query => (
+            "uaid", |arguments| extract_uaid_argument(arguments),
+            "/v1/space-directory/uaids/{uaid}/manifests/query"
+        );
+        dispatch_iroha_account_transactions_query => (
+            "account_id",
+            |arguments| extract_account_id_argument(arguments),
+            "/v1/accounts/{account_id}/transactions/query"
+        );
+        dispatch_iroha_account_assets_query => (
+            "account_id",
+            |arguments| extract_account_id_argument(arguments),
+            "/v1/accounts/{account_id}/assets/query"
+        );
+        dispatch_iroha_asset_holders_query => (
+            "definition_id",
+            |arguments| extract_definition_id_argument(arguments),
+            "/v1/assets/{definition_id}/holders/query"
+        );
+    }
+}
+/// Fill a single-parameter route template with one extracted path value.
+fn single_path_route(template: &str, key: &str, value: String) -> Result<String, String> {
+    let mut path_args = Map::new();
+    path_args.insert(key.into(), Value::String(value));
+    fill_path_template(template, Some(&Value::Object(path_args)))
+}
+/// Render an exact MCP account input into the strict ASCII auth-header form.
+fn vpn_canonical_auth_account_header_value(account: &str) -> Result<String, String> {
+    if account.is_empty() || account.trim() != account {
+        return Err("`canonical_auth.account` must be exact and non-empty".to_owned());
+    }
+    if account.len() > crate::app_auth::CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1 {
+        return Err(format!(
+            "`canonical_auth.account` exceeds the V1 limit of {} bytes",
+            crate::app_auth::CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1
+        ));
+    }
+    match AccountAddress::parse_encoded(account, None) {
+        Ok(address) => {
+            let rendered = address
+                .canonical_hex()
+                .map_err(|err| format!("failed to encode `canonical_auth.account`: {err}"))?;
+            crate::app_auth::validate_canonical_request_auth_wire_values(
+                Some(&rendered),
+                None,
+                None,
+                None,
+                None,
+            )
+            .map_err(|err| format!("invalid `canonical_auth.account`: {err}"))?;
+            Ok(rendered)
+        }
+        Err(_) if account.is_ascii() => {
+            crate::app_auth::validate_canonical_request_auth_wire_values(
+                Some(account),
+                None,
+                None,
+                None,
+                None,
+            )
+            .map_err(|err| format!("invalid `canonical_auth.account`: {err}"))?;
+            try_copy_auth_header_value(account, "canonical_auth.account")
+        }
+        Err(_) => Err(
+            "`canonical_auth.account` must be a canonical I105 account or printable ASCII account alias"
+                .to_owned(),
+        ),
+    }
+}
+fn try_copy_auth_header_value(value: &str, context: &str) -> Result<String, String> {
+    let mut copied = String::new();
+    copied
+        .try_reserve_exact(value.len())
+        .map_err(|_| format!("failed to allocate `{context}` header value"))?;
+    copied.push_str(value);
+    Ok(copied)
+}
+fn try_render_u64_auth_header_value(value: u64, context: &str) -> Result<String, String> {
+    let mut digits = [0_u8; 20];
+    let mut start = digits.len();
+    let mut remaining = value;
+    loop {
+        start -= 1;
+        digits[start] = b'0' + u8::try_from(remaining % 10).expect("decimal digit fits in u8");
+        remaining /= 10;
+        if remaining == 0 {
+            break;
+        }
+    }
+    let rendered = std::str::from_utf8(&digits[start..]).expect("decimal digits are valid UTF-8");
+    try_copy_auth_header_value(rendered, context)
+}
+fn vpn_canonical_auth_headers(arguments: &Map) -> Result<Value, String> {
+    let auth = arguments
+        .get("canonical_auth")
+        .ok_or_else(|| {
+            "`canonical_auth` is required and must be signed for the exact inner VPN route"
+                .to_owned()
+        })?
+        .as_object()
+        .ok_or_else(|| "`canonical_auth` must be an object".to_owned())?;
+    reject_unknown_arguments(
+        auth,
+        &["account", "signature", "timestamp_ms", "nonce", "witness"],
+        "VPN canonical authentication",
+    )?;
+    let string_field = |name: &str| -> Result<Option<&str>, String> {
+        auth.get(name)
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| format!("`canonical_auth.{name}` must be a string"))
+            })
+            .transpose()
+    };
+    let account = string_field("account")?;
+    let signature = string_field("signature")?;
+    let nonce = string_field("nonce")?;
+    let witness = string_field("witness")?;
+    let timestamp_ms = auth
+        .get("timestamp_ms")
+        .map(|value| {
+            value.as_u64().ok_or_else(|| {
+                "`canonical_auth.timestamp_ms` must be an unsigned integer".to_owned()
+            })
+        })
+        .transpose()?;
+    let mut headers = Map::new();
+    match (signature, timestamp_ms, nonce, witness) {
+        (Some(signature), Some(timestamp_ms), Some(nonce), None) => {
+            let account = account.ok_or_else(|| {
+                "signature authentication requires `canonical_auth.account`".to_owned()
+            })?;
+            let account = vpn_canonical_auth_account_header_value(account)?;
+            let timestamp_ms = timestamp_ms.to_string();
+            crate::app_auth::validate_canonical_request_auth_wire_values(
+                Some(&account),
+                Some(signature),
+                Some(&timestamp_ms),
+                Some(nonce),
+                None,
+            )
+            .map_err(|err| format!("invalid VPN canonical authentication: {err}"))?;
+            let signature = try_copy_auth_header_value(signature, "canonical_auth.signature")?;
+            let nonce = try_copy_auth_header_value(nonce, "canonical_auth.nonce")?;
+            headers.insert(crate::HEADER_ACCOUNT.into(), Value::String(account));
+            headers.insert(crate::HEADER_SIGNATURE.into(), Value::String(signature));
+            headers.insert(
+                crate::HEADER_TIMESTAMP_MS.into(),
+                Value::String(timestamp_ms),
+            );
+            headers.insert(crate::HEADER_NONCE.into(), Value::String(nonce));
+        }
+        (None, None, None, Some(witness)) => {
+            let account = account
+                .map(vpn_canonical_auth_account_header_value)
+                .transpose()?;
+            crate::app_auth::validate_canonical_request_auth_wire_values(
+                account.as_deref(),
+                None,
+                None,
+                None,
+                Some(witness),
+            )
+            .map_err(|err| format!("invalid VPN canonical authentication: {err}"))?;
+            let witness = try_copy_auth_header_value(witness, "canonical_auth.witness")?;
+            if let Some(account) = account {
+                headers.insert(crate::HEADER_ACCOUNT.into(), Value::String(account));
+            }
+            headers.insert(crate::HEADER_WITNESS.into(), Value::String(witness));
+        }
+        (signature, timestamp_ms, nonce, witness) => {
+            let supplied_signature_field = signature.is_some();
+            let supplied_timestamp = timestamp_ms.is_some();
+            let supplied_nonce = nonce.is_some();
+            let supplied_witness = witness.is_some();
+            return Err(
+                if supplied_witness
+                    && (supplied_signature_field || supplied_timestamp || supplied_nonce)
+                {
+                    "`canonical_auth.witness` is mutually exclusive with signature, timestamp_ms, and nonce"
+                        .to_owned()
+                } else {
+                    "`canonical_auth` must contain either account/signature/timestamp_ms/nonce together or witness (with optional account)"
+                        .to_owned()
+                },
+            );
+        }
+    }
+    Ok(Value::Object(headers))
+}
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_vpn_route_with_canonical_auth(
+    app: &SharedAppState,
+    inbound_headers: &HeaderMap,
+    method: Method,
+    path_and_query: &str,
+    canonical_headers: &Value,
+    body: Vec<u8>,
+    content_type: Option<String>,
+    accept: Option<String>,
+) -> Result<Value, String> {
+    dispatch_route_with_extra_header_policy(
+        app,
+        inbound_headers,
+        method,
+        path_and_query,
+        Some(canonical_headers),
+        body,
+        content_type,
+        accept,
+        ExtraHeaderPolicy::CanonicalAccountAuthentication,
+    )
+    .await
+}
+async fn dispatch_iroha_vpn_quotes_create(
+    app: &SharedAppState,
+    inbound_headers: &HeaderMap,
+    arguments: &Map,
+) -> Result<Value, String> {
+    reject_unknown_arguments(
+        arguments,
+        &["body", "canonical_auth", "accept"],
+        "VPN quote tool call",
+    )?;
+    let canonical_headers = vpn_canonical_auth_headers(arguments)?;
+    let body = build_required_exact_object_body(
+        arguments,
+        &["exit_class", "metering_public_key_hex"],
+        &["metering_public_key_hex"],
+        "VPN quote request body",
+    )?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
+    dispatch_vpn_route_with_canonical_auth(
+        app,
+        inbound_headers,
+        Method::POST,
+        "/v1/vpn/quotes",
+        &canonical_headers,
+        body_bytes,
+        Some("application/json".to_owned()),
         arguments
             .get("accept")
             .and_then(Value::as_str)
@@ -2698,20 +5610,35 @@ async fn dispatch_iroha_vpn_profile(
     )
     .await
 }
-
 async fn dispatch_iroha_vpn_sessions_create(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
+    reject_unknown_arguments(
+        arguments,
+        &["body", "canonical_auth", "accept"],
+        "VPN session create tool call",
+    )?;
+    let canonical_headers = vpn_canonical_auth_headers(arguments)?;
+    let body = build_required_exact_object_body(
+        arguments,
+        &[
+            "exit_class",
+            "quote_id",
+            "payment_tx_hash",
+            "metering_public_key_hex",
+        ],
+        &["quote_id", "payment_tx_hash", "metering_public_key_hex"],
+        "VPN session request body",
+    )?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
+    dispatch_vpn_route_with_canonical_auth(
         app,
         inbound_headers,
         Method::POST,
         "/v1/vpn/sessions",
-        arguments.get("headers"),
+        &canonical_headers,
         body_bytes,
         Some("application/json".to_owned()),
         arguments
@@ -2721,23 +5648,25 @@ async fn dispatch_iroha_vpn_sessions_create(
     )
     .await
 }
-
 async fn dispatch_iroha_vpn_sessions_get(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
+    reject_unknown_arguments(
+        arguments,
+        &["session_id", "canonical_auth", "accept"],
+        "VPN session get tool call",
+    )?;
+    let canonical_headers = vpn_canonical_auth_headers(arguments)?;
     let session_id = extract_vpn_session_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("session_id".into(), Value::String(session_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/vpn/sessions/{session_id}", Some(&path_value))?;
-    dispatch_route(
+    let route = single_path_route("/v1/vpn/sessions/{session_id}", "session_id", session_id)?;
+    dispatch_vpn_route_with_canonical_auth(
         app,
         inbound_headers,
         Method::GET,
         route.as_str(),
-        arguments.get("headers"),
+        &canonical_headers,
         Vec::new(),
         None,
         arguments
@@ -2747,25 +5676,32 @@ async fn dispatch_iroha_vpn_sessions_get(
     )
     .await
 }
-
-async fn dispatch_iroha_vpn_sessions_delete(
+async fn dispatch_iroha_vpn_receipts_submit(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    let session_id = extract_vpn_session_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("session_id".into(), Value::String(session_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/vpn/sessions/{session_id}", Some(&path_value))?;
-    dispatch_route(
+    reject_unknown_arguments(
+        arguments,
+        &["body", "canonical_auth", "accept"],
+        "VPN receipt submit tool call",
+    )?;
+    let canonical_headers = vpn_canonical_auth_headers(arguments)?;
+    let body = build_required_exact_object_body(
+        arguments,
+        &["relay_receipt_hex", "client_voucher_hex", "lease_id_hex"],
+        &["relay_receipt_hex", "client_voucher_hex"],
+        "VPN receipt request body",
+    )?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
+    dispatch_vpn_route_with_canonical_auth(
         app,
         inbound_headers,
-        Method::DELETE,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
+        Method::POST,
+        "/v1/vpn/receipts",
+        &canonical_headers,
+        body_bytes,
+        Some("application/json".to_owned()),
         arguments
             .get("accept")
             .and_then(Value::as_str)
@@ -2773,18 +5709,23 @@ async fn dispatch_iroha_vpn_sessions_delete(
     )
     .await
 }
-
 async fn dispatch_iroha_vpn_receipts_list(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    dispatch_route(
+    reject_unknown_arguments(
+        arguments,
+        &["canonical_auth", "accept"],
+        "VPN receipt list tool call",
+    )?;
+    let canonical_headers = vpn_canonical_auth_headers(arguments)?;
+    dispatch_vpn_route_with_canonical_auth(
         app,
         inbound_headers,
         Method::GET,
         "/v1/vpn/receipts",
-        arguments.get("headers"),
+        &canonical_headers,
         Vec::new(),
         None,
         arguments
@@ -2794,163 +5735,6 @@ async fn dispatch_iroha_vpn_receipts_list(
     )
     .await
 }
-
-async fn dispatch_iroha_health(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/health",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_status(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/status",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_parameters_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/parameters",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_node_capabilities(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/node/capabilities",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_node_query_projection_checkpoint_plan(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_iroha_node_query_projection_checkpoint_body(arguments)?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/node/query/projection/checkpoint/plan",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_node_query_projection_checkpoint_publish(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_iroha_node_query_projection_checkpoint_body(arguments)?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/node/query/projection/checkpoint/publish",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-fn build_iroha_node_query_projection_checkpoint_body(arguments: &Map) -> Result<Value, String> {
-    let mut body = arguments
-        .get("body")
-        .cloned()
-        .unwrap_or_else(|| Value::Object(Map::new()));
-    let payload = body
-        .as_object_mut()
-        .ok_or_else(|| "`body` must be an object".to_owned())?;
-
-    if !payload.contains_key("emitted_at_unix")
-        && let Some(emitted_at_unix) = arguments.get("emitted_at_unix")
-    {
-        payload.insert("emitted_at_unix".into(), emitted_at_unix.clone());
-    }
-    if !payload.contains_key("shards")
-        && let Some(shards) = arguments.get("shards")
-    {
-        payload.insert("shards".into(), shards.clone());
-    }
-    if !payload.contains_key("shards") {
-        return Err("`shards` is required".to_owned());
-    }
-
-    Ok(body)
-}
-
 async fn dispatch_iroha_node_query_projection_shard_catalog(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
@@ -2960,25 +5744,12 @@ async fn dispatch_iroha_node_query_projection_shard_catalog(
         .get("resource")
         .and_then(Value::as_str)
         .ok_or_else(|| "`resource` is required".to_owned())?;
-    let path_value = norito::json!({ "resource": resource });
-    let route = fill_path_template(
+    let route = single_path_route(
         "/v1/node/query/projection/catalog/{resource}",
-        Some(&path_value),
+        "resource",
+        resource.to_owned(),
     )?;
-
-    let mut query = Map::new();
-    if let Some(asset_definition_id) = arguments.get("asset_definition_id") {
-        query.insert("asset_definition_id".into(), asset_definition_id.clone());
-    }
-    if let Some(offset) = arguments.get("offset") {
-        query.insert("offset".into(), offset.clone());
-    }
-    if let Some(limit) = arguments.get("limit") {
-        query.insert("limit".into(), limit.clone());
-    }
-    let query_value = (!query.is_empty()).then(|| Value::Object(query));
-    let route = append_query(route, query_value.as_ref())?;
-
+    let route = append_named_query_fields(route, arguments, QUERY_PROJECTION_SHARD_CATALOG_FIELDS)?;
     dispatch_route(
         app,
         inbound_headers,
@@ -2994,1198 +5765,6 @@ async fn dispatch_iroha_node_query_projection_shard_catalog(
     )
     .await
 }
-
-async fn dispatch_iroha_node_query_projection_checkpoint(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/node/query/projection/checkpoint",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_time_now(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/time/now",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_time_status(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/time/status",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_api_versions(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/api/versions",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-fn dispatch_iroha_offline_transfers_list(arguments: &Map) -> Result<Value, String> {
-    let query = collect_query_map(arguments, &["query", "headers", "accept"])?;
-    let mut payload = Map::new();
-    payload.insert("items".into(), Value::Array(Vec::new()));
-    payload.insert("total".into(), Value::from(0_u64));
-    payload.insert("query".into(), Value::Object(query));
-    Ok(offline_v2_compat_structured(
-        StatusCode::OK,
-        "iroha.offline.transfers.list",
-        Value::Object(payload),
-    ))
-}
-
-fn dispatch_iroha_offline_transfers_get(arguments: &Map) -> Result<Value, String> {
-    let bundle = extract_offline_bundle_argument(arguments)?;
-    let mut payload = Map::new();
-    payload.insert(
-        "error_code".into(),
-        Value::String("legacy_offline_transfer_bundle_unavailable".to_owned()),
-    );
-    payload.insert(
-        "message".into(),
-        Value::String(
-            "legacy offline transfer bundles are no longer served by Torii HTTP routes; submit Offline V2 note instructions as transactions"
-                .to_owned(),
-        ),
-    );
-    payload.insert("bundle".into(), Value::String(bundle));
-    Ok(offline_v2_compat_structured(
-        StatusCode::NOT_FOUND,
-        "iroha.offline.transfers.get",
-        Value::Object(payload),
-    ))
-}
-
-fn dispatch_iroha_offline_transfers_query(arguments: &Map) -> Result<Value, String> {
-    let envelope = build_query_envelope_body(arguments)?;
-    let mut payload = Map::new();
-    payload.insert("items".into(), Value::Array(Vec::new()));
-    payload.insert("total".into(), Value::from(0_u64));
-    payload.insert("query_envelope".into(), envelope);
-    Ok(offline_v2_compat_structured(
-        StatusCode::OK,
-        "iroha.offline.transfers.query",
-        Value::Object(payload),
-    ))
-}
-
-fn dispatch_iroha_offline_revocations_list(arguments: &Map) -> Result<Value, String> {
-    let query = collect_query_map(arguments, &["query", "headers", "accept"])?;
-    let mut payload = Map::new();
-    payload.insert("items".into(), Value::Array(Vec::new()));
-    payload.insert("total".into(), Value::from(0_u64));
-    payload.insert("query".into(), Value::Object(query));
-    Ok(offline_v2_compat_structured(
-        StatusCode::OK,
-        "iroha.offline.revocations.list",
-        Value::Object(payload),
-    ))
-}
-
-fn dispatch_iroha_offline_revocations_bundle(arguments: &Map) -> Result<Value, String> {
-    let body = if let Some(body) = arguments.get("body") {
-        body.as_object()
-            .map(|_| body.clone())
-            .ok_or_else(|| "`body` must be an object".to_owned())?
-    } else if let Some(bundle) = arguments.get("bundle") {
-        if bundle.is_object() {
-            bundle.clone()
-        } else {
-            let mut payload = Map::new();
-            payload.insert("bundle".into(), bundle.clone());
-            Value::Object(payload)
-        }
-    } else {
-        Value::Object(Map::new())
-    };
-    let mut payload = Map::new();
-    payload.insert("accepted".into(), Value::Bool(false));
-    payload.insert("bundle".into(), body);
-    payload.insert(
-        "message".into(),
-        Value::String(
-            "legacy offline revocation bundles are no longer served by Torii HTTP routes; Offline V2 revocation state is enforced through note instructions and ledger state"
-                .to_owned(),
-        ),
-    );
-    Ok(offline_v2_compat_structured(
-        StatusCode::OK,
-        "iroha.offline.revocations.bundle",
-        Value::Object(payload),
-    ))
-}
-
-fn offline_v2_compat_structured(status: StatusCode, tool_name: &str, payload: Value) -> Value {
-    let mut body = Map::new();
-    body.insert("tool".into(), Value::String(tool_name.to_owned()));
-    body.insert("offline_note_v2".into(), Value::Bool(true));
-    body.insert("offline_one_use_keys".into(), Value::Bool(true));
-    body.insert("offline_recursive_note_proof".into(), Value::Bool(true));
-    body.insert("offline_fountain_qr_v1".into(), Value::Bool(true));
-    body.insert("offline_sync_optional".into(), Value::Bool(true));
-    body.insert("offline_telemetry".into(), Value::Bool(true));
-    body.insert(
-        "legacy_offline_http_routes".into(),
-        Value::String("removed".to_owned()),
-    );
-    body.insert(
-        "replacement".into(),
-        Value::String("/v1/offline/v2/readiness".to_owned()),
-    );
-    if let Some(payload_obj) = payload.as_object() {
-        for (key, value) in payload_obj {
-            body.entry(key.clone()).or_insert_with(|| value.clone());
-        }
-    }
-    body.insert("payload".into(), payload);
-    let mut structured = Map::new();
-    structured.insert("status".into(), Value::from(u64::from(status.as_u16())));
-    structured.insert("headers".into(), Value::Object(Map::new()));
-    structured.insert(
-        "content_type".into(),
-        Value::String("application/json".to_owned()),
-    );
-    structured.insert("body".into(), Value::Object(body));
-    Value::Object(structured)
-}
-
-async fn dispatch_iroha_sumeragi_commit_certificates(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let query = collect_query_arguments(arguments, &["query", "headers", "accept"])?;
-    let route = append_query(
-        "/v1/sumeragi/commit-certificates".to_owned(),
-        query.as_ref(),
-    )?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_validator_sets_list(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/validator-sets",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_validator_sets_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let height = extract_height_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("height".into(), Value::String(height));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/sumeragi/validator-sets/{height}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_rbc(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/rbc",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_pacemaker(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/pacemaker",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_phases(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/phases",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_params(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/params",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_status(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/status",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_leader(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/leader",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_qc(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/qc",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_checkpoints(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/checkpoints",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_consensus_keys(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/consensus-keys",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_bls_keys(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/bls_keys",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_da_proof_policies(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/da/proof_policies",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_key_lifecycle(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/key-lifecycle",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_telemetry(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/telemetry",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_rbc_sessions(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/rbc/sessions",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_commit_qc_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let hash = extract_transaction_hash_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("hash".into(), Value::String(hash));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/sumeragi/commit_qc/{hash}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_collectors(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/collectors",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_evidence_count(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/evidence/count",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_evidence_list(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let query = collect_query_arguments(arguments, &["query", "headers", "accept"])?;
-    let route = append_query("/v1/sumeragi/evidence".to_owned(), query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_evidence_submit(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/sumeragi/evidence/submit",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_new_view(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/new_view/json",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_rbc_delivered(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let height = extract_height_argument(arguments)?;
-    let view = extract_view_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("height".into(), Value::String(height));
-    path_args.insert("view".into(), Value::String(view));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template(
-        "/v1/sumeragi/rbc/delivered/{height}/{view}",
-        Some(&path_value),
-    )?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_vrf_penalties(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let epoch = extract_epoch_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("epoch".into(), Value::String(epoch));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/sumeragi/vrf/penalties/{epoch}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_vrf_epoch(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let epoch = extract_epoch_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("epoch".into(), Value::String(epoch));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/sumeragi/vrf/epoch/{epoch}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_vrf_commit(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/vrf/commit",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_vrf_reveal(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/sumeragi/vrf/reveal",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_sumeragi_rbc_sample(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let query = collect_query_arguments(arguments, &["query", "headers", "accept"])?;
-    let route = append_query("/v1/sumeragi/rbc/sample".to_owned(), query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_da_ingest(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/da/ingest",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_da_proof_policy_snapshot(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/da/proof_policy_snapshot",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_da_manifests_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let ticket = extract_ticket_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("ticket".into(), Value::String(ticket));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/da/manifests/{ticket}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_da_commitments_list(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/da/commitments",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_da_commitments_prove(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/da/commitments/prove",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_da_commitments_verify(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/da/commitments/verify",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_da_pin_intents_list(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/da/pin_intents",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_da_pin_intents_prove(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/da/pin_intents/prove",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_da_pin_intents_verify(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/da/pin_intents/verify",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_runtime_abi_active(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/runtime/abi/active",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_runtime_abi_hash(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/runtime/abi/hash",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_runtime_metrics(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/runtime/metrics",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_runtime_upgrades_list(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/runtime/upgrades",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_runtime_upgrades_propose(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/runtime/upgrades/propose",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_runtime_upgrades_activate(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_iroha_runtime_upgrades_action(
-        app,
-        inbound_headers,
-        arguments,
-        "/v1/runtime/upgrades/activate/{id}",
-    )
-    .await
-}
-
 async fn dispatch_iroha_runtime_upgrades_cancel(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
@@ -4199,7 +5778,6 @@ async fn dispatch_iroha_runtime_upgrades_cancel(
     )
     .await
 }
-
 async fn dispatch_iroha_runtime_upgrades_action(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
@@ -4207,126 +5785,94 @@ async fn dispatch_iroha_runtime_upgrades_action(
     route_template: &str,
 ) -> Result<Value, String> {
     let upgrade_id = extract_runtime_upgrade_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("id".into(), Value::String(upgrade_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template(route_template, Some(&path_value))?;
-    let body = build_object_body_or_flat_shortcuts(
+    let route = single_path_route(route_template, "id", upgrade_id)?;
+    let body = build_required_object_body(arguments)?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
+    dispatch_route(
+        app,
+        inbound_headers,
+        Method::POST,
+        route.as_str(),
+        arguments.get("headers"),
+        body_bytes,
+        Some("application/json".to_owned()),
+        arguments
+            .get("accept")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    )
+    .await
+}
+fn parliament_json_body(arguments: &Map, context: &str) -> Result<Vec<u8>, String> {
+    reject_unknown_arguments(arguments, &["body", "headers", "accept"], context)?;
+    let body = arguments
+        .get("body")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("`body` must be an object for {context}"))?;
+    encode_mcp_json_body(
+        &Value::Object(body.clone()),
+        "encode Parliament request body",
+    )
+}
+async fn dispatch_iroha_gov_parliament_attempt_draft(
+    app: &SharedAppState,
+    inbound_headers: &HeaderMap,
+    arguments: &Map,
+) -> Result<Value, String> {
+    let body = parliament_json_body(arguments, "Parliament attempt draft")?;
+    dispatch_route(
+        app,
+        inbound_headers,
+        Method::POST,
+        iroha_torii_shared::route_catalog::runtime_governance::GOV_PARLIAMENT_ATTEMPT_DRAFT.path(),
+        arguments.get("headers"),
+        body,
+        Some("application/json".to_owned()),
+        arguments
+            .get("accept")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    )
+    .await
+}
+fn extract_parliament_attempt_id_argument(arguments: &Map) -> Result<String, String> {
+    reject_unknown_arguments(
         arguments,
-        &["body", "path", "id", "upgrade_id", "headers", "accept"],
+        &["path", "headers", "accept"],
+        "Parliament attempt read",
     )?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        route.as_str(),
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_ledger_headers(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let query = collect_query_arguments(arguments, &["query", "headers", "accept"])?;
-    let route = append_query("/v1/ledger/headers".to_owned(), query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_ledger_state_root(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let height = extract_height_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("height".into(), Value::String(height));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/ledger/state/{height}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_ledger_state_proof(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let height = extract_height_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("height".into(), Value::String(height));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/ledger/state-proof/{height}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_ledger_block_proof(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let height = extract_height_argument(arguments)?;
-    let entry_hash = extract_entry_hash_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("height".into(), Value::String(height));
-    path_args.insert("entry_hash".into(), Value::String(entry_hash));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template(
-        "/v1/ledger/block/{height}/proof/{entry_hash}",
-        Some(&path_value),
+    let path = arguments
+        .get("path")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "`path` must be an object for Parliament attempt read".to_owned())?;
+    reject_unknown_arguments(
+        path,
+        &["governance_attempt_id"],
+        "Parliament attempt read path",
     )?;
+    let attempt_id = path
+        .get("governance_attempt_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "string `path.governance_attempt_id` is required".to_owned())?;
+    require_governance_proposal_id_v1("governance attempt id", attempt_id)?;
+    if attempt_id.bytes().all(|byte| byte == b'0') {
+        return Err("`governance attempt id` must not be the zero identifier".to_owned());
+    }
+    Ok(attempt_id.to_owned())
+}
+async fn dispatch_iroha_gov_parliament_attempt_get(
+    app: &SharedAppState,
+    inbound_headers: &HeaderMap,
+    arguments: &Map,
+) -> Result<Value, String> {
+    let attempt_id = extract_parliament_attempt_id_argument(arguments)?;
+    let mut path = String::from("/v1/gov/parliament/attempts/");
+    path.push_str(&attempt_id);
     dispatch_route(
         app,
         inbound_headers,
         Method::GET,
-        route.as_str(),
+        &path,
         arguments.get("headers"),
         Vec::new(),
         None,
@@ -4337,99 +5883,20 @@ async fn dispatch_iroha_ledger_block_proof(
     )
     .await
 }
-
-async fn dispatch_iroha_bridge_finality_proof(
+async fn dispatch_iroha_gov_parliament_transition_draft(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    let height = extract_height_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("height".into(), Value::String(height));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/bridge/finality/{height}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_bridge_finality_bundle(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let height = extract_height_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("height".into(), Value::String(height));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/bridge/finality/bundle/{height}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_proofs_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let proof_id = extract_proof_record_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("id".into(), Value::String(proof_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/proofs/{id}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_proofs_query(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
+    let body = parliament_json_body(arguments, "Parliament transition draft")?;
     dispatch_route(
         app,
         inbound_headers,
         Method::POST,
-        "/v1/proofs/query",
+        iroha_torii_shared::route_catalog::runtime_governance::GOV_PARLIAMENT_TRANSITION_DRAFT
+            .path(),
         arguments.get("headers"),
-        body_bytes,
+        body,
         Some("application/json".to_owned()),
         arguments
             .get("accept")
@@ -4438,211 +5905,14 @@ async fn dispatch_iroha_proofs_query(
     )
     .await
 }
-
-async fn dispatch_iroha_proofs_retention(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/proofs/retention",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_contract_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let contract_address = extract_contract_address_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("contract_address".into(), Value::String(contract_address));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/gov/contracts/{contract_address}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_proposals_deploy_contract(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/gov/proposals/deploy-contract",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_proposals_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let id = extract_governance_entity_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("id".into(), Value::String(id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/gov/proposals/{id}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_locks_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let rid = extract_governance_entity_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("rid".into(), Value::String(rid));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/gov/locks/{rid}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_referenda_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let id = extract_governance_entity_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("id".into(), Value::String(id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/gov/referenda/{id}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_tally_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let id = extract_governance_entity_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("id".into(), Value::String(id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/gov/tally/{id}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_ballots_zk(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/gov/ballots/zk",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
 async fn dispatch_iroha_gov_ballots_zk_v1(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
+    let body = build_required_object_body(arguments)?;
+    require_borrowed_governance_selector_body(&body, "election_id")?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
     dispatch_route(
         app,
         inbound_headers,
@@ -4658,14 +5928,14 @@ async fn dispatch_iroha_gov_ballots_zk_v1(
     )
     .await
 }
-
 async fn dispatch_iroha_gov_ballots_zk_v1_ballot_proof(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
+    let body = build_required_object_body(arguments)?;
+    require_borrowed_governance_selector_body(&body, "election_id")?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
     dispatch_route(
         app,
         inbound_headers,
@@ -4681,14 +5951,14 @@ async fn dispatch_iroha_gov_ballots_zk_v1_ballot_proof(
     )
     .await
 }
-
 async fn dispatch_iroha_gov_ballots_plain(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
+    let body = build_required_object_body(arguments)?;
+    require_borrowed_governance_selector_body(&body, "referendum_id")?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
     dispatch_route(
         app,
         inbound_headers,
@@ -4704,436 +5974,6 @@ async fn dispatch_iroha_gov_ballots_plain(
     )
     .await
 }
-
-async fn dispatch_iroha_gov_protected_namespaces_list(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/gov/protected-namespaces",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_protected_namespaces_update(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/gov/protected-namespaces",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_unlocks_stats(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/gov/unlocks/stats",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_council_current(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/gov/council/current",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_citizens_count(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/gov/citizens",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_council_persist(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/gov/council/persist",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_council_replace(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/gov/council/replace",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_council_audit(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/gov/council/audit",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_council_derive_vrf(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/gov/council/derive-vrf",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_enact(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/gov/enact",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_gov_finalize(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/gov/finalize",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_aliases_resolve(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/aliases/resolve",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_aliases_resolve_index(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/aliases/resolve_index",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_aliases_by_account(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/aliases/by_account",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_contracts_code_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let code_hash = extract_code_hash_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("code_hash".into(), Value::String(code_hash));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/contracts/code/{code_hash}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_contracts_code_bytes_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let code_hash = extract_code_hash_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("code_hash".into(), Value::String(code_hash));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/contracts/code-bytes/{code_hash}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_contracts_deploy(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_iroha_contracts_post(app, inbound_headers, arguments, "/v1/contracts/deploy").await
-}
-
-async fn dispatch_iroha_contracts_deploy_bundle(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(
-        arguments,
-        &["body", "headers", "accept", "query", "dry_run"],
-    )?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    let query = deploy_bundle_query(arguments)?;
-    let route = append_query("/v1/contracts/deploy-bundle".to_owned(), query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        route.as_str(),
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_contracts_deploy_bundles_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let bundle_digest = extract_bundle_digest_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("bundle_digest".into(), Value::String(bundle_digest));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template(
-        "/v1/contracts/deploy-bundles/{bundle_digest}",
-        Some(&path_value),
-    )?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
 async fn dispatch_iroha_contracts_call(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
@@ -5141,30 +5981,62 @@ async fn dispatch_iroha_contracts_call(
 ) -> Result<Value, String> {
     dispatch_iroha_contracts_post(app, inbound_headers, arguments, "/v1/contracts/call").await
 }
-
 async fn dispatch_iroha_contracts_call_and_wait(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
+    const ALLOWED_ARGUMENTS: &[&str] = &[
+        "body",
+        "hash",
+        "timeout_ms",
+        "poll_interval_ms",
+        "status_accept",
+        "headers",
+        "accept",
+    ];
+    reject_unknown_arguments(
+        arguments,
+        ALLOWED_ARGUMENTS,
+        "canonical contract call-and-wait request",
+    )?;
     let timeout_ms = resolve_submit_wait_timeout_ms(arguments)?;
     let poll_interval_ms = resolve_submit_wait_poll_interval_ms(arguments)?;
-    let terminal_statuses = resolve_submit_wait_terminal_statuses(arguments)?;
-
-    let submit = dispatch_iroha_contracts_call(app, inbound_headers, arguments).await?;
+    let explicit_tx_hash = extract_optional_transaction_hash_argument(arguments)?;
+    let body = arguments
+        .get("body")
+        .ok_or_else(|| "`body` is required".to_owned())?;
+    body.as_object()
+        .ok_or_else(|| "`body` must be an object".to_owned())?;
+    let body_bytes = encode_mcp_json_body(body, "encode contract call request body")?;
+    let submit = dispatch_route(
+        app,
+        inbound_headers,
+        Method::POST,
+        "/v1/contracts/call",
+        arguments.get("headers"),
+        body_bytes,
+        Some("application/json".to_owned()),
+        arguments
+            .get("accept")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    )
+    .await?;
     let submit_status = submit.get("status").and_then(Value::as_u64).unwrap_or(0);
     if !(200..300).contains(&submit_status) {
         return Ok(submit);
     }
-
-    let tx_hash = extract_optional_transaction_hash_argument(arguments)
-        .or_else(|| extract_transaction_hash_from_submit_result(&submit).ok())
-        .ok_or_else(|| {
-            "could not resolve transaction hash; provide `hash`/`transaction_hash` explicitly"
-                .to_owned()
+    let submitted_hash;
+    let tx_hash = if let Some(hash) = explicit_tx_hash {
+        hash
+    } else {
+        submitted_hash = extract_transaction_hash_from_submit_result(&submit).map_err(|_| {
+            "could not resolve transaction hash; provide canonical `hash` explicitly".to_owned()
         })?;
-
-    wait_for_terminal_transaction_status(
+        &submitted_hash
+    };
+    wait_for_transaction_applied(
         app,
         inbound_headers,
         arguments,
@@ -5172,42 +6044,17 @@ async fn dispatch_iroha_contracts_call_and_wait(
         Some(submit),
         timeout_ms,
         poll_interval_ms,
-        terminal_statuses,
     )
     .await
 }
-
-async fn dispatch_iroha_contracts_state_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let query = collect_query_arguments(arguments, &["query", "headers", "accept"])?;
-    let route = append_query("/v1/contracts/state".to_owned(), query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
 async fn dispatch_iroha_contracts_post(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
     route: &str,
 ) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
+    let body = build_required_object_body(arguments)?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
     dispatch_route(
         app,
         inbound_headers,
@@ -5223,112 +6070,13 @@ async fn dispatch_iroha_contracts_post(
     )
     .await
 }
-
-async fn dispatch_iroha_accounts_list(
+async fn dispatch_iroha_accounts_onboard_submit(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    let query = collect_query_arguments(arguments, &["query", "headers", "accept"])?;
-    let route = append_query("/v1/accounts".to_owned(), query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_accounts_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let account_id = extract_account_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("account_id".into(), Value::String(account_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/accounts/{account_id}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_accounts_qr(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let account_id = extract_account_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("account_id".into(), Value::String(account_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/explorer/accounts/{account_id}/qr", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_accounts_query(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_query_envelope_body(arguments)?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/accounts/query",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_accounts_onboard(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_accounts_onboard_body(arguments)?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
+    let body = build_accounts_onboard_submit_body(arguments)?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
     dispatch_route(
         app,
         inbound_headers,
@@ -5344,20 +6092,63 @@ async fn dispatch_iroha_accounts_onboard(
     )
     .await
 }
-
-async fn dispatch_iroha_accounts_faucet(
+async fn dispatch_iroha_accounts_onboard_prepare(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    let body = build_accounts_faucet_body(arguments)?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
+    let body = build_accounts_onboard_prepare_body(arguments)?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
+    dispatch_route(
+        app,
+        inbound_headers,
+        Method::POST,
+        "/v1/accounts/onboard/prepare",
+        arguments.get("headers"),
+        body_bytes,
+        Some("application/json".to_owned()),
+        arguments
+            .get("accept")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    )
+    .await
+}
+async fn dispatch_iroha_accounts_faucet_prepare(
+    app: &SharedAppState,
+    inbound_headers: &HeaderMap,
+    arguments: &Map,
+) -> Result<Value, String> {
+    let body = build_accounts_faucet_prepare_body(arguments)?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
+    dispatch_route(
+        app,
+        inbound_headers,
+        Method::POST,
+        "/v1/accounts/faucet/prepare",
+        None,
+        body_bytes,
+        Some("application/json".to_owned()),
+        arguments
+            .get("accept")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    )
+    .await
+}
+async fn dispatch_iroha_accounts_faucet_submit(
+    app: &SharedAppState,
+    inbound_headers: &HeaderMap,
+    arguments: &Map,
+) -> Result<Value, String> {
+    let body = build_accounts_faucet_submit_body(arguments)?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
     dispatch_route(
         app,
         inbound_headers,
         Method::POST,
         "/v1/accounts/faucet",
-        arguments.get("headers"),
+        None,
         body_bytes,
         Some("application/json".to_owned()),
         arguments
@@ -5367,58 +6158,18 @@ async fn dispatch_iroha_accounts_faucet(
     )
     .await
 }
-
-async fn dispatch_iroha_account_transactions(
+async fn dispatch_iroha_accounts_onboard_plan(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    let account_id = extract_account_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("account_id".into(), Value::String(account_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/accounts/{account_id}/transactions", Some(&path_value))?;
-    let query = collect_query_arguments(
-        arguments,
-        &["path", "account_id", "query", "headers", "accept"],
-    )?;
-    let route = append_query(route, query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_account_transactions_query(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let account_id = extract_account_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("account_id".into(), Value::String(account_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template(
-        "/v1/accounts/{account_id}/transactions/query",
-        Some(&path_value),
-    )?;
-    let body = build_query_envelope_body(arguments)?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
+    let body = build_accounts_onboard_plan_body(arguments)?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
     dispatch_route(
         app,
         inbound_headers,
         Method::POST,
-        route.as_str(),
+        "/v1/accounts/onboard/plan",
         arguments.get("headers"),
         body_bytes,
         Some("application/json".to_owned()),
@@ -5429,55 +6180,30 @@ async fn dispatch_iroha_account_transactions_query(
     )
     .await
 }
-
-async fn dispatch_iroha_account_assets(
+async fn dispatch_iroha_musubi_v1(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
+    name: &str,
     arguments: &Map,
 ) -> Result<Value, String> {
-    let account_id = extract_account_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("account_id".into(), Value::String(account_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/accounts/{account_id}/assets", Some(&path_value))?;
-    let query = collect_query_arguments(
+    reject_unknown_arguments(
         arguments,
-        &["path", "account_id", "query", "headers", "accept"],
+        &["body", "headers", "accept"],
+        "Musubi V1 tool arguments",
     )?;
-    let route = append_query(route, query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_account_assets_query(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let account_id = extract_account_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("account_id".into(), Value::String(account_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/accounts/{account_id}/assets/query", Some(&path_value))?;
-    let body = build_query_envelope_body(arguments)?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
+    let definition = musubi_v1_tool_definition(name)
+        .ok_or_else(|| format!("unknown Musubi V1 tool `{name}`"))?;
+    let body = arguments
+        .get("body")
+        .ok_or_else(|| "`body` is required for typed Musubi V1 tools".to_owned())?;
+    body.as_object()
+        .ok_or_else(|| "`body` must be an object".to_owned())?;
+    let body_bytes = encode_mcp_json_body(body, "encode Musubi V1 request body")?;
     dispatch_route(
         app,
         inbound_headers,
         Method::POST,
-        route.as_str(),
+        definition.path,
         arguments.get("headers"),
         body_bytes,
         Some("application/json".to_owned()),
@@ -5488,369 +6214,13 @@ async fn dispatch_iroha_account_assets_query(
     )
     .await
 }
-
-async fn dispatch_iroha_account_permissions(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let account_id = extract_account_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("account_id".into(), Value::String(account_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/accounts/{account_id}/permissions", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_account_portfolio(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let uaid = extract_uaid_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("uaid".into(), Value::String(uaid));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/accounts/{uaid}/portfolio", Some(&path_value))?;
-    let query =
-        collect_query_arguments(arguments, &["path", "uaid", "query", "headers", "accept"])?;
-    let route = append_query(route, query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_domains_list(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let query = collect_query_arguments(arguments, &["query", "headers", "accept"])?;
-    let route = append_query("/v1/domains".to_owned(), query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_domains_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let domain_id = extract_domain_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("domain_id".into(), Value::String(domain_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/explorer/domains/{domain_id}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_domains_query(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_query_envelope_body(arguments)?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/domains/query",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_musubi_search(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let query = collect_musubi_query_arguments(
-        arguments,
-        &["query", "namespace", "include_yanked", "offset", "limit"],
-        true,
-    )?;
-    let query_value = Value::Object(query);
-    let route = append_query("/v1/musubi/packages".to_owned(), Some(&query_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_musubi_release_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_iroha_musubi_get_with_package_query(
-        app,
-        inbound_headers,
-        arguments,
-        "/v1/musubi/release",
-        &["package"],
-    )
-    .await
-}
-
-async fn dispatch_iroha_musubi_package_releases(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_iroha_musubi_get_with_package_query(
-        app,
-        inbound_headers,
-        arguments,
-        "/v1/musubi/releases",
-        &["package", "include_yanked"],
-    )
-    .await
-}
-
-async fn dispatch_iroha_musubi_package_versions(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_iroha_musubi_get_with_package_query(
-        app,
-        inbound_headers,
-        arguments,
-        "/v1/musubi/versions",
-        &["package"],
-    )
-    .await
-}
-
-async fn dispatch_iroha_musubi_alias_resolve(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let alias = extract_musubi_alias_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("alias".into(), Value::String(alias));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/musubi/aliases/{alias}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_musubi_instructions_publish_release(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_iroha_musubi_instruction_post(
-        app,
-        inbound_headers,
-        arguments,
-        "/v1/musubi/instructions/publish-release",
-    )
-    .await
-}
-
-async fn dispatch_iroha_musubi_instructions_yank_release(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_iroha_musubi_instruction_post(
-        app,
-        inbound_headers,
-        arguments,
-        "/v1/musubi/instructions/yank-release",
-    )
-    .await
-}
-
-async fn dispatch_iroha_musubi_instructions_set_alias(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_iroha_musubi_instruction_post(
-        app,
-        inbound_headers,
-        arguments,
-        "/v1/musubi/instructions/set-alias",
-    )
-    .await
-}
-
-async fn dispatch_iroha_musubi_instructions_assert_release_exists(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_iroha_musubi_instruction_post(
-        app,
-        inbound_headers,
-        arguments,
-        "/v1/musubi/instructions/assert-release-exists",
-    )
-    .await
-}
-
-async fn dispatch_iroha_musubi_get_with_package_query(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-    path: &str,
-    allowed_flat_keys: &[&str],
-) -> Result<Value, String> {
-    let query = collect_musubi_query_arguments(arguments, allowed_flat_keys, false)?;
-    let query_value = Value::Object(query);
-    let route = append_query(path.to_owned(), Some(&query_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_musubi_instruction_post(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-    path: &str,
-) -> Result<Value, String> {
-    let body = build_object_body_or_flat_shortcuts(arguments, &["body", "headers", "accept"])?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        path,
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_subscriptions_plans_list(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let query = collect_query_arguments(arguments, &["query", "headers", "accept"])?;
-    let route = append_query("/v1/subscriptions/plans".to_owned(), query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
 async fn dispatch_iroha_subscriptions_plans_create(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
     let body = build_object_body_or_default(arguments)?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
     dispatch_route(
         app,
         inbound_headers,
@@ -5866,37 +6236,31 @@ async fn dispatch_iroha_subscriptions_plans_create(
     )
     .await
 }
-
-async fn dispatch_iroha_subscriptions_list(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let query = collect_query_arguments(arguments, &["query", "headers", "accept"])?;
-    let route = append_query("/v1/subscriptions".to_owned(), query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
 async fn dispatch_iroha_subscriptions_create(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    let body = build_object_body_or_default(arguments)?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
+    reject_unknown_arguments(
+        arguments,
+        &["body", "headers", "accept"],
+        "subscription creation draft",
+    )?;
+    let body = build_required_exact_object_body(
+        arguments,
+        &[
+            "authority",
+            "subscription_id",
+            "plan_id",
+            "billing_trigger_id",
+            "usage_trigger_id",
+            "first_charge_ms",
+            "grant_usage_to_provider",
+        ],
+        &["authority", "subscription_id", "plan_id"],
+        "subscription creation draft body",
+    )?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
     dispatch_route(
         app,
         inbound_headers,
@@ -5912,65 +6276,34 @@ async fn dispatch_iroha_subscriptions_create(
     )
     .await
 }
-
-async fn dispatch_iroha_subscriptions_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let subscription_id = extract_subscription_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("subscription_id".into(), Value::String(subscription_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/subscriptions/{subscription_id}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
 async fn dispatch_iroha_subscriptions_cancel(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    dispatch_iroha_subscription_action(app, inbound_headers, arguments, "cancel").await
+    dispatch_iroha_subscription_draft_action(app, inbound_headers, arguments, "cancel").await
 }
-
 async fn dispatch_iroha_subscriptions_pause(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    dispatch_iroha_subscription_action(app, inbound_headers, arguments, "pause").await
+    dispatch_iroha_subscription_draft_action(app, inbound_headers, arguments, "pause").await
 }
-
 async fn dispatch_iroha_subscriptions_resume(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    dispatch_iroha_subscription_action(app, inbound_headers, arguments, "resume").await
+    dispatch_iroha_subscription_draft_action(app, inbound_headers, arguments, "resume").await
 }
-
 async fn dispatch_iroha_subscriptions_keep(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    dispatch_iroha_subscription_action(app, inbound_headers, arguments, "keep").await
+    dispatch_iroha_subscription_draft_action(app, inbound_headers, arguments, "keep").await
 }
-
 async fn dispatch_iroha_subscriptions_usage(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
@@ -5978,15 +6311,58 @@ async fn dispatch_iroha_subscriptions_usage(
 ) -> Result<Value, String> {
     dispatch_iroha_subscription_action(app, inbound_headers, arguments, "usage").await
 }
-
 async fn dispatch_iroha_subscriptions_charge_now(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    dispatch_iroha_subscription_action(app, inbound_headers, arguments, "charge-now").await
+    dispatch_iroha_subscription_draft_action(app, inbound_headers, arguments, "charge-now").await
 }
-
+async fn dispatch_iroha_subscription_draft_action(
+    app: &SharedAppState,
+    inbound_headers: &HeaderMap,
+    arguments: &Map,
+    action: &str,
+) -> Result<Value, String> {
+    reject_unknown_arguments(
+        arguments,
+        &["subscription_id", "body", "headers", "accept"],
+        "subscription action draft",
+    )?;
+    let subscription_id = extract_exact_subscription_id_argument(arguments)?;
+    let route = single_path_route(
+        format!("/v1/subscriptions/{{subscription_id}}/{action}").as_str(),
+        "subscription_id",
+        subscription_id,
+    )?;
+    let (body_fields, required_fields): (&[&str], &[&str]) = match action {
+        "pause" | "keep" => (&["authority"], &["authority"]),
+        "resume" | "charge-now" => (&["authority", "charge_at_ms"], &["authority"]),
+        "cancel" => (&["authority", "cancel_mode"], &["authority", "cancel_mode"]),
+        _ => return Err(format!("unsupported subscription draft action `{action}`")),
+    };
+    let body = build_required_exact_object_body(
+        arguments,
+        body_fields,
+        required_fields,
+        "subscription action draft body",
+    )?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
+    dispatch_route(
+        app,
+        inbound_headers,
+        Method::POST,
+        route.as_str(),
+        arguments.get("headers"),
+        body_bytes,
+        Some("application/json".to_owned()),
+        arguments
+            .get("accept")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    )
+    .await
+}
 async fn dispatch_iroha_subscription_action(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
@@ -5994,15 +6370,13 @@ async fn dispatch_iroha_subscription_action(
     action: &str,
 ) -> Result<Value, String> {
     let subscription_id = extract_subscription_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("subscription_id".into(), Value::String(subscription_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template(
+    let route = single_path_route(
         format!("/v1/subscriptions/{{subscription_id}}/{action}").as_str(),
-        Some(&path_value),
+        "subscription_id",
+        subscription_id,
     )?;
     let body = build_object_body_or_default(arguments)?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
+    let body_bytes = encode_mcp_json_body(&body, "encode request body")?;
     dispatch_route(
         app,
         inbound_headers,
@@ -6018,42 +6392,16 @@ async fn dispatch_iroha_subscription_action(
     )
     .await
 }
-
-async fn dispatch_iroha_asset_definitions(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let query = collect_query_arguments(arguments, &["query", "headers", "accept"])?;
-    let route = append_query("/v1/assets/definitions".to_owned(), query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
 async fn dispatch_iroha_asset_definitions_get(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
     let definition_id = extract_definition_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("definition_id".into(), Value::String(definition_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template(
+    let route = single_path_route(
         "/v1/explorer/asset-definitions/{definition_id}",
-        Some(&path_value),
+        "definition_id",
+        definition_id,
     )?;
     dispatch_route(
         app,
@@ -6070,399 +6418,6 @@ async fn dispatch_iroha_asset_definitions_get(
     )
     .await
 }
-
-async fn dispatch_iroha_asset_definitions_query(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_query_envelope_body(arguments)?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/assets/definitions/query",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_asset_holders(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let definition_id = extract_definition_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("definition_id".into(), Value::String(definition_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/assets/{definition_id}/holders", Some(&path_value))?;
-    let query = collect_query_arguments(
-        arguments,
-        &["path", "definition_id", "query", "headers", "accept"],
-    )?;
-    let route = append_query(route, query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_asset_holders_query(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let definition_id = extract_definition_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("definition_id".into(), Value::String(definition_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template(
-        "/v1/assets/{definition_id}/holders/query",
-        Some(&path_value),
-    )?;
-    let body = build_query_envelope_body(arguments)?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        route.as_str(),
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_assets_list(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let query = collect_query_arguments(arguments, &["query", "headers", "accept"])?;
-    let route = append_query("/v1/explorer/assets".to_owned(), query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_assets_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let asset_id = extract_asset_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("asset_id".into(), Value::String(asset_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/explorer/assets/{asset_id}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_nfts_list(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let query = collect_query_arguments(arguments, &["query", "headers", "accept"])?;
-    let route = append_query("/v1/explorer/nfts".to_owned(), query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_nfts_chain_list(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/nfts",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_nfts_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let nft_id = extract_nft_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("nft_id".into(), Value::String(nft_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/explorer/nfts/{nft_id}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_nfts_query(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_query_envelope_body(arguments)?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/nfts/query",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_rwas_list(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let query = collect_query_arguments(arguments, &["query", "headers", "accept"])?;
-    let route = append_query("/v1/explorer/rwas".to_owned(), query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_rwas_chain_list(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        "/v1/rwas",
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_rwas_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let rwa_id = extract_rwa_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("rwa_id".into(), Value::String(rwa_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/explorer/rwas/{rwa_id}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_rwas_query(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let body = build_query_envelope_body(arguments)?;
-    let body_bytes = json::to_vec(&body).map_err(|err| format!("encode request body: {err}"))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::POST,
-        "/v1/rwas/query",
-        arguments.get("headers"),
-        body_bytes,
-        Some("application/json".to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_transactions_list(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let query = collect_query_arguments(arguments, &["query", "headers", "accept"])?;
-    let route = append_query("/v1/explorer/transactions".to_owned(), query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_transactions_get(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let hash = extract_transaction_hash_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("hash".into(), Value::String(hash));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/explorer/transactions/{hash}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
-async fn dispatch_iroha_instructions_list(
-    app: &SharedAppState,
-    inbound_headers: &HeaderMap,
-    arguments: &Map,
-) -> Result<Value, String> {
-    let query = collect_query_arguments(arguments, &["query", "headers", "accept"])?;
-    let route = append_query("/v1/explorer/instructions".to_owned(), query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
-}
-
 async fn dispatch_iroha_instructions_get(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
@@ -6493,54 +6448,59 @@ async fn dispatch_iroha_instructions_get(
     )
     .await
 }
-
-async fn dispatch_iroha_blocks_list(
+fn dispatch_iroha_transactions_prepare(
     app: &SharedAppState,
-    inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    let query = collect_query_arguments(arguments, &["query", "headers", "accept"])?;
-    let route = append_query("/v1/explorer/blocks".to_owned(), query.as_ref())?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
+    let bytes = canonical_padded_base64_argument(arguments, "transaction_payload_base64")?;
+    transaction_artifacts::prepare_transaction_payload_bytes(app.state.network_id_ref(), &bytes)
+        .map(|artifact| artifact.to_mcp_value())
+        .map_err(|error| error.to_string())
 }
 
-async fn dispatch_iroha_blocks_get(
+fn dispatch_iroha_transactions_inspect(
     app: &SharedAppState,
-    inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    let identifier = extract_block_identifier_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("identifier".into(), Value::String(identifier));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/explorer/blocks/{identifier}", Some(&path_value))?;
-    dispatch_route(
-        app,
-        inbound_headers,
-        Method::GET,
-        route.as_str(),
-        arguments.get("headers"),
-        Vec::new(),
-        None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    )
-    .await
+    let (kind, field) = match (
+        arguments.contains_key("transaction_payload_base64"),
+        arguments.contains_key("signed_transaction_base64"),
+    ) {
+        (true, false) => (
+            transaction_artifacts::TransactionArtifactKind::TransactionPayload,
+            "transaction_payload_base64",
+        ),
+        (false, true) => (
+            transaction_artifacts::TransactionArtifactKind::SignedTransaction,
+            "signed_transaction_base64",
+        ),
+        _ => {
+            return Err(
+                "exactly one of transaction_payload_base64 or signed_transaction_base64 is required"
+                    .to_owned(),
+            );
+        }
+    };
+    let bytes = canonical_padded_base64_argument(arguments, field)?;
+    transaction_artifacts::inspect_transaction_artifact(app.state.network_id_ref(), kind, &bytes)
+        .map(|artifact| artifact.to_mcp_value())
+        .map_err(|error| error.to_string())
+}
+
+fn canonical_padded_base64_argument(arguments: &Map, field: &str) -> Result<Vec<u8>, String> {
+    let encoded = arguments
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{field} must be a string"))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.as_bytes())
+        .map_err(|error| format!("{field} must be canonical padded standard Base64: {error}"))?;
+    if bytes.is_empty() || base64::engine::general_purpose::STANDARD.encode(&bytes) != encoded {
+        return Err(format!(
+            "{field} must be non-empty canonical padded standard Base64"
+        ));
+    }
+    Ok(bytes)
 }
 
 async fn dispatch_iroha_transactions_submit(
@@ -6553,22 +6513,26 @@ async fn dispatch_iroha_transactions_submit(
         "versioned SignedTransaction",
         &["body_base64", "headers", "accept"],
     )?;
-    dispatch_route(
+    dispatch_iroha_transactions_submit_body(app, inbound_headers, arguments, body).await
+}
+async fn dispatch_iroha_transactions_submit_body(
+    app: &SharedAppState,
+    inbound_headers: &HeaderMap,
+    arguments: &Map,
+    body: Vec<u8>,
+) -> Result<Value, String> {
+    dispatch_route_borrowed(
         app,
         inbound_headers,
         Method::POST,
-        "/transaction",
+        iroha_torii_shared::route_catalog::pipeline::TRANSACTION.path(),
         arguments.get("headers"),
         body,
-        Some(crate::utils::NORITO_MIME_TYPE.to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        Some(crate::utils::NORITO_MIME_TYPE),
+        arguments.get("accept").and_then(Value::as_str),
     )
     .await
 }
-
 async fn dispatch_iroha_queries_submit(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
@@ -6579,22 +6543,18 @@ async fn dispatch_iroha_queries_submit(
         "versioned SignedQuery",
         &["body_base64", "headers", "accept"],
     )?;
-    dispatch_route(
+    dispatch_route_borrowed(
         app,
         inbound_headers,
         Method::POST,
-        "/query",
+        iroha_torii_shared::route_catalog::pipeline::QUERY.path(),
         arguments.get("headers"),
         body,
-        Some(crate::utils::NORITO_MIME_TYPE.to_owned()),
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        Some(crate::utils::NORITO_MIME_TYPE),
+        arguments.get("accept").and_then(Value::as_str),
     )
     .await
 }
-
 fn canonical_norito_body_base64(
     arguments: &Map,
     label: &str,
@@ -6605,14 +6565,15 @@ fn canonical_norito_body_base64(
         allowed_fields,
         &format!("canonical {label} submission"),
     )?;
+    decode_canonical_norito_body_base64(arguments, label)
+}
+fn decode_canonical_norito_body_base64(arguments: &Map, label: &str) -> Result<Vec<u8>, String> {
     let encoded = arguments
         .get("body_base64")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("body_base64 is required for canonical {label} submission"))?;
-    decode_base64_any(encoded)
-        .ok_or_else(|| "body_base64 must be valid base64/base64url".to_owned())
+    decode_base64_any(encoded, "body_base64 must be valid base64/base64url")
 }
-
 fn reject_unknown_arguments(
     arguments: &Map,
     allowed_fields: &[&str],
@@ -6628,95 +6589,196 @@ fn reject_unknown_arguments(
     }
     Ok(())
 }
-
-fn build_iso20022_payload_body(arguments: &Map) -> Result<(Vec<u8>, Option<String>), String> {
-    let mut adapted = arguments.clone();
-    if !adapted.contains_key("body_base64") && !adapted.contains_key("body") {
-        if let Some(xml) = arguments
-            .get("message_xml")
-            .or_else(|| arguments.get("xml"))
-            .and_then(Value::as_str)
-        {
-            adapted.insert(
-                "body_base64".into(),
-                Value::String(base64::engine::general_purpose::STANDARD.encode(xml.as_bytes())),
-            );
-            if !adapted.contains_key("content_type") {
-                adapted.insert(
-                    "content_type".into(),
-                    Value::String("application/xml".to_owned()),
-                );
-            }
-        }
-    }
-
-    if !adapted.contains_key("body_base64") && !adapted.contains_key("body") {
-        return Err("one of `body_base64`, `message_xml`, `xml`, or `body` is required".to_owned());
-    }
-
-    build_request_body(&adapted)
+fn build_iso20022_payload_body(arguments: &Map) -> Result<(Vec<u8>, Option<&str>), String> {
+    reject_unknown_arguments(
+        arguments,
+        &[
+            "body_base64",
+            "content_type",
+            "profile",
+            "operator_auth",
+            "accept",
+        ],
+        "ISO 20022 submission",
+    )?;
+    let encoded = arguments
+        .get("body_base64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "string `body_base64` is required for ISO 20022 submission".to_owned())?;
+    let body = decode_base64_any(
+        encoded,
+        "ISO 20022 `body_base64` must be valid base64/base64url",
+    )?;
+    let content_type = arguments
+        .get("content_type")
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| "`content_type` must be a string".to_owned())
+        })
+        .transpose()?
+        .or(Some("application/xml"));
+    Ok((body, content_type))
 }
-
+fn iso20022_operator_auth_headers(arguments: &Map) -> Result<Value, String> {
+    let auth = arguments
+        .get("operator_auth")
+        .ok_or_else(|| {
+            "`operator_auth` is required and must be signed for the exact inner ISO 20022 route"
+                .to_owned()
+        })?
+        .as_object()
+        .ok_or_else(|| "`operator_auth` must be an object".to_owned())?;
+    reject_unknown_arguments(
+        auth,
+        &["public_key", "timestamp_ms", "nonce", "signature"],
+        "ISO 20022 operator authentication",
+    )?;
+    let required_string = |name: &str| -> Result<&str, String> {
+        auth.get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("non-empty `operator_auth.{name}` is required"))
+    };
+    let timestamp_ms = auth
+        .get("timestamp_ms")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "unsigned integer `operator_auth.timestamp_ms` is required".to_owned())?;
+    let public_key = required_string("public_key")?;
+    let nonce = required_string("nonce")?;
+    let signature = required_string("signature")?;
+    let timestamp_ms =
+        try_render_u64_auth_header_value(timestamp_ms, "operator_auth.timestamp_ms")?;
+    validate_operator_auth_wire_values(public_key, &timestamp_ms, nonce, signature)?;
+    let public_key = try_copy_auth_header_value(public_key, "operator_auth.public_key")?;
+    let nonce = try_copy_auth_header_value(nonce, "operator_auth.nonce")?;
+    let signature = try_copy_auth_header_value(signature, "operator_auth.signature")?;
+    let mut headers = Map::new();
+    headers.insert(
+        "X-Iroha-Operator-Public-Key".to_owned(),
+        Value::String(public_key),
+    );
+    headers.insert(
+        "X-Iroha-Operator-Timestamp-Ms".to_owned(),
+        Value::String(timestamp_ms),
+    );
+    headers.insert("X-Iroha-Operator-Nonce".to_owned(), Value::String(nonce));
+    headers.insert(
+        "X-Iroha-Operator-Signature".to_owned(),
+        Value::String(signature),
+    );
+    Ok(Value::Object(headers))
+}
+fn iso20022_route_with_profile(base: &str, arguments: &Map) -> Result<String, String> {
+    let Some(raw_profile) = arguments.get("profile") else {
+        return Ok(base.to_owned());
+    };
+    let profile = raw_profile
+        .as_str()
+        .ok_or_else(|| "`profile` must be a string".to_owned())?
+        .trim();
+    if profile.is_empty() {
+        return Err("`profile` must not be empty".to_owned());
+    }
+    let profile_bytes = percent_encoded_path_component_len(profile)?;
+    let query_bytes = "profile="
+        .len()
+        .checked_add(profile_bytes)
+        .ok_or_else(|| "ISO 20022 profile query length overflow".to_owned())?;
+    if query_bytes > crate::app_auth::CANONICAL_REQUEST_MAX_RAW_QUERY_BYTES_V1 {
+        return Err("`profile` exceeds the canonical request query limit".to_owned());
+    }
+    let mut route = base.to_owned();
+    let additional = query_bytes
+        .checked_add(1)
+        .ok_or_else(|| "ISO 20022 profile route length overflow".to_owned())?;
+    route
+        .try_reserve_exact(additional)
+        .map_err(|_| "failed to reserve ISO 20022 profile route".to_owned())?;
+    route.push_str("?profile=");
+    try_append_percent_encoded_path_component(&mut route, profile)?;
+    Ok(route)
+}
 async fn dispatch_iroha_iso20022_pacs008_submit(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
+    let headers = iso20022_operator_auth_headers(arguments)?;
     let (body, content_type) = build_iso20022_payload_body(arguments)?;
-    dispatch_route(
+    let route = iso20022_route_with_profile("/v1/iso20022/pacs008", arguments)?;
+    dispatch_route_borrowed(
         app,
         inbound_headers,
         Method::POST,
-        "/v1/iso20022/pacs008",
-        arguments.get("headers"),
+        &route,
+        Some(&headers),
         body,
         content_type,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        arguments.get("accept").and_then(Value::as_str),
     )
     .await
 }
-
 async fn dispatch_iroha_iso20022_pacs009_submit(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
+    let headers = iso20022_operator_auth_headers(arguments)?;
     let (body, content_type) = build_iso20022_payload_body(arguments)?;
-    dispatch_route(
+    let route = iso20022_route_with_profile("/v1/iso20022/pacs009", arguments)?;
+    dispatch_route_borrowed(
         app,
         inbound_headers,
         Method::POST,
-        "/v1/iso20022/pacs009",
-        arguments.get("headers"),
+        &route,
+        Some(&headers),
         body,
         content_type,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        arguments.get("accept").and_then(Value::as_str),
     )
     .await
 }
-
+async fn dispatch_iroha_iso20022_lifecycle_submit(
+    app: &SharedAppState,
+    inbound_headers: &HeaderMap,
+    arguments: &Map,
+    route: &str,
+) -> Result<Value, String> {
+    let headers = iso20022_operator_auth_headers(arguments)?;
+    let (body, content_type) = build_iso20022_payload_body(arguments)?;
+    let route = iso20022_route_with_profile(route, arguments)?;
+    dispatch_route_borrowed(
+        app,
+        inbound_headers,
+        Method::POST,
+        &route,
+        Some(&headers),
+        body,
+        content_type,
+        arguments.get("accept").and_then(Value::as_str),
+    )
+    .await
+}
 async fn dispatch_iroha_iso20022_status_get(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
+    reject_unknown_arguments(
+        arguments,
+        &["path", "operator_auth", "accept"],
+        "ISO 20022 status request",
+    )?;
+    let headers = iso20022_operator_auth_headers(arguments)?;
     let msg_id = extract_iso20022_message_id_argument(arguments)?;
-    let mut path_args = Map::new();
-    path_args.insert("msg_id".into(), Value::String(msg_id));
-    let path_value = Value::Object(path_args);
-    let route = fill_path_template("/v1/iso20022/status/{msg_id}", Some(&path_value))?;
+    let route = single_path_route("/v1/iso20022/messages/{msg_id}", "msg_id", msg_id)?;
     dispatch_route(
         app,
         inbound_headers,
         Method::GET,
         route.as_str(),
-        arguments.get("headers"),
+        Some(&headers),
         Vec::new(),
         None,
         arguments
@@ -6726,7 +6788,6 @@ async fn dispatch_iroha_iso20022_status_get(
     )
     .await
 }
-
 async fn dispatch_iroha_transactions_submit_and_wait(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
@@ -6734,39 +6795,37 @@ async fn dispatch_iroha_transactions_submit_and_wait(
 ) -> Result<Value, String> {
     let timeout_ms = resolve_submit_wait_timeout_ms(arguments)?;
     let poll_interval_ms = resolve_submit_wait_poll_interval_ms(arguments)?;
-    let terminal_statuses = resolve_submit_wait_terminal_statuses(arguments)?;
-
     reject_unknown_arguments(
         arguments,
         &[
             "body_base64",
             "hash",
-            "transaction_hash",
             "timeout_ms",
             "poll_interval_ms",
-            "terminal_statuses",
             "status_accept",
             "headers",
             "accept",
         ],
         "canonical submit-and-wait transaction submission",
     )?;
-    let submit_arguments = canonical_submit_arguments(arguments);
+    let explicit_tx_hash = extract_optional_transaction_hash_argument(arguments)?;
+    let body = decode_canonical_norito_body_base64(arguments, "versioned SignedTransaction")?;
     let submit =
-        dispatch_iroha_transactions_submit(app, inbound_headers, &submit_arguments).await?;
+        dispatch_iroha_transactions_submit_body(app, inbound_headers, arguments, body).await?;
     let submit_status = submit.get("status").and_then(Value::as_u64).unwrap_or(0);
     if !(200..300).contains(&submit_status) {
         return Ok(submit);
     }
-
-    let tx_hash = extract_optional_transaction_hash_argument(arguments)
-        .or_else(|| extract_transaction_hash_from_submit_result(&submit).ok())
-        .ok_or_else(|| {
-            "could not resolve transaction hash; provide `hash`/`transaction_hash` explicitly"
-                .to_owned()
+    let submitted_hash;
+    let tx_hash = if let Some(hash) = explicit_tx_hash {
+        hash
+    } else {
+        submitted_hash = extract_transaction_hash_from_submit_result(&submit).map_err(|_| {
+            "could not resolve transaction hash; provide canonical `hash` explicitly".to_owned()
         })?;
-
-    wait_for_terminal_transaction_status(
+        &submitted_hash
+    };
+    wait_for_transaction_applied(
         app,
         inbound_headers,
         arguments,
@@ -6774,34 +6833,30 @@ async fn dispatch_iroha_transactions_submit_and_wait(
         Some(submit),
         timeout_ms,
         poll_interval_ms,
-        terminal_statuses,
     )
     .await
 }
-
-fn canonical_submit_arguments(arguments: &Map) -> Map {
-    let mut submit_arguments = Map::new();
-    for field in ["body_base64", "headers", "accept"] {
-        if let Some(value) = arguments.get(field) {
-            submit_arguments.insert(field.to_owned(), value.clone());
-        }
-    }
-    submit_arguments
-}
-
 async fn dispatch_iroha_transactions_wait(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
+    reject_unknown_arguments(
+        arguments,
+        &[
+            "query",
+            "timeout_ms",
+            "poll_interval_ms",
+            "status_accept",
+            "headers",
+            "accept",
+        ],
+        "canonical transaction wait request",
+    )?;
     let timeout_ms = resolve_submit_wait_timeout_ms(arguments)?;
     let poll_interval_ms = resolve_submit_wait_poll_interval_ms(arguments)?;
-    let terminal_statuses = resolve_submit_wait_terminal_statuses(arguments)?;
-    let tx_hash = extract_optional_transaction_hash_argument(arguments).ok_or_else(|| {
-        "`hash` is required (provide `hash`, `transaction_hash`, `query.hash`, or `query.transaction_hash`)".to_owned()
-    })?;
-
-    wait_for_terminal_transaction_status(
+    let tx_hash = extract_transaction_status_hash_argument(arguments)?;
+    wait_for_transaction_applied(
         app,
         inbound_headers,
         arguments,
@@ -6809,21 +6864,17 @@ async fn dispatch_iroha_transactions_wait(
         None,
         timeout_ms,
         poll_interval_ms,
-        terminal_statuses,
     )
     .await
 }
-
-#[allow(clippy::too_many_arguments)]
-async fn wait_for_terminal_transaction_status(
+async fn wait_for_transaction_applied(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
-    tx_hash: String,
-    submit: Option<Value>,
+    tx_hash: &str,
+    mut submit: Option<Value>,
     timeout_ms: u64,
     poll_interval_ms: u64,
-    terminal_statuses: Vec<String>,
 ) -> Result<Value, String> {
     let start = tokio::time::Instant::now();
     let timeout = Duration::from_millis(timeout_ms);
@@ -6834,126 +6885,144 @@ async fn wait_for_terminal_transaction_status(
         .get("status_accept")
         .or_else(|| arguments.get("accept"))
         .and_then(Value::as_str)
-        .unwrap_or("application/json")
-        .to_owned();
-
+        .unwrap_or("application/json");
     loop {
         attempts = attempts.saturating_add(1);
-
-        let mut status_arguments = Map::new();
-        status_arguments.insert("hash".into(), Value::String(tx_hash.clone()));
-        status_arguments.insert("accept".into(), Value::String(status_accept.clone()));
-        if let Some(headers) = arguments.get("headers") {
-            status_arguments.insert("headers".into(), headers.clone());
-        }
-
-        let status_result =
-            dispatch_iroha_transactions_status(app, inbound_headers, &status_arguments).await?;
-        let status_code = status_result
-            .get("status")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-
-        if (200..300).contains(&status_code) {
-            let kind = extract_pipeline_status_kind(&status_result).ok_or_else(|| {
-                "status polling response is missing `body.status.kind`".to_owned()
-            })?;
+        let status_result = dispatch_iroha_transaction_status_poll(
+            app,
+            inbound_headers,
+            tx_hash,
+            arguments.get("headers"),
+            status_accept,
+        )
+        .await?;
+        if exact_pipeline_status_poll_has_body(&status_result, tx_hash)? {
+            let status = decode_exact_global_pipeline_status(&status_result, tx_hash)?;
+            let kind = status.status.kind.as_str();
             last_kind = Some(kind.to_owned());
-            if is_terminal_pipeline_status(kind, &terminal_statuses) {
-                let mut out = Map::new();
-                out.insert("status".into(), Value::from(status_code));
-                out.insert("hash".into(), Value::String(tx_hash.clone()));
-                out.insert("terminal_kind".into(), Value::String(kind.to_owned()));
-                out.insert(
-                    "terminal_statuses".into(),
-                    Value::Array(
-                        terminal_statuses
-                            .iter()
-                            .cloned()
-                            .map(Value::String)
-                            .collect(),
-                    ),
+            if fixed_pipeline_status_is_applied(&status)
+                .map_err(|error| format!("transaction `{tx_hash}` {error}; last_status={kind}"))?
+            {
+                let elapsed_ms = start
+                    .elapsed()
+                    .as_millis()
+                    .min(u128::from(u64::MAX))
+                    .try_into()
+                    .unwrap_or(u64::MAX);
+                return build_transaction_applied_wait_result(
+                    tx_hash,
+                    attempts,
+                    elapsed_ms,
+                    submit.take(),
+                    status_result,
                 );
-                out.insert("attempts".into(), Value::from(attempts));
-                out.insert(
-                    "elapsed_ms".into(),
-                    Value::from(
-                        start
-                            .elapsed()
-                            .as_millis()
-                            .min(u128::from(u64::MAX))
-                            .try_into()
-                            .unwrap_or(u64::MAX),
-                    ),
-                );
-                if let Some(submit) = submit.as_ref() {
-                    out.insert("submit".into(), submit.clone());
-                }
-                out.insert("final".into(), status_result);
-                return Ok(Value::Object(out));
-            }
-        } else {
-            let retryable_http = status_code == 404 || status_code == 429 || status_code >= 500;
-            if let Some(kind) = extract_pipeline_status_kind(&status_result) {
-                last_kind = Some(kind.to_owned());
-            }
-            if !retryable_http {
-                return Ok(status_result);
             }
         }
-
         if start.elapsed() >= timeout {
             break;
         }
         let remaining = timeout.saturating_sub(start.elapsed());
         tokio::time::sleep(poll_interval.min(remaining)).await;
     }
-
-    let last_kind = last_kind
-        .map(|kind| format!(" (last status kind: `{kind}`)"))
-        .unwrap_or_default();
+    let last_kind = last_kind.map_or_else(
+        || " (last status kind: `not_observed`)".to_owned(),
+        |kind| format!(" (last status kind: `{kind}`)"),
+    );
     Err(format!(
-        "timed out waiting for terminal transaction status after {timeout_ms}ms for `{tx_hash}`{last_kind}"
+        "timed out waiting for state-resolved Applied after {timeout_ms}ms for `{tx_hash}`{last_kind}"
     ))
 }
-
+fn exact_pipeline_status_poll_has_body(
+    status_result: &Value,
+    tx_hash: &str,
+) -> Result<bool, String> {
+    let status_code = status_result
+        .get("status")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    match status_code {
+        200 => Ok(true),
+        404 => {
+            let content_type = status_result
+                .get("content_type")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !content_type
+                .split(';')
+                .next()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+            {
+                return Err("pipeline status absence requires application/json".to_owned());
+            }
+            let body = status_result
+                .get("body")
+                .ok_or_else(|| "pipeline status absence omitted its body".to_owned())?;
+            let _bounded = json::to_json_bounded_boxed(
+                body,
+                iroha_torii_shared::PIPELINE_TRANSACTION_STATUS_NOT_FOUND_MAX_BYTES,
+            )
+            .map_err(|error| format!("pipeline status absence exceeds its JSON bound: {error}"))?;
+            let envelope: iroha_torii_shared::ErrorEnvelope = json::from_value(body.clone())
+                .map_err(|error| {
+                    format!("invalid pipeline status absence ErrorEnvelope: {error}")
+                })?;
+            let hash = canonical_transaction_hash(tx_hash)?;
+            let expected = hash
+                .parse::<iroha_crypto::HashOf<iroha_data_model::transaction::SignedTransaction>>()
+                .map_err(|error| format!("invalid requested transaction hash: {error}"))?;
+            if envelope.code() != iroha_torii_shared::PIPELINE_TRANSACTION_STATUS_NOT_FOUND_CODE
+                || !envelope
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.pipeline_transaction_status_not_found.as_ref())
+                    .is_some_and(|absence| absence.matches(&expected, "global"))
+            {
+                return Err(
+                    "HTTP 404 does not establish exact global transaction status absence"
+                        .to_owned(),
+                );
+            }
+            Ok(false)
+        }
+        status_code => Err(format!(
+            "transaction `{tx_hash}` status poll returned HTTP {status_code}; expected exact HTTP 200 with a status payload or typed scoped HTTP 404 while pending"
+        )),
+    }
+}
+fn build_transaction_applied_wait_result(
+    tx_hash: &str,
+    attempts: u64,
+    elapsed_ms: u64,
+    submit: Option<Value>,
+    final_result: Value,
+) -> Result<Value, String> {
+    let mut out = Map::new();
+    out.insert("status".into(), Value::from(200_u64));
+    out.insert(
+        "hash".into(),
+        Value::String(try_copy_canonical_transaction_hash(tx_hash)?),
+    );
+    out.insert("terminal_kind".into(), Value::String("Applied".to_owned()));
+    out.insert("attempts".into(), Value::from(attempts));
+    out.insert("elapsed_ms".into(), Value::from(elapsed_ms));
+    if let Some(submit) = submit {
+        out.insert("submit".into(), submit);
+    }
+    out.insert("final".into(), final_result);
+    Ok(Value::Object(out))
+}
 async fn dispatch_iroha_transactions_status(
     app: &SharedAppState,
     inbound_headers: &HeaderMap,
     arguments: &Map,
 ) -> Result<Value, String> {
-    let mut query = collect_query_map(
-        arguments,
-        &["query", "headers", "accept", "hash", "transaction_hash"],
-    )?;
-    if !query
-        .get("hash")
-        .and_then(Value::as_str)
-        .is_some_and(|hash| !hash.is_empty())
-    {
-        if let Some(hash) = extract_optional_transaction_hash_argument(arguments) {
-            query.insert("hash".into(), Value::String(hash));
-        }
-    }
-    // Canonicalize alias query keys before route dispatch.
-    query.remove("transaction_hash");
-    if !query
-        .get("hash")
-        .and_then(Value::as_str)
-        .is_some_and(|hash| !hash.is_empty())
-    {
-        return Err(
-            "`hash` is required (provide `hash`, `transaction_hash`, `query.hash`, or `query.transaction_hash`)"
-                .to_owned(),
-        );
-    }
-
-    let query_value = Value::Object(query);
-    let route = append_query(
+    let tx_hash = extract_transaction_status_hash_argument(arguments)?;
+    let route = append_transaction_status_query(
         "/v1/pipeline/transactions/status".to_owned(),
-        Some(&query_value),
+        arguments,
+        tx_hash,
     )?;
-    dispatch_route(
+    dispatch_route_borrowed(
         app,
         inbound_headers,
         Method::GET,
@@ -6961,14 +7030,10 @@ async fn dispatch_iroha_transactions_status(
         arguments.get("headers"),
         Vec::new(),
         None,
-        arguments
-            .get("accept")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        arguments.get("accept").and_then(Value::as_str),
     )
     .await
 }
-
 fn resolve_submit_wait_timeout_ms(arguments: &Map) -> Result<u64, String> {
     let timeout_ms = match arguments.get("timeout_ms") {
         Some(value) => value
@@ -6986,7 +7051,6 @@ fn resolve_submit_wait_timeout_ms(arguments: &Map) -> Result<u64, String> {
     }
     Ok(timeout_ms)
 }
-
 fn resolve_submit_wait_poll_interval_ms(arguments: &Map) -> Result<u64, String> {
     let poll_interval_ms = match arguments.get("poll_interval_ms") {
         Some(value) => value
@@ -7001,169 +7065,80 @@ fn resolve_submit_wait_poll_interval_ms(arguments: &Map) -> Result<u64, String> 
     }
     Ok(poll_interval_ms)
 }
-
-fn resolve_submit_wait_terminal_statuses(arguments: &Map) -> Result<Vec<String>, String> {
-    let statuses = match arguments.get("terminal_statuses") {
-        Some(value) => {
-            let array = value
-                .as_array()
-                .ok_or_else(|| "`terminal_statuses` must be an array of strings".to_owned())?;
-            if array.is_empty() {
-                return Err("`terminal_statuses` must not be empty".to_owned());
-            }
-            let mut out = Vec::with_capacity(array.len());
-            for value in array {
-                let status = value
-                    .as_str()
-                    .ok_or_else(|| "`terminal_statuses` must be an array of strings".to_owned())?;
-                if !SUPPORTED_PIPELINE_STATUS_KINDS
-                    .iter()
-                    .any(|known| known.eq_ignore_ascii_case(status))
-                {
-                    return Err(format!(
-                        "unsupported terminal status `{status}` (supported: {})",
-                        SUPPORTED_PIPELINE_STATUS_KINDS.join(", ")
-                    ));
-                }
-                out.push(status.to_owned());
-            }
-            out
-        }
-        None => DEFAULT_TX_SUBMIT_WAIT_TERMINAL_STATUSES
-            .iter()
-            .map(|status| (*status).to_owned())
-            .collect(),
-    };
-    Ok(statuses)
-}
-
-fn extract_optional_transaction_hash_argument(arguments: &Map) -> Option<String> {
-    if let Some(query) = arguments.get("query").and_then(Value::as_object)
-        && let Some(hash) = query.get("hash").and_then(Value::as_str)
-        && !hash.is_empty()
-    {
-        return Some(hash.to_owned());
-    }
-    if let Some(query) = arguments.get("query").and_then(Value::as_object)
-        && let Some(hash) = query.get("transaction_hash").and_then(Value::as_str)
-        && !hash.is_empty()
-    {
-        return Some(hash.to_owned());
-    }
-
-    arguments
-        .get("hash")
-        .or_else(|| arguments.get("transaction_hash"))
-        .and_then(Value::as_str)
-        .filter(|hash| !hash.is_empty())
-        .map(str::to_owned)
-}
-
-fn extract_connect_sid_argument(arguments: &Map) -> Result<&str, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(sid) = path.get("sid").and_then(Value::as_str)
-            && !sid.is_empty()
-        {
-            return Ok(sid);
-        }
-        if let Some(sid) = path.get("session_id").and_then(Value::as_str)
-            && !sid.is_empty()
-        {
-            return Ok(sid);
-        }
-    }
-
-    arguments
-        .get("sid")
-        .or_else(|| arguments.get("session_id"))
-        .and_then(Value::as_str)
-        .filter(|sid| !sid.is_empty())
-        .ok_or_else(|| {
-            "`sid` is required (provide `sid`, `session_id`, `path.sid`, or `path.session_id`)"
-                .to_owned()
-        })
-}
-
-fn extract_optional_connect_sid_argument(arguments: &Map) -> Result<Option<&str>, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(sid) = path.get("sid").and_then(Value::as_str)
-            && !sid.is_empty()
-        {
-            return Ok(Some(sid));
-        }
-        if let Some(sid) = path.get("session_id").and_then(Value::as_str)
-            && !sid.is_empty()
-        {
-            return Ok(Some(sid));
-        }
-    }
-
-    Ok(arguments
-        .get("sid")
-        .or_else(|| arguments.get("session_id"))
-        .and_then(Value::as_str)
-        .filter(|sid| !sid.is_empty()))
-}
-
-fn connect_management_headers(arguments: &Map) -> Result<Option<Value>, String> {
-    let token = arguments
-        .get("token_management")
-        .or_else(|| arguments.get("tokenManagement"))
-        .and_then(Value::as_str)
-        .filter(|token| !token.is_empty());
-    let Some(token) = token else {
-        return Ok(arguments.get("headers").cloned());
-    };
-
-    let mut headers = match arguments.get("headers") {
-        Some(Value::Object(headers)) => headers.clone(),
-        Some(_) => return Err("`headers` must be an object".to_owned()),
-        None => Map::new(),
-    };
-    if !headers.contains_key("Authorization") && !headers.contains_key("authorization") {
-        headers.insert(
-            "Authorization".into(),
-            Value::String(format!("Bearer {token}")),
+fn extract_optional_transaction_hash_argument(arguments: &Map) -> Result<Option<&str>, String> {
+    if arguments.contains_key("transaction_hash") || arguments.contains_key("query") {
+        return Err(
+            "optional transaction hash accepts only the exact top-level `hash` field".to_owned(),
         );
     }
-    Ok(Some(Value::Object(headers)))
-}
-
-fn extract_vpn_session_id_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(session_id) = path.get("session_id").and_then(Value::as_str)
-            && !session_id.is_empty()
-        {
-            return Ok(session_id.to_owned());
-        }
-        if let Some(session_id) = path.get("id").and_then(Value::as_str)
-            && !session_id.is_empty()
-        {
-            return Ok(session_id.to_owned());
-        }
-    }
-
     arguments
+        .get("hash")
+        .and_then(Value::as_str)
+        .filter(|hash| !hash.is_empty())
+        .map(canonical_transaction_hash)
+        .transpose()
+}
+fn extract_transaction_status_hash_argument(arguments: &Map) -> Result<&str, String> {
+    if arguments.contains_key("hash") || arguments.contains_key("transaction_hash") {
+        return Err("transaction status accepts only the exact `query.hash` field".to_owned());
+    }
+    let query = arguments
+        .get("query")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "`query` must be an object".to_owned())?;
+    reject_unknown_arguments(query, &["hash"], "transaction status query")?;
+    let hash = query
+        .get("hash")
+        .and_then(Value::as_str)
+        .filter(|hash| !hash.is_empty())
+        .ok_or_else(|| "non-empty `query.hash` is required".to_owned())?;
+    canonical_transaction_hash(hash)
+}
+fn canonical_transaction_hash(hash: &str) -> Result<&str, String> {
+    let marker_is_set = hash
+        .as_bytes()
+        .last()
+        .is_some_and(|byte| matches!(byte, b'1' | b'3' | b'5' | b'7' | b'9' | b'b' | b'd' | b'f'));
+    if hash.len() != CANONICAL_TRANSACTION_HASH_HEX_BYTES
+        || !hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        || !marker_is_set
+    {
+        return Err(format!(
+            "transaction hash must be exactly {CANONICAL_TRANSACTION_HASH_HEX_BYTES} lowercase hexadecimal digits with the Iroha hash marker set"
+        ));
+    }
+    Ok(hash)
+}
+fn try_copy_canonical_transaction_hash(hash: &str) -> Result<String, String> {
+    let hash = canonical_transaction_hash(hash)?;
+    let mut owned = String::new();
+    owned
+        .try_reserve_exact(hash.len())
+        .map_err(|_| "failed to reserve canonical transaction hash".to_owned())?;
+    owned.push_str(hash);
+    Ok(owned)
+}
+fn canonical_connect_sid_argument(arguments: &Map) -> Result<&str, String> {
+    decode_canonical(arguments, "sid", 32)?;
+    required_string(arguments, "sid")
+}
+fn extract_vpn_session_id_argument(arguments: &Map) -> Result<String, String> {
+    let session_id = arguments
         .get("session_id")
-        .or_else(|| arguments.get("id"))
         .and_then(Value::as_str)
         .filter(|session_id| !session_id.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            "`session_id` is required (provide `session_id`, `id`, `path.session_id`, or `path.id`)"
-                .to_owned()
-        })
+        .ok_or_else(|| "non-empty `session_id` is required".to_owned())?;
+    if session_id.len() != 32
+        || !session_id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("`session_id` must be exactly 32 lowercase hexadecimal digits".to_owned());
+    }
+    Ok(session_id.to_owned())
 }
-
 fn extract_transaction_hash_from_submit_result(submit_result: &Value) -> Result<String, String> {
     let status = submit_result
         .get("status")
@@ -7174,828 +7149,336 @@ fn extract_transaction_hash_from_submit_result(submit_result: &Value) -> Result<
             "submit response status `{status}` is not successful"
         ));
     }
-
     let body = submit_result
         .get("body")
         .ok_or_else(|| "submit response missing `body`".to_owned())?;
-
+    if let Some(hash) = body.get("tx_hash_hex").and_then(Value::as_str) {
+        return try_copy_canonical_transaction_hash(hash);
+    }
     if let Some(hash) = body
         .get("payload")
-        .and_then(Value::as_object)
-        .and_then(|payload| payload.get("tx_hash"))
+        .and_then(|payload| payload.get("signed_transaction_hash"))
         .and_then(Value::as_str)
-        .or_else(|| body.get("tx_hash_hex").and_then(Value::as_str))
-        .or_else(|| body.get("tx_hash").and_then(Value::as_str))
-        .or_else(|| body.get("transaction_hash").and_then(Value::as_str))
-        .or_else(|| body.get("hash").and_then(Value::as_str))
-        .filter(|hash| !hash.is_empty())
     {
-        return Ok(hash.to_owned());
+        return try_copy_canonical_transaction_hash(hash);
     }
-
-    if let Some(encoded_receipt) = body.as_str() {
-        if let Some(hash) = decode_transaction_hash_from_receipt_base64(encoded_receipt) {
-            return Ok(hash);
-        }
+    if let Some(encoded) = body.as_str().filter(|body| !body.is_empty()) {
+        let bytes = decode_base64_any(
+            encoded,
+            "submission response body is not valid base64/base64url",
+        )?;
+        let receipt: iroha_data_model::transaction::TransactionSubmissionReceipt =
+            norito::decode_from_bytes(&bytes)
+                .map_err(|err| format!("decode submission receipt: {err}"))?;
+        let hash = receipt
+            .payload
+            .signed_transaction_hash
+            .as_ref()
+            .ok_or_else(|| "submission receipt is missing its signed transaction hash".to_owned())?
+            .to_string();
+        return try_copy_canonical_transaction_hash(&hash);
     }
-
-    Err("unable to extract transaction hash from submission response".to_owned())
+    Err("submission response missing exact signed transaction hash field (`tx_hash_hex`, `payload.signed_transaction_hash`, or base64 Norito receipt body)".to_owned())
 }
-
-fn decode_transaction_hash_from_receipt_base64(encoded_receipt: &str) -> Option<String> {
-    let bytes = decode_base64_any(encoded_receipt)?;
-    let receipt: iroha_data_model::transaction::TransactionSubmissionReceipt =
-        norito::decode_from_bytes(&bytes).ok()?;
-    Some(receipt.payload.tx_hash.to_string())
+fn decode_exact_global_pipeline_status(
+    status_result: &Value,
+    expected_hash: &str,
+) -> Result<PipelineTransactionStatusResponse, String> {
+    let body = status_result
+        .get("body")
+        .ok_or_else(|| "status polling response is missing `body`".to_owned())?;
+    let status = json::from_value::<PipelineTransactionStatusResponse>(body.clone())
+        .map_err(|error| format!("status polling response is not exact V1 JSON: {error}"))?;
+    canonical_transaction_hash(&status.hash)
+        .map_err(|error| format!("status polling response hash is not canonical: {error}"))?;
+    if status.hash != expected_hash {
+        return Err(format!(
+            "status polling response hash `{}` does not match requested `{expected_hash}`",
+            status.hash
+        ));
+    }
+    if status.scope != "global" {
+        return Err(format!(
+            "status polling response scope must be exact `global`, got `{}`",
+            status.scope
+        ));
+    }
+    if !matches!(status.resolved_from.as_str(), "cache" | "queue" | "state") {
+        return Err(format!(
+            "status polling response has unknown resolution source `{}`",
+            status.resolved_from
+        ));
+    }
+    Ok(status)
 }
-
-fn extract_pipeline_status_kind(status_result: &Value) -> Option<&str> {
-    let body = status_result.get("body")?;
-    body.get("status")
+fn fixed_pipeline_status_is_applied(
+    status: &PipelineTransactionStatusResponse,
+) -> Result<bool, String> {
+    match status.status.kind.as_str() {
+        "Applied" => Ok(status.resolved_from == "state"),
+        "Rejected" | "Expired" if status.resolved_from == "state" => Err(format!(
+            "reached fixed terminal failure status `{}` (resolved_from={})",
+            status.status.kind, status.resolved_from
+        )),
+        "Queued" | "Approved" | "Committed" | "Rejected" | "Expired" => Ok(false),
+        other => Err(format!("returned unsupported exact status kind `{other}`")),
+    }
+}
+fn extract_canonical_path_string_argument(
+    arguments: &Map,
+    canonical_field: &str,
+) -> Result<String, String> {
+    arguments
+        .get("path")
         .and_then(Value::as_object)
-        .and_then(|status| status.get("kind"))
+        .and_then(|path| path.get(canonical_field))
         .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("string `path.{canonical_field}` is required"))
 }
-
-fn is_terminal_pipeline_status(status: &str, terminal_statuses: &[String]) -> bool {
-    terminal_statuses
-        .iter()
-        .any(|terminal| terminal.eq_ignore_ascii_case(status))
+fn extract_canonical_path_value_argument(
+    arguments: &Map,
+    canonical_field: &str,
+) -> Result<String, String> {
+    arguments
+        .get("path")
+        .and_then(Value::as_object)
+        .and_then(|path| path.get(canonical_field))
+        .and_then(value_to_string)
+        .ok_or_else(|| format!("scalar `path.{canonical_field}` is required"))
 }
-
 fn extract_account_id_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(account_id) = path.get("account_id").and_then(Value::as_str) {
-            return Ok(account_id.to_owned());
-        }
-    }
-    arguments
-        .get("account_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            "`account_id` is required (provide `account_id` or `path.account_id`)".to_owned()
-        })
+    extract_canonical_path_string_argument(arguments, "account_id")
 }
-
 fn extract_uaid_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(uaid) = path.get("uaid").and_then(Value::as_str) {
-            return Ok(uaid.to_owned());
-        }
-    }
-    arguments
-        .get("uaid")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| "`uaid` is required (provide `uaid` or `path.uaid`)".to_owned())
+    extract_canonical_path_string_argument(arguments, "uaid")
 }
-
 fn extract_domain_id_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(domain_id) = path.get("domain_id").and_then(Value::as_str) {
-            return Ok(domain_id.to_owned());
-        }
-    }
-    arguments
-        .get("domain_id")
-        .or_else(|| arguments.get("domain"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            "`domain_id` is required (provide `domain_id`, `domain`, or `path.domain_id`)"
-                .to_owned()
-        })
+    extract_canonical_path_string_argument(arguments, "domain_id")
 }
-
 fn extract_subscription_id_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(subscription_id) = path.get("subscription_id").and_then(Value::as_str) {
-            return Ok(subscription_id.to_owned());
-        }
+    extract_canonical_path_string_argument(arguments, "subscription_id")
+}
+fn extract_exact_subscription_id_argument(arguments: &Map) -> Result<String, String> {
+    if arguments.contains_key("id") || arguments.contains_key("path") {
+        return Err(
+            "subscription draft actions accept only the exact top-level `subscription_id` field"
+                .to_owned(),
+        );
     }
     arguments
         .get("subscription_id")
-        .or_else(|| arguments.get("id"))
         .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| {
-            "`subscription_id` is required (provide `subscription_id`, `id`, or `path.subscription_id`)".to_owned()
-        })
+        .ok_or_else(|| "non-empty `subscription_id` is required".to_owned())
 }
-
 fn extract_iso20022_message_id_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(msg_id) = path.get("msg_id").and_then(Value::as_str) {
-            return Ok(msg_id.to_owned());
-        }
-    }
-    arguments
-        .get("msg_id")
-        .or_else(|| arguments.get("message_id"))
-        .or_else(|| arguments.get("id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            "`msg_id` is required (provide `msg_id`, `message_id`, `id`, or `path.msg_id`)"
-                .to_owned()
-        })
+    extract_canonical_path_string_argument(arguments, "msg_id")
 }
-
 fn extract_ticket_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(ticket) = path.get("ticket").and_then(Value::as_str) {
-            return Ok(ticket.to_owned());
-        }
-    }
-    arguments
-        .get("ticket")
-        .or_else(|| arguments.get("manifest_ticket"))
-        .or_else(|| arguments.get("id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            "`ticket` is required (provide `ticket`, `manifest_ticket`, `id`, or `path.ticket`)"
-                .to_owned()
-        })
+    extract_canonical_path_string_argument(arguments, "ticket")
 }
-
-fn extract_proof_record_id_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(proof_id) = path.get("id").and_then(Value::as_str) {
-            return Ok(proof_id.to_owned());
-        }
+fn require_governance_selector_v1(label: &str, value: &str) -> Result<(), String> {
+    if !iroha_data_model::governance::is_valid_governance_selector_v1(value) {
+        return Err(format!(
+            "`{label}` must match {}",
+            iroha_data_model::governance::GOVERNANCE_SELECTOR_V1_PATTERN
+        ));
     }
-    arguments
-        .get("id")
-        .or_else(|| arguments.get("proof_id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| "`id` is required (provide `id`, `proof_id`, or `path.id`)".to_owned())
+    Ok(())
 }
-
-fn extract_governance_entity_id_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(id) = path.get("id").and_then(Value::as_str) {
-            return Ok(id.to_owned());
-        }
-        if let Some(rid) = path.get("rid").and_then(Value::as_str) {
-            return Ok(rid.to_owned());
-        }
+fn require_governance_proposal_id_v1(label: &str, value: &str) -> Result<(), String> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!(
+            "`{label}` must be exactly 64 lowercase hexadecimal digits"
+        ));
     }
-    arguments
-        .get("id")
-        .or_else(|| arguments.get("rid"))
-        .or_else(|| arguments.get("proposal_id"))
-        .or_else(|| arguments.get("referendum_id"))
-        .or_else(|| arguments.get("tally_id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            "`id` is required (provide `id`, `rid`, `proposal_id`, `referendum_id`, `tally_id`, `path.id`, or `path.rid`)".to_owned()
-        })
+    Ok(())
 }
-
-fn extract_runtime_upgrade_id_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(upgrade_id) = path.get("id").and_then(Value::as_str) {
-            return Ok(upgrade_id.to_owned());
-        }
-    }
-    arguments
-        .get("id")
-        .or_else(|| arguments.get("upgrade_id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| "`id` is required (provide `id`, `upgrade_id`, or `path.id`)".to_owned())
-}
-
-fn extract_height_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(height) = path.get("height").and_then(value_to_string) {
-            return Ok(height);
-        }
-    }
-    arguments
-        .get("height")
-        .or_else(|| arguments.get("block_height"))
-        .and_then(value_to_string)
-        .ok_or_else(|| {
-            "`height` is required (provide `height`, `block_height`, or `path.height`)".to_owned()
-        })
-}
-
-fn extract_view_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(view) = path.get("view").and_then(value_to_string) {
-            return Ok(view);
-        }
-    }
-    arguments
-        .get("view")
-        .and_then(value_to_string)
-        .ok_or_else(|| "`view` is required (provide `view` or `path.view`)".to_owned())
-}
-
-fn extract_epoch_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(epoch) = path.get("epoch").and_then(value_to_string) {
-            return Ok(epoch);
-        }
-    }
-    arguments
-        .get("epoch")
-        .and_then(value_to_string)
-        .ok_or_else(|| "`epoch` is required (provide `epoch` or `path.epoch`)".to_owned())
-}
-
-fn extract_entry_hash_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(entry_hash) = path.get("entry_hash").and_then(Value::as_str) {
-            return Ok(entry_hash.to_owned());
-        }
-    }
-    arguments
-        .get("entry_hash")
-        .or_else(|| arguments.get("tx_hash"))
-        .or_else(|| arguments.get("hash"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            "`entry_hash` is required (provide `entry_hash`, `tx_hash`, `hash`, or `path.entry_hash`)".to_owned()
-        })
-}
-
-fn extract_definition_id_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(definition_id) = path.get("definition_id").and_then(Value::as_str) {
-            return Ok(definition_id.to_owned());
-        }
-    }
-    arguments
-        .get("definition_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            "`definition_id` is required (provide `definition_id` or `path.definition_id`)"
-                .to_owned()
-        })
-}
-
-fn extract_asset_id_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(asset_id) = path.get("asset_id").and_then(Value::as_str) {
-            return Ok(asset_id.to_owned());
-        }
-    }
-    arguments
-        .get("asset_id")
-        .or_else(|| arguments.get("id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            "`asset_id` is required (provide `asset_id`, `id`, or `path.asset_id`)".to_owned()
-        })
-}
-
-fn extract_nft_id_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(nft_id) = path.get("nft_id").and_then(Value::as_str) {
-            return Ok(nft_id.to_owned());
-        }
-    }
-    arguments
-        .get("nft_id")
-        .or_else(|| arguments.get("id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| "`nft_id` is required (provide `nft_id`, `id`, or `path.nft_id`)".to_owned())
-}
-
-fn extract_rwa_id_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(rwa_id) = path.get("rwa_id").and_then(Value::as_str) {
-            return Ok(rwa_id.to_owned());
-        }
-    }
-    arguments
-        .get("rwa_id")
-        .or_else(|| arguments.get("id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| "`rwa_id` is required (provide `rwa_id`, `id`, or `path.rwa_id`)".to_owned())
-}
-
-fn extract_bundle_id_hex_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(bundle_id_hex) = path.get("bundle_id_hex").and_then(Value::as_str) {
-            return Ok(bundle_id_hex.to_owned());
-        }
-    }
-    arguments
-        .get("bundle_id_hex")
-        .or_else(|| arguments.get("bundle_id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            "`bundle_id_hex` is required (provide `bundle_id_hex`, `bundle_id`, or `path.bundle_id_hex`)".to_owned()
-        })
-}
-
-fn extract_offline_bundle_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(bundle) = path.get("bundle").and_then(Value::as_str)
-            && !bundle.is_empty()
-        {
-            return Ok(bundle.to_owned());
-        }
-        if let Some(bundle_id) = path.get("bundle_id").and_then(Value::as_str)
-            && !bundle_id.is_empty()
-        {
-            return Ok(bundle_id.to_owned());
-        }
-    }
-    arguments
-        .get("bundle")
-        .or_else(|| arguments.get("bundle_id"))
-        .or_else(|| arguments.get("id"))
-        .and_then(Value::as_str)
-        .filter(|bundle| !bundle.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            "`bundle` is required (provide `bundle`, `bundle_id`, `id`, `path.bundle`, or `path.bundle_id`)".to_owned()
-        })
-}
-
-fn extract_certificate_id_hex_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(certificate_id_hex) = path.get("certificate_id_hex").and_then(Value::as_str) {
-            return Ok(certificate_id_hex.to_owned());
-        }
-    }
-    arguments
-        .get("certificate_id_hex")
-        .or_else(|| arguments.get("certificate_id"))
-        .or_else(|| arguments.get("id"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            "`certificate_id_hex` is required (provide `certificate_id_hex`, `certificate_id`, `id`, or `path.certificate_id_hex`)".to_owned()
-        })
-}
-
-fn extract_transaction_hash_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(hash) = path.get("hash").and_then(Value::as_str) {
-            return Ok(hash.to_owned());
-        }
-        if let Some(hash) = path.get("transaction_hash").and_then(Value::as_str) {
-            return Ok(hash.to_owned());
-        }
-    }
-    arguments
-        .get("hash")
-        .or_else(|| arguments.get("transaction_hash"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            "`hash` is required (provide `hash`, `transaction_hash`, `path.hash`, or `path.transaction_hash`)".to_owned()
-        })
-}
-
-fn extract_code_hash_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(code_hash) = path.get("code_hash").and_then(Value::as_str) {
-            return Ok(code_hash.to_owned());
-        }
-    }
-    arguments
-        .get("code_hash")
-        .or_else(|| arguments.get("hash"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            "`code_hash` is required (provide `code_hash`, `hash`, or `path.code_hash`)".to_owned()
-        })
-}
-
-fn extract_bundle_digest_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(bundle_digest) = path.get("bundle_digest").and_then(Value::as_str) {
-            return Ok(bundle_digest.to_owned());
-        }
-    }
-    arguments
-        .get("bundle_digest")
-        .or_else(|| arguments.get("digest"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            "`bundle_digest` is required (provide `bundle_digest`, `digest`, or `path.bundle_digest`)".to_owned()
-        })
-}
-
-fn deploy_bundle_query(arguments: &Map) -> Result<Option<Value>, String> {
-    let mut query = Map::new();
-    if let Some(raw_query) = arguments.get("query") {
-        let raw_query = raw_query
-            .as_object()
-            .ok_or_else(|| "`query` must be an object".to_owned())?;
-        if let Some(dry_run) = raw_query.get("dry_run") {
-            query.insert("dry_run".to_owned(), dry_run.clone());
-        }
-    } else if let Some(dry_run) = arguments.get("dry_run") {
-        query.insert("dry_run".to_owned(), dry_run.clone());
-    }
-    if query.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(Value::Object(query)))
-}
-
-fn extract_contract_address_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(contract_address) = path.get("contract_address").and_then(Value::as_str) {
-            return Ok(contract_address.to_owned());
-        }
-    }
-    arguments
-        .get("contract_address")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            "`contract_address` is required (provide `contract_address` or `path.contract_address`)"
-                .to_owned()
-        })
-}
-
-fn extract_instruction_index_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(index) = path.get("index").and_then(value_to_string) {
-            return Ok(index);
-        }
-    }
-    arguments
-        .get("index")
-        .or_else(|| arguments.get("instruction_index"))
-        .and_then(value_to_string)
-        .ok_or_else(|| {
-            "`index` is required (provide `index`, `instruction_index`, or `path.index`)".to_owned()
-        })
-}
-
-fn extract_block_identifier_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(identifier) = path.get("identifier").and_then(value_to_string) {
-            return Ok(identifier);
-        }
-    }
-    arguments
-        .get("identifier")
-        .or_else(|| arguments.get("block_identifier"))
-        .or_else(|| arguments.get("block_height"))
-        .or_else(|| arguments.get("block_hash"))
-        .and_then(value_to_string)
-        .ok_or_else(|| {
-            "`identifier` is required (provide `identifier`, `block_identifier`, `block_height`, `block_hash`, or `path.identifier`)".to_owned()
-        })
-}
-
-fn build_query_envelope_body(arguments: &Map) -> Result<Value, String> {
-    if let Some(body) = arguments.get("body") {
-        return body
-            .as_object()
-            .map(|_| body.clone())
-            .ok_or_else(|| "`body` must be an object".to_owned());
-    }
-
-    let mut env = Map::new();
-    for key in [
-        "query",
-        "filter",
-        "select",
-        "aggregate",
-        "sort",
-        "fetch_size",
-    ] {
-        if let Some(value) = arguments.get(key) {
-            env.insert(key.to_owned(), value.clone());
-        }
-    }
-
-    if let Some(pagination) = arguments.get("pagination") {
-        let pagination_obj = pagination
-            .as_object()
-            .ok_or_else(|| "`pagination` must be an object".to_owned())?;
-        env.insert(
-            "pagination".to_owned(),
-            Value::Object(pagination_obj.clone()),
-        );
-    } else {
-        let mut pagination = Map::new();
-        if let Some(limit) = arguments.get("limit") {
-            pagination.insert("limit".to_owned(), limit.clone());
-        }
-        if let Some(offset) = arguments.get("offset") {
-            pagination.insert("offset".to_owned(), offset.clone());
-        }
-        if !pagination.is_empty() {
-            env.insert("pagination".to_owned(), Value::Object(pagination));
-        }
-    }
-
-    Ok(Value::Object(env))
-}
-
-fn build_object_body_or_default(arguments: &Map) -> Result<Value, String> {
-    if let Some(body) = arguments.get("body") {
-        return body
-            .as_object()
-            .map(|_| body.clone())
-            .ok_or_else(|| "`body` must be an object".to_owned());
-    }
-    Ok(Value::Object(Map::new()))
-}
-
-fn build_object_body_or_flat_shortcuts(
+fn extract_governance_selector_argument(
     arguments: &Map,
-    ignored_keys: &[&str],
-) -> Result<Value, String> {
-    if let Some(body) = arguments.get("body") {
-        return body
-            .as_object()
-            .map(|_| body.clone())
-            .ok_or_else(|| "`body` must be an object".to_owned());
-    }
-
-    let mut payload = Map::new();
-    for (key, value) in arguments {
-        if ignored_keys.iter().any(|ignored| key == ignored) {
-            continue;
-        }
-        if value.is_null() {
-            continue;
-        }
-        payload.insert(key.clone(), value.clone());
-    }
-
-    if payload.is_empty() {
-        return Err("`body` is required (or provide flat top-level fields)".to_owned());
-    }
-
-    Ok(Value::Object(payload))
-}
-
-fn build_accounts_onboard_body(arguments: &Map) -> Result<Value, String> {
-    if let Some(body) = arguments.get("body") {
-        return body
-            .as_object()
-            .map(|_| body.clone())
-            .ok_or_else(|| "`body` must be an object".to_owned());
-    }
-
-    let alias = arguments
-        .get("alias")
+    path_key: &str,
+    label: &str,
+) -> Result<String, String> {
+    reject_unknown_arguments(arguments, &["path", "headers", "accept"], label)?;
+    let path = arguments
+        .get("path")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "`path` must be an object".to_owned())?;
+    reject_unknown_arguments(path, &[path_key], label)?;
+    let value = path
+        .get(path_key)
         .and_then(Value::as_str)
-        .ok_or_else(|| "`alias` is required (or provide `body.alias`)".to_owned())?;
-    let account_id = arguments.get("account_id").and_then(Value::as_str);
-    let public_key_hex = arguments.get("public_key_hex").and_then(Value::as_str);
-    if account_id.is_none() && public_key_hex.is_none() {
+        .map(str::to_owned)
+        .ok_or_else(|| format!("string `path.{path_key}` is required"))?;
+    require_governance_selector_v1(label, &value)?;
+    Ok(value)
+}
+fn extract_governance_proposal_id_argument(arguments: &Map) -> Result<String, String> {
+    reject_unknown_arguments(arguments, &["path", "headers", "accept"], "proposal id")?;
+    let path = arguments
+        .get("path")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "`path` must be an object".to_owned())?;
+    reject_unknown_arguments(path, &["id"], "proposal id")?;
+    let value = path
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "string `path.id` is required".to_owned())?;
+    require_governance_proposal_id_v1("proposal id", &value)?;
+    Ok(value)
+}
+fn require_governance_body_string<'a>(body: &'a Value, field: &str) -> Result<&'a str, String> {
+    let body = body
+        .as_object()
+        .ok_or_else(|| "governance request body must be an object".to_owned())?;
+    body.get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("`{field}` must be a string"))
+}
+fn require_governance_selector_body<'a>(body: &'a Value, field: &str) -> Result<&'a str, String> {
+    let value = require_governance_body_string(body, field)?;
+    require_governance_selector_v1(field, value)?;
+    Ok(value)
+}
+fn require_governance_openapi_path_string<'a>(
+    arguments: &'a Map,
+    field: &str,
+) -> Result<&'a str, String> {
+    let path = arguments
+        .get("path")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "`path` must be an object".to_owned())?;
+    path.get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("`path.{field}` must be a string"))
+}
+fn require_governance_openapi_json_body(arguments: &Map) -> Result<&Value, String> {
+    if arguments.contains_key("body_base64") {
         return Err(
-            "`account_id` or `public_key_hex` is required (or provide a raw `body`)".to_owned(),
+            "governance MCP identifier preflight requires `body`; `body_base64` is unsupported"
+                .to_owned(),
         );
     }
-
-    let mut payload = Map::new();
-    payload.insert("alias".to_owned(), Value::String(alias.to_owned()));
-    if let Some(account_id) = account_id {
-        payload.insert(
-            "account_id".to_owned(),
-            Value::String(account_id.to_owned()),
+    if let Some(content_type) = arguments.get("content_type")
+        && content_type.as_str() != Some("application/json")
+    {
+        return Err(
+            "governance MCP identifier preflight requires `content_type` to be `application/json`"
+                .to_owned(),
         );
     }
-    if let Some(public_key_hex) = public_key_hex {
-        payload.insert(
-            "public_key_hex".to_owned(),
-            Value::String(public_key_hex.to_owned()),
-        );
-    }
-
-    if let Some(identity) = arguments.get("identity") {
-        let identity_obj = identity
-            .as_object()
-            .ok_or_else(|| "`identity` must be an object when provided".to_owned())?;
-        payload.insert("identity".to_owned(), Value::Object(identity_obj.clone()));
-    }
-    if let Some(uaid) = arguments.get("uaid").and_then(Value::as_str) {
-        payload.insert("uaid".to_owned(), Value::String(uaid.to_owned()));
-    }
-    if let Some(permissions) = arguments.get("permissions") {
-        let permissions_array = permissions
-            .as_array()
-            .ok_or_else(|| "`permissions` must be an array when provided".to_owned())?;
-        if !permissions_array.iter().all(Value::is_string) {
-            return Err("`permissions` must contain only strings".to_owned());
-        }
-        payload.insert(
-            "permissions".to_owned(),
-            Value::Array(permissions_array.clone()),
-        );
-    }
-
-    Ok(Value::Object(payload))
-}
-
-fn build_accounts_faucet_body(arguments: &Map) -> Result<Value, String> {
-    if let Some(body) = arguments.get("body") {
-        return body
-            .as_object()
-            .map(|_| body.clone())
-            .ok_or_else(|| "`body` must be an object".to_owned());
-    }
-
-    let account_id = arguments
-        .get("account_id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "`account_id` is required (or provide `body.account_id`)".to_owned())?;
-
-    let mut payload = Map::new();
-    payload.insert(
-        "account_id".to_owned(),
-        Value::String(account_id.to_owned()),
-    );
-    Ok(Value::Object(payload))
-}
-
-fn collect_query_arguments(
-    arguments: &Map,
-    ignored_keys: &[&str],
-) -> Result<Option<Value>, String> {
-    let query = collect_query_map(arguments, ignored_keys)?;
-    if query.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(Value::Object(query)))
-}
-
-fn collect_query_map(arguments: &Map, ignored_keys: &[&str]) -> Result<Map, String> {
-    if let Some(query) = arguments.get("query") {
-        return query
-            .as_object()
-            .cloned()
-            .ok_or_else(|| "`query` must be an object".to_owned());
-    }
-
-    let mut query = Map::new();
-    for (key, value) in arguments {
-        if ignored_keys.iter().any(|ignored| key == ignored) {
-            continue;
-        }
-        if value.is_null() {
-            continue;
-        }
-        query.insert(key.clone(), value.clone());
-    }
-    Ok(query)
-}
-
-fn collect_musubi_query_arguments(
-    arguments: &Map,
-    allowed_flat_keys: &[&str],
-    allow_query_string: bool,
-) -> Result<Map, String> {
-    let mut query = Map::new();
-
-    if let Some(params) = arguments.get("params") {
-        let params = params
-            .as_object()
-            .ok_or_else(|| "`params` must be an object".to_owned())?;
-        query.extend(params.clone());
-    }
-
-    if let Some(value) = arguments.get("query") {
-        if let Some(object) = value.as_object() {
-            query.extend(object.clone());
-        } else if allow_query_string {
-            query.insert("query".to_owned(), value.clone());
-        } else {
-            return Err("`query` must be an object for this Musubi tool".to_owned());
-        }
-    }
-
-    for key in allowed_flat_keys {
-        if let Some(value) = arguments.get(*key)
-            && !value.is_null()
-        {
-            query.insert((*key).to_owned(), value.clone());
-        }
-    }
-
-    Ok(query)
-}
-
-fn extract_musubi_alias_argument(arguments: &Map) -> Result<String, String> {
-    if let Some(path) = arguments.get("path") {
-        let path = path
-            .as_object()
-            .ok_or_else(|| "`path` must be an object".to_owned())?;
-        if let Some(alias) = path
-            .get("alias")
-            .or_else(|| path.get("name"))
-            .and_then(Value::as_str)
-            .filter(|alias| !alias.is_empty())
-        {
-            return Ok(alias.to_owned());
-        }
-    }
-
     arguments
-        .get("alias")
-        .or_else(|| arguments.get("name"))
-        .and_then(Value::as_str)
-        .filter(|alias| !alias.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| "`alias` is required (provide `alias`, `name`, or `path.alias`)".to_owned())
+        .get("body")
+        .ok_or_else(|| "`body` is required for governance MCP identifier preflight".to_owned())
 }
-
+fn validate_governance_openapi_dispatch(
+    method: &Method,
+    path_template: &str,
+    arguments: &Map,
+) -> Result<(), String> {
+    let Some(validation) = governance_openapi_validation(method, path_template) else {
+        return Ok(());
+    };
+    match validation {
+        GovernanceOpenapiValidation::ProposalPath { field } => {
+            let value = require_governance_openapi_path_string(arguments, field)?;
+            require_governance_proposal_id_v1("proposal id", value)
+        }
+        GovernanceOpenapiValidation::SelectorPath { field, label } => {
+            let value = require_governance_openapi_path_string(arguments, field)?;
+            require_governance_selector_v1(label, value)
+        }
+        GovernanceOpenapiValidation::SelectorBody { field } => {
+            let body = require_governance_openapi_json_body(arguments)?;
+            require_governance_selector_body(body, field).map(|_| ())
+        }
+    }
+}
+fn extract_runtime_upgrade_id_argument(arguments: &Map) -> Result<String, String> {
+    extract_canonical_path_string_argument(arguments, "id")
+}
+fn extract_height_argument(arguments: &Map) -> Result<String, String> {
+    extract_canonical_path_value_argument(arguments, "height")
+}
+fn extract_definition_id_argument(arguments: &Map) -> Result<String, String> {
+    extract_canonical_path_string_argument(arguments, "definition_id")
+}
+fn extract_asset_id_argument(arguments: &Map) -> Result<String, String> {
+    extract_canonical_path_string_argument(arguments, "asset_id")
+}
+fn extract_nft_id_argument(arguments: &Map) -> Result<String, String> {
+    extract_canonical_path_string_argument(arguments, "nft_id")
+}
+fn extract_rwa_id_argument(arguments: &Map) -> Result<String, String> {
+    extract_canonical_path_string_argument(arguments, "rwa_id")
+}
+fn extract_transaction_hash_argument(arguments: &Map) -> Result<String, String> {
+    extract_canonical_path_string_argument(arguments, "hash")
+}
+fn contract_artifact_route(arguments: &Map, bytes: bool) -> Result<String, String> {
+    let dataspace = extract_canonical_path_string_argument(arguments, "dataspace_id")?;
+    let hash = extract_canonical_path_string_argument(arguments, "code_hash")?;
+    let artifact = crate::routing::parse_contract_artifact_path(&dataspace, &hash)
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "/v1/contracts/artifacts/{}/{}{}",
+        artifact.dataspace_id.as_u64(),
+        hex::encode(artifact.code_hash.as_ref()),
+        if bytes { "/bytes" } else { "" }
+    ))
+}
+async fn dispatch_contract_artifact(
+    app: &SharedAppState,
+    inbound_headers: &HeaderMap,
+    arguments: &Map,
+    bytes: bool,
+) -> Result<Value, String> {
+    let route = contract_artifact_route(arguments, bytes)?;
+    dispatch_route(
+        app,
+        inbound_headers,
+        Method::GET,
+        &route,
+        arguments.get("headers"),
+        Vec::new(),
+        None,
+        arguments
+            .get("accept")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    )
+    .await
+}
+async fn dispatch_iroha_contracts_code_get(
+    app: &SharedAppState,
+    inbound_headers: &HeaderMap,
+    arguments: &Map,
+) -> Result<Value, String> {
+    dispatch_contract_artifact(app, inbound_headers, arguments, false).await
+}
+async fn dispatch_iroha_contracts_code_bytes_get(
+    app: &SharedAppState,
+    inbound_headers: &HeaderMap,
+    arguments: &Map,
+) -> Result<Value, String> {
+    dispatch_contract_artifact(app, inbound_headers, arguments, true).await
+}
+fn extract_contract_address_argument(arguments: &Map) -> Result<String, String> {
+    extract_canonical_path_string_argument(arguments, "contract_address")
+}
+fn extract_instruction_index_argument(arguments: &Map) -> Result<String, String> {
+    extract_canonical_path_value_argument(arguments, "index")
+}
+fn extract_block_identifier_argument(arguments: &Map) -> Result<String, String> {
+    extract_canonical_path_value_argument(arguments, "identifier")
+}
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_route(
     app: &SharedAppState,
@@ -8007,25 +7490,156 @@ async fn dispatch_route(
     content_type: Option<String>,
     accept: Option<String>,
 ) -> Result<Value, String> {
+    dispatch_route_with_extra_header_policy(
+        app,
+        inbound_headers,
+        method,
+        path_and_query,
+        extra_headers,
+        body,
+        content_type,
+        accept,
+        ExtraHeaderPolicy::Default,
+    )
+    .await
+}
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_route_borrowed(
+    app: &SharedAppState,
+    inbound_headers: &HeaderMap,
+    method: Method,
+    path_and_query: &str,
+    extra_headers: Option<&Value>,
+    body: Vec<u8>,
+    content_type: Option<&str>,
+    accept: Option<&str>,
+) -> Result<Value, String> {
+    dispatch_route_with_borrowed_headers(
+        app,
+        inbound_headers,
+        method,
+        path_and_query,
+        extra_headers,
+        body,
+        content_type,
+        accept,
+        ExtraHeaderPolicy::Default,
+        None,
+    )
+    .await
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtraHeaderPolicy {
+    Default,
+    ConnectManagement,
+    CanonicalAccountAuthentication,
+    OptionalCanonicalAccountAuthentication,
+    OperatorAuthentication,
+}
+impl ExtraHeaderPolicy {
+    fn allows_reserved_extra_header(self, lowered: &str) -> bool {
+        match self {
+            Self::Default => false,
+            Self::ConnectManagement => lowered == "authorization",
+            Self::CanonicalAccountAuthentication | Self::OptionalCanonicalAccountAuthentication => {
+                is_canonical_account_auth_header(lowered)
+            }
+            Self::OperatorAuthentication => is_operator_auth_header(lowered),
+        }
+    }
+}
+fn target_extra_header_policy(
+    method: &Method,
+    path_and_query: &str,
+) -> Result<ExtraHeaderPolicy, String> {
+    let descriptor = DISPATCH_ROUTE_INDEX.resolve(method, path_and_query)?;
+    Ok(match descriptor.authentication() {
+        AuthenticationPolicy::CanonicalAccountSignature => {
+            ExtraHeaderPolicy::CanonicalAccountAuthentication
+        }
+        AuthenticationPolicy::OptionalCanonicalAccountSignature => {
+            ExtraHeaderPolicy::OptionalCanonicalAccountAuthentication
+        }
+        AuthenticationPolicy::OperatorSignature => ExtraHeaderPolicy::OperatorAuthentication,
+        AuthenticationPolicy::NestedRouteAuthentication => {
+            return Err("recursive MCP route dispatch is forbidden".to_owned());
+        }
+        _ => ExtraHeaderPolicy::Default,
+    })
+}
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_route_with_extra_header_policy(
+    app: &SharedAppState,
+    inbound_headers: &HeaderMap,
+    method: Method,
+    path_and_query: &str,
+    extra_headers: Option<&Value>,
+    body: Vec<u8>,
+    content_type: Option<String>,
+    accept: Option<String>,
+    extra_header_policy: ExtraHeaderPolicy,
+) -> Result<Value, String> {
+    dispatch_route_with_borrowed_headers(
+        app,
+        inbound_headers,
+        method,
+        path_and_query,
+        extra_headers,
+        body,
+        content_type.as_deref(),
+        accept.as_deref(),
+        extra_header_policy,
+        None,
+    )
+    .await
+}
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_route_with_borrowed_headers(
+    app: &SharedAppState,
+    inbound_headers: &HeaderMap,
+    method: Method,
+    path_and_query: &str,
+    extra_headers: Option<&Value>,
+    body: Vec<u8>,
+    content_type: Option<&str>,
+    accept: Option<&str>,
+    extra_header_policy: ExtraHeaderPolicy,
+    connect_management_token: Option<&str>,
+) -> Result<Value, String> {
+    let extra_header_policy = if extra_header_policy == ExtraHeaderPolicy::Default {
+        target_extra_header_policy(&method, path_and_query)?
+    } else {
+        extra_header_policy
+    };
     let dispatched_remote_ip = dispatched_remote_ip(inbound_headers);
-    let dispatched_connect_addr = dispatched_connect_addr(dispatched_remote_ip);
     let mut request = Request::builder()
-        .method(method)
+        .method(method.clone())
         .uri(path_and_query)
         .body(Body::from(body))
         .map_err(|err| format!("build request: {err}"))?;
-
+    request.extensions_mut().insert(InternalMcpDispatch);
+    // The installed router already owns its state. Only the peer address is per dispatch.
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(dispatched_connect_addr(dispatched_remote_ip)));
     {
         let headers = request.headers_mut();
-        forward_auth_headers(headers, inbound_headers);
-        apply_extra_headers(headers, extra_headers)?;
+        forward_dispatch_auth_headers(headers, inbound_headers, &method, path_and_query)?;
+        apply_extra_headers_with_policy(headers, extra_headers, extra_header_policy)?;
+        if extra_header_policy == ExtraHeaderPolicy::ConnectManagement
+            && let Some(token) = connect_management_token
+            && !extra_headers.is_some_and(extra_headers_contain_authorization)
+        {
+            let value = connect_management_authorization_value(token)?;
+            headers.insert(header::AUTHORIZATION, value);
+        }
         if let Some(accept_value) = accept {
-            let value = HeaderValue::from_str(&accept_value)
+            let value = HeaderValue::from_str(accept_value)
                 .map_err(|err| format!("invalid accept header: {err}"))?;
             headers.insert(header::ACCEPT, value);
         }
         if let Some(content_type_value) = content_type {
-            let value = HeaderValue::from_str(&content_type_value)
+            let value = HeaderValue::from_str(content_type_value)
                 .map_err(|err| format!("invalid content_type header: {err}"))?;
             headers.insert(header::CONTENT_TYPE, value);
         }
@@ -8037,93 +7651,102 @@ async fn dispatch_route(
             headers.insert(remote_addr_header, value);
         }
     }
-
-    let router = {
-        let guard = app
-            .mcp_dispatch_router
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .clone()
-            .ok_or_else(|| "mcp router unavailable".to_owned())?
-    };
-
-    let service = router
-        .into_make_service_with_connect_info::<SocketAddr>()
-        .oneshot(dispatched_connect_addr)
-        .await
-        .map_err(|err| format!("dispatch connect-info failed: {err}"))?;
-
-    let response = service
+    let router = app
+        .mcp_dispatch_router
+        .load()
+        .ok_or_else(|| "mcp router unavailable".to_owned())?;
+    let response = router
         .oneshot(request)
         .await
         .map_err(|err| format!("dispatch failed: {err}"))?;
-    response_to_value(response).await
+    response_to_value(response, app.mcp.max_request_bytes)
+        .await
+        .map_err(std::borrow::ToOwned::to_owned)
 }
-
 fn dispatched_remote_ip(inbound_headers: &HeaderMap) -> Option<IpAddr> {
     inbound_headers
         .get(limits::REMOTE_ADDR_HEADER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse().ok())
 }
-
 fn dispatched_connect_addr(remote_ip: Option<IpAddr>) -> SocketAddr {
     SocketAddr::new(remote_ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), 0)
 }
-
-fn build_request_body(arguments: &Map) -> Result<(Vec<u8>, Option<String>), String> {
-    if let Some(encoded) = arguments.get("body_base64").and_then(Value::as_str) {
-        let bytes = decode_base64_any(encoded)
-            .ok_or_else(|| "body_base64 must be valid base64/base64url".to_owned())?;
+fn build_request_body<'a>(
+    arguments: &'a Map,
+    default_content_type: Option<&'a str>,
+) -> Result<(Vec<u8>, Option<&'a str>), String> {
+    if arguments.contains_key("body") && arguments.contains_key("body_base64") {
+        return Err("`body` and `body_base64` are mutually exclusive".to_owned());
+    }
+    if let Some(encoded) = arguments.get("body_base64") {
+        let encoded = encoded
+            .as_str()
+            .ok_or_else(|| "`body_base64` must be a string".to_owned())?;
+        let bytes = decode_base64_any(encoded, "body_base64 must be valid base64/base64url")?;
         let content_type = arguments
             .get("content_type")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| Some(crate::utils::NORITO_MIME_TYPE.to_owned()));
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| "`content_type` must be a string".to_owned())
+            })
+            .transpose()?
+            .or(default_content_type)
+            .or(Some(crate::utils::NORITO_MIME_TYPE));
         return Ok((bytes, content_type));
     }
-
     if let Some(body_value) = arguments.get("body") {
-        let bytes = json::to_vec(body_value).map_err(|err| format!("encode body: {err}"))?;
         let content_type = arguments
             .get("content_type")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| Some("application/json".to_owned()));
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| "`content_type` must be a string".to_owned())
+            })
+            .transpose()?
+            .or(default_content_type)
+            .or(Some("application/json"));
+        let bytes = if content_type.is_some_and(is_raw_text_request_media_type) {
+            body_value
+                .as_str()
+                .ok_or_else(|| "text or XML `body` must be a string".to_owned())?
+                .as_bytes()
+                .to_vec()
+        } else {
+            encode_mcp_json_body(body_value, "encode body")?
+        };
         return Ok((bytes, content_type));
     }
-
     Ok((Vec::new(), None))
 }
-
-fn decode_base64_any(input: &str) -> Option<Vec<u8>> {
-    base64::engine::general_purpose::STANDARD
-        .decode(input)
-        .ok()
-        .or_else(|| base64::engine::general_purpose::URL_SAFE.decode(input).ok())
-        .or_else(|| {
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(input)
-                .ok()
-        })
+fn is_raw_text_request_media_type(content_type: &str) -> bool {
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+        .to_ascii_lowercase();
+    essence == "application/xml" || essence == "text/xml" || essence.starts_with("text/")
 }
-
 fn fill_path_template(path_template: &str, path_args: Option<&Value>) -> Result<String, String> {
-    let args = path_args
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let mut out = String::with_capacity(path_template.len() + 16);
-    let mut chars = path_template.chars().peekable();
-
+    let empty_args = Map::new();
+    let args = path_args.and_then(Value::as_object).unwrap_or(&empty_args);
+    let mut out = String::new();
+    let initial_capacity = path_template
+        .len()
+        .checked_add(16)
+        .ok_or_else(|| "MCP route template length overflow".to_owned())?;
+    out.try_reserve_exact(initial_capacity)
+        .map_err(|_| "failed to reserve MCP route template".to_owned())?;
+    let mut chars = path_template.chars();
     while let Some(ch) = chars.next() {
         if ch != '{' {
             out.push(ch);
             continue;
         }
         let mut key = String::new();
-        while let Some(next) = chars.next() {
+        for next in chars.by_ref() {
             if next == '}' {
                 break;
             }
@@ -8134,37 +7757,25 @@ fn fill_path_template(path_template: &str, path_args: Option<&Value>) -> Result<
         }
         let value = args
             .get(&key)
-            .and_then(value_to_string)
             .ok_or_else(|| format!("missing required path argument `{key}`"))?;
-        out.push_str(&urlencoding::encode(&value));
+        let rendered;
+        let value = if let Some(value) = value.as_str() {
+            value
+        } else {
+            rendered =
+                value_to_string(value).ok_or_else(|| format!("invalid path argument `{key}`"))?;
+            rendered.as_str()
+        };
+        try_append_percent_encoded_path_component(&mut out, value)?;
     }
-
     Ok(out)
 }
-
 fn append_query(path: String, query: Option<&Value>) -> Result<String, String> {
     let Some(map) = query.and_then(Value::as_object) else {
         return Ok(path);
     };
-    if map.is_empty() {
-        return Ok(path);
-    }
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    for (key, value) in map {
-        if value.is_null() {
-            continue;
-        }
-        let value =
-            value_to_string(value).ok_or_else(|| format!("invalid query value for `{key}`"))?;
-        serializer.append_pair(key, &value);
-    }
-    let encoded = serializer.finish();
-    if encoded.is_empty() {
-        return Ok(path);
-    }
-    Ok(format!("{path}?{encoded}"))
+    append_borrowed_query_pairs(path, map.iter().map(|(key, value)| (key.as_str(), value)))
 }
-
 fn value_to_string(value: &Value) -> Option<String> {
     if value.is_null() {
         return None;
@@ -8184,79 +7795,426 @@ fn value_to_string(value: &Value) -> Option<String> {
     if let Some(b) = value.as_bool() {
         return Some(b.to_string());
     }
-    json::to_string(value).ok()
+    None
 }
-
-fn forward_auth_headers(out: &mut HeaderMap, inbound: &HeaderMap) {
-    for header_name in [
+fn forward_auth_headers(out: &mut HeaderMap, inbound: &HeaderMap) -> Result<(), String> {
+    for name in [
         header::AUTHORIZATION,
         HeaderName::from_static(HEADER_X_API_TOKEN),
-        HeaderName::from_static(HEADER_X_IROHA_ACCOUNT),
-        HeaderName::from_static(HEADER_X_IROHA_SIGNATURE),
-        HeaderName::from_static(HEADER_X_IROHA_API_VERSION),
     ] {
-        if let Some(value) = inbound.get(&header_name) {
-            out.insert(header_name, value.clone());
+        let mut supplied = inbound.get_all(&name).iter();
+        if let Some(value) = supplied.next() {
+            if supplied.next().is_some() {
+                return Err(format!("multiple {name} headers are not allowed"));
+            }
+            let mut value = value.clone();
+            value.set_sensitive(true);
+            out.insert(name, value);
         }
     }
+    Ok(())
 }
-
-fn apply_extra_headers(out: &mut HeaderMap, value: Option<&Value>) -> Result<(), String> {
-    let Some(headers_obj) = value.and_then(Value::as_object) else {
+fn forward_dispatch_auth_headers(
+    out: &mut HeaderMap,
+    inbound: &HeaderMap,
+    method: &Method,
+    path_and_query: &str,
+) -> Result<(), String> {
+    forward_auth_headers(out, inbound)?;
+    if is_onboarding_dispatch_route(method, path_and_query) {
+        forward_onboarding_auth_header(out, inbound)?;
+    }
+    Ok(())
+}
+fn is_onboarding_dispatch_route(method: &Method, path_and_query: &str) -> bool {
+    let path = path_and_query
+        .split_once('?')
+        .map_or(path_and_query, |(path, _)| path);
+    (method == Method::POST
+        && matches!(
+            path,
+            "/v1/accounts/onboard" | "/v1/accounts/onboard/plan" | "/v1/accounts/onboard/prepare"
+        ))
+        || (method == Method::GET && path == "/v1/accounts/onboarding/readiness")
+}
+fn forward_onboarding_auth_header(out: &mut HeaderMap, inbound: &HeaderMap) -> Result<(), String> {
+    let header_name = HeaderName::from_static(crate::HEADER_ONBOARDING_API_TOKEN);
+    let mut supplied = inbound.get_all(&header_name).iter();
+    let Some(value) = supplied.next() else {
         return Ok(());
     };
-
+    if supplied.next().is_some() {
+        return Err(format!(
+            "multiple {} headers are not allowed",
+            crate::HEADER_ONBOARDING_API_TOKEN
+        ));
+    }
+    let mut value = value.clone();
+    value.set_sensitive(true);
+    out.insert(header_name, value);
+    Ok(())
+}
+#[cfg(test)]
+fn apply_extra_headers(out: &mut HeaderMap, value: Option<&Value>) -> Result<(), String> {
+    apply_extra_headers_with_policy(out, value, ExtraHeaderPolicy::Default)
+}
+fn apply_extra_headers_with_policy(
+    out: &mut HeaderMap,
+    value: Option<&Value>,
+    policy: ExtraHeaderPolicy,
+) -> Result<(), String> {
+    match policy {
+        ExtraHeaderPolicy::CanonicalAccountAuthentication
+        | ExtraHeaderPolicy::OptionalCanonicalAccountAuthentication => {
+            remove_canonical_account_auth_headers(out)
+        }
+        ExtraHeaderPolicy::OperatorAuthentication => remove_operator_auth_headers(out),
+        ExtraHeaderPolicy::Default | ExtraHeaderPolicy::ConnectManagement => {}
+    }
+    let headers_obj = match value {
+        Some(Value::Object(headers_obj)) => headers_obj,
+        Some(_)
+            if matches!(
+                policy,
+                ExtraHeaderPolicy::CanonicalAccountAuthentication
+                    | ExtraHeaderPolicy::OptionalCanonicalAccountAuthentication
+                    | ExtraHeaderPolicy::OperatorAuthentication
+            ) =>
+        {
+            return Err("target authentication headers must be an object".to_owned());
+        }
+        None if matches!(
+            policy,
+            ExtraHeaderPolicy::CanonicalAccountAuthentication
+                | ExtraHeaderPolicy::OperatorAuthentication
+        ) =>
+        {
+            return Err("target authentication headers are required".to_owned());
+        }
+        _ => return Ok(()),
+    };
+    validate_target_authentication_headers(headers_obj, policy)?;
     for (raw_name, raw_value) in headers_obj {
         let lowered = raw_name.to_ascii_lowercase();
-        if lowered == "content-length"
-            || lowered == "host"
-            || lowered == "connection"
-            || lowered == limits::REMOTE_ADDR_HEADER
-            || lowered == "x-forwarded-client-cert"
+        if matches!(
+            policy,
+            ExtraHeaderPolicy::CanonicalAccountAuthentication
+                | ExtraHeaderPolicy::OptionalCanonicalAccountAuthentication
+                | ExtraHeaderPolicy::OperatorAuthentication
+        ) && !policy.allows_reserved_extra_header(&lowered)
         {
+            return Err(format!(
+                "unexpected `{raw_name}` in target authentication header map"
+            ));
+        }
+        if is_reserved_extra_header(&lowered) && !policy.allows_reserved_extra_header(&lowered) {
             continue;
         }
         let header_name: HeaderName = raw_name
             .parse()
             .map_err(|err| format!("invalid header name `{raw_name}`: {err}"))?;
-        let header_value = value_to_string(raw_value)
-            .ok_or_else(|| format!("invalid header value for `{raw_name}`"))?;
-        let header_value = HeaderValue::from_str(&header_value)
-            .map_err(|err| format!("invalid header value for `{raw_name}`: {err}"))?;
+        let mut header_value = if matches!(
+            policy,
+            ExtraHeaderPolicy::CanonicalAccountAuthentication
+                | ExtraHeaderPolicy::OptionalCanonicalAccountAuthentication
+                | ExtraHeaderPolicy::OperatorAuthentication
+        ) {
+            let exact = raw_value.as_str().ok_or_else(|| {
+                format!("target authentication header `{raw_name}` must be a string")
+            })?;
+            HeaderValue::from_str(exact)
+                .map_err(|err| format!("invalid header value for `{raw_name}`: {err}"))?
+        } else if let Some(exact) = raw_value.as_str() {
+            HeaderValue::from_str(exact)
+                .map_err(|err| format!("invalid header value for `{raw_name}`: {err}"))?
+        } else {
+            let rendered = value_to_string(raw_value)
+                .ok_or_else(|| format!("invalid header value for `{raw_name}`"))?;
+            HeaderValue::from_str(&rendered)
+                .map_err(|err| format!("invalid header value for `{raw_name}`: {err}"))?
+        };
+        if matches!(
+            policy,
+            ExtraHeaderPolicy::CanonicalAccountAuthentication
+                | ExtraHeaderPolicy::OptionalCanonicalAccountAuthentication
+                | ExtraHeaderPolicy::OperatorAuthentication
+        ) || (policy == ExtraHeaderPolicy::ConnectManagement && lowered == "authorization")
+        {
+            header_value.set_sensitive(true);
+        }
         out.insert(header_name, header_value);
     }
     Ok(())
 }
+fn validate_target_authentication_headers(
+    headers: &Map,
+    policy: ExtraHeaderPolicy,
+) -> Result<(), String> {
+    let mut names = BTreeSet::new();
+    for name in headers.keys() {
+        let lowered = name.to_ascii_lowercase();
+        if !names.insert(lowered) {
+            return Err(format!(
+                "duplicate case-insensitive target authentication header `{name}`"
+            ));
+        }
+    }
+    match policy {
+        ExtraHeaderPolicy::CanonicalAccountAuthentication
+        | ExtraHeaderPolicy::OptionalCanonicalAccountAuthentication => {
+            let has = |name: &str| names.contains(name);
+            let signature_tuple = has(HEADER_X_IROHA_ACCOUNT)
+                && has(HEADER_X_IROHA_SIGNATURE)
+                && has(HEADER_X_IROHA_TIMESTAMP_MS)
+                && has(HEADER_X_IROHA_NONCE)
+                && !has(HEADER_X_IROHA_WITNESS);
+            let witness = has(HEADER_X_IROHA_WITNESS)
+                && !has(HEADER_X_IROHA_SIGNATURE)
+                && !has(HEADER_X_IROHA_TIMESTAMP_MS)
+                && !has(HEADER_X_IROHA_NONCE);
+            if !(signature_tuple || witness) {
+                return Err(
+                    "canonical target authentication requires the complete account/signature/timestamp/nonce tuple or an exclusive witness"
+                        .to_owned(),
+                );
+            }
+            let value = |lowered_name: &str| -> Result<Option<&str>, String> {
+                headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(lowered_name))
+                    .map(|(name, value)| {
+                        value.as_str().ok_or_else(|| {
+                            format!(
+                                "canonical target authentication header `{name}` must be a string"
+                            )
+                        })
+                    })
+                    .transpose()
+            };
+            crate::app_auth::validate_canonical_request_auth_wire_values(
+                value(HEADER_X_IROHA_ACCOUNT)?,
+                value(HEADER_X_IROHA_SIGNATURE)?,
+                value(HEADER_X_IROHA_TIMESTAMP_MS)?,
+                value(HEADER_X_IROHA_NONCE)?,
+                value(HEADER_X_IROHA_WITNESS)?,
+            )
+            .map_err(|err| format!("invalid canonical target authentication headers: {err}"))?;
+        }
+        ExtraHeaderPolicy::OperatorAuthentication => {
+            for required in [
+                HEADER_X_IROHA_OPERATOR_PUBLIC_KEY,
+                HEADER_X_IROHA_OPERATOR_TIMESTAMP_MS,
+                HEADER_X_IROHA_OPERATOR_NONCE,
+                HEADER_X_IROHA_OPERATOR_SIGNATURE,
+            ] {
+                if !names.contains(required) {
+                    return Err(format!(
+                        "operator target authentication requires `{required}`"
+                    ));
+                }
+            }
+            let value = |lowered_name: &str| -> Result<&str, String> {
+                headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(lowered_name))
+                    .and_then(|(_, value)| value.as_str())
+                    .ok_or_else(|| {
+                        format!(
+                            "operator target authentication header `{lowered_name}` must be a string"
+                        )
+                    })
+            };
+            validate_operator_auth_wire_values(
+                value(HEADER_X_IROHA_OPERATOR_PUBLIC_KEY)?,
+                value(HEADER_X_IROHA_OPERATOR_TIMESTAMP_MS)?,
+                value(HEADER_X_IROHA_OPERATOR_NONCE)?,
+                value(HEADER_X_IROHA_OPERATOR_SIGNATURE)?,
+            )?;
+        }
+        ExtraHeaderPolicy::Default | ExtraHeaderPolicy::ConnectManagement => {}
+    }
+    Ok(())
+}
+fn is_canonical_account_auth_header(lowered: &str) -> bool {
+    matches!(
+        lowered,
+        HEADER_X_IROHA_ACCOUNT
+            | HEADER_X_IROHA_SIGNATURE
+            | HEADER_X_IROHA_TIMESTAMP_MS
+            | HEADER_X_IROHA_NONCE
+            | HEADER_X_IROHA_WITNESS
+    )
+}
+const HEADER_X_IROHA_OPERATOR_PUBLIC_KEY: &str = "x-iroha-operator-public-key";
+const HEADER_X_IROHA_OPERATOR_TIMESTAMP_MS: &str = "x-iroha-operator-timestamp-ms";
+const HEADER_X_IROHA_OPERATOR_NONCE: &str = "x-iroha-operator-nonce";
+const HEADER_X_IROHA_OPERATOR_SIGNATURE: &str = "x-iroha-operator-signature";
+fn validate_operator_auth_wire_values(
+    public_key: &str,
+    timestamp_ms: &str,
+    nonce: &str,
+    signature: &str,
+) -> Result<(), String> {
+    if public_key.is_empty()
+        || public_key.len() > OPERATOR_PUBLIC_KEY_MAX_LITERAL_BYTES
+        || public_key.trim() != public_key
+    {
+        return Err("invalid operator public-key header value".to_owned());
+    }
+    let public_key = PublicKey::from_canonical_str_for_decode(public_key)
+        .map_err(|_| "invalid operator public-key header value".to_owned())?;
+    let expected_signature_bytes = public_key
+        .try_algorithm()
+        .map_err(|_| "invalid operator public-key header value".to_owned())?
+        .signature_payload_len();
+    if expected_signature_bytes == 0
+        || expected_signature_bytes > crate::app_auth::CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1
+    {
+        return Err("unsupported operator signature payload size".to_owned());
+    }
+    let timestamp = timestamp_ms.as_bytes();
+    if timestamp.is_empty()
+        || timestamp.len() > 20
+        || !timestamp.iter().all(u8::is_ascii_digit)
+        || (timestamp.len() > 1 && timestamp[0] == b'0')
+        || timestamp_ms.parse::<u64>().is_err()
+    {
+        return Err("invalid operator timestamp header value".to_owned());
+    }
+    if nonce.is_empty()
+        || nonce.len() > 256
+        || !nonce.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    {
+        return Err("invalid operator nonce header value".to_owned());
+    }
+    let signature_bytes = crate::app_auth::decode_bounded_canonical_base64_value(
+        signature,
+        expected_signature_bytes,
+        "operator signature",
+    )
+    .map_err(|err| format!("invalid operator signature header value: {err}"))?;
+    if signature_bytes.len() != expected_signature_bytes
+        || signature_bytes.is_empty()
+        || signature_bytes.iter().all(|byte| *byte == 0)
+    {
+        return Err("invalid operator signature header payload".to_owned());
+    }
+    Ok(())
+}
+fn is_operator_auth_header(lowered: &str) -> bool {
+    matches!(
+        lowered,
+        HEADER_X_IROHA_OPERATOR_PUBLIC_KEY
+            | HEADER_X_IROHA_OPERATOR_TIMESTAMP_MS
+            | HEADER_X_IROHA_OPERATOR_NONCE
+            | HEADER_X_IROHA_OPERATOR_SIGNATURE
+    )
+}
+fn remove_canonical_account_auth_headers(headers: &mut HeaderMap) {
+    for name in [
+        HEADER_X_IROHA_ACCOUNT,
+        HEADER_X_IROHA_SIGNATURE,
+        HEADER_X_IROHA_TIMESTAMP_MS,
+        HEADER_X_IROHA_NONCE,
+        HEADER_X_IROHA_WITNESS,
+    ] {
+        headers.remove(HeaderName::from_static(name));
+    }
+}
+fn remove_operator_auth_headers(headers: &mut HeaderMap) {
+    for name in [
+        HEADER_X_IROHA_OPERATOR_PUBLIC_KEY,
+        HEADER_X_IROHA_OPERATOR_TIMESTAMP_MS,
+        HEADER_X_IROHA_OPERATOR_NONCE,
+        HEADER_X_IROHA_OPERATOR_SIGNATURE,
+    ] {
+        headers.remove(HeaderName::from_static(name));
+    }
+}
+/// Prevent generic HTTP intermediaries from retaining target-derived MCP responses.
+///
+/// Native MCP cache hints live inside complete results and are keyed by the
+/// request method, result-affecting params, and authorization scope. They do
+/// not make the shared JSON-RPC POST URL safe for ordinary HTTP caching.
+pub fn private_no_store_response(response: impl IntoResponse) -> Response {
+    let mut response = response.into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
+}
+fn is_reserved_extra_header(lowered: &str) -> bool {
+    matches!(
+        lowered,
+        "authorization"
+            | "content-length"
+            | "host"
+            | "connection"
+            | limits::FORWARDED_FOR_HEADER
+            | "x-forwarded-client-cert"
+            | HEADER_X_IROHA_TIMESTAMP_MS
+            | HEADER_X_IROHA_NONCE
+            | HEADER_X_IROHA_WITNESS
+            | HEADER_X_IROHA_OPERATOR_PUBLIC_KEY
+            | HEADER_X_IROHA_OPERATOR_TIMESTAMP_MS
+            | HEADER_X_IROHA_OPERATOR_NONCE
+            | HEADER_X_IROHA_OPERATOR_SIGNATURE
+    ) || lowered == HEADER_X_API_TOKEN
+        || lowered == HEADER_X_IROHA_ACCOUNT
+        || lowered == HEADER_X_IROHA_SIGNATURE
+        || lowered == crate::HEADER_ONBOARDING_API_TOKEN
+        || lowered == limits::REMOTE_ADDR_HEADER
+        || lowered.starts_with("x-iroha-internal-")
+}
+/// Return true when an HTTP body error was caused by the configured byte cap.
+pub fn body_error_is_length_limit(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if error.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
 
-async fn response_to_value(response: Response) -> Result<Value, String> {
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body_bytes = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|err| format!("read response body: {err}"))?
-        .to_bytes();
-
+async fn response_to_value(
+    response: Response,
+    max_body_bytes: usize,
+) -> Result<Value, &'static str> {
+    let (parts, body) = response.into_parts();
+    let status = parts.status;
+    let headers = parts.headers;
+    let body_bytes = match tokio::time::timeout(
+        MCP_BODY_READ_TIMEOUT,
+        axum::body::to_bytes(body, max_body_bytes),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(error)) if body_error_is_length_limit(&error) => {
+            return Err(TARGET_RESPONSE_TOO_LARGE_MESSAGE);
+        }
+        Ok(Err(_)) => return Err(TARGET_RESPONSE_READ_FAILED_MESSAGE),
+        Err(_) => return Err(TARGET_RESPONSE_TIMEOUT_MESSAGE),
+    };
     let headers_value = headers_to_value(&headers);
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
     let body_value = decode_response_body(&body_bytes, content_type.as_deref());
-
     let mut structured = Map::new();
     structured.insert("status".into(), Value::from(u64::from(status.as_u16())));
     structured.insert("headers".into(), headers_value);
     structured.insert(
         "content_type".into(),
-        content_type.map(Value::String).unwrap_or(Value::Null),
+        content_type.map_or(Value::Null, Value::String),
     );
     structured.insert("body".into(), body_value);
-
     Ok(Value::Object(structured))
 }
-
 fn headers_to_value(headers: &HeaderMap) -> Value {
     let mut out = Map::new();
     for (name, value) in headers {
@@ -8266,11 +8224,13 @@ fn headers_to_value(headers: &HeaderMap) -> Value {
     }
     Value::Object(out)
 }
-
 fn decode_response_body(bytes: &[u8], content_type: Option<&str>) -> Value {
     if bytes.is_empty() {
         return Value::Null;
     }
+    // Reparse JSON into the typed value tree before it crosses the MCP
+    // boundary. Malformed route output is carried as an escaped string below;
+    // response bytes are never spliced into the outer JSON-RPC document.
     if content_type.is_some_and(|ct| ct.to_ascii_lowercase().contains("json"))
         && let Ok(value) = json::from_slice::<Value>(bytes)
     {
@@ -8281,7 +8241,6 @@ fn decode_response_body(bytes: &[u8], content_type: Option<&str>) -> Value {
     }
     Value::String(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
-
 fn apply_body_projection(mut structured: Value, projection: Option<&Value>) -> Value {
     let Some(keys) = projection.and_then(parse_projection_keys) else {
         return structured;
@@ -8297,8 +8256,7 @@ fn apply_body_projection(mut structured: Value, projection: Option<&Value>) -> V
     }
     structured
 }
-
-fn parse_projection_keys(value: &Value) -> Option<Vec<String>> {
+fn parse_projection_keys(value: &Value) -> Option<BTreeSet<String>> {
     let keys = value
         .as_array()?
         .iter()
@@ -8306,28 +8264,38 @@ fn parse_projection_keys(value: &Value) -> Option<Vec<String>> {
         .map(str::trim)
         .filter(|key| !key.is_empty())
         .map(str::to_owned)
-        .collect::<Vec<_>>();
+        .collect::<BTreeSet<_>>();
     Some(keys)
 }
-
-fn project_value_keys(value: &mut Value, keys: &[String]) {
+fn project_value_keys(value: &mut Value, keys: &BTreeSet<String>) {
     match value {
         Value::Object(object) => {
-            object.retain(|key, _| keys.iter().any(|needle| needle == key));
+            object.retain(|key, _| keys.contains(key));
         }
         Value::Array(items) => {
             for item in items {
                 if let Some(object) = item.as_object_mut() {
-                    object.retain(|key, _| keys.iter().any(|needle| needle == key));
+                    object.retain(|key, _| keys.contains(key));
                 }
             }
         }
         _ => {}
     }
 }
-
-fn build_connect_ws_ticket(arguments: &Map, inbound_headers: &HeaderMap) -> Result<Value, String> {
-    let sid = extract_connect_sid_argument(arguments)?;
+fn build_connect_ws_ticket(arguments: &Map, _inbound_headers: &HeaderMap) -> Result<Value, String> {
+    reject_unknown_arguments(
+        arguments,
+        &[
+            "sid",
+            "role",
+            "token",
+            "token_app",
+            "token_wallet",
+            "node_url",
+        ],
+        "iroha.connect.ws.ticket",
+    )?;
+    let sid = canonical_connect_sid_argument(arguments)?;
     let role = arguments
         .get("role")
         .and_then(Value::as_str)
@@ -8346,14 +8314,19 @@ fn build_connect_ws_ticket(arguments: &Map, inbound_headers: &HeaderMap) -> Resu
         .ok_or_else(|| {
             "`token` is required (or provide `token_app`/`token_wallet` matching `role`)".to_owned()
         })?;
-    let node = arguments
-        .get("node_url")
-        .or_else(|| arguments.get("node"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .unwrap_or_else(|| infer_node_url(inbound_headers));
-
-    let mut url = parse_node_url(&node)?;
+    let token_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(token)
+        .map_err(|_| "Connect role token must be canonical base64url without padding".to_owned())?;
+    if token_bytes.len() != 32
+        || base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&token_bytes) != token
+    {
+        return Err("Connect role token must encode exactly 32 bytes canonically".to_owned());
+    }
+    let authorization_header = format!("Bearer {token}");
+    HeaderValue::from_str(&authorization_header)
+        .map_err(|_| "Connect role token cannot form a valid Authorization header".to_owned())?;
+    let node = required_string(arguments, "node_url")?;
+    let mut url = parse_node_url(node)?;
     url.set_path("/v1/connect/ws");
     {
         let mut query = url.query_pairs_mut();
@@ -8361,47 +8334,33 @@ fn build_connect_ws_ticket(arguments: &Map, inbound_headers: &HeaderMap) -> Resu
         query.append_pair("sid", sid);
         query.append_pair("role", role);
     }
-
     let protocol_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token.as_bytes());
-
     Ok(norito::json!({
         "ws_url": (url.to_string()),
-        "authorization_header": (format!("Bearer {token}")),
+        "authorization_header": (authorization_header),
         "sec_websocket_protocol": (format!("iroha-connect.token.v1.{protocol_token}"))
     }))
 }
-
-fn infer_node_url(inbound_headers: &HeaderMap) -> String {
-    let host = inbound_headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("127.0.0.1:8080");
-    let proto = inbound_headers
-        .get(HEADER_X_FORWARDED_PROTO)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("http");
-    format!("{proto}://{host}")
-}
-
 fn parse_node_url(raw: &str) -> Result<url::Url, String> {
-    let parsed = if raw.contains("://") {
-        url::Url::parse(raw)
-    } else {
-        let mut with_scheme = String::from("http://");
-        with_scheme.push_str(raw);
-        url::Url::parse(&with_scheme)
+    let mut url =
+        url::Url::parse(raw).map_err(|err| format!("invalid absolute node url `{raw}`: {err}"))?;
+    if url.host_str().is_none() {
+        return Err("node URL must include a host".to_owned());
     }
-    .map_err(|err| format!("invalid node url `{raw}`: {err}"))?;
-
-    let mut url = parsed;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("node URL must not contain user information".to_owned());
+    }
+    if url.fragment().is_some() {
+        return Err("node URL must not contain a fragment".to_owned());
+    }
     match url.scheme() {
         "http" => {
             url.set_scheme("ws")
-                .map_err(|_| "failed to convert http->ws".to_owned())?;
+                .map_err(|()| "failed to convert http->ws".to_owned())?;
         }
         "https" => {
             url.set_scheme("wss")
-                .map_err(|_| "failed to convert https->wss".to_owned())?;
+                .map_err(|()| "failed to convert https->wss".to_owned())?;
         }
         "ws" | "wss" => {}
         other => {
@@ -8412,2390 +8371,1202 @@ fn parse_node_url(raw: &str) -> Result<url::Url, String> {
     }
     Ok(url)
 }
-
-fn connect_ws_ticket_tool() -> ToolSpec {
-    ToolSpec {
-        name: "connect.ws.ticket".to_owned(),
-        description: "Build Connect WebSocket join metadata (URL + auth headers/protocol token)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/connect/ws".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["role"],
-            "properties": {
-                "sid": { "type": "string" },
-                "session_id": {
-                    "type": "string",
-                    "description": "Alias for `sid`."
-                },
-                "role": { "type": "string", "enum": ["app", "wallet"] },
-                "token": {
-                    "type": "string",
-                    "description": "Explicit token for the selected role."
-                },
-                "token_app": {
-                    "type": "string",
-                    "description": "Token alias used when `role=app` and `token` is omitted."
-                },
-                "token_wallet": {
-                    "type": "string",
-                    "description": "Token alias used when `role=wallet` and `token` is omitted."
-                },
-                "node_url": { "type": "string", "description": "Optional node URL; defaults to Host/X-Forwarded-Proto from the MCP request." }
-            },
-            "description": "Provide `role` plus one of `sid` or `session_id`."
-        }),
-    }
-}
-
-fn connect_session_create_tool() -> ToolSpec {
-    ToolSpec {
-        name: "connect.session.create".to_owned(),
-        description: "Create an Iroha Connect session and return app/wallet tokens.".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/connect/session".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "sid": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `body.sid` (base64url session id). When omitted, MCP generates a random 32-byte SID."
-                },
-                "session_id": {
-                    "type": "string",
-                    "description": "Alias for `sid` convenience shortcut."
-                },
-                "node": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `body.node`."
-                },
-                "node_url": {
-                    "type": "string",
-                    "description": "Alias for `node` convenience shortcut."
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw Connect session request body. If provided, it takes precedence over `sid`/`node` values already present in `body`."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn connect_session_create_and_ticket_tool() -> ToolSpec {
-    ToolSpec {
-        name: "connect.session.create_and_ticket".to_owned(),
-        description: "Create an Iroha Connect session and immediately build WebSocket join metadata for a selected role.".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/connect/session".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["role"],
-            "properties": {
-                "role": {
-                    "type": "string",
-                    "enum": ["app", "wallet"],
-                    "description": "Role used to select `token_app` or `token_wallet` for ticket generation."
-                },
-                "sid": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `body.sid` (base64url session id). When omitted, MCP generates a random 32-byte SID."
-                },
-                "session_id": {
-                    "type": "string",
-                    "description": "Alias for `sid` convenience shortcut."
-                },
-                "node": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `body.node`."
-                },
-                "node_url": {
-                    "type": "string",
-                    "description": "Alias for `node`; also used as ticket URL base when `ticket_node_url` is omitted."
-                },
-                "ticket_node_url": {
-                    "type": "string",
-                    "description": "Optional node URL override used only for ticket generation."
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw Connect session request body. If provided, it takes precedence over `sid`/`node` values already present in `body`."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn connect_session_delete_tool() -> ToolSpec {
-    ToolSpec {
-        name: "connect.session.delete".to_owned(),
-        description: "Delete/purge an Iroha Connect session by SID using the management token or an Authorization header.".to_owned(),
-        method: Method::DELETE,
-        path_template: "/v1/connect/session/{sid}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "sid": { "type": "string" },
-                "session_id": {
-                    "type": "string",
-                    "description": "Alias for `sid`."
-                },
-                "token_management": {
-                    "type": "string",
-                    "description": "Management bearer token returned by `connect.session.create`; the dispatcher maps this to `Authorization: Bearer ...`."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            },
-            "description": "Provide `sid` or `session_id`. The dispatcher still accepts `path.sid` and `path.session_id` for backward compatibility, but the published tool parameters stay flat for OpenAI-compatible clients."
-        }),
-    }
-}
-
-fn connect_status_tool() -> ToolSpec {
-    ToolSpec {
-        name: "connect.status".to_owned(),
-        description: "Get redacted aggregate Iroha Connect status, or token-gated per-session status when `sid` and `token_management` are provided.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/connect/status".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "sid": { "type": "string" },
-                "session_id": {
-                    "type": "string",
-                    "description": "Alias for `sid`."
-                },
-                "token_management": {
-                    "type": "string",
-                    "description": "Management bearer token required for per-session status."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_connect_ws_ticket_tool() -> ToolSpec {
-    let mut tool = connect_ws_ticket_tool();
-    tool.name = "iroha.connect.ws.ticket".to_owned();
-    tool.description = "Alias for connect.ws.ticket.".to_owned();
-    tool
-}
-
-fn iroha_connect_session_create_tool() -> ToolSpec {
-    let mut tool = connect_session_create_tool();
-    tool.name = "iroha.connect.session.create".to_owned();
-    tool.description = "Alias for connect.session.create.".to_owned();
-    tool
-}
-
-fn iroha_connect_session_create_and_ticket_tool() -> ToolSpec {
-    let mut tool = connect_session_create_and_ticket_tool();
-    tool.name = "iroha.connect.session.create_and_ticket".to_owned();
-    tool.description = "Alias for connect.session.create_and_ticket.".to_owned();
-    tool
-}
-
-fn iroha_connect_session_delete_tool() -> ToolSpec {
-    let mut tool = connect_session_delete_tool();
-    tool.name = "iroha.connect.session.delete".to_owned();
-    tool.description = "Alias for connect.session.delete.".to_owned();
-    tool
-}
-
-fn iroha_connect_status_tool() -> ToolSpec {
-    let mut tool = connect_status_tool();
-    tool.name = "iroha.connect.status".to_owned();
-    tool.description = "Alias for connect.status.".to_owned();
-    tool
-}
-
-fn iroha_vpn_profile_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.vpn.profile".to_owned(),
-        description: "Fetch the public Sora VPN profile advertised by Torii.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/vpn/profile".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_vpn_sessions_create_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.vpn.sessions.create".to_owned(),
-        description: "Create a signed Sora VPN session for the active wallet account.".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/vpn/sessions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "exit_class": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `body.exit_class`."
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw VPN session create request body. If provided, its own fields take precedence over flat shortcuts."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" },
-                    "description": "Optional request headers. Signed VPN session routes normally use canonical `X-Iroha-*` headers."
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_vpn_sessions_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.vpn.sessions.get".to_owned(),
-        description: "Fetch the current status of a signed Sora VPN session.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/vpn/sessions/{session_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "session_id": { "type": "string" },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `session_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "anyOf": [
-                        { "required": ["session_id"] },
-                        { "required": ["id"] }
-                    ],
-                    "properties": {
-                        "session_id": { "type": "string" },
-                        "id": {
-                            "type": "string",
-                            "description": "Alias for `path.session_id`."
-                        }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            },
-            "description": "Provide one of `session_id`, `id`, `path.session_id`, or `path.id`."
-        }),
-    }
-}
-
-fn iroha_vpn_sessions_delete_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.vpn.sessions.delete".to_owned(),
-        description: "Delete a signed Sora VPN session and return its canonical receipt."
-            .to_owned(),
-        method: Method::DELETE,
-        path_template: "/v1/vpn/sessions/{session_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "session_id": { "type": "string" },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `session_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "anyOf": [
-                        { "required": ["session_id"] },
-                        { "required": ["id"] }
-                    ],
-                    "properties": {
-                        "session_id": { "type": "string" },
-                        "id": {
-                            "type": "string",
-                            "description": "Alias for `path.session_id`."
-                        }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            },
-            "description": "Provide one of `session_id`, `id`, `path.session_id`, or `path.id`."
-        }),
-    }
-}
-
-fn iroha_vpn_receipts_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.vpn.receipts.list".to_owned(),
-        description: "List canonical Sora VPN receipts for the active wallet account.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/vpn/receipts".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_health_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.health".to_owned(),
-        description: "Get node liveness status (`/health`).".to_owned(),
-        method: Method::GET,
-        path_template: "/health".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_status_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.status".to_owned(),
-        description: "Get node status snapshot (`/status`).".to_owned(),
-        method: Method::GET,
-        path_template: "/status".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_parameters_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.parameters.get".to_owned(),
-        description: "Get node parameters snapshot (`/v1/parameters`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/parameters".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_node_capabilities_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.node.capabilities".to_owned(),
-        description: "Get node capability metadata (`/v1/node/capabilities`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/node/capabilities".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_node_query_projection_checkpoint_plan_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.node.query_projection_checkpoint_plan".to_owned(),
-        description:
-            "Validate that uploaded shard refs exactly cover the canonical live query projection shard set and preview the rebuilt checkpoint (`/v1/node/query/projection/checkpoint/plan`)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/node/query/projection/checkpoint/plan".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "emitted_at_unix": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Unix timestamp recorded on the checkpoint descriptor itself. Defaults to the node clock when omitted."
-                },
-                "shards": {
-                    "type": "array",
-                    "description": "Uploaded shard references that must exactly cover the canonical non-empty live query snapshot.",
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": [
-                            "resource",
-                            "partition_id",
-                            "archive_emitted_at_unix",
-                            "manifest_digest_hex",
-                            "storage_ticket_hex"
-                        ],
-                        "properties": {
-                            "resource": {
-                                "type": "string",
-                                "description": "Projection resource family (`accounts`, `account_assets`, `asset_holders`, `asset_definitions`, or `domains`)."
-                            },
-                            "partition_id": { "type": "integer", "minimum": 0 },
-                            "asset_definition_id": { "type": "string" },
-                            "archive_emitted_at_unix": { "type": "integer", "minimum": 0 },
-                            "manifest_digest_hex": { "type": "string" },
-                            "storage_ticket_hex": { "type": "string" }
-                        }
-                    }
-                },
-                "body": { "type": "object" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_node_query_projection_checkpoint_publish_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.node.query_projection_checkpoint_publish".to_owned(),
-        description:
-            "Rebuild uploaded shard refs that exactly cover the canonical live shard set and persist the query projection checkpoint (`/v1/node/query/projection/checkpoint/publish`)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/node/query/projection/checkpoint/publish".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "emitted_at_unix": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Unix timestamp recorded on the checkpoint descriptor itself. Defaults to the node clock when omitted."
-                },
-                "shards": {
-                    "type": "array",
-                    "description": "Uploaded shard references that must exactly cover the canonical non-empty live query snapshot before the checkpoint is persisted.",
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": [
-                            "resource",
-                            "partition_id",
-                            "archive_emitted_at_unix",
-                            "manifest_digest_hex",
-                            "storage_ticket_hex"
-                        ],
-                        "properties": {
-                            "resource": {
-                                "type": "string",
-                                "description": "Projection resource family (`accounts`, `account_assets`, `asset_holders`, `asset_definitions`, or `domains`)."
-                            },
-                            "partition_id": { "type": "integer", "minimum": 0 },
-                            "asset_definition_id": { "type": "string" },
-                            "archive_emitted_at_unix": { "type": "integer", "minimum": 0 },
-                            "manifest_digest_hex": { "type": "string" },
-                            "storage_ticket_hex": { "type": "string" }
-                        }
-                    }
-                },
-                "body": { "type": "object" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_node_query_projection_shard_catalog_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.node.query_projection_shard_catalog".to_owned(),
-        description:
-            "Enumerate the live query projection shard catalog for one resource family (`/v1/node/query/projection/catalog/{resource}`)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/node/query/projection/catalog/{resource}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["resource"],
-            "properties": {
-                "resource": {
-                    "type": "string",
-                    "description": "Projection resource family (`accounts`, `account_assets`, `asset_holders`, `asset_definitions`, or `domains`)."
-                },
-                "asset_definition_id": {
-                    "type": "string",
-                    "description": "Optional canonical or alias asset-definition selector used to narrow `asset_holders` entries."
-                },
-                "offset": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": "Stable entry offset within the canonical ordered catalog."
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Maximum number of entries to return."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_node_query_projection_checkpoint_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.node.query_projection_checkpoint".to_owned(),
-        description:
-            "Fetch the latest query projection checkpoint descriptor (`/v1/node/query/projection/checkpoint`)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/node/query/projection/checkpoint".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_time_now_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.time.now".to_owned(),
-        description: "Get node wall-clock snapshot (`/v1/time/now`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/time/now".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_time_status_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.time.status".to_owned(),
-        description: "Get time synchronization status (`/v1/time/status`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/time/status".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_api_versions_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.api.versions".to_owned(),
-        description: "List supported Torii API versions (`/v1/api/versions`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/api/versions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_offline_transfers_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.offline.transfers.list".to_owned(),
-        description: "Compatibility alias for legacy offline transfer listings; returns Offline V2 readiness guidance with an empty listing shape.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/offline/transfers".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "account_id": { "type": "string" },
-                "asset_id": { "type": "string" },
-                "bundle": { "type": "string" },
-                "status": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_offline_transfers_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.offline.transfers.get".to_owned(),
-        description: "Compatibility alias for legacy offline transfer bundle lookups (`bundle` shortcut supported); Offline V2 uses transaction instructions instead.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/offline/transfers/{bundle}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "bundle": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.bundle`."
-                },
-                "bundle_id": {
-                    "type": "string",
-                    "description": "Alias for `bundle`."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `bundle`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["bundle"],
-                    "properties": {
-                        "bundle": { "type": "string" },
-                        "bundle_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_offline_transfers_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.offline.transfers.query".to_owned(),
-        description: "Compatibility alias for legacy offline transfer query envelopes; returns Offline V2 readiness guidance with an empty result shape.".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/offline/transfers/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw query envelope. If omitted, flat query-envelope fields are collected."
-                },
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "filter": {},
-                "select": {},
-                "aggregate": {},
-                "sort": {},
-                "pagination": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_offline_revocations_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.offline.revocations.list".to_owned(),
-        description: "Compatibility alias for legacy offline revocation listings; returns Offline V2 readiness guidance with an empty listing shape.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/offline/revocations".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "account_id": { "type": "string" },
-                "asset_id": { "type": "string" },
-                "bundle": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_offline_revocations_bundle_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.offline.revocations.bundle".to_owned(),
-        description: "Compatibility alias for legacy offline revocation bundles; Offline V2 revocation state is represented by note instructions and ledger state.".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/offline/revocations/bundle".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Legacy revocation bundle payload."
-                },
-                "bundle": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Alias payload copied into `body` when `body` is omitted."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_commit_certificates_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.commit_certificates".to_owned(),
-        description:
-            "List recent commit certificates (`/v1/sumeragi/commit-certificates`) with optional `from`/`limit` query shortcuts."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/commit-certificates".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "from": { "type": "integer" },
-                "limit": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_validator_sets_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.validator_sets.list".to_owned(),
-        description: "List validator set snapshots (`/v1/sumeragi/validator-sets`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/validator-sets".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_validator_sets_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.validator_sets.get".to_owned(),
-        description: "Fetch validator set snapshot by height (`/v1/sumeragi/validator-sets/{height}`; `height`/`block_height` shortcuts supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/validator-sets/{height}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "height": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.height`."
-                },
-                "block_height": {
-                    "type": "integer",
-                    "description": "Alias for `height`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["height"],
-                    "properties": {
-                        "height": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_rbc_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.rbc".to_owned(),
-        description: "Fetch RBC status (`/v1/sumeragi/rbc`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/rbc".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_pacemaker_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.pacemaker".to_owned(),
-        description: "Fetch pacemaker status (`/v1/sumeragi/pacemaker`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/pacemaker".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_phases_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.phases".to_owned(),
-        description: "Fetch phase status (`/v1/sumeragi/phases`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/phases".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_params_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.params".to_owned(),
-        description: "Fetch Sumeragi parameters (`/v1/sumeragi/params`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/params".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_status_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.status".to_owned(),
-        description: "Fetch Sumeragi status snapshot (`/v1/sumeragi/status`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/status".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_leader_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.leader".to_owned(),
-        description: "Fetch current Sumeragi leader info (`/v1/sumeragi/leader`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/leader".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_qc_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.qc".to_owned(),
-        description: "Fetch latest Sumeragi quorum-certificate summary (`/v1/sumeragi/qc`)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/qc".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_checkpoints_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.checkpoints".to_owned(),
-        description: "Fetch Sumeragi checkpoint summary (`/v1/sumeragi/checkpoints`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/checkpoints".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_consensus_keys_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.consensus_keys".to_owned(),
-        description: "Fetch active Sumeragi consensus keys (`/v1/sumeragi/consensus-keys`)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/consensus-keys".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_bls_keys_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.bls_keys".to_owned(),
-        description: "Fetch Sumeragi BLS key roster (`/v1/sumeragi/bls_keys`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/bls_keys".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_key_lifecycle_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.key_lifecycle".to_owned(),
-        description: "Fetch Sumeragi key lifecycle snapshots (`/v1/sumeragi/key-lifecycle`)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/key-lifecycle".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_telemetry_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.telemetry".to_owned(),
-        description: "Fetch Sumeragi telemetry snapshot (`/v1/sumeragi/telemetry`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/telemetry".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_rbc_sessions_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.rbc.sessions".to_owned(),
-        description: "List Sumeragi RBC sessions (`/v1/sumeragi/rbc/sessions`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/rbc/sessions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_commit_qc_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.commit_qc.get".to_owned(),
-        description: "Fetch Sumeragi commit QC by block hash (`/v1/sumeragi/commit_qc/{hash}`; `hash` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/commit_qc/{hash}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "hash": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.hash`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["hash"],
-                    "properties": {
-                        "hash": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_collectors_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.collectors".to_owned(),
-        description: "Fetch Sumeragi collectors snapshot (`/v1/sumeragi/collectors`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/collectors".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_evidence_count_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.evidence.count".to_owned(),
-        description: "Fetch Sumeragi evidence count (`/v1/sumeragi/evidence/count`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/evidence/count".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_evidence_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.evidence.list".to_owned(),
-        description:
-            "List Sumeragi evidence entries (`/v1/sumeragi/evidence`) with optional query shortcuts."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/evidence".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_evidence_submit_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.evidence.submit".to_owned(),
-        description:
-            "Submit consensus evidence (`/v1/sumeragi/evidence/submit`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/sumeragi/evidence/submit".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Evidence submit payload (expects `evidence_hex`)."
-                },
-                "evidence_hex": {
-                    "type": "string",
-                    "description": "Convenience shortcut copied into the request body when `body` is omitted."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_new_view_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.new_view".to_owned(),
-        description: "Fetch NEW_VIEW counters (`/v1/sumeragi/new_view/json`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/new_view/json".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_rbc_delivered_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.rbc.delivered".to_owned(),
-        description: "Fetch RBC delivered status (`/v1/sumeragi/rbc/delivered/{height}/{view}`; `height`/`block_height` and `view` shortcuts supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/rbc/delivered/{height}/{view}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "height": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.height`."
-                },
-                "block_height": {
-                    "type": "integer",
-                    "description": "Alias for `height`."
-                },
-                "view": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.view`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["height", "view"],
-                    "properties": {
-                        "height": { "type": "integer" },
-                        "view": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_vrf_penalties_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.vrf.penalties".to_owned(),
-        description: "Fetch VRF penalties for an epoch (`/v1/sumeragi/vrf/penalties/{epoch}`; `epoch` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/vrf/penalties/{epoch}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "epoch": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.epoch`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["epoch"],
-                    "properties": {
-                        "epoch": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_vrf_epoch_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.vrf.epoch".to_owned(),
-        description: "Fetch VRF epoch snapshot (`/v1/sumeragi/vrf/epoch/{epoch}`; `epoch` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/vrf/epoch/{epoch}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "epoch": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.epoch`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["epoch"],
-                    "properties": {
-                        "epoch": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_vrf_commit_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.vrf.commit".to_owned(),
-        description: "Fetch latest VRF commit snapshot (`/v1/sumeragi/vrf/commit`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/vrf/commit".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_vrf_reveal_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.vrf.reveal".to_owned(),
-        description: "Fetch latest VRF reveal snapshot (`/v1/sumeragi/vrf/reveal`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/vrf/reveal".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_sumeragi_rbc_sample_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.sumeragi.rbc.sample".to_owned(),
-        description:
-            "Fetch RBC sampled sessions (`/v1/sumeragi/rbc/sample`) with optional query shortcuts."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/sumeragi/rbc/sample".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_ingest_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.ingest".to_owned(),
-        description:
-            "Ingest DA payload (`/v1/da/ingest`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/da/ingest".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw DA ingest request payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_proof_policies_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.proof_policies".to_owned(),
-        description: "Fetch DA proof policies (`/v1/da/proof_policies`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/da/proof_policies".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_proof_policy_snapshot_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.proof_policy_snapshot".to_owned(),
-        description: "Fetch DA proof policy snapshot (`/v1/da/proof_policy_snapshot`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/da/proof_policy_snapshot".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_manifests_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.manifests.get".to_owned(),
-        description:
-            "Fetch DA manifest payload (`/v1/da/manifests/{ticket}`; `ticket`/`manifest_ticket`/`id` shortcuts supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/da/manifests/{ticket}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "ticket": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.ticket`."
-                },
-                "manifest_ticket": {
-                    "type": "string",
-                    "description": "Alias for `ticket`."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `ticket`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["ticket"],
-                    "properties": {
-                        "ticket": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_commitments_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.commitments.list".to_owned(),
-        description:
-            "List DA commitments (`/v1/da/commitments`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/da/commitments".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw DA commitment list request payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_commitments_prove_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.commitments.prove".to_owned(),
-        description:
-            "Compute DA commitment proof placeholder (`/v1/da/commitments/prove`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/da/commitments/prove".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw DA commitment proof request payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_commitments_verify_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.commitments.verify".to_owned(),
-        description:
-            "Verify DA commitment payload (`/v1/da/commitments/verify`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/da/commitments/verify".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw DA commitment verification request payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_pin_intents_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.pin_intents.list".to_owned(),
-        description:
-            "List DA pin intents (`/v1/da/pin_intents`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/da/pin_intents".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw DA pin-intents listing request payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_pin_intents_prove_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.pin_intents.prove".to_owned(),
-        description:
-            "Fetch DA pin intent proof data (`/v1/da/pin_intents/prove`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/da/pin_intents/prove".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw DA pin-intents prove request payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_da_pin_intents_verify_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.da.pin_intents.verify".to_owned(),
-        description:
-            "Verify DA pin intent proof payload (`/v1/da/pin_intents/verify`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/da/pin_intents/verify".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw DA pin-intents verification request payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_runtime_abi_active_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.runtime.abi.active".to_owned(),
-        description: "Fetch the active runtime ABI version (`/v1/runtime/abi/active`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/runtime/abi/active".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_runtime_abi_hash_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.runtime.abi.hash".to_owned(),
-        description: "Fetch active runtime ABI hash (`/v1/runtime/abi/hash`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/runtime/abi/hash".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_runtime_metrics_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.runtime.metrics".to_owned(),
-        description: "Fetch runtime metrics (`/v1/runtime/metrics`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/runtime/metrics".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_runtime_upgrades_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.runtime.upgrades.list".to_owned(),
-        description: "List runtime upgrades (`/v1/runtime/upgrades`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/runtime/upgrades".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_runtime_upgrades_propose_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.runtime.upgrades.propose".to_owned(),
-        description:
-            "Propose a runtime upgrade (`/v1/runtime/upgrades/propose`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/runtime/upgrades/propose".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw runtime-upgrade proposal payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_runtime_upgrades_activate_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.runtime.upgrades.activate".to_owned(),
-        description: "Activate a runtime upgrade (`/v1/runtime/upgrades/activate/{id}`; `id`/`upgrade_id` shortcuts supported).".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/runtime/upgrades/activate/{id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.id`."
-                },
-                "upgrade_id": {
-                    "type": "string",
-                    "description": "Alias for `id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["id"],
-                    "properties": {
-                        "id": { "type": "string" }
-                    }
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Optional activation payload. If omitted, flat top-level fields (except id/path/headers/accept) are forwarded."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_runtime_upgrades_cancel_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.runtime.upgrades.cancel".to_owned(),
-        description: "Cancel a runtime upgrade (`/v1/runtime/upgrades/cancel/{id}`; `id`/`upgrade_id` shortcuts supported).".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/runtime/upgrades/cancel/{id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.id`."
-                },
-                "upgrade_id": {
-                    "type": "string",
-                    "description": "Alias for `id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["id"],
-                    "properties": {
-                        "id": { "type": "string" }
-                    }
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Optional cancellation payload. If omitted, flat top-level fields (except id/path/headers/accept) are forwarded."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_ledger_headers_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.ledger.headers".to_owned(),
-        description:
-            "Fetch recent block headers (`/v1/ledger/headers`) with optional `from`/`limit` query shortcuts."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/ledger/headers".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "from": { "type": "integer" },
-                "limit": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_ledger_state_root_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.ledger.state_root".to_owned(),
-        description: "Fetch execution state root by height (`/v1/ledger/state/{height}`; `height`/`block_height` shortcuts supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/ledger/state/{height}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "height": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.height`."
-                },
-                "block_height": {
-                    "type": "integer",
-                    "description": "Alias for `height`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["height"],
-                    "properties": {
-                        "height": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_ledger_state_proof_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.ledger.state_proof".to_owned(),
-        description: "Fetch execution state proof (QC) by height (`/v1/ledger/state-proof/{height}`; `height`/`block_height` shortcuts supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/ledger/state-proof/{height}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "height": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.height`."
-                },
-                "block_height": {
-                    "type": "integer",
-                    "description": "Alias for `height`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["height"],
-                    "properties": {
-                        "height": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_ledger_block_proof_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.ledger.block_proof".to_owned(),
-        description: "Fetch block-entry Merkle proofs (`/v1/ledger/block/{height}/proof/{entry_hash}`; `height`/`block_height` and `entry_hash`/`tx_hash`/`hash` shortcuts supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/ledger/block/{height}/proof/{entry_hash}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "height": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.height`."
-                },
-                "block_height": {
-                    "type": "integer",
-                    "description": "Alias for `height`."
-                },
-                "entry_hash": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.entry_hash`."
-                },
-                "tx_hash": {
-                    "type": "string",
-                    "description": "Alias for `entry_hash`."
-                },
-                "hash": {
-                    "type": "string",
-                    "description": "Alias for `entry_hash`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["height", "entry_hash"],
-                    "properties": {
-                        "height": { "type": "integer" },
-                        "entry_hash": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_bridge_finality_proof_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.bridge.finality.proof".to_owned(),
-        description: "Fetch bridge finality proof by height (`/v1/bridge/finality/{height}`; `height`/`block_height` shortcuts supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/bridge/finality/{height}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "height": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.height`."
-                },
-                "block_height": {
-                    "type": "integer",
-                    "description": "Alias for `height`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["height"],
-                    "properties": {
-                        "height": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_bridge_finality_bundle_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.bridge.finality.bundle".to_owned(),
-        description: "Fetch bridge finality commitment+justification bundle by height (`/v1/bridge/finality/bundle/{height}`; `height`/`block_height` shortcuts supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/bridge/finality/bundle/{height}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "height": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.height`."
-                },
-                "block_height": {
-                    "type": "integer",
-                    "description": "Alias for `height`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["height"],
-                    "properties": {
-                        "height": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_proofs_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.proofs.get".to_owned(),
-        description:
-            "Fetch a proof record by id (`/v1/proofs/{id}`; `id`/`proof_id` shortcuts supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/proofs/{id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.id`."
-                },
-                "proof_id": {
-                    "type": "string",
-                    "description": "Alias for `id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["id"],
-                    "properties": {
-                        "id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_proofs_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.proofs.query".to_owned(),
-        description:
-            "Query proof records (`/v1/proofs/query`); accepts raw `body` or flat top-level body shortcuts."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/proofs/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw proof query payload."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_proofs_retention_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.proofs.retention".to_owned(),
-        description: "Fetch proof retention status (`/v1/proofs/retention`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/proofs/retention".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_gov_post_tool(name: &str, description: &str, path_template: &str) -> ToolSpec {
-    ToolSpec {
-        name: name.to_owned(),
-        description: description.to_owned(),
-        method: Method::POST,
-        path_template: path_template.to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw governance request payload. If omitted, flat top-level fields are forwarded as the request body."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_gov_contract_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.gov.contract.get".to_owned(),
-        description:
-            "Read the governance binding for one contract address (`/v1/gov/contracts/{contract_address}`; `contract_address` shortcut supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/gov/contracts/{contract_address}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "contract_address": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.contract_address`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["contract_address"],
-                    "properties": {
-                        "contract_address": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_gov_proposals_deploy_contract_tool() -> ToolSpec {
-    iroha_gov_post_tool(
+const MANUAL_STATIC_TOOL_ASSET_VERSION: u64 = 1;
+const MANUAL_STATIC_TOOL_ASSET_DESCRIPTOR_COUNT: usize = 78;
+// Includes the fully typed account-onboarding receipt schemas in the embedded catalog.
+const MANUAL_STATIC_TOOL_ASSET_MAX_BYTES: usize = 128 * 1024;
+const MANUAL_STATIC_TOOL_HISTORICAL_RUST_PREIMAGE_SHA256: &str =
+    "1273686f98de21c686573d399d511be7606155b9d09de21869a8c060436242b4";
+const MANUAL_STATIC_TOOL_ASSET: &[u8] = include_bytes!("mcp/manual_tool_descriptors_v1.json");
+// Reject oversized embedded assets at compile time as well as in the loader.
+const _: () = assert!(
+    MANUAL_STATIC_TOOL_ASSET.len() <= MANUAL_STATIC_TOOL_ASSET_MAX_BYTES,
+    "embedded manual MCP descriptor asset exceeds its byte budget"
+);
+
+#[derive(Clone)]
+struct ManualStaticToolDescriptor {
+    name: String,
+    effect: ToolEffect,
+    description: String,
+    method: Method,
+    path_template: String,
+    input_schema: Value,
+}
+
+static MANUAL_STATIC_TOOL_DESCRIPTORS: LazyLock<BTreeMap<String, ManualStaticToolDescriptor>> =
+    LazyLock::new(load_manual_static_tool_descriptors);
+
+/// Route contracts for purpose-built dispatchers whose descriptors are not
+/// loaded from `manual_tool_descriptors_v1.json`.
+///
+/// `handle_named_tool_call` admits a route-backed tool to its specialized
+/// name-dispatch match only when it appears here or in the immutable descriptor
+/// asset below. Therefore adding a specialized match arm without an execution
+/// contract cannot silently bypass the generic backing-driven adapter.
+const INLINE_PURPOSE_BUILT_DISPATCH_ROUTES: &[(&str, &str, &str)] = &[
+    ("iroha.connect.session.status", "GET", "/v1/connect/status"),
+    ("iroha.vpn.profile", "GET", "/v1/vpn/profile"),
+    ("iroha.vpn.quotes.create", "POST", "/v1/vpn/quotes"),
+    ("iroha.vpn.sessions.create", "POST", "/v1/vpn/sessions"),
+    (
+        "iroha.vpn.sessions.get",
+        "GET",
+        "/v1/vpn/sessions/{session_id}",
+    ),
+    ("iroha.vpn.receipts.list", "GET", "/v1/vpn/receipts"),
+    ("iroha.vpn.receipts.submit", "POST", "/v1/vpn/receipts"),
+    ("iroha.health", "GET", "/health"),
+    (
+        "iroha.accounts.faucet.policy",
+        "GET",
+        "/v1/accounts/faucet/policy",
+    ),
+    ("iroha.parameters.get", "GET", "/v1/parameters"),
+    ("iroha.node.capabilities", "GET", "/v1/node/capabilities"),
+    (
+        "iroha.node.query_projection_checkpoint",
+        "GET",
+        "/v1/node/query/projection/checkpoint",
+    ),
+    ("iroha.da.ingest", "POST", "/v1/da/ingest"),
+    ("iroha.da.proof_policies", "GET", "/v1/da/proof-policies"),
+    ("iroha.da.commitments.list", "POST", "/v1/da/commitments"),
+    (
+        "iroha.da.commitments.prove",
+        "POST",
+        "/v1/da/commitments/prove",
+    ),
+    (
+        "iroha.da.commitments.verify",
+        "POST",
+        "/v1/da/commitments/verify",
+    ),
+    ("iroha.da.pin_intents.list", "POST", "/v1/da/pin-intents"),
+    (
+        "iroha.da.pin_intents.prove",
+        "POST",
+        "/v1/da/pin-intents/prove",
+    ),
+    (
+        "iroha.da.pin_intents.verify",
+        "POST",
+        "/v1/da/pin-intents/verify",
+    ),
+    ("iroha.runtime.abi.active", "GET", "/v1/runtime/abi/active"),
+    ("iroha.runtime.abi.hash", "GET", "/v1/runtime/abi/hash"),
+    ("iroha.runtime.metrics", "GET", "/v1/runtime/metrics"),
+    ("iroha.runtime.upgrades.list", "GET", "/v1/runtime/upgrades"),
+    (
+        "iroha.runtime.upgrades.propose",
+        "POST",
+        "/v1/runtime/upgrades/propose",
+    ),
+    ("iroha.proofs.query", "POST", "/v1/proofs/query"),
+    (
         "iroha.gov.proposals.deploy_contract",
-        "Propose contract deployment (`/v1/gov/proposals/deploy-contract`); accepts raw `body` or flat top-level body shortcuts.",
+        "POST",
         "/v1/gov/proposals/deploy-contract",
+    ),
+    (
+        "iroha.gov.parliament.attempts.draft",
+        "POST",
+        "/v1/gov/parliament/attempts/draft",
+    ),
+    (
+        "iroha.gov.parliament.attempts.get",
+        "GET",
+        "/v1/gov/parliament/attempts/{governance_attempt_id}",
+    ),
+    (
+        "iroha.gov.parliament.transitions.draft",
+        "POST",
+        "/v1/gov/parliament/transitions/draft",
+    ),
+    ("iroha.gov.proposals.get", "GET", "/v1/gov/proposals/{id}"),
+    ("iroha.gov.locks.get", "GET", "/v1/gov/locks/{rid}"),
+    ("iroha.gov.referenda.get", "GET", "/v1/gov/referenda/{id}"),
+    ("iroha.gov.tally.get", "GET", "/v1/gov/tally/{id}"),
+    ("iroha.gov.ballots.zk_v1", "POST", "/v1/gov/ballots/zk-v1"),
+    (
+        "iroha.gov.ballots.zk_v1.ballot_proof",
+        "POST",
+        "/v1/gov/ballots/zk-v1/ballot-proof",
+    ),
+    ("iroha.gov.ballots.plain", "POST", "/v1/gov/ballots/plain"),
+    (
+        "iroha.gov.protected_namespaces.list",
+        "GET",
+        "/v1/gov/protected-namespaces",
+    ),
+    (
+        "iroha.gov.protected_namespaces.update",
+        "POST",
+        "/v1/gov/protected-namespaces",
+    ),
+    ("iroha.gov.unlocks.stats", "GET", "/v1/gov/unlocks/stats"),
+    ("iroha.gov.citizens.count", "GET", "/v1/gov/citizens"),
+    ("iroha.contracts.call", "POST", "/v1/contracts/call"),
+    ("iroha.contracts.view", "POST", "/v1/contracts/view"),
+    (
+        "iroha.accounts.faucet.prepare",
+        "POST",
+        "/v1/accounts/faucet/prepare",
+    ),
+    (
+        "iroha.accounts.faucet.submit",
+        "POST",
+        "/v1/accounts/faucet",
+    ),
+    ("iroha.transactions.query", "POST", "/v1/transactions/query"),
+    (
+        "iroha.subscriptions.pause",
+        "POST",
+        "/v1/subscriptions/{subscription_id}/pause",
+    ),
+    (
+        "iroha.subscriptions.resume",
+        "POST",
+        "/v1/subscriptions/{subscription_id}/resume",
+    ),
+    (
+        "iroha.subscriptions.cancel",
+        "POST",
+        "/v1/subscriptions/{subscription_id}/cancel",
+    ),
+    (
+        "iroha.subscriptions.keep",
+        "POST",
+        "/v1/subscriptions/{subscription_id}/keep",
+    ),
+    (
+        "iroha.subscriptions.usage",
+        "POST",
+        "/v1/subscriptions/{subscription_id}/usage",
+    ),
+    (
+        "iroha.subscriptions.charge_now",
+        "POST",
+        "/v1/subscriptions/{subscription_id}/charge-now",
+    ),
+    ("iroha.nfts.chain.list", "GET", "/v1/nfts"),
+    ("iroha.rwas.chain.list", "GET", "/v1/rwas"),
+    (
+        "iroha.iso20022.pacs008.submit",
+        "POST",
+        "/v1/iso20022/pacs008",
+    ),
+    (
+        "iroha.iso20022.pacs009.submit",
+        "POST",
+        "/v1/iso20022/pacs009",
+    ),
+    (
+        "iroha.iso20022.pacs002.submit",
+        "POST",
+        "/v1/iso20022/pacs002",
+    ),
+    (
+        "iroha.iso20022.pacs004.submit",
+        "POST",
+        "/v1/iso20022/pacs004",
+    ),
+    (
+        "iroha.iso20022.camt056.submit",
+        "POST",
+        "/v1/iso20022/camt056",
+    ),
+    (
+        "iroha.iso20022.sese023.submit",
+        "POST",
+        "/v1/iso20022/sese023",
+    ),
+    (
+        "iroha.iso20022.sese024.submit",
+        "POST",
+        "/v1/iso20022/sese024",
+    ),
+    (
+        "iroha.iso20022.sese025.submit",
+        "POST",
+        "/v1/iso20022/sese025",
+    ),
+    (
+        "iroha.iso20022.colr012.submit",
+        "POST",
+        "/v1/iso20022/colr012",
+    ),
+    (
+        "iroha.iso20022.status.get",
+        "GET",
+        "/v1/iso20022/messages/{msg_id}",
+    ),
+    ("iroha.queries.submit", "POST", "/v1/query"),
+    (
+        "iroha.transactions.submit",
+        "POST",
+        "/v1/pipeline/transactions",
+    ),
+    (
+        "iroha.transactions.submit_and_wait",
+        "POST",
+        "/v1/pipeline/transactions",
+    ),
+];
+
+fn purpose_built_dispatch_route_contract(name: &str) -> Option<(&'static str, &'static str)> {
+    if let Some((_, method, path_template)) = INLINE_PURPOSE_BUILT_DISPATCH_ROUTES
+        .iter()
+        .find(|(tool_name, _, _)| *tool_name == name)
+    {
+        return Some((*method, *path_template));
+    }
+    MANUAL_STATIC_TOOL_DESCRIPTORS
+        .values()
+        .find(|descriptor| descriptor.name == name)
+        .map(|descriptor| {
+            (
+                descriptor.method.as_str(),
+                descriptor.path_template.as_str(),
+            )
+        })
+}
+
+fn take_manual_static_tool_asset_string(
+    record: &mut Map,
+    field: &str,
+    record_index: usize,
+) -> String {
+    let Some(value) = record.remove(field) else {
+        panic!("manual MCP descriptor asset record {record_index} is missing `{field}`");
+    };
+    let Value::String(value) = value else {
+        panic!("manual MCP descriptor asset record {record_index} field `{field}` is not a string");
+    };
+    value
+}
+
+fn manual_static_tool_asset_identifier_is_valid(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if first != b'_' && !first.is_ascii_alphabetic() {
+        return false;
+    }
+    for byte in bytes {
+        if byte != b'_' && !byte.is_ascii_alphanumeric() {
+            return false;
+        }
+    }
+    true
+}
+
+fn load_manual_static_tool_descriptors() -> BTreeMap<String, ManualStaticToolDescriptor> {
+    parse_manual_static_tool_descriptors(MANUAL_STATIC_TOOL_ASSET)
+}
+
+fn parse_manual_static_tool_descriptors(
+    asset_bytes: &[u8],
+) -> BTreeMap<String, ManualStaticToolDescriptor> {
+    // The binary embeds these bytes directly. Enforce schema and resource policy,
+    // not a duplicate content fingerprint that can drift after a descriptor edit.
+    assert!(
+        asset_bytes.len() <= MANUAL_STATIC_TOOL_ASSET_MAX_BYTES,
+        "manual MCP descriptor asset exceeds the byte limit"
+    );
+    let asset = match json::from_slice::<Value>(asset_bytes) {
+        Ok(asset) => asset,
+        Err(error) => panic!("manual MCP descriptor asset is not valid Norito JSON: {error}"),
+    };
+    let Value::Object(mut root) = asset else {
+        panic!("manual MCP descriptor asset root is not an object");
+    };
+    assert!(
+        root.len() == 3
+            && root.contains_key("schema_version")
+            && root.contains_key("historical_rust_preimage_sha256")
+            && root.contains_key("descriptors"),
+        "manual MCP descriptor asset root fields drifted"
+    );
+    let Some(version_value) = root.remove("schema_version") else {
+        unreachable!("schema_version presence was checked");
+    };
+    let Some(version) = version_value.as_u64() else {
+        panic!("manual MCP descriptor asset schema_version is not an unsigned integer");
+    };
+    assert_eq!(
+        version, MANUAL_STATIC_TOOL_ASSET_VERSION,
+        "manual MCP descriptor asset schema version drifted"
+    );
+    let Some(historical_preimage_value) = root.remove("historical_rust_preimage_sha256") else {
+        unreachable!("historical_rust_preimage_sha256 presence was checked");
+    };
+    let Value::String(historical_preimage) = historical_preimage_value else {
+        panic!("manual MCP descriptor asset historical preimage digest is not a string");
+    };
+    assert_eq!(
+        historical_preimage, MANUAL_STATIC_TOOL_HISTORICAL_RUST_PREIMAGE_SHA256,
+        "manual MCP descriptor asset historical preimage digest drifted"
+    );
+    let Some(descriptors_value) = root.remove("descriptors") else {
+        unreachable!("descriptors presence was checked");
+    };
+    let Value::Array(descriptors) = descriptors_value else {
+        panic!("manual MCP descriptor asset descriptors field is not an array");
+    };
+    assert_eq!(
+        descriptors.len(),
+        MANUAL_STATIC_TOOL_ASSET_DESCRIPTOR_COUNT,
+        "manual MCP descriptor asset count drifted"
+    );
+
+    let mut by_function = BTreeMap::new();
+    let mut tool_names = BTreeSet::new();
+    for (record_index, descriptor) in descriptors.into_iter().enumerate() {
+        let Value::Object(mut record) = descriptor else {
+            panic!("manual MCP descriptor asset record {record_index} is not an object");
+        };
+        assert!(
+            record.len() == 7
+                && record.contains_key("function")
+                && record.contains_key("name")
+                && record.contains_key("effect")
+                && record.contains_key("description")
+                && record.contains_key("method")
+                && record.contains_key("path_template")
+                && record.contains_key("input_schema"),
+            "manual MCP descriptor asset record {record_index} fields drifted"
+        );
+        let function = take_manual_static_tool_asset_string(&mut record, "function", record_index);
+        assert!(
+            manual_static_tool_asset_identifier_is_valid(&function),
+            "manual MCP descriptor asset record {record_index} has an invalid function identifier"
+        );
+        let name = take_manual_static_tool_asset_string(&mut record, "name", record_index);
+        assert!(
+            !name.is_empty() && tool_names.insert(name.clone()),
+            "manual MCP descriptor asset record {record_index} has an empty or duplicate tool name"
+        );
+        let effect_name = take_manual_static_tool_asset_string(&mut record, "effect", record_index);
+        let effect = match effect_name.as_str() {
+            "read" => ToolEffect::Read,
+            "build_instruction" => ToolEffect::BuildInstruction,
+            "write" => ToolEffect::Write,
+            "operator" => ToolEffect::Operator,
+            _ => panic!(
+                "manual MCP descriptor asset record {record_index} has invalid effect `{effect_name}`"
+            ),
+        };
+        let description =
+            take_manual_static_tool_asset_string(&mut record, "description", record_index);
+        assert!(
+            !description.is_empty(),
+            "manual MCP descriptor asset record {record_index} has an empty description"
+        );
+        let method_name = take_manual_static_tool_asset_string(&mut record, "method", record_index);
+        let method = match method_name.as_str() {
+            "GET" => Method::GET,
+            "POST" => Method::POST,
+            "PUT" => Method::PUT,
+            "PATCH" => Method::PATCH,
+            "DELETE" => Method::DELETE,
+            "HEAD" => Method::HEAD,
+            "OPTIONS" => Method::OPTIONS,
+            _ => panic!(
+                "manual MCP descriptor asset record {record_index} has invalid method `{method_name}`"
+            ),
+        };
+        let path_template =
+            take_manual_static_tool_asset_string(&mut record, "path_template", record_index);
+        assert!(
+            path_template.starts_with('/'),
+            "manual MCP descriptor asset record {record_index} has an invalid path template"
+        );
+        let Some(mut input_schema) = record.remove("input_schema") else {
+            unreachable!("input_schema presence was checked");
+        };
+        assert!(
+            input_schema.is_object(),
+            "manual MCP descriptor asset record {record_index} input_schema is not an object"
+        );
+        // Collection tools carry a shape marker instead of repeating the shared
+        // query-control schema in every record.
+        if let Err(error) = expand_collection_query_schema(&mut input_schema) {
+            panic!("manual MCP descriptor asset record {record_index}: {error}");
+        }
+        let previous = by_function.insert(
+            function,
+            ManualStaticToolDescriptor {
+                name,
+                effect,
+                description,
+                method,
+                path_template,
+                input_schema,
+            },
+        );
+        assert!(
+            previous.is_none(),
+            "manual MCP descriptor asset contains a duplicate function identifier"
+        );
+    }
+    by_function
+}
+
+fn manual_static_tool(function: &str, expected_name: &str) -> ToolSpec {
+    let Some(descriptor) = MANUAL_STATIC_TOOL_DESCRIPTORS.get(function) else {
+        panic!("manual MCP descriptor asset is missing function `{function}`");
+    };
+    assert_eq!(
+        descriptor.name, expected_name,
+        "manual MCP descriptor wrapper `{function}` name drifted"
+    );
+    ToolSpec::route(
+        descriptor.name.clone(),
+        descriptor.description.clone(),
+        descriptor.effect,
+        descriptor.method.clone(),
+        descriptor.path_template.clone(),
+        descriptor.input_schema.clone(),
     )
 }
 
-fn iroha_gov_proposals_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.gov.proposals.get".to_owned(),
-        description:
-            "Fetch governance proposal detail (`/v1/gov/proposals/{id}`; `id`/`proposal_id` shortcuts supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/gov/proposals/{id}".to_owned(),
-        input_schema: norito::json!({
+macro_rules! manual_tool {
+    ($function:ident, $name:literal) => {
+        fn $function() -> ToolSpec {
+            manual_static_tool(stringify!($function), $name)
+        }
+    };
+    ($($function:ident => $name:literal;)+) => {
+        $(manual_tool!($function, $name);)+
+    };
+}
+manual_tool! {
+    iroha_connect_ws_ticket_tool => "iroha.connect.ws.ticket";
+    iroha_connect_session_create_tool => "iroha.connect.session.create";
+    iroha_connect_session_delete_tool => "iroha.connect.session.delete";
+    iroha_node_query_projection_shard_catalog_tool => "iroha.node.query_projection_shard_catalog";
+    iroha_da_manifests_get_tool => "iroha.da.manifests.get";
+    iroha_runtime_upgrades_cancel_tool => "iroha.runtime.upgrades.cancel";
+    iroha_bridge_finality_proof_tool => "iroha.bridge.finality.proof";
+    iroha_bridge_finality_bundle_tool => "iroha.bridge.finality.bundle";
+    iroha_gov_contract_get_tool => "iroha.gov.contract.get";
+    iroha_aliases_resolve_tool => "iroha.aliases.resolve";
+    iroha_aliases_resolve_index_tool => "iroha.aliases.resolve_index";
+    iroha_aliases_by_account_tool => "iroha.aliases.by_account";
+    iroha_contracts_code_get_tool => "iroha.contracts.code.get";
+    iroha_contracts_code_bytes_get_tool => "iroha.contracts.code.bytes.get";
+    iroha_contracts_call_and_wait_tool => "iroha.contracts.call_and_wait";
+    iroha_contracts_state_get_tool => "iroha.contracts.state.get";
+    iroha_accounts_list_tool => "iroha.accounts.list";
+    iroha_accounts_get_tool => "iroha.accounts.get";
+    iroha_accounts_qr_tool => "iroha.accounts.qr";
+    iroha_accounts_query_tool => "iroha.accounts.query";
+    iroha_accounts_onboard_plan_tool => "iroha.accounts.onboard.plan";
+    iroha_accounts_onboard_prepare_tool => "iroha.accounts.onboard.prepare";
+    iroha_accounts_onboard_submit_tool => "iroha.accounts.onboard.submit";
+    iroha_account_transactions_tool => "iroha.accounts.transactions";
+    iroha_account_history_tool => "iroha.accounts.history";
+    iroha_account_history_query_tool => "iroha.accounts.history.query";
+    iroha_contracts_activity_query_tool => "iroha.contracts.activity.query";
+    iroha_contracts_events_query_tool => "iroha.contracts.events.query";
+    iroha_explorer_accounts_query_tool => "iroha.explorer.accounts.query";
+    iroha_explorer_domains_query_tool => "iroha.explorer.domains.query";
+    iroha_explorer_asset_definitions_query_tool => "iroha.explorer.asset_definitions.query";
+    iroha_explorer_assets_query_tool => "iroha.explorer.assets.query";
+    iroha_explorer_nfts_query_tool => "iroha.explorer.nfts.query";
+    iroha_explorer_rwas_query_tool => "iroha.explorer.rwas.query";
+    iroha_explorer_blocks_query_tool => "iroha.explorer.blocks.query";
+    iroha_explorer_transactions_query_tool => "iroha.explorer.transactions.query";
+    iroha_explorer_transactions_latest_query_tool => "iroha.explorer.transactions.latest.query";
+    iroha_explorer_instructions_query_tool => "iroha.explorer.instructions.query";
+    iroha_explorer_instructions_latest_query_tool => "iroha.explorer.instructions.latest.query";
+    iroha_account_transactions_query_tool => "iroha.accounts.transactions.query";
+    iroha_account_assets_tool => "iroha.accounts.assets";
+    iroha_account_assets_query_tool => "iroha.accounts.assets.query";
+    iroha_account_permissions_tool => "iroha.accounts.permissions";
+    iroha_account_permissions_query_tool => "iroha.accounts.permissions.query";
+    iroha_subscriptions_plans_query_tool => "iroha.subscriptions.plans.query";
+    iroha_subscriptions_query_tool => "iroha.subscriptions.query";
+    iroha_uaid_manifests_tool => "iroha.space_directory.manifests";
+    iroha_uaid_manifests_query_tool => "iroha.space_directory.manifests.query";
+    iroha_account_portfolio_tool => "iroha.accounts.portfolio";
+    iroha_domains_list_tool => "iroha.domains.list";
+    iroha_domains_get_tool => "iroha.domains.get";
+    iroha_domains_query_tool => "iroha.domains.query";
+    iroha_subscriptions_plans_list_tool => "iroha.subscriptions.plans.list";
+    iroha_subscriptions_plans_create_tool => "iroha.subscriptions.plans.create";
+    iroha_subscriptions_list_tool => "iroha.subscriptions.list";
+    iroha_subscriptions_create_tool => "iroha.subscriptions.create";
+    iroha_subscriptions_get_tool => "iroha.subscriptions.get";
+    iroha_asset_definitions_tool => "iroha.assets.definitions";
+    iroha_asset_definitions_get_tool => "iroha.assets.definitions.get";
+    iroha_asset_definitions_query_tool => "iroha.assets.definitions.query";
+    iroha_asset_holders_tool => "iroha.assets.holders";
+    iroha_asset_holders_query_tool => "iroha.assets.holders.query";
+    iroha_assets_list_tool => "iroha.assets.list";
+    iroha_assets_get_tool => "iroha.assets.get";
+    iroha_nfts_list_tool => "iroha.nfts.list";
+    iroha_nfts_get_tool => "iroha.nfts.get";
+    iroha_nfts_query_tool => "iroha.nfts.query";
+    iroha_rwas_list_tool => "iroha.rwas.list";
+    iroha_rwas_get_tool => "iroha.rwas.get";
+    iroha_rwas_query_tool => "iroha.rwas.query";
+    iroha_transactions_list_tool => "iroha.transactions.list";
+    iroha_transactions_get_tool => "iroha.transactions.get";
+    iroha_instructions_list_tool => "iroha.instructions.list";
+    iroha_instructions_get_tool => "iroha.instructions.get";
+    iroha_blocks_list_tool => "iroha.blocks.list";
+    iroha_blocks_get_tool => "iroha.blocks.get";
+    iroha_transactions_wait_tool => "iroha.transactions.wait";
+    iroha_transactions_status_tool => "iroha.transactions.status";
+}
+fn account_faucet_tool_input_schema(path: &str) -> Value {
+    let spec = openapi::compiled_spec();
+    let operation = spec
+        .get("paths")
+        .and_then(Value::as_object)
+        .and_then(|paths| paths.get(path))
+        .and_then(Value::as_object)
+        .and_then(|path| path.get("post"))
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| panic!("faucet MCP tool route POST {path} is absent from OpenAPI"));
+    let body_schema = operation
+        .get("requestBody")
+        .and_then(|request_body| build_request_body_schema(spec, request_body))
+        .unwrap_or_else(|| panic!("faucet MCP tool route POST {path} lacks a typed request body"));
+    let mut properties = Map::new();
+    properties.insert("body".to_owned(), body_schema);
+    properties.insert("accept".to_owned(), string_schema());
+    let mut schema = Map::new();
+    schema.insert("type".to_owned(), Value::String("object".to_owned()));
+    schema.insert(
+        MCP_STRICT_BODY_SCHEMA_EXTENSION.to_owned(),
+        Value::Bool(true),
+    );
+    schema.insert("additionalProperties".to_owned(), Value::Bool(false));
+    schema.insert(
+        "required".to_owned(),
+        Value::Array(vec![Value::String("body".to_owned())]),
+    );
+    schema.insert("properties".to_owned(), Value::Object(properties));
+    Value::Object(schema)
+}
+fn iroha_accounts_faucet_policy_tool() -> ToolSpec {
+    simple_manual_get_tool(
+        "iroha.accounts.faucet.policy",
+        "Read the enabled faucet's public network, address profile, authority, asset and amount policy. This unsigned discovery response must be checked against an independently trusted operator policy before preparing or submitting funding.",
+        "/v1/accounts/faucet/policy",
+    )
+}
+fn iroha_accounts_faucet_prepare_tool() -> ToolSpec {
+    ToolSpec::route(
+        "iroha.accounts.faucet.prepare".to_owned(),
+        "Validate one faucet proof-of-work claim and return an exact faucet-authority-signed transaction envelope. Successful ledger execution consumes the claim through a durable authority-scoped consensus marker, so distinct preparations of the same claim cannot both commit."
+            .to_owned(),
+        ToolEffect::Write,
+        Method::POST,
+        "/v1/accounts/faucet/prepare".to_owned(),
+        account_faucet_tool_input_schema("/v1/accounts/faucet/prepare"),
+    )
+}
+fn iroha_accounts_faucet_submit_tool() -> ToolSpec {
+    ToolSpec::route(
+        "iroha.accounts.faucet.submit".to_owned(),
+        "Submit only the exact authenticated envelope returned by iroha.accounts.faucet.prepare. Consensus rejects a semantic claim already consumed through any peer, binding, restart, or generic transaction ingress."
+            .to_owned(),
+        ToolEffect::Write,
+        Method::POST,
+        "/v1/accounts/faucet".to_owned(),
+        account_faucet_tool_input_schema("/v1/accounts/faucet"),
+    )
+}
+fn simple_manual_get_tool(name: &str, description: &str, path_template: &str) -> ToolSpec {
+    ToolSpec::route(
+        name.to_owned(),
+        description.to_owned(),
+        manual_tool_effect_from_name(name),
+        Method::GET,
+        path_template.to_owned(),
+        norito::json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.id`."
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" }
                 },
-                "proposal_id": {
-                    "type": "string",
-                    "description": "Alias for `id`."
+                "accept": { "type": "string" }
+            }
+        }),
+    )
+}
+fn simple_manual_raw_body_post_tool(
+    name: &str,
+    description: &str,
+    path_template: &str,
+    body_description: &str,
+) -> ToolSpec {
+    ToolSpec::route(
+        name.to_owned(),
+        description.to_owned(),
+        manual_tool_effect_from_name(name),
+        Method::POST,
+        path_template.to_owned(),
+        norito::json!({
+            "type": "object",
+            "required": ["body"],
+            "properties": {
+                "body": {
+                    "type": "object",
+                    "additionalProperties": true,
+                    "description": body_description
                 },
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" }
+                },
+                "accept": { "type": "string" }
+            }
+        }),
+    )
+}
+fn iroha_vpn_profile_tool() -> ToolSpec {
+    simple_manual_get_tool(
+        "iroha.vpn.profile",
+        "Fetch the public Sora VPN profile advertised by Torii.",
+        "/v1/vpn/profile",
+    )
+}
+fn vpn_canonical_auth_schema() -> Value {
+    norito::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Canonical account proof signed for the exact inner VPN method, path, query, and request body. This proof is distinct from authentication on the outer /v1/mcp request and is validated by the VPN route's normal canonical verifier.",
+        "properties": {
+            "account": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": (crate::app_auth::CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1),
+                "description": "Exact canonical I105 AccountId or active printable-ASCII account alias. I105 is forwarded in X-Iroha-Account as lowercase canonical address hex. Required for a signature tuple and optional when the witness identifies the subject account."
+            },
+            "signature": {
+                "type": "string",
+                "minLength": 4,
+                "maxLength": (CANONICAL_SIGNATURE_MAX_ENCODED_BYTES),
+                "pattern": (CANONICAL_PADDED_BASE64_PATTERN),
+                "description": "Canonical padded-base64 canonical-request signature for the exact inner VPN target."
+            },
+            "timestamp_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": (u64::MAX),
+                "description": "Unsigned Unix timestamp in milliseconds bound into the signature."
+            },
+            "nonce": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[!-~]+$",
+                "description": "Fresh nonce bound into the signature."
+            },
+            "witness": {
+                "type": "string",
+                "minLength": 4,
+                "maxLength": (CANONICAL_WITNESS_MAX_ENCODED_BYTES),
+                "pattern": (CANONICAL_PADDED_BASE64_PATTERN),
+                "description": "Canonical padded-base64 Norito V1 canonical-request witness for the exact inner VPN target."
+            }
+        },
+        "oneOf": [
+            {
+                "required": ["account", "signature", "timestamp_ms", "nonce"],
+                "not": { "required": ["witness"] }
+            },
+            {
+                "required": ["witness"],
+                "not": {
+                    "anyOf": [
+                        { "required": ["signature"] },
+                        { "required": ["timestamp_ms"] },
+                        { "required": ["nonce"] }
+                    ]
+                }
+            }
+        ]
+    })
+}
+fn iroha_vpn_quotes_create_tool() -> ToolSpec {
+    ToolSpec::route(
+        "iroha.vpn.quotes.create".to_owned(),
+        "Create a Sora VPN XOR escrow quote. `canonical_auth` must be signed for POST /v1/vpn/quotes and the exact Norito JSON serialization of `body`; outer MCP authentication is never reused for the inner target."
+            .to_owned(),
+        manual_tool_effect_from_name("iroha.vpn.quotes.create"),
+        Method::POST,
+        "/v1/vpn/quotes".to_owned(),
+        norito::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "x-iroha-mcp-strict-body": true,
+            "properties": {
+                "body": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["metering_public_key_hex"],
+                    "properties": {
+                        "exit_class": { "type": "string" },
+                        "metering_public_key_hex": { "type": "string" }
+                    },
+                    "description": "Exact VPN quote request object serialized by Norito JSON before inner canonical verification. Successful responses include the required `open_lease_instruction` native `OpenVpnLeaseEscrow` skeleton for client signing/submission."
+                },
+                "canonical_auth": (vpn_canonical_auth_schema()),
+                "accept": { "type": "string" }
+            },
+            "required": ["body", "canonical_auth"]
+        }),
+    )
+}
+fn iroha_vpn_sessions_create_tool() -> ToolSpec {
+    ToolSpec::route(
+        "iroha.vpn.sessions.create".to_owned(),
+        "Create a Sora VPN session after committing the quoted XOR escrow payment. `canonical_auth` must be signed for POST /v1/vpn/sessions and the exact Norito JSON serialization of `body`; outer MCP authentication is never reused for the inner target."
+            .to_owned(),
+        manual_tool_effect_from_name("iroha.vpn.sessions.create"),
+        Method::POST,
+        "/v1/vpn/sessions".to_owned(),
+        norito::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "x-iroha-mcp-strict-body": true,
+            "properties": {
+                "body": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["quote_id", "payment_tx_hash", "metering_public_key_hex"],
+                    "properties": {
+                        "exit_class": { "type": "string" },
+                        "quote_id": { "type": "string" },
+                        "payment_tx_hash": { "type": "string" },
+                        "metering_public_key_hex": { "type": "string" }
+                    },
+                    "description": "Exact VPN session request object serialized by Norito JSON before inner canonical verification."
+                },
+                "canonical_auth": (vpn_canonical_auth_schema()),
+                "accept": { "type": "string" }
+            },
+            "required": ["body", "canonical_auth"]
+        }),
+    )
+}
+fn iroha_vpn_sessions_get_tool() -> ToolSpec {
+    ToolSpec::route(
+        "iroha.vpn.sessions.get".to_owned(),
+        "Fetch a Sora VPN session with `canonical_auth` signed for the exact inner GET path; outer MCP authentication is never reused for the inner target."
+            .to_owned(),
+        manual_tool_effect_from_name("iroha.vpn.sessions.get"),
+        Method::GET,
+        "/v1/vpn/sessions/{session_id}".to_owned(),
+        norito::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "session_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+                "canonical_auth": (vpn_canonical_auth_schema()),
+                "accept": { "type": "string" }
+            },
+            "required": ["session_id", "canonical_auth"],
+            "description": "Provide the exact `session_id` plus a proof signed for the resolved inner path."
+        }),
+    )
+}
+fn iroha_vpn_receipts_submit_tool() -> ToolSpec {
+    ToolSpec::route(
+        "iroha.vpn.receipts.submit".to_owned(),
+        "Submit a relay receipt plus client usage voucher for Sora VPN XOR settlement. `canonical_auth` must be signed for POST /v1/vpn/receipts and the exact Norito JSON serialization of `body`; outer MCP authentication is never reused for the inner target."
+            .to_owned(),
+        manual_tool_effect_from_name("iroha.vpn.receipts.submit"),
+        Method::POST,
+        "/v1/vpn/receipts".to_owned(),
+        norito::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "x-iroha-mcp-strict-body": true,
+            "properties": {
+                "body": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["relay_receipt_hex", "client_voucher_hex"],
+                    "properties": {
+                        "relay_receipt_hex": { "type": "string" },
+                        "client_voucher_hex": { "type": "string" },
+                        "lease_id_hex": { "type": "string" }
+                    },
+                    "description": "Exact VPN receipt settlement object serialized by Norito JSON before inner canonical verification. Successful responses include the optional `settle_lease_instruction` native `SettleVpnLease` skeleton when operator signing/submission is required."
+                },
+                "canonical_auth": (vpn_canonical_auth_schema()),
+                "accept": { "type": "string" }
+            },
+            "required": ["body", "canonical_auth"]
+        }),
+    )
+}
+fn iroha_vpn_receipts_list_tool() -> ToolSpec {
+    ToolSpec::route(
+        "iroha.vpn.receipts.list".to_owned(),
+        "List canonical Sora VPN receipts with `canonical_auth` signed for GET /v1/vpn/receipts; outer MCP authentication is never reused for the inner target."
+            .to_owned(),
+        manual_tool_effect_from_name("iroha.vpn.receipts.list"),
+        Method::GET,
+        "/v1/vpn/receipts".to_owned(),
+        norito::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "canonical_auth": (vpn_canonical_auth_schema()),
+                "accept": { "type": "string" }
+            },
+            "required": ["canonical_auth"]
+        }),
+    )
+}
+fn iroha_health_tool() -> ToolSpec {
+    simple_manual_get_tool(
+        "iroha.health",
+        "Get node liveness status (`/health`).",
+        "/health",
+    )
+}
+fn iroha_parameters_get_tool() -> ToolSpec {
+    simple_manual_get_tool(
+        "iroha.parameters.get",
+        "Get node parameters snapshot (`/v1/parameters`).",
+        "/v1/parameters",
+    )
+}
+fn iroha_node_capabilities_tool() -> ToolSpec {
+    simple_manual_get_tool(
+        "iroha.node.capabilities",
+        "Get node capability metadata (`/v1/node/capabilities`).",
+        "/v1/node/capabilities",
+    )
+}
+fn iroha_node_query_projection_checkpoint_tool() -> ToolSpec {
+    simple_manual_get_tool(
+        "iroha.node.query_projection_checkpoint",
+        "Fetch the latest query projection checkpoint descriptor (`/v1/node/query/projection/checkpoint`).",
+        "/v1/node/query/projection/checkpoint",
+    )
+}
+fn iroha_da_ingest_tool() -> ToolSpec {
+    simple_manual_raw_body_post_tool(
+        "iroha.da.ingest",
+        "Ingest DA payload (`/v1/da/ingest`); the request payload is the required `body` object.",
+        "/v1/da/ingest",
+        "Raw DA ingest request payload.",
+    )
+}
+fn iroha_da_proof_policies_tool() -> ToolSpec {
+    simple_manual_get_tool(
+        "iroha.da.proof_policies",
+        "Fetch DA proof policies (`/v1/da/proof-policies`).",
+        "/v1/da/proof-policies",
+    )
+}
+fn iroha_da_commitments_list_tool() -> ToolSpec {
+    simple_manual_raw_body_post_tool(
+        "iroha.da.commitments.list",
+        "List DA commitments (`/v1/da/commitments`); the request payload is the required `body` object.",
+        "/v1/da/commitments",
+        "Raw DA commitment list request payload.",
+    )
+}
+fn iroha_da_commitments_prove_tool() -> ToolSpec {
+    simple_manual_raw_body_post_tool(
+        "iroha.da.commitments.prove",
+        "Compute a DA commitment Merkle proof (`/v1/da/commitments/prove`); the request payload is the required `body` object.",
+        "/v1/da/commitments/prove",
+        "Raw DA commitment proof request payload.",
+    )
+}
+fn iroha_da_commitments_verify_tool() -> ToolSpec {
+    simple_manual_raw_body_post_tool(
+        "iroha.da.commitments.verify",
+        "Verify DA commitment payload (`/v1/da/commitments/verify`); the request payload is the required `body` object.",
+        "/v1/da/commitments/verify",
+        "Raw DA commitment verification request payload.",
+    )
+}
+fn iroha_da_pin_intents_list_tool() -> ToolSpec {
+    simple_manual_raw_body_post_tool(
+        "iroha.da.pin_intents.list",
+        "List DA pin intents (`/v1/da/pin-intents`); the request payload is the required `body` object.",
+        "/v1/da/pin-intents",
+        "Raw DA pin-intents listing request payload.",
+    )
+}
+fn iroha_da_pin_intents_prove_tool() -> ToolSpec {
+    simple_manual_raw_body_post_tool(
+        "iroha.da.pin_intents.prove",
+        "Build a DA pin-intent Merkle membership proof bound to the exact committed block bundle (`/v1/da/pin-intents/prove`); the request payload is the required `body` object.",
+        "/v1/da/pin-intents/prove",
+        "Raw DA pin-intents prove request payload.",
+    )
+}
+fn iroha_da_pin_intents_verify_tool() -> ToolSpec {
+    simple_manual_raw_body_post_tool(
+        "iroha.da.pin_intents.verify",
+        "Verify a DA pin-intent Merkle membership proof against its committed block header (`/v1/da/pin-intents/verify`); the request payload is the required `body` object.",
+        "/v1/da/pin-intents/verify",
+        "Raw DA pin-intents verification request payload.",
+    )
+}
+fn iroha_runtime_abi_active_tool() -> ToolSpec {
+    simple_manual_get_tool(
+        "iroha.runtime.abi.active",
+        "Fetch the active runtime ABI version (`/v1/runtime/abi/active`).",
+        "/v1/runtime/abi/active",
+    )
+}
+fn iroha_runtime_abi_hash_tool() -> ToolSpec {
+    simple_manual_get_tool(
+        "iroha.runtime.abi.hash",
+        "Fetch active runtime ABI hash (`/v1/runtime/abi/hash`).",
+        "/v1/runtime/abi/hash",
+    )
+}
+fn iroha_runtime_metrics_tool() -> ToolSpec {
+    simple_manual_get_tool(
+        "iroha.runtime.metrics",
+        "Fetch runtime metrics (`/v1/runtime/metrics`).",
+        "/v1/runtime/metrics",
+    )
+}
+fn iroha_runtime_upgrades_list_tool() -> ToolSpec {
+    simple_manual_get_tool(
+        "iroha.runtime.upgrades.list",
+        "List the committed runtime selection and every recorded change set (`/v1/runtime/upgrades`).",
+        "/v1/runtime/upgrades",
+    )
+}
+fn iroha_runtime_upgrades_propose_tool() -> ToolSpec {
+    simple_manual_raw_body_post_tool(
+        "iroha.runtime.upgrades.propose",
+        "Draft the Parliament proposal that schedules a runtime change set (`/v1/runtime/upgrades/propose`); the required `body` object is `{change_set, provenance}`: the change set and the trusted release signers' endorsements the committed provenance policy requires.",
+        "/v1/runtime/upgrades/propose",
+        "Runtime change set to schedule.",
+    )
+}
+fn iroha_proofs_query_tool() -> ToolSpec {
+    simple_manual_raw_body_post_tool(
+        "iroha.proofs.query",
+        "Query proof records (`/v1/proofs/query`); the request payload is the required `body` object.",
+        "/v1/proofs/query",
+        "Raw proof query payload.",
+    )
+}
+fn governance_proposal_id_v1_schema(description: &str) -> Value {
+    norito::json!({
+        "type": "string",
+        "minLength": 64,
+        "maxLength": 64,
+        "pattern": GOVERNANCE_PROPOSAL_ID_V1_PATTERN,
+        "description": description
+    })
+}
+/// Build a governance POST tool whose `body` requires exactly the listed fields.
+fn iroha_gov_post_tool_with_fields(
+    name: &str,
+    description: &str,
+    path_template: &str,
+    fields: &[(&str, Value)],
+) -> ToolSpec {
+    let mut body_properties = Map::new();
+    for (field, schema) in fields {
+        body_properties.insert((*field).to_owned(), schema.clone());
+    }
+    let required_fields = fields
+        .iter()
+        .map(|(field, _)| Value::String((*field).to_owned()))
+        .collect::<Vec<_>>();
+    let mut tool = iroha_gov_post_tool(name, description, path_template);
+    let body = tool
+        .input_schema
+        .source_mut()
+        .as_object_mut()
+        .and_then(|schema| schema.get_mut("properties"))
+        .and_then(Value::as_object_mut)
+        .and_then(|properties| properties.get_mut("body"))
+        .and_then(Value::as_object_mut)
+        .expect("governance MCP body schema is an object");
+    body.insert("properties".to_owned(), Value::Object(body_properties));
+    if !required_fields.is_empty() {
+        body.insert("required".to_owned(), Value::Array(required_fields));
+    }
+    tool
+}
+fn iroha_gov_post_tool(name: &str, description: &str, path_template: &str) -> ToolSpec {
+    let input_schema = norito::json!({
+        "type": "object",
+        "required": ["body"],
+        "properties": {
+            "body": {
+                "type": "object",
+                "additionalProperties": true,
+                "properties": {},
+                "description": "Raw governance request payload."
+            },
+            "headers": {
+                "type": "object",
+                "additionalProperties": { "type": "string" }
+            },
+            "accept": { "type": "string" }
+        }
+    });
+    ToolSpec::route(
+        name.to_owned(),
+        description.to_owned(),
+        manual_tool_effect_from_name(name),
+        Method::POST,
+        path_template.to_owned(),
+        input_schema,
+    )
+}
+fn iroha_gov_proposals_deploy_contract_tool() -> ToolSpec {
+    iroha_gov_post_tool(
+        "iroha.gov.proposals.deploy_contract",
+        "Propose contract deployment (`/v1/gov/proposals/deploy-contract`); the request payload is the required `body` object.",
+        "/v1/gov/proposals/deploy-contract",
+    )
+}
+fn iroha_gov_parliament_attempt_draft_tool() -> ToolSpec {
+    ToolSpec::route(
+        "iroha.gov.parliament.attempts.draft".to_owned(),
+        "Draft one canonical attempt-based Parliament proposal for local signing. The canonical account proof must bind the exact V1 JSON body.".to_owned(),
+        ToolEffect::BuildInstruction,
+        Method::POST,
+        "/v1/gov/parliament/attempts/draft".to_owned(),
+        norito::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["body"],
+            "properties": {
+                "body": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["version", "proposal", "attempt_sequence"],
+                    "properties": {
+                        "version": { "type": "integer", "const": 1 },
+                        "proposal": { "type": "object" },
+                        "attempt_sequence": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": (u64::from(MAX_PARLIAMENT_GOVERNANCE_ATTEMPT_RETRIES_V1))
+                        }
+                    }
+                },
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" }
+                },
+                "accept": { "type": "string", "const": "application/json" }
+            }
+        }),
+    )
+}
+fn iroha_gov_parliament_attempt_get_tool() -> ToolSpec {
+    ToolSpec::route(
+        "iroha.gov.parliament.attempts.get".to_owned(),
+        "Read one complete committed Parliament attempt by its exact canonical identifier."
+            .to_owned(),
+        ToolEffect::Read,
+        Method::GET,
+        "/v1/gov/parliament/attempts/{governance_attempt_id}".to_owned(),
+        norito::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path"],
+            "properties": {
+                "path": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["governance_attempt_id"],
+                    "properties": {
+                        "governance_attempt_id": {
+                            "type": "string",
+                            "minLength": 64,
+                            "maxLength": 64,
+                            "pattern": "^[0-9a-f]{64}$"
+                        }
+                    }
+                },
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" }
+                },
+                "accept": { "type": "string", "const": "application/json" }
+            }
+        }),
+    )
+}
+fn iroha_gov_parliament_transition_draft_tool() -> ToolSpec {
+    ToolSpec::route(
+        "iroha.gov.parliament.transitions.draft".to_owned(),
+        "Draft one exact closed Parliament lifecycle transition for local signing. Consensus rechecks authority, state, phase, proof, and roster bindings.".to_owned(),
+        ToolEffect::BuildInstruction,
+        Method::POST,
+        "/v1/gov/parliament/transitions/draft".to_owned(),
+        norito::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["body"],
+            "properties": {
+                "body": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["version", "governance_attempt_id", "transition"],
+                    "properties": {
+                        "version": { "type": "integer", "const": 1 },
+                        "governance_attempt_id": {
+                            "type": "string",
+                            "minLength": 64,
+                            "maxLength": 64,
+                            "pattern": "^[0-9a-f]{64}$"
+                        },
+                        "transition": { "type": "object" }
+                    }
+                },
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" }
+                },
+                "accept": { "type": "string", "const": "application/json" }
+            }
+        }),
+    )
+}
+fn iroha_gov_proposals_get_tool() -> ToolSpec {
+    let proposal_id_schema = governance_proposal_id_v1_schema(
+        "Exact 64-character lowercase hexadecimal governance proposal id.",
+    );
+    ToolSpec::route(
+        "iroha.gov.proposals.get".to_owned(),
+        "Fetch governance proposal detail by canonical `path.id` (`/v1/gov/proposals/{id}`)."
+            .to_owned(),
+        manual_tool_effect_from_name("iroha.gov.proposals.get"),
+        Method::GET,
+        "/v1/gov/proposals/{id}".to_owned(),
+        norito::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path"],
+            "properties": {
                 "path": {
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["id"],
                     "properties": {
-                        "id": { "type": "string" }
+                        "id": proposal_id_schema
                     }
                 },
                 "headers": {
@@ -10805,39 +9576,28 @@ fn iroha_gov_proposals_get_tool() -> ToolSpec {
                 "accept": { "type": "string" }
             }
         }),
-    }
+    )
 }
-
 fn iroha_gov_locks_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.gov.locks.get".to_owned(),
-        description:
-            "Fetch governance lock records (`/v1/gov/locks/{rid}`; `rid`/`referendum_id` shortcuts supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/gov/locks/{rid}".to_owned(),
-        input_schema: norito::json!({
+    let referendum_id_schema =
+        governance_selector_v1_schema("Canonical first-release governance referendum selector.");
+    ToolSpec::route(
+        "iroha.gov.locks.get".to_owned(),
+        "Fetch governance lock records by canonical `path.rid` (`/v1/gov/locks/{rid}`).".to_owned(),
+        manual_tool_effect_from_name("iroha.gov.locks.get"),
+        Method::GET,
+        "/v1/gov/locks/{rid}".to_owned(),
+        norito::json!({
             "type": "object",
             "additionalProperties": false,
+            "required": ["path"],
             "properties": {
-                "rid": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.rid`."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `rid`."
-                },
-                "referendum_id": {
-                    "type": "string",
-                    "description": "Alias for `rid`."
-                },
                 "path": {
                     "type": "object",
                     "additionalProperties": false,
                     "required": ["rid"],
                     "properties": {
-                        "rid": { "type": "string" }
+                        "rid": referendum_id_schema
                     }
                 },
                 "headers": {
@@ -10847,128 +9607,31 @@ fn iroha_gov_locks_get_tool() -> ToolSpec {
                 "accept": { "type": "string" }
             }
         }),
-    }
+    )
 }
-
 fn iroha_gov_referenda_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.gov.referenda.get".to_owned(),
-        description:
-            "Fetch governance referendum detail (`/v1/gov/referenda/{id}`; `id`/`referendum_id` shortcuts supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/gov/referenda/{id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.id`."
-                },
-                "referendum_id": {
-                    "type": "string",
-                    "description": "Alias for `id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["id"],
-                    "properties": {
-                        "id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_gov_tally_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.gov.tally.get".to_owned(),
-        description:
-            "Fetch governance tally detail (`/v1/gov/tally/{id}`; `id`/`tally_id` shortcuts supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/gov/tally/{id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.id`."
-                },
-                "tally_id": {
-                    "type": "string",
-                    "description": "Alias for `id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["id"],
-                    "properties": {
-                        "id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_gov_ballots_zk_tool() -> ToolSpec {
-    iroha_gov_post_tool(
-        "iroha.gov.ballots.zk",
-        "Submit a governance ZK ballot (`/v1/gov/ballots/zk`); accepts raw `body` or flat top-level body shortcuts.",
-        "/v1/gov/ballots/zk",
-    )
-}
-
-fn iroha_gov_ballots_zk_v1_tool() -> ToolSpec {
-    iroha_gov_post_tool(
-        "iroha.gov.ballots.zk_v1",
-        "Submit a governance ZK v1 ballot (`/v1/gov/ballots/zk-v1`); accepts raw `body` or flat top-level body shortcuts.",
-        "/v1/gov/ballots/zk-v1",
-    )
-}
-
-fn iroha_gov_ballots_zk_v1_ballot_proof_tool() -> ToolSpec {
-    iroha_gov_post_tool(
-        "iroha.gov.ballots.zk_v1.ballot_proof",
-        "Submit a governance ZK ballot proof bundle (`/v1/gov/ballots/zk-v1/ballot-proof`); accepts raw `body` or flat top-level body shortcuts.",
-        "/v1/gov/ballots/zk-v1/ballot-proof",
-    )
-}
-
-fn iroha_gov_ballots_plain_tool() -> ToolSpec {
-    iroha_gov_post_tool(
-        "iroha.gov.ballots.plain",
-        "Submit a governance plain ballot (`/v1/gov/ballots/plain`); accepts raw `body` or flat top-level body shortcuts.",
-        "/v1/gov/ballots/plain",
-    )
-}
-
-fn iroha_gov_protected_namespaces_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.gov.protected_namespaces.list".to_owned(),
-        description: "List protected governance namespaces (`/v1/gov/protected-namespaces`)."
+    let referendum_id_schema =
+        governance_selector_v1_schema("Canonical first-release governance referendum selector.");
+    ToolSpec::route(
+        "iroha.gov.referenda.get".to_owned(),
+        "Fetch governance referendum detail by canonical `path.id` (`/v1/gov/referenda/{id}`)."
             .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/gov/protected-namespaces".to_owned(),
-        input_schema: norito::json!({
+        manual_tool_effect_from_name("iroha.gov.referenda.get"),
+        Method::GET,
+        "/v1/gov/referenda/{id}".to_owned(),
+        norito::json!({
             "type": "object",
             "additionalProperties": false,
+            "required": ["path"],
             "properties": {
+                "path": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id"],
+                    "properties": {
+                        "id": referendum_id_schema
+                    }
+                },
                 "headers": {
                     "type": "object",
                     "additionalProperties": { "type": "string" }
@@ -10976,249 +9639,82 @@ fn iroha_gov_protected_namespaces_list_tool() -> ToolSpec {
                 "accept": { "type": "string" }
             }
         }),
-    }
+    )
 }
-
-fn iroha_gov_protected_namespaces_update_tool() -> ToolSpec {
-    iroha_gov_post_tool(
-        "iroha.gov.protected_namespaces.update",
-        "Update protected governance namespaces (`/v1/gov/protected-namespaces`); accepts raw `body` or flat top-level body shortcuts.",
+fn iroha_gov_tally_get_tool() -> ToolSpec {
+    let tally_id_schema =
+        governance_selector_v1_schema("Canonical first-release governance tally selector.");
+    ToolSpec::route(
+        "iroha.gov.tally.get".to_owned(),
+        "Fetch governance tally detail by canonical `path.id` (`/v1/gov/tally/{id}`).".to_owned(),
+        manual_tool_effect_from_name("iroha.gov.tally.get"),
+        Method::GET,
+        "/v1/gov/tally/{id}".to_owned(),
+        norito::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path"],
+            "properties": {
+                "path": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["id"],
+                    "properties": {
+                        "id": tally_id_schema
+                    }
+                },
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" }
+                },
+                "accept": { "type": "string" }
+            }
+        }),
+    )
+}
+fn iroha_gov_protected_namespaces_list_tool() -> ToolSpec {
+    simple_manual_get_tool(
+        "iroha.gov.protected_namespaces.list",
+        "List protected governance namespaces (`/v1/gov/protected-namespaces`).",
         "/v1/gov/protected-namespaces",
     )
 }
-
+fn iroha_gov_protected_namespaces_update_tool() -> ToolSpec {
+    iroha_gov_post_tool(
+        "iroha.gov.protected_namespaces.update",
+        "Update protected governance namespaces (`/v1/gov/protected-namespaces`); the request payload is the required `body` object.",
+        "/v1/gov/protected-namespaces",
+    )
+}
 fn iroha_gov_unlocks_stats_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.gov.unlocks.stats".to_owned(),
-        description: "Fetch governance unlock statistics (`/v1/gov/unlocks/stats`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/gov/unlocks/stats".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
+    simple_manual_get_tool(
+        "iroha.gov.unlocks.stats",
+        "Fetch governance unlock statistics (`/v1/gov/unlocks/stats`).",
+        "/v1/gov/unlocks/stats",
+    )
 }
-
-fn iroha_gov_council_current_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.gov.council.current".to_owned(),
-        description: "Fetch current governance council set (`/v1/gov/council/current`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/gov/council/current".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
 fn iroha_gov_citizens_count_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.gov.citizens.count".to_owned(),
-        description: "Fetch exact governance citizenship registry count (`/v1/gov/citizens`)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/gov/citizens".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_gov_council_persist_tool() -> ToolSpec {
-    iroha_gov_post_tool(
-        "iroha.gov.council.persist",
-        "Persist a governance council roster (`/v1/gov/council/persist`); accepts raw `body` or flat top-level body shortcuts.",
-        "/v1/gov/council/persist",
+    simple_manual_get_tool(
+        "iroha.gov.citizens.count",
+        "Fetch exact governance citizenship registry count (`/v1/gov/citizens`).",
+        "/v1/gov/citizens",
     )
 }
-
-fn iroha_gov_council_replace_tool() -> ToolSpec {
-    iroha_gov_post_tool(
-        "iroha.gov.council.replace",
-        "Replace a governance council member (`/v1/gov/council/replace`); accepts raw `body` or flat top-level body shortcuts.",
-        "/v1/gov/council/replace",
-    )
-}
-
-fn iroha_gov_council_audit_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.gov.council.audit".to_owned(),
-        description: "Fetch governance council derivation audit data (`/v1/gov/council/audit`)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/gov/council/audit".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_gov_council_derive_vrf_tool() -> ToolSpec {
-    iroha_gov_post_tool(
-        "iroha.gov.council.derive_vrf",
-        "Derive governance council VRF inputs (`/v1/gov/council/derive-vrf`); accepts raw `body` or flat top-level body shortcuts.",
-        "/v1/gov/council/derive-vrf",
-    )
-}
-
-fn iroha_gov_enact_tool() -> ToolSpec {
-    iroha_gov_post_tool(
-        "iroha.gov.enact",
-        "Enact governance proposal effects (`/v1/gov/enact`); accepts raw `body` or flat top-level body shortcuts.",
-        "/v1/gov/enact",
-    )
-}
-
-fn iroha_gov_finalize_tool() -> ToolSpec {
-    iroha_gov_post_tool(
-        "iroha.gov.finalize",
-        "Finalize governance tally (`/v1/gov/finalize`); accepts raw `body` or flat top-level body shortcuts.",
-        "/v1/gov/finalize",
-    )
-}
-
-fn iroha_aliases_resolve_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.aliases.resolve".to_owned(),
-        description: "Resolve an alias to its account binding (`/v1/aliases/resolve`).".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/aliases/resolve".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw alias resolve payload. If omitted, flat top-level fields are forwarded as body."
-                },
-                "alias": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `body.alias`."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_aliases_resolve_index_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.aliases.resolve_index".to_owned(),
-        description: "Resolve an alias index to its account binding (`/v1/aliases/resolve_index`)."
-            .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/aliases/resolve_index".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw alias-index resolve payload. If omitted, flat top-level fields are forwarded as body."
-                },
-                "index": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `body.index`."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_aliases_by_account_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.aliases.by_account".to_owned(),
-        description: "List aliases bound to an account (`/v1/aliases/by_account`).".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/aliases/by_account".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw alias-by-account payload. If omitted, flat top-level fields are forwarded as body."
-                },
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `body.account_id`."
-                },
-                "dataspace": {
-                    "type": "string",
-                    "description": "Optional convenience shortcut for `body.dataspace`."
-                },
-                "domain": {
-                    "type": "string",
-                    "description": "Optional convenience shortcut for `body.domain`."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
 fn iroha_contracts_post_tool(name: &str, description: &str, path_template: &str) -> ToolSpec {
-    ToolSpec {
-        name: name.to_owned(),
-        description: description.to_owned(),
-        method: Method::POST,
-        path_template: path_template.to_owned(),
-        input_schema: norito::json!({
+    ToolSpec::route(
+        name.to_owned(),
+        description.to_owned(),
+        manual_tool_effect_from_name(name),
+        Method::POST,
+        path_template.to_owned(),
+        norito::json!({
             "type": "object",
-            "additionalProperties": true,
+            "required": ["body"],
             "properties": {
                 "body": {
                     "type": "object",
                     "additionalProperties": true,
-                    "description": "Raw request payload. If omitted, flat top-level fields are forwarded as the request body."
+                    "description": "Raw request payload."
                 },
                 "headers": {
                     "type": "object",
@@ -11227,165 +9723,8 @@ fn iroha_contracts_post_tool(name: &str, description: &str, path_template: &str)
                 "accept": { "type": "string" }
             }
         }),
-    }
-}
-
-fn iroha_contracts_code_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.contracts.code.get".to_owned(),
-        description: "Fetch contract code metadata (`code_hash` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/contracts/code/{code_hash}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "code_hash": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.code_hash`."
-                },
-                "hash": {
-                    "type": "string",
-                    "description": "Alias for `code_hash`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["code_hash"],
-                    "properties": {
-                        "code_hash": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_contracts_code_bytes_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.contracts.code.bytes.get".to_owned(),
-        description:
-            "Fetch contract code bytes (`/v1/contracts/code-bytes/{code_hash}`; `code_hash` shortcut supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/contracts/code-bytes/{code_hash}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "code_hash": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.code_hash`."
-                },
-                "hash": {
-                    "type": "string",
-                    "description": "Alias for `code_hash`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["code_hash"],
-                    "properties": {
-                        "code_hash": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_contracts_deploy_tool() -> ToolSpec {
-    iroha_contracts_post_tool(
-        "iroha.contracts.deploy",
-        "Deploy contract code (`/v1/contracts/deploy`).",
-        "/v1/contracts/deploy",
     )
 }
-
-fn iroha_contracts_deploy_bundle_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.contracts.deploy_bundle".to_owned(),
-        description:
-            "Deploy a contract bundle (`/v1/contracts/deploy-bundle`; set `dry_run=true` for planning)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/contracts/deploy-bundle".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw DeployContractBundleDto payload. If provided, it takes precedence over flat top-level bundle fields."
-                },
-                "dry_run": {
-                    "type": "boolean",
-                    "description": "Convenience shortcut for `?dry_run=true`."
-                },
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Optional query object. Only `dry_run` is forwarded by this curated alias."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_contracts_deploy_bundles_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.contracts.deploy_bundles.get".to_owned(),
-        description:
-            "Fetch a persisted contract deploy-bundle receipt (`bundle_digest` shortcut supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/contracts/deploy-bundles/{bundle_digest}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "bundle_digest": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.bundle_digest`."
-                },
-                "digest": {
-                    "type": "string",
-                    "description": "Alias for `bundle_digest`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["bundle_digest"],
-                    "properties": {
-                        "bundle_digest": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
 fn iroha_contracts_call_tool() -> ToolSpec {
     iroha_contracts_post_tool(
         "iroha.contracts.call",
@@ -11393,1126 +9732,208 @@ fn iroha_contracts_call_tool() -> ToolSpec {
         "/v1/contracts/call",
     )
 }
-
-fn iroha_contracts_call_and_wait_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.contracts.call_and_wait".to_owned(),
-        description:
-            "Call a deployed contract instance and poll pipeline status until a terminal state."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/contracts/call".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw request payload. If omitted, flat top-level fields are forwarded as the request body."
-                },
-                "hash": {
-                    "type": "string",
-                    "description": "Optional known transaction hash override."
-                },
-                "transaction_hash": {
-                    "type": "string",
-                    "description": "Alias for `hash`."
-                },
-                "timeout_ms": {
-                    "type": "integer",
-                    "description": "Polling timeout in milliseconds (default 30000, max 600000)."
-                },
-                "poll_interval_ms": {
-                    "type": "integer",
-                    "description": "Polling interval in milliseconds (default 500, minimum 50)."
-                },
-                "terminal_statuses": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional terminal status override (default: Committed, Applied, Rejected, Expired)."
-                },
-                "status_accept": {
-                    "type": "string",
-                    "description": "Optional Accept header for status polling calls (defaults to application/json)."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_contracts_state_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.contracts.state.get".to_owned(),
-        description:
-            "Read contract state (`/v1/contracts/state`) using path/paths/prefix query modes."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/contracts/state".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "path": { "type": "string" },
-                "paths": { "type": "string" },
-                "prefix": { "type": "string" },
-                "include_value": { "type": "boolean" },
-                "offset": { "type": "integer" },
-                "limit": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_accounts_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.list".to_owned(),
-        description:
-            "List accounts with optional query filters/pagination (supports flat top-level query args)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/accounts".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "asset_id": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_accounts_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.get".to_owned(),
-        description:
-            "Fetch canonical account detail from the same-route account read (`account_id` shortcut supported). Defaults to JSON; set accept=application/x-norito for typed Norito."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/accounts/{account_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.account_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["account_id"],
-                    "properties": {
-                        "account_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_accounts_qr_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.qr".to_owned(),
-        description: "Fetch explorer account QR code (`account_id` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/accounts/{account_id}/qr".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.account_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["account_id"],
-                    "properties": {
-                        "account_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_accounts_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.query".to_owned(),
-        description:
-            "Query accounts with filter/select/sort/pagination envelope (flat shortcuts supported)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/accounts/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_accounts_onboard_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.onboard".to_owned(),
-        description:
-            "Onboard an account (`alias` + `account_id` or `public_key_hex` shortcuts supported when `body` is omitted)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/accounts/onboard".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "alias": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `body.alias`."
-                },
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `body.account_id`."
-                },
-                "public_key_hex": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `body.public_key_hex` for Ed25519 public key bytes."
-                },
-                "identity": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Optional onboarding identity metadata."
-                },
-                "uaid": {
-                    "type": "string",
-                    "description": "Optional UAID literal."
-                },
-                "permissions": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional permission literals to request during onboarding."
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw onboarding request body. If provided, it takes precedence over shortcuts."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_accounts_faucet_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.faucet".to_owned(),
-        description:
-            "Request starter testnet funds for an existing account (`account_id` shortcut supported when `body` is omitted)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/accounts/faucet".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `body.account_id`."
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw faucet request body. If provided, it takes precedence over shortcuts."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_account_transactions_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.transactions".to_owned(),
-        description:
-            "List transactions authored by a specific account (`account_id` shortcut supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/accounts/{account_id}/transactions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.account_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["account_id"],
-                    "properties": {
-                        "account_id": { "type": "string" }
-                    }
-                },
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_account_transactions_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.transactions.query".to_owned(),
-        description: "Query transactions authored by a specific account (flat `account_id` + QueryEnvelope shortcuts supported).".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/accounts/{account_id}/transactions/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.account_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["account_id"],
-                    "properties": {
-                        "account_id": { "type": "string" }
-                    }
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_account_assets_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.assets".to_owned(),
-        description: "List assets held by a specific account (`account_id` shortcut supported)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/accounts/{account_id}/assets".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.account_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["account_id"],
-                    "properties": {
-                        "account_id": { "type": "string" }
-                    }
-                },
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "asset_id": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_account_assets_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.assets.query".to_owned(),
-        description: "Query assets held by a specific account (flat `account_id` + QueryEnvelope shortcuts supported).".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/accounts/{account_id}/assets/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.account_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["account_id"],
-                    "properties": {
-                        "account_id": { "type": "string" }
-                    }
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_account_permissions_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.permissions".to_owned(),
-        description:
-            "List permissions granted to a specific account (`account_id` shortcut supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/accounts/{account_id}/permissions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "account_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.account_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["account_id"],
-                    "properties": {
-                        "account_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_account_portfolio_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.accounts.portfolio".to_owned(),
-        description: "Fetch a UAID portfolio snapshot (`uaid` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/accounts/{uaid}/portfolio".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "uaid": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.uaid`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["uaid"],
-                    "properties": {
-                        "uaid": { "type": "string" }
-                    }
-                },
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "asset_id": {
-                    "type": "string",
-                    "description": "Optional asset-id filter."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_domains_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.domains.list".to_owned(),
-        description: "List domains with optional flat pagination/query fields.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/domains".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_domains_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.domains.get".to_owned(),
-        description: "Fetch explorer domain detail (`domain_id` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/domains/{domain_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "domain_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.domain_id`."
-                },
-                "domain": {
-                    "type": "string",
-                    "description": "Alias for `domain_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["domain_id"],
-                    "properties": {
-                        "domain_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_domains_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.domains.query".to_owned(),
-        description:
-            "Query domains with filter/select/sort/pagination envelope (flat shortcuts supported)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/domains/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_musubi_search_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.musubi.search".to_owned(),
-        description: "Search Musubi Kotodama packages by namespace and text query.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/musubi/packages".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Case-sensitive substring query over namespace/package."
-                },
-                "namespace": {
-                    "type": "string",
-                    "description": "Optional namespace filter such as `universal` or `dex.universal`."
-                },
-                "include_yanked": { "type": "boolean" },
-                "offset": { "type": "integer" },
-                "limit": {
-                    "type": "integer",
-                    "description": "Page size, capped by Torii at 1000."
-                },
-                "params": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Optional raw query params object. Flat fields take precedence."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_musubi_release_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.musubi.release.get".to_owned(),
-        description: "Fetch one Musubi release by `namespace/name@version`.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/musubi/release".to_owned(),
-        input_schema: musubi_package_query_schema(
-            "Exact release reference such as `dex.universal/swap-core@1.2.3`.",
-            false,
-        ),
-    }
-}
-
-fn iroha_musubi_package_releases_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.musubi.package.releases".to_owned(),
-        description: "List Musubi release summaries for a package id.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/musubi/releases".to_owned(),
-        input_schema: musubi_package_query_schema(
-            "Package id such as `dex.universal/swap-core`.",
-            true,
-        ),
-    }
-}
-
-fn iroha_musubi_package_versions_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.musubi.package.versions".to_owned(),
-        description: "List registered Musubi versions for a package id.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/musubi/versions".to_owned(),
-        input_schema: musubi_package_query_schema(
-            "Package id such as `dex.universal/swap-core`.",
-            false,
-        ),
-    }
-}
-
-fn iroha_musubi_alias_resolve_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.musubi.alias.resolve".to_owned(),
-        description: "Resolve a curated Musubi short alias to its canonical package id.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/musubi/aliases/{alias}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "alias": {
-                    "type": "string",
-                    "description": "Curated short alias without a namespace prefix."
-                },
-                "name": {
-                    "type": "string",
-                    "description": "Alias for `alias`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["alias"],
-                    "properties": {
-                        "alias": { "type": "string" },
-                        "name": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_musubi_instructions_publish_release_tool() -> ToolSpec {
-    musubi_instruction_tool(
-        "iroha.musubi.instructions.publish_release",
-        "Build an unsigned publish-release instruction for local signing.",
-        "/v1/musubi/instructions/publish-release",
-        norito::json!({
-            "release": {
-                "type": "object",
-                "additionalProperties": true,
-                "description": "Complete MusubiRelease payload."
-            }
-        }),
+fn iroha_transactions_query_tool() -> ToolSpec {
+    collection_query_tool(
+        "iroha.transactions.query",
+        "Query committed transactions (`POST /v1/transactions/query`), newest first; intended for privileged operator and developer use. Fields: `entrypoint_hash`, `block_hash`, `authority`, `entrypoint_kind`, `block_height`, `block_index`, `timestamp_ms`, `result_ok`, `asset_ids`, `asset_definition_ids` and `metadata.<key>`; `block_height` bounds in the filter's top-level `and` also bound the scan. Example: {\"filter\": \"authority = 'sorau…' and block_height >= 1200\", \"limit\": 20}. The order is fixed (no `sort`, `include_total` or `aggregate`), and a page may hold fewer than `limit` rows, even none, while `next_cursor` is set: keep passing `next_cursor` as `cursor` until it is null.",
+        "/v1/transactions/query",
+        CollectionQueryShape::HistoryPost,
     )
 }
-
-fn iroha_musubi_instructions_yank_release_tool() -> ToolSpec {
-    musubi_instruction_tool(
-        "iroha.musubi.instructions.yank_release",
-        "Build an unsigned yank-release instruction for local signing.",
-        "/v1/musubi/instructions/yank-release",
-        norito::json!({
-            "package": {
-                "type": "string",
-                "description": "Exact release reference such as `dex.universal/swap-core@1.2.3`."
-            },
-            "reason": { "type": "string" }
-        }),
-    )
-}
-
-fn iroha_musubi_instructions_set_alias_tool() -> ToolSpec {
-    musubi_instruction_tool(
-        "iroha.musubi.instructions.set_alias",
-        "Build an unsigned curated short-alias instruction for local signing.",
-        "/v1/musubi/instructions/set-alias",
-        norito::json!({
-            "alias": {
-                "type": "string",
-                "description": "Curated short alias without a namespace prefix."
-            },
-            "target": {
-                "type": "string",
-                "description": "Canonical package id such as `dex.universal/swap-core`."
-            }
-        }),
-    )
-}
-
-fn iroha_musubi_instructions_assert_release_exists_tool() -> ToolSpec {
-    musubi_instruction_tool(
-        "iroha.musubi.instructions.assert_release_exists",
-        "Build an unsigned release-existence assertion instruction for local signing.",
-        "/v1/musubi/instructions/assert-release-exists",
-        norito::json!({
-            "package": {
-                "type": "string",
-                "description": "Canonical package id such as `dex.universal/swap-core`."
-            },
-            "version": {
-                "type": "string",
-                "description": "Exact semantic version such as `1.2.3`."
-            }
-        }),
-    )
-}
-
-fn musubi_package_query_schema(package_description: &str, include_yanked: bool) -> Value {
-    let mut properties = Map::new();
-    properties.insert(
-        "package".to_owned(),
-        norito::json!({
-            "type": "string",
-            "description": package_description
-        }),
-    );
-    if include_yanked {
-        properties.insert(
-            "include_yanked".to_owned(),
-            norito::json!({ "type": "boolean" }),
-        );
-    }
-    properties.insert(
-        "params".to_owned(),
-        norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "description": "Optional raw query params object. Flat fields take precedence."
-        }),
-    );
-    properties.insert(
-        "headers".to_owned(),
-        norito::json!({
-            "type": "object",
-            "additionalProperties": { "type": "string" }
-        }),
-    );
-    properties.insert("accept".to_owned(), norito::json!({ "type": "string" }));
-
-    let mut schema = Map::new();
-    schema.insert("type".to_owned(), Value::String("object".to_owned()));
-    schema.insert("additionalProperties".to_owned(), Value::Bool(false));
-    schema.insert("properties".to_owned(), Value::Object(properties));
-    Value::Object(schema)
-}
-
-fn musubi_instruction_tool(
-    name: &str,
-    description: &str,
-    path_template: &str,
-    shortcut_properties: Value,
-) -> ToolSpec {
-    let mut properties = shortcut_properties.as_object().cloned().unwrap_or_default();
-    properties.insert(
-        "body".to_owned(),
-        norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "description": "Raw instruction-builder request body. If provided, it takes precedence over shortcuts."
-        }),
-    );
-    properties.insert(
-        "headers".to_owned(),
-        norito::json!({
-            "type": "object",
-            "additionalProperties": { "type": "string" }
-        }),
-    );
-    properties.insert("accept".to_owned(), norito::json!({ "type": "string" }));
-
-    let mut schema = Map::new();
-    schema.insert("type".to_owned(), Value::String("object".to_owned()));
-    schema.insert("additionalProperties".to_owned(), Value::Bool(false));
-    schema.insert("properties".to_owned(), Value::Object(properties));
-
-    ToolSpec {
-        name: name.to_owned(),
-        description: description.to_owned(),
-        method: Method::POST,
-        path_template: path_template.to_owned(),
-        input_schema: Value::Object(schema),
-    }
-}
-
-fn iroha_subscriptions_plans_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.subscriptions.plans.list".to_owned(),
-        description: "List subscription plans with optional flat query filters.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/subscriptions/plans".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
+fn iroha_musubi_v1_tools(spec: &Value) -> impl Iterator<Item = ToolSpec> + '_ {
+    MUSUBI_V1_TOOL_DEFINITIONS
+        .iter()
+        .filter(|definition| {
+            catalog_mcp_projection_decision(
+                CATALOG_PROJECTION_GROUPS,
+                &Method::POST,
+                definition.path,
+            ) == Some(true)
+        })
+        .map(|definition| {
+            let request_body = spec
+                .get("paths")
+                .and_then(Value::as_object)
+                .and_then(|paths| paths.get(definition.path))
+                .and_then(Value::as_object)
+                .and_then(|path| path.get("post"))
+                .and_then(Value::as_object)
+                .and_then(|operation| operation.get("requestBody"))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Musubi V1 OpenAPI operation {} is missing its typed request body",
+                        definition.path
+                    )
+                });
+            let body_schema = build_request_body_schema(spec, request_body).map_or_else(
+                || {
+                    panic!(
+                        "Musubi V1 OpenAPI operation {} has no JSON request schema",
+                        definition.path
+                    )
                 },
-                "provider": { "type": "string" },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_subscriptions_plans_create_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.subscriptions.plans.create".to_owned(),
-        description: "Create a subscription plan (`body` payload).".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/subscriptions/plans".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Subscription plan payload. When omitted, `{}` is submitted."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_subscriptions_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.subscriptions.list".to_owned(),
-        description: "List subscriptions with optional flat query filters.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/subscriptions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "owned_by": { "type": "string" },
-                "provider": { "type": "string" },
-                "status": { "type": "string" },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_subscriptions_create_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.subscriptions.create".to_owned(),
-        description: "Create a subscription (`body` payload).".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/subscriptions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Subscription create payload. When omitted, `{}` is submitted."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_subscriptions_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.subscriptions.get".to_owned(),
-        description: "Fetch subscription detail (`subscription_id`/`id` shortcut supported)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/subscriptions/{subscription_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "subscription_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.subscription_id`."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `subscription_id`."
-                },
-                "path": {
+                |schema| inline_openapi_schema(spec, &schema, 0),
+            );
+            ToolSpec::route(
+                definition.name.to_owned(),
+                definition.description.to_owned(),
+                definition.effect,
+                Method::POST,
+                definition.path.to_owned(),
+                norito::json!({
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["subscription_id"],
+                    "x-iroha-mcp-strict-body": true,
+                    "required": ["body", "headers"],
                     "properties": {
-                        "subscription_id": { "type": "string" }
+                        "body": (body_schema),
+                        "headers": {
+                            "type": "object",
+                            "additionalProperties": { "type": "string" }
+                        },
+                        "accept": { "type": "string" }
                     }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
+                }),
+            )
+        })
 }
-
 fn iroha_subscriptions_cancel_tool() -> ToolSpec {
-    iroha_subscription_action_tool(
+    iroha_subscription_draft_action_tool(
         "iroha.subscriptions.cancel",
-        "Cancel a subscription (`subscription_id` shortcut supported).",
+        "Build an unsigned subscription cancellation draft for local signing.",
         "cancel",
-        "Optional cancellation payload. When omitted, `{}` is submitted.",
     )
 }
-
 fn iroha_subscriptions_pause_tool() -> ToolSpec {
-    iroha_subscription_action_tool(
+    iroha_subscription_draft_action_tool(
         "iroha.subscriptions.pause",
-        "Pause a subscription (`subscription_id` shortcut supported).",
+        "Build an unsigned subscription pause draft for local signing.",
         "pause",
-        "Optional pause payload. When omitted, `{}` is submitted.",
     )
 }
-
 fn iroha_subscriptions_resume_tool() -> ToolSpec {
-    iroha_subscription_action_tool(
+    iroha_subscription_draft_action_tool(
         "iroha.subscriptions.resume",
-        "Resume a subscription (`subscription_id` shortcut supported).",
+        "Build an unsigned subscription resume draft for local signing.",
         "resume",
-        "Optional resume payload. When omitted, `{}` is submitted.",
     )
 }
-
 fn iroha_subscriptions_keep_tool() -> ToolSpec {
-    iroha_subscription_action_tool(
+    iroha_subscription_draft_action_tool(
         "iroha.subscriptions.keep",
-        "Keep a subscription active (`subscription_id` shortcut supported).",
+        "Build an unsigned subscription keep-active draft for local signing.",
         "keep",
-        "Optional keep payload. When omitted, `{}` is submitted.",
     )
 }
-
 fn iroha_subscriptions_usage_tool() -> ToolSpec {
     iroha_subscription_action_tool(
         "iroha.subscriptions.usage",
-        "Record subscription usage (`subscription_id` shortcut supported).",
+        "Record subscription usage for canonical `path.subscription_id`.",
         "usage",
         "Optional usage payload. When omitted, `{}` is submitted.",
     )
 }
-
 fn iroha_subscriptions_charge_now_tool() -> ToolSpec {
-    iroha_subscription_action_tool(
+    iroha_subscription_draft_action_tool(
         "iroha.subscriptions.charge_now",
-        "Trigger immediate billing for a subscription (`subscription_id` shortcut supported).",
+        "Build an unsigned subscription charge-now draft for local signing.",
         "charge-now",
-        "Optional charge-now payload. When omitted, `{}` is submitted.",
     )
 }
-
+fn iroha_subscription_draft_action_tool(name: &str, description: &str, action: &str) -> ToolSpec {
+    let mut body_properties = Map::new();
+    body_properties.insert(
+        "authority".to_owned(),
+        norito::json!({ "type": "string", "minLength": 1 }),
+    );
+    let mut body_required = vec![Value::String("authority".to_owned())];
+    match action {
+        "resume" | "charge-now" => {
+            body_properties.insert(
+                "charge_at_ms".to_owned(),
+                norito::json!({ "type": "integer", "minimum": 0 }),
+            );
+        }
+        "cancel" => {
+            body_required.push(Value::String("cancel_mode".to_owned()));
+            body_properties.insert(
+                "cancel_mode".to_owned(),
+                norito::json!({
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["mode", "value"],
+                            "properties": {
+                                "mode": { "const": "immediate" },
+                                "value": { "type": "null" }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["mode", "value"],
+                            "properties": {
+                                "mode": { "const": "period_end" },
+                                "value": { "type": "null" }
+                            }
+                        }
+                    ]
+                }),
+            );
+        }
+        "pause" | "keep" => {}
+        _ => unreachable!("subscription draft action tool uses a closed action set"),
+    }
+    ToolSpec::route(
+        name.to_owned(),
+        description.to_owned(),
+        manual_tool_effect_from_name(name),
+        Method::POST,
+        format!("/v1/subscriptions/{{subscription_id}}/{action}"),
+        norito::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["subscription_id", "body"],
+            "properties": {
+                "subscription_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Exact subscription NFT identifier."
+                },
+                "body": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": body_required,
+                    "properties": body_properties,
+                    "description": "Exact first-release subscription action draft request. Private keys are forbidden."
+                },
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" }
+                },
+                "accept": { "type": "string" }
+            }
+        }),
+    )
+}
 fn iroha_subscription_action_tool(
     name: &str,
     description: &str,
     action: &str,
     body_description: &str,
 ) -> ToolSpec {
-    ToolSpec {
-        name: name.to_owned(),
-        description: description.to_owned(),
-        method: Method::POST,
-        path_template: format!("/v1/subscriptions/{{subscription_id}}/{action}"),
-        input_schema: norito::json!({
+    ToolSpec::route(
+        name.to_owned(),
+        description.to_owned(),
+        manual_tool_effect_from_name(name),
+        Method::POST,
+        format!("/v1/subscriptions/{{subscription_id}}/{action}"),
+        norito::json!({
             "type": "object",
             "additionalProperties": false,
+            "required": ["path"],
             "properties": {
-                "subscription_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.subscription_id`."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `subscription_id`."
-                },
                 "path": {
                     "type": "object",
                     "additionalProperties": false,
@@ -12533,629 +9954,36 @@ fn iroha_subscription_action_tool(
                 "accept": { "type": "string" }
             }
         }),
-    }
+    )
 }
-
-fn iroha_asset_definitions_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.assets.definitions".to_owned(),
-        description:
-            "List asset definitions with optional flat pagination/sort/filter query fields."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/assets/definitions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "sort": { "type": "string" },
-                "filter": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_asset_definitions_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.assets.definitions.get".to_owned(),
-        description: "Fetch explorer asset definition detail (`definition_id` shortcut supported)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/asset-definitions/{definition_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "definition_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.definition_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["definition_id"],
-                    "properties": {
-                        "definition_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_asset_definitions_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.assets.definitions.query".to_owned(),
-        description: "Query asset definitions with QueryEnvelope shortcuts when `body` is omitted."
-            .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/assets/definitions/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_asset_holders_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.assets.holders".to_owned(),
-        description: "List asset holders for one definition (`definition_id` shortcut supported)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/assets/{definition_id}/holders".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "definition_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.definition_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["definition_id"],
-                    "properties": {
-                        "definition_id": { "type": "string" }
-                    }
-                },
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "asset_id": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_asset_holders_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.assets.holders.query".to_owned(),
-        description: "Query asset holders for one definition (flat `definition_id` + QueryEnvelope shortcuts supported). Supports exact aggregate DSL queries, for example PAYNET PKR alias users grouped by `primary_alias_domain` with `distinct_count(account_id)` and `sum(quantity)`. Production aggregate reads serve local DA projection shards as `query_source=projection_da_cache` and hydrate missing shards from approved SoraFS providers as `query_source=projection_da_hydrated`; incomplete projections return `projection_archive_unavailable` instead of scanning live holders. `live_debug` requires an explicit debug opt-in.".to_owned(),
-        method: Method::POST,
-        path_template: "/v1/assets/{definition_id}/holders/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "definition_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.definition_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["definition_id"],
-                    "properties": {
-                        "definition_id": { "type": "string" }
-                    }
-                },
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_assets_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.assets.list".to_owned(),
-        description: "List explorer assets with optional flat query filters.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/assets".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "page": { "type": "integer" },
-                "per_page": { "type": "integer" },
-                "owned_by": { "type": "string" },
-                "definition": { "type": "string" },
-                "asset_id": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_assets_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.assets.get".to_owned(),
-        description: "Fetch explorer asset detail (`asset_id` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/assets/{asset_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "asset_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.asset_id`."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `asset_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["asset_id"],
-                    "properties": {
-                        "asset_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_nfts_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.nfts.list".to_owned(),
-        description: "List explorer NFTs with optional flat query filters.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/nfts".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "page": { "type": "integer" },
-                "per_page": { "type": "integer" },
-                "owned_by": { "type": "string" },
-                "domain": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
 fn iroha_nfts_chain_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.nfts.chain.list".to_owned(),
-        description: "List NFTs from chain state (`/v1/nfts`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/nfts".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
+    collection_query_tool(
+        "iroha.nfts.chain.list",
+        "List NFTs from chain state (`GET /v1/nfts`). Fields: `id`, `owned_by` (sortable) and `metadata.<key>` (the NFT content); default order `id`. Example: {\"filter\": \"owned_by = 'sorau…'\", \"limit\": 20}. Each page is {items, next_cursor}: pass `next_cursor` as `cursor` until it is null.",
+        "/v1/nfts",
+        CollectionQueryShape::Get,
+    )
 }
-
-fn iroha_nfts_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.nfts.get".to_owned(),
-        description: "Fetch explorer NFT detail (`nft_id` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/nfts/{nft_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "nft_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.nft_id`."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `nft_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["nft_id"],
-                    "properties": {
-                        "nft_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_nfts_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.nfts.query".to_owned(),
-        description:
-            "Query NFTs with filter/select/sort/pagination envelope (flat shortcuts supported)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/nfts/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_rwas_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.rwas.list".to_owned(),
-        description: "List explorer RWA lots with optional flat query filters.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/rwas".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "page": { "type": "integer" },
-                "per_page": { "type": "integer" },
-                "owned_by": { "type": "string" },
-                "domain": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
 fn iroha_rwas_chain_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.rwas.chain.list".to_owned(),
-        description: "List RWA lots from chain state (`/v1/rwas`).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/rwas".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
+    collection_query_tool(
+        "iroha.rwas.chain.list",
+        "List RWA lots from chain state (`GET /v1/rwas`). Fields: `id`, `owned_by`, `primary_reference`, `status`, `quantity` (sortable), `is_frozen` and `metadata.<key>`; default order `id`. Example: {\"filter\": \"quantity > 0 and is_frozen = false\", \"sort\": \"-quantity\"}. Each page is {items, next_cursor}: pass `next_cursor` as `cursor` until it is null.",
+        "/v1/rwas",
+        CollectionQueryShape::Get,
+    )
 }
-
-fn iroha_rwas_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.rwas.get".to_owned(),
-        description: "Fetch explorer RWA detail (`rwa_id` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/rwas/{rwa_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "rwa_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.rwa_id`."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `rwa_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["rwa_id"],
-                    "properties": {
-                        "rwa_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_rwas_query_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.rwas.query".to_owned(),
-        description:
-            "Query RWA lots with filter/select/sort/pagination envelope (flat shortcuts supported)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/rwas/query".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body": {
-                    "type": "object",
-                    "additionalProperties": true,
-                    "description": "Raw QueryEnvelope payload. If provided, it takes precedence over shortcut fields."
-                },
-                "query": { "type": "string" },
-                "filter": { "type": "object", "additionalProperties": true },
-                "select": {},
-                "aggregate": { "type": "object", "additionalProperties": true },
-                "sort": { "type": "array", "items": {} },
-                "pagination": { "type": "object", "additionalProperties": true },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "fetch_size": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_iso20022_pacs008_submit_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.iso20022.pacs008.submit".to_owned(),
-        description:
-            "Submit an ISO 20022 pacs.008 payload (`message_xml`/`xml` shortcuts supported)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/iso20022/pacs008".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body_base64": {
-                    "type": "string",
-                    "description": "Base64/base64url encoded pacs.008 XML payload bytes."
-                },
-                "message_xml": {
-                    "type": "string",
-                    "description": "Raw pacs.008 XML payload shortcut (encoded to bytes internally)."
-                },
-                "xml": {
-                    "type": "string",
-                    "description": "Alias for `message_xml`."
-                },
-                "body": {
-                    "description": "Optional raw request body payload."
-                },
-                "content_type": {
-                    "type": "string",
-                    "description": "Optional content type override (defaults to application/xml when `message_xml`/`xml` is used)."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_iso20022_pacs009_submit_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.iso20022.pacs009.submit".to_owned(),
-        description:
-            "Submit an ISO 20022 pacs.009 payload (`message_xml`/`xml` shortcuts supported)."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/v1/iso20022/pacs009".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "body_base64": {
-                    "type": "string",
-                    "description": "Base64/base64url encoded pacs.009 XML payload bytes."
-                },
-                "message_xml": {
-                    "type": "string",
-                    "description": "Raw pacs.009 XML payload shortcut (encoded to bytes internally)."
-                },
-                "xml": {
-                    "type": "string",
-                    "description": "Alias for `message_xml`."
-                },
-                "body": {
-                    "description": "Optional raw request body payload."
-                },
-                "content_type": {
-                    "type": "string",
-                    "description": "Optional content type override (defaults to application/xml when `message_xml`/`xml` is used)."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_iso20022_status_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.iso20022.status.get".to_owned(),
-        description: "Fetch ISO 20022 bridge status by message id (`msg_id`/`message_id` shortcuts supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/iso20022/status/{msg_id}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "msg_id": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `path.msg_id`."
-                },
-                "message_id": {
-                    "type": "string",
-                    "description": "Alias for `msg_id`."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Alias for `msg_id`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["msg_id"],
-                    "properties": {
-                        "msg_id": { "type": "string" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
+include!("mcp/iso20022_tools.rs");
 fn iroha_queries_submit_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.queries.submit".to_owned(),
-        description:
-            "Submit a versioned SignedQuery encoded as canonical Norito bytes in `body_base64`."
-                .to_owned(),
-        method: Method::POST,
-        path_template: "/query".to_owned(),
-        input_schema: norito::json!({
+    ToolSpec::route(
+        "iroha.queries.submit".to_owned(),
+        "Submit a versioned SignedQuery encoded as canonical Norito bytes in `body_base64`."
+            .to_owned(),
+        manual_tool_effect_from_name("iroha.queries.submit"),
+        Method::POST,
+        iroha_torii_shared::route_catalog::pipeline::QUERY
+            .path()
+            .to_owned(),
+        norito::json!({
             "type": "object",
             "additionalProperties": false,
             "required": ["body_base64"],
@@ -13171,245 +9999,72 @@ fn iroha_queries_submit_tool() -> ToolSpec {
                 "accept": { "type": "string" }
             }
         }),
-    }
+    )
 }
-
-fn iroha_transactions_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.transactions.list".to_owned(),
-        description: "List explorer transactions with optional flat query filters.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/transactions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "limit": { "type": "integer" },
-                "offset": { "type": "integer" },
-                "authority": { "type": "string" },
-                "block": { "type": "integer" },
-                "status": { "type": "string" },
-                "asset_id": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_transactions_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.transactions.get".to_owned(),
-        description: "Fetch explorer transaction detail (`hash` shortcut supported).".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/transactions/{hash}".to_owned(),
-        input_schema: norito::json!({
+fn iroha_transactions_prepare_tool() -> ToolSpec {
+    ToolSpec::in_process(
+        InProcessTool::TransactionsPrepare,
+        "Validate and freeze one already-built canonical unsigned TransactionPayload for external signing. This pure in-process Torii capability does not quote or rewrite fees, simulate state, sign, submit, or make a nested network request.".to_owned(),
+        norito::json!({
             "type": "object",
             "additionalProperties": false,
+            "required": ["transaction_payload_base64"],
             "properties": {
-                "hash": {
+                "transaction_payload_base64": {
                     "type": "string",
-                    "description": "Convenience shortcut for `path.hash`."
-                },
-                "transaction_hash": {
-                    "type": "string",
-                    "description": "Alias for `hash`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "anyOf": [
-                        { "required": ["hash"] },
-                        { "required": ["transaction_hash"] }
-                    ],
-                    "properties": {
-                        "hash": { "type": "string" },
-                        "transaction_hash": {
-                            "type": "string",
-                            "description": "Alias for `path.hash`."
-                        }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
+                    "minLength": 4,
+                    "pattern": (CANONICAL_PADDED_BASE64_PATTERN),
+                    "description": "Canonical padded standard-Base64 bytes emitted by TransactionBuilder::encode_payload."
+                }
             }
         }),
-    }
+    )
 }
-
-fn iroha_instructions_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.instructions.list".to_owned(),
-        description: "List explorer instructions with optional flat query filters.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/instructions".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "page": { "type": "integer" },
-                "per_page": { "type": "integer" },
-                "authority": { "type": "string" },
-                "account": { "type": "string" },
-                "transaction_hash": { "type": "string" },
-                "transaction_status": { "type": "string" },
-                "block": { "type": "integer" },
-                "kind": { "type": "string" },
-                "asset_id": { "type": "string" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_instructions_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.instructions.get".to_owned(),
-        description: "Fetch explorer instruction detail (`hash` + `index` shortcuts supported)."
-            .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/instructions/{hash}/{index}".to_owned(),
-        input_schema: norito::json!({
+fn iroha_transactions_inspect_tool() -> ToolSpec {
+    ToolSpec::in_process(
+        InProcessTool::TransactionsInspect,
+        "Structurally inspect exactly one canonical unsigned TransactionPayload or fixed-V1 SignedTransaction wire inside Torii. Signed envelopes receive canonical signature verification, but this pure operation does not perform state admission, fee quoting, execution, simulation, signing, submission, or a nested network request.".to_owned(),
+        norito::json!({
             "type": "object",
             "additionalProperties": false,
+            "oneOf": [
+                {
+                    "required": ["transaction_payload_base64"],
+                    "not": { "required": ["signed_transaction_base64"] }
+                },
+                {
+                    "required": ["signed_transaction_base64"],
+                    "not": { "required": ["transaction_payload_base64"] }
+                }
+            ],
             "properties": {
-                "hash": {
+                "transaction_payload_base64": {
                     "type": "string",
-                    "description": "Convenience shortcut for `path.hash`."
+                    "minLength": 4,
+                    "pattern": (CANONICAL_PADDED_BASE64_PATTERN),
+                    "description": "Canonical padded standard-Base64 bytes emitted by TransactionBuilder::encode_payload."
                 },
-                "transaction_hash": {
+                "signed_transaction_base64": {
                     "type": "string",
-                    "description": "Alias for `hash`."
-                },
-                "index": {
-                    "type": "integer",
-                    "description": "Convenience shortcut for `path.index`."
-                },
-                "instruction_index": {
-                    "type": "integer",
-                    "description": "Alias for `index`."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "anyOf": [
-                        { "required": ["hash", "index"] },
-                        { "required": ["transaction_hash", "index"] }
-                    ],
-                    "properties": {
-                        "hash": { "type": "string" },
-                        "transaction_hash": {
-                            "type": "string",
-                            "description": "Alias for `path.hash`."
-                        },
-                        "index": { "type": "integer" }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
+                    "minLength": 4,
+                    "pattern": (CANONICAL_PADDED_BASE64_PATTERN),
+                    "description": "Canonical padded standard-Base64 fixed-V1 SignedTransaction wire bytes."
+                }
             }
         }),
-    }
+    )
 }
-
-fn iroha_blocks_list_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.blocks.list".to_owned(),
-        description: "List explorer blocks with optional flat query filters.".to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/blocks".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "query": {
-                    "type": "object",
-                    "additionalProperties": true
-                },
-                "page": { "type": "integer" },
-                "per_page": { "type": "integer" },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_blocks_get_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.blocks.get".to_owned(),
-        description:
-            "Fetch explorer block detail (`identifier` shortcut and block aliases supported)."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/explorer/blocks/{identifier}".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "identifier": {
-                    "description": "Convenience shortcut for `path.identifier` (hash or height)."
-                },
-                "block_identifier": {
-                    "description": "Alias for `identifier`."
-                },
-                "block_height": {
-                    "type": "integer",
-                    "description": "Alias for `identifier` using numeric block height."
-                },
-                "block_hash": {
-                    "type": "string",
-                    "description": "Alias for `identifier` using a block hash."
-                },
-                "path": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["identifier"],
-                    "properties": {
-                        "identifier": {}
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
 fn iroha_transactions_submit_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.transactions.submit".to_owned(),
-        description: "Submit a versioned SignedTransaction encoded as canonical Norito bytes in `body_base64`.".to_owned(),
-        method: Method::POST,
-        path_template: "/transaction".to_owned(),
-        input_schema: norito::json!({
+    ToolSpec::route(
+        "iroha.transactions.submit".to_owned(),
+        "Submit a versioned SignedTransaction encoded as canonical Norito bytes in `body_base64`."
+            .to_owned(),
+        manual_tool_effect_from_name("iroha.transactions.submit"),
+        Method::POST,
+        iroha_torii_shared::route_catalog::pipeline::TRANSACTION
+            .path()
+            .to_owned(),
+        norito::json!({
             "type": "object",
             "additionalProperties": false,
             "required": ["body_base64"],
@@ -13425,16 +10080,16 @@ fn iroha_transactions_submit_tool() -> ToolSpec {
                 "accept": { "type": "string" }
             }
         }),
-    }
+    )
 }
-
 fn iroha_transactions_submit_and_wait_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.transactions.submit_and_wait".to_owned(),
-        description: "Submit a versioned SignedTransaction from canonical `body_base64` bytes and poll pipeline status until a terminal state (`Committed`/`Applied`/`Rejected`/`Expired` by default).".to_owned(),
-        method: Method::POST,
-        path_template: "/transaction".to_owned(),
-        input_schema: norito::json!({
+    ToolSpec::route(
+        "iroha.transactions.submit_and_wait".to_owned(),
+        "Submit a versioned SignedTransaction from canonical `body_base64` bytes and poll exact global pipeline status until state-resolved Applied; state-resolved Rejected and Expired fail. Status polling decodes only exact HTTP 200 payloads, treats only HTTP 404 as pending, and rejects every other HTTP status. The Applied result has exactly `status`, `hash`, `terminal_kind`, `attempts`, `elapsed_ms`, optional `submit`, and `final`.".to_owned(),
+        manual_tool_effect_from_name("iroha.transactions.submit_and_wait"),
+        Method::POST,
+        iroha_torii_shared::route_catalog::pipeline::TRANSACTION.path().to_owned(),
+        norito::json!({
             "type": "object",
             "additionalProperties": false,
             "required": ["body_base64"],
@@ -13445,24 +10100,21 @@ fn iroha_transactions_submit_and_wait_tool() -> ToolSpec {
                 },
                 "hash": {
                     "type": "string",
-                    "description": "Optional known transaction hash; if omitted the tool attempts to decode it from the submission receipt."
-                },
-                "transaction_hash": {
-                    "type": "string",
-                    "description": "Alias for `hash`."
+                    "minLength": 64,
+                    "maxLength": 64,
+                    "pattern": "^[0-9a-f]{63}[13579bdf]$",
+                    "description": "Optional exact canonical Iroha transaction hash; if omitted the tool decodes the exact submission response."
                 },
                 "timeout_ms": {
                     "type": "integer",
+                    "minimum": 1,
+                    "maximum": 600_000,
                     "description": "Polling timeout in milliseconds (default 30000, max 600000)."
                 },
                 "poll_interval_ms": {
                     "type": "integer",
+                    "minimum": 50,
                     "description": "Polling interval in milliseconds (default 500, minimum 50)."
-                },
-                "terminal_statuses": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional terminal status override (default: Committed, Applied, Rejected, Expired)."
                 },
                 "status_accept": {
                     "type": "string",
@@ -13475,110 +10127,10 @@ fn iroha_transactions_submit_and_wait_tool() -> ToolSpec {
                 "accept": { "type": "string" }
             }
         }),
-    }
+    )
 }
-
-fn iroha_transactions_wait_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.transactions.wait".to_owned(),
-        description:
-            "Poll typed pipeline status for an existing transaction hash until a terminal state. Defaults to JSON; set status_accept=application/x-norito for typed Norito."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/pipeline/transactions/status".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "hash": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `query.hash`."
-                },
-                "transaction_hash": {
-                    "type": "string",
-                    "description": "Alias for `hash`."
-                },
-                "query": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "hash": { "type": "string" },
-                        "transaction_hash": {
-                            "type": "string",
-                            "description": "Alias for `query.hash`."
-                        }
-                    }
-                },
-                "timeout_ms": {
-                    "type": "integer",
-                    "description": "Polling timeout in milliseconds (default 30000, max 600000)."
-                },
-                "poll_interval_ms": {
-                    "type": "integer",
-                    "description": "Polling interval in milliseconds (default 500, minimum 50)."
-                },
-                "terminal_statuses": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional terminal status override (default: Committed, Applied, Rejected, Expired)."
-                },
-                "status_accept": {
-                    "type": "string",
-                    "description": "Optional Accept header for status polling calls (defaults to application/json)."
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
-fn iroha_transactions_status_tool() -> ToolSpec {
-    ToolSpec {
-        name: "iroha.transactions.status".to_owned(),
-        description:
-            "Get the latest typed pipeline status for a submitted transaction hash (`hash`/`transaction_hash` shortcuts supported). Defaults to JSON; set accept=application/x-norito for typed Norito."
-                .to_owned(),
-        method: Method::GET,
-        path_template: "/v1/pipeline/transactions/status".to_owned(),
-        input_schema: norito::json!({
-            "type": "object",
-            "additionalProperties": true,
-            "properties": {
-                "hash": {
-                    "type": "string",
-                    "description": "Convenience shortcut for `query.hash`."
-                },
-                "transaction_hash": {
-                    "type": "string",
-                    "description": "Alias for `hash`."
-                },
-                "query": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "hash": { "type": "string" },
-                        "transaction_hash": {
-                            "type": "string",
-                            "description": "Alias for `query.hash`."
-                        }
-                    }
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" }
-                },
-                "accept": { "type": "string" }
-            }
-        }),
-    }
-}
-
 /// Build the HTTP status + JSON-RPC error payload for oversized requests.
-pub(crate) fn oversized_payload_response(max_request_bytes: usize) -> (StatusCode, Value) {
+pub fn oversized_payload_response(max_request_bytes: usize) -> (StatusCode, Value) {
     (
         StatusCode::PAYLOAD_TOO_LARGE,
         jsonrpc_error_response(
@@ -13586,2077 +10138,349 @@ pub(crate) fn oversized_payload_response(max_request_bytes: usize) -> (StatusCod
             JSONRPC_INVALID_REQUEST,
             "mcp request body exceeds configured size limit",
             Some(norito::json!({
+                "error_code": "request_payload_too_large",
                 "max_request_bytes": max_request_bytes
             })),
         ),
     )
 }
-
-/// Build the JSON-RPC payload for internal dispatch failures.
-pub(crate) fn internal_error_payload(message: &str) -> Value {
-    jsonrpc_error_response(
-        None,
-        MCP_TOOL_EXECUTION_ERROR,
-        message,
-        Some(norito::json!({
-            "kind": "dispatch_error"
-        })),
-    )
-}
-
-pub(crate) fn method_not_allowed_payload() -> Value {
-    jsonrpc_error_response(
-        None,
-        JSONRPC_METHOD_NOT_FOUND,
-        "only JSON-RPC over POST is supported",
-        None,
-    )
-}
-
-pub(crate) fn invalid_json_payload(err: &json::Error) -> Value {
+pub fn invalid_json_payload(err: &json::Error) -> Value {
     let mut msg = String::from("invalid json payload: ");
     let _ = write!(msg, "{err}");
     jsonrpc_error_response(None, JSONRPC_PARSE_ERROR, &msg, None)
 }
-
-#[cfg(test)]
+#[cfg(all(test, feature = "app_api"))]
 mod tests {
-    use super::*;
-    use crate::tests_runtime_handlers::mk_app_state_for_tests;
-    use iroha_config::parameters::actual::ToriiMcpProfile;
+    include!("mcp/catalog_and_policy_tests.rs");
+    include!("mcp/dispatch_and_argument_tests.rs");
+    include!("mcp/iso20022_operator_auth_tests.rs");
+    include!("mcp/body_builder_tests.rs");
+    include!("mcp/bounds_tests.rs");
 
-    static MCP_ASYNC_JOBS_TEST_LOCK: LazyLock<std::sync::Mutex<()>> =
-        LazyLock::new(|| std::sync::Mutex::new(()));
-
-    const TEST_ACCOUNT_I105: &str = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
-    const TEST_ASSET_ID: &str = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
-
-    fn sample_tool(name: &str, method: Method) -> ToolSpec {
-        ToolSpec {
-            name: name.to_owned(),
-            description: "sample".to_owned(),
-            method,
-            path_template: "/v1/sample".to_owned(),
-            input_schema: norito::json!({ "type": "object" }),
-        }
-    }
-
-    fn remote_addr_probe_payload(
-        headers: &HeaderMap,
-        remote: SocketAddr,
-        allow: &[crate::limits::IpNet],
-    ) -> Value {
-        let header_remote = headers
-            .get(crate::limits::REMOTE_ADDR_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-            .map(Value::String)
-            .unwrap_or(Value::Null);
-        let mut payload = Map::new();
-        payload.insert(
-            "allowed_header_only".into(),
-            Value::Bool(crate::limits::is_allowed_by_cidr(headers, None, allow)),
-        );
-        payload.insert(
-            "allowed_with_remote".into(),
-            Value::Bool(crate::limits::is_allowed_by_cidr(
-                headers,
-                Some(remote.ip()),
-                allow,
-            )),
-        );
-        payload.insert("remote".into(), Value::String(remote.ip().to_string()));
-        payload.insert("header".into(), header_remote);
-        Value::Object(payload)
-    }
-
-    fn install_remote_addr_probe_router(app: &mut SharedAppState) {
-        let allow = vec![crate::limits::parse_cidr("127.0.0.0/8").expect("loopback cidr")];
-        let router: axum::Router = axum::Router::new().route(
-            "/v1/remote-probe",
-            axum::routing::get_service(tower::service_fn(move |req: Request<Body>| {
-                let allow = allow.clone();
-                async move {
-                    let headers = req.headers().clone();
-                    let remote = req
-                        .extensions()
-                        .get::<axum::extract::ConnectInfo<SocketAddr>>()
-                        .map(|connect| connect.0)
-                        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0));
-                    let payload = remote_addr_probe_payload(&headers, remote, &allow);
-                    let body = Body::from(
-                        norito::json::to_string(&payload).expect("encode probe payload"),
-                    );
-                    Ok::<_, std::convert::Infallible>(
-                        Response::builder()
-                            .status(StatusCode::OK)
-                            .header(header::CONTENT_TYPE, "application/json")
-                            .body(body)
-                            .expect("response"),
-                    )
-                }
-            })),
+    #[test]
+    fn jsonrpc_numeric_ids_reject_u128_above_u64() {
+        let largest_supported = Value::Number(json::native::Number::U128(u64::MAX.into()));
+        assert!(is_jsonrpc_id(&largest_supported));
+        assert_eq!(
+            ExactJsonRpcId::from_value(&largest_supported),
+            Some(ExactJsonRpcId {
+                kind: ExactJsonRpcIdKind::U64(u64::MAX),
+            })
         );
 
-        let app = std::sync::Arc::get_mut(app).expect("unique app state");
-        let mut guard = app
-            .mcp_dispatch_router
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = Some(router);
+        let too_large = Value::Number(json::native::Number::U128(u128::from(u64::MAX) + 1));
+        assert!(!is_jsonrpc_id(&too_large));
+        assert_eq!(ExactJsonRpcId::from_value(&too_large), None);
     }
 
     #[test]
-    fn capabilities_payload_includes_toolset_version() {
-        let tool = sample_tool("iroha.health", Method::GET);
-        let refs = vec![&tool];
-        let payload = capabilities_payload(&refs);
-        let toolset_version = payload
-            .get("capabilities")
-            .and_then(|caps| caps.get("tools"))
-            .and_then(|tools| tools.get("toolsetVersion"))
-            .and_then(Value::as_str)
-            .expect("toolsetVersion");
-        assert!(
-            !toolset_version.is_empty(),
-            "toolsetVersion must not be empty"
+    fn parliament_attempt_draft_tool_caps_attempt_sequence_at_retry_limit() {
+        let tool = iroha_gov_parliament_attempt_draft_tool();
+        let properties = tool
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .expect("attempt-draft tool properties");
+        let body_properties = properties
+            .get("body")
+            .and_then(Value::as_object)
+            .and_then(|body| body.get("properties"))
+            .and_then(Value::as_object)
+            .expect("attempt-draft body properties");
+        assert_eq!(
+            body_properties
+                .get("attempt_sequence")
+                .and_then(Value::as_object)
+                .and_then(|sequence| sequence.get("maximum"))
+                .and_then(Value::as_u64),
+            Some(u64::from(MAX_PARLIAMENT_GOVERNANCE_ATTEMPT_RETRIES_V1))
         );
     }
 
     #[test]
-    fn sanitize_tool_input_schema_flattens_top_level_alias_combinators() {
-        let schema = norito::json!({
+    fn simple_manual_get_tools_share_the_exact_read_contract() {
+        let tools = [
+            iroha_vpn_profile_tool(),
+            iroha_health_tool(),
+            iroha_parameters_get_tool(),
+            iroha_node_capabilities_tool(),
+            iroha_node_query_projection_checkpoint_tool(),
+            iroha_da_proof_policies_tool(),
+            iroha_runtime_abi_active_tool(),
+            iroha_runtime_abi_hash_tool(),
+            iroha_runtime_metrics_tool(),
+            iroha_runtime_upgrades_list_tool(),
+            iroha_gov_protected_namespaces_list_tool(),
+            iroha_gov_unlocks_stats_tool(),
+            iroha_gov_citizens_count_tool(),
+        ];
+        let audited_names = [
+            "iroha.da.proof_policies",
+            "iroha.gov.citizens.count",
+            "iroha.gov.protected_namespaces.list",
+            "iroha.gov.unlocks.stats",
+            "iroha.health",
+            "iroha.node.capabilities",
+            "iroha.node.query_projection_checkpoint",
+            "iroha.parameters.get",
+            "iroha.runtime.abi.active",
+            "iroha.runtime.abi.hash",
+            "iroha.runtime.metrics",
+            "iroha.runtime.upgrades.list",
+            "iroha.vpn.profile",
+        ];
+        let expected_schema = norito::json!({
             "type": "object",
             "additionalProperties": false,
-            "anyOf": [
-                {
-                    "properties": {
-                        "sid": { "type": "string" }
-                    },
-                    "required": ["sid"]
-                },
-                {
-                    "properties": {
-                        "session_id": {
-                            "type": "string",
-                            "description": "Alias for `sid`."
-                        }
-                    },
-                    "required": ["session_id"]
-                }
-            ],
             "properties": {
-                "path": {
+                "headers": {
                     "type": "object",
-                    "properties": {
-                        "sid": { "type": "string" },
-                        "session_id": { "type": "string" }
-                    }
-                }
+                    "additionalProperties": { "type": "string" }
+                },
+                "accept": { "type": "string" }
             }
         });
 
-        let sanitized = sanitize_tool_input_schema(&schema);
-        let sanitized_obj = sanitized.as_object().expect("sanitized object schema");
+        assert_eq!(tools.len(), audited_names.len());
         assert_eq!(
-            sanitized_obj.get("type").and_then(Value::as_str),
-            Some("object")
+            tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<BTreeSet<_>>(),
+            audited_names.into_iter().collect::<BTreeSet<_>>()
         );
-        assert!(!sanitized_obj.contains_key("anyOf"));
-        assert!(!sanitized_obj.contains_key("oneOf"));
-        assert!(!sanitized_obj.contains_key("allOf"));
-        assert!(!sanitized_obj.contains_key("enum"));
-        assert!(!sanitized_obj.contains_key("not"));
-
-        let properties = sanitized_obj
-            .get("properties")
-            .and_then(Value::as_object)
-            .expect("properties object");
-        assert!(properties.contains_key("sid"));
-        assert!(properties.contains_key("session_id"));
-        assert!(properties.contains_key("path"));
-    }
-
-    #[test]
-    fn descriptor_publishes_openai_compatible_input_schema() {
-        let tool = ToolSpec {
-            name: "iroha.connect.session.delete".to_owned(),
-            description: "Delete/purge an Iroha Connect session by SID.".to_owned(),
-            method: Method::DELETE,
-            path_template: "/v1/connect/session/{sid}".to_owned(),
-            input_schema: norito::json!({
-                "type": "object",
-                "additionalProperties": false,
-                "oneOf": [
-                    {
-                        "properties": {
-                            "sid": { "type": "string" }
-                        },
-                        "required": ["sid"]
-                    },
-                    {
-                        "properties": {
-                            "session_id": { "type": "string" }
-                        },
-                        "required": ["session_id"]
-                    }
-                ]
-            }),
-        };
-
-        let descriptor = tool.descriptor();
-        let schema = descriptor
-            .get("inputSchema")
-            .and_then(Value::as_object)
-            .expect("inputSchema object");
-        assert_eq!(schema.get("type").and_then(Value::as_str), Some("object"));
-        assert!(!schema.contains_key("oneOf"));
-        assert!(!schema.contains_key("anyOf"));
-
-        let properties = schema
-            .get("properties")
-            .and_then(Value::as_object)
-            .expect("properties object");
-        assert!(properties.contains_key("sid"));
-        assert!(properties.contains_key("session_id"));
-    }
-
-    #[test]
-    fn jsonrpc_error_response_adds_stable_error_code() {
-        let payload = jsonrpc_error_response(None, JSONRPC_INVALID_PARAMS, "bad input", None);
-        let code = payload
-            .get("error")
-            .and_then(|err| err.get("data"))
-            .and_then(|data| data.get("error_code"))
-            .and_then(Value::as_str)
-            .expect("error_code");
-        assert_eq!(code, "invalid_params");
-    }
-
-    #[test]
-    fn read_only_policy_blocks_mutating_tools() {
-        let mut cfg = iroha_config::parameters::actual::ToriiMcp::default();
-        cfg.profile = ToriiMcpProfile::ReadOnly;
-        let read_tool = sample_tool("iroha.accounts.get", Method::GET);
-        let instruction_builder_tool =
-            sample_tool("iroha.musubi.instructions.yank_release", Method::POST);
-        let write_tool = sample_tool("iroha.transactions.submit", Method::POST);
-        assert!(is_tool_allowed_by_policy(&cfg, &read_tool));
-        assert!(is_tool_allowed_by_policy(&cfg, &instruction_builder_tool));
-        assert!(!is_tool_allowed_by_policy(&cfg, &write_tool));
-    }
-
-    #[test]
-    fn canonical_account_and_pipeline_tools_use_first_class_routes() {
-        let account_tool = iroha_accounts_get_tool();
-        assert_eq!(account_tool.path_template, "/v1/accounts/{account_id}");
-
-        let status_tool = iroha_transactions_status_tool();
-        assert_eq!(
-            status_tool.path_template,
-            "/v1/pipeline/transactions/status"
-        );
-        assert!(
-            status_tool.description.contains("typed pipeline status"),
-            "status tool description should advertise the typed contract"
-        );
-    }
-
-    #[test]
-    fn tool_descriptor_sanitizes_top_level_function_schema_keywords() {
-        let tool = ToolSpec {
-            name: "iroha.test.invalid_schema".to_owned(),
-            description: "sample".to_owned(),
-            method: Method::POST,
-            path_template: "/v1/test".to_owned(),
-            input_schema: norito::json!({
-                "oneOf": [{ "type": "string" }, { "type": "null" }],
-                "enum": ["bad"],
-                "not": { "type": "null" }
-            }),
-        };
-
-        let descriptor = tool.descriptor();
-        let schema = descriptor
-            .get("inputSchema")
-            .and_then(Value::as_object)
-            .expect("sanitized input schema object");
-
-        assert_eq!(schema.get("type").and_then(Value::as_str), Some("object"));
-        assert!(
-            !schema.contains_key("anyOf")
-                && !schema.contains_key("oneOf")
-                && !schema.contains_key("allOf")
-                && !schema.contains_key("enum")
-                && !schema.contains_key("not"),
-            "descriptor should strip OpenAI-incompatible top-level schema keywords"
-        );
-        assert!(
-            schema.get("properties").is_some_and(Value::is_object),
-            "descriptor should always emit an object properties map"
-        );
-    }
-
-    #[test]
-    fn apply_body_projection_keeps_requested_fields() {
-        let structured = norito::json!({
-            "status": 200,
-            "body": {
-                "id": 1,
-                "name": "alice",
-                "extra": true
-            }
-        });
-        let projection = norito::json!(["id", "name"]);
-        let projected = apply_body_projection(structured, Some(&projection));
-        let body = projected
-            .get("body")
-            .and_then(Value::as_object)
-            .expect("projected body object");
-        assert!(body.contains_key("id"));
-        assert!(body.contains_key("name"));
-        assert!(!body.contains_key("extra"));
-    }
-
-    #[test]
-    fn apply_extra_headers_blocks_reserved_internal_headers() {
-        let mut out = HeaderMap::new();
-        let headers = norito::json!({
-            "x-test": "1",
-            "x-iroha-remote-addr": "127.0.0.1",
-            "x-forwarded-client-cert": "present"
-        });
-
-        apply_extra_headers(&mut out, Some(&headers)).expect("headers accepted");
-
-        assert_eq!(
-            out.get("x-test").and_then(|value| value.to_str().ok()),
-            Some("1")
-        );
-        assert!(!out.contains_key("x-iroha-remote-addr"));
-        assert!(!out.contains_key("x-forwarded-client-cert"));
-    }
-
-    #[tokio::test]
-    async fn tools_call_batch_returns_per_call_errors_for_unknown_tools() {
-        let app = mk_app_state_for_tests();
-        let params = norito::json!({
-            "calls": [
-                { "name": "torii.missing.one" },
-                { "name": "torii.missing.two", "arguments": { "x": 1 } }
-            ]
-        });
-        let response = handle_tools_call_batch(
-            Some(Value::from(1_u64)),
-            app,
-            &HeaderMap::new(),
-            params.as_object().expect("params object"),
-        )
-        .await;
-        let results = response
-            .get("result")
-            .and_then(|value| value.get("results"))
-            .and_then(Value::as_array)
-            .expect("batch results");
-        assert_eq!(results.len(), 2);
-        for result in results {
-            let code = result
-                .get("error")
-                .and_then(|error| error.get("data"))
-                .and_then(|data| data.get("error_code"))
-                .and_then(Value::as_str)
-                .expect("error code");
-            assert_eq!(code, MCP_TOOL_NOT_FOUND);
+        for tool in tools {
+            assert!(is_audited_manual_read_tool_name(&tool.name));
+            let (effect, method, path_template) = tool
+                .route_backing()
+                .expect("simple manual GET tool must be route-backed");
+            assert_eq!(effect, manual_tool_effect_from_name(&tool.name));
+            assert_eq!(method, &Method::GET);
+            assert_eq!(*tool.input_schema, expected_schema);
+            assert!(!tool.name.is_empty());
+            assert!(!tool.description.is_empty());
+            assert!(path_template.starts_with('/'));
         }
     }
 
-    #[tokio::test]
-    async fn tools_call_async_job_can_be_fetched_after_completion() {
-        let _guard = MCP_ASYNC_JOBS_TEST_LOCK.lock().expect("async job lock");
-        MCP_ASYNC_JOBS.clear();
+    #[test]
+    fn simple_manual_raw_body_tools_share_the_exact_post_contract() {
+        let tools = [
+            iroha_da_ingest_tool(),
+            iroha_da_commitments_list_tool(),
+            iroha_da_commitments_prove_tool(),
+            iroha_da_commitments_verify_tool(),
+            iroha_da_pin_intents_list_tool(),
+            iroha_da_pin_intents_prove_tool(),
+            iroha_da_pin_intents_verify_tool(),
+            iroha_runtime_upgrades_propose_tool(),
+            iroha_proofs_query_tool(),
+        ];
 
-        let app = mk_app_state_for_tests();
-        let params = norito::json!({
-            "name": "torii.missing.async"
-        });
-        let response = handle_tools_call_async(
-            Some(Value::from(2_u64)),
-            app.clone(),
-            &HeaderMap::new(),
-            params.as_object().expect("params object"),
-        )
-        .await;
-        let job_id = response
-            .get("result")
-            .and_then(|value| value.get("job_id"))
-            .and_then(Value::as_str)
-            .expect("job id")
-            .to_owned();
-
-        let mut final_state = None;
-        for _ in 0..40 {
-            let mut get_params = norito::json::Map::new();
-            get_params.insert("job_id".into(), Value::String(job_id.clone()));
-            let jobs = handle_tools_jobs_get(None, &app.mcp, &get_params);
-            let state = jobs
-                .get("result")
-                .and_then(|value| value.get("state"))
-                .and_then(|value| value.get("status"))
-                .and_then(Value::as_str)
-                .unwrap_or("pending");
-            if state != "pending" {
-                final_state = Some(state.to_owned());
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(tools.len(), 9);
+        for tool in tools {
+            let (effect, method, _) = tool
+                .route_backing()
+                .expect("simple manual POST tool must be route-backed");
+            assert_eq!(effect, manual_tool_effect_from_name(&tool.name));
+            assert_eq!(method, &Method::POST);
+            let schema = tool.input_schema.as_object().expect("input schema");
+            // Flat top-level body shortcuts are retired: callers must pass `body`, and
+            // the sanitized advertised schema closes the top level.
+            assert_eq!(schema.get("additionalProperties"), None);
+            assert_eq!(
+                schema.get("required"),
+                Some(&norito::json!(["body"])),
+                "{} must require the raw `body` object",
+                tool.name
+            );
+            assert_eq!(
+                sanitize_tool_input_schema(&tool.input_schema)
+                    .get("additionalProperties")
+                    .and_then(Value::as_bool),
+                Some(false)
+            );
+            let properties = schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .expect("input properties");
+            let body = properties
+                .get("body")
+                .and_then(Value::as_object)
+                .expect("body schema");
+            assert_eq!(
+                body.get("additionalProperties").and_then(Value::as_bool),
+                Some(true)
+            );
+            assert!(
+                body.get("description")
+                    .and_then(Value::as_str)
+                    .is_some_and(|description| !description.is_empty())
+            );
+            assert!(properties.contains_key("headers"));
+            assert!(properties.contains_key("accept"));
         }
-        assert_eq!(final_state.as_deref(), Some("failed"));
-
-        let mut get_params = norito::json::Map::new();
-        get_params.insert("job_id".into(), Value::String(job_id));
-        let jobs = handle_tools_jobs_get(None, &app.mcp, &get_params);
-        let error_code = jobs
-            .get("result")
-            .and_then(|value| value.get("state"))
-            .and_then(|value| value.get("error"))
-            .and_then(|value| value.get("data"))
-            .and_then(|value| value.get("error_code"))
-            .and_then(Value::as_str)
-            .expect("error code");
-        assert_eq!(error_code, MCP_TOOL_NOT_FOUND);
-    }
-
-    #[tokio::test]
-    async fn tools_list_list_changed_tracks_toolset_version() {
-        let app = mk_app_state_for_tests();
-        let visible_tools = visible_tools_for_policy(&app.mcp, app.mcp_tools.as_slice());
-        let version = compute_toolset_version(&visible_tools);
-
-        let same_version = norito::json!({ "toolsetVersion": version });
-        let same_response = handle_tools_list(None, &app, same_version.as_object().expect("map"));
-        assert_eq!(
-            same_response
-                .get("result")
-                .and_then(|value| value.get("listChanged"))
-                .and_then(Value::as_bool),
-            Some(false)
-        );
-
-        let different_version = norito::json!({ "toolset_version": "different" });
-        let different_response =
-            handle_tools_list(None, &app, different_version.as_object().expect("map"));
-        assert_eq!(
-            different_response
-                .get("result")
-                .and_then(|value| value.get("listChanged"))
-                .and_then(Value::as_bool),
-            Some(true)
-        );
     }
 
     #[test]
-    fn prune_async_jobs_applies_ttl_and_capacity_limits() {
-        let _guard = MCP_ASYNC_JOBS_TEST_LOCK.lock().expect("async job lock");
-        MCP_ASYNC_JOBS.clear();
+    fn transaction_prepare_and_inspect_store_in_process_backings() {
+        let prepare = iroha_transactions_prepare_tool();
+        assert!(matches!(
+            prepare.backing(),
+            ToolBacking::InProcess(InProcessTool::TransactionsPrepare)
+        ));
+        assert!(prepare.route_backing().is_none());
 
-        let mut cfg = iroha_config::parameters::actual::ToriiMcp::default();
-        cfg.async_job_ttl_secs = 1;
-        cfg.async_job_max_entries = 2;
-
-        let now = Instant::now();
-        MCP_ASYNC_JOBS.insert(
-            "old".to_owned(),
-            AsyncJobRecord {
-                state: norito::json!({ "status": "completed" }),
-                updated_at: now - Duration::from_secs(3),
-            },
-        );
-        MCP_ASYNC_JOBS.insert(
-            "recent-1".to_owned(),
-            AsyncJobRecord {
-                state: norito::json!({ "status": "completed" }),
-                updated_at: now - Duration::from_millis(30),
-            },
-        );
-        MCP_ASYNC_JOBS.insert(
-            "recent-2".to_owned(),
-            AsyncJobRecord {
-                state: norito::json!({ "status": "completed" }),
-                updated_at: now - Duration::from_millis(20),
-            },
-        );
-        MCP_ASYNC_JOBS.insert(
-            "recent-3".to_owned(),
-            AsyncJobRecord {
-                state: norito::json!({ "status": "completed" }),
-                updated_at: now - Duration::from_millis(10),
-            },
-        );
-
-        prune_async_jobs(&cfg, now);
-
-        assert!(!MCP_ASYNC_JOBS.contains_key("old"));
-        assert!(!MCP_ASYNC_JOBS.contains_key("recent-1"));
-        assert!(MCP_ASYNC_JOBS.contains_key("recent-2"));
-        assert!(MCP_ASYNC_JOBS.contains_key("recent-3"));
+        let inspect = iroha_transactions_inspect_tool();
+        assert!(matches!(
+            inspect.backing(),
+            ToolBacking::InProcess(InProcessTool::TransactionsInspect)
+        ));
+        assert!(inspect.route_backing().is_none());
     }
 
     #[test]
-    fn tool_registry_skips_ws_and_sse_routes() {
-        let cfg = iroha_config::parameters::actual::ToriiMcp::default();
-        let tools = build_tool_specs(&cfg);
-        assert!(!tools.is_empty(), "tool registry must not be empty");
-        assert!(
-            tools.iter().all(
-                |tool| tool.path_template != "/events" && !tool.path_template.ends_with("/sse")
-            )
-        );
-        assert!(tools.iter().any(|tool| tool.name == "connect.ws.ticket"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "connect.session.create_and_ticket")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.connect.session.create")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.connect.session.create_and_ticket")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.health"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.status"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.parameters.get"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.node.capabilities")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.node.query_projection_checkpoint_plan")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.node.query_projection_checkpoint_publish")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.node.query_projection_shard_catalog")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.node.query_projection_checkpoint")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.time.now"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.time.status"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.api.versions"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.commit_certificates")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.validator_sets.list")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.validator_sets.get")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.sumeragi.rbc"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.pacemaker")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.phases")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.params")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.status")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.leader")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.sumeragi.qc"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.checkpoints")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.consensus_keys")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.bls_keys")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.key_lifecycle")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.telemetry")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.rbc.sessions")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.commit_qc.get")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.collectors")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.evidence.count")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.evidence.list")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.evidence.submit")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.new_view")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.rbc.delivered")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.vrf.penalties")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.vrf.epoch")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.vrf.commit")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.vrf.reveal")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.sumeragi.rbc.sample")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.da.ingest"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.da.proof_policies")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.da.proof_policy_snapshot")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.da.manifests.get")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.da.commitments.list")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.da.commitments.prove")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.da.commitments.verify")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.da.pin_intents.list")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.da.pin_intents.prove")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.da.pin_intents.verify")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.runtime.abi.active")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.runtime.abi.hash")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.runtime.metrics")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.runtime.upgrades.list")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.runtime.upgrades.propose")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.runtime.upgrades.activate")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.runtime.upgrades.cancel")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.ledger.headers"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.ledger.state_root")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.ledger.state_proof")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.ledger.block_proof")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.bridge.finality.proof")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.bridge.finality.bundle")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.proofs.get"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.proofs.query"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.proofs.retention")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.gov.contract.get")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.gov.proposals.deploy_contract")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.gov.proposals.get")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.gov.locks.get"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.gov.referenda.get")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.gov.tally.get"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.gov.ballots.zk"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.gov.ballots.zk_v1")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.gov.ballots.zk_v1.ballot_proof")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.gov.ballots.plain")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.gov.protected_namespaces.list")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.gov.protected_namespaces.update")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.gov.unlocks.stats")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.gov.council.current")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.gov.citizens.count")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.gov.council.persist")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.gov.council.replace")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.gov.council.audit")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.gov.council.derive_vrf")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.gov.enact"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.gov.finalize"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.aliases.resolve")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.aliases.resolve_index")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.aliases.by_account")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.contracts.code.get")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.contracts.code.bytes.get")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.contracts.deploy")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.contracts.deploy_bundle")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.contracts.deploy_bundles.get")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.contracts.call"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.contracts.call_and_wait")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.contracts.state.get")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.accounts.list"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.accounts.get"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.accounts.qr"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.accounts.query"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.accounts.onboard")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.transactions.submit")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.transactions.submit_and_wait")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.transactions.wait")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.accounts.assets")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.accounts.permissions")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.accounts.transactions.query")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.accounts.assets.query")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.accounts.portfolio")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.domains.list"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.domains.get"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.domains.query"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.musubi.search"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.musubi.release.get")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.musubi.package.releases")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.musubi.package.versions")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.musubi.alias.resolve")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.musubi.instructions.publish_release")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.musubi.instructions.yank_release")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.musubi.instructions.set_alias")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| { tool.name == "iroha.musubi.instructions.assert_release_exists" })
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.subscriptions.plans.list")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.subscriptions.plans.create")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.subscriptions.list")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.subscriptions.create")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.subscriptions.get")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.subscriptions.pause")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.subscriptions.resume")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.subscriptions.cancel")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.subscriptions.keep")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.subscriptions.usage")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.subscriptions.charge_now")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.assets.definitions")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.assets.definitions.get")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.assets.definitions.query")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.assets.holders"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.assets.holders.query")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.assets.list"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.assets.get"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.nfts.chain.list")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.nfts.list"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.nfts.get"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.nfts.query"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.rwas.chain.list")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.rwas.list"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.rwas.get"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.rwas.query"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.iso20022.pacs008.submit")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.iso20022.pacs009.submit")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.iso20022.status.get")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.queries.submit"));
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.transactions.list")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.transactions.get")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.instructions.list")
-        );
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "iroha.instructions.get")
-        );
-        assert!(tools.iter().any(|tool| tool.name == "iroha.blocks.list"));
-        assert!(tools.iter().any(|tool| tool.name == "iroha.blocks.get"));
-    }
-
-    #[test]
-    fn find_tool_spec_by_name_accepts_openapi_operation_id_alias() {
-        let cfg = iroha_config::parameters::actual::ToriiMcp::default();
-        let tools = build_tool_specs(&cfg);
-
-        let tool = find_tool_spec_by_name(&tools, "torii.healthCheck")
-            .expect("operationId alias should resolve to the health tool");
-        assert_eq!(tool.path_template, "/health");
-        assert_eq!(tool.method, Method::GET);
-    }
-
-    #[tokio::test]
-    async fn dispatch_route_preserves_inbound_remote_addr_for_internal_allowlist_checks() {
-        let mut app = mk_app_state_for_tests();
-        install_remote_addr_probe_router(&mut app);
-
-        let mut inbound_headers = HeaderMap::new();
-        inbound_headers.insert(
-            HeaderName::from_static(crate::limits::REMOTE_ADDR_HEADER),
-            HeaderValue::from_static("198.51.100.23"),
-        );
-
-        let result = dispatch_route(
-            &app,
-            &inbound_headers,
-            Method::GET,
-            "/v1/remote-probe",
-            None,
-            Vec::new(),
-            None,
-            None,
-        )
-        .await
-        .expect("dispatch succeeds");
-
-        assert_eq!(result.get("status").and_then(Value::as_u64), Some(200));
-        let body = result
-            .get("body")
-            .and_then(Value::as_object)
-            .expect("response body");
-        assert_eq!(
-            body.get("allowed_header_only").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            body.get("allowed_with_remote").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            body.get("remote").and_then(Value::as_str),
-            Some("198.51.100.23")
-        );
-        assert_eq!(
-            body.get("header").and_then(Value::as_str),
-            Some("198.51.100.23")
-        );
-    }
-
-    #[tokio::test]
-    async fn dispatch_route_blocks_remote_addr_spoofing_from_extra_headers() {
-        let mut app = mk_app_state_for_tests();
-        install_remote_addr_probe_router(&mut app);
-
-        let mut extra_headers = Map::new();
-        extra_headers.insert(
-            crate::limits::REMOTE_ADDR_HEADER.to_owned(),
-            Value::String("127.0.0.1".to_owned()),
-        );
-        let extra_headers = Value::Object(extra_headers);
-
-        let result = dispatch_route(
-            &app,
-            &HeaderMap::new(),
-            Method::GET,
-            "/v1/remote-probe",
-            Some(&extra_headers),
-            Vec::new(),
-            None,
-            None,
-        )
-        .await
-        .expect("dispatch succeeds");
-
-        assert_eq!(result.get("status").and_then(Value::as_u64), Some(200));
-        let body = result
-            .get("body")
-            .and_then(Value::as_object)
-            .expect("response body");
-        assert_eq!(
-            body.get("allowed_header_only").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(
-            body.get("allowed_with_remote").and_then(Value::as_bool),
-            Some(false)
-        );
-        assert_eq!(body.get("remote").and_then(Value::as_str), Some("0.0.0.0"));
-        assert!(body.get("header").is_some_and(Value::is_null));
-    }
-
-    #[test]
-    fn fill_path_template_substitutes_required_values() {
-        let args = norito::json!({
-            "sid": "abc",
-            "role": "wallet"
-        });
-        let path =
-            fill_path_template("/v1/connect/session/{sid}/{role}", Some(&args)).expect("filled");
-        assert_eq!(path, "/v1/connect/session/abc/wallet");
-    }
-
-    #[test]
-    fn ws_ticket_uses_ws_url_and_protocol_token() {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::HOST, HeaderValue::from_static("node.example"));
-        let args = norito::json!({
-            "sid": "Z2Fr",
-            "role": "app",
-            "token": "my-token"
-        });
-        let ticket =
-            build_connect_ws_ticket(args.as_object().expect("object"), &headers).expect("ticket");
-        let ws_url = ticket
-            .get("ws_url")
-            .and_then(Value::as_str)
-            .expect("ws url");
-        assert!(ws_url.starts_with("ws://node.example/v1/connect/ws?"));
-        assert_eq!(
-            ticket
-                .get("sec_websocket_protocol")
-                .and_then(Value::as_str)
-                .expect("protocol"),
-            "iroha-connect.token.v1.bXktdG9rZW4"
-        );
-    }
-
-    #[test]
-    fn ws_ticket_accepts_role_specific_token_aliases() {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::HOST, HeaderValue::from_static("node.example"));
-        let args = norito::json!({
-            "sid": "YWJj",
-            "role": "wallet",
-            "token_wallet": "wallet-token"
-        });
-        let ticket =
-            build_connect_ws_ticket(args.as_object().expect("object"), &headers).expect("ticket");
-        assert_eq!(
-            ticket
-                .get("authorization_header")
-                .and_then(Value::as_str)
-                .expect("authorization"),
-            "Bearer wallet-token"
-        );
-    }
-
-    #[test]
-    fn ws_ticket_accepts_session_id_alias() {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::HOST, HeaderValue::from_static("node.example"));
-        let args = norito::json!({
-            "session_id": "YWJj",
-            "role": "app",
-            "token": "app-token"
-        });
-        let ticket =
-            build_connect_ws_ticket(args.as_object().expect("object"), &headers).expect("ticket");
-        let ws_url = ticket
-            .get("ws_url")
-            .and_then(Value::as_str)
-            .expect("ws url");
-        assert!(ws_url.contains("sid=YWJj"));
-    }
-
-    #[test]
-    fn build_connect_session_create_body_generates_sid_when_missing() {
-        let args = norito::json!({
-            "node": "https://node.example"
-        });
-        let body = build_connect_session_create_body(args.as_object().expect("object"))
-            .expect("create body");
-        let payload = body.as_object().expect("object");
-        let sid = payload
-            .get("sid")
-            .and_then(Value::as_str)
-            .expect("generated sid");
-        assert_eq!(
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(sid)
-                .expect("base64url sid")
-                .len(),
-            32
-        );
-        assert_eq!(
-            payload.get("node").and_then(Value::as_str),
-            Some("https://node.example")
-        );
-    }
-
-    #[test]
-    fn build_connect_session_create_body_preserves_sid_in_body() {
-        let args = norito::json!({
-            "sid": "ignored-shortcut",
-            "body": {
-                "sid": "body-sid",
-                "node": "https://in-body.example"
-            }
-        });
-        let body = build_connect_session_create_body(args.as_object().expect("object"))
-            .expect("create body");
-        let payload = body.as_object().expect("object");
-        assert_eq!(payload.get("sid").and_then(Value::as_str), Some("body-sid"));
-        assert_eq!(
-            payload.get("node").and_then(Value::as_str),
-            Some("https://in-body.example")
-        );
-    }
-
-    #[test]
-    fn build_connect_session_create_body_accepts_session_id_shortcut() {
-        let args = norito::json!({
-            "session_id": "shortcut-sid"
-        });
-        let body = build_connect_session_create_body(args.as_object().expect("object"))
-            .expect("create body");
-        let payload = body.as_object().expect("object");
-        assert_eq!(
-            payload.get("sid").and_then(Value::as_str),
-            Some("shortcut-sid")
-        );
-    }
-
-    #[test]
-    fn extract_connect_sid_argument_accepts_path_session_id_alias() {
-        let args = norito::json!({
-            "path": {
-                "session_id": "nested-sid"
-            }
-        });
-        let sid =
-            extract_connect_sid_argument(args.as_object().expect("object")).expect("sid alias");
-        assert_eq!(sid, "nested-sid");
-    }
-
-    #[test]
-    fn connect_management_headers_maps_token_to_authorization() {
-        let args = norito::json!({
-            "token_management": "management-token",
-            "headers": {
-                "Accept": "application/json"
-            }
-        });
-        let headers = connect_management_headers(args.as_object().expect("object"))
-            .expect("headers")
-            .expect("headers value");
-        let headers = headers.as_object().expect("headers object");
-        assert_eq!(
-            headers.get("Authorization").and_then(Value::as_str),
-            Some("Bearer management-token")
-        );
-        assert_eq!(
-            headers.get("Accept").and_then(Value::as_str),
-            Some("application/json")
-        );
-    }
-
-    #[test]
-    fn vpn_tool_factories_expose_expected_names_and_routes() {
-        let profile = iroha_vpn_profile_tool();
-        assert_eq!(profile.name, "iroha.vpn.profile");
-        assert_eq!(profile.path_template, "/v1/vpn/profile");
-
-        let create = iroha_vpn_sessions_create_tool();
-        assert_eq!(create.name, "iroha.vpn.sessions.create");
-        assert_eq!(create.path_template, "/v1/vpn/sessions");
-
-        let get = iroha_vpn_sessions_get_tool();
-        assert_eq!(get.name, "iroha.vpn.sessions.get");
-        assert_eq!(get.path_template, "/v1/vpn/sessions/{session_id}");
-
-        let delete = iroha_vpn_sessions_delete_tool();
-        assert_eq!(delete.name, "iroha.vpn.sessions.delete");
-        assert_eq!(delete.path_template, "/v1/vpn/sessions/{session_id}");
-
-        let receipts = iroha_vpn_receipts_list_tool();
-        assert_eq!(receipts.name, "iroha.vpn.receipts.list");
-        assert_eq!(receipts.path_template, "/v1/vpn/receipts");
-    }
-
-    #[test]
-    fn extract_vpn_session_id_argument_accepts_path_id_alias() {
-        let args = norito::json!({
-            "path": {
-                "id": "nested-vpn-session"
-            }
-        });
-        let session_id = extract_vpn_session_id_argument(args.as_object().expect("object"))
-            .expect("vpn session id");
-        assert_eq!(session_id, "nested-vpn-session");
-    }
-
-    #[test]
-    fn extract_vpn_session_id_argument_accepts_top_level_id_alias() {
-        let args = norito::json!({
-            "id": "top-level-vpn-session"
-        });
-        let session_id = extract_vpn_session_id_argument(args.as_object().expect("object"))
-            .expect("vpn session id");
-        assert_eq!(session_id, "top-level-vpn-session");
-    }
-
-    #[test]
-    fn collect_query_map_accepts_flat_query_fields_when_query_absent() {
-        let args = norito::json!({
-            "account_id": TEST_ACCOUNT_I105,
-            "limit": 20,
-            "offset": 0,
-            "headers": {"x": "1"}
-        });
-        let map = collect_query_map(
-            args.as_object().expect("object"),
-            &["account_id", "headers", "accept", "query"],
-        )
-        .expect("query map");
-        assert_eq!(map.get("limit").and_then(Value::as_u64), Some(20));
-        assert_eq!(map.get("offset").and_then(Value::as_u64), Some(0));
-        assert!(!map.contains_key("account_id"));
-        assert!(!map.contains_key("headers"));
-    }
-
-    #[test]
-    fn collect_query_map_rejects_non_object_query() {
-        let args = norito::json!({
-            "query": "not-an-object"
-        });
-        let err =
-            collect_query_map(args.as_object().expect("object"), &["query"]).expect_err("error");
-        assert!(err.contains("`query` must be an object"));
-    }
-
-    #[test]
-    fn extract_account_id_argument_accepts_top_level_shortcut() {
-        let args = norito::json!({
-            "account_id": TEST_ACCOUNT_I105
-        });
-        let account_id =
-            extract_account_id_argument(args.as_object().expect("object")).expect("account id");
-        assert_eq!(account_id, TEST_ACCOUNT_I105);
-    }
-
-    #[test]
-    fn extract_uaid_argument_accepts_top_level_shortcut() {
-        let args = norito::json!({
-            "uaid": "uaid:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-        });
-        let uaid = extract_uaid_argument(args.as_object().expect("object")).expect("uaid");
-        assert_eq!(
-            uaid,
-            "uaid:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
-        );
-    }
-
-    #[test]
-    fn extract_domain_id_argument_accepts_top_level_shortcut() {
-        let args = norito::json!({
-            "domain_id": "wonderland"
-        });
-        let domain_id =
-            extract_domain_id_argument(args.as_object().expect("object")).expect("domain");
-        assert_eq!(domain_id, "wonderland");
-    }
-
-    #[test]
-    fn extract_subscription_id_argument_accepts_alias_shortcut() {
-        let args = norito::json!({
-            "id": "sub-001"
-        });
-        let subscription_id = extract_subscription_id_argument(args.as_object().expect("object"))
-            .expect("subscription");
-        assert_eq!(subscription_id, "sub-001");
-    }
-
-    #[test]
-    fn extract_iso20022_message_id_argument_accepts_alias_shortcut() {
-        let args = norito::json!({
-            "message_id": "msg-001"
-        });
-        let msg_id = extract_iso20022_message_id_argument(args.as_object().expect("object"))
-            .expect("message id");
-        assert_eq!(msg_id, "msg-001");
-    }
-
-    #[test]
-    fn extract_ticket_argument_accepts_id_alias_shortcut() {
-        let args = norito::json!({
-            "id": "manifest-ticket-001"
-        });
-        let ticket = extract_ticket_argument(args.as_object().expect("object")).expect("ticket");
-        assert_eq!(ticket, "manifest-ticket-001");
-    }
-
-    #[test]
-    fn extract_proof_record_id_argument_accepts_proof_id_alias_shortcut() {
-        let args = norito::json!({
-            "proof_id": "proof-001"
-        });
-        let proof_id =
-            extract_proof_record_id_argument(args.as_object().expect("object")).expect("id");
-        assert_eq!(proof_id, "proof-001");
-    }
-
-    #[test]
-    fn extract_governance_entity_id_argument_accepts_alias_shortcuts() {
-        let proposal_args = norito::json!({
-            "proposal_id": "proposal-001"
-        });
-        let proposal_id =
-            extract_governance_entity_id_argument(proposal_args.as_object().expect("object"))
-                .expect("proposal id");
-        assert_eq!(proposal_id, "proposal-001");
-
-        let referendum_args = norito::json!({
-            "referendum_id": "referendum-001"
-        });
-        let referendum_id =
-            extract_governance_entity_id_argument(referendum_args.as_object().expect("object"))
-                .expect("referendum id");
-        assert_eq!(referendum_id, "referendum-001");
-
-        let tally_args = norito::json!({
-            "tally_id": "tally-001"
-        });
-        let tally_id =
-            extract_governance_entity_id_argument(tally_args.as_object().expect("object"))
-                .expect("tally id");
-        assert_eq!(tally_id, "tally-001");
-
-        let lock_args = norito::json!({
-            "rid": "referendum-002"
-        });
-        let lock_id = extract_governance_entity_id_argument(lock_args.as_object().expect("object"))
-            .expect("lock id");
-        assert_eq!(lock_id, "referendum-002");
-    }
-
-    #[test]
-    fn extract_runtime_upgrade_id_argument_accepts_upgrade_id_alias_shortcut() {
-        let args = norito::json!({
-            "upgrade_id": "upgrade-001"
-        });
-        let upgrade_id =
-            extract_runtime_upgrade_id_argument(args.as_object().expect("object")).expect("id");
-        assert_eq!(upgrade_id, "upgrade-001");
-    }
-
-    #[test]
-    fn extract_height_argument_accepts_block_height_alias_shortcut() {
-        let args = norito::json!({
-            "block_height": 7
-        });
-        let height = extract_height_argument(args.as_object().expect("object")).expect("height");
-        assert_eq!(height, "7");
-    }
-
-    #[test]
-    fn extract_view_argument_accepts_top_level_shortcut() {
-        let args = norito::json!({
-            "view": 3
-        });
-        let view = extract_view_argument(args.as_object().expect("object")).expect("view");
-        assert_eq!(view, "3");
-    }
-
-    #[test]
-    fn extract_epoch_argument_accepts_top_level_shortcut() {
-        let args = norito::json!({
-            "epoch": 11
-        });
-        let epoch = extract_epoch_argument(args.as_object().expect("object")).expect("epoch");
-        assert_eq!(epoch, "11");
-    }
-
-    #[test]
-    fn extract_entry_hash_argument_accepts_alias_shortcut() {
-        let args = norito::json!({
-            "tx_hash": "abc123"
-        });
-        let entry_hash =
-            extract_entry_hash_argument(args.as_object().expect("object")).expect("entry hash");
-        assert_eq!(entry_hash, "abc123");
-    }
-
-    #[test]
-    fn build_iso20022_payload_body_accepts_xml_shortcut() {
-        let args = norito::json!({
-            "message_xml": "<Document>ok</Document>"
-        });
-        let (body, content_type) =
-            build_iso20022_payload_body(args.as_object().expect("object")).expect("iso body");
-        assert_eq!(body, b"<Document>ok</Document>".to_vec());
-        assert_eq!(content_type.as_deref(), Some("application/xml"));
-    }
-
-    #[test]
-    fn extract_definition_id_argument_accepts_top_level_shortcut() {
-        let args = norito::json!({
-            "definition_id": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"
-        });
-        let definition_id =
-            extract_definition_id_argument(args.as_object().expect("object")).expect("definition");
-        assert_eq!(definition_id, "62Fk4FPcMuLvW5QjDGNF2a4jAmjM");
-    }
-
-    #[test]
-    fn extract_asset_id_argument_accepts_top_level_shortcut() {
-        let args = norito::json!({
-            "asset_id": TEST_ASSET_ID
-        });
-        let asset_id =
-            extract_asset_id_argument(args.as_object().expect("object")).expect("asset id");
-        assert_eq!(asset_id, TEST_ASSET_ID);
-    }
-
-    #[test]
-    fn extract_nft_id_argument_accepts_top_level_shortcut() {
-        let args = norito::json!({
-            "nft_id": "nft-001"
-        });
-        let nft_id = extract_nft_id_argument(args.as_object().expect("object")).expect("nft id");
-        assert_eq!(nft_id, "nft-001");
-    }
-
-    #[test]
-    fn extract_rwa_id_argument_accepts_top_level_shortcut() {
-        let args = norito::json!({
-            "rwa_id": "rwa-001"
-        });
-        let rwa_id = extract_rwa_id_argument(args.as_object().expect("object")).expect("rwa id");
-        assert_eq!(rwa_id, "rwa-001");
-    }
-
-    #[test]
-    fn extract_bundle_id_hex_argument_accepts_alias_shortcut() {
-        let args = norito::json!({
-            "bundle_id": "deadbeef"
-        });
-        let bundle_id =
-            extract_bundle_id_hex_argument(args.as_object().expect("object")).expect("bundle id");
-        assert_eq!(bundle_id, "deadbeef");
-    }
-
-    #[test]
-    fn extract_certificate_id_hex_argument_accepts_id_alias_shortcut() {
-        let args = norito::json!({
-            "id": "cafe1234"
-        });
-        let certificate_id = extract_certificate_id_hex_argument(args.as_object().expect("object"))
-            .expect("certificate id");
-        assert_eq!(certificate_id, "cafe1234");
-    }
-
-    #[test]
-    fn extract_transaction_hash_argument_accepts_top_level_shortcut() {
-        let args = norito::json!({
-            "hash": "deadbeef"
-        });
-        let hash =
-            extract_transaction_hash_argument(args.as_object().expect("object")).expect("hash");
-        assert_eq!(hash, "deadbeef");
-    }
-
-    #[test]
-    fn extract_transaction_hash_argument_accepts_path_alias_shortcut() {
-        let args = norito::json!({
-            "path": {
-                "transaction_hash": "deadbeef"
-            }
-        });
-        let hash =
-            extract_transaction_hash_argument(args.as_object().expect("object")).expect("hash");
-        assert_eq!(hash, "deadbeef");
-    }
-
-    #[test]
-    fn extract_optional_transaction_hash_argument_accepts_alias_shortcut() {
-        let args = norito::json!({
-            "transaction_hash": "deadbeef"
-        });
-        let hash = extract_optional_transaction_hash_argument(args.as_object().expect("object"))
-            .expect("hash");
-        assert_eq!(hash, "deadbeef");
-    }
-
-    #[test]
-    fn extract_optional_transaction_hash_argument_accepts_query_alias_shortcut() {
-        let args = norito::json!({
-            "query": {
-                "transaction_hash": "deadbeef"
-            }
-        });
-        let hash = extract_optional_transaction_hash_argument(args.as_object().expect("object"))
-            .expect("hash");
-        assert_eq!(hash, "deadbeef");
-    }
-
-    #[test]
-    fn extract_transaction_hash_from_submit_result_decodes_submission_receipt() {
-        let key_pair = iroha_crypto::KeyPair::random();
-        let tx_hash =
-            iroha_crypto::HashOf::from_untyped_unchecked(iroha_crypto::Hash::prehashed([0xAB; 32]));
-        let payload = iroha_data_model::transaction::TransactionSubmissionReceiptPayload {
-            tx_hash: tx_hash.clone(),
-            submitted_at_ms: 1,
-            submitted_at_height: 1,
-            signer: key_pair.public_key().clone(),
-        };
-        let receipt =
-            iroha_data_model::transaction::TransactionSubmissionReceipt::sign(payload, &key_pair);
-        let receipt_bytes = norito::to_bytes(&receipt).expect("receipt bytes");
-        let encoded =
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, receipt_bytes);
-        let submit_result = norito::json!({
-            "status": 202,
-            "body": encoded
-        });
-
-        let hash = extract_transaction_hash_from_submit_result(&submit_result).expect("hash");
-        assert_eq!(hash, tx_hash.to_string());
-    }
-
-    #[test]
-    fn extract_transaction_hash_from_submit_result_accepts_tx_hash_hex_field() {
-        let submit_result = norito::json!({
-            "status": 202,
-            "body": {
-                "ok": true,
-                "tx_hash_hex": "deadbeef"
-            }
-        });
-        let hash = extract_transaction_hash_from_submit_result(&submit_result).expect("hash");
-        assert_eq!(hash, "deadbeef");
-    }
-
-    #[test]
-    fn extract_pipeline_status_kind_reads_top_level_status() {
-        let status_result = norito::json!({
-            "status": 200,
-            "body": {
-                "hash": "deadbeef",
-                "status": {
-                    "kind": "Committed"
+    fn vpn_canonical_auth_emits_ascii_account_headers() {
+        let expected = AccountAddress::parse_encoded(TEST_ACCOUNT_I105, None)
+            .expect("canonical I105 fixture")
+            .canonical_hex()
+            .expect("canonical account hex");
+        for arguments in [
+            norito::json!({
+                "canonical_auth": {
+                    "account": TEST_ACCOUNT_I105,
+                    "signature": "AQ==",
+                    "timestamp_ms": 1_u64,
+                    "nonce": "nonce"
                 }
+            }),
+            norito::json!({
+                "canonical_auth": {
+                    "account": TEST_ACCOUNT_I105,
+                    "witness": (canonical_test_witness_header())
+                }
+            }),
+        ] {
+            let headers = vpn_canonical_auth_headers(arguments.as_object().expect("arguments"))
+                .expect("canonical authentication headers");
+            let account = headers
+                .as_object()
+                .and_then(|headers| headers.get(crate::HEADER_ACCOUNT))
+                .and_then(Value::as_str)
+                .expect("account header");
+            assert_eq!(account, expected);
+            assert!(account.is_ascii());
+        }
+
+        let alias_arguments = norito::json!({
+            "canonical_auth": {
+                "account": "operator@sora",
+                "witness": (canonical_test_witness_header())
             }
         });
+        let alias_headers =
+            vpn_canonical_auth_headers(alias_arguments.as_object().expect("alias arguments"))
+                .expect("ASCII alias authentication headers");
         assert_eq!(
-            extract_pipeline_status_kind(&status_result),
-            Some("Committed")
+            alias_headers
+                .as_object()
+                .and_then(|headers| headers.get(crate::HEADER_ACCOUNT))
+                .and_then(Value::as_str),
+            Some("operator@sora")
         );
     }
 
     #[test]
-    fn resolve_submit_wait_terminal_statuses_accepts_custom_values() {
-        let args = norito::json!({
-            "terminal_statuses": ["Applied", "Rejected"]
-        });
-        let statuses =
-            resolve_submit_wait_terminal_statuses(args.as_object().expect("object")).expect("ok");
-        assert_eq!(statuses, vec!["Applied", "Rejected"]);
+    fn vpn_canonical_auth_rejects_inexact_or_non_ascii_aliases() {
+        for account in [" operator@sora", "Operator@sora", "operator alias", "账户"] {
+            let arguments = norito::json!({
+                "canonical_auth": {
+                    "account": (account),
+                    "witness": (canonical_test_witness_header())
+                }
+            });
+            vpn_canonical_auth_headers(arguments.as_object().expect("arguments"))
+                .expect_err("only exact printable ASCII aliases are supported");
+        }
     }
 
     #[test]
-    fn resolve_submit_wait_terminal_statuses_rejects_unsupported_values() {
-        let args = norito::json!({
-            "terminal_statuses": ["Unknown"]
-        });
-        let err = resolve_submit_wait_terminal_statuses(args.as_object().expect("object"))
-            .expect_err("unsupported terminal status should fail");
-        assert!(err.contains("unsupported terminal status"));
-    }
-
-    #[test]
-    fn extract_code_hash_argument_accepts_alias_shortcut() {
-        let args = norito::json!({
-            "hash": "cafebabe"
-        });
-        let hash = extract_code_hash_argument(args.as_object().expect("object")).expect("hash");
-        assert_eq!(hash, "cafebabe");
-    }
-
-    #[test]
-    fn extract_contract_address_argument_accepts_top_level_shortcut() {
-        let args = norito::json!({
-            "contract_address": "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7"
-        });
-        let contract_address = extract_contract_address_argument(args.as_object().expect("object"))
-            .expect("contract address");
-        assert_eq!(
-            contract_address,
-            "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7"
-        );
-    }
-
-    #[test]
-    fn extract_instruction_index_argument_accepts_top_level_shortcut() {
-        let args = norito::json!({
-            "index": 3
-        });
-        let index =
-            extract_instruction_index_argument(args.as_object().expect("object")).expect("index");
-        assert_eq!(index, "3");
-    }
-
-    #[test]
-    fn extract_instruction_index_argument_accepts_alias_shortcut() {
-        let args = norito::json!({
-            "instruction_index": 7
-        });
-        let index =
-            extract_instruction_index_argument(args.as_object().expect("object")).expect("index");
-        assert_eq!(index, "7");
-    }
-
-    #[test]
-    fn extract_block_identifier_argument_accepts_height_alias() {
-        let args = norito::json!({
-            "block_height": 7
-        });
-        let identifier =
-            extract_block_identifier_argument(args.as_object().expect("object")).expect("id");
-        assert_eq!(identifier, "7");
-    }
-
-    #[test]
-    fn build_query_envelope_body_collects_shortcut_fields() {
-        let args = norito::json!({
-            "filter": { "op": "eq", "args": ["authority", TEST_ACCOUNT_I105] },
-            "aggregate": {
-                "group_by": ["primary_alias_domain"],
-                "metrics": [
-                    { "alias": "holder_count", "fn": "count" }
-                ]
-            },
-            "limit": 25,
-            "offset": 5,
-            "fetch_size": 10
-        });
-        let body = build_query_envelope_body(args.as_object().expect("object")).expect("body");
-        let body = body.as_object().expect("body object");
-        assert!(body.contains_key("filter"));
-        assert!(body.contains_key("aggregate"));
-        let pagination = body
-            .get("pagination")
-            .and_then(Value::as_object)
-            .expect("pagination");
-        assert_eq!(pagination.get("limit").and_then(Value::as_u64), Some(25));
-        assert_eq!(pagination.get("offset").and_then(Value::as_u64), Some(5));
-        assert_eq!(body.get("fetch_size").and_then(Value::as_u64), Some(10));
-    }
-
-    #[test]
-    fn build_query_envelope_body_rejects_non_object_body() {
-        let args = norito::json!({
-            "body": "invalid"
-        });
-        let err = build_query_envelope_body(args.as_object().expect("object")).expect_err("error");
-        assert!(err.contains("`body` must be an object"));
-    }
-
-    #[test]
-    fn build_accounts_onboard_body_collects_shortcut_fields() {
-        let args = norito::json!({
-            "alias": "alice",
-            "account_id": TEST_ACCOUNT_I105,
-            "identity": { "tier": "gold" },
-            "uaid": "uaid:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-            "permissions": ["CanRegisterDomain"]
-        });
-        let body = build_accounts_onboard_body(args.as_object().expect("object")).expect("body");
-        let body = body.as_object().expect("object");
-        assert_eq!(body.get("alias").and_then(Value::as_str), Some("alice"));
-        assert_eq!(
-            body.get("account_id").and_then(Value::as_str),
-            Some(TEST_ACCOUNT_I105)
-        );
-        assert!(body.get("identity").is_some_and(Value::is_object));
-        assert!(body.get("uaid").is_some_and(Value::is_string));
-        assert!(body.get("permissions").is_some_and(Value::is_array));
-    }
-
-    #[test]
-    fn build_accounts_onboard_body_accepts_public_key_hex_shortcut() {
-        let args = norito::json!({
-            "alias": "alice",
-            "public_key_hex": "1111111111111111111111111111111111111111111111111111111111111111"
-        });
-        let body = build_accounts_onboard_body(args.as_object().expect("object")).expect("body");
-        let body = body.as_object().expect("object");
-        assert_eq!(
-            body.get("public_key_hex").and_then(Value::as_str),
-            Some("1111111111111111111111111111111111111111111111111111111111111111")
-        );
-        assert!(body.get("account_id").is_none());
-    }
-
-    #[test]
-    fn build_accounts_onboard_body_rejects_missing_required_shortcuts() {
-        let args = norito::json!({
-            "identity": {}
-        });
-        let err =
-            build_accounts_onboard_body(args.as_object().expect("object")).expect_err("error");
-        assert!(err.contains("`alias` is required"));
-    }
-
-    #[test]
-    fn build_accounts_faucet_body_collects_shortcut_field() {
-        let args = norito::json!({
-            "account_id": TEST_ACCOUNT_I105
-        });
-        let body = build_accounts_faucet_body(args.as_object().expect("object")).expect("body");
-        let body = body.as_object().expect("object");
-        assert_eq!(
-            body.get("account_id").and_then(Value::as_str),
-            Some(TEST_ACCOUNT_I105)
-        );
-    }
-
-    #[test]
-    fn build_accounts_faucet_body_rejects_missing_account_id() {
-        let args = norito::json!({
-            "headers": { "x-test": "1" }
-        });
-        let err = build_accounts_faucet_body(args.as_object().expect("object")).expect_err("error");
-        assert!(err.contains("`account_id` is required"));
-    }
-
-    #[test]
-    fn build_object_body_or_default_uses_empty_object_when_missing() {
-        let args = norito::json!({
-            "headers": { "x-test": "1" }
-        });
-        let body = build_object_body_or_default(args.as_object().expect("object")).expect("body");
-        assert_eq!(
-            body,
-            Value::Object(Map::new()),
-            "missing body should default to empty object"
-        );
-    }
-
-    #[test]
-    fn build_object_body_or_default_rejects_non_object_body() {
-        let args = norito::json!({
-            "body": "invalid"
-        });
-        let err = build_object_body_or_default(args.as_object().expect("object"))
-            .expect_err("should reject non-object body");
-        assert!(err.contains("`body` must be an object"));
-    }
-
-    #[test]
-    fn build_object_body_or_flat_shortcuts_collects_top_level_fields() {
-        let args = norito::json!({
-            "authority": TEST_ACCOUNT_I105,
-            "namespace": "nexus",
-            "headers": { "x-test": "1" }
-        });
-        let body = build_object_body_or_flat_shortcuts(
-            args.as_object().expect("object"),
-            &["body", "headers", "accept"],
-        )
-        .expect("body");
-        let body = body.as_object().expect("object");
-        assert_eq!(
-            body.get("authority").and_then(Value::as_str),
-            Some(TEST_ACCOUNT_I105)
-        );
-        assert_eq!(body.get("namespace").and_then(Value::as_str), Some("nexus"));
-        assert!(body.get("headers").is_none());
-    }
-
-    #[test]
-    fn build_object_body_or_flat_shortcuts_rejects_missing_body_and_shortcuts() {
-        let args = norito::json!({
-            "headers": { "x-test": "1" }
-        });
-        let err = build_object_body_or_flat_shortcuts(
-            args.as_object().expect("object"),
-            &["body", "headers", "accept"],
-        )
-        .expect_err("should reject empty payload");
-        assert!(err.contains("`body` is required"));
+    fn vpn_canonical_auth_rejects_noncanonical_wire_values() {
+        for arguments in [
+            norito::json!({
+                "canonical_auth": {
+                    "account": TEST_ACCOUNT_I105,
+                    "signature": "AA==",
+                    "timestamp_ms": 1_u64,
+                    "nonce": "nonce"
+                }
+            }),
+            norito::json!({
+                "canonical_auth": {
+                    "account": TEST_ACCOUNT_I105,
+                    "signature": "not-base64",
+                    "timestamp_ms": 1_u64,
+                    "nonce": "nonce"
+                }
+            }),
+            norito::json!({
+                "canonical_auth": {
+                    "account": TEST_ACCOUNT_I105,
+                    "signature": "AQ==",
+                    "timestamp_ms": 1_u64,
+                    "nonce": "contains space"
+                }
+            }),
+            norito::json!({
+                "canonical_auth": {
+                    "witness": "not-base64"
+                }
+            }),
+        ] {
+            vpn_canonical_auth_headers(arguments.as_object().expect("arguments"))
+                .expect_err("noncanonical typed authentication must fail before dispatch");
+        }
     }
 }
+
+#[cfg(test)]
+mod contract_artifact_route_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_manual_descriptors_fit_the_reviewed_bound_and_excess_is_rejected() {
+        assert_eq!(
+            parse_manual_static_tool_descriptors(MANUAL_STATIC_TOOL_ASSET).len(),
+            MANUAL_STATIC_TOOL_ASSET_DESCRIPTOR_COUNT,
+        );
+        let oversized = vec![b' '; MANUAL_STATIC_TOOL_ASSET_MAX_BYTES + 1];
+        assert!(
+            std::panic::catch_unwind(|| parse_manual_static_tool_descriptors(&oversized)).is_err()
+        );
+    }
+    #[test]
+    fn artifact_tools_require_exact_full_width_scope() {
+        let hash = hex::encode(iroha_crypto::Hash::new(b"MCP artifact").as_ref());
+        let arguments = norito::json!({"path": {"dataspace_id": "18446744073709551615", "code_hash": (hash.clone())}});
+        let arguments = arguments.as_object().unwrap();
+        assert_eq!(
+            contract_artifact_route(arguments, false).unwrap(),
+            format!("/v1/contracts/artifacts/{}/{hash}", u64::MAX)
+        );
+        assert_eq!(
+            contract_artifact_route(arguments, true).unwrap(),
+            format!("/v1/contracts/artifacts/{}/{hash}/bytes", u64::MAX)
+        );
+        for dataspace in ["", "00", "18446744073709551616", "../0"] {
+            let bad =
+                norito::json!({"path": {"dataspace_id": dataspace, "code_hash": (hash.clone())}});
+            assert!(contract_artifact_route(bad.as_object().unwrap(), false).is_err());
+        }
+        let missing = norito::json!({"path": {"code_hash": hash}});
+        assert!(contract_artifact_route(missing.as_object().unwrap(), true).is_err());
+    }
+}
+
+#[cfg(test)]
+#[path = "mcp/compiled_catalog_tests.rs"]
+mod compiled_catalog_tests;

@@ -2,7 +2,7 @@ package org.hyperledger.iroha.android.client;
 
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
-import java.util.Map;
+import java.util.Collections;
 import org.hyperledger.iroha.android.client.testing.FakeHttpTransportExecutor;
 import org.hyperledger.iroha.android.client.transport.TransportRequest;
 import org.hyperledger.iroha.android.client.transport.TransportResponse;
@@ -22,12 +22,15 @@ public final class HttpTransportExecutorFakeTests {
   private static void shouldReturnPathSpecificResponses() {
     final FakeHttpTransportExecutor executor = new FakeHttpTransportExecutor();
     final TransportResponse pathResponse =
-        new TransportResponse(202, "ok".getBytes(StandardCharsets.UTF_8), "", Map.of());
-    executor.enqueueResponse("/transaction", pathResponse);
+        new TransportResponse(
+            202, "ok".getBytes(StandardCharsets.UTF_8), "", Collections.emptyMap(),
+            null,
+            false);
+    executor.enqueueResponse("/v1/pipeline/transactions", pathResponse);
 
     final TransportRequest request =
         TransportRequest.builder()
-            .setUri(URI.create("https://example.test/transaction"))
+            .setUri(URI.create("https://example.test/v1/pipeline/transactions"))
             .setMethod("POST")
             .build();
 
@@ -40,7 +43,10 @@ public final class HttpTransportExecutorFakeTests {
   private static void shouldUseGlobalQueueWhenPathQueueIsEmpty() {
     final FakeHttpTransportExecutor executor = new FakeHttpTransportExecutor();
     final TransportResponse globalResponse =
-        new TransportResponse(201, "global".getBytes(StandardCharsets.UTF_8), "", Map.of());
+        new TransportResponse(
+            201, "global".getBytes(StandardCharsets.UTF_8), "", Collections.emptyMap(),
+            null,
+            false);
     executor.enqueueResponse(globalResponse);
 
     final TransportRequest request =
@@ -55,7 +61,8 @@ public final class HttpTransportExecutorFakeTests {
 
   private static void shouldUseDefaultResponseWhenQueuesEmpty() {
     final FakeHttpTransportExecutor executor = new FakeHttpTransportExecutor();
-    executor.setDefaultResponse(new TransportResponse(503, new byte[0], "", Map.of()));
+    executor.setDefaultResponse(
+        new TransportResponse(503, new byte[0], "", Collections.emptyMap(), null, false));
 
     final TransportRequest request =
         TransportRequest.builder()
@@ -68,10 +75,13 @@ public final class HttpTransportExecutorFakeTests {
 
   private static void shouldResetQueues() {
     final FakeHttpTransportExecutor executor = new FakeHttpTransportExecutor();
-    executor.enqueueResponse("/foo", new TransportResponse(200, new byte[0], "", Map.of()));
-    executor.enqueueResponse(new TransportResponse(201, new byte[0], "", Map.of()));
+    executor.enqueueResponse(
+        "/foo", new TransportResponse(200, new byte[0], "", Collections.emptyMap(), null, false));
+    executor.enqueueResponse(
+        new TransportResponse(201, new byte[0], "", Collections.emptyMap(), null, false));
     executor.clear();
-    executor.setDefaultResponse(new TransportResponse(404, new byte[0], "", Map.of()));
+    executor.setDefaultResponse(
+        new TransportResponse(404, new byte[0], "", Collections.emptyMap(), null, false));
 
     final TransportRequest request =
         TransportRequest.builder()

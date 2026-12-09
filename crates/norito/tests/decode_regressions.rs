@@ -1,7 +1,5 @@
 //! Regression tests covering truncated and tampered Norito decode inputs.
-
 use norito::core::{self, Error};
-
 #[test]
 fn aos_bytes_decode_truncation() {
     let rows = vec![(42u64, b"abc".as_slice(), true)];
@@ -11,13 +9,11 @@ fn aos_bytes_decode_truncation() {
     let err = norito::aos::decode_rows_u64_bytes_bool(&truncated).expect_err("should fail");
     assert!(matches!(err, Error::LengthMismatch | Error::Message(_)));
 }
-
 #[cfg(feature = "columnar")]
 #[test]
 fn ncb_str_view_truncation_and_offset_tamper() {
     let rows = vec![(1u64, "alice", true), (2u64, "bob", false)];
     let payload = norito::columnar::encode_ncb_u64_str_bool(&rows);
-
     // Truncate the final byte and ensure the view rejects it.
     let mut truncated = payload.clone();
     truncated.pop();
@@ -25,7 +21,6 @@ fn ncb_str_view_truncation_and_offset_tamper() {
         .err()
         .expect("truncation");
     assert!(matches!(err, Error::LengthMismatch));
-
     // Tamper with the string offsets to point past the end of the blob.
     let mut tampered = payload.clone();
     let n = rows.len();
@@ -76,15 +71,17 @@ fn ncb_str_view_truncation_and_offset_tamper() {
         .expect("tamper");
     assert!(matches!(err, Error::LengthMismatch));
 }
-
 #[test]
-fn header_decode_rejects_misaligned_payload() {
+fn header_decode_accepts_payload_at_any_address() {
     let value = vec![1_u64, 2, 3, 5, 8];
     let bytes = norito::to_bytes(&value).expect("encode header payload");
     let mut padded = Vec::with_capacity(bytes.len() + 1);
     padded.push(0xAA);
     padded.extend_from_slice(&bytes);
-    let misaligned = &padded[1..padded.len()];
-    let result = core::from_bytes::<Vec<u64>>(misaligned);
-    assert!(matches!(result, Err(Error::Misaligned { .. })));
+    // The wire padding is unchanged; only the buffer address differs.
+    let shifted = &padded[1..padded.len()];
+    let archived = core::from_bytes::<Vec<u64>>(shifted).expect("address-independent frame");
+    let decoded = archived.try_deserialize().expect("decode shifted payload");
+    assert_eq!(decoded, value);
+    core::reset_decode_state();
 }

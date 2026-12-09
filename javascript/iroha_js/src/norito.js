@@ -1,448 +1,1243 @@
-import { Buffer } from "node:buffer";
-import { blake3 } from "@noble/hashes/blake3";
+import { PRIVACY_X509_WIRE_ID_V1, validatePrivacyX509FixtureBindingsV1 } from "./privacyX509Wire.js";
+import { contractDeclarationCodecsV1 } from "./noritoContractMetadata.js";
 import {
-  AccountAddress,
-  curveIdFromAlgorithm,
-  curveIdToAlgorithm,
-  ensureCurveIdEnabled,
-  normalizeBytes,
-  validatePublicKeyForCurve,
-} from "./address.js";
+  TEXT_MUST_BE_AN_OBJECT_2,
+  TEXT_MUST_CONTAIN,
+  TEXT_MUST_BE,
+  TEXT_EXCEEDS_THE,
+  TEXT_IROHA_DATA_MODEL,
+  TEXT_MUST_BE_AN_OBJECT,
+  TEXT_USES_UNSUPPORTED,
+  TEXT_MUST_CONTAIN_EXACTLY,
+  TEXT_MUST_BE_A,
+  TEXT_MUST_NOT_CONTAIN,
+  COMPACT_LEN_FLAG,
+  normalizeNativeCodecOptions,
+  BufferReader,
+  cloneJson,
+  normalizeInstructionJsonValue,
+  isPublicPlainBallotInstruction,
+  exactRegisterDataspaceAssetDefinitionJson,
+  parseRegisterDataspaceAssetDefinitionJson,
+  validateInstructionObjectNumbers,
+  toBuffer,
+  encodeStructValue,
+  decodeStructFields,
+  encodeTupleValue,
+  decodeTupleFields,
+  encodeOptionValue,
+  decodeOptionValue,
+  encodeBoolValue,
+  decodeBoolValue,
+  normalizeFlexibleBytes,
+  encodeNameValue,
+  decodeNameValue,
+  encodeMetadataValue,
+  decodeMetadataValue,
+  encodeAccountIdValue,
+  decodeAccountIdValue,
+  encodePublicKeyValue,
+  decodePublicKeyValue,
+  encodeConstVecU8Value,
+  decodeConstVecU8Value,
+  encodeEnumTagValue,
+  decodeExactStandardBase64,
+  assertOnlyObjectKeys,
+  encodeU8Value,
+  decodeU8Value,
+  encodeU16Value,
+  decodeU16Value,
+  encodeU32Value,
+  decodeU32Value,
+  encodeNoritoStringValue,
+  decodeStringValue,
+  readNoritoField,
+  encodeNoritoField,
+  encodeNoritoVec,
+  withNoritoCompactLengths,
+  withNoritoLengthFlags,
+  decodeNoritoVec,
+  schemaHashForTypeName,
+  validateNoritoFrame,
+  decodeNoritoFrame,
+  frameNoritoPayload,
+  u32ToLittleEndianBuffer,
+  u64ToLittleEndianBuffer,
+  normalizeU64Input,
+  bigintToSafeNumber,
+  encodeUnsignedLeb128,
+  decodeUnsignedLeb128,
+  assertNonEmptyString,
+  assertExactNonEmptyString,
+  isPlainObject,
+} from "./noritoValueCodecs.js";
+import { SORAFS_REPLICATION_ORDER_CHUNKER_HANDLES_V1 } from "./sorafsReplicationProfiles.js";
+import { requireNetworkPrefix } from "./networkPrefix.js";
+import { createNoritoReplicationOrderValidator } from "./noritoReplicationOrderValidator.js";
+import { createNoritoRecordDecoder } from "./noritoRecordDecoder.js";
+import { rejectError, rejectRange, rejectType } from "./validationThrow.js";
+import { parseStrictLosslessIntegerJson, stringifyStrictLosslessIntegerJson } from "./strictLosslessJson.js";
+
+import { Buffer } from "buffer";
+import { BASE58_ALPHABET_TEXT, BASE64_ENCODING, HEX_ENCODING, JS_TYPE_BIGINT, JS_TYPE_FUNCTION, JS_TYPE_OBJECT, JS_TYPE_STRING, UTF8_ENCODING } from "./commonLiterals.js";
+import { blake3 } from "@noble/hashes/blake3.js";
+
+import { blake2b256 } from "./blake2b.js";
+import { createBlockProofVerification } from "./blockProofVerification.js";
+
+import { curveIdFromAlgorithm, ensureCurveIdEnabled, normalizeBytes, validatePublicKeyForCurve } from "./address.js";
+import { canonicalizeDomainId } from "./domainId.js";
 import {
   getCurveEntryByPublicKeyMulticodec,
   publicKeyMulticodecForCurveId,
 } from "./curveRegistry.js";
-import { MultisigSpec } from "./multisig.js";
-import {
-  normalizeAccountId,
-  normalizeAssetHoldingId,
-  normalizeAssetId,
-} from "./normalizers.js";
-import { getNativeBinding } from "./native.js";
 
-const ALIGNMENT = 16;
-const UINT64_MASK = 0xffff_ffff_ffff_ffffn;
-const CRC64_REFLECTED_POLY = 0xc96c5795d7870f42n;
+import { normalizeAccountId, normalizeAssetId } from "./normalizers.js";
+import { normalizeRetailFeeAssessment } from "./retailFeeAssessment.js";
+import {
+  defaultNativeRuntime,
+  resolveNativeRuntimeBinding,
+} from "./nativeRuntime.js";
+import {
+  createNoritoContractCodecs,
+  createNoritoConfidentialMemoCodecs,
+} from "./noritoContractCodecs.js";
+import {
+  createNoritoGovernanceInstructionBoundary,
+  parseStrictGovernanceInstructionJson,
+} from "./noritoGovernanceBoundary.js";
+import { computeHashLiteralCrc } from "./hashLiteralCrc.js";
+import { createNoritoStakingCodecs } from "./noritoStakingCodecs.js";
+import { createNoritoNftMarketCodecs, NFT_MARKET_INSTRUCTION_NAMES_V1, NFT_MARKET_INSTRUCTION_WIRE_IDS_V1 } from "./noritoNftMarketCodecs.js";
+import {createNoritoGameCodecs} from './noritoGameCodecs.js';
+import { GAME_INSTRUCTION_NAMES_V1, GAME_INSTRUCTION_WIRE_IDS_V1, gameValueMaximumBytesV1 } from './noritoGameRegistry.js';
+import {createNoritoGameInstructionCodecs} from './noritoGameInstructionCodecs.js';
+import {createNoritoGameResourceEngine} from './noritoGameResourceEngine.js';
+import { KotodamaQuantity, NumericV1 } from "./numericV1.js";
+import {
+  PRIVACY_EXACT12_TRANSACTION_PAYLOAD_FIELD_NAMES_V1,
+  validatePrivacyExact12NetworkBindingsV1,
+} from "./privacyExact12Network.js";
+import {
+  LANE_PRIVACY_MERKLE_MAX_DEPTH,
+  PROOF_BOX_MAX_ENCODED_BYTES,
+  isPortableVerifyingKeyIdField,
+  laneMerkleLeafIndexFitsDepth,
+  proofBoxFitsEncodedBudget,
+  proofBoxMaxProofBytes,
+} from "./proofAttachment.js";
+
+const TEXT_SMART_CONTRACT_CODE = "smart_contract_code::";
+const TEXT_MUST_BE_GREATER_THAN_ZERO = " must be greater than zero";
+
+const TEXT_CANCEL_CONFIDENTIAL_POLICY_TRANSITION = "CancelConfidentialPolicyTransition";
+
+const TEXT_ASSET_DEFINITION_ID = "asset_definition_id";
+const TEXT_SCHEDULE_CONFIDENTIAL_POLICY_TRANSITION = "ScheduleConfidentialPolicyTransition";
+
+const TEXT_CANONICAL = " canonical ";
+const TEXT_EXPECTED_REMAINING_AMOUNT = "expected_remaining_amount";
+const TEXT_CARRIES_A_SUBSTITUTED = " carries a substituted ";
+
+const TEXT_TRANSACTION_INTENT_PROJECTION_NORITO_2 = "transactionIntentProjectionNorito";
+const TEXT_COMMITMENT = "commitment";
+
+const TEXT_UNSIGNED_TRANSACTION_PAYLOAD_NORITO_3 = "unsignedTransactionPayloadNorito";
+
+const TEXT_EXPIRE_REPLICATION_ORDER_2 = "ExpireReplicationOrder";
+const TEXT_SUBMIT_PROOF_INSTRUCTION_NORITO = "submit_proof_instruction_norito";
+
+const TEXT_MUST_NOT_BE = " must not be ";
+const TEXT_TRANSACTION_INTENT = "transaction_intent_";
+const TEXT_SUBMIT_PROOF_INSTRUCTION_NORITO_2 = "submitProofInstructionNorito";
+
+const TEXT_REGISTER_VERIFYING_KEY = "RegisterVerifyingKey";
+
+const TEXT_MUST_USE_A_NATIVE_HASH_WITH_ITS_MARKER_BIT_SET_2 = " must use a native hash with its marker bit set";
+const TEXT_SET_ASSET_TRANSFER_BLACKLIST_2 = "SetAssetTransferBlacklist";
+const TEXT_REPORT_KAIGI_RELAY_HEALTH = "ReportKaigiRelayHealth";
+
+const TEXT_FINALIZE_ELECTION = "FinalizeElection";
+const TEXT_CREATION_TIME_MS = "creation_time_ms";
+
+const TEXT_SET_KAIGI_RELAY_MANIFEST = "SetKaigiRelayManifest";
+const TEXT_REGISTER_ZK_ASSET = "RegisterZkAsset";
+const TEXT_UPDATE_VERIFYING_KEY = "UpdateVerifyingKey";
+
+const TEXT_COMPLETE_REPLICATION_ORDER_2 = "CompleteReplicationOrder";
+const TEXT_CLAIM_TWITTER_FOLLOW_REWARD = "ClaimTwitterFollowReward";
+
+const TEXT_IROHA_DATA_MODEL_ISI = (TEXT_IROHA_DATA_MODEL + "isi::");
+const TEXT_IROHA_INSTRUCTION_V1 = "iroha.instruction.v1::";
+
+const TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1 = "PrivacyExact12FixtureBundleV1.";
+
+const TEXT_REPLICATION_ORDER_V1 = "ReplicationOrderV1.";
+
+
+const TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1_2 = "PrivacyExact12FixtureBundleV1 ";
+
+
+const TEXT_NATIVE_GAME_VALUE_EXCEEDS_ITS_COMPILED_PAYLOAD_LIMIT = "native game value exceeds its compiled payload limit";
+const TEXT_SORA_FS_BILLING_ACKNOWLEDGEMENT = "SoraFS billing acknowledgement ";
+const TEXT_MUST_USE_A_NATIVE_HASH_WITH_ITS_MARKER_BIT_SET = TEXT_MUST_USE_A_NATIVE_HASH_WITH_ITS_MARKER_BIT_SET_2;
+
+const TEXT_ISSUE_REPLICATION_ORDER = "IssueReplicationOrder.";
+const TEXT_PAYLOAD_PROOF_AUDIT_PATH_MUST = ".payload.proof.audit_path must ";
+
+const TEXT_UNSIGNED_TRANSACTION_PAYLOAD_NORITO = ".unsignedTransactionPayloadNorito.";
+const TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO = ".signedTransactionVersionedNorito ";
+
+const TEXT_CANCEL_ASSET_LOCK_V1 = "CancelAssetLockV1.";
+
+const TEXT_ENVELOPE_NORITO_CARRIES_A_SUBSTITUTED = (".envelopeNorito" + TEXT_CARRIES_A_SUBSTITUTED);
+
+const TEXT_IS_REQUIRED = " is required";
+const TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO_2 = ".signedTransactionVersionedNorito.";
+const TEXT_BACKEND = ".backend";
+
+const TEXT_CANCEL_ASSET_LOCK_V1_2 = "CancelAssetLockV1 ";
+const TEXT_VALUE_PROGRAM = ".value.program_";
+
+const TEXT_UNSIGNED_TRANSACTION_PAYLOAD_NORITO_DOES_NOT_CONTAIN_THE = ".unsignedTransactionPayloadNorito does not contain the ";
+
+const TEXT_NATIVE_GAME_VALUE_IS_NOT_BYTE_CANONICAL = "native game value is not byte-canonical";
+
+const TEXT_SUBMIT_PROOF_WIRE_ID_MUST_BE = (".submitProofWireId" + TEXT_MUST_BE);
+const TEXT_TRANSACTION_INTENT_PROJECTION_NORITO = ("." + TEXT_TRANSACTION_INTENT + "projection_norito");
+const TEXT_SUBMIT_PROOF_INSTRUCTION_NORITO_PAYLOAD = ".submitProofInstructionNorito.payload";
+
+const TEXT_CANCEL_ASSET_LOCK = "CancelAssetLock.";
+const TEXT_VALUE_CHARGE_LIMITS_MUST = ".value.charge_limits must ";
+const TEXT_BLOCK_PROOFS = "BlockProofs.";
+const TEXT_UNSIGNED_TRANSACTION_PAYLOAD_NORITO_2 = ".unsigned_transaction_payload_norito";
+const TEXT_SIGNED_TRANSACTION = ".signed_transaction_";
+
+// Reuse exact wire names and diagnostic fields throughout this module.
+
+const WIRE_TYPE_CANCEL_ASSET_LOCK = "CancelAssetLock";
+
+const WIRE_FIELD_ASSET_DEFINITION_ID = TEXT_ASSET_DEFINITION_ID;
+
+const WIRE_TYPE_OPEN_VERIFY_ENVELOPE = "OpenVerifyEnvelope";
+const WIRE_TYPE_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1 = "PrivacyExact12FixtureBundleV1";
+
+const WIRE_FIELD_EXPECTED_REMAINING_AMOUNT = TEXT_EXPECTED_REMAINING_AMOUNT;
+
+const FIELD_METADATA = "metadata";
+
+const WIRE_FIELD_ORDER_ID = "order_id";
+
+// Norito v1 accepts only fixed-width (0x00) or compact (COMPACT_LEN) per-value prefixes.
+
 const ASSET_DEFINITION_ADDRESS_VERSION = 1;
-const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
-const UINT128_MASK = (1n << 128n) - 1n;
+const BASE58_ALPHABET = BASE58_ALPHABET_TEXT;
 const HASH_LITERAL_RE = /^hash:([0-9A-Fa-f]{64})#([0-9A-Fa-f]{4})$/;
+const CANONICAL_HASH_LITERAL_RE = /^hash:([0-9A-F]{64})#([0-9A-F]{4})$/;
 const MULTIHASH_LITERAL_RE = /^([0-9a-fA-F]+)$/;
-const DEFAULT_SM2_DISTINGUISHED_ID = new Uint8Array(16);
-const SUPPORTED_JS_CANONICALIZATION_INSTRUCTIONS = [
-  "Mint.Asset",
-  "Mint.TriggerRepetitions",
-  "Burn.Asset",
-  "Burn.TriggerRepetitions",
-  "Transfer.Domain",
-  "Transfer.AssetDefinition",
-  "Transfer.Asset",
-  "Transfer.Nft",
-  "Register.Domain",
-  "Register.Account",
-  "ExecuteTrigger",
-  "Custom",
-  "Kaigi.*",
-  "Governance.*",
-  "Social.*",
-  "SmartContract.*",
-  "zk.*",
-  "Rwa.*",
-];
-const INSTRUCTION_BOX_SCHEMA_HASH = Buffer.from(
-  "73c28483bfb728cd73c28483bfb728cd",
+const SCHEDULE_CONFIDENTIAL_POLICY_TRANSITION_WIRE_ID =
+  ("zk::" + TEXT_SCHEDULE_CONFIDENTIAL_POLICY_TRANSITION);
+const CANCEL_CONFIDENTIAL_POLICY_TRANSITION_WIRE_ID =
+  ("zk::" + TEXT_CANCEL_CONFIDENTIAL_POLICY_TRANSITION);
+
+const CANCEL_LOCK_REMAINING_CONTEXT = (TEXT_CANCEL_ASSET_LOCK + TEXT_EXPECTED_REMAINING_AMOUNT);
+const CANCEL_LOCK_REMAINING_MESSAGE = (TEXT_CANCEL_ASSET_LOCK + "expected_remaining_amount" + TEXT_MUST_BE_GREATER_THAN_ZERO);
+
+const ISSUE_ORDER_ID_CONTEXT = (TEXT_ISSUE_REPLICATION_ORDER + "order_id");
+
+const CANCEL_ASSET_LOCK_WIRE_ID =
+  (TEXT_IROHA_INSTRUCTION_V1 + "escrow::CancelAssetLock");
+const CANCEL_ASSET_LOCK_INNER_TYPE_NAME =
+  `${TEXT_IROHA_DATA_MODEL_ISI}escrow::CancelAssetLock`;
+const CANCEL_ASSET_LOCK_V1_SCHEMA_HASH = /* @__PURE__ */ schemaHashForTypeName(
+  CANCEL_ASSET_LOCK_INNER_TYPE_NAME,
+);
+// A transparent 32-byte EscrowId plus one positive signed-512-bit Quantity
+// yields an unpadded canonical archive in this exact range. Enforce it before
+// CRC work so an oversized attacker-controlled frame cannot make this fixed
+// schema perform an unbounded payload scan.
+const CANCEL_ASSET_LOCK_V1_MIN_ARCHIVE_BYTES = 85;
+const CANCEL_ASSET_LOCK_V1_MAX_ARCHIVE_BYTES = 148;
+const SET_ASSET_TRANSFER_AVAILABILITY_WIRE_ID =
+  "iroha.asset.transfer.availability.set";
+const SET_ASSET_TRANSFER_BLACKLIST_WIRE_ID =
+  "iroha.asset.transfer.blacklist.set";
+const SET_ASSET_TRANSFER_CONTROL_WIRE_ID =
+  "iroha.asset.transfer.control.set";
+
+const ISSUE_REPLICATION_ORDER_WIRE_ID =
+  (TEXT_IROHA_INSTRUCTION_V1 + "sorafs::IssueReplicationOrder");
+const COMPLETE_REPLICATION_ORDER_WIRE_ID =
+  (TEXT_IROHA_INSTRUCTION_V1 + "sorafs::" + TEXT_COMPLETE_REPLICATION_ORDER_2);
+const EXPIRE_REPLICATION_ORDER_WIRE_ID =
+  (TEXT_IROHA_INSTRUCTION_V1 + "sorafs::" + TEXT_EXPIRE_REPLICATION_ORDER_2);
+const REPLICATION_ORDER_V1_SCHEMA_HASH = /* @__PURE__ */ schemaHashForTypeName(
+  "sorafs_manifest::capacity::ReplicationOrderV1",
+);
+const SORAFS_REPLICATION_ORDER_MAX_PAYLOAD_BYTES_V1 = 1024 * 1024;
+
+const OPEN_VERIFY_ENVELOPE_SCHEMA_HASH = /* @__PURE__ */ schemaHashForTypeName(
+  (TEXT_IROHA_DATA_MODEL + "zk::OpenVerifyEnvelope"),
+);
+
+export const PRIVACY_EXACT12_FIXTURE_BUNDLE_SCHEMA_NAME_V1 =
+  "iroha.privacy.exact12-typed-fixture-bundle.v1";
+export const PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1 = 2 * 1024 * 1024;
+export const PRIVACY_EXACT12_PROTOCOL_IDS_V1 = /* @__PURE__ */ Object.freeze([
+  "zk-ace-pq-authorization-v1",
+  "anonymous-pgc-k-out-of-n-v1",
+  "verange-transparent-range-v1",
+  "iroha-zk-ams-v1",
+  "vega-existing-credential-zk-v1",
+  "iroha-zk-x509-stark-p256-v1",
+  "iroha-jindo-polynomial-commitment-v1",
+  "iroha-bootle-lantern-anoncred-v1",
+  "orchard-halo2-actions-v1",
+  "monero-fcmp-plus-plus-v1",
+  "iroha-ivm-private-note-stark-v1",
+  "pq-masp-stark-v1",
+]);
+/** Exact bare-wire magic for `ConfidentialMemoEnvelopeV1`. */
+export const CONFIDENTIAL_MEMO_WIRE_MAGIC_V1 = /* @__PURE__ */ Object.freeze([
+  0x49, 0x52, 0x48, 0x43, 0x4d, 0x31, 0xa5, 0x5a,
+]);
+/** Every confidential memo has exactly eight real-or-padding slots. */
+export const CONFIDENTIAL_MEMO_RECIPIENT_SLOTS_V1 = 8;
+/** Maximum authenticated memo ciphertext accepted by the V1 wire. */
+export const CONFIDENTIAL_MEMO_MAX_CIPHERTEXT_BYTES_V1 = 64 * 1024;
+const PRIVACY_EXACT12_FIXTURE_BUNDLE_SCHEMA_HASH_V1 = /* @__PURE__ */ schemaHashForTypeName(
+  PRIVACY_EXACT12_FIXTURE_BUNDLE_SCHEMA_NAME_V1,
+);
+const PRIVACY_EXACT12_STATEMENT_SCHEMA_HASH_V1 = /* @__PURE__ */ schemaHashForTypeName(
+  "iroha.privacy.statement.v1",
+);
+const PRIVACY_EXACT12_ENVELOPE_SCHEMA_HASH_V1 = /* @__PURE__ */ schemaHashForTypeName(
+  "iroha.privacy.proof-envelope.v1",
+);
+const PRIVACY_EXACT12_SUBMIT_PROOF_SCHEMA_HASH_V1 = /* @__PURE__ */ schemaHashForTypeName(
+  `${TEXT_IROHA_DATA_MODEL_ISI}privacy::SubmitPrivacyProofV1`,
+);
+const PRIVACY_EXACT12_TRANSACTION_PAYLOAD_SCHEMA_HASH_V1 = /* @__PURE__ */ schemaHashForTypeName(
+  (TEXT_IROHA_DATA_MODEL + "transaction::signed::model::TransactionPayload"),
+);
+const PRIVACY_EXACT12_SUBMIT_PROOF_WIRE_ID_V1 =
+  "iroha.privacy.submit_proof.v1";
+const PRIVACY_EXACT12_INTENT_DIGEST_DOMAIN_V1 = /* @__PURE__ */ Buffer.from(
+  "iroha.privacy.transaction-intent-digest.v1",
+  "ascii",
+);
+const PRIVACY_EXACT12_ALIGNED_NESTED_FRAME_PADDING_V1 = 8;
+const PRIVACY_EXACT12_TRANSACTION_PAYLOAD_FRAME_PADDING_V1 = 0;
+const PRIVACY_EXACT12_ROW_FIELD_NAMES_V1 = /* @__PURE__ */ Object.freeze([
+  "protocol_id",
+  "statement_norito",
+  "envelope_norito",
+  "submit_proof_wire_id",
+  TEXT_SUBMIT_PROOF_INSTRUCTION_NORITO,
+  (TEXT_TRANSACTION_INTENT + "projection_norito"),
+  (TEXT_TRANSACTION_INTENT + "digest"),
+  "unsigned_transaction_payload_norito",
+  "signed_transaction_versioned_norito",
+  "signed_transaction_hash",
+]);
+const PRIVACY_EXACT12_PUBLIC_ROW_FIELD_NAMES_V1 = /* @__PURE__ */ Object.freeze([
+  "protocolId",
+  "statementNorito",
+  "envelopeNorito",
+  "submitProofWireId",
+  TEXT_SUBMIT_PROOF_INSTRUCTION_NORITO_2,
+  TEXT_TRANSACTION_INTENT_PROJECTION_NORITO_2,
+  "transactionIntentDigest",
+  TEXT_UNSIGNED_TRANSACTION_PAYLOAD_NORITO_3,
+  "signedTransactionVersionedNorito",
+  "signedTransactionHash",
+]);
+const PRIVACY_EXACT12_ENVELOPE_FIELD_NAMES_V1 = /* @__PURE__ */ Object.freeze([
+  "wire_magic",
+  ("catalog_" + TEXT_COMMITMENT),
+  "protocol_id",
+  "proof_system_id",
+  "engine_id",
+  "parameter_id",
+  "parameter_digest",
+  "verifier_digest",
+  "statement_schema_digest",
+  "engine_manifest_digest",
+  "statement_digest",
+  "statement",
+  "proof",
+]);
+const PRIVACY_EXACT12_WIRE_MAGIC_V1 = /* @__PURE__ */ Buffer.from("4952485a4b31a55a", "hex");
+const PRIVACY_EXACT12_CATALOG_COMMITMENT_V1 = /* @__PURE__ */ Buffer.from(
+  "5bcf366fb18d2e4361486c015da5b41a3fb00edf05611042ccc452120d176eb0",
   "hex",
 );
-const INNER_SCHEMA_HASH_BY_WIRE_ID = Object.freeze({
-  "iroha.mint": Buffer.from("a77313c153163964a77313c153163964", "hex"),
-  "iroha.burn": Buffer.from("b8a981b5d11aaa54b8a981b5d11aaa54", "hex"),
-  "iroha.register": Buffer.from("5321ba5d245cb6f65321ba5d245cb6f6", "hex"),
-  "iroha.transfer": Buffer.from("ffb7ba8dc1b0c984ffb7ba8dc1b0c984", "hex"),
-  "iroha.custom": Buffer.from("89e9c7d440cf16b689e9c7d440cf16b6", "hex"),
-  "iroha.execute_trigger": Buffer.from(
-    "f92cdee1227ffa12f92cdee1227ffa12",
-    "hex",
-  ),
-  "iroha.rwa": Buffer.from("8732d4f3ae064a128732d4f3ae064a12", "hex"),
-  "iroha_data_model::isi::kaigi::CreateKaigi": Buffer.from(
-    "24ee2ad1d6a56d3524ee2ad1d6a56d35",
-    "hex",
-  ),
-  "iroha_data_model::isi::kaigi::JoinKaigi": Buffer.from(
-    "5077ea3be6f706825077ea3be6f70682",
-    "hex",
-  ),
-  "iroha_data_model::isi::kaigi::LeaveKaigi": Buffer.from(
-    "d74b8812a0a2681cd74b8812a0a2681c",
-    "hex",
-  ),
-  "iroha_data_model::isi::kaigi::EndKaigi": Buffer.from(
-    "85befda0409d3c0485befda0409d3c04",
-    "hex",
-  ),
-  "iroha_data_model::isi::kaigi::RecordKaigiUsage": Buffer.from(
-    "e20fb919a4056c21e20fb919a4056c21",
-    "hex",
-  ),
-  "iroha_data_model::isi::kaigi::SetKaigiRelayManifest": Buffer.from(
-    "726dd6413d1d2b01726dd6413d1d2b01",
-    "hex",
-  ),
-  "iroha_data_model::isi::kaigi::RegisterKaigiRelay": Buffer.from(
-    "b40e80079720b8a2b40e80079720b8a2",
-    "hex",
-  ),
-  "iroha_data_model::isi::governance::ProposeDeployContract": Buffer.from(
-    "d92fab6392e8299fd92fab6392e8299f",
-    "hex",
-  ),
-  "iroha_data_model::isi::governance::CastZkBallot": Buffer.from(
-    "58d9049c2c73912958d9049c2c739129",
-    "hex",
-  ),
-  "iroha_data_model::isi::governance::CastPlainBallot": Buffer.from(
-    "9969f69b4a99a0749969f69b4a99a074",
-    "hex",
-  ),
-  "iroha_data_model::isi::governance::EnactReferendum": Buffer.from(
-    "564da81425d228de564da81425d228de",
-    "hex",
-  ),
-  "iroha_data_model::isi::governance::FinalizeReferendum": Buffer.from(
-    "316f68c14913465e316f68c14913465e",
-    "hex",
-  ),
-  "iroha_data_model::isi::governance::PersistCouncilForEpoch": Buffer.from(
-    "25f004fc72a647fa25f004fc72a647fa",
-    "hex",
-  ),
-  "iroha_data_model::isi::social::ClaimTwitterFollowReward": Buffer.from(
-    "9c61d408efe778839c61d408efe77883",
-    "hex",
-  ),
-  "iroha_data_model::isi::social::SendToTwitter": Buffer.from(
-    "a1aef2203c4f83cda1aef2203c4f83cd",
-    "hex",
-  ),
-  "iroha_data_model::isi::social::CancelTwitterEscrow": Buffer.from(
-    "31c358e3880dbffe31c358e3880dbffe",
-    "hex",
-  ),
-  "iroha_data_model::isi::smart_contract_code::RegisterSmartContractCode": Buffer.from(
-    "63eec8b1a5dfcb1263eec8b1a5dfcb12",
-    "hex",
-  ),
-  "iroha_data_model::isi::smart_contract_code::RegisterSmartContractBytes": Buffer.from(
-    "458b53cef6502236458b53cef6502236",
-    "hex",
-  ),
-  "iroha_data_model::isi::smart_contract_code::DeactivateContractInstance": Buffer.from(
-    "351293113eec3144351293113eec3144",
-    "hex",
-  ),
-  "iroha_data_model::isi::smart_contract_code::ActivateContractInstance": Buffer.from(
-    "829e0d2a934213bf829e0d2a934213bf",
-    "hex",
-  ),
-  "iroha_data_model::isi::smart_contract_code::RemoveSmartContractBytes": Buffer.from(
-    "645fa1f41c603c82645fa1f41c603c82",
-    "hex",
-  ),
-  "iroha_data_model::isi::zk::RegisterZkAsset": Buffer.from(
-    "5d14a5ea7a6d1c255d14a5ea7a6d1c25",
-    "hex",
-  ),
-  "zk::ScheduleConfidentialPolicyTransition": Buffer.from(
-    "836fd710eab04142836fd710eab04142",
-    "hex",
-  ),
-  "zk::CancelConfidentialPolicyTransition": Buffer.from(
-    "c8b4798fe99aba33c8b4798fe99aba33",
-    "hex",
-  ),
-  "iroha_data_model::isi::zk::Shield": Buffer.from(
-    "644a69b3e27c574b644a69b3e27c574b",
-    "hex",
-  ),
-  "iroha_data_model::isi::zk::ZkTransfer": Buffer.from(
-    "a54e2391aea3a8b6a54e2391aea3a8b6",
-    "hex",
-  ),
-  "iroha_data_model::isi::zk::Unshield": Buffer.from(
-    "eb6a8611ac89d632eb6a8611ac89d632",
-    "hex",
-  ),
-  "iroha_data_model::isi::zk::CreateElection": Buffer.from(
-    "6612c94b6f84c9cb6612c94b6f84c9cb",
-    "hex",
-  ),
-  "iroha_data_model::isi::zk::SubmitBallot": Buffer.from(
-    "4319232398af7d414319232398af7d41",
-    "hex",
-  ),
-  "iroha_data_model::isi::zk::FinalizeElection": Buffer.from(
-    "9cd931a79ced1cb69cd931a79ced1cb6",
-    "hex",
-  ),
-});
-const INNER_HEADER_PADDING_BY_WIRE_ID = Object.freeze({
-  "iroha_data_model::isi::governance::CastPlainBallot": 8,
-  "iroha_data_model::isi::zk::Shield": 8,
-  "iroha_data_model::isi::zk::Unshield": 8,
-});
+const PRIVACY_EXACT12_PROOF_ENGINE_TAGS_V1 = /* @__PURE__ */ Object.freeze([
+  0, 2, 3, 1, 4, 0, 5, 8, 6, 7, 0, 0,
+]);
+const TRANSACTION_PAYLOAD_BATCH_SCHEMA_HASH = /* @__PURE__ */ schemaHashForTypeName(
+  "alloc::vec::Vec<alloc::vec::Vec<u8>>",
+);
+export const SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_SCHEMA_NAME_V1 =
+  "iroha.torii.v1.sorafs.billing.acknowledgement_proof";
+const SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_SCHEMA_HASH_V1 =
+  /* @__PURE__ */ schemaHashForTypeName(
+    SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_SCHEMA_NAME_V1,
+  );
+export const SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_MAX_BYTES_V1 =
+  64 * 1024;
+const CONTRACT_MANIFEST_SIGNATURE_PAYLOAD_SCHEMA_HASH = Buffer.from(
+  "b4bb42540d44c468ed44d5f94c59b007",
+  HEX_ENCODING,
+);
+const BLOCK_PROOFS_TYPE_NAME =
+  (TEXT_IROHA_DATA_MODEL + "block::proofs::BlockProofs");
+const REGISTER_SMART_CONTRACT_CODE_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + TEXT_SMART_CONTRACT_CODE + "RegisterSmartContractCode");
+const REGISTER_SMART_CONTRACT_BYTES_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + TEXT_SMART_CONTRACT_CODE + "RegisterSmartContractBytes");
+const DEACTIVATE_CONTRACT_INSTANCE_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + TEXT_SMART_CONTRACT_CODE + "DeactivateContractInstance");
+const ACTIVATE_CONTRACT_INSTANCE_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + TEXT_SMART_CONTRACT_CODE + "ActivateContractInstance");
+const SET_CONTRACT_PARLIAMENT_DELEGATION_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + TEXT_SMART_CONTRACT_CODE + "SetContractParliamentDelegation");
+const OFFER_CONTRACT_OWNERSHIP_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + TEXT_SMART_CONTRACT_CODE + "OfferContractOwnership");
+const ACCEPT_CONTRACT_OWNERSHIP_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + TEXT_SMART_CONTRACT_CODE + "AcceptContractOwnership");
+const CANCEL_CONTRACT_OWNERSHIP_OFFER_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + TEXT_SMART_CONTRACT_CODE + "CancelContractOwnershipOffer");
+const COMMIT_CONTRACT_DEPLOYMENT_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + TEXT_SMART_CONTRACT_CODE + "CommitContractDeployment");
+const UPLOAD_SMART_CONTRACT_CODE_CHUNK_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + TEXT_SMART_CONTRACT_CODE + "UploadSmartContractCodeChunk");
+const FINALIZE_SMART_CONTRACT_CODE_UPLOAD_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + TEXT_SMART_CONTRACT_CODE + "FinalizeSmartContractCodeUpload");
+const CANCEL_SMART_CONTRACT_CODE_UPLOAD_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + TEXT_SMART_CONTRACT_CODE + "CancelSmartContractCodeUpload");
+const REMOVE_SMART_CONTRACT_BYTES_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + TEXT_SMART_CONTRACT_CODE + "RemoveSmartContractBytes");
+const CREATE_KAIGI_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "kaigi::CreateKaigi");
+const JOIN_KAIGI_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "kaigi::JoinKaigi");
+const LEAVE_KAIGI_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "kaigi::LeaveKaigi");
+const END_KAIGI_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "kaigi::EndKaigi");
+const RECORD_KAIGI_USAGE_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "kaigi::RecordKaigiUsage");
+const SET_KAIGI_RELAY_MANIFEST_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "kaigi::" + TEXT_SET_KAIGI_RELAY_MANIFEST);
+const REGISTER_KAIGI_RELAY_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "kaigi::RegisterKaigiRelay");
+const UNREGISTER_KAIGI_RELAY_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "kaigi::UnregisterKaigiRelay");
+const REPORT_KAIGI_RELAY_HEALTH_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "kaigi::" + TEXT_REPORT_KAIGI_RELAY_HEALTH);
+const PROPOSE_DEPLOY_CONTRACT_WIRE_ID =
+  (TEXT_IROHA_INSTRUCTION_V1 + "governance::ProposeDeployContract");
+const CAST_ZK_BALLOT_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "governance::CastZkBallot");
+const CAST_PLAIN_BALLOT_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "governance::CastPlainBallot");
+const UPDATE_PLAIN_CONVICTION_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "governance::UpdatePlainConviction");
+const CLAIM_TWITTER_FOLLOW_REWARD_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "social::" + TEXT_CLAIM_TWITTER_FOLLOW_REWARD);
+const SEND_TO_TWITTER_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "social::SendToTwitter");
+const CANCEL_TWITTER_ESCROW_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "social::CancelTwitterEscrow");
+const REGISTER_ZK_ASSET_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "zk::" + TEXT_REGISTER_ZK_ASSET);
+const CREATE_ELECTION_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "zk::CreateElection");
+const SUBMIT_BALLOT_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "zk::SubmitBallot");
+const FINALIZE_ELECTION_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "zk::" + TEXT_FINALIZE_ELECTION);
+const REGISTER_VERIFYING_KEY_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "verifying_keys::" + TEXT_REGISTER_VERIFYING_KEY);
+const UPDATE_VERIFYING_KEY_WIRE_ID = (TEXT_IROHA_INSTRUCTION_V1 + "verifying_keys::" + TEXT_UPDATE_VERIFYING_KEY);
+const REGISTER_DATASPACE_ASSET_DEFINITION_WIRE_ID = "iroha.asset_definition.dataspace.register.v1";
+const REGISTER_DATASPACE_ASSET_DEFINITION_JSON_PREFIX = '{"RegisterDataspaceAssetDefinition":';
 
-const CRC64_TABLE = (() => {
-  const table = new Array(256);
-  for (let index = 0; index < 256; index += 1) {
-    let crc = BigInt(index);
-    for (let bit = 0; bit < 8; bit += 1) {
-      if ((crc & 1n) !== 0n) {
-        crc = (crc >> 1n) ^ CRC64_REFLECTED_POLY;
-      } else {
-        crc >>= 1n;
-      }
-    }
-    table[index] = crc;
-  }
-  return table;
-})();
+const RETAIL_INSTRUCTION_NAMES_V1 = Object.freeze([
+  "ActivateRetailDailyLimitV1",
+  "BindRetailIdentityV1",
+  "RetailMonetaryMovementV1",
+]);
+const RETAIL_INSTRUCTION_WIRE_IDS_V1 = Object.freeze([
+  "iroha.asset.retail_day.activate.v1",
+  "iroha.asset.retail_day.identity.bind.v1",
+  "iroha.asset.retail_day.monetary_movement.v1",
+]);
+const RETAIL_INSTRUCTION_JSON_PREFIXES_V1 = RETAIL_INSTRUCTION_NAMES_V1.map(
+  (name) => `{"${name}":`,
+);
+const RETAIL_INSTRUCTION_NAME_SET_V1 = new Set(RETAIL_INSTRUCTION_NAMES_V1);
+
+function isRetailInstructionObject(value) {
+  return isPlainObject(value) && Object.keys(value).some(
+    (name) => RETAIL_INSTRUCTION_NAME_SET_V1.has(name),
+  );
+}
+
+const INNER_TYPE_NAME_BY_WIRE_ID = Object.freeze({
+  ...Object.fromEntries(NFT_MARKET_INSTRUCTION_NAMES_V1.map((name, index) => [NFT_MARKET_INSTRUCTION_WIRE_IDS_V1[index], `${TEXT_IROHA_DATA_MODEL_ISI}nft_market::${name}`])),
+  ...Object.fromEntries(GAME_INSTRUCTION_NAMES_V1.map((name, index) => [GAME_INSTRUCTION_WIRE_IDS_V1[index], `${TEXT_IROHA_DATA_MODEL_ISI}game::${name}`])),
+  "iroha.mint": `${TEXT_IROHA_DATA_MODEL_ISI}mint_burn::MintBox`,
+  "iroha.burn": `${TEXT_IROHA_DATA_MODEL_ISI}mint_burn::BurnBox`,
+  "iroha.register": `${TEXT_IROHA_DATA_MODEL_ISI}register::RegisterBox`,
+  [REGISTER_DATASPACE_ASSET_DEFINITION_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}register_dataspace_asset_definition::RegisterDataspaceAssetDefinition`,
+  "iroha.transfer": `${TEXT_IROHA_DATA_MODEL_ISI}transfer::TransferBox`,
+  "iroha.custom": `${TEXT_IROHA_DATA_MODEL_ISI}transparent::CustomInstruction`,
+  "iroha.execute_trigger": `${TEXT_IROHA_DATA_MODEL_ISI}transparent::ExecuteTrigger`,
+  "iroha.rwa": `${TEXT_IROHA_DATA_MODEL_ISI}rwa::RwaInstructionBox`,
+  [CANCEL_ASSET_LOCK_WIRE_ID]: CANCEL_ASSET_LOCK_INNER_TYPE_NAME,
+  [SET_ASSET_TRANSFER_AVAILABILITY_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}asset_transfer_control::SetAssetTransferAvailability`,
+  [SET_ASSET_TRANSFER_BLACKLIST_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}asset_transfer_control::${TEXT_SET_ASSET_TRANSFER_BLACKLIST_2}`,
+  [SET_ASSET_TRANSFER_CONTROL_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}asset_transfer_control::SetAssetTransferControl`,
+  [ISSUE_REPLICATION_ORDER_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}sorafs::IssueReplicationOrder`,
+  [COMPLETE_REPLICATION_ORDER_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}sorafs::${TEXT_COMPLETE_REPLICATION_ORDER_2}`,
+  [EXPIRE_REPLICATION_ORDER_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}sorafs::${TEXT_EXPIRE_REPLICATION_ORDER_2}`,
+  [CREATE_KAIGI_WIRE_ID]: `${TEXT_IROHA_DATA_MODEL_ISI}kaigi::CreateKaigi`,
+  [JOIN_KAIGI_WIRE_ID]: `${TEXT_IROHA_DATA_MODEL_ISI}kaigi::JoinKaigi`,
+  [LEAVE_KAIGI_WIRE_ID]: `${TEXT_IROHA_DATA_MODEL_ISI}kaigi::LeaveKaigi`,
+  [END_KAIGI_WIRE_ID]: `${TEXT_IROHA_DATA_MODEL_ISI}kaigi::EndKaigi`,
+  [RECORD_KAIGI_USAGE_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}kaigi::RecordKaigiUsage`,
+  [SET_KAIGI_RELAY_MANIFEST_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}kaigi::${TEXT_SET_KAIGI_RELAY_MANIFEST}`,
+  [REGISTER_KAIGI_RELAY_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}kaigi::RegisterKaigiRelay`,
+  [UNREGISTER_KAIGI_RELAY_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}kaigi::UnregisterKaigiRelay`,
+  [REPORT_KAIGI_RELAY_HEALTH_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}kaigi::${TEXT_REPORT_KAIGI_RELAY_HEALTH}`,
+  [PROPOSE_DEPLOY_CONTRACT_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}governance::ProposeDeployContract`,
+  [CAST_ZK_BALLOT_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}governance::CastZkBallot`,
+  [CAST_PLAIN_BALLOT_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}governance::CastPlainBallot`,
+  [UPDATE_PLAIN_CONVICTION_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}governance::UpdatePlainConviction`,
+  [CLAIM_TWITTER_FOLLOW_REWARD_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}social::${TEXT_CLAIM_TWITTER_FOLLOW_REWARD}`,
+  [SEND_TO_TWITTER_WIRE_ID]: `${TEXT_IROHA_DATA_MODEL_ISI}social::SendToTwitter`,
+  [CANCEL_TWITTER_ESCROW_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}social::CancelTwitterEscrow`,
+  [REGISTER_SMART_CONTRACT_CODE_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}${TEXT_SMART_CONTRACT_CODE}RegisterSmartContractCode`,
+  [REGISTER_SMART_CONTRACT_BYTES_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}${TEXT_SMART_CONTRACT_CODE}RegisterSmartContractBytes`,
+  [DEACTIVATE_CONTRACT_INSTANCE_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}${TEXT_SMART_CONTRACT_CODE}DeactivateContractInstance`,
+  [ACTIVATE_CONTRACT_INSTANCE_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}${TEXT_SMART_CONTRACT_CODE}ActivateContractInstance`,
+  [SET_CONTRACT_PARLIAMENT_DELEGATION_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}${TEXT_SMART_CONTRACT_CODE}SetContractParliamentDelegation`,
+  [OFFER_CONTRACT_OWNERSHIP_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}${TEXT_SMART_CONTRACT_CODE}OfferContractOwnership`,
+  [ACCEPT_CONTRACT_OWNERSHIP_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}${TEXT_SMART_CONTRACT_CODE}AcceptContractOwnership`,
+  [CANCEL_CONTRACT_OWNERSHIP_OFFER_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}${TEXT_SMART_CONTRACT_CODE}CancelContractOwnershipOffer`,
+  [COMMIT_CONTRACT_DEPLOYMENT_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}${TEXT_SMART_CONTRACT_CODE}CommitContractDeployment`,
+  [UPLOAD_SMART_CONTRACT_CODE_CHUNK_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}${TEXT_SMART_CONTRACT_CODE}UploadSmartContractCodeChunk`,
+  [FINALIZE_SMART_CONTRACT_CODE_UPLOAD_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}${TEXT_SMART_CONTRACT_CODE}FinalizeSmartContractCodeUpload`,
+  [CANCEL_SMART_CONTRACT_CODE_UPLOAD_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}${TEXT_SMART_CONTRACT_CODE}CancelSmartContractCodeUpload`,
+  [REMOVE_SMART_CONTRACT_BYTES_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}${TEXT_SMART_CONTRACT_CODE}RemoveSmartContractBytes`,
+  [REGISTER_ZK_ASSET_WIRE_ID]: `${TEXT_IROHA_DATA_MODEL_ISI}zk::${TEXT_REGISTER_ZK_ASSET}`,
+  [SCHEDULE_CONFIDENTIAL_POLICY_TRANSITION_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}zk::${TEXT_SCHEDULE_CONFIDENTIAL_POLICY_TRANSITION}`,
+  [CANCEL_CONFIDENTIAL_POLICY_TRANSITION_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}zk::${TEXT_CANCEL_CONFIDENTIAL_POLICY_TRANSITION}`,
+  [CREATE_ELECTION_WIRE_ID]: `${TEXT_IROHA_DATA_MODEL_ISI}zk::CreateElection`,
+  [SUBMIT_BALLOT_WIRE_ID]: `${TEXT_IROHA_DATA_MODEL_ISI}zk::SubmitBallot`,
+  [FINALIZE_ELECTION_WIRE_ID]: `${TEXT_IROHA_DATA_MODEL_ISI}zk::${TEXT_FINALIZE_ELECTION}`,
+  [REGISTER_VERIFYING_KEY_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}verifying_keys::${TEXT_REGISTER_VERIFYING_KEY}`,
+  [UPDATE_VERIFYING_KEY_WIRE_ID]:
+    `${TEXT_IROHA_DATA_MODEL_ISI}verifying_keys::${TEXT_UPDATE_VERIFYING_KEY}`,
+  ...Object.fromEntries(RETAIL_INSTRUCTION_NAMES_V1.map((name, index) => [
+    RETAIL_INSTRUCTION_WIRE_IDS_V1[index],
+    `${TEXT_IROHA_DATA_MODEL_ISI}retail_daily_limit::${name}`,
+  ])),
+});
+const INSTRUCTION_WIRE_SCHEMA_BINDINGS = /* @__PURE__ */ (() => Object.freeze(
+  Object.entries(INNER_TYPE_NAME_BY_WIRE_ID).map(
+    ([outerWireId, innerTypeName]) =>
+      Object.freeze({ outerWireId, innerTypeName }),
+  ),
+))();
 
 const BASE58_LOOKUP = new Map(
   Array.from(BASE58_ALPHABET, (char, index) => [char, BigInt(index)]),
 );
-const INSTRUCTION_CACHE_SYMBOL = Symbol.for("iroha.js.noritoInstructionCache");
-const instructionCache =
-  globalThis[INSTRUCTION_CACHE_SYMBOL] ??
-  (globalThis[INSTRUCTION_CACHE_SYMBOL] = new Map());
 
-class BufferReader {
-  constructor(buffer, context) {
-    this.buffer = buffer;
-    this.context = context;
-    this.offset = 0;
-  }
-
-  readU8(name) {
-    this.#ensureAvailable(1, name);
-    const value = this.buffer[this.offset];
-    this.offset += 1;
-    return value;
-  }
-
-  readU16LE(name) {
-    this.#ensureAvailable(2, name);
-    const value = this.buffer.readUInt16LE(this.offset);
-    this.offset += 2;
-    return value;
-  }
-
-  readU32LE(name) {
-    this.#ensureAvailable(4, name);
-    const value = this.buffer.readUInt32LE(this.offset);
-    this.offset += 4;
-    return value;
-  }
-
-  readU64LE(name) {
-    this.#ensureAvailable(8, name);
-    const value = this.buffer.readBigUInt64LE(this.offset);
-    this.offset += 8;
-    return value;
-  }
-
-  readLength(name) {
-    return bigintToSafeNumber(this.readU64LE(name), `${this.context}.${name}`);
-  }
-
-  readBytes(length, name) {
-    const safeLength = Number(length);
-    this.#ensureAvailable(safeLength, name);
-    const value = this.buffer.subarray(this.offset, this.offset + safeLength);
-    this.offset += safeLength;
-    return value;
-  }
-
-  assertEof() {
-    if (this.offset !== this.buffer.length) {
-      throw new Error(
-        `${this.context} has ${this.buffer.length - this.offset} trailing bytes`,
-      );
-    }
-  }
-
-  #ensureAvailable(length, name) {
-    if (this.offset + length > this.buffer.length) {
-      throw new Error(
-        `${this.context}.${name} overran payload (${length} bytes requested, ${this.buffer.length - this.offset} remaining)`,
-      );
-    }
-  }
-}
-
-function cloneJson(value) {
-  if (typeof structuredClone === "function") {
-    return structuredClone(value);
-  }
-  return JSON.parse(JSON.stringify(value));
-}
-
-function normalizeInstructionJsonValue(value) {
-  if (value instanceof MultisigSpec) {
-    return normalizeInstructionJsonValue(value.toPayload());
-  }
-  if (
-    isPlainObject(value) &&
-    value.quorum !== undefined &&
-    value.signatories !== undefined &&
-    (value.transaction_ttl_ms !== undefined || value.transactionTtlMs !== undefined)
-  ) {
-    return {
-      quorum: normalizeInstructionJsonValue(value.quorum),
-      signatories: normalizeInstructionJsonValue(value.signatories),
-      transaction_ttl_ms: normalizeInstructionJsonValue(
-        value.transaction_ttl_ms ?? value.transactionTtlMs,
-      ),
-    };
-  }
-  if (value instanceof Map) {
-    return Object.fromEntries(
-      Array.from(value.entries())
-        .sort(([left], [right]) => String(left).localeCompare(String(right)))
-        .map(([key, entryValue]) => [String(key), normalizeInstructionJsonValue(entryValue)]),
-    );
-  }
-  if (Array.isArray(value)) {
-    return value.map((entry) => normalizeInstructionJsonValue(entry));
-  }
-  if (isPlainObject(value)) {
-    const normalized = {};
-    for (const [key, entryValue] of Object.entries(value)) {
-      normalized[key] = normalizeInstructionJsonValue(entryValue);
-    }
-    return normalized;
-  }
-  return value;
-}
-
-function resolveNative(method) {
-  const native = getNativeBinding();
-  if (typeof native[method] !== "function") {
-    throw new Error(`Native binding does not expose ${method}`);
+function resolveNative(method, nativeRuntime) {
+  const native = resolveNativeRuntimeBinding(nativeRuntime);
+  if (typeof native[method] !== JS_TYPE_FUNCTION) {
+    rejectError(`Native binding does not expose ${method}`);
   }
   return native;
 }
 
-function isNativeBindingUnavailable(error) {
-  const message =
-    error && typeof error.message === "string" ? error.message : String(error ?? "");
-  return (
-    message.includes("Native binding required") ||
-    message.includes("Native binding does not expose") ||
-    message.includes("process is not defined") ||
-    message.includes("require is not available") ||
-    message.includes("createRequire is not a function")
+const { isStrictGovernanceInstructionCandidate, validateGovernanceInstructionBoundary } = /* @__PURE__ */ createNoritoGovernanceInstructionBoundary({
+    assertExactNonEmptyString,
+    assertOnlyObjectKeys,
+    decodeExactStandardBase64,
+    decodeManifestProvenanceValue: (...args) =>
+      decodeManifestProvenanceValue(...args),
+    encodeManifestProvenanceValue: (...args) =>
+      encodeManifestProvenanceValue(...args),
+    isPlainObject,
+  });
+
+function parsePublicPlainBallotInstructionJson(json, context) {
+  const parsed = JSON.parse(json);
+  if (!isPublicPlainBallotInstruction(parsed)) return parsed;
+  const exact = parseStrictGovernanceInstructionJson(json, context);
+  validateGovernanceInstructionBoundary(exact);
+  return exact;
+}
+
+const RETIRED_GENERIC_ZK_VARIANTS = Object.freeze([
+  ["Shi", "eld"].join(""),
+  ["Zk", "Transfer"].join(""),
+  ["Un", "shield"].join(""),
+]);
+
+function rejectRetiredGenericZkInstruction(instruction) {
+  if (!isPlainObject(instruction) || !isPlainObject(instruction.zk)) {
+    return;
+  }
+  for (const variant of RETIRED_GENERIC_ZK_VARIANTS) {
+    if (Object.prototype.hasOwnProperty.call(instruction.zk, variant)) {
+      rejectType(`zk.${variant} is retired in ABI V1`);
+    }
+  }
+}
+
+function encodeNormalizedInstruction(normalized, networkPrefix, nativeRuntime, layout = "current") {
+  rejectRetiredGenericZkInstruction(normalized);
+  validateGovernanceInstructionBoundary(normalized);
+  const exactJson = exactFinalizeElectionTallyJson(normalized)
+    ?? exactPublicPlainBallotJson(normalized)
+    ?? exactRegisterDataspaceAssetDefinitionJson(normalized);
+  if (exactJson !== null) {
+    const native = resolveNative("noritoEncodeInstruction", nativeRuntime);
+    return toBuffer(native.noritoEncodeInstruction(exactJson, networkPrefix, layout));
+  }
+  const retail = isRetailInstructionObject(normalized);
+  if (!retail) validateInstructionObjectNumbers(normalized);
+  const native = resolveNative("noritoEncodeInstruction", nativeRuntime);
+  const json = retail
+    ? stringifyStrictLosslessIntegerJson(normalized, "retail instruction")
+    : JSON.stringify(normalized);
+  return toBuffer(native.noritoEncodeInstruction(json, networkPrefix, layout));
+}
+
+/** Serialize one canonical direct public ballot without rounding its u64 duration. */
+export function exactPublicPlainBallotJson(instruction) {
+  if (!isPublicPlainBallotInstruction(instruction)) return null;
+  const canonical = parseStrictGovernanceInstructionJson(
+    stringifyStrictLosslessIntegerJson(instruction, "standalone public ballot"),
+    "standalone public ballot",
   );
+  validateGovernanceInstructionBoundary(canonical);
+  const payload = canonical.CastPlainBallot ?? canonical.UpdatePlainConviction;
+  if (typeof payload.duration_blocks === "string") {
+    payload.duration_blocks = BigInt(payload.duration_blocks);
+  }
+  return stringifyStrictLosslessIntegerJson(canonical, "standalone public ballot");
 }
 
-function encodeNormalizedInstruction(normalized) {
-  let encoded;
-  try {
-    const native = resolveNative("noritoEncodeInstruction");
-    encoded = native.noritoEncodeInstruction(JSON.stringify(normalized));
-  } catch (error) {
-    if (!isNativeBindingUnavailable(error)) {
-      throw error;
+export function exactFinalizeElectionTallyJson(normalized) {
+  const tally = normalized?.zk?.FinalizeElection?.tally;
+  if (!Array.isArray(tally) || !tally.some((weight) => typeof weight === "bigint")) {
+    return null;
+  }
+  if (tally.length < 2 || tally.length > 64) {
+    rejectRange("FinalizeElection tally must contain 2–64 weights");
+  }
+  const maxU128 = (1n << 128n) - 1n;
+  const exact = tally.map((weight, index) => {
+    if (typeof weight === "number") {
+      if (!Number.isSafeInteger(weight) || weight < 0) {
+        rejectRange(`FinalizeElection tally[${index}] must be a lossless unsigned integer`);
+      }
+      return BigInt(weight);
     }
-    try {
-      encoded = encodePureJsInstruction(normalized);
-    } catch {
-      throw error;
+    if (typeof weight !== "bigint" || weight < 0n || weight > maxU128) {
+      rejectRange(`FinalizeElection tally[${index}] must fit in unsigned 128 bits`);
     }
+    return weight;
+  });
+  const markers = exact.map((_, index) => `__iroha-v1-u128-tally-${index}__`);
+  const payload = { ...normalized.zk.FinalizeElection, tally: markers };
+  const zk = { ...normalized.zk, FinalizeElection: payload };
+  const withMarkers = { ...normalized, zk };
+  validateInstructionObjectNumbers(withMarkers);
+  const seen = new Uint8Array(markers.length);
+  const json = JSON.stringify(withMarkers).replace(
+    /"__iroha-v1-u128-tally-(\d+)__"/gu,
+    (_token, indexText) => {
+      const index = Number(indexText);
+      if (!Number.isSafeInteger(index) || index >= exact.length || seen[index] !== 0) {
+        rejectType("FinalizeElection tally exact-number marker collision");
+      }
+      seen[index] = 1;
+      return exact[index].toString(10);
+    },
+  );
+  if (seen.some((count) => count !== 1)) {
+    rejectType("FinalizeElection tally exact-number marker collision");
   }
-  cacheInstructionRoundTrip(encoded, normalized);
-  return encoded;
-}
-
-function cacheInstructionRoundTrip(bytes, instruction) {
-  try {
-    instructionCache.set(
-      Buffer.from(bytes).toString("hex"),
-      canonicalizeInstructionForCache(instruction),
-    );
-  } catch {
-    // Cache misses must not affect Norito encoding/decoding.
-  }
-}
-
-function getCachedInstruction(bytes) {
-  const cached = instructionCache.get(Buffer.from(bytes).toString("hex"));
-  return cached === undefined ? null : cloneJson(cached);
-}
-
-function canonicalizeInstructionForCache(instruction) {
-  const normalized = normalizeInstructionJsonValue(cloneJson(instruction));
-  let canonicalInstruction = normalized;
-  if (isPlainObject(instruction.Multisig)) {
-    canonicalInstruction = { Custom: { payload: normalized.Multisig } };
-  } else if (isPlainObject(instruction.MultisigRegister)) {
-    canonicalInstruction = {
-      Custom: { payload: { Register: normalized.MultisigRegister } },
-    };
-  } else if (isPlainObject(instruction.MultisigPropose)) {
-    canonicalInstruction = {
-      Custom: { payload: { Propose: normalized.MultisigPropose } },
-    };
-  } else if (isPlainObject(instruction.MultisigApprove)) {
-    canonicalInstruction = {
-      Custom: { payload: { Approve: normalized.MultisigApprove } },
-    };
-  } else if (isPlainObject(instruction.MultisigCancel)) {
-    canonicalInstruction = {
-      Custom: { payload: { Cancel: normalized.MultisigCancel } },
-    };
-  }
-  try {
-    return decodePureJsInstruction(encodePureJsInstruction(canonicalInstruction));
-  } catch {
-    return cloneJson(canonicalInstruction);
-  }
+  return json;
 }
 
 /**
- * Encode an instruction JSON payload to canonical Norito bytes.
+ * Encode instruction JSON, an exact standard-base64 frame, or a lowercase
+ * 0x-prefixed hex frame to canonical Norito bytes.
  * @param {object | string | ArrayBufferView | ArrayBuffer | Buffer} instruction
+ * @param {number} networkPrefix Caller-selected I105 deployment prefix (u16).
  * @returns {Buffer}
  */
-export function noritoEncodeInstruction(instruction) {
+function encodeInstruction(instruction, networkPrefix, nativeRuntime, options = {}) {
+  const { layout } = normalizeNativeCodecOptions(options);
+  requireNetworkPrefix(networkPrefix);
   if (isBinaryLike(instruction)) {
-    return toBuffer(instruction);
+    return canonicalInstructionFrame(instruction, networkPrefix, nativeRuntime, layout);
   }
-  if (typeof instruction === "string") {
+  if (typeof instruction === JS_TYPE_STRING) {
     const trimmed = instruction.trim();
+    let parsed;
     try {
-      const parsed = JSON.parse(trimmed);
-      const normalized = normalizeInstructionJsonValue(parsed);
-      return encodeNormalizedInstruction(normalized);
+      parsed = JSON.parse(trimmed);
     } catch (error) {
-      if (error instanceof SyntaxError) {
-        const decoded = tryDecodeBase64(trimmed) ?? tryDecodeHex(trimmed);
-        if (decoded) {
-          return decoded;
-        }
-        const native = resolveNative("noritoEncodeInstruction");
-        const encoded = native.noritoEncodeInstruction(instruction);
-        try {
-          cacheInstructionRoundTrip(encoded, JSON.parse(instruction));
-        } catch {
-          // Raw JSON string was not parseable; leave cache empty.
-        }
-        return encoded;
+      if (!(error instanceof SyntaxError)) {
+        throw error;
       }
-      throw error;
+      // Encoded frames have explicit representations. A 0x-prefixed hex frame
+      // can also be lexically valid base64, so decoder probing is ambiguous.
+      let frame;
+      if (instruction.startsWith("0x")) {
+        if (!/^0x(?:[0-9a-f]{2})+$/u.test(instruction)) {
+          rejectType("instruction frame must be exact lowercase 0x-prefixed hex");
+        }
+        frame = Buffer.from(instruction.slice(2), HEX_ENCODING);
+      } else {
+        frame = decodeExactStandardBase64(instruction, "instruction frame");
+      }
+      return canonicalInstructionFrame(frame, networkPrefix, nativeRuntime, layout);
     }
+    const exactParsed = isStrictGovernanceInstructionCandidate(parsed)
+      ? parseStrictGovernanceInstructionJson(trimmed, "governance instruction")
+      : parsed;
+    // This view supports local checks only. The owner must see the original
+    // JSON tokens, including large integers and duplicate keys, unchanged.
+    rejectRetiredGenericZkInstruction(exactParsed);
+    validateGovernanceInstructionBoundary(exactParsed);
+    const native = resolveNative("noritoEncodeInstruction", nativeRuntime);
+    return toBuffer(native.noritoEncodeInstruction(instruction, networkPrefix, layout));
   }
   const normalized = normalizeInstructionJsonValue(cloneJson(instruction));
-  return encodeNormalizedInstruction(normalized);
+  return encodeNormalizedInstruction(normalized, networkPrefix, nativeRuntime, layout);
+}
+
+function canonicalInstructionFrame(bytes, networkPrefix, nativeRuntime, layout) {
+  const frame = toBuffer(bytes);
+  const native = resolveNative("noritoDecodeInstruction", nativeRuntime);
+  const json = native.noritoDecodeInstruction(frame, networkPrefix, layout);
+  const encoder = resolveNative("noritoEncodeInstruction", nativeRuntime);
+  const canonical = toBuffer(encoder.noritoEncodeInstruction(json, networkPrefix, layout));
+  if (!frame.equals(canonical)) {
+    rejectError("instruction frame is not canonical Norito");
+  }
+  return canonical;
+}
+
+export function noritoEncodeInstruction(instruction, networkPrefix, options = {}) {
+  return encodeInstruction(instruction, networkPrefix, defaultNativeRuntime, options);
+}
+
+/**
+ * Encode a `/v1/pipeline/transactions/batch` request body.
+ *
+ * Torii expects a Norito `Vec<Vec<u8>>` where each inner byte vector is one
+ * versioned signed transaction payload.
+ *
+ * @param {ReadonlyArray<ArrayBufferView | ArrayBuffer | Buffer>} payloads
+ * @returns {Buffer}
+ */
+export function noritoEncodeTransactionPayloadBatch(payloads) {
+  if (!Array.isArray(payloads)) {
+    rejectType(("transaction payload batch" + TEXT_MUST_BE + "an array"));
+  }
+  if (payloads.length === 0) {
+    rejectType(("transaction payload batch" + TEXT_MUST_CONTAIN + "at least one payload"));
+  }
+  const payload = withNoritoCompactLengths(() =>
+    encodeNoritoVec(payloads, (item, index) =>
+      encodeByteVecValue(item, `transaction payload batch[${index}]`),
+    ),
+  );
+  return frameNoritoPayload(
+    payload,
+    TRANSACTION_PAYLOAD_BATCH_SCHEMA_HASH,
+    COMPACT_LEN_FLAG,
+  );
+}
+
+/**
+ * Encode the exact shared V1 SoraFS billing acknowledgement proof.
+ *
+ * The input surface is deliberately closed: nonce bytes, snake-case aliases,
+ * hexadecimal proof strings, and additional fields are not accepted.
+ *
+ * @param {{requestNonceHex: string, authenticationProof: ArrayBufferView | ArrayBuffer | Buffer}} proof
+ * @returns {Buffer}
+ */
+export function noritoEncodeSorafsBillingAcknowledgementProofV1(proof) {
+  if (!isPlainObject(proof)) {
+    rejectType((TEXT_SORA_FS_BILLING_ACKNOWLEDGEMENT + "proof" + TEXT_MUST_BE_AN_OBJECT_2));
+  }
+  const keys = Object.keys(proof);
+  if (
+    keys.length !== 2 ||
+    !Object.prototype.hasOwnProperty.call(proof, "requestNonceHex") ||
+    !Object.prototype.hasOwnProperty.call(proof, "authenticationProof")
+  ) {
+    rejectType((TEXT_SORA_FS_BILLING_ACKNOWLEDGEMENT + "proof" + TEXT_MUST_CONTAIN + "exactly requestNonceHex and authenticationProof"));
+  }
+  const requestNonceHex = proof.requestNonceHex;
+  if (
+    typeof requestNonceHex !== JS_TYPE_STRING ||
+    !/^[0-9a-f]{64}$/u.test(requestNonceHex) ||
+    /^0{64}$/u.test(requestNonceHex)
+  ) {
+    rejectType((TEXT_SORA_FS_BILLING_ACKNOWLEDGEMENT + "requestNonceHex" + TEXT_MUST_BE + "one non-zero lowercase 32-byte hexadecimal digest"));
+  }
+  const authenticationProof = proof.authenticationProof;
+  if (
+    !Buffer.isBuffer(authenticationProof) &&
+    !ArrayBuffer.isView(authenticationProof) &&
+    !(authenticationProof instanceof ArrayBuffer)
+  ) {
+    rejectType((TEXT_SORA_FS_BILLING_ACKNOWLEDGEMENT + "authenticationProof" + TEXT_MUST_BE + "binary bytes"));
+  }
+  const proofBytes = Buffer.isBuffer(authenticationProof)
+    ? Buffer.from(authenticationProof)
+    : ArrayBuffer.isView(authenticationProof)
+      ? Buffer.from(
+          authenticationProof.buffer,
+          authenticationProof.byteOffset,
+          authenticationProof.byteLength,
+        )
+      : Buffer.from(authenticationProof);
+  if (
+    proofBytes.length === 0 ||
+    proofBytes.length >
+      SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_MAX_BYTES_V1
+  ) {
+    rejectRange(`${TEXT_SORA_FS_BILLING_ACKNOWLEDGEMENT}authenticationProof${TEXT_MUST_CONTAIN}1..=${SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_MAX_BYTES_V1} bytes`);
+  }
+  const payload = withNoritoCompactLengths(() =>
+    encodeStructValue([
+      [
+        encodeFixedBytesValue(
+          Buffer.from(requestNonceHex, HEX_ENCODING),
+          32,
+          (TEXT_SORA_FS_BILLING_ACKNOWLEDGEMENT + "requestNonceHex"),
+        ),
+      ],
+      [
+        encodeByteVecValue(
+          proofBytes,
+          (TEXT_SORA_FS_BILLING_ACKNOWLEDGEMENT + "authenticationProof"),
+        ),
+      ],
+    ]),
+  );
+  return frameNoritoPayload(
+    payload,
+    SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_SCHEMA_HASH_V1,
+    COMPACT_LEN_FLAG,
+  );
+}
+
+/**
+ * Encode the exact current Rust `ContractManifestSignaturePayload` frame.
+ *
+ * Provenance is deliberately excluded: this is the canonical message signed
+ * by `ContractManifest::try_signed` and verified by smart-contract admission.
+ *
+ * @param {object} manifest
+ * @returns {Buffer}
+ */
+export function noritoEncodeContractManifestSignaturePayload(manifest) {
+  const payload = withNoritoCompactLengths(() =>
+    encodeContractManifestSignaturePayloadValue(
+      manifest,
+      "ContractManifestSignaturePayload",
+    ),
+  );
+  return frameNoritoPayload(
+    payload,
+    CONTRACT_MANIFEST_SIGNATURE_PAYLOAD_SCHEMA_HASH,
+    COMPACT_LEN_FLAG,
+  );
+}
+
+function encodeFeePaymentIntentValue(intent, context) {
+  if (!isPlainObject(intent)) {
+    rejectType(`${context}${TEXT_MUST_BE_AN_OBJECT}`);
+  }
+  assertOnlyObjectKeys(intent, ["payer", "value"], context);
+  const payer = assertNonEmptyString(intent.payer, `${context}.payer`);
+  if (payer !== "authority" && payer !== "sponsor") {
+    rejectType(`${context}.payer${TEXT_MUST_BE}authority or sponsor`);
+  }
+  if (!isPlainObject(intent.value)) {
+    rejectType(`${context}.value${TEXT_MUST_BE_AN_OBJECT_2}`);
+  }
+  const allowedValueFields = ["charge_limits", "gas_limit"];
+  if (payer === "sponsor") {
+    allowedValueFields.push("program_id", "program_revision");
+  }
+  assertOnlyObjectKeys(intent.value, allowedValueFields, `${context}.value`);
+  if (!Array.isArray(intent.value.charge_limits)) {
+    rejectType(`${context}${TEXT_VALUE_CHARGE_LIMITS_MUST}be an array`);
+  }
+  let previousKind = -1;
+  const chargeLimits = encodeNoritoVec(
+    Array.from(intent.value.charge_limits, (limit, index) => {
+      const itemContext = `${context}.value.charge_limits[${index}]`;
+      if (!Object.prototype.hasOwnProperty.call(intent.value.charge_limits, index)) {
+        rejectType(`${context}${TEXT_VALUE_CHARGE_LIMITS_MUST}not contain holes`);
+      }
+      if (!isPlainObject(limit)) {
+        rejectType(`${itemContext}${TEXT_MUST_BE_AN_OBJECT}`);
+      }
+      assertOnlyObjectKeys(
+        limit,
+        ["kind", WIRE_FIELD_ASSET_DEFINITION_ID, "max_amount"],
+        itemContext,
+      );
+      if (!isPlainObject(limit.kind)) {
+        rejectType(`${itemContext}.kind${TEXT_MUST_BE}a tagged unit object`);
+      }
+      assertOnlyObjectKeys(limit.kind, ["kind", "value"], `${itemContext}.kind`);
+      const kind = assertNonEmptyString(limit.kind.kind, `${itemContext}.kind.kind`);
+      const kindTag = kind === "nexus" ? 0 : kind === "pipeline_gas" ? 1 : -1;
+      if (kindTag < 0 || limit.kind.value !== null) {
+        rejectType(`${itemContext}.kind must be the${TEXT_CANONICAL}nexus or pipeline_gas tagged unit`);
+      }
+      if (kindTag <= previousKind) {
+        rejectType(`${context}${TEXT_VALUE_CHARGE_LIMITS_MUST}be unique and ordered nexus before pipeline_gas`);
+      }
+      previousKind = kindTag;
+      const quantity = NumericV1.decodeQuantityJson(limit.max_amount);
+      if (quantity.mantissa <= 0n) {
+        rejectType(`${itemContext}.max_amount${TEXT_MUST_BE_GREATER_THAN_ZERO}`);
+      }
+      return encodeStructValue([
+        [encodeEnumTagValue(kindTag)],
+        [
+          encodeAssetDefinitionIdValue(
+            limit.asset_definition_id,
+            `${itemContext}.${TEXT_ASSET_DEFINITION_ID}`,
+          ),
+        ],
+        [encodeQuantityValue(limit.max_amount, `${itemContext}.max_amount`)],
+      ]);
+    }),
+    (encoded) => encoded,
+  );
+  const gasLimit = encodeOptionValue(
+    intent.value.gas_limit ?? null,
+    encodeU64NumberValue,
+    `${context}.value.gas_limit`,
+  );
+  if (intent.value.gas_limit !== undefined && intent.value.gas_limit !== null) {
+    const normalizedGas = normalizeU64Input(
+      intent.value.gas_limit,
+      `${context}.value.gas_limit`,
+    );
+    if (normalizedGas === 0n) {
+      rejectType(`${context}.value.gas_limit${TEXT_MUST_BE}non-zero`);
+    }
+  }
+  if (payer === "authority") {
+    return encodeEnumTagValue(0, () =>
+      encodeStructValue([[chargeLimits], [gasLimit]]),
+    );
+  }
+  if (!isPlainObject(intent.value.program_id)) {
+    rejectType(`${context}${TEXT_VALUE_PROGRAM}id${TEXT_MUST_BE_AN_OBJECT_2}`);
+  }
+  assertOnlyObjectKeys(
+    intent.value.program_id,
+    ["sponsor", "name"],
+    `${context}${TEXT_VALUE_PROGRAM}id`,
+  );
+  const name = assertNonEmptyString(
+    intent.value.program_id.name,
+    `${context}${TEXT_VALUE_PROGRAM}id.name`,
+  );
+  if (
+    name !== intent.value.program_id.name ||
+    name.normalize("NFC") !== name ||
+    /[\s@#$\/]/u.test(name)
+  ) {
+    rejectType(`${context}${TEXT_VALUE_PROGRAM}id.name must be a${TEXT_CANONICAL}Iroha Name`);
+  }
+  const revision = normalizeU64Input(
+    intent.value.program_revision,
+    `${context}${TEXT_VALUE_PROGRAM}revision`,
+  );
+  if (revision === 0n) {
+    rejectType(`${context}${TEXT_VALUE_PROGRAM}revision${TEXT_MUST_BE}non-zero`);
+  }
+  const programId = encodeStructValue([
+    [
+      encodeAccountIdValue(
+        intent.value.program_id.sponsor,
+        `${context}${TEXT_VALUE_PROGRAM}id.sponsor`,
+      ),
+    ],
+    [encodeNoritoStringValue(name)],
+  ]);
+  return encodeEnumTagValue(1, () =>
+    encodeStructValue([
+      [programId],
+      [encodeU64Value(revision, `${context}${TEXT_VALUE_PROGRAM}revision`)],
+      [chargeLimits],
+      [gasLimit],
+    ]),
+  );
+}
+
+/** @internal Encode one exact compact-length `FeePaymentIntent` archive. */
+export function noritoEncodeFeePaymentIntentArchive(intent) {
+  return withNoritoCompactLengths(() =>
+    Uint8Array.from(
+      encodeFeePaymentIntentValue(intent, "FeePaymentIntent"),
+    ),
+  );
+}
+
+// Declared Norito frame identities of the native retail fee types.
+const RETAIL_FEE_QUOTE_REQUEST_V1_SCHEMA_HASH = Buffer.from("535a1db30ba036a8f35944ab55678779", HEX_ENCODING);
+const RETAIL_FEE_ASSESSMENT_V1_SCHEMA_HASH = Buffer.from("72ca99de9d49cae6dfc07a2a628eb918", HEX_ENCODING);
+const RETAIL_FEE_ASSESSMENT_MARKER_PREFIX_V1 = "iroha:retail_fee:assessment:v1:";
+const RETAIL_FEE_PAYMENT_INTENT_DOMAIN_V1 = "iroha.retail_fee.payment_intent.v1\0";
+const RETAIL_FEE_ASSESSMENT_MARKER_MAX_BYTES_V1 = 4096;
+const RETAIL_FEE_MAX_PAYMENT_LEGS_V1 = 1000;
+const RETAIL_FEE_ASSESSMENT_FIELDS_V1 = Object.freeze([
+  "account_id",
+  "retail_enrolled",
+  "billing_month_start_ms",
+  "policy_revision",
+  "payments_used_before",
+  "qualifying_payments",
+  "fee_minor",
+  "state_commitment",
+  "intent_hash",
+  "expires_at_ms",
+]);
+
+function encodeExactRetailFeeAccountIdValue(value, context) {
+  if (typeof value !== JS_TYPE_STRING || value.trim() !== value) {
+    rejectType(`${context} must be an exact canonical I105 account id`);
+  }
+  const canonical = normalizeAccountId(value, context);
+  if (canonical !== value) {
+    rejectType(`${context} must be an exact canonical I105 account id`);
+  }
+  return encodeAccountIdValue(canonical, context);
+}
+
+function encodeRetailFeeQuoteRequestValue(request) {
+  const context = "RetailFeeQuoteRequestV1";
+  assertExactObjectKeys(request, ["account_id", "asset_definition_id", "transfers"], context);
+  if (
+    !Array.isArray(request.transfers) ||
+    request.transfers.length === 0 ||
+    request.transfers.length > RETAIL_FEE_MAX_PAYMENT_LEGS_V1
+  ) {
+    rejectType(`${context}.transfers requires between 1 and ${RETAIL_FEE_MAX_PAYMENT_LEGS_V1} ordered payment legs`);
+  }
+  return encodeStructValue([
+    [encodeExactRetailFeeAccountIdValue(request.account_id, `${context}.account_id`)],
+    [encodeAssetDefinitionIdValue(request.asset_definition_id, `${context}.asset_definition_id`)],
+    [encodeNoritoVec(request.transfers, (leg, index) => {
+      const label = `${context}.transfers[${index}]`;
+      assertExactObjectKeys(leg, ["destination_account_id", "amount_minor_units"], label);
+      if (normalizeU64Input(leg.amount_minor_units, `${label}.amount_minor_units`) === 0n) {
+        rejectType(`${label}.amount_minor_units must be positive`);
+      }
+      return encodeStructValue([
+        [encodeExactRetailFeeAccountIdValue(leg.destination_account_id, `${label}.destination_account_id`)],
+        [encodeU64NumberValue(leg.amount_minor_units, `${label}.amount_minor_units`)],
+      ]);
+    })],
+  ]);
+}
+
+function encodeRetailFeeAssessmentValue(value) {
+  const assessment = normalizeRetailFeeAssessment(value);
+  const context = "RetailFeeAssessmentV1";
+  assertExactObjectKeys(assessment, RETAIL_FEE_ASSESSMENT_FIELDS_V1, context);
+  // Derived Rust struct [u8; 32] fields are raw fixed bytes, not generic array archives.
+  const hash = (name) => encodeFixedBytesValue(
+    Buffer.from(assessment[name], HEX_ENCODING), 32, `${context}.${name}`);
+  return encodeStructValue([
+    [encodeExactRetailFeeAccountIdValue(assessment.account_id, `${context}.account_id`)],
+    [encodeBoolValue(assessment.retail_enrolled, `${context}.retail_enrolled`)],
+    ...[
+      "billing_month_start_ms",
+      "policy_revision",
+      "payments_used_before",
+      "qualifying_payments",
+      "fee_minor",
+    ].map((name) => [encodeU64NumberValue(assessment[name], `${context}.${name}`)]),
+    [hash("state_commitment")],
+    [hash("intent_hash")],
+    [encodeU64NumberValue(assessment.expires_at_ms, `${context}.expires_at_ms`)],
+  ]);
+}
+
+/** Encode the native, ordered wallet payment intent without local allowance state. */
+export function encodeRetailFeeQuoteRequestV1(request) {
+  const payload = withNoritoCompactLengths(() => encodeRetailFeeQuoteRequestValue(request));
+  return frameNoritoPayload(
+    payload,
+    RETAIL_FEE_QUOTE_REQUEST_V1_SCHEMA_HASH,
+    COMPACT_LEN_FLAG,
+  );
+}
+
+/** Hash the exact native payment intent using Iroha's domain and hash marker. */
+export function retailFeePaymentIntentHash(request) {
+  const bytes = Buffer.concat([
+    Buffer.from(RETAIL_FEE_PAYMENT_INTENT_DOMAIN_V1, UTF8_ENCODING),
+    encodeRetailFeeQuoteRequestV1(request),
+  ]);
+  const digest = Uint8Array.from(blake2b256(bytes));
+  digest[31] |= 1;
+  return digest;
+}
+
+/** Encode the complete assessment reviewed by the sender, including an explicit zero fee. */
+export function encodeRetailFeeAssessmentV1(assessment) {
+  const payload = withNoritoCompactLengths(() => encodeRetailFeeAssessmentValue(assessment));
+  return frameNoritoPayload(
+    payload,
+    RETAIL_FEE_ASSESSMENT_V1_SCHEMA_HASH,
+    COMPACT_LEN_FLAG,
+  );
+}
+
+/** Proposal-bound TRACE marker; the ledger checks this assessment at execution time. */
+export function retailFeeAssessmentMarkerMessage(assessment) {
+  const encoded = encodeRetailFeeAssessmentV1(assessment);
+  if (encoded.length > Math.floor((RETAIL_FEE_ASSESSMENT_MARKER_MAX_BYTES_V1 -
+      RETAIL_FEE_ASSESSMENT_MARKER_PREFIX_V1.length) / 2)) {
+    rejectType("retail fee assessment marker exceeds size bound");
+  }
+  return `${RETAIL_FEE_ASSESSMENT_MARKER_PREFIX_V1}${encoded.toString(HEX_ENCODING)}`;
+}
+
+/** Decode a proposal marker and require exact canonical re-encoding before review. */
+export function decodeRetailFeeAssessmentMarkerMessage(message) {
+  const prefix = RETAIL_FEE_ASSESSMENT_MARKER_PREFIX_V1;
+  if (
+    typeof message !== JS_TYPE_STRING ||
+    message.length > RETAIL_FEE_ASSESSMENT_MARKER_MAX_BYTES_V1 ||
+    !message.startsWith(prefix) ||
+    !/^(?:[0-9a-f]{2})+$/u.test(message.slice(prefix.length))
+  ) {
+    rejectType("retail fee assessment marker requires canonical lowercase hex");
+  }
+  const bytes = Buffer.from(message.slice(prefix.length), HEX_ENCODING);
+  if (bytes.length > Math.floor((RETAIL_FEE_ASSESSMENT_MARKER_MAX_BYTES_V1 - prefix.length) / 2)) {
+    rejectType("retail fee assessment marker exceeds size bound");
+  }
+  const frame = validateNoritoFrame(bytes, {
+    expectedLayout: "current",
+    context: "retail fee assessment marker",
+    expectedSchemaHash: RETAIL_FEE_ASSESSMENT_V1_SCHEMA_HASH,
+  });
+  const names = RETAIL_FEE_ASSESSMENT_FIELDS_V1;
+  const assessment = withNoritoCompactLengths(() => {
+    const fields = decodeStructFields(frame.payload, "RetailFeeAssessmentV1", names);
+    const hash = (name) => Buffer.from(
+      decodeFixedBytesValue(fields[name], 32, name),
+    ).toString(HEX_ENCODING).toUpperCase();
+    const result = {
+      account_id: decodeAccountIdValue(fields.account_id, "account_id"),
+      retail_enrolled: decodeBoolValue(fields.retail_enrolled, "retail_enrolled"),
+      state_commitment: hash("state_commitment"),
+      intent_hash: hash("intent_hash"),
+    };
+    for (const name of names.filter((name) => !Object.hasOwn(result, name))) {
+      const value = BigInt(decodeU64Value(fields[name], name));
+      result[name] = value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value;
+    }
+    return Object.fromEntries(names.map((name) => [name, result[name]]));
+  });
+  if (retailFeeAssessmentMarkerMessage(assessment) !== message) {
+    rejectType("retail fee marker is not canonical");
+  }
+  return assessment;
+}
+
+function encodeMultisigInstructions(instructions, networkPrefix, nativeRuntime) {
+  // The enclosing DTO owns vector lengths; each element is the exact bare
+  // InstructionBox archive supplied by Rust, including its inner frame.
+  return encodeNoritoVec(instructions, (instruction) =>
+    encodeInstructionBoxArchive(instruction, networkPrefix, nativeRuntime));
+}
+
+/**
+ * Encode one canonical `InstructionBox` archive in the selected transaction layout. The public instruction frame is decoded and rebuilt so
+ * both its outer schema and its inner instruction schema are verified before
+ * the archive crosses the signing boundary.
+ */
+function encodeInstructionBoxArchive(instruction, networkPrefix, nativeRuntime, options = {}) {
+  const { layout } = normalizeNativeCodecOptions(options);
+  const frame = encodeInstruction(instruction, networkPrefix, nativeRuntime, { layout });
+  const decoder = resolveNative("noritoDecodeInstruction", nativeRuntime);
+  const json = decoder.noritoDecodeInstruction(frame, networkPrefix, layout);
+  const encoder = resolveNative("noritoEncodeInstructionBoxArchive", nativeRuntime);
+  return toBuffer(encoder.noritoEncodeInstructionBoxArchive(json, networkPrefix, layout));
+}
+
+export function noritoEncodeInstructionBoxArchive(instruction, networkPrefix, options = {}) {
+  return encodeInstructionBoxArchive(instruction, networkPrefix, defaultNativeRuntime, options);
+}
+
+/**
+ * Decode one exact canonical `InstructionBox` archive in the selected transaction layout.
+ *
+ * Unlike {@link noritoDecodeInstruction}, this accepts the bare archive used
+ * inside `TransactionPayload::instructions`, not a framed public instruction.
+ * The decoded value is re-encoded and compared byte-for-byte so alternate
+ * length encodings, frame flags, padding, or payload layouts are rejected at
+ * signing boundaries.
+ *
+ * @param {ArrayBufferView | ArrayBuffer | Buffer} bytes
+ * @param {number} networkPrefix Caller-selected I105 deployment prefix (u16).
+ * @returns {unknown}
+ */
+export function noritoDecodeInstructionBoxArchive(bytes, networkPrefix, options = {}) {
+  return decodeInstructionBoxArchive(bytes, networkPrefix, defaultNativeRuntime, options);
+}
+
+function decodeInstructionBoxArchive(bytes, networkPrefix, nativeRuntime, options = {}) {
+  const { layout } = normalizeNativeCodecOptions(options);
+  requireNetworkPrefix(networkPrefix);
+  const native = resolveNative("noritoDecodeInstructionBoxArchive", nativeRuntime);
+  const json = native.noritoDecodeInstructionBoxArchive(toBuffer(bytes), networkPrefix, layout);
+  const retail = RETAIL_INSTRUCTION_JSON_PREFIXES_V1.some((prefix) => json.startsWith(prefix));
+  const directDataspace = json.startsWith(REGISTER_DATASPACE_ASSET_DEFINITION_JSON_PREFIX);
+  const decoded = directDataspace
+    ? parseRegisterDataspaceAssetDefinitionJson(json, "direct-dataspace instruction archive")
+    : retail
+      ? parseStrictLosslessIntegerJson(json, "retail instruction archive")
+      : parsePublicPlainBallotInstructionJson(json, "standalone public ballot InstructionBox");
+  if (directDataspace) {
+    exactRegisterDataspaceAssetDefinitionJson(decoded);
+  } else if (!retail && !isPublicPlainBallotInstruction(decoded)) {
+    validateInstructionObjectNumbers(decoded);
+  }
+  validateDecodedInstructionProofAttachments(decoded);
+  return decoded;
 }
 
 /**
@@ -452,31 +1247,1104 @@ export function noritoEncodeInstruction(instruction) {
  * Otherwise the raw JSON string returned by the native binding is emitted.
  *
  * @param {ArrayBufferView | ArrayBuffer | Buffer} bytes
+ * @param {number} networkPrefix Caller-selected I105 deployment prefix (u16).
  * @param {{ parseJson?: boolean }} [options]
  * @returns {string | unknown}
  */
-export function noritoDecodeInstruction(bytes, options = {}) {
+function decodeInstruction(bytes, networkPrefix, options, nativeRuntime) {
+  options = normalizeNativeCodecOptions(options, { parseJson: true });
+  requireNetworkPrefix(networkPrefix);
   const buffer = toBuffer(bytes);
-  const native = resolveNative("noritoDecodeInstruction");
-  let json;
+  const native = resolveNative("noritoDecodeInstruction", nativeRuntime);
+  const json = native.noritoDecodeInstruction(buffer, networkPrefix, options.layout);
+  const retail = RETAIL_INSTRUCTION_JSON_PREFIXES_V1.some((prefix) => json.startsWith(prefix));
+  const directDataspace = json.startsWith(REGISTER_DATASPACE_ASSET_DEFINITION_JSON_PREFIX);
+  const decoded = directDataspace
+    ? parseRegisterDataspaceAssetDefinitionJson(json, "direct-dataspace instruction frame")
+    : retail
+      ? parseStrictLosslessIntegerJson(json, "retail instruction frame")
+      : parsePublicPlainBallotInstructionJson(json, "standalone public ballot instruction");
+  validateDecodedInstructionProofAttachments(decoded);
+  // Raw mode preserves the owner's exact numeric tokens. Parsed mode must
+  // never return a rounded integer or non-finite value to signing callers.
+  if (options.parseJson !== false) {
+    if (directDataspace) {
+      exactRegisterDataspaceAssetDefinitionJson(decoded);
+    } else if (!retail && !isPublicPlainBallotInstruction(decoded)) {
+      validateInstructionObjectNumbers(decoded);
+    }
+  }
+  return options.parseJson === false ? json : decoded;
+}
+
+export function noritoDecodeInstruction(bytes, networkPrefix, options = {}) {
+  return decodeInstruction(bytes, networkPrefix, options, defaultNativeRuntime);
+}
+
+function validateDecodedInstructionProofAttachments(instruction) {
+  rejectRetiredGenericZkInstruction(instruction);
+  if (!isPlainObject(instruction) || !isPlainObject(instruction.zk)) {
+    return;
+  }
+  for (const [variant, field] of [
+    ["SubmitBallot", "ballot_proof"],
+    [TEXT_FINALIZE_ELECTION, "tally_proof"],
+  ]) {
+    const payload = instruction.zk[variant];
+    if (!isPlainObject(payload)) {
+      continue;
+    }
+    if (!Object.prototype.hasOwnProperty.call(payload, field)) {
+      rejectType(`zk.${variant}.${field}${TEXT_IS_REQUIRED}`);
+    }
+    normalizeCanonicalProofAttachmentValue(
+      payload[field],
+      `zk.${variant}.${field}`,
+    );
+  }
+}
+
+/**
+ * Decode and fail closed on one first-release subscription trigger action.
+ *
+ * The native binding verifies the complete encoded action, including its
+ * syscall-only IVM program, repeat policy, filter, retry policy, and metadata.
+ * Callers must still bind the returned semantic summary to their reviewed
+ * account, subscription, trigger id, and charge time.
+ *
+ * @param {string} encodedAction
+ * @param {number} networkPrefix Caller-selected I105 deployment prefix (u16).
+ * @returns {object}
+ */
+function inspectTriggerAction(encodedAction, networkPrefix, nativeRuntime) {
+  requireNetworkPrefix(networkPrefix);
+  if (
+    typeof encodedAction !== JS_TYPE_STRING ||
+    encodedAction.length === 0 ||
+    encodedAction.trim() !== encodedAction
+  ) {
+    rejectType(("inspectSubscriptionTriggerAction encodedAction must be a" + TEXT_CANONICAL + "non-empty string"));
+  }
+  const native = resolveNative(
+    "inspectSubscriptionTriggerAction",
+    nativeRuntime,
+  );
+  const payload = native.inspectSubscriptionTriggerAction(encodedAction, networkPrefix);
   try {
-    json = native.noritoDecodeInstruction(buffer);
+    return JSON.parse(payload);
   } catch (error) {
-    if (!isAlignmentError(error)) {
-      throw error;
-    }
-    const decoded =
-      tryDecodeWithAlignedBuffer(native, buffer) ??
-      tryDecodeWithRelocatedStorage(native, buffer);
-    if (decoded === null) {
-      throw error;
-    }
-    json = decoded;
+    rejectError(`native subscription trigger inspection returned invalid JSON: ${
+        error instanceof Error ? error.message : String(error)
+      }`);
   }
-  if (options.parseJson === false) {
-    return json;
+}
+
+export function inspectSubscriptionTriggerAction(encodedAction, networkPrefix) {
+  return inspectTriggerAction(encodedAction, networkPrefix, defaultNativeRuntime);
+}
+
+/** @internal Source-level test facade; intentionally absent from package exports. */
+export function _createNoritoInstructionApi(nativeRuntime) {
+  return Object.freeze({
+    _instructionWireSchemaBindings: () => INSTRUCTION_WIRE_SCHEMA_BINDINGS,
+    _encodeMultisigInstructions: (instructions, networkPrefix) => withNoritoCompactLengths(() =>
+      encodeMultisigInstructions(instructions, requireNetworkPrefix(networkPrefix), nativeRuntime)),
+    inspectSubscriptionTriggerAction: (encodedAction, networkPrefix) =>
+      inspectTriggerAction(encodedAction, networkPrefix, nativeRuntime),
+    noritoDecodeInstruction: (bytes, networkPrefix, options = {}) =>
+      decodeInstruction(bytes, networkPrefix, options, nativeRuntime),
+    noritoDecodeInstructionBoxArchive: (bytes, networkPrefix, options = {}) =>
+      decodeInstructionBoxArchive(bytes, networkPrefix, nativeRuntime, options),
+    noritoEncodeInstruction: (instruction, networkPrefix, options = {}) =>
+      encodeInstruction(instruction, networkPrefix, nativeRuntime, options),
+    noritoEncodeInstructionBoxArchive: (instruction, networkPrefix, options = {}) =>
+      encodeInstructionBoxArchive(instruction, networkPrefix, nativeRuntime, options),
+  });
+}
+
+function decodeBlockMerkleProofValue(payload, context) {
+  const fields = decodeTupleFields(payload, context, ["leaf_index", "audit_path"]);
+  return {
+    leaf_index: decodeU32Value(fields.leaf_index, `${context}.leaf_index`),
+    audit_path: decodeNoritoVec(
+      fields.audit_path,
+      (entry, index) =>
+        decodeOptionValue(
+          entry,
+          decodeHashValue,
+          `${context}.audit_path[${index}]`,
+        ),
+      `${context}.audit_path`,
+    ),
+  };
+}
+
+function decodeBlockMerkleCommitmentValue(payload, context) {
+  const fields = decodeStructFields(payload, context, ["root", "leaf_count"]);
+  const leafCount = decodeU64Value(fields.leaf_count, `${context}.leaf_count`);
+  if (leafCount === "0") {
+    rejectError(`${context}.leaf_count${TEXT_MUST_BE}non-zero`);
   }
-  return JSON.parse(json);
+  return {
+    root: decodeHashValue(fields.root, `${context}.root`),
+    leaf_count: leafCount,
+  };
+}
+
+const BlockReceiptProofValueFields = [
+    ["leaf", decodeHashValue, 0],
+    ["proof", decodeBlockMerkleProofValue, 0],
+  ];
+
+  function decodeBlockReceiptProofValue(payload, context) {
+    return decodeRecordFields(payload, context, BlockReceiptProofValueFields);
+  }
+
+function decodeTransferSmtWitnessValue(payload, context) {
+  const fields = decodeStructFields(payload, context, [
+    "root_before",
+    "root_after",
+    "path_bits",
+    "siblings",
+  ]);
+  return {
+    root_before: decodeFixedByteArrayArchiveValue(
+      fields.root_before,
+      32,
+      `${context}.root_before`,
+    ).toString(HEX_ENCODING),
+    root_after: decodeFixedByteArrayArchiveValue(
+      fields.root_after,
+      32,
+      `${context}.root_after`,
+    ).toString(HEX_ENCODING),
+    path_bits: decodeNoritoVec(
+      fields.path_bits,
+      (entry, index) => decodeU8Value(entry, `${context}.path_bits[${index}]`),
+      `${context}.path_bits`,
+    ),
+    siblings: decodeNoritoVec(
+      fields.siblings,
+      (entry, index) =>
+        decodeFixedByteArrayArchiveValue(
+          entry,
+          32,
+          `${context}.siblings[${index}]`,
+        ).toString(HEX_ENCODING),
+      `${context}.siblings`,
+    ),
+  };
+}
+
+const TransferDeltaTranscriptValueFields = [
+    ["from_account", decodeAccountIdValue, 0],
+    ["to_account", decodeAccountIdValue, 0],
+    ["asset_definition", decodeAssetDefinitionIdValue, 0],
+    ["amount", decodeQuantityValue, 0],
+    ["from_balance_before", decodeQuantityValue, 0],
+    ["from_balance_after", decodeQuantityValue, 0],
+    ["to_balance_before", decodeQuantityValue, 0],
+    ["to_balance_after", decodeQuantityValue, 0],
+    ["from_smt_witness", decodeTransferSmtWitnessValue, 0],
+    ["to_smt_witness", decodeTransferSmtWitnessValue, 0],
+  ];
+
+  function decodeTransferDeltaTranscriptValue(payload, context) {
+    return decodeRecordFields(payload, context, TransferDeltaTranscriptValueFields);
+  }
+
+const TransferTranscriptValueFields = [
+    ["batch_hash", decodeHashValue, 0],
+    ["deltas", decodeTransferDeltaTranscriptValue, 2],
+    ["authority_digest", decodeHashValue, 0],
+    ["poseidon_preimage_digest", decodeHashValue, 1],
+  ];
+
+  function decodeTransferTranscriptValue(payload, context) {
+    return decodeRecordFields(payload, context, TransferTranscriptValueFields);
+  }
+
+function decodeFastpqTranscriptMap(payload, context) {
+  const reader = new BufferReader(payload, context);
+  const count = bigintToSafeNumber(reader.readU64LE("count"), `${context}.count`);
+  const entries = [];
+  let previousKey = null;
+  for (let index = 0; index < count; index += 1) {
+    const keyPayload = readNoritoField(reader, `key${index}`);
+    const valuePayload = readNoritoField(reader, `value${index}`);
+    const keyBytes = decodeFixedBytesValue(keyPayload, 32, `${context}.key[${index}]`);
+    if (previousKey !== null && Buffer.compare(previousKey, keyBytes) >= 0) {
+      rejectError(`${context} keys are not in${TEXT_CANONICAL}strict order`);
+    }
+    previousKey = keyBytes;
+    const key = decodeHashValue(keyPayload, `${context}.key[${index}]`);
+    const value = decodeNoritoVec(
+      valuePayload,
+      (entry, transcriptIndex) =>
+        decodeTransferTranscriptValue(
+          entry,
+          `${context}[${key}][${transcriptIndex}]`,
+        ),
+      `${context}[${key}]`,
+    );
+    entries.push([key, value]);
+  }
+  reader.assertEof();
+  return Object.fromEntries(entries);
+}
+
+/**
+ * Decode the canonical Norito `BlockProofs` response returned by
+ * `/v1/ledger/block/{height}/proof/{entry_hash}`.
+ *
+ * @param {ArrayBufferView | ArrayBuffer | Buffer} bytes
+ * @returns {object}
+ */
+export function noritoDecodeBlockProofs(bytes) {
+  const frame = validateNoritoFrame(bytes, {
+    expectedLayout: "current",
+    context: "BlockProofs",
+    expectedTypeName: BLOCK_PROOFS_TYPE_NAME,
+    requireNonEmptyPayload: true,
+  });
+  return withNoritoLengthFlags(frame.flags & COMPACT_LEN_FLAG, () => {
+    const fields = decodeStructFields(frame.payload, "BlockProofs", [
+      "block_height",
+      "block_hash",
+      "executed_block_wire_hash",
+      "entry_hash",
+      ("entry_" + TEXT_COMMITMENT),
+      "entry_proof",
+      ("result_" + TEXT_COMMITMENT),
+      "result_proof",
+      "fastpq_transcripts",
+    ]);
+    const blockHeight = decodeU64Value(fields.block_height, (TEXT_BLOCK_PROOFS + "block_height"));
+    if (blockHeight === "0") {
+      rejectError((TEXT_BLOCK_PROOFS + "block_height" + TEXT_MUST_BE + "non-zero"));
+    }
+    const entryCommitment = decodeBlockMerkleCommitmentValue(
+      fields.entry_commitment,
+      (TEXT_BLOCK_PROOFS + "entry_" + TEXT_COMMITMENT),
+    );
+    const resultCommitment = decodeBlockMerkleCommitmentValue(
+      fields.result_commitment,
+      (TEXT_BLOCK_PROOFS + "result_" + TEXT_COMMITMENT),
+    );
+    if (entryCommitment.leaf_count !== resultCommitment.leaf_count) {
+      rejectError("BlockProofs entry/result commitment leaf counts must match");
+    }
+    return {
+      block_height: blockHeight,
+      block_hash: decodeHashValue(fields.block_hash, (TEXT_BLOCK_PROOFS + "block_hash")),
+      executed_block_wire_hash: decodeHashValue(
+        fields.executed_block_wire_hash,
+        (TEXT_BLOCK_PROOFS + "executed_block_wire_hash"),
+      ),
+      entry_hash: decodeHashValue(fields.entry_hash, (TEXT_BLOCK_PROOFS + "entry_hash")),
+      entry_commitment: entryCommitment,
+      entry_proof: decodeBlockReceiptProofValue(
+        fields.entry_proof,
+        (TEXT_BLOCK_PROOFS + "entry_proof"),
+      ),
+      result_commitment: resultCommitment,
+      result_proof: decodeBlockReceiptProofValue(
+        fields.result_proof,
+        (TEXT_BLOCK_PROOFS + "result_proof"),
+      ),
+      fastpq_transcripts: decodeFastpqTranscriptMap(
+        fields.fastpq_transcripts,
+        (TEXT_BLOCK_PROOFS + "fastpq_transcripts"),
+      ),
+    };
+  });
+}
+
+const { verifyBlockMerkleProof, verifyBlockProofs } =
+  createBlockProofVerification(encodeHashLiteralBytes);
+export { verifyBlockMerkleProof, verifyBlockProofs };
+
+/**
+ * Encode an `iroha_data_model::zk::OpenVerifyEnvelope` as standalone Norito bytes.
+ *
+ * @param {object} envelope
+ * @returns {Buffer}
+ */
+export function noritoEncodeOpenVerifyEnvelope(envelope) {
+  const payload = encodeOpenVerifyEnvelopePayload(envelope, WIRE_TYPE_OPEN_VERIFY_ENVELOPE);
+  return frameNoritoPayload(payload, OPEN_VERIFY_ENVELOPE_SCHEMA_HASH, 0);
+}
+
+/**
+ * Decode standalone Norito bytes for `iroha_data_model::zk::OpenVerifyEnvelope`.
+ *
+ * @param {ArrayBufferView | ArrayBuffer | Buffer | string} bytes
+ * @returns {object}
+ */
+export function noritoDecodeOpenVerifyEnvelope(bytes) {
+  let buffer;
+  if (typeof bytes === JS_TYPE_STRING) {
+    const trimmed = bytes.trim();
+    if (/^[0-9a-fA-F]+$/.test(trimmed) && trimmed.length % 2 === 0) {
+      buffer = Buffer.from(trimmed, HEX_ENCODING);
+    } else {
+      buffer = Buffer.from(trimmed, BASE64_ENCODING);
+    }
+  } else {
+    buffer = toBuffer(bytes);
+  }
+  const frame = decodeNoritoFrame(
+    buffer,
+    WIRE_TYPE_OPEN_VERIFY_ENVELOPE,
+    OPEN_VERIFY_ENVELOPE_SCHEMA_HASH,
+  );
+  return decodeOpenVerifyEnvelopePayload(
+    frame.payload,
+    WIRE_TYPE_OPEN_VERIFY_ENVELOPE,
+    frame.flags,
+  );
+}
+
+/**
+ * Decode the exact canonical-standard-base64 form of the checked Rust Exact12
+ * fixture archive without consulting the native binding.
+ *
+ * @param {string} value
+ * @returns {object}
+ */
+export function noritoDecodePrivacyExact12FixtureBundleBase64V1(value) {
+  const maximumBase64Length =
+    Math.ceil(PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1 / 3) * 4;
+  if (typeof value !== JS_TYPE_STRING || value.length > maximumBase64Length) {
+    rejectRange(`${TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1_2}base64${TEXT_EXCEEDS_THE}${PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1}-byte archive limit`);
+  }
+  const archive = decodeExactStandardBase64(
+    value,
+    (TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1_2 + "base64"),
+  );
+  return noritoDecodePrivacyExact12FixtureBundleV1(archive);
+}
+
+/**
+ * Decode one canonical outer `PrivacyExact12FixtureBundleV1` archive.
+ * Every nested byte-complete field remains byte-exact and is returned as a
+ * copied `Uint8Array`.
+ *
+ * @param {ArrayBufferView | ArrayBuffer | Buffer} bytes
+ * @returns {object}
+ */
+export function noritoDecodePrivacyExact12FixtureBundleV1(bytes) {
+  const view = toBuffer(bytes);
+  if (view.length === 0) {
+    rejectType((TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1_2 + "archive" + TEXT_MUST_NOT_BE + "empty"));
+  }
+  if (view.length > PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1) {
+    rejectRange(`${TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1_2}archive exceeds ${PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1} bytes`);
+  }
+  const archive = Buffer.from(view);
+  const frame = validateNoritoFrame(archive, {
+    context: WIRE_TYPE_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1,
+    expectedSchemaHash: PRIVACY_EXACT12_FIXTURE_BUNDLE_SCHEMA_HASH_V1,
+    expectedPaddingLength: 0,
+    requireNonEmptyPayload: true,
+  });
+  if (frame.flags !== COMPACT_LEN_FLAG) {
+    rejectError(`${TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1_2}must use${TEXT_CANONICAL}layout flags 0x${COMPACT_LEN_FLAG.toString(16)}`);
+  }
+  const bundle = withNoritoCompactLengths(() =>
+    decodePrivacyExact12FixtureBundlePayloadV1(frame.payload),
+  );
+  const canonical = encodePrivacyExact12FixtureBundleCanonicalV1(bundle);
+  if (!canonical.equals(archive)) {
+    rejectError((TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1_2 + "archive is not" + TEXT_CANONICAL + "or contains trailing data"));
+  }
+  return externalizePrivacyExact12FixtureBundleV1(bundle);
+}
+
+/**
+ * Encode a fully byte-complete Exact12 bundle using the canonical Rust outer
+ * archive layout. Inputs must retain all twelve protocol rows and cross-field
+ * bindings.
+ *
+ * @param {object} value
+ * @returns {Uint8Array}
+ */
+export function noritoEncodePrivacyExact12FixtureBundleV1(value) {
+  const bundle = normalizePrivacyExact12FixtureBundleInputV1(value);
+  return Uint8Array.from(encodePrivacyExact12FixtureBundleCanonicalV1(bundle));
+}
+
+/**
+ * Encode the sole first-release confidential memo envelope.
+ *
+ * The input must use the exact snake-case V1 shape. No version aliases,
+ * recipient-count field, empty slots, or legacy X25519 payload are accepted.
+ *
+ * @param {object} value
+ * @returns {Uint8Array}
+ */
+export function noritoEncodeConfidentialMemoEnvelopeV1(value) {
+  return Uint8Array.from(
+    confidentialMemoValueCodecs[0](value, "ConfidentialMemoEnvelopeV1"),
+  );
+}
+
+/**
+ * Decode exactly one canonical first-release confidential memo envelope.
+ *
+ * @param {Uint8Array | Buffer | number[]} bytes
+ * @returns {object}
+ */
+export function noritoDecodeConfidentialMemoEnvelopeV1(bytes) {
+  const payload = Buffer.from(
+    normalizeFlexibleBytes(bytes, "ConfidentialMemoEnvelopeV1 wire"),
+  );
+  return confidentialMemoValueCodecs[1](payload, "ConfidentialMemoEnvelopeV1");
+}
+
+function decodePrivacyExact12FixtureBundlePayloadV1(payload) {
+  const fields = decodeStructFields(payload, WIRE_TYPE_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1, [
+    "version",
+    "rows",
+  ]);
+  const version = decodeU32Value(
+    fields.version,
+    (TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1 + "version"),
+  );
+  if (version !== 1) {
+    rejectRange((TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1 + "version" + TEXT_MUST_BE + "exactly 1"));
+  }
+  const reader = new BufferReader(
+    fields.rows,
+    (TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1 + "rows"),
+    COMPACT_LEN_FLAG,
+  );
+  const count = bigintToSafeNumber(
+    reader.readU64LE("count"),
+    (TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1 + "rows.count"),
+  );
+  if (count !== PRIVACY_EXACT12_PROTOCOL_IDS_V1.length) {
+    rejectRange(`${TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1}rows${TEXT_MUST_CONTAIN}exactly ${PRIVACY_EXACT12_PROTOCOL_IDS_V1.length} rows`);
+  }
+  const rows = [];
+  for (let index = 0; index < count; index += 1) {
+    rows.push(
+      decodePrivacyExact12FixtureRowV1(
+        readNoritoField(reader, `row${index}`),
+        index,
+      ),
+    );
+  }
+  reader.assertEof();
+  return { version, rows };
+}
+
+function decodePrivacyExact12FixtureRowV1(payload, rowIndex) {
+  const context = `${TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1}rows[${rowIndex}]`;
+  const fields = decodeStructFields(
+    payload,
+    context,
+    PRIVACY_EXACT12_ROW_FIELD_NAMES_V1,
+  );
+  const protocolDiscriminant = decodeU32Value(
+    fields.protocol_id,
+    `${context}.protocol_id`,
+  );
+  if (protocolDiscriminant !== rowIndex) {
+    const description =
+      protocolDiscriminant < PRIVACY_EXACT12_PROTOCOL_IDS_V1.length
+        ? `duplicate, substituted, or reordered protocol ${PRIVACY_EXACT12_PROTOCOL_IDS_V1[protocolDiscriminant]}`
+        : `unknown protocol discriminant ${protocolDiscriminant}`;
+    rejectType(`${context}.protocol_id contains ${description}`);
+  }
+  const row = {
+    protocolId: PRIVACY_EXACT12_PROTOCOL_IDS_V1[rowIndex],
+    statementNorito: decodePrivacyExact12NonEmptyByteVectorV1(
+      fields.statement_norito,
+      `${context}.statement_norito`,
+    ),
+    envelopeNorito: decodePrivacyExact12NonEmptyByteVectorV1(
+      fields.envelope_norito,
+      `${context}.envelope_norito`,
+    ),
+    submitProofWireId: decodeStringValue(
+      fields.submit_proof_wire_id,
+      `${context}.submit_proof_wire_id`,
+    ),
+    submitProofInstructionNorito: decodePrivacyExact12NonEmptyByteVectorV1(
+      fields.submit_proof_instruction_norito,
+      `${context}.${TEXT_SUBMIT_PROOF_INSTRUCTION_NORITO}`,
+    ),
+    transactionIntentProjectionNorito:
+      decodePrivacyExact12NonEmptyByteVectorV1(
+        fields.transaction_intent_projection_norito,
+        `${context}${TEXT_TRANSACTION_INTENT_PROJECTION_NORITO}`,
+      ),
+    transactionIntentDigest: decodeFixedBytesValue(
+      fields.transaction_intent_digest,
+      32,
+      `${context}.${TEXT_TRANSACTION_INTENT}digest`,
+    ),
+    unsignedTransactionPayloadNorito:
+      decodePrivacyExact12NonEmptyByteVectorV1(
+        fields.unsigned_transaction_payload_norito,
+        `${context}${TEXT_UNSIGNED_TRANSACTION_PAYLOAD_NORITO_2}`,
+      ),
+    signedTransactionVersionedNorito:
+      decodePrivacyExact12NonEmptyByteVectorV1(
+        fields.signed_transaction_versioned_norito,
+        `${context}${TEXT_SIGNED_TRANSACTION}versioned_norito`,
+      ),
+    signedTransactionHash: decodeFixedBytesValue(
+      fields.signed_transaction_hash,
+      32,
+      `${context}${TEXT_SIGNED_TRANSACTION}hash`,
+    ),
+  };
+  validatePrivacyExact12FixtureRowBindingsV1(row, rowIndex, context);
+  return row;
+}
+
+function decodePrivacyExact12NonEmptyByteVectorV1(payload, context) {
+  const bytes = decodeByteVecValue(
+    payload,
+    context,
+    PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1,
+  );
+  if (bytes.length === 0) {
+    rejectType(`${context}${TEXT_MUST_NOT_BE}empty`);
+  }
+  return bytes;
+}
+
+function validatePrivacyExact12FixtureRowBindingsV1(row, rowIndex, context) {
+  return withNoritoCompactLengths(() =>
+    validatePrivacyExact12FixtureRowBindingsCompactV1(row, rowIndex, context),
+  );
+}
+
+function validatePrivacyExact12FixtureRowBindingsCompactV1(
+  row,
+  rowIndex,
+  context,
+) {
+  if (row.protocolId !== PRIVACY_EXACT12_PROTOCOL_IDS_V1[rowIndex]) {
+    rejectType(`${context}.protocolId is unknown, duplicated, or out of order`);
+  }
+  const expectedWireId = rowIndex === 5 ? PRIVACY_X509_WIRE_ID_V1 : PRIVACY_EXACT12_SUBMIT_PROOF_WIRE_ID_V1;
+  if (row.submitProofWireId !== expectedWireId) {
+    rejectType(`${context}${TEXT_SUBMIT_PROOF_WIRE_ID_MUST_BE}exactly ${expectedWireId}`);
+  }
+
+  const statementFrame = validatePrivacyExact12NestedFrameV1(
+    row.statementNorito,
+    PRIVACY_EXACT12_STATEMENT_SCHEMA_HASH_V1,
+    PRIVACY_EXACT12_ALIGNED_NESTED_FRAME_PADDING_V1,
+    `${context}.statementNorito`,
+  );
+  const statement = decodePrivacyExact12TaggedPayloadV1(
+    statementFrame.payload,
+    `${context}.statementNorito.payload`,
+  );
+  if (statement.tag !== rowIndex) {
+    rejectType(`${context}.statementNorito${TEXT_CARRIES_A_SUBSTITUTED}protocol`);
+  }
+
+  const envelopeFrame = validatePrivacyExact12NestedFrameV1(
+    row.envelopeNorito,
+    PRIVACY_EXACT12_ENVELOPE_SCHEMA_HASH_V1,
+    PRIVACY_EXACT12_ALIGNED_NESTED_FRAME_PADDING_V1,
+    `${context}.envelopeNorito`,
+  );
+  const envelopeFields = withNoritoCompactLengths(() =>
+    decodeStructFields(
+      envelopeFrame.payload,
+      `${context}.envelopeNorito.payload`,
+      PRIVACY_EXACT12_ENVELOPE_FIELD_NAMES_V1,
+    ),
+  );
+  assertPrivacyExact12CanonicalStructPayloadV1(
+    envelopeFrame.payload,
+    envelopeFields,
+    PRIVACY_EXACT12_ENVELOPE_FIELD_NAMES_V1,
+    `${context}.envelopeNorito.payload`,
+  );
+  if (!envelopeFields.wire_magic.equals(PRIVACY_EXACT12_WIRE_MAGIC_V1)) {
+    rejectType(`${context}.envelopeNorito carries an invalid final V1 wire marker`);
+  }
+  if (!envelopeFields.catalog_commitment.equals(PRIVACY_EXACT12_CATALOG_COMMITMENT_V1)) {
+    rejectType(`${context}${TEXT_ENVELOPE_NORITO_CARRIES_A_SUBSTITUTED}Exact12 catalog ${TEXT_COMMITMENT}`);
+  }
+  for (const field of ["proof_system_id", "engine_id"]) {
+    if (decodeU32Value(envelopeFields[field], `${context}.${field}`) !==
+        PRIVACY_EXACT12_PROOF_ENGINE_TAGS_V1[rowIndex]) {
+      rejectType(`${context}${TEXT_ENVELOPE_NORITO_CARRIES_A_SUBSTITUTED}${field}`);
+    }
+  }
+  if (
+    decodeU32Value(
+      envelopeFields.protocol_id,
+      `${context}.envelopeNorito.protocol_id`,
+    ) !== rowIndex
+  ) {
+    rejectType(`${context}${TEXT_ENVELOPE_NORITO_CARRIES_A_SUBSTITUTED}protocol`);
+  }
+  if (!envelopeFields.statement.equals(statementFrame.payload)) {
+    rejectType(`${context}.envelopeNorito does not contain statementNorito`);
+  }
+  const proof = decodePrivacyExact12TaggedPayloadV1(
+    envelopeFields.proof,
+    `${context}.envelopeNorito.proof`,
+  );
+  if (proof.tag !== rowIndex) {
+    rejectType(`${context}.envelopeNorito proof${TEXT_CARRIES_A_SUBSTITUTED}protocol`);
+  }
+
+  const unsignedFields = decodePrivacyExact12TransactionPayloadV1(
+    row.unsignedTransactionPayloadNorito,
+    `${context}.${TEXT_UNSIGNED_TRANSACTION_PAYLOAD_NORITO_3}`,
+  );
+  const expectedCreationTime = 1_700_000_000_000n + BigInt(rowIndex);
+  if (
+    decodeU64Value(
+      unsignedFields.creation_time_ms,
+      `${context}${TEXT_UNSIGNED_TRANSACTION_PAYLOAD_NORITO}${TEXT_CREATION_TIME_MS}`,
+    ) !== expectedCreationTime.toString()
+  ) {
+    rejectType(`${context}${TEXT_CARRIES_A_SUBSTITUTED}transaction creation time`);
+  }
+  const nonce = decodeOptionValue(
+    unsignedFields.nonce,
+    decodeU32Value,
+    `${context}${TEXT_UNSIGNED_TRANSACTION_PAYLOAD_NORITO}nonce`,
+  );
+  if (nonce !== rowIndex + 1) {
+    rejectType(`${context}${TEXT_CARRIES_A_SUBSTITUTED}transaction nonce`);
+  }
+  if (rowIndex === 5) {
+    validatePrivacyX509FixtureBindingsV1(row);
+  } else {
+    const instructionFrame = validatePrivacyExact12NestedFrameV1(
+      row.submitProofInstructionNorito,
+      PRIVACY_EXACT12_SUBMIT_PROOF_SCHEMA_HASH_V1,
+      PRIVACY_EXACT12_ALIGNED_NESTED_FRAME_PADDING_V1,
+      `${context}.${TEXT_SUBMIT_PROOF_INSTRUCTION_NORITO_2}`,
+    );
+    const instructionFields = withNoritoCompactLengths(() =>
+      decodeStructFields(
+        instructionFrame.payload,
+        `${context}${TEXT_SUBMIT_PROOF_INSTRUCTION_NORITO_PAYLOAD}`,
+        ["envelope"],
+      ),
+    );
+    assertPrivacyExact12CanonicalStructPayloadV1(
+      instructionFrame.payload,
+      instructionFields,
+      ["envelope"],
+      `${context}${TEXT_SUBMIT_PROOF_INSTRUCTION_NORITO_PAYLOAD}`,
+    );
+    if (!instructionFields.envelope.equals(envelopeFrame.payload)) {
+      rejectType(`${context}.submitProofInstructionNorito does not contain envelopeNorito`);
+    }
+
+    const projectionFrame = validatePrivacyExact12NestedFrameV1(
+      row.transactionIntentProjectionNorito,
+      PRIVACY_EXACT12_TRANSACTION_PAYLOAD_SCHEMA_HASH_V1,
+      PRIVACY_EXACT12_TRANSACTION_PAYLOAD_FRAME_PADDING_V1,
+      `${context}.${TEXT_TRANSACTION_INTENT_PROJECTION_NORITO_2}`,
+    );
+    const projectionFields = decodePrivacyExact12TransactionPayloadV1(
+      projectionFrame.payload,
+      `${context}.transactionIntentProjectionNorito.payload`,
+    );
+    validatePrivacyExact12NetworkBindingsV1({
+      statementTag: statement.tag,
+      statementContent: statement.content,
+      projectionDomain: projectionFields.domain,
+      unsignedDomain: unsignedFields.domain,
+      context,
+    });
+    for (const field of PRIVACY_EXACT12_TRANSACTION_PAYLOAD_FIELD_NAMES_V1) {
+      if (field !== "instructions" && !projectionFields[field].equals(unsignedFields[field])) {
+        rejectType(`${context}.transaction intent projection changed independent field ${field}`);
+      }
+    }
+    const attachments = decodeOptionValue(
+      unsignedFields.attachments,
+      (payload) => payload,
+      `${context}${TEXT_UNSIGNED_TRANSACTION_PAYLOAD_NORITO}attachments`,
+    );
+    if (attachments !== null) {
+      rejectType(`${context} must not carry transaction attachments`);
+    }
+
+    const instructionOffset = row.unsignedTransactionPayloadNorito.indexOf(
+      row.submitProofInstructionNorito,
+    );
+    if (instructionOffset < 0) {
+      rejectType(`${context}${TEXT_UNSIGNED_TRANSACTION_PAYLOAD_NORITO_DOES_NOT_CONTAIN_THE}byte-complete instruction`);
+    }
+    if (
+      row.unsignedTransactionPayloadNorito.indexOf(
+        Buffer.from(PRIVACY_EXACT12_SUBMIT_PROOF_WIRE_ID_V1, UTF8_ENCODING),
+      ) < 0
+    ) {
+      rejectType(`${context}${TEXT_UNSIGNED_TRANSACTION_PAYLOAD_NORITO_DOES_NOT_CONTAIN_THE}exact submission wire id`);
+    }
+
+    const expectedIntentDigest = Buffer.from(
+      blake3(
+        Buffer.concat([
+          PRIVACY_EXACT12_INTENT_DIGEST_DOMAIN_V1,
+          u64ToLittleEndianBuffer(row.transactionIntentProjectionNorito.length),
+          row.transactionIntentProjectionNorito,
+        ]),
+      ),
+    );
+    if (!expectedIntentDigest.equals(row.transactionIntentDigest)) {
+      rejectType(`${context}.transactionIntentDigest does not match its projection`);
+    }
+
+  }
+
+  validatePrivacyExact12SignedTransactionV1(row, context);
+
+  const transactionHashPreimage = Buffer.concat([
+    u32ToLittleEndianBuffer(0),
+    encodeCompactLength(row.unsignedTransactionPayloadNorito.length),
+    row.unsignedTransactionPayloadNorito,
+  ]);
+  const expectedTransactionHash = Buffer.from(blake2b256(transactionHashPreimage));
+  expectedTransactionHash[31] |= 1;
+  if (!expectedTransactionHash.equals(row.signedTransactionHash)) {
+    rejectType(`${context}.signedTransactionHash does not match the unsigned transaction intent`);
+  }
+}
+
+function validatePrivacyExact12NestedFrameV1(
+  bytes,
+  schemaHash,
+  expectedPaddingLength,
+  context,
+) {
+  const frame = validateNoritoFrame(bytes, {
+    context,
+    expectedSchemaHash: schemaHash,
+    expectedPaddingLength,
+    requireNonEmptyPayload: true,
+  });
+  if (frame.flags !== COMPACT_LEN_FLAG) {
+    rejectError(`${context} must use${TEXT_CANONICAL}compact-length layout flags`);
+  }
+  const canonical = frameNoritoPayload(
+    frame.payload,
+    schemaHash,
+    COMPACT_LEN_FLAG,
+    expectedPaddingLength,
+  );
+  if (!canonical.equals(bytes)) {
+    rejectError(`${context} is not a${TEXT_CANONICAL}uncompressed Norito frame`);
+  }
+  return frame;
+}
+
+function decodePrivacyExact12TaggedPayloadV1(payload, context) {
+  const reader = new BufferReader(payload, context, COMPACT_LEN_FLAG);
+  const tag = reader.readU32LE("tag");
+  const content = readNoritoField(reader, "content");
+  reader.assertEof();
+  const canonical = Buffer.concat([
+    u32ToLittleEndianBuffer(tag),
+    encodeCompactLength(content.length),
+    content,
+  ]);
+  if (!canonical.equals(payload)) {
+    rejectError(`${context} is not a${TEXT_CANONICAL}tagged payload`);
+  }
+  return { tag, content };
+}
+
+function decodePrivacyExact12TransactionPayloadV1(payload, context) {
+  const fields = withNoritoCompactLengths(() =>
+    decodeStructFields(
+      payload,
+      context,
+      PRIVACY_EXACT12_TRANSACTION_PAYLOAD_FIELD_NAMES_V1,
+    ),
+  );
+  assertPrivacyExact12CanonicalStructPayloadV1(
+    payload,
+    fields,
+    PRIVACY_EXACT12_TRANSACTION_PAYLOAD_FIELD_NAMES_V1,
+    context,
+  );
+  return fields;
+}
+
+function assertPrivacyExact12CanonicalStructPayloadV1(
+  payload,
+  fields,
+  fieldNames,
+  context,
+) {
+  const canonical = withNoritoCompactLengths(() =>
+    encodeStructValue(fieldNames.map((field) => [fields[field]])),
+  );
+  if (!canonical.equals(payload)) {
+    rejectError(`${context} contains a non-canonical field layout`);
+  }
+}
+
+function validatePrivacyExact12SignedTransactionV1(row, context) {
+  const signed = row.signedTransactionVersionedNorito;
+  if (signed[0] !== 1) {
+    rejectType(`${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO}must use version 1`);
+  }
+  const payload = signed.subarray(1);
+  const fields = withNoritoCompactLengths(() =>
+    decodeStructFields(
+      payload,
+      `${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO_2}payload`,
+      ["signature", "payload", "multisig_signatures"],
+    ),
+  );
+  assertPrivacyExact12CanonicalStructPayloadV1(
+    payload,
+    fields,
+    ["signature", "payload", "multisig_signatures"],
+    `${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO_2}payload`,
+  );
+  if (fields.signature.length === 0) {
+    rejectType(`${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO}has no signature`);
+  }
+  if (!fields.payload.equals(row.unsignedTransactionPayloadNorito)) {
+    rejectType(`${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO}does not contain the unsigned payload`);
+  }
+  const multisig = decodeOptionValue(
+    fields.multisig_signatures,
+    (entry) => entry,
+    `${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO_2}multisig_signatures`,
+  );
+  if (multisig !== null) {
+    rejectType(`${context}${TEXT_SIGNED_TRANSACTION_VERSIONED_NORITO}must not carry multisig signatures`);
+  }
+}
+
+function normalizePrivacyExact12FixtureBundleInputV1(value) {
+  assertExactObjectKeys(value, ["version", "rows"], WIRE_TYPE_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1);
+  if (value.version !== 1) {
+    rejectType((TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1 + "version" + TEXT_MUST_BE + "exactly 1"));
+  }
+  if (
+    !Array.isArray(value.rows) ||
+    value.rows.length !== PRIVACY_EXACT12_PROTOCOL_IDS_V1.length
+  ) {
+    rejectType(`${TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1}rows${TEXT_MUST_CONTAIN}exactly ${PRIVACY_EXACT12_PROTOCOL_IDS_V1.length} rows`);
+  }
+  preflightPrivacyExact12FixtureBundleInputV1(value.rows);
+  const rows = value.rows.map((row, rowIndex) => {
+    const context = `${TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1}rows[${rowIndex}]`;
+    const normalized = {
+      protocolId: row.protocolId,
+      statementNorito: normalizePrivacyExact12InputBytesV1(
+        row.statementNorito,
+        `${context}.statementNorito`,
+      ),
+      envelopeNorito: normalizePrivacyExact12InputBytesV1(
+        row.envelopeNorito,
+        `${context}.envelopeNorito`,
+      ),
+      submitProofWireId: row.submitProofWireId,
+      submitProofInstructionNorito: normalizePrivacyExact12InputBytesV1(
+        row.submitProofInstructionNorito,
+        `${context}.${TEXT_SUBMIT_PROOF_INSTRUCTION_NORITO_2}`,
+      ),
+      transactionIntentProjectionNorito: normalizePrivacyExact12InputBytesV1(
+        row.transactionIntentProjectionNorito,
+        `${context}.${TEXT_TRANSACTION_INTENT_PROJECTION_NORITO_2}`,
+      ),
+      transactionIntentDigest: normalizePrivacyExact12InputBytesV1(
+        row.transactionIntentDigest,
+        `${context}.transactionIntentDigest`,
+        32,
+      ),
+      unsignedTransactionPayloadNorito: normalizePrivacyExact12InputBytesV1(
+        row.unsignedTransactionPayloadNorito,
+        `${context}.${TEXT_UNSIGNED_TRANSACTION_PAYLOAD_NORITO_3}`,
+      ),
+      signedTransactionVersionedNorito: normalizePrivacyExact12InputBytesV1(
+        row.signedTransactionVersionedNorito,
+        `${context}.signedTransactionVersionedNorito`,
+      ),
+      signedTransactionHash: normalizePrivacyExact12InputBytesV1(
+        row.signedTransactionHash,
+        `${context}.signedTransactionHash`,
+        32,
+      ),
+    };
+    if (typeof normalized.submitProofWireId !== JS_TYPE_STRING) {
+      rejectType(`${context}${TEXT_SUBMIT_PROOF_WIRE_ID_MUST_BE}a string`);
+    }
+    validatePrivacyExact12FixtureRowBindingsV1(normalized, rowIndex, context);
+    return normalized;
+  });
+  return { version: 1, rows };
+}
+
+function preflightPrivacyExact12FixtureBundleInputV1(rows) {
+  let declaredBytes = 0;
+  for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+    const row = rows[rowIndex];
+    const context = `${TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1}rows[${rowIndex}]`;
+    assertExactObjectKeys(row, PRIVACY_EXACT12_PUBLIC_ROW_FIELD_NAMES_V1, context);
+    for (const field of PRIVACY_EXACT12_PUBLIC_ROW_FIELD_NAMES_V1) {
+      if (field === "protocolId" || field === "submitProofWireId") {
+        continue;
+      }
+      const length = binaryByteLength(row[field]);
+      if (length === null) {
+        rejectType(`${context}.${field}${TEXT_MUST_BE}an exact byte sequence`);
+      }
+      declaredBytes += length;
+      if (declaredBytes > PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1) {
+        rejectRange(`${TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1_2}fields exceed the ${PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1}-byte archive limit`);
+      }
+    }
+    if (typeof row.submitProofWireId !== JS_TYPE_STRING) {
+      rejectType(`${context}${TEXT_SUBMIT_PROOF_WIRE_ID_MUST_BE}a string`);
+    }
+    declaredBytes += Buffer.byteLength(row.submitProofWireId, UTF8_ENCODING);
+    if (declaredBytes > PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1) {
+      rejectRange(`${TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1_2}fields exceed the ${PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1}-byte archive limit`);
+    }
+  }
+}
+
+function normalizePrivacyExact12InputBytesV1(value, context, exactLength = null) {
+  let bytes;
+  if (Buffer.isBuffer(value)) {
+    bytes = Buffer.from(value);
+  } else if (ArrayBuffer.isView(value)) {
+    bytes = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+    bytes = Buffer.from(bytes);
+  } else if (value instanceof ArrayBuffer) {
+    bytes = Buffer.from(value.slice(0));
+  } else if (Array.isArray(value)) {
+    bytes = Buffer.allocUnsafe(value.length);
+    for (let index = 0; index < value.length; index += 1) {
+      const byte = value[index];
+      if (!Number.isInteger(byte) || byte < 0 || byte > 0xff) {
+        rejectType(`${context}[${index}]${TEXT_MUST_BE}an unsigned byte`);
+      }
+      bytes[index] = byte;
+    }
+  } else {
+    rejectType(`${context}${TEXT_MUST_BE}an exact byte sequence`);
+  }
+  if (exactLength === null && bytes.length === 0) {
+    rejectType(`${context}${TEXT_MUST_NOT_BE}empty`);
+  }
+  if (exactLength !== null && bytes.length !== exactLength) {
+    rejectType(`${context}${TEXT_MUST_CONTAIN_EXACTLY}${exactLength} bytes`);
+  }
+  return bytes;
+}
+
+function encodePrivacyExact12FixtureBundleCanonicalV1(bundle) {
+  const payload = withNoritoCompactLengths(() =>
+    encodeStructValue([
+      [encodeU32Value(bundle.version, (TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1 + "version"))],
+      [
+        encodeNoritoVec(bundle.rows, (row, rowIndex) =>
+          encodePrivacyExact12FixtureRowV1(row, rowIndex),
+        ),
+      ],
+    ]),
+  );
+  const archive = frameNoritoPayload(
+    payload,
+    PRIVACY_EXACT12_FIXTURE_BUNDLE_SCHEMA_HASH_V1,
+    COMPACT_LEN_FLAG,
+    0,
+  );
+  if (archive.length > PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1) {
+    rejectRange(`${TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1_2}archive exceeds ${PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1} bytes`);
+  }
+  return archive;
+}
+
+function encodePrivacyExact12FixtureRowV1(row, rowIndex) {
+  const context = `${TEXT_PRIVACY_EXACT12_FIXTURE_BUNDLE_V1}rows[${rowIndex}]`;
+  return encodeStructValue([
+    [encodeU32Value(rowIndex, `${context}.protocol_id`)],
+    [encodeByteVecValue(row.statementNorito, `${context}.statement_norito`)],
+    [encodeByteVecValue(row.envelopeNorito, `${context}.envelope_norito`)],
+    [encodeNoritoStringValue(row.submitProofWireId)],
+    [
+      encodeByteVecValue(
+        row.submitProofInstructionNorito,
+        `${context}.${TEXT_SUBMIT_PROOF_INSTRUCTION_NORITO}`,
+      ),
+    ],
+    [
+      encodeByteVecValue(
+        row.transactionIntentProjectionNorito,
+        `${context}${TEXT_TRANSACTION_INTENT_PROJECTION_NORITO}`,
+      ),
+    ],
+    [
+      encodeFixedBytesValue(
+        row.transactionIntentDigest,
+        32,
+        `${context}.${TEXT_TRANSACTION_INTENT}digest`,
+      ),
+    ],
+    [
+      encodeByteVecValue(
+        row.unsignedTransactionPayloadNorito,
+        `${context}${TEXT_UNSIGNED_TRANSACTION_PAYLOAD_NORITO_2}`,
+      ),
+    ],
+    [
+      encodeByteVecValue(
+        row.signedTransactionVersionedNorito,
+        `${context}${TEXT_SIGNED_TRANSACTION}versioned_norito`,
+      ),
+    ],
+    [
+      encodeFixedBytesValue(
+        row.signedTransactionHash,
+        32,
+        `${context}${TEXT_SIGNED_TRANSACTION}hash`,
+      ),
+    ],
+  ]);
+}
+
+function externalizePrivacyExact12FixtureBundleV1(bundle) {
+  return {
+    version: bundle.version,
+    rows: bundle.rows.map((row) => ({
+      protocolId: row.protocolId,
+      statementNorito: Uint8Array.from(row.statementNorito),
+      envelopeNorito: Uint8Array.from(row.envelopeNorito),
+      submitProofWireId: row.submitProofWireId,
+      submitProofInstructionNorito: Uint8Array.from(
+        row.submitProofInstructionNorito,
+      ),
+      transactionIntentProjectionNorito: Uint8Array.from(
+        row.transactionIntentProjectionNorito,
+      ),
+      transactionIntentDigest: Uint8Array.from(row.transactionIntentDigest),
+      unsignedTransactionPayloadNorito: Uint8Array.from(
+        row.unsignedTransactionPayloadNorito,
+      ),
+      signedTransactionVersionedNorito: Uint8Array.from(
+        row.signedTransactionVersionedNorito,
+      ),
+      signedTransactionHash: Uint8Array.from(row.signedTransactionHash),
+    })),
+  };
 }
 
 function isBinaryLike(value) {
@@ -487,1458 +2355,241 @@ function isBinaryLike(value) {
   );
 }
 
-function toBuffer(value) {
-  if (Buffer.isBuffer(value)) {
-    return value;
+function assertWellFormedUtf16(value, context) {
+  for (let index = 0; index < value.length; index += 1) {
+    const codeUnit = value.charCodeAt(index);
+    if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) {
+        rejectType(`${context}${TEXT_MUST_NOT_CONTAIN}unpaired UTF-16 surrogates`);
+      }
+      index += 1;
+    } else if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+      rejectType(`${context}${TEXT_MUST_NOT_CONTAIN}unpaired UTF-16 surrogates`);
+    }
   }
-  if (ArrayBuffer.isView(value)) {
-    return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-  }
-  if (value instanceof ArrayBuffer) {
-    return Buffer.from(value);
-  }
-  throw new TypeError("bytes must be a Buffer, ArrayBuffer, or typed array");
 }
 
-function encodePureJsInstruction(instruction) {
-  if (!isPlainObject(instruction)) {
-    throw new TypeError("instruction must be a JSON object");
-  }
-  if (isPlainObject(instruction.Mint)) {
-    if (isPlainObject(instruction.Mint.Asset)) {
-      const body = encodeAssetInstructionBody(instruction.Mint.Asset, "Mint.Asset");
-      return encodeEnumInstruction("iroha.mint", 0, body);
-    }
-    if (isPlainObject(instruction.Mint.TriggerRepetitions)) {
-      const body = encodeTriggerRepetitionsBody(
-        instruction.Mint.TriggerRepetitions,
-        "Mint.TriggerRepetitions",
-      );
-      return encodeEnumInstruction("iroha.mint", 1, body);
-    }
-  }
-  if (isPlainObject(instruction.Burn)) {
-    if (isPlainObject(instruction.Burn.Asset)) {
-      const body = encodeAssetInstructionBody(instruction.Burn.Asset, "Burn.Asset");
-      return encodeEnumInstruction("iroha.burn", 0, body);
-    }
-    if (isPlainObject(instruction.Burn.TriggerRepetitions)) {
-      const body = encodeTriggerRepetitionsBody(
-        instruction.Burn.TriggerRepetitions,
-        "Burn.TriggerRepetitions",
-      );
-      return encodeEnumInstruction("iroha.burn", 1, body);
-    }
-  }
-  if (isPlainObject(instruction.Transfer) && isPlainObject(instruction.Transfer.Asset)) {
-    const body = encodeTransferAssetBody(instruction.Transfer.Asset);
-    return encodeEnumInstruction("iroha.transfer", 2, body);
-  }
-  if (isPlainObject(instruction.Transfer) && isPlainObject(instruction.Transfer.Domain)) {
-    return encodeEnumInstruction(
-      "iroha.transfer",
-      0,
-      encodeTransferObjectBody(
-        instruction.Transfer.Domain,
-        "Transfer.Domain",
-        encodeAccountIdValue,
-        encodeDomainIdValue,
-        encodeAccountIdValue,
-        true,
-      ),
-    );
-  }
+function normalizeStrictCancelAssetLockV1(value) {
+  const prototype =
+    value !== null && typeof value === JS_TYPE_OBJECT
+      ? Object.getPrototypeOf(value)
+      : undefined;
   if (
-    isPlainObject(instruction.Transfer) &&
-    isPlainObject(instruction.Transfer.AssetDefinition)
+    prototype !== Object.prototype &&
+    prototype !== null
   ) {
-    return encodeEnumInstruction(
-      "iroha.transfer",
-      1,
-      encodeTransferObjectBody(
-        instruction.Transfer.AssetDefinition,
-        "Transfer.AssetDefinition",
-        encodeAccountIdValue,
-        encodeAssetDefinitionIdValue,
-        encodeAccountIdValue,
-      ),
-    );
+    rejectType((TEXT_CANCEL_ASSET_LOCK_V1_2 + "must be a plain object"));
   }
-  if (isPlainObject(instruction.Transfer) && isPlainObject(instruction.Transfer.Nft)) {
-    return encodeEnumInstruction(
-      "iroha.transfer",
-      3,
-      encodeTransferObjectBody(
-        instruction.Transfer.Nft,
-        "Transfer.Nft",
-        encodeAccountIdValue,
-        encodeNftIdValue,
-        encodeAccountIdValue,
-      ),
-    );
-  }
-  if (isPlainObject(instruction.Register) && isPlainObject(instruction.Register.Domain)) {
-    return encodeEnumInstruction(
-      "iroha.register",
-      1,
-      encodeNoritoField(encodeNewDomainValue(instruction.Register.Domain, "Register.Domain")),
-    );
-  }
-  if (isPlainObject(instruction.Register) && isPlainObject(instruction.Register.Account)) {
-    return encodeEnumInstruction(
-      "iroha.register",
-      2,
-      encodeNoritoField(encodeNewAccountValue(instruction.Register.Account, "Register.Account")),
-    );
-  }
-  if (isPlainObject(instruction.ExecuteTrigger)) {
-    const payload = encodeExecuteTriggerPayload(instruction.ExecuteTrigger);
-    return encodeInstructionEnvelope("iroha.execute_trigger", payload);
-  }
-  if (isPlainObject(instruction.Custom)) {
-    return encodeInstructionEnvelope(
-      "iroha.custom",
-      encodeCustomInstructionPayload(instruction.Custom),
-    );
-  }
-  if (isPlainObject(instruction.Multisig)) {
-    return encodeInstructionEnvelope(
-      "iroha.custom",
-      encodeCustomInstructionPayload({ payload: instruction.Multisig }),
-    );
-  }
-  if (isPlainObject(instruction.MultisigRegister)) {
-    return encodeInstructionEnvelope(
-      "iroha.custom",
-      encodeCustomInstructionPayload({ payload: { Register: instruction.MultisigRegister } }),
-    );
-  }
-  if (isPlainObject(instruction.MultisigPropose)) {
-    return encodeInstructionEnvelope(
-      "iroha.custom",
-      encodeCustomInstructionPayload({ payload: { Propose: instruction.MultisigPropose } }),
-    );
-  }
-  if (isPlainObject(instruction.MultisigApprove)) {
-    return encodeInstructionEnvelope(
-      "iroha.custom",
-      encodeCustomInstructionPayload({ payload: { Approve: instruction.MultisigApprove } }),
-    );
-  }
-  if (isPlainObject(instruction.MultisigCancel)) {
-    return encodeInstructionEnvelope(
-      "iroha.custom",
-      encodeCustomInstructionPayload({ payload: { Cancel: instruction.MultisigCancel } }),
-    );
-  }
-  if (isPlainObject(instruction.Kaigi)) {
-    return encodeKaigiInstruction(instruction.Kaigi);
-  }
-  if (isPlainObject(instruction.zk)) {
-    return encodeZkInstruction(instruction.zk);
-  }
-  if (instruction.RegisterRwa || instruction.TransferRwa || instruction.MergeRwas) {
-    return encodeRwaInstruction(instruction);
-  }
+  const keys = Reflect.ownKeys(value);
   if (
-    instruction.RedeemRwa ||
-    instruction.FreezeRwa ||
-    instruction.UnfreezeRwa ||
-    instruction.HoldRwa ||
-    instruction.ReleaseRwa ||
-    instruction.ForceTransferRwa ||
-    instruction.SetRwaControls ||
-    instruction.SetRwaKeyValue ||
-    instruction.RemoveRwaKeyValue
+    keys.length !== 2 ||
+    !keys.includes("escrow_id") ||
+    !keys.includes(WIRE_FIELD_EXPECTED_REMAINING_AMOUNT)
   ) {
-    return encodeRwaInstruction(instruction);
+    rejectType((TEXT_CANCEL_ASSET_LOCK_V1_2 + "must contain exactly escrow_id and " + TEXT_EXPECTED_REMAINING_AMOUNT));
   }
-  if (
-    instruction.ProposeDeployContract ||
-    instruction.CastZkBallot ||
-    instruction.CastPlainBallot ||
-    instruction.EnactReferendum ||
-    instruction.FinalizeReferendum ||
-    instruction.PersistCouncilForEpoch
-  ) {
-    return encodeGovernanceInstruction(instruction);
+
+  const { escrow_id: escrowId, expected_remaining_amount: expectedRemainingAmount } =
+    value;
+  if (typeof escrowId !== JS_TYPE_STRING) {
+    rejectType((TEXT_CANCEL_ASSET_LOCK_V1 + "escrow_id" + TEXT_MUST_BE + "a string"));
   }
-  if (
-    instruction.ClaimTwitterFollowReward ||
-    instruction.SendToTwitter ||
-    instruction.CancelTwitterEscrow
-  ) {
-    return encodeSocialInstruction(instruction);
+  assertWellFormedUtf16(escrowId, (TEXT_CANCEL_ASSET_LOCK_V1 + "escrow_id"));
+  const hashMatch = CANONICAL_HASH_LITERAL_RE.exec(escrowId);
+  if (hashMatch === null) {
+    rejectType((TEXT_CANCEL_ASSET_LOCK_V1 + "escrow_id must be one" + TEXT_CANONICAL + "uppercase checksummed hash literal"));
   }
-  if (
-    instruction.RegisterSmartContractCode ||
-    instruction.RegisterSmartContractBytes ||
-    instruction.DeactivateContractInstance ||
-    instruction.ActivateContractInstance ||
-    instruction.RemoveSmartContractBytes
-  ) {
-    return encodeSmartContractInstruction(instruction);
+  const [, hashBody, checksum] = hashMatch;
+  const expectedChecksum = computeHashLiteralCrc("hash", hashBody);
+  if (checksum !== expectedChecksum) {
+    rejectType(`${TEXT_CANCEL_ASSET_LOCK_V1}escrow_id has invalid checksum; expected ${expectedChecksum}`);
   }
-  throw new Error(
-    `Internal Norito canonicalization supports ${SUPPORTED_JS_CANONICALIZATION_INSTRUCTIONS.join(", ")}. Received ${describeInstructionShape(instruction)}.`,
+  const hashBytes = Buffer.from(hashBody, HEX_ENCODING);
+  if ((hashBytes[hashBytes.length - 1] & 1) === 0) {
+    rejectType((TEXT_CANCEL_ASSET_LOCK_V1 + "escrow_id" + TEXT_MUST_USE_A_NATIVE_HASH_WITH_ITS_MARKER_BIT_SET_2));
+  }
+
+  if (typeof expectedRemainingAmount !== JS_TYPE_STRING) {
+    rejectType((TEXT_CANCEL_ASSET_LOCK_V1 + "expected_remaining_amount must be a" + TEXT_CANONICAL + "quantity string"));
+  }
+  assertWellFormedUtf16(
+    expectedRemainingAmount,
+    (TEXT_CANCEL_ASSET_LOCK_V1 + TEXT_EXPECTED_REMAINING_AMOUNT),
   );
-}
-
-function decodePureJsInstruction(buffer) {
-  const { wireId, payload } = decodeInstructionEnvelope(buffer);
-  switch (wireId) {
-    case "iroha.mint":
-      return { Mint: decodeMintPayload(payload) };
-    case "iroha.burn":
-      return { Burn: decodeBurnPayload(payload) };
-    case "iroha.register":
-      return { Register: decodeRegisterPayload(payload) };
-    case "iroha.transfer":
-      return { Transfer: decodeTransferPayload(payload) };
-    case "iroha.custom":
-      return { Custom: decodeCustomInstructionPayload(payload) };
-    case "iroha.execute_trigger":
-      return { ExecuteTrigger: decodeExecuteTriggerPayload(payload) };
-    case "iroha.rwa":
-      return decodeRwaInstructionPayload(payload);
-    case "iroha_data_model::isi::governance::ProposeDeployContract":
-    case "iroha_data_model::isi::governance::CastZkBallot":
-    case "iroha_data_model::isi::governance::CastPlainBallot":
-    case "iroha_data_model::isi::governance::EnactReferendum":
-    case "iroha_data_model::isi::governance::FinalizeReferendum":
-    case "iroha_data_model::isi::governance::PersistCouncilForEpoch":
-      return decodeGovernanceInstructionPayload(wireId, payload);
-    case "iroha_data_model::isi::social::ClaimTwitterFollowReward":
-    case "iroha_data_model::isi::social::SendToTwitter":
-    case "iroha_data_model::isi::social::CancelTwitterEscrow":
-      return decodeSocialInstructionPayload(wireId, payload);
-    case "iroha_data_model::isi::smart_contract_code::RegisterSmartContractCode":
-    case "iroha_data_model::isi::smart_contract_code::RegisterSmartContractBytes":
-    case "iroha_data_model::isi::smart_contract_code::DeactivateContractInstance":
-    case "iroha_data_model::isi::smart_contract_code::ActivateContractInstance":
-    case "iroha_data_model::isi::smart_contract_code::RemoveSmartContractBytes":
-      return decodeSmartContractInstructionPayload(wireId, payload);
-    case "iroha_data_model::isi::kaigi::CreateKaigi":
-    case "iroha_data_model::isi::kaigi::JoinKaigi":
-    case "iroha_data_model::isi::kaigi::LeaveKaigi":
-    case "iroha_data_model::isi::kaigi::EndKaigi":
-    case "iroha_data_model::isi::kaigi::RecordKaigiUsage":
-    case "iroha_data_model::isi::kaigi::SetKaigiRelayManifest":
-    case "iroha_data_model::isi::kaigi::RegisterKaigiRelay":
-      return decodeKaigiInstructionPayload(wireId, payload);
-    case "iroha_data_model::isi::zk::RegisterZkAsset":
-    case "zk::ScheduleConfidentialPolicyTransition":
-    case "zk::CancelConfidentialPolicyTransition":
-    case "iroha_data_model::isi::zk::Shield":
-    case "iroha_data_model::isi::zk::ZkTransfer":
-    case "iroha_data_model::isi::zk::Unshield":
-    case "iroha_data_model::isi::zk::CreateElection":
-    case "iroha_data_model::isi::zk::SubmitBallot":
-    case "iroha_data_model::isi::zk::FinalizeElection":
-      return decodeZkInstructionPayload(wireId, payload);
-    default:
-      const cached = getCachedInstruction(buffer);
-      if (cached !== null) {
-        return cached;
-      }
-      throw new Error(
-        `Internal Norito decoder does not support ${wireId}. Run \`npm run build:native\` for full instruction coverage.`,
-      );
+  const quantity = NumericV1.decodeQuantityJson(expectedRemainingAmount);
+  if (quantity.mantissa <= 0n) {
+    rejectRange((TEXT_CANCEL_ASSET_LOCK_V1 + "expected_remaining_amount" + TEXT_MUST_BE_GREATER_THAN_ZERO));
   }
-}
 
-function decodeInstructionEnvelope(bytes) {
-  const outer = decodeNoritoFrame(bytes, "instruction", INSTRUCTION_BOX_SCHEMA_HASH);
-  const outerReader = new BufferReader(outer.payload, "instruction.outer");
-  const wireId = decodeStringValue(
-    readNoritoField(outerReader, "wire"),
-    "instruction.outer.wire",
-  );
-  const innerField = readNoritoField(outerReader, "inner");
-  const innerReader = new BufferReader(innerField, "instruction.outer.inner");
-  const innerBytes = readNoritoField(innerReader, "frame");
-  innerReader.assertEof();
-  outerReader.assertEof();
-  const inner = decodeNoritoFrame(
-    innerBytes,
-    "instruction.inner",
-    INNER_SCHEMA_HASH_BY_WIRE_ID[wireId] ?? null,
-  );
-  return { wireId, payload: inner.payload };
-}
-
-function encodeInstructionEnvelope(wireId, innerPayload) {
-  const innerSchemaHash = INNER_SCHEMA_HASH_BY_WIRE_ID[wireId];
-  if (!innerSchemaHash) {
-    throw new Error(`Internal Norito canonicalization does not know the schema hash for ${wireId}`);
-  }
-  const innerFrame = frameNoritoPayload(
-    innerPayload,
-    innerSchemaHash,
-    0,
-    INNER_HEADER_PADDING_BY_WIRE_ID[wireId] ?? 0,
-  );
-  const outerPayload = Buffer.concat([
-    encodeNoritoField(encodeNoritoStringValue(wireId)),
-    encodeNoritoField(encodeNoritoField(innerFrame)),
-  ]);
-  return frameNoritoPayload(outerPayload, INSTRUCTION_BOX_SCHEMA_HASH);
-}
-
-function encodeEnumInstruction(wireId, variantIndex, bodyPayload) {
-  const innerPayload = Buffer.concat([
-    u32ToLittleEndianBuffer(variantIndex),
-    encodeNoritoField(bodyPayload),
-  ]);
-  return encodeInstructionEnvelope(wireId, innerPayload);
-}
-
-function decodeMintPayload(payload) {
-  const reader = new BufferReader(payload, "Mint");
-  const variantIndex = reader.readU32LE("variantIndex");
-  const body = readNoritoField(reader, "body");
-  reader.assertEof();
-  switch (variantIndex) {
-    case 0:
-      return { Asset: decodeAssetInstructionBody(body, "Mint.Asset") };
-    case 1:
-      return {
-        TriggerRepetitions: decodeTriggerRepetitionsBody(body, "Mint.TriggerRepetitions"),
-      };
-    default:
-      throw new Error(`Internal Norito decoder does not support Mint variant ${variantIndex}`);
-  }
-}
-
-function decodeBurnPayload(payload) {
-  const reader = new BufferReader(payload, "Burn");
-  const variantIndex = reader.readU32LE("variantIndex");
-  const body = readNoritoField(reader, "body");
-  reader.assertEof();
-  switch (variantIndex) {
-    case 0:
-      return { Asset: decodeAssetInstructionBody(body, "Burn.Asset") };
-    case 1:
-      return {
-        TriggerRepetitions: decodeTriggerRepetitionsBody(body, "Burn.TriggerRepetitions"),
-      };
-    default:
-      throw new Error(`Internal Norito decoder does not support Burn variant ${variantIndex}`);
-  }
-}
-
-function decodeTransferPayload(payload) {
-  const reader = new BufferReader(payload, "Transfer");
-  const variantIndex = reader.readU32LE("variantIndex");
-  const body = readNoritoField(reader, "body");
-  reader.assertEof();
-  switch (variantIndex) {
-    case 0:
-      return {
-        Domain: decodeTransferObjectBody(
-          body,
-          "Transfer.Domain",
-          decodeAccountIdValue,
-          decodeDomainIdValue,
-          decodeAccountIdValue,
-          true,
-        ),
-      };
-    case 1:
-      return {
-        AssetDefinition: decodeTransferObjectBody(
-          body,
-          "Transfer.AssetDefinition",
-          decodeAccountIdValue,
-          decodeAssetDefinitionIdValue,
-          decodeAccountIdValue,
-        ),
-      };
-    case 2:
-      return { Asset: decodeTransferAssetBody(body) };
-    case 3:
-      return {
-        Nft: decodeTransferObjectBody(
-          body,
-          "Transfer.Nft",
-          decodeAccountIdValue,
-          decodeNftIdValue,
-          decodeAccountIdValue,
-        ),
-      };
-    default:
-      throw new Error(
-        `Internal Norito decoder does not support Transfer variant ${variantIndex}.`,
-      );
-  }
-}
-
-function decodeRegisterPayload(payload) {
-  const reader = new BufferReader(payload, "Register");
-  const variantIndex = reader.readU32LE("variantIndex");
-  const body = readNoritoField(reader, "body");
-  reader.assertEof();
-  switch (variantIndex) {
-    case 1:
-      return {
-        Domain: decodeNewDomainValue(
-          unwrapStructBody(body, "Register.Domain"),
-          "Register.Domain",
-        ),
-      };
-    case 2:
-      return {
-        Account: decodeNewAccountValue(
-          unwrapStructBody(body, "Register.Account"),
-          "Register.Account",
-        ),
-      };
-    default:
-      throw new Error(
-        `Internal Norito decoder does not support Register variant ${variantIndex}.`,
-      );
-  }
-}
-
-function unwrapStructBody(payload, context) {
-  const reader = new BufferReader(payload, `${context}.outer`);
-  const inner = readNoritoField(reader, "value");
-  reader.assertEof();
-  return inner;
-}
-
-function decodeGovernanceInstructionPayload(wireId, payload) {
-  switch (wireId) {
-    case "iroha_data_model::isi::governance::ProposeDeployContract": {
-      const fields = decodeStructFields(payload, "ProposeDeployContract", [
-        "contract_address",
-        "code_hash_hex",
-        "abi_hash_hex",
-        "abi_version",
-        "window",
-        "mode",
-        "limits",
-      ]);
-      const decoded = {
-        contract_address: decodeStringValue(
-          fields.contract_address,
-          "ProposeDeployContract.contract_address",
-        ),
-        code_hash_hex: decodeStringValue(fields.code_hash_hex, "ProposeDeployContract.code_hash_hex"),
-        abi_hash_hex: decodeStringValue(fields.abi_hash_hex, "ProposeDeployContract.abi_hash_hex"),
-        abi_version: decodeStringValue(fields.abi_version, "ProposeDeployContract.abi_version"),
-      };
-      const window = decodeOptionValue(fields.window, decodeAtWindowValue, "ProposeDeployContract.window");
-      const mode = decodeOptionValue(fields.mode, decodeVotingModeValue, "ProposeDeployContract.mode");
-      const limits = decodeOptionValue(fields.limits, decodeJsonValue, "ProposeDeployContract.limits");
-      if (window !== null) {
-        decoded.window = window;
-      }
-      if (mode !== null) {
-        decoded.mode = mode;
-      }
-      if (limits !== null) {
-        decoded.limits = limits;
-      }
-      return { ProposeDeployContract: decoded };
-    }
-    case "iroha_data_model::isi::governance::CastZkBallot": {
-      const fields = decodeStructFields(payload, "CastZkBallot", [
-        "election_id",
-        "proof_b64",
-        "public_inputs_json",
-      ]);
-      return {
-        CastZkBallot: {
-          election_id: decodeStringValue(fields.election_id, "CastZkBallot.election_id"),
-          proof_b64: decodeStringValue(fields.proof_b64, "CastZkBallot.proof_b64"),
-          public_inputs_json: decodeStringValue(
-            fields.public_inputs_json,
-            "CastZkBallot.public_inputs_json",
-          ),
-        },
-      };
-    }
-    case "iroha_data_model::isi::governance::CastPlainBallot": {
-      const fields = decodeStructFields(payload, "CastPlainBallot", [
-        "referendum_id",
-        "owner",
-        "amount",
-        "duration_blocks",
-        "direction",
-      ]);
-      return {
-        CastPlainBallot: {
-          referendum_id: decodeStringValue(fields.referendum_id, "CastPlainBallot.referendum_id"),
-          owner: decodeAccountIdValue(fields.owner, "CastPlainBallot.owner"),
-          amount: decodeU128StringValue(fields.amount, "CastPlainBallot.amount"),
-          duration_blocks: decodeU64NumberValue(
-            fields.duration_blocks,
-            "CastPlainBallot.duration_blocks",
-          ),
-          direction: decodeU8Value(fields.direction, "CastPlainBallot.direction"),
-        },
-      };
-    }
-    case "iroha_data_model::isi::governance::EnactReferendum": {
-      const fields = decodeStructFields(payload, "EnactReferendum", [
-        "referendum_id",
-        "preimage_hash",
-        "at_window",
-      ]);
-      return {
-        EnactReferendum: {
-          referendum_id: Array.from(
-            decodeFixedBytesValue(fields.referendum_id, 32, "EnactReferendum.referendum_id"),
-          ),
-          preimage_hash: Array.from(
-            decodeFixedBytesValue(fields.preimage_hash, 32, "EnactReferendum.preimage_hash"),
-          ),
-          at_window: decodeAtWindowValue(fields.at_window, "EnactReferendum.at_window"),
-        },
-      };
-    }
-    case "iroha_data_model::isi::governance::FinalizeReferendum": {
-      const fields = decodeStructFields(payload, "FinalizeReferendum", [
-        "referendum_id",
-        "proposal_id",
-      ]);
-      return {
-        FinalizeReferendum: {
-          referendum_id: decodeStringValue(fields.referendum_id, "FinalizeReferendum.referendum_id"),
-          proposal_id: Array.from(
-            decodeFixedBytesValue(fields.proposal_id, 32, "FinalizeReferendum.proposal_id"),
-          ),
-        },
-      };
-    }
-    case "iroha_data_model::isi::governance::PersistCouncilForEpoch": {
-      const fields = decodeStructFields(payload, "PersistCouncilForEpoch", [
-        "epoch",
-        "members",
-        "alternates",
-        "verified",
-        "candidates_count",
-        "derived_by",
-      ]);
-      return {
-        PersistCouncilForEpoch: {
-          epoch: decodeU64NumberValue(fields.epoch, "PersistCouncilForEpoch.epoch"),
-          members: decodeNoritoVec(
-            fields.members,
-            (entry, index) =>
-              decodeAccountIdValue(entry, `PersistCouncilForEpoch.members[${index}]`),
-            "PersistCouncilForEpoch.members",
-          ),
-          alternates: decodeNoritoVec(
-            fields.alternates,
-            (entry, index) =>
-              decodeAccountIdValue(entry, `PersistCouncilForEpoch.alternates[${index}]`),
-            "PersistCouncilForEpoch.alternates",
-          ),
-          verified: decodeU32Value(fields.verified, "PersistCouncilForEpoch.verified"),
-          candidates_count: decodeU32Value(
-            fields.candidates_count,
-            "PersistCouncilForEpoch.candidates_count",
-          ),
-          derived_by: decodeCouncilDerivationKindValue(
-            fields.derived_by,
-            "PersistCouncilForEpoch.derived_by",
-          ),
-        },
-      };
-    }
-    default:
-      throw new Error(`unsupported governance wire id ${wireId}`);
-  }
-}
-
-function decodeSocialInstructionPayload(wireId, payload) {
-  switch (wireId) {
-    case "iroha_data_model::isi::social::ClaimTwitterFollowReward": {
-      const fields = decodeStructFields(payload, "ClaimTwitterFollowReward", ["binding_hash"]);
-      return {
-        ClaimTwitterFollowReward: {
-          binding_hash: decodeKeyedHashValue(
-            fields.binding_hash,
-            "ClaimTwitterFollowReward.binding_hash",
-          ),
-        },
-      };
-    }
-    case "iroha_data_model::isi::social::SendToTwitter": {
-      const fields = decodeStructFields(payload, "SendToTwitter", ["binding_hash", "amount"]);
-      return {
-        SendToTwitter: {
-          binding_hash: decodeKeyedHashValue(fields.binding_hash, "SendToTwitter.binding_hash"),
-          amount: decodeNumericValue(fields.amount, "SendToTwitter.amount"),
-        },
-      };
-    }
-    case "iroha_data_model::isi::social::CancelTwitterEscrow": {
-      const fields = decodeStructFields(payload, "CancelTwitterEscrow", ["binding_hash"]);
-      return {
-        CancelTwitterEscrow: {
-          binding_hash: decodeKeyedHashValue(
-            fields.binding_hash,
-            "CancelTwitterEscrow.binding_hash",
-          ),
-        },
-      };
-    }
-    default:
-      throw new Error(`unsupported social wire id ${wireId}`);
-  }
-}
-
-function decodeSmartContractInstructionPayload(wireId, payload) {
-  switch (wireId) {
-    case "iroha_data_model::isi::smart_contract_code::RegisterSmartContractCode": {
-      const fields = decodeStructFields(payload, "RegisterSmartContractCode", ["manifest"]);
-      return {
-        RegisterSmartContractCode: {
-          manifest: decodeContractManifestValue(
-            fields.manifest,
-            "RegisterSmartContractCode.manifest",
-          ),
-        },
-      };
-    }
-    case "iroha_data_model::isi::smart_contract_code::RegisterSmartContractBytes": {
-      const fields = decodeStructFields(payload, "RegisterSmartContractBytes", [
-        "code_hash",
-        "code",
-      ]);
-      return {
-        RegisterSmartContractBytes: {
-          code_hash: decodeHashValue(fields.code_hash, "RegisterSmartContractBytes.code_hash"),
-          code: decodeByteVecAsBase64(fields.code, "RegisterSmartContractBytes.code"),
-        },
-      };
-    }
-    case "iroha_data_model::isi::smart_contract_code::DeactivateContractInstance": {
-      const fields = decodeStructFields(payload, "DeactivateContractInstance", [
-        "contract_address",
-        "reason",
-      ]);
-      return {
-        DeactivateContractInstance: {
-          contract_address: decodeStringValue(
-            fields.contract_address,
-            "DeactivateContractInstance.contract_address",
-          ),
-          reason: decodeOptionValue(
-            fields.reason,
-            decodeStringValue,
-            "DeactivateContractInstance.reason",
-          ),
-        },
-      };
-    }
-    case "iroha_data_model::isi::smart_contract_code::ActivateContractInstance": {
-      const fields = decodeStructFields(payload, "ActivateContractInstance", [
-        "contract_address",
-        "code_hash",
-      ]);
-      return {
-        ActivateContractInstance: {
-          contract_address: decodeStringValue(
-            fields.contract_address,
-            "ActivateContractInstance.contract_address",
-          ),
-          code_hash: decodeHashValue(fields.code_hash, "ActivateContractInstance.code_hash"),
-        },
-      };
-    }
-    case "iroha_data_model::isi::smart_contract_code::RemoveSmartContractBytes": {
-      const fields = decodeStructFields(payload, "RemoveSmartContractBytes", [
-        "code_hash",
-        "reason",
-      ]);
-      return {
-        RemoveSmartContractBytes: {
-          code_hash: decodeHashValue(fields.code_hash, "RemoveSmartContractBytes.code_hash"),
-          reason: decodeOptionValue(
-            fields.reason,
-            decodeStringValue,
-            "RemoveSmartContractBytes.reason",
-          ),
-        },
-      };
-    }
-    default:
-      throw new Error(`unsupported smart-contract wire id ${wireId}`);
-  }
-}
-
-function decodeKaigiInstructionPayload(wireId, payload) {
-  switch (wireId) {
-    case "iroha_data_model::isi::kaigi::CreateKaigi": {
-      const fields = decodeStructFields(payload, "Kaigi.CreateKaigi", [
-        "call",
-        "commitment",
-        "nullifier",
-        "roster_root",
-        "proof",
-      ]);
-      return {
-        Kaigi: {
-          CreateKaigi: {
-            call: decodeNewKaigiPayload(fields.call, "Kaigi.CreateKaigi.call"),
-            commitment: decodeOptionValue(
-              fields.commitment,
-              decodeKaigiParticipantCommitmentValue,
-              "Kaigi.CreateKaigi.commitment",
-            ),
-            nullifier: decodeOptionValue(
-              fields.nullifier,
-              decodeKaigiParticipantNullifierValue,
-              "Kaigi.CreateKaigi.nullifier",
-            ),
-            roster_root: decodeOptionValue(
-              fields.roster_root,
-              decodeHashValue,
-              "Kaigi.CreateKaigi.roster_root",
-            ),
-            proof: decodeOptionValue(
-              fields.proof,
-              decodeByteVecAsBase64,
-              "Kaigi.CreateKaigi.proof",
-            ),
-          },
-        },
-      };
-    }
-    case "iroha_data_model::isi::kaigi::JoinKaigi":
-    case "iroha_data_model::isi::kaigi::LeaveKaigi": {
-      const fields = decodeStructFields(payload, `Kaigi.${wireId}`, [
-        "call_id",
-        "participant",
-        "commitment",
-        "nullifier",
-        "roster_root",
-        "proof",
-      ]);
-      const name = wireId.endsWith("JoinKaigi") ? "JoinKaigi" : "LeaveKaigi";
-      return {
-        Kaigi: {
-          [name]: {
-            call_id: decodeKaigiIdValue(fields.call_id, `Kaigi.${name}.call_id`),
-            participant: decodeAccountIdValue(
-              fields.participant,
-              `Kaigi.${name}.participant`,
-            ),
-            commitment: decodeOptionValue(
-              fields.commitment,
-              decodeKaigiParticipantCommitmentValue,
-              `Kaigi.${name}.commitment`,
-            ),
-            nullifier: decodeOptionValue(
-              fields.nullifier,
-              decodeKaigiParticipantNullifierValue,
-              `Kaigi.${name}.nullifier`,
-            ),
-            roster_root: decodeOptionValue(
-              fields.roster_root,
-              decodeHashValue,
-              `Kaigi.${name}.roster_root`,
-            ),
-            proof: decodeOptionValue(
-              fields.proof,
-              decodeByteVecAsBase64,
-              `Kaigi.${name}.proof`,
-            ),
-          },
-        },
-      };
-    }
-    case "iroha_data_model::isi::kaigi::EndKaigi": {
-      const fields = decodeStructFields(payload, "Kaigi.EndKaigi", [
-        "call_id",
-        "ended_at_ms",
-        "commitment",
-        "nullifier",
-        "roster_root",
-        "proof",
-      ]);
-      return {
-        Kaigi: {
-          EndKaigi: {
-            call_id: decodeKaigiIdValue(fields.call_id, "Kaigi.EndKaigi.call_id"),
-            ended_at_ms: decodeOptionValue(
-              fields.ended_at_ms,
-              decodeU64NumberValue,
-              "Kaigi.EndKaigi.ended_at_ms",
-            ),
-            commitment: decodeOptionValue(
-              fields.commitment,
-              decodeKaigiParticipantCommitmentValue,
-              "Kaigi.EndKaigi.commitment",
-            ),
-            nullifier: decodeOptionValue(
-              fields.nullifier,
-              decodeKaigiParticipantNullifierValue,
-              "Kaigi.EndKaigi.nullifier",
-            ),
-            roster_root: decodeOptionValue(
-              fields.roster_root,
-              decodeHashValue,
-              "Kaigi.EndKaigi.roster_root",
-            ),
-            proof: decodeOptionValue(
-              fields.proof,
-              decodeByteVecAsBase64,
-              "Kaigi.EndKaigi.proof",
-            ),
-          },
-        },
-      };
-    }
-    case "iroha_data_model::isi::kaigi::RecordKaigiUsage": {
-      const fields = decodeStructFields(payload, "Kaigi.RecordKaigiUsage", [
-        "call_id",
-        "duration_ms",
-        "billed_gas",
-        "usage_commitment",
-        "proof",
-      ]);
-      return {
-        Kaigi: {
-          RecordKaigiUsage: {
-            call_id: decodeKaigiIdValue(fields.call_id, "Kaigi.RecordKaigiUsage.call_id"),
-            duration_ms: decodeU64NumberValue(
-              fields.duration_ms,
-              "Kaigi.RecordKaigiUsage.duration_ms",
-            ),
-            billed_gas: decodeU64NumberValue(
-              fields.billed_gas,
-              "Kaigi.RecordKaigiUsage.billed_gas",
-            ),
-            usage_commitment: decodeOptionValue(
-              fields.usage_commitment,
-              decodeHashValue,
-              "Kaigi.RecordKaigiUsage.usage_commitment",
-            ),
-            proof: decodeOptionValue(
-              fields.proof,
-              decodeByteVecAsBase64,
-              "Kaigi.RecordKaigiUsage.proof",
-            ),
-          },
-        },
-      };
-    }
-    case "iroha_data_model::isi::kaigi::SetKaigiRelayManifest": {
-      const fields = decodeStructFields(payload, "Kaigi.SetKaigiRelayManifest", [
-        "call_id",
-        "relay_manifest",
-      ]);
-      return {
-        Kaigi: {
-          SetKaigiRelayManifest: {
-            call_id: decodeKaigiIdValue(
-              fields.call_id,
-              "Kaigi.SetKaigiRelayManifest.call_id",
-            ),
-            relay_manifest: decodeOptionValue(
-              fields.relay_manifest,
-              decodeKaigiRelayManifestValue,
-              "Kaigi.SetKaigiRelayManifest.relay_manifest",
-            ),
-          },
-        },
-      };
-    }
-    case "iroha_data_model::isi::kaigi::RegisterKaigiRelay": {
-      const fields = decodeStructFields(payload, "Kaigi.RegisterKaigiRelay", ["relay"]);
-      return {
-        Kaigi: {
-          RegisterKaigiRelay: {
-            relay: decodeKaigiRelayRegistrationValue(
-              fields.relay,
-              "Kaigi.RegisterKaigiRelay.relay",
-            ),
-          },
-        },
-      };
-    }
-    default:
-      throw new Error(`unsupported Kaigi wire id ${wireId}`);
-  }
-}
-
-function decodeZkInstructionPayload(wireId, payload) {
-  switch (wireId) {
-    case "iroha_data_model::isi::zk::RegisterZkAsset": {
-      const fields = decodeStructFields(payload, "zk.RegisterZkAsset", [
-        "asset",
-        "mode",
-        "allow_shield",
-        "allow_unshield",
-        "vk_transfer",
-        "vk_unshield",
-        "vk_shield",
-      ]);
-      return {
-        zk: {
-          RegisterZkAsset: {
-            asset: decodeAssetDefinitionIdValue(fields.asset, "zk.RegisterZkAsset.asset"),
-            mode: decodeZkAssetModeValue(fields.mode, "zk.RegisterZkAsset.mode"),
-            allow_shield: decodeBoolValue(
-              fields.allow_shield,
-              "zk.RegisterZkAsset.allow_shield",
-            ),
-            allow_unshield: decodeBoolValue(
-              fields.allow_unshield,
-              "zk.RegisterZkAsset.allow_unshield",
-            ),
-            vk_transfer: decodeOptionValue(
-              fields.vk_transfer,
-              decodeVerifyingKeyIdValue,
-              "zk.RegisterZkAsset.vk_transfer",
-            ),
-            vk_unshield: decodeOptionValue(
-              fields.vk_unshield,
-              decodeVerifyingKeyIdValue,
-              "zk.RegisterZkAsset.vk_unshield",
-            ),
-            vk_shield: decodeOptionValue(
-              fields.vk_shield,
-              decodeVerifyingKeyIdValue,
-              "zk.RegisterZkAsset.vk_shield",
-            ),
-          },
-        },
-      };
-    }
-    case "zk::ScheduleConfidentialPolicyTransition": {
-      const fields = decodeStructFields(payload, "zk.ScheduleConfidentialPolicyTransition", [
-        "asset",
-        "new_mode",
-        "effective_height",
-        "transition_id",
-        "conversion_window",
-      ]);
-      return {
-        zk: {
-          ScheduleConfidentialPolicyTransition: {
-            asset: decodeAssetDefinitionIdValue(
-              fields.asset,
-              "zk.ScheduleConfidentialPolicyTransition.asset",
-            ),
-            new_mode: decodeConfidentialPolicyModeValue(
-              fields.new_mode,
-              "zk.ScheduleConfidentialPolicyTransition.new_mode",
-            ),
-            effective_height: decodeU64NumberValue(
-              fields.effective_height,
-              "zk.ScheduleConfidentialPolicyTransition.effective_height",
-            ),
-            transition_id: decodeHashValue(
-              fields.transition_id,
-              "zk.ScheduleConfidentialPolicyTransition.transition_id",
-            ),
-            conversion_window: decodeOptionValue(
-              fields.conversion_window,
-              decodeU64NumberValue,
-              "zk.ScheduleConfidentialPolicyTransition.conversion_window",
-            ),
-          },
-        },
-      };
-    }
-    case "zk::CancelConfidentialPolicyTransition": {
-      const fields = decodeStructFields(payload, "zk.CancelConfidentialPolicyTransition", [
-        "asset",
-        "transition_id",
-      ]);
-      return {
-        zk: {
-          CancelConfidentialPolicyTransition: {
-            asset: decodeAssetDefinitionIdValue(
-              fields.asset,
-              "zk.CancelConfidentialPolicyTransition.asset",
-            ),
-            transition_id: decodeHashValue(
-              fields.transition_id,
-              "zk.CancelConfidentialPolicyTransition.transition_id",
-            ),
-          },
-        },
-      };
-    }
-    case "iroha_data_model::isi::zk::Shield": {
-      const fields = decodeStructFields(payload, "zk.Shield", [
-        "asset",
-        "from",
-        "amount",
-        "note_commitment",
-        "enc_payload",
-      ]);
-      return {
-        zk: {
-          Shield: {
-            asset: decodeAssetDefinitionIdValue(fields.asset, "zk.Shield.asset"),
-            from: decodeAccountIdValue(fields.from, "zk.Shield.from"),
-            amount: decodeU128SafeNumberValue(fields.amount, "zk.Shield.amount"),
-            note_commitment: Array.from(
-              decodeFixedBytesValue(fields.note_commitment, 32, "zk.Shield.note_commitment"),
-            ),
-            enc_payload: decodeConfidentialEncryptedPayloadValue(
-              fields.enc_payload,
-              "zk.Shield.enc_payload",
-            ),
-          },
-        },
-      };
-    }
-    case "iroha_data_model::isi::zk::ZkTransfer": {
-      const fields = decodeStructFields(payload, "zk.ZkTransfer", [
-        "asset",
-        "inputs",
-        "outputs",
-        "proof",
-        "root_hint",
-      ]);
-      return {
-        zk: {
-          ZkTransfer: {
-            asset: decodeAssetDefinitionIdValue(fields.asset, "zk.ZkTransfer.asset"),
-            inputs: decodeNoritoVec(
-              fields.inputs,
-              (entry, index) =>
-                Array.from(
-                  decodeFixedByteArrayArchiveValue(
-                    entry,
-                    32,
-                    `zk.ZkTransfer.inputs[${index}]`,
-                  ),
-                ),
-              "zk.ZkTransfer.inputs",
-            ),
-            outputs: decodeNoritoVec(
-              fields.outputs,
-              (entry, index) =>
-                Array.from(
-                  decodeFixedByteArrayArchiveValue(
-                    entry,
-                    32,
-                    `zk.ZkTransfer.outputs[${index}]`,
-                  ),
-                ),
-              "zk.ZkTransfer.outputs",
-            ),
-            proof: decodeProofAttachmentValue(fields.proof, "zk.ZkTransfer.proof"),
-            root_hint: decodeOptionValue(
-              fields.root_hint,
-              (entry, context) =>
-                Array.from(decodeFixedByteArrayArchiveValue(entry, 32, context)),
-              "zk.ZkTransfer.root_hint",
-            ),
-          },
-        },
-      };
-    }
-    case "iroha_data_model::isi::zk::Unshield": {
-      let fields;
-      try {
-        fields = decodeStructFields(payload, "zk.Unshield", [
-          "asset",
-          "to",
-          "public_amount",
-          "inputs",
-          "outputs",
-          "proof",
-          "root_hint",
-        ]);
-      } catch (_error) {
-        fields = decodeStructFields(payload, "zk.Unshield", [
-          "asset",
-          "to",
-          "public_amount",
-          "inputs",
-          "proof",
-          "root_hint",
-        ]);
-        fields.outputs = encodeNoritoVec([], (entry) => entry);
-      }
-      return {
-        zk: {
-          Unshield: {
-            asset: decodeAssetDefinitionIdValue(fields.asset, "zk.Unshield.asset"),
-            to: decodeAccountIdValue(fields.to, "zk.Unshield.to"),
-            public_amount: decodeU128SafeNumberValue(
-              fields.public_amount,
-              "zk.Unshield.public_amount",
-            ),
-            inputs: decodeNoritoVec(
-              fields.inputs,
-              (entry, index) =>
-                Array.from(
-                  decodeFixedByteArrayArchiveValue(
-                    entry,
-                    32,
-                    `zk.Unshield.inputs[${index}]`,
-                  ),
-                ),
-              "zk.Unshield.inputs",
-            ),
-            outputs: decodeNoritoVec(
-              fields.outputs,
-              (entry, index) =>
-                Array.from(
-                  decodeFixedByteArrayArchiveValue(
-                    entry,
-                    32,
-                    `zk.Unshield.outputs[${index}]`,
-                  ),
-                ),
-              "zk.Unshield.outputs",
-            ),
-            proof: decodeProofAttachmentValue(fields.proof, "zk.Unshield.proof"),
-            root_hint: decodeOptionValue(
-              fields.root_hint,
-              (entry, context) =>
-                Array.from(decodeFixedByteArrayArchiveValue(entry, 32, context)),
-              "zk.Unshield.root_hint",
-            ),
-          },
-        },
-      };
-    }
-    case "iroha_data_model::isi::zk::CreateElection": {
-      const fields = decodeStructFields(payload, "zk.CreateElection", [
-        "election_id",
-        "options",
-        "eligible_root",
-        "start_ts",
-        "end_ts",
-        "vk_ballot",
-        "vk_tally",
-        "domain_tag",
-      ]);
-      return {
-        zk: {
-          CreateElection: {
-            election_id: decodeStringValue(fields.election_id, "zk.CreateElection.election_id"),
-            options: decodeU32Value(fields.options, "zk.CreateElection.options"),
-            eligible_root: Array.from(
-              decodeFixedBytesValue(fields.eligible_root, 32, "zk.CreateElection.eligible_root"),
-            ),
-            start_ts: decodeU64NumberValue(fields.start_ts, "zk.CreateElection.start_ts"),
-            end_ts: decodeU64NumberValue(fields.end_ts, "zk.CreateElection.end_ts"),
-            vk_ballot: decodeVerifyingKeyIdValue(
-              fields.vk_ballot,
-              "zk.CreateElection.vk_ballot",
-            ),
-            vk_tally: decodeVerifyingKeyIdValue(
-              fields.vk_tally,
-              "zk.CreateElection.vk_tally",
-            ),
-            domain_tag: decodeStringValue(fields.domain_tag, "zk.CreateElection.domain_tag"),
-          },
-        },
-      };
-    }
-    case "iroha_data_model::isi::zk::SubmitBallot": {
-      const fields = decodeStructFields(payload, "zk.SubmitBallot", [
-        "election_id",
-        "ciphertext",
-        "ballot_proof",
-        "nullifier",
-      ]);
-      return {
-        zk: {
-          SubmitBallot: {
-            election_id: decodeStringValue(fields.election_id, "zk.SubmitBallot.election_id"),
-            ciphertext: Array.from(
-              decodeByteVecValue(fields.ciphertext, "zk.SubmitBallot.ciphertext"),
-            ),
-            ballot_proof: decodeProofAttachmentValue(
-              fields.ballot_proof,
-              "zk.SubmitBallot.ballot_proof",
-            ),
-            nullifier: Array.from(
-              decodeFixedBytesValue(fields.nullifier, 32, "zk.SubmitBallot.nullifier"),
-            ),
-          },
-        },
-      };
-    }
-    case "iroha_data_model::isi::zk::FinalizeElection": {
-      const fields = decodeStructFields(payload, "zk.FinalizeElection", [
-        "election_id",
-        "tally",
-        "tally_proof",
-      ]);
-      return {
-        zk: {
-          FinalizeElection: {
-            election_id: decodeStringValue(
-              fields.election_id,
-              "zk.FinalizeElection.election_id",
-            ),
-            tally: decodeNoritoVec(
-              fields.tally,
-              (entry, index) =>
-                decodeU64NumberValue(entry, `zk.FinalizeElection.tally[${index}]`),
-              "zk.FinalizeElection.tally",
-            ),
-            tally_proof: decodeProofAttachmentValue(
-              fields.tally_proof,
-              "zk.FinalizeElection.tally_proof",
-            ),
-          },
-        },
-      };
-    }
-    default:
-      throw new Error(`unsupported zk wire id ${wireId}`);
-  }
-}
-
-function decodeRwaInstructionPayload(payload) {
-  const reader = new BufferReader(payload, "Rwa");
-  const variantIndex = reader.readU32LE("variantIndex");
-  const body = readNoritoField(reader, "body");
-  reader.assertEof();
-  switch (variantIndex) {
-    case 0: {
-      const fields = decodeStructFields(body, "RegisterRwa", ["rwa"]);
-      return { RegisterRwa: { rwa: decodeNewRwaValue(fields.rwa, "RegisterRwa.rwa") } };
-    }
-    case 1: {
-      const fields = decodeStructFields(body, "TransferRwa", [
-        "source",
-        "rwa",
-        "quantity",
-        "destination",
-      ]);
-      return {
-        TransferRwa: {
-          source: decodeAccountIdValue(fields.source, "TransferRwa.source"),
-          rwa: decodeRwaIdValue(fields.rwa, "TransferRwa.rwa"),
-          quantity: decodeNumericValue(fields.quantity, "TransferRwa.quantity"),
-          destination: decodeAccountIdValue(fields.destination, "TransferRwa.destination"),
-        },
-      };
-    }
-    case 2: {
-      const fields = decodeStructFields(body, "MergeRwas", [
-        "parents",
-        "primary_reference",
-        "status",
-        "metadata",
-      ]);
-      return {
-        MergeRwas: {
-          parents: decodeNoritoVec(
-            fields.parents,
-            (entry, index) => decodeRwaParentRefValue(entry, `MergeRwas.parents[${index}]`),
-            "MergeRwas.parents",
-          ),
-          primary_reference: decodeStringValue(
-            fields.primary_reference,
-            "MergeRwas.primary_reference",
-          ),
-          status: decodeOptionValue(fields.status, decodeNameValue, "MergeRwas.status"),
-          metadata: decodeMetadataValue(fields.metadata, "MergeRwas.metadata"),
-        },
-      };
-    }
-    case 3:
-      return decodeSimpleRwaQuantityInstruction(body, "RedeemRwa");
-    case 4:
-      return decodeSimpleRwaInstruction(body, "FreezeRwa");
-    case 5:
-      return decodeSimpleRwaInstruction(body, "UnfreezeRwa");
-    case 6:
-      return decodeSimpleRwaQuantityInstruction(body, "HoldRwa");
-    case 7:
-      return decodeSimpleRwaQuantityInstruction(body, "ReleaseRwa");
-    case 8: {
-      const fields = decodeStructFields(body, "ForceTransferRwa", [
-        "rwa",
-        "quantity",
-        "destination",
-      ]);
-      return {
-        ForceTransferRwa: {
-          rwa: decodeRwaIdValue(fields.rwa, "ForceTransferRwa.rwa"),
-          quantity: decodeNumericValue(fields.quantity, "ForceTransferRwa.quantity"),
-          destination: decodeAccountIdValue(fields.destination, "ForceTransferRwa.destination"),
-        },
-      };
-    }
-    case 9: {
-      const fields = decodeStructFields(body, "SetRwaControls", ["rwa", "controls"]);
-      return {
-        SetRwaControls: {
-          rwa: decodeRwaIdValue(fields.rwa, "SetRwaControls.rwa"),
-          controls: decodeRwaControlPolicyValue(fields.controls, "SetRwaControls.controls"),
-        },
-      };
-    }
-    case 10: {
-      const fields = decodeStructFields(body, "SetRwaKeyValue", ["rwa", "key", "value"]);
-      return {
-        SetRwaKeyValue: {
-          rwa: decodeRwaIdValue(fields.rwa, "SetRwaKeyValue.rwa"),
-          key: decodeNameValue(fields.key, "SetRwaKeyValue.key"),
-          value: decodeNestedJsonValue(fields.value, "SetRwaKeyValue.value"),
-        },
-      };
-    }
-    case 11: {
-      const fields = decodeStructFields(body, "RemoveRwaKeyValue", ["rwa", "key"]);
-      return {
-        RemoveRwaKeyValue: {
-          rwa: decodeRwaIdValue(fields.rwa, "RemoveRwaKeyValue.rwa"),
-          key: decodeNameValue(fields.key, "RemoveRwaKeyValue.key"),
-        },
-      };
-    }
-    default:
-      throw new Error(`Internal Norito decoder does not support RWA variant ${variantIndex}`);
-  }
-}
-
-function decodeSimpleRwaInstruction(payload, name) {
-  const fields = decodeStructFields(payload, name, ["rwa"]);
   return {
-    [name]: {
-      rwa: decodeRwaIdValue(fields.rwa, `${name}.rwa`),
-    },
+    escrow_id: escrowId,
+    expected_remaining_amount: expectedRemainingAmount,
   };
 }
 
-function decodeSimpleRwaQuantityInstruction(payload, name) {
-  const fields = decodeStructFields(payload, name, ["rwa", "quantity"]);
-  return {
-    [name]: {
-      rwa: decodeRwaIdValue(fields.rwa, `${name}.rwa`),
-      quantity: decodeNumericValue(fields.quantity, `${name}.quantity`),
-    },
-  };
-}
-
-function encodeTransferObjectBody(
-  value,
-  context,
-  encodeSource,
-  encodeObject,
-  encodeDestination,
-  wrapObject = false,
-) {
-  return encodeStructValue([
-    [encodeSource(value.source, `${context}.source`)],
+function encodeCancelAssetLockPayload(value) {
+  if (!isPlainObject(value)) {
+    rejectType(("CancelAssetLock" + TEXT_MUST_BE_AN_OBJECT_2));
+  }
+  assertOnlyObjectKeys(
+    value,
+    ["escrow_id", WIRE_FIELD_EXPECTED_REMAINING_AMOUNT],
+    WIRE_TYPE_CANCEL_ASSET_LOCK,
+  );
+  for (const field of ["escrow_id", WIRE_FIELD_EXPECTED_REMAINING_AMOUNT]) {
+    if (!Object.prototype.hasOwnProperty.call(value, field)) {
+      rejectType(`${TEXT_CANCEL_ASSET_LOCK}${field}${TEXT_IS_REQUIRED}`);
+    }
+  }
+  const expected = parseNumericLiteral(
+    value.expected_remaining_amount,
+    CANCEL_LOCK_REMAINING_CONTEXT,
+  );
+  if (expected.mantissa <= 0n) {
+    rejectRange(CANCEL_LOCK_REMAINING_MESSAGE);
+  }
+  const payload = encodeStructValue([
     [
-      wrapObject
-        ? encodeNoritoField(encodeObject(value.object, `${context}.object`))
-        : encodeObject(value.object, `${context}.object`),
+      encodeEscrowIdValue(
+        value.escrow_id,
+        (TEXT_CANCEL_ASSET_LOCK + "escrow_id"),
+      ),
     ],
-    [encodeDestination(value.destination, `${context}.destination`)],
+    [
+      encodeQuantityValue(
+        value.expected_remaining_amount,
+        CANCEL_LOCK_REMAINING_CONTEXT,
+      ),
+    ],
   ]);
+  return payload;
 }
 
-function decodeTransferObjectBody(
-  payload,
-  context,
-  decodeSource,
-  decodeObject,
-  decodeDestination,
-  wrapObject = false,
-) {
-  const fields = decodeStructFields(payload, context, ["source", "object", "destination"]);
+function decodeCancelAssetLockInstructionPayload(payload) {
+  const fields = decodeStructFields(payload, WIRE_TYPE_CANCEL_ASSET_LOCK, [
+    "escrow_id",
+    WIRE_FIELD_EXPECTED_REMAINING_AMOUNT,
+  ]);
+  const expectedRemainingAmount = decodeQuantityValue(
+    fields.expected_remaining_amount,
+    CANCEL_LOCK_REMAINING_CONTEXT,
+  );
+  if (
+    NumericV1.decodeQuantityJson(expectedRemainingAmount).mantissa <= 0n
+  ) {
+    rejectRange(CANCEL_LOCK_REMAINING_MESSAGE);
+  }
   return {
-    source: decodeSource(fields.source, `${context}.source`),
-    object: wrapObject
-      ? decodeNestedValue(fields.object, decodeObject, `${context}.object`)
-      : decodeObject(fields.object, `${context}.object`),
-    destination: decodeDestination(fields.destination, `${context}.destination`),
+    CancelAssetLock: {
+      escrow_id: decodeEscrowIdValue(
+        fields.escrow_id,
+        (TEXT_CANCEL_ASSET_LOCK + "escrow_id"),
+      ),
+      expected_remaining_amount: expectedRemainingAmount,
+    },
   };
 }
 
-function encodeStructValue(fields) {
-  const parts = [];
-  for (const payloads of fields) {
-    for (const payload of payloads) {
-      parts.push(encodeNoritoField(payload));
-    }
-  }
-  return Buffer.concat(parts);
+/**
+ * Encode the schema-bound bare `CancelAssetLock` V1 archive.
+ *
+ * The input is the exact two-field wire object. Hash bytes, hex strings,
+ * base64 strings, camel-case aliases, and nested compatibility shapes are not
+ * accepted for either field.
+ *
+ * @param {{escrow_id: string, expected_remaining_amount: string}} value
+ * @returns {Uint8Array<ArrayBuffer>}
+ */
+export function encodeCancelAssetLockV1(value) {
+  const canonical = normalizeStrictCancelAssetLockV1(value);
+  const payload = withNoritoCompactLengths(() =>
+    encodeCancelAssetLockPayload(canonical),
+  );
+  return Uint8Array.from(
+    frameNoritoPayload(
+      payload,
+      CANCEL_ASSET_LOCK_V1_SCHEMA_HASH,
+      COMPACT_LEN_FLAG,
+    ),
+  );
 }
 
-function decodeStructFields(payload, context, names) {
-  const reader = new BufferReader(payload, context);
-  const result = {};
-  for (const name of names) {
-    result[name] = readNoritoField(reader, name);
+function isExactOwnedUint8Array(value) {
+  if (
+    !(value instanceof Uint8Array) ||
+    Buffer.isBuffer(value) ||
+    Object.getPrototypeOf(value) !== Uint8Array.prototype
+  ) {
+    return false;
   }
-  reader.assertEof();
-  return result;
+  try {
+    const buffer = value.buffer;
+    return (
+      Object.getPrototypeOf(buffer) === ArrayBuffer.prototype &&
+      value.byteOffset === 0 &&
+      value.byteLength === buffer.byteLength
+    );
+  } catch {
+    return false;
+  }
 }
 
-function encodeTupleValue(payloads) {
-  return encodeStructValue(payloads.map((payload) => [payload]));
-}
-
-function decodeTupleFields(payload, context, names) {
-  return decodeStructFields(payload, context, names);
-}
-
-function encodeOptionValue(value, encode, context) {
-  if (value === undefined || value === null) {
-    return Buffer.of(0);
+/**
+ * Decode one exact schema-bound bare `CancelAssetLock` V1 archive.
+ *
+ * Textual hex/base64 aliases, arrays, padding, substituted schemas or flags,
+ * and trailing bytes are rejected.
+ *
+ * The archive must be an ordinary, full-span `Uint8Array` backed by its own
+ * `ArrayBuffer`. Buffer, ArrayBuffer, shared, subclass, and partial-view aliases
+ * are rejected.
+ *
+ * @param {Uint8Array<ArrayBuffer>} bytes
+ * @returns {{escrow_id: string, expected_remaining_amount: string}}
+ */
+export function decodeCancelAssetLockV1(bytes) {
+  if (!isExactOwnedUint8Array(bytes)) {
+    rejectType((TEXT_CANCEL_ASSET_LOCK_V1_2 + "archive" + TEXT_MUST_BE + "an owned, full-span Uint8Array"));
   }
-  return Buffer.concat([Buffer.of(1), encodeNoritoField(encode(value, context))]);
-}
-
-function decodeOptionValue(payload, decode, context) {
-  if (payload.length === 0) {
-    throw new Error(`${context} option payload is empty`);
+  if (
+    bytes.byteLength < CANCEL_ASSET_LOCK_V1_MIN_ARCHIVE_BYTES ||
+    bytes.byteLength > CANCEL_ASSET_LOCK_V1_MAX_ARCHIVE_BYTES
+  ) {
+    rejectRange(`${TEXT_CANCEL_ASSET_LOCK_V1_2}archive${TEXT_MUST_CONTAIN}between ${CANCEL_ASSET_LOCK_V1_MIN_ARCHIVE_BYTES} and ${CANCEL_ASSET_LOCK_V1_MAX_ARCHIVE_BYTES}${TEXT_CANONICAL}bytes`);
   }
-  const tag = payload[0];
-  if (tag === 0) {
-    if (payload.length !== 1) {
-      throw new Error(`${context} None option contained trailing bytes`);
-    }
-    return null;
+  const archive = Buffer.from(bytes.buffer);
+  const frame = validateNoritoFrame(archive, {
+    context: "CancelAssetLockV1",
+    expectedSchemaHash: CANCEL_ASSET_LOCK_V1_SCHEMA_HASH,
+    expectedPaddingLength: 0,
+    requireNonEmptyPayload: true,
+  });
+  if (frame.flags !== COMPACT_LEN_FLAG) {
+    rejectError((TEXT_CANCEL_ASSET_LOCK_V1_2 + "must use exactly the compact-length Norito flag"));
   }
-  if (tag !== 1) {
-    throw new Error(`${context} option tag ${tag} is invalid`);
+  const decoded = withNoritoCompactLengths(
+    () => decodeCancelAssetLockInstructionPayload(frame.payload).CancelAssetLock,
+  );
+  const canonical = normalizeStrictCancelAssetLockV1(decoded);
+  const reencoded = encodeCancelAssetLockV1(canonical);
+  if (!archive.equals(reencoded)) {
+    rejectError((TEXT_CANCEL_ASSET_LOCK_V1_2 + "archive is not byte-canonical"));
   }
-  const reader = new BufferReader(payload.subarray(1), `${context}.some`);
-  const inner = readNoritoField(reader, "value");
-  reader.assertEof();
-  return decode(inner, `${context}.value`);
-}
-
-function encodeBoolValue(value, context) {
-  if (typeof value !== "boolean") {
-    throw new TypeError(`${context} must be a boolean`);
-  }
-  return Buffer.of(value ? 1 : 0);
-}
-
-function decodeBoolValue(payload, context) {
-  if (payload.length !== 1 || (payload[0] !== 0 && payload[0] !== 1)) {
-    throw new Error(`${context} must contain a canonical boolean byte`);
-  }
-  return payload[0] === 1;
+  return canonical;
 }
 
 function encodeFixedBytesValue(value, length, context) {
   const bytes = Buffer.from(normalizeBytes(value));
   if (bytes.length !== length) {
-    throw new TypeError(`${context} must contain exactly ${length} bytes`);
+    rejectType(`${context}${TEXT_MUST_CONTAIN_EXACTLY}${length} bytes`);
   }
   return bytes;
 }
 
 function decodeFixedBytesValue(payload, length, context) {
   if (payload.length !== length) {
-    throw new Error(`${context} must contain exactly ${length} bytes`);
+    rejectError(`${context}${TEXT_MUST_CONTAIN_EXACTLY}${length} bytes`);
   }
   return Buffer.from(payload);
 }
@@ -1965,31 +2616,20 @@ function decodeFixedByteArrayArchiveValue(payload, length, context) {
   return out;
 }
 
-function encodeByteVecValue(value, context) {
-  const bytes = Buffer.from(normalizeFlexibleBytes(value, context));
+function encodeByteVecValue(value, _context) {
+  const bytes = Buffer.from(normalizeFlexibleBytes(value));
   return Buffer.concat([u64ToLittleEndianBuffer(bytes.length), bytes]);
 }
 
-function decodeByteVecValue(payload, context) {
+function decodeByteVecValue(payload, context, maxLength = null) {
   const reader = new BufferReader(payload, context);
-  const length = reader.readLength("length");
+  const length = bigintToSafeNumber(reader.readU64LE("length"), `${context}.length`);
+  if (maxLength !== null && length > maxLength) {
+    rejectRange(`${context} exceeds its ${maxLength}-byte decoding limit`);
+  }
   const bytes = reader.readBytes(length, "payload");
   reader.assertEof();
   return Buffer.from(bytes);
-}
-
-function decodeByteVecAsBase64(payload, context) {
-  return decodeByteVecValue(payload, context).toString("base64");
-}
-
-function normalizeFlexibleBytes(value, context) {
-  if (typeof value === "string") {
-    const base64 = tryDecodeBase64(value.trim());
-    if (base64) {
-      return Array.from(base64);
-    }
-  }
-  return Array.from(normalizeBytes(value));
 }
 
 function encodeU64NumberValue(value, context) {
@@ -1998,100 +2638,37 @@ function encodeU64NumberValue(value, context) {
 
 function decodeU64NumberValue(payload, context) {
   const value = BigInt(decodeU64Value(payload, context));
-  return bigintToSafeNumber(value, context);
-}
-
-function encodeU128Value(value, context) {
-  const bigint = normalizeU128Input(value, context);
-  const buffer = Buffer.allocUnsafe(16);
-  let remaining = bigint;
-  for (let index = 0; index < 16; index += 1) {
-    buffer[index] = Number(remaining & 0xffn);
-    remaining >>= 8n;
-  }
-  return buffer;
-}
-
-function decodeU128StringValue(payload, context) {
-  return decodeU128BigInt(payload, context).toString();
-}
-
-function decodeU128SafeNumberValue(payload, context) {
-  return bigintToSafeNumber(decodeU128BigInt(payload, context), context);
-}
-
-function decodeU128BigInt(payload, context) {
-  if (payload.length !== 16) {
-    throw new Error(`${context} must contain exactly sixteen bytes`);
-  }
-  let value = 0n;
-  for (let index = 15; index >= 0; index -= 1) {
-    value = (value << 8n) | BigInt(payload[index]);
-  }
-  return value;
-}
-
-function normalizeU128Input(value, context) {
-  let parsed;
-  if (typeof value === "bigint") {
-    parsed = value;
-  } else if (typeof value === "number") {
-    if (!Number.isSafeInteger(value) || value < 0) {
-      throw new TypeError(`${context} must be a non-negative safe integer, bigint, or string`);
-    }
-    parsed = BigInt(value);
-  } else if (typeof value === "string" && /^\d+$/.test(value.trim())) {
-    parsed = BigInt(value.trim());
-  } else {
-    throw new TypeError(`${context} must be a non-negative safe integer, bigint, or string`);
-  }
-  if (parsed < 0n || parsed > UINT128_MASK) {
-    throw new RangeError(`${context} must fit in an unsigned 128-bit integer`);
-  }
-  return parsed;
+  return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value.toString(10);
 }
 
 function encodeDomainIdValue(value, context) {
-  return encodeNoritoStringValue(assertNonEmptyString(value, context));
+  const literal = assertExactNonEmptyString(value, context);
+  const [name, dataspace] = canonicalizeDomainId(literal, context).split(".");
+  return encodeStructValue([
+    [encodeNameValue(name, `${context}.name`)],
+    [encodeNameValue(dataspace, `${context}.dataspace`)],
+  ]);
 }
 
 function decodeDomainIdValue(payload, context) {
-  return decodeStringValue(payload, context);
-}
-
-function encodeArchivedDomainIdValue(value, context) {
-  return encodeNoritoField(encodeDomainIdValue(value, context));
-}
-
-function decodeArchivedDomainIdValue(payload, context) {
-  return decodeNestedValue(payload, decodeDomainIdValue, context);
-}
-
-function encodeNameValue(value, context) {
-  return encodeNoritoStringValue(assertNonEmptyString(value, context));
-}
-
-function decodeNameValue(payload, context) {
-  return decodeStringValue(payload, context);
-}
-
-function encodeRoleIdValue(value, context) {
-  return encodeNoritoStringValue(assertNonEmptyString(value, context));
-}
-
-function decodeRoleIdValue(payload, context) {
-  return decodeStringValue(payload, context);
+  const fields = decodeStructFields(payload, context, ["name", "dataspace"]);
+  return `${decodeNameValue(fields.name, `${context}.name`)}.${decodeNameValue(
+    fields.dataspace,
+    `${context}.dataspace`,
+  )}`;
 }
 
 function encodeNftIdValue(value, context) {
-  const literal = assertNonEmptyString(value, context);
+  const literal = assertExactNonEmptyString(value, context);
   const separator = literal.indexOf("$");
   if (separator <= 0 || separator === literal.length - 1) {
-    throw new Error(`${context} must use name$domain`);
+    rejectError(`${context} must use name$domain`);
   }
+  const domain = literal.slice(separator + 1);
   return encodeTupleValue([
-    encodeNoritoField(
-      encodeDomainIdValue(literal.slice(separator + 1), `${context}.domain`),
+    encodeDomainIdValue(
+      domain.includes(".") ? domain : `${domain}.universal`,
+      `${context}.domain`,
     ),
     encodeNameValue(literal.slice(0, separator), `${context}.name`),
   ]);
@@ -2099,1326 +2676,141 @@ function encodeNftIdValue(value, context) {
 
 function decodeNftIdValue(payload, context) {
   const fields = decodeTupleFields(payload, context, ["domain", "name"]);
-  return `${decodeNameValue(fields.name, `${context}.name`)}$${decodeNestedValue(fields.domain, decodeDomainIdValue, `${context}.domain`)}`;
+  return `${decodeNameValue(fields.name, `${context}.name`)}$${decodeDomainIdValue(
+    fields.domain,
+    `${context}.domain`,
+  )}`;
 }
 
-function encodeRwaIdValue(value, context) {
-  const literal = assertNonEmptyString(value, context);
-  const separator = literal.indexOf("$");
-  if (separator <= 0 || separator === literal.length - 1) {
-    throw new Error(`${context} must use hash$domain`);
+function decodeCanonicalReplicationId(value, context) {
+  if (typeof value !== JS_TYPE_STRING || !/^[0-9a-f]{64}$/u.test(value)) {
+    rejectType(`${context}${TEXT_MUST_CONTAIN_EXACTLY}64 lowercase hexadecimal characters`);
   }
-  return encodeStructValue([
-    [encodeArchivedDomainIdValue(literal.slice(separator + 1), `${context}.domain`)],
-    [encodeHashLiteralBytes(literal.slice(0, separator), `${context}.hash`)],
-  ]);
+  if (/^0{64}$/u.test(value)) {
+    rejectType(`${context}${TEXT_MUST_NOT_BE}the zero identifier`);
+  }
+  return Buffer.from(value, HEX_ENCODING);
 }
 
-function decodeRwaIdValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["domain", "hash"]);
-  return `${decodeHashLiteral(fields.hash, `${context}.hash`).slice(5, 69).toLowerCase()}$${decodeArchivedDomainIdValue(fields.domain, `${context}.domain`)}`;
-}
-
-function encodeCustomInstructionPayload(value) {
+function assertExactObjectKeys(value, expectedKeys, context) {
   if (!isPlainObject(value)) {
-    throw new TypeError("Custom must be an object");
+    rejectType(`${context}${TEXT_MUST_BE_AN_OBJECT}`);
   }
-  return encodeStructValue([
-    [encodeNoritoField(encodeNoritoJsonValue(value.payload ?? null))],
-  ]);
-}
-
-function decodeCustomInstructionPayload(payload) {
-  const fields = decodeStructFields(payload, "Custom", ["payload"]);
-  return { payload: decodeNestedJsonValue(fields.payload, "Custom.payload") };
-}
-
-function encodeNewDomainValue(value, context) {
-  return encodeStructValue([
-    [encodeNoritoField(encodeDomainIdValue(value.id, `${context}.id`))],
-    [encodeOptionValue(value.logo, encodeNoritoStringValue, `${context}.logo`)],
-    [encodeMetadataValue(value.metadata ?? {}, `${context}.metadata`)],
-  ]);
-}
-
-function decodeNewDomainValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["id", "logo", "metadata"]);
-  return {
-    id: decodeNestedValue(fields.id, decodeDomainIdValue, `${context}.id`),
-    logo: decodeOptionValue(fields.logo, decodeStringValue, `${context}.logo`),
-    metadata: decodeMetadataValue(fields.metadata, `${context}.metadata`),
-  };
-}
-
-function encodeNewAccountValue(value, context) {
-  return encodeStructValue([
-    [encodeAccountIdValue(value.id, `${context}.id`)],
-    [encodeMetadataValue(value.metadata ?? {}, `${context}.metadata`)],
-    [encodeOptionValue(value.label ?? null, encodeNoritoStringValue, `${context}.label`)],
-    [encodeOptionValue(value.uaid ?? null, encodeNoritoJsonValue, `${context}.uaid`)],
-    [encodeNoritoVec(value.opaque_ids ?? [], (entry, index) =>
-      encodeNoritoJsonValue(entry, `${context}.opaque_ids[${index}]`),
-    )],
-  ]);
-}
-
-function decodeNewAccountValue(payload, context) {
-  const fields = decodeStructFields(
-    payload,
-    context,
-    ["id", "metadata", "label", "uaid", "opaque_ids"],
+  assertOnlyObjectKeys(value, expectedKeys, context);
+  const missing = expectedKeys.find(
+    (key) => !Object.prototype.hasOwnProperty.call(value, key),
   );
-  return {
-    id: decodeAccountIdValue(fields.id, `${context}.id`),
-    metadata: decodeMetadataValue(fields.metadata, `${context}.metadata`),
-    label: decodeOptionValue(fields.label, decodeStringValue, `${context}.label`),
-    uaid: decodeOptionValue(fields.uaid, decodeJsonValue, `${context}.uaid`),
-    opaque_ids: decodeNoritoVec(
-      fields.opaque_ids,
-      (entry, index) => decodeJsonValue(entry, `${context}.opaque_ids[${index}]`),
-      `${context}.opaque_ids`,
-    ),
-  };
+  if (missing !== undefined) {
+    rejectType(`${context} is missing field ${missing}`);
+  }
 }
 
-function encodeMetadataValue(value, context) {
-  if (!isPlainObject(value)) {
-    throw new TypeError(`${context} must be an object`);
+function decodeNonzeroFixedBytesHex(payload, context) {
+  const bytes = decodeFixedBytesValue(payload, 32, context);
+  if (bytes.every((byte) => byte === 0)) {
+    rejectType(`${context}${TEXT_MUST_NOT_BE}zero`);
   }
-  const entries = Object.keys(value)
-    .sort()
-    .map((key) => [key, value[key]]);
-  return encodeNoritoVec(entries, ([key, json]) =>
-    encodeTupleValue([
-      encodeNameValue(key, `${context}.${key}`),
-      encodeNoritoField(encodeNoritoJsonValue(json)),
-    ]),
+  return bytes.toString(HEX_ENCODING);
+}
+
+export const validateSorafsReplicationOrderPayloadV1 = /* @__PURE__ */ createNoritoReplicationOrderValidator(
+  BASE64_ENCODING,
+  FIELD_METADATA,
+  HEX_ENCODING,
+  ISSUE_ORDER_ID_CONTEXT,
+  REPLICATION_ORDER_V1_SCHEMA_HASH,
+  SORAFS_REPLICATION_ORDER_CHUNKER_HANDLES_V1,
+  SORAFS_REPLICATION_ORDER_MAX_PAYLOAD_BYTES_V1,
+  TEXT_CANONICAL,
+  TEXT_EXCEEDS_THE,
+  TEXT_ISSUE_REPLICATION_ORDER,
+  TEXT_MUST_BE,
+  TEXT_MUST_BE_GREATER_THAN_ZERO,
+  TEXT_MUST_CONTAIN,
+  TEXT_MUST_NOT_BE,
+  TEXT_REPLICATION_ORDER_V1,
+  UTF8_ENCODING,
+  WIRE_FIELD_ORDER_ID,
+  decodeByteVecValue,
+  decodeCanonicalReplicationId,
+  decodeFixedBytesValue,
+  decodeNonzeroFixedBytesHex,
+  decodeNoritoFrame,
+  decodeNoritoVec,
+  decodeOptionValue,
+  decodeStringValue,
+  decodeStructFields,
+  decodeU16Value,
+  decodeU32Value,
+  decodeU64Value,
+  decodeU8Value,
+  frameNoritoPayload,
+  normalizeBytes,
+  rejectType,
+  withNoritoLengthFlags,
+);
+
+/** @internal Exact compact-length AccountId value encoding for typed policy codecs. */
+export function encodeAccountIdNoritoValue(value, context = "AccountId") {
+  return withNoritoCompactLengths(() =>
+    Uint8Array.from(encodeAccountIdValue(value, context)),
   );
 }
 
-function decodeMetadataValue(payload, context) {
-  const entries = decodeNoritoVec(
-    payload,
-    (entry, index) => {
-      const fields = decodeTupleFields(entry, `${context}[${index}]`, ["key", "value"]);
-      return [
-        decodeNameValue(fields.key, `${context}[${index}].key`),
-        decodeNestedJsonValue(fields.value, `${context}[${index}].value`),
-      ];
-    },
-    context,
-  );
-  return Object.fromEntries(entries);
-}
-
-function decodeNestedJsonValue(payload, context) {
-  const reader = new BufferReader(payload, `${context}.outer`);
-  const inner = readNoritoField(reader, "value");
-  reader.assertEof();
-  return decodeJsonValue(inner, context);
-}
-
-function decodeNestedValue(payload, decode, context) {
-  const reader = new BufferReader(payload, `${context}.outer`);
-  const inner = readNoritoField(reader, "value");
-  reader.assertEof();
-  return decode(inner, context);
-}
-
-function encodeGovernanceInstruction(instruction) {
-  if (isPlainObject(instruction.ProposeDeployContract)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::governance::ProposeDeployContract",
-      encodeProposeDeployContractPayload(instruction.ProposeDeployContract),
-    );
-  }
-  if (isPlainObject(instruction.CastZkBallot)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::governance::CastZkBallot",
-      encodeCastZkBallotPayload(instruction.CastZkBallot),
-    );
-  }
-  if (isPlainObject(instruction.CastPlainBallot)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::governance::CastPlainBallot",
-      encodeCastPlainBallotPayload(instruction.CastPlainBallot),
-    );
-  }
-  if (isPlainObject(instruction.EnactReferendum)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::governance::EnactReferendum",
-      encodeEnactReferendumPayload(instruction.EnactReferendum),
-    );
-  }
-  if (isPlainObject(instruction.FinalizeReferendum)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::governance::FinalizeReferendum",
-      encodeFinalizeReferendumPayload(instruction.FinalizeReferendum),
-    );
-  }
-  if (isPlainObject(instruction.PersistCouncilForEpoch)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::governance::PersistCouncilForEpoch",
-      encodePersistCouncilForEpochPayload(instruction.PersistCouncilForEpoch),
-    );
-  }
-  throw new Error(
-    `Internal Norito canonicalization does not support governance instruction ${describeInstructionShape(instruction)}`,
-  );
-}
-
-function encodeSocialInstruction(instruction) {
-  if (isPlainObject(instruction.ClaimTwitterFollowReward)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::social::ClaimTwitterFollowReward",
-      encodeStructValue([
-        [encodeKeyedHashValue(
-          instruction.ClaimTwitterFollowReward.binding_hash,
-          "ClaimTwitterFollowReward.binding_hash",
-        )],
-      ]),
-    );
-  }
-  if (isPlainObject(instruction.SendToTwitter)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::social::SendToTwitter",
-      encodeStructValue([
-        [encodeKeyedHashValue(instruction.SendToTwitter.binding_hash, "SendToTwitter.binding_hash")],
-        [encodeNumericValue(instruction.SendToTwitter.amount, "SendToTwitter.amount")],
-      ]),
-    );
-  }
-  if (isPlainObject(instruction.CancelTwitterEscrow)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::social::CancelTwitterEscrow",
-      encodeStructValue([
-        [encodeKeyedHashValue(
-          instruction.CancelTwitterEscrow.binding_hash,
-          "CancelTwitterEscrow.binding_hash",
-        )],
-      ]),
-    );
-  }
-  throw new Error(
-    `Internal Norito canonicalization does not support social instruction ${describeInstructionShape(instruction)}`,
-  );
-}
-
-function encodeSmartContractInstruction(instruction) {
-  if (isPlainObject(instruction.RegisterSmartContractCode)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::smart_contract_code::RegisterSmartContractCode",
-      encodeStructValue([
-        [encodeContractManifestValue(
-          instruction.RegisterSmartContractCode.manifest,
-          "RegisterSmartContractCode.manifest",
-        )],
-      ]),
-    );
-  }
-  if (isPlainObject(instruction.RegisterSmartContractBytes)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::smart_contract_code::RegisterSmartContractBytes",
-      encodeStructValue([
-        [encodeHashValue(
-          instruction.RegisterSmartContractBytes.code_hash,
-          "RegisterSmartContractBytes.code_hash",
-        )],
-        [encodeByteVecValue(
-          instruction.RegisterSmartContractBytes.code,
-          "RegisterSmartContractBytes.code",
-        )],
-      ]),
-    );
-  }
-  if (isPlainObject(instruction.DeactivateContractInstance)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::smart_contract_code::DeactivateContractInstance",
-      encodeStructValue([
-        [encodeNoritoStringValue(
-          assertNonEmptyString(
-            instruction.DeactivateContractInstance.contract_address,
-            "DeactivateContractInstance.contract_address",
-          ),
-        )],
-        [encodeOptionValue(
-          instruction.DeactivateContractInstance.reason,
-          encodeNoritoStringValue,
-          "DeactivateContractInstance.reason",
-        )],
-      ]),
-    );
-  }
-  if (isPlainObject(instruction.ActivateContractInstance)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::smart_contract_code::ActivateContractInstance",
-      encodeStructValue([
-        [encodeNoritoStringValue(
-          assertNonEmptyString(
-            instruction.ActivateContractInstance.contract_address,
-            "ActivateContractInstance.contract_address",
-          ),
-        )],
-        [encodeHashValue(
-          instruction.ActivateContractInstance.code_hash,
-          "ActivateContractInstance.code_hash",
-        )],
-      ]),
-    );
-  }
-  if (isPlainObject(instruction.RemoveSmartContractBytes)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::smart_contract_code::RemoveSmartContractBytes",
-      encodeStructValue([
-        [encodeHashValue(
-          instruction.RemoveSmartContractBytes.code_hash,
-          "RemoveSmartContractBytes.code_hash",
-        )],
-        [encodeOptionValue(
-          instruction.RemoveSmartContractBytes.reason,
-          encodeNoritoStringValue,
-          "RemoveSmartContractBytes.reason",
-        )],
-      ]),
-    );
-  }
-  throw new Error(
-    `Internal Norito canonicalization does not support smart-contract instruction ${describeInstructionShape(instruction)}`,
-  );
-}
-
-function encodeProposeDeployContractPayload(value) {
-  return encodeStructValue([
-    [encodeNoritoStringValue(assertNonEmptyString(value.contract_address, "ProposeDeployContract.contract_address"))],
-    [encodeNoritoStringValue(assertNonEmptyString(value.code_hash_hex, "ProposeDeployContract.code_hash_hex"))],
-    [encodeNoritoStringValue(assertNonEmptyString(value.abi_hash_hex, "ProposeDeployContract.abi_hash_hex"))],
-    [encodeNoritoStringValue(assertNonEmptyString(value.abi_version, "ProposeDeployContract.abi_version"))],
-    [encodeOptionValue(value.window ?? null, encodeAtWindowValue, "ProposeDeployContract.window")],
-    [encodeOptionValue(value.mode ?? null, encodeVotingModeValue, "ProposeDeployContract.mode")],
-    [encodeOptionValue(value.limits ?? null, encodeNoritoJsonValue, "ProposeDeployContract.limits")],
-  ]);
-}
-
-function encodeCastZkBallotPayload(value) {
-  return encodeStructValue([
-    [encodeNoritoStringValue(assertNonEmptyString(value.election_id, "CastZkBallot.election_id"))],
-    [encodeNoritoStringValue(assertNonEmptyString(value.proof_b64, "CastZkBallot.proof_b64"))],
-    [encodeNoritoStringValue(
-      assertNonEmptyString(value.public_inputs_json ?? "{}", "CastZkBallot.public_inputs_json"),
-    )],
-  ]);
-}
-
-function encodeCastPlainBallotPayload(value) {
-  return encodeStructValue([
-    [encodeNoritoStringValue(assertNonEmptyString(value.referendum_id, "CastPlainBallot.referendum_id"))],
-    [encodeAccountIdValue(value.owner, "CastPlainBallot.owner")],
-    [encodeU128Value(value.amount, "CastPlainBallot.amount")],
-    [encodeU64NumberValue(value.duration_blocks, "CastPlainBallot.duration_blocks")],
-    [encodeU8Value(value.direction, "CastPlainBallot.direction")],
-  ]);
-}
-
-function encodeEnactReferendumPayload(value) {
-  return encodeStructValue([
-    [encodeFixedBytesValue(value.referendum_id, 32, "EnactReferendum.referendum_id")],
-    [encodeFixedBytesValue(value.preimage_hash, 32, "EnactReferendum.preimage_hash")],
-    [encodeAtWindowValue(value.at_window ?? { lower: 0, upper: 0 }, "EnactReferendum.at_window")],
-  ]);
-}
-
-function encodeFinalizeReferendumPayload(value) {
-  return encodeStructValue([
-    [encodeNoritoStringValue(assertNonEmptyString(value.referendum_id, "FinalizeReferendum.referendum_id"))],
-    [encodeFixedBytesValue(value.proposal_id, 32, "FinalizeReferendum.proposal_id")],
-  ]);
-}
-
-function encodePersistCouncilForEpochPayload(value) {
-  return encodeStructValue([
-    [encodeU64NumberValue(value.epoch, "PersistCouncilForEpoch.epoch")],
-    [encodeNoritoVec(value.members ?? [], (member, index) =>
-      encodeAccountIdValue(member, `PersistCouncilForEpoch.members[${index}]`),
-    )],
-    [encodeNoritoVec(value.alternates ?? [], (member, index) =>
-      encodeAccountIdValue(member, `PersistCouncilForEpoch.alternates[${index}]`),
-    )],
-    [encodeU32Value(value.verified ?? 0, "PersistCouncilForEpoch.verified")],
-    [encodeU32Value(value.candidates_count, "PersistCouncilForEpoch.candidates_count")],
-    [encodeCouncilDerivationKindValue(value.derived_by, "PersistCouncilForEpoch.derived_by")],
-  ]);
-}
-
-function encodeAtWindowValue(value, context) {
-  return encodeStructValue([
-    [encodeU64NumberValue(value.lower ?? 0, `${context}.lower`)],
-    [encodeU64NumberValue(value.upper ?? 0, `${context}.upper`)],
-  ]);
-}
-
-function decodeAtWindowValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["lower", "upper"]);
-  return {
-    lower: decodeU64NumberValue(fields.lower, `${context}.lower`),
-    upper: decodeU64NumberValue(fields.upper, `${context}.upper`),
-  };
-}
-
-function encodeKaigiInstruction(instruction) {
-  if (isPlainObject(instruction.CreateKaigi)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::kaigi::CreateKaigi",
-      encodeCreateKaigiPayload(instruction.CreateKaigi),
-    );
-  }
-  if (isPlainObject(instruction.JoinKaigi)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::kaigi::JoinKaigi",
-      encodeJoinLeaveKaigiPayload(instruction.JoinKaigi, "JoinKaigi"),
-    );
-  }
-  if (isPlainObject(instruction.LeaveKaigi)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::kaigi::LeaveKaigi",
-      encodeJoinLeaveKaigiPayload(instruction.LeaveKaigi, "LeaveKaigi"),
-    );
-  }
-  if (isPlainObject(instruction.EndKaigi)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::kaigi::EndKaigi",
-      encodeEndKaigiPayload(instruction.EndKaigi),
-    );
-  }
-  if (isPlainObject(instruction.RecordKaigiUsage)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::kaigi::RecordKaigiUsage",
-      encodeRecordKaigiUsagePayload(instruction.RecordKaigiUsage),
-    );
-  }
-  if (isPlainObject(instruction.SetKaigiRelayManifest)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::kaigi::SetKaigiRelayManifest",
-      encodeSetKaigiRelayManifestPayload(instruction.SetKaigiRelayManifest),
-    );
-  }
-  if (isPlainObject(instruction.RegisterKaigiRelay)) {
-    return encodeInstructionEnvelope(
-      "iroha_data_model::isi::kaigi::RegisterKaigiRelay",
-      encodeRegisterKaigiRelayPayload(instruction.RegisterKaigiRelay),
-    );
-  }
-  throw new Error(
-    `Internal Norito canonicalization does not support Kaigi instruction ${describeInstructionShape(instruction)}`,
-  );
-}
-
-function encodeCreateKaigiPayload(value) {
-  return encodeStructValue([
-    [encodeNewKaigiValue(value.call, "Kaigi.CreateKaigi.call")],
-    [encodeOptionValue(value.commitment, encodeKaigiParticipantCommitmentValue, "Kaigi.CreateKaigi.commitment")],
-    [encodeOptionValue(value.nullifier, encodeKaigiParticipantNullifierValue, "Kaigi.CreateKaigi.nullifier")],
-    [encodeOptionValue(value.roster_root, encodeHashValue, "Kaigi.CreateKaigi.roster_root")],
-    [encodeOptionValue(value.proof, encodeByteVecValue, "Kaigi.CreateKaigi.proof")],
-  ]);
-}
-
-function encodeJoinLeaveKaigiPayload(value, name) {
-  return encodeStructValue([
-    [encodeKaigiIdValue(value.call_id, `Kaigi.${name}.call_id`)],
-    [encodeAccountIdValue(value.participant, `Kaigi.${name}.participant`)],
-    [encodeOptionValue(value.commitment, encodeKaigiParticipantCommitmentValue, `Kaigi.${name}.commitment`)],
-    [encodeOptionValue(value.nullifier, encodeKaigiParticipantNullifierValue, `Kaigi.${name}.nullifier`)],
-    [encodeOptionValue(value.roster_root, encodeHashValue, `Kaigi.${name}.roster_root`)],
-    [encodeOptionValue(value.proof, encodeByteVecValue, `Kaigi.${name}.proof`)],
-  ]);
-}
-
-function encodeEndKaigiPayload(value) {
-  return encodeStructValue([
-    [encodeKaigiIdValue(value.call_id, "Kaigi.EndKaigi.call_id")],
-    [encodeOptionValue(value.ended_at_ms, encodeU64NumberValue, "Kaigi.EndKaigi.ended_at_ms")],
-    [encodeOptionValue(value.commitment, encodeKaigiParticipantCommitmentValue, "Kaigi.EndKaigi.commitment")],
-    [encodeOptionValue(value.nullifier, encodeKaigiParticipantNullifierValue, "Kaigi.EndKaigi.nullifier")],
-    [encodeOptionValue(value.roster_root, encodeHashValue, "Kaigi.EndKaigi.roster_root")],
-    [encodeOptionValue(value.proof, encodeByteVecValue, "Kaigi.EndKaigi.proof")],
-  ]);
-}
-
-function encodeRecordKaigiUsagePayload(value) {
-  return encodeStructValue([
-    [encodeKaigiIdValue(value.call_id, "Kaigi.RecordKaigiUsage.call_id")],
-    [encodeU64NumberValue(value.duration_ms, "Kaigi.RecordKaigiUsage.duration_ms")],
-    [encodeU64NumberValue(value.billed_gas, "Kaigi.RecordKaigiUsage.billed_gas")],
-    [encodeOptionValue(value.usage_commitment, encodeHashValue, "Kaigi.RecordKaigiUsage.usage_commitment")],
-    [encodeOptionValue(value.proof, encodeByteVecValue, "Kaigi.RecordKaigiUsage.proof")],
-  ]);
-}
-
-function encodeSetKaigiRelayManifestPayload(value) {
-  return encodeStructValue([
-    [encodeKaigiIdValue(value.call_id, "Kaigi.SetKaigiRelayManifest.call_id")],
-    [encodeOptionValue(value.relay_manifest, encodeKaigiRelayManifestValue, "Kaigi.SetKaigiRelayManifest.relay_manifest")],
-  ]);
-}
-
-function encodeRegisterKaigiRelayPayload(value) {
-  return encodeStructValue([
-    [encodeKaigiRelayRegistrationValue(value.relay, "Kaigi.RegisterKaigiRelay.relay")],
-  ]);
-}
-
-function encodeZkInstruction(instruction) {
-  const entries = [
-    ["RegisterZkAsset", "iroha_data_model::isi::zk::RegisterZkAsset", encodeRegisterZkAssetPayload],
-    ["ScheduleConfidentialPolicyTransition", "zk::ScheduleConfidentialPolicyTransition", encodeScheduleConfidentialPolicyTransitionPayload],
-    ["CancelConfidentialPolicyTransition", "zk::CancelConfidentialPolicyTransition", encodeCancelConfidentialPolicyTransitionPayload],
-    ["Shield", "iroha_data_model::isi::zk::Shield", encodeShieldPayload],
-    ["ZkTransfer", "iroha_data_model::isi::zk::ZkTransfer", encodeZkTransferPayload],
-    ["Unshield", "iroha_data_model::isi::zk::Unshield", encodeUnshieldPayload],
-    ["CreateElection", "iroha_data_model::isi::zk::CreateElection", encodeCreateElectionPayload],
-    ["SubmitBallot", "iroha_data_model::isi::zk::SubmitBallot", encodeSubmitBallotPayload],
-    ["FinalizeElection", "iroha_data_model::isi::zk::FinalizeElection", encodeFinalizeElectionPayload],
-  ];
-  for (const [key, wireId, encode] of entries) {
-    if (isPlainObject(instruction[key])) {
-      return encodeInstructionEnvelope(wireId, encode(instruction[key], `zk.${key}`));
-    }
-  }
-  throw new Error(
-    `Internal Norito canonicalization does not support zk instruction ${describeInstructionShape(instruction)}`,
-  );
-}
-
-function encodeRegisterZkAssetPayload(value) {
-  return encodeStructValue([
-    [encodeAssetDefinitionIdValue(value.asset, "zk.RegisterZkAsset.asset")],
-    [encodeZkAssetModeValue(value.mode, "zk.RegisterZkAsset.mode")],
-    [encodeBoolValue(value.allow_shield, "zk.RegisterZkAsset.allow_shield")],
-    [encodeBoolValue(value.allow_unshield, "zk.RegisterZkAsset.allow_unshield")],
-    [encodeOptionValue(value.vk_transfer, encodeVerifyingKeyIdValue, "zk.RegisterZkAsset.vk_transfer")],
-    [encodeOptionValue(value.vk_unshield, encodeVerifyingKeyIdValue, "zk.RegisterZkAsset.vk_unshield")],
-    [encodeOptionValue(value.vk_shield, encodeVerifyingKeyIdValue, "zk.RegisterZkAsset.vk_shield")],
-  ]);
-}
-
-function encodeScheduleConfidentialPolicyTransitionPayload(value) {
-  return encodeStructValue([
-    [encodeAssetDefinitionIdValue(value.asset, "zk.ScheduleConfidentialPolicyTransition.asset")],
-    [encodeConfidentialPolicyModeValue(value.new_mode, "zk.ScheduleConfidentialPolicyTransition.new_mode")],
-    [encodeU64NumberValue(value.effective_height, "zk.ScheduleConfidentialPolicyTransition.effective_height")],
-    [encodeHashValue(value.transition_id, "zk.ScheduleConfidentialPolicyTransition.transition_id")],
-    [encodeOptionValue(value.conversion_window, encodeU64NumberValue, "zk.ScheduleConfidentialPolicyTransition.conversion_window")],
-  ]);
-}
-
-function encodeCancelConfidentialPolicyTransitionPayload(value) {
-  return encodeStructValue([
-    [encodeAssetDefinitionIdValue(value.asset, "zk.CancelConfidentialPolicyTransition.asset")],
-    [encodeHashValue(value.transition_id, "zk.CancelConfidentialPolicyTransition.transition_id")],
-  ]);
-}
-
-function encodeShieldPayload(value) {
-  return encodeStructValue([
-    [encodeAssetDefinitionIdValue(value.asset, "zk.Shield.asset")],
-    [encodeAccountIdValue(value.from, "zk.Shield.from")],
-    [encodeU128Value(value.amount, "zk.Shield.amount")],
-    [encodeFixedBytesValue(value.note_commitment, 32, "zk.Shield.note_commitment")],
-    [encodeConfidentialEncryptedPayloadValue(value.enc_payload, "zk.Shield.enc_payload")],
-  ]);
-}
-
-function encodeZkTransferPayload(value) {
-  return encodeStructValue([
-    [encodeAssetDefinitionIdValue(value.asset, "zk.ZkTransfer.asset")],
-    [encodeNoritoVec(value.inputs ?? [], (entry, index) =>
-      encodeFixedByteArrayArchiveValue(entry, 32, `zk.ZkTransfer.inputs[${index}]`),
-    )],
-    [encodeNoritoVec(value.outputs ?? [], (entry, index) =>
-      encodeFixedByteArrayArchiveValue(entry, 32, `zk.ZkTransfer.outputs[${index}]`),
-    )],
-    [encodeProofAttachmentValue(value.proof, "zk.ZkTransfer.proof")],
-    [
-      encodeOptionValue(
-        value.root_hint,
-        (entry, context) => encodeFixedByteArrayArchiveValue(entry, 32, context),
-        "zk.ZkTransfer.root_hint",
-      ),
-    ],
-  ]);
-}
-
-function encodeUnshieldPayload(value) {
-  return encodeStructValue([
-    [encodeAssetDefinitionIdValue(value.asset, "zk.Unshield.asset")],
-    [encodeAccountIdValue(value.to, "zk.Unshield.to")],
-    [encodeU128Value(value.public_amount, "zk.Unshield.public_amount")],
-    [encodeNoritoVec(value.inputs ?? [], (entry, index) =>
-      encodeFixedByteArrayArchiveValue(entry, 32, `zk.Unshield.inputs[${index}]`),
-    )],
-    [encodeNoritoVec(value.outputs ?? [], (entry, index) =>
-      encodeFixedByteArrayArchiveValue(entry, 32, `zk.Unshield.outputs[${index}]`),
-    )],
-    [encodeProofAttachmentValue(value.proof, "zk.Unshield.proof")],
-    [
-      encodeOptionValue(
-        value.root_hint,
-        (entry, context) => encodeFixedByteArrayArchiveValue(entry, 32, context),
-        "zk.Unshield.root_hint",
-      ),
-    ],
-  ]);
-}
-
-function encodeCreateElectionPayload(value) {
-  return encodeStructValue([
-    [encodeNoritoStringValue(assertNonEmptyString(value.election_id, "zk.CreateElection.election_id"))],
-    [encodeU32Value(value.options, "zk.CreateElection.options")],
-    [encodeFixedBytesValue(value.eligible_root, 32, "zk.CreateElection.eligible_root")],
-    [encodeU64NumberValue(value.start_ts, "zk.CreateElection.start_ts")],
-    [encodeU64NumberValue(value.end_ts, "zk.CreateElection.end_ts")],
-    [encodeVerifyingKeyIdValue(value.vk_ballot, "zk.CreateElection.vk_ballot")],
-    [encodeVerifyingKeyIdValue(value.vk_tally, "zk.CreateElection.vk_tally")],
-    [encodeNoritoStringValue(assertNonEmptyString(value.domain_tag, "zk.CreateElection.domain_tag"))],
-  ]);
-}
-
-function encodeSubmitBallotPayload(value) {
-  return encodeStructValue([
-    [encodeNoritoStringValue(assertNonEmptyString(value.election_id, "zk.SubmitBallot.election_id"))],
-    [encodeByteVecValue(value.ciphertext, "zk.SubmitBallot.ciphertext")],
-    [encodeProofAttachmentValue(value.ballot_proof, "zk.SubmitBallot.ballot_proof")],
-    [encodeFixedBytesValue(value.nullifier, 32, "zk.SubmitBallot.nullifier")],
-  ]);
-}
-
-function encodeFinalizeElectionPayload(value) {
-  return encodeStructValue([
-    [encodeNoritoStringValue(assertNonEmptyString(value.election_id, "zk.FinalizeElection.election_id"))],
-    [encodeNoritoVec(value.tally ?? [], (entry, index) =>
-      encodeU64NumberValue(entry, `zk.FinalizeElection.tally[${index}]`),
-    )],
-    [encodeProofAttachmentValue(value.tally_proof, "zk.FinalizeElection.tally_proof")],
-  ]);
-}
-
-function encodeRwaInstruction(instruction) {
-  const variants = [
-    ["RegisterRwa", 0, encodeRegisterRwaPayload],
-    ["TransferRwa", 1, encodeTransferRwaPayload],
-    ["MergeRwas", 2, encodeMergeRwasPayload],
-    ["RedeemRwa", 3, encodeRedeemRwaPayload],
-    ["FreezeRwa", 4, encodeFreezeRwaPayload],
-    ["UnfreezeRwa", 5, encodeUnfreezeRwaPayload],
-    ["HoldRwa", 6, encodeHoldRwaPayload],
-    ["ReleaseRwa", 7, encodeReleaseRwaPayload],
-    ["ForceTransferRwa", 8, encodeForceTransferRwaPayload],
-    ["SetRwaControls", 9, encodeSetRwaControlsPayload],
-    ["SetRwaKeyValue", 10, encodeSetRwaKeyValuePayload],
-    ["RemoveRwaKeyValue", 11, encodeRemoveRwaKeyValuePayload],
-  ];
-  for (const [key, index, encode] of variants) {
-    if (isPlainObject(instruction[key])) {
-      return encodeEnumInstruction("iroha.rwa", index, encode(instruction[key], key));
-    }
-  }
-  throw new Error(
-    `Internal Norito canonicalization does not support RWA instruction ${describeInstructionShape(instruction)}`,
-  );
-}
-
-function encodeKaigiIdValue(value, context) {
-  const literal = assertNonEmptyString(
-    typeof value === "string" ? value : `${value.domain_id}:${value.call_name}`,
-    context,
-  );
-  const separator = literal.indexOf(":");
-  if (separator <= 0 || separator === literal.length - 1) {
-    throw new Error(`${context} must use domain:call format`);
-  }
-  return encodeStructValue([
-    [encodeNoritoField(encodeDomainIdValue(literal.slice(0, separator), `${context}.domain_id`))],
-    [encodeNameValue(literal.slice(separator + 1), `${context}.call_name`)],
-  ]);
-}
-
-function decodeKaigiIdValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["domain_id", "call_name"]);
-  return {
-    domain_id: decodeNestedValue(fields.domain_id, decodeDomainIdValue, `${context}.domain_id`),
-    call_name: decodeNameValue(fields.call_name, `${context}.call_name`),
-  };
-}
-
-function encodeNewKaigiValue(value, context) {
-  return encodeStructValue([
-    [encodeKaigiIdValue(value.id, `${context}.id`)],
-    [encodeAccountIdValue(value.host, `${context}.host`)],
-    [encodeOptionValue(value.title, encodeNoritoStringValue, `${context}.title`)],
-    [encodeOptionValue(value.description, encodeNoritoStringValue, `${context}.description`)],
-    [encodeOptionValue(value.max_participants, encodeU32Value, `${context}.max_participants`)],
-    [encodeU64NumberValue(value.gas_rate_per_minute ?? 0, `${context}.gas_rate_per_minute`)],
-    [encodeMetadataValue(value.metadata ?? {}, `${context}.metadata`)],
-    [encodeOptionValue(value.scheduled_start_ms, encodeU64NumberValue, `${context}.scheduled_start_ms`)],
-    [encodeOptionValue(value.billing_account, encodeAccountIdValue, `${context}.billing_account`)],
-    [encodeKaigiPrivacyModeValue(value.privacy_mode, `${context}.privacy_mode`)],
-    [encodeKaigiRoomPolicyValue(value.room_policy ?? { policy: "Authenticated", state: null }, `${context}.room_policy`)],
-    [encodeOptionValue(value.relay_manifest, encodeKaigiRelayManifestValue, `${context}.relay_manifest`)],
-  ]);
-}
-
-function decodeNewKaigiPayload(payload, context) {
-  const fields = decodeStructFields(payload, context, [
-    "id",
-    "host",
-    "title",
-    "description",
-    "max_participants",
-    "gas_rate_per_minute",
-    "metadata",
-    "scheduled_start_ms",
-    "billing_account",
-    "privacy_mode",
-    "room_policy",
-    "relay_manifest",
-  ]);
-  return {
-    id: decodeKaigiIdValue(fields.id, `${context}.id`),
-    host: decodeAccountIdValue(fields.host, `${context}.host`),
-    title: decodeOptionValue(fields.title, decodeStringValue, `${context}.title`),
-    description: decodeOptionValue(
-      fields.description,
-      decodeStringValue,
-      `${context}.description`,
-    ),
-    max_participants: decodeOptionValue(
-      fields.max_participants,
-      decodeU32Value,
-      `${context}.max_participants`,
-    ),
-    gas_rate_per_minute: decodeU64NumberValue(
-      fields.gas_rate_per_minute,
-      `${context}.gas_rate_per_minute`,
-    ),
-    metadata: decodeMetadataValue(fields.metadata, `${context}.metadata`),
-    scheduled_start_ms: decodeOptionValue(
-      fields.scheduled_start_ms,
-      decodeU64NumberValue,
-      `${context}.scheduled_start_ms`,
-    ),
-    billing_account: decodeOptionValue(
-      fields.billing_account,
-      decodeAccountIdValue,
-      `${context}.billing_account`,
-    ),
-    privacy_mode: decodeKaigiPrivacyModeValue(
-      fields.privacy_mode,
-      `${context}.privacy_mode`,
-    ),
-    room_policy: decodeKaigiRoomPolicyValue(fields.room_policy, `${context}.room_policy`),
-    relay_manifest: decodeOptionValue(
-      fields.relay_manifest,
-      decodeKaigiRelayManifestValue,
-      `${context}.relay_manifest`,
-    ),
-  };
-}
-
-function encodeKaigiParticipantCommitmentValue(value, context) {
-  return encodeStructValue([
-    [encodeHashValue(value.commitment, `${context}.commitment`)],
-    [encodeOptionValue(value.alias_tag, encodeNoritoStringValue, `${context}.alias_tag`)],
-  ]);
-}
-
-function decodeKaigiParticipantCommitmentValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["commitment", "alias_tag"]);
-  return {
-    commitment: decodeHashValue(fields.commitment, `${context}.commitment`),
-    alias_tag: decodeOptionValue(fields.alias_tag, decodeStringValue, `${context}.alias_tag`),
-  };
-}
-
-function encodeKaigiParticipantNullifierValue(value, context) {
-  return encodeStructValue([
-    [encodeHashValue(value.digest, `${context}.digest`)],
-    [encodeU64NumberValue(value.issued_at_ms, `${context}.issued_at_ms`)],
-  ]);
-}
-
-function decodeKaigiParticipantNullifierValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["digest", "issued_at_ms"]);
-  return {
-    digest: decodeHashValue(fields.digest, `${context}.digest`),
-    issued_at_ms: decodeU64NumberValue(fields.issued_at_ms, `${context}.issued_at_ms`),
-  };
-}
-
-function encodeKaigiRelayManifestValue(value, context) {
-  return encodeStructValue([
-    [encodeNoritoVec(value.hops ?? [], (hop, index) =>
-      encodeKaigiRelayHopValue(hop, `${context}.hops[${index}]`),
-    )],
-    [encodeU64NumberValue(value.expiry_ms, `${context}.expiry_ms`)],
-  ]);
-}
-
-function decodeKaigiRelayManifestValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["hops", "expiry_ms"]);
-  return {
-    hops: decodeNoritoVec(
-      fields.hops,
-      (entry, index) => decodeKaigiRelayHopValue(entry, `${context}.hops[${index}]`),
-      `${context}.hops`,
-    ),
-    expiry_ms: decodeU64NumberValue(fields.expiry_ms, `${context}.expiry_ms`),
-  };
-}
-
-function encodeKaigiRelayHopValue(value, context) {
-  return encodeStructValue([
-    [encodeAccountIdValue(value.relay_id, `${context}.relay_id`)],
-    [encodeByteVecValue(value.hpke_public_key, `${context}.hpke_public_key`)],
-    [encodeU8Value(value.weight, `${context}.weight`)],
-  ]);
-}
-
-function decodeKaigiRelayHopValue(payload, context) {
-  const fields = decodeStructFields(payload, context, [
-    "relay_id",
-    "hpke_public_key",
-    "weight",
-  ]);
-  return {
-    relay_id: decodeAccountIdValue(fields.relay_id, `${context}.relay_id`),
-    hpke_public_key: decodeByteVecAsBase64(
-      fields.hpke_public_key,
-      `${context}.hpke_public_key`,
-    ),
-    weight: decodeU8Value(fields.weight, `${context}.weight`),
-  };
-}
-
-function encodeKaigiRelayRegistrationValue(value, context) {
-  return encodeStructValue([
-    [encodeAccountIdValue(value.relay_id, `${context}.relay_id`)],
-    [
-      encodeNoritoField(
-        Buffer.from(normalizeFlexibleBytes(value.hpke_public_key, `${context}.hpke_public_key`)),
-      ),
-    ],
-    [encodeU8Value(value.bandwidth_class, `${context}.bandwidth_class`)],
-  ]);
-}
-
-function decodeKaigiRelayRegistrationValue(payload, context) {
-  const fields = decodeStructFields(payload, context, [
-    "relay_id",
-    "hpke_public_key",
-    "bandwidth_class",
-  ]);
-  return {
-    relay_id: decodeAccountIdValue(fields.relay_id, `${context}.relay_id`),
-    hpke_public_key: (() => {
-      const reader = new BufferReader(fields.hpke_public_key, `${context}.hpke_public_key.outer`);
-      const bytes = readNoritoField(reader, "value");
-      reader.assertEof();
-      return Buffer.from(bytes).toString("base64");
-    })(),
-    bandwidth_class: decodeU8Value(fields.bandwidth_class, `${context}.bandwidth_class`),
-  };
-}
-
-function encodeRegisterRwaPayload(value) {
-  return encodeStructValue([
-    [encodeNewRwaValue(value.rwa, "RegisterRwa.rwa")],
-  ]);
-}
-
-function encodeTransferRwaPayload(value) {
-  return encodeStructValue([
-    [encodeAccountIdValue(value.source, "TransferRwa.source")],
-    [encodeRwaIdValue(value.rwa, "TransferRwa.rwa")],
-    [encodeNumericValue(value.quantity, "TransferRwa.quantity")],
-    [encodeAccountIdValue(value.destination, "TransferRwa.destination")],
-  ]);
-}
-
-function encodeMergeRwasPayload(value) {
-  return encodeStructValue([
-    [encodeNoritoVec(value.parents ?? [], (parent, index) =>
-      encodeRwaParentRefValue(parent, `MergeRwas.parents[${index}]`),
-    )],
-    [encodeNoritoStringValue(assertNonEmptyString(value.primary_reference, "MergeRwas.primary_reference"))],
-    [encodeOptionValue(value.status, encodeNameValue, "MergeRwas.status")],
-    [encodeMetadataValue(value.metadata ?? {}, "MergeRwas.metadata")],
-  ]);
-}
-
-function encodeRedeemRwaPayload(value) {
-  return encodeStructValue([
-    [encodeRwaIdValue(value.rwa, "RedeemRwa.rwa")],
-    [encodeNumericValue(value.quantity, "RedeemRwa.quantity")],
-  ]);
-}
-
-function encodeFreezeRwaPayload(value) {
-  return encodeStructValue([
-    [encodeRwaIdValue(value.rwa, "FreezeRwa.rwa")],
-  ]);
-}
-
-function encodeUnfreezeRwaPayload(value) {
-  return encodeStructValue([
-    [encodeRwaIdValue(value.rwa, "UnfreezeRwa.rwa")],
-  ]);
-}
-
-function encodeHoldRwaPayload(value) {
-  return encodeStructValue([
-    [encodeRwaIdValue(value.rwa, "HoldRwa.rwa")],
-    [encodeNumericValue(value.quantity, "HoldRwa.quantity")],
-  ]);
-}
-
-function encodeReleaseRwaPayload(value) {
-  return encodeStructValue([
-    [encodeRwaIdValue(value.rwa, "ReleaseRwa.rwa")],
-    [encodeNumericValue(value.quantity, "ReleaseRwa.quantity")],
-  ]);
-}
-
-function encodeForceTransferRwaPayload(value) {
-  return encodeStructValue([
-    [encodeRwaIdValue(value.rwa, "ForceTransferRwa.rwa")],
-    [encodeNumericValue(value.quantity, "ForceTransferRwa.quantity")],
-    [encodeAccountIdValue(value.destination, "ForceTransferRwa.destination")],
-  ]);
-}
-
-function encodeSetRwaControlsPayload(value) {
-  return encodeStructValue([
-    [encodeRwaIdValue(value.rwa, "SetRwaControls.rwa")],
-    [encodeRwaControlPolicyValue(value.controls, "SetRwaControls.controls")],
-  ]);
-}
-
-function encodeSetRwaKeyValuePayload(value) {
-  return encodeStructValue([
-    [encodeRwaIdValue(value.rwa, "SetRwaKeyValue.rwa")],
-    [encodeNameValue(value.key, "SetRwaKeyValue.key")],
-    [encodeNoritoField(encodeNoritoJsonValue(value.value))],
-  ]);
-}
-
-function encodeRemoveRwaKeyValuePayload(value) {
-  return encodeStructValue([
-    [encodeRwaIdValue(value.rwa, "RemoveRwaKeyValue.rwa")],
-    [encodeNameValue(value.key, "RemoveRwaKeyValue.key")],
-  ]);
-}
-
-function encodeNewRwaValue(value, context) {
-  return encodeStructValue([
-    [encodeArchivedDomainIdValue(value.domain, `${context}.domain`)],
-    [encodeNumericValue(value.quantity, `${context}.quantity`)],
-    [encodeNumericSpecValue(value.spec ?? { scale: null }, `${context}.spec`)],
-    [encodeNoritoStringValue(assertNonEmptyString(value.primary_reference, `${context}.primary_reference`))],
-    [encodeOptionValue(value.status, encodeNameValue, `${context}.status`)],
-    [encodeMetadataValue(value.metadata ?? {}, `${context}.metadata`)],
-    [encodeNoritoVec(value.parents ?? [], (parent, index) =>
-      encodeRwaParentRefValue(parent, `${context}.parents[${index}]`),
-    )],
-    [encodeRwaControlPolicyValue(value.controls ?? {}, `${context}.controls`)],
-  ]);
-}
-
-function decodeNewRwaValue(payload, context) {
-  const fields = decodeStructFields(payload, context, [
-    "domain",
-    "quantity",
-    "spec",
-    "primary_reference",
-    "status",
-    "metadata",
-    "parents",
-    "controls",
-  ]);
-  return {
-    domain: decodeArchivedDomainIdValue(fields.domain, `${context}.domain`),
-    quantity: decodeNumericValue(fields.quantity, `${context}.quantity`),
-    spec: decodeNumericSpecValue(fields.spec, `${context}.spec`),
-    primary_reference: decodeStringValue(
-      fields.primary_reference,
-      `${context}.primary_reference`,
-    ),
-    status: decodeOptionValue(fields.status, decodeNameValue, `${context}.status`),
-    metadata: decodeMetadataValue(fields.metadata, `${context}.metadata`),
-    parents: decodeNoritoVec(
-      fields.parents,
-      (entry, index) => decodeRwaParentRefValue(entry, `${context}.parents[${index}]`),
-      `${context}.parents`,
-    ),
-    controls: decodeRwaControlPolicyValue(fields.controls, `${context}.controls`),
-  };
-}
-
-function encodeRwaParentRefValue(value, context) {
-  return encodeStructValue([
-    [encodeRwaIdValue(value.rwa, `${context}.rwa`)],
-    [encodeNumericValue(value.quantity, `${context}.quantity`)],
-  ]);
-}
-
-function decodeRwaParentRefValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["rwa", "quantity"]);
-  return {
-    rwa: decodeRwaIdValue(fields.rwa, `${context}.rwa`),
-    quantity: decodeNumericValue(fields.quantity, `${context}.quantity`),
-  };
-}
-
-function encodeRwaControlPolicyValue(value, context) {
-  return encodeStructValue([
-    [encodeNoritoVec(value.controller_accounts ?? [], (entry, index) =>
-      encodeAccountIdValue(entry, `${context}.controller_accounts[${index}]`),
-    )],
-    [encodeNoritoVec(value.controller_roles ?? [], (entry, index) =>
-      encodeRoleIdValue(entry, `${context}.controller_roles[${index}]`),
-    )],
-    [encodeBoolValue(Boolean(value.freeze_enabled), `${context}.freeze_enabled`)],
-    [encodeBoolValue(Boolean(value.hold_enabled), `${context}.hold_enabled`)],
-    [encodeBoolValue(Boolean(value.force_transfer_enabled), `${context}.force_transfer_enabled`)],
-    [encodeBoolValue(Boolean(value.redeem_enabled), `${context}.redeem_enabled`)],
-  ]);
-}
-
-function decodeRwaControlPolicyValue(payload, context) {
-  const fields = decodeStructFields(payload, context, [
-    "controller_accounts",
-    "controller_roles",
-    "freeze_enabled",
-    "hold_enabled",
-    "force_transfer_enabled",
-    "redeem_enabled",
-  ]);
-  return {
-    controller_accounts: decodeNoritoVec(
-      fields.controller_accounts,
-      (entry, index) =>
-        decodeAccountIdValue(entry, `${context}.controller_accounts[${index}]`),
-      `${context}.controller_accounts`,
-    ),
-    controller_roles: decodeNoritoVec(
-      fields.controller_roles,
-      (entry, index) => decodeRoleIdValue(entry, `${context}.controller_roles[${index}]`),
-      `${context}.controller_roles`,
-    ),
-    freeze_enabled: decodeBoolValue(fields.freeze_enabled, `${context}.freeze_enabled`),
-    hold_enabled: decodeBoolValue(fields.hold_enabled, `${context}.hold_enabled`),
-    force_transfer_enabled: decodeBoolValue(
-      fields.force_transfer_enabled,
-      `${context}.force_transfer_enabled`,
-    ),
-    redeem_enabled: decodeBoolValue(fields.redeem_enabled, `${context}.redeem_enabled`),
-  };
-}
-
-function encodeAssetInstructionBody(value, context) {
-  return Buffer.concat([
-    encodeNoritoField(encodeNumericValue(value.object, `${context}.object`)),
-    encodeNoritoField(encodeAssetIdValue(value.destination, `${context}.destination`)),
-  ]);
-}
-
-function decodeAssetInstructionBody(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const object = decodeNumericValue(readNoritoField(reader, "object"), `${context}.object`);
-  const destination = decodeAssetIdValue(
-    readNoritoField(reader, "destination"),
-    `${context}.destination`,
-  );
-  reader.assertEof();
-  return { object, destination };
-}
-
-function encodeTransferAssetBody(value) {
-  return Buffer.concat([
-    encodeNoritoField(encodeAssetIdValue(value.source, "Transfer.Asset.source")),
-    encodeNoritoField(encodeNumericValue(value.object, "Transfer.Asset.object")),
-    encodeNoritoField(encodeAccountIdValue(value.destination, "Transfer.Asset.destination")),
-  ]);
-}
-
-function decodeTransferAssetBody(payload) {
-  const reader = new BufferReader(payload, "Transfer.Asset");
-  const source = decodeAssetIdValue(readNoritoField(reader, "source"), "Transfer.Asset.source");
-  const object = decodeNumericValue(readNoritoField(reader, "object"), "Transfer.Asset.object");
-  const destination = decodeAccountIdValue(
-    readNoritoField(reader, "destination"),
-    "Transfer.Asset.destination",
-  );
-  reader.assertEof();
-  return { source, object, destination };
-}
-
-function encodeTriggerRepetitionsBody(value, context) {
-  return Buffer.concat([
-    encodeNoritoField(encodeU32Value(value.object, `${context}.object`)),
-    encodeNoritoField(
-      encodeNoritoField(
-        encodeNoritoStringValue(
-          assertNonEmptyString(value.destination, `${context}.destination`),
-        ),
-      ),
-    ),
-  ]);
-}
-
-function decodeTriggerRepetitionsBody(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const object = decodeU32Value(readNoritoField(reader, "object"), `${context}.object`);
-  const destination = decodeStringValue(
-    readNoritoField(
-      new BufferReader(readNoritoField(reader, "destination"), `${context}.destination.outer`),
-      "value",
-    ),
-    `${context}.destination`,
-  );
-  reader.assertEof();
-  return { object, destination };
-}
-
-function encodeExecuteTriggerPayload(value) {
-  if (!isPlainObject(value)) {
-    throw new TypeError("ExecuteTrigger must be an object");
-  }
-  const trigger = assertNonEmptyString(value.trigger, "ExecuteTrigger.trigger");
-  return Buffer.concat([
-    encodeNoritoField(encodeNoritoField(encodeNoritoStringValue(trigger))),
-    encodeNoritoField(encodeNoritoField(encodeNoritoJsonValue(value.args ?? null))),
-  ]);
-}
-
-function decodeExecuteTriggerPayload(payload) {
-  const reader = new BufferReader(payload, "ExecuteTrigger");
-  const trigger = decodeStringValue(
-    readNoritoField(
-      new BufferReader(readNoritoField(reader, "trigger"), "ExecuteTrigger.trigger.outer"),
-      "value",
-    ),
-    "ExecuteTrigger.trigger",
-  );
-  const args = decodeJsonValue(
-    readNoritoField(
-      new BufferReader(readNoritoField(reader, "args"), "ExecuteTrigger.args.outer"),
-      "value",
-    ),
-    "ExecuteTrigger.args",
-  );
-  reader.assertEof();
-  return { trigger, args };
-}
-
-function encodeAccountIdValue(value, context) {
-  const literal = normalizeAccountId(value, context);
-  const address = AccountAddress.fromI105(literal);
-  const controller = address._controller;
-  if (!controller || typeof controller.tag !== "number") {
-    throw new Error(`${context} could not resolve account controller information`);
-  }
-  switch (controller.tag) {
-    case 0:
-      return Buffer.concat([
-        u32ToLittleEndianBuffer(0),
-        encodeNoritoField(encodePublicKeyPayload(controller, context)),
-      ]);
-    case 1:
-      return Buffer.concat([
-        u32ToLittleEndianBuffer(1),
-        encodeNoritoField(encodeMultisigPolicyPayload(controller, context)),
-      ]);
-    default:
-      throw new Error(`${context} uses unsupported account controller tag ${controller.tag}`);
-  }
-}
-
-function decodeAccountIdValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const kind = reader.readU32LE("kind");
-  const controllerPayload = readNoritoField(reader, "payload");
-  reader.assertEof();
-  let header;
-  let controller;
-  if (kind === 0) {
-    const { curve, publicKey } = decodePublicKeyPayload(controllerPayload, context);
-    header = { version: 0, classId: 0, normVersion: 1, extFlag: false };
-    controller = { tag: 0, curve, publicKey };
-  } else if (kind === 1) {
-    const policy = decodeMultisigPolicyPayload(controllerPayload, context);
-    header = { version: 0, classId: 1, normVersion: 1, extFlag: false };
-    controller = { tag: 1, ...policy };
-  } else {
-    throw new Error(`${context} uses unsupported account controller variant ${kind}`);
-  }
-  return new AccountAddress(header, controller).toI105();
-}
-
-function encodePublicKeyPayload(controller, context) {
-  return encodeNoritoStringValue(publicKeyLiteralFromParts(controller.curve, controller.publicKey, context));
-}
-
-function decodePublicKeyPayload(payload, context) {
-  const literal = decodeStringValue(payload, context);
-  return parsePublicKeyLiteral(literal, context);
-}
-
-function encodeMultisigPolicyPayload(policy, context) {
-  if (!Array.isArray(policy.members) || policy.members.length === 0) {
-    throw new Error(`${context} multisig policy must contain at least one member`);
-  }
-  return Buffer.concat([
-    encodeNoritoField(encodeU8Value(policy.version, `${context}.version`)),
-    encodeNoritoField(encodeU16Value(policy.threshold, `${context}.threshold`)),
-    encodeNoritoField(
-      encodeNoritoVec(policy.members, (member, index) =>
-        encodeMultisigMemberPayload(member, `${context}.members[${index}]`),
-      ),
-    ),
-  ]);
-}
-
-function decodeMultisigPolicyPayload(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const version = decodeU8Value(readNoritoField(reader, "version"), `${context}.version`);
-  const threshold = decodeU16Value(readNoritoField(reader, "threshold"), `${context}.threshold`);
-  const members = decodeNoritoVec(
-    readNoritoField(reader, "members"),
-    (memberPayload, index) =>
-      decodeMultisigMemberPayload(memberPayload, `${context}.members[${index}]`),
-    `${context}.members`,
-  );
-  reader.assertEof();
-  return { version, threshold, members };
-}
-
-function encodeMultisigMemberPayload(member, context) {
-  return Buffer.concat([
-    encodeNoritoField(
-      encodeNoritoStringValue(publicKeyLiteralFromParts(member.curve, member.publicKey, context)),
-    ),
-    encodeNoritoField(encodeU16Value(member.weight, `${context}.weight`)),
-  ]);
-}
-
-function decodeMultisigMemberPayload(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const { curve, publicKey } = parsePublicKeyLiteral(
-    decodeStringValue(readNoritoField(reader, "publicKey"), `${context}.publicKey`),
-    `${context}.publicKey`,
-  );
-  const weight = decodeU16Value(readNoritoField(reader, "weight"), `${context}.weight`);
-  reader.assertEof();
-  return { curve, publicKey, weight };
-}
-
-function encodeAssetIdValue(value, context) {
-  const literal = normalizeAssetHoldingId(value, context);
-  const [definitionId, accountId, scopeLiteral] = literal.split("#");
-  return Buffer.concat([
-    encodeNoritoField(encodeAccountIdValue(accountId, `${context}.accountId`)),
-    encodeNoritoField(encodeAssetDefinitionIdValue(definitionId, `${context}.assetDefinitionId`)),
-    encodeNoritoField(encodeAssetBalanceScopeValue(scopeLiteral, `${context}.scope`)),
-  ]);
-}
-
-function decodeAssetIdValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const accountId = decodeAccountIdValue(
-    readNoritoField(reader, "account"),
-    `${context}.account`,
-  );
-  const definitionId = decodeAssetDefinitionIdValue(
-    readNoritoField(reader, "definition"),
-    `${context}.definition`,
-  );
-  const scopeSuffix = decodeAssetBalanceScopeValue(
-    readNoritoField(reader, "scope"),
-    `${context}.scope`,
-  );
-  reader.assertEof();
-  return `${definitionId}#${accountId}${scopeSuffix}`;
+/** @internal Exact compact-length AccountId value decoding for typed policy codecs. */
+export function decodeAccountIdNoritoValue(payload, context = "AccountId") {
+  const bytes = Buffer.from(normalizeFlexibleBytes(payload, context));
+  return withNoritoCompactLengths(() => decodeAccountIdValue(bytes, context));
+}
+
+/** @internal Decode and re-encode one exact compact-length AccountId value. */
+export function _canonicalAccountIdNoritoValue(payload, context = "AccountId") {
+  return encodeAccountIdNoritoValue(decodeAccountIdNoritoValue(payload, context), context);
 }
 
 function encodeAssetDefinitionIdValue(value, context) {
   const literal = normalizeAssetId(value, context);
   const payload = decodeBase58(literal, context);
   if (payload.length !== 21) {
-    throw new Error(`${context} must decode to exactly 21 bytes`);
+    rejectError(`${context} must decode to exactly 21 bytes`);
   }
   if (payload[0] !== ASSET_DEFINITION_ADDRESS_VERSION) {
-    throw new Error(`${context} version byte ${payload[0]} is not supported`);
+    rejectError(`${context} version byte ${payload[0]} is not supported`);
   }
   const checksum = payload.subarray(17);
   const expected = assetDefinitionChecksum(payload.subarray(0, 17));
   if (!checksum.equals(expected)) {
-    throw new Error(`${context} checksum is invalid`);
+    rejectError(`${context} checksum is invalid`);
   }
-  const aidBytes = payload.subarray(1, 17);
-  const parts = [];
-  for (const byte of aidBytes) {
-    parts.push(encodeNoritoField(Buffer.of(byte)));
-  }
-  return Buffer.concat(parts);
+  return encodeFixedByteArrayArchiveValue(payload.subarray(1, 17), 16, context);
+}
+
+/** @internal Exact compact-length AssetDefinitionId value encoding for typed policy codecs. */
+export function encodeAssetDefinitionIdNoritoValue(
+  value,
+  context = "AssetDefinitionId",
+) {
+  return withNoritoCompactLengths(() =>
+    Uint8Array.from(encodeAssetDefinitionIdValue(value, context)),
+  );
 }
 
 function decodeAssetDefinitionIdValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const aidBytes = [];
-  while (reader.offset < reader.buffer.length) {
-    const field = readNoritoField(reader, `byte${aidBytes.length}`);
-    if (field.length !== 1) {
-      throw new Error(`${context} byte${aidBytes.length} must be exactly one byte`);
-    }
-    aidBytes.push(field[0]);
-  }
-  if (aidBytes.length !== 16) {
-    throw new Error(`${context} must contain exactly 16 UUID bytes`);
-  }
+  return assetDefinitionAddressFromUuidBytes(
+    decodeFixedByteArrayArchiveValue(payload, 16, context),
+  );
+}
+
+/**
+ * @internal Render 16 asset-definition UUID bytes as the canonical versioned,
+ * checksummed Base58 address used by the native `AssetDefinitionId` display.
+ */
+export function assetDefinitionAddressFromUuidBytes(uuidBytes) {
   const payloadBytes = Buffer.concat([
     Buffer.from([ASSET_DEFINITION_ADDRESS_VERSION]),
-    Buffer.from(aidBytes),
+    Buffer.from(uuidBytes),
   ]);
   return encodeBase58(Buffer.concat([payloadBytes, assetDefinitionChecksum(payloadBytes)]));
-}
-
-function encodeAssetBalanceScopeValue(scopeLiteral, context) {
-  if (scopeLiteral === undefined) {
-    return u32ToLittleEndianBuffer(0);
-  }
-  const match = /^dataspace:(\d+)$/.exec(scopeLiteral);
-  if (!match) {
-    throw new Error(`${context} must use dataspace:<id> when present`);
-  }
-  return Buffer.concat([
-    u32ToLittleEndianBuffer(1),
-    encodeNoritoField(encodeU64Value(match[1], `${context}.dataspace`)),
-  ]);
-}
-
-function decodeAssetBalanceScopeValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const kind = reader.readU32LE("kind");
-  if (kind === 0) {
-    reader.assertEof();
-    return "";
-  }
-  if (kind === 1) {
-    const dataspace = decodeU64Value(readNoritoField(reader, "dataspace"), `${context}.dataspace`);
-    reader.assertEof();
-    return `#dataspace:${dataspace}`;
-  }
-  throw new Error(`${context} uses unsupported scope variant ${kind}`);
 }
 
 function encodeHashValue(value, context) {
@@ -3429,955 +2821,536 @@ function decodeHashValue(payload, context) {
   return decodeHashLiteral(payload, context);
 }
 
+function encodeEscrowIdValue(value, context) {
+  if (typeof value !== JS_TYPE_STRING) {
+    rejectType(`${context}${TEXT_MUST_BE_A}canonical checksummed hash literal`);
+  }
+  const match = HASH_LITERAL_RE.exec(value);
+  if (
+    match === null ||
+    match[1] !== match[1].toUpperCase() ||
+    match[2] !== match[2].toUpperCase()
+  ) {
+    rejectType(`${context} must use${TEXT_CANONICAL}uppercase hash:<hex>#<checksum> syntax`);
+  }
+  const bytes = encodeHashValue(value, context);
+  if ((bytes[bytes.length - 1] & 1) === 0) {
+    rejectType(`${context}${TEXT_MUST_USE_A_NATIVE_HASH_WITH_ITS_MARKER_BIT_SET}`);
+  }
+  return bytes;
+}
+
+function decodeEscrowIdValue(payload, context) {
+  if (payload.length !== 32 || (payload[payload.length - 1] & 1) === 0) {
+    rejectType(`${context}${TEXT_MUST_USE_A_NATIVE_HASH_WITH_ITS_MARKER_BIT_SET}`);
+  }
+  return decodeHashValue(payload, context);
+}
+
+function encodeStringValue(value, context) {
+  if (typeof value !== JS_TYPE_STRING) {
+    rejectType(`${context}${TEXT_MUST_BE_A}string`);
+  }
+  return encodeNoritoStringValue(value);
+}
+
 function encodeHashLiteralBytes(value, context) {
+  let bytes;
   if (Buffer.isBuffer(value) || ArrayBuffer.isView(value) || value instanceof ArrayBuffer || Array.isArray(value)) {
-    return encodeFixedBytesValue(value, 32, context);
-  }
-  const literal = assertNonEmptyString(value, context);
-  const match = HASH_LITERAL_RE.exec(literal);
-  if (match) {
-    const [, body, checksum] = match;
-    const upper = body.toUpperCase();
-    const expected = computeHashLiteralCrc("hash", upper);
-    if (checksum.toUpperCase() !== expected) {
-      throw new Error(`${context} has invalid checksum; expected ${expected}`);
+    bytes = encodeFixedBytesValue(value, 32, context);
+  } else {
+    const literal = assertExactNonEmptyString(value, context);
+    const match = HASH_LITERAL_RE.exec(literal);
+    if (match) {
+      const [, body, checksum] = match;
+      const upper = body.toUpperCase();
+      const expected = computeHashLiteralCrc("hash", upper);
+      if (checksum.toUpperCase() !== expected) {
+        rejectError(`${context} has invalid checksum; expected ${expected}`);
+      }
+      bytes = Buffer.from(upper, HEX_ENCODING);
+    } else if (/^[0-9A-Fa-f]{64}$/.test(literal)) {
+      bytes = Buffer.from(literal, HEX_ENCODING);
+    } else {
+      rejectError(`${context}${TEXT_MUST_BE_A}32-byte hash literal or hex string`);
     }
-    return Buffer.from(upper, "hex");
   }
-  if (/^[0-9A-Fa-f]{64}$/.test(literal)) {
-    return Buffer.from(literal, "hex");
+  if ((bytes[bytes.length - 1] & 1) === 0) {
+    rejectType(`${context}${TEXT_MUST_USE_A_NATIVE_HASH_WITH_ITS_MARKER_BIT_SET}`);
   }
-  throw new Error(`${context} must be a 32-byte hash literal or hex string`);
+  return bytes;
 }
 
 function decodeHashLiteral(payload, context) {
   const bytes = decodeFixedBytesValue(payload, 32, context);
-  const body = bytes.toString("hex").toUpperCase();
+  if ((bytes[bytes.length - 1] & 1) === 0) {
+    rejectType(`${context}${TEXT_MUST_USE_A_NATIVE_HASH_WITH_ITS_MARKER_BIT_SET}`);
+  }
+  const body = bytes.toString(HEX_ENCODING).toUpperCase();
   return `hash:${body}#${computeHashLiteralCrc("hash", body)}`;
 }
 
-function encodeKeyedHashValue(value, context) {
+function encodeBackendTagValue(value, context) {
+  const backend = assertExactNonEmptyString(value, context);
+  switch (backend) {
+    case "stark":
+      return encodeEnumTagValue(1);
+    case "native-pipa-r-pasta":
+      return encodeEnumTagValue(0);
+    default:
+      rejectError(`${context} uses unknown or non-canonical backend label ${backend}`);
+  }
+}
+
+function decodeBackendTagValue(payload, context) {
+  const reader = new BufferReader(payload, context);
+  const tag = reader.readU32LE("tag");
+  reader.assertEof();
+  switch (tag) {
+    case 0:
+      return "native-pipa-r-pasta";
+    case 1:
+      return "stark";
+    default:
+      rejectError(`${context}${TEXT_USES_UNSUPPORTED}backend tag ${tag}`);
+  }
+}
+
+function encodeOpenVerifyEnvelopePayload(value, context) {
   if (!isPlainObject(value)) {
-    throw new TypeError(`${context} must be an object`);
+    rejectType(`${context}${TEXT_MUST_BE_AN_OBJECT}`);
+  }
+  assertOnlyObjectKeys(
+    value,
+    ["backend", "circuit_id", "vk_hash", "public_inputs", "proof_bytes", "aux"],
+    context,
+  );
+  const circuitId = assertExactNonEmptyString(
+    value.circuit_id,
+    `${context}.circuit_id`,
+  );
+  if (circuitId.trim() !== circuitId) {
+    rejectType(`${context}.circuit_id must not contain surrounding whitespace`);
   }
   return encodeStructValue([
-    [encodeNoritoStringValue(assertNonEmptyString(value.pepper_id, `${context}.pepper_id`))],
-    [encodeHashValue(value.digest, `${context}.digest`)],
+    [encodeBackendTagValue(value.backend, `${context}${TEXT_BACKEND}`)],
+    [encodeNoritoStringValue(circuitId)],
+    [encodeFixedBytesValue(value.vk_hash, 32, `${context}.vk_hash`)],
+    [encodeByteVecValue(value.public_inputs, `${context}.public_inputs`)],
+    [encodeByteVecValue(value.proof_bytes, `${context}.proof_bytes`)],
+    [encodeByteVecValue(value.aux ?? [], `${context}.aux`)],
   ]);
 }
 
-function decodeKeyedHashValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["pepper_id", "digest"]);
-  return {
-    pepper_id: decodeStringValue(fields.pepper_id, `${context}.pepper_id`),
-    digest: decodeHashValue(fields.digest, `${context}.digest`),
-  };
-}
-
-function encodeNumericSpecValue(value, context) {
-  const scale = value?.scale ?? null;
-  return encodeOptionValue(scale, encodeU32Value, `${context}.scale`);
-}
-
-function decodeNumericSpecValue(payload, context) {
-  return {
-    scale: decodeOptionValue(payload, decodeU32Value, `${context}.scale`),
-  };
-}
-
-function encodeEnumTagValue(index, encodePayload) {
-  const payload = encodePayload ? encodeNoritoField(encodePayload()) : Buffer.alloc(0);
-  return Buffer.concat([u32ToLittleEndianBuffer(index), payload]);
-}
-
-function encodeCouncilDerivationKindValue(value, context) {
-  const normalized = assertNonEmptyString(value, context).toLowerCase();
-  if (normalized === "vrf") {
-    return encodeEnumTagValue(0);
-  }
-  throw new Error(`${context} must be Vrf`);
-}
-
-function decodeCouncilDerivationKindValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const tag = reader.readU32LE("tag");
-  reader.assertEof();
-  switch (tag) {
-    case 0:
-      return "Vrf";
-    case 1:
-      throw new Error(`${context} uses unsupported derivation kind 1`);
-    default:
-      throw new Error(`${context} uses unsupported derivation kind ${tag}`);
-  }
-}
-
-function encodeVotingModeValue(value, context) {
-  const normalized = assertNonEmptyString(value, context).toLowerCase();
-  if (normalized === "zk") {
-    return encodeEnumTagValue(0);
-  }
-  if (normalized === "plain") {
-    return encodeEnumTagValue(1);
-  }
-  throw new Error(`${context} must be Zk or Plain`);
-}
-
-function decodeVotingModeValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const tag = reader.readU32LE("tag");
-  reader.assertEof();
-  switch (tag) {
-    case 0:
-      return "Zk";
-    case 1:
-      return "Plain";
-    default:
-      throw new Error(`${context} uses unsupported voting mode ${tag}`);
-  }
-}
-
-function encodeKaigiPrivacyModeValue(value, context) {
-  const mode =
-    typeof value === "string" ? value : value?.mode ?? value?.privacy_mode ?? value?.kind;
-  const normalized = assertNonEmptyString(mode ?? "Transparent", context).toLowerCase();
-  if (normalized === "transparent") {
-    return encodeEnumTagValue(0);
-  }
-  if (normalized === "zkrosterv1") {
-    return encodeEnumTagValue(1);
-  }
-  throw new Error(`${context} must be Transparent or ZkRosterV1`);
-}
-
-function decodeKaigiPrivacyModeValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const tag = reader.readU32LE("tag");
-  reader.assertEof();
-  switch (tag) {
-    case 0:
-      return { mode: "Transparent", state: null };
-    case 1:
-      return { mode: "ZkRosterV1", state: null };
-    default:
-      throw new Error(`${context} uses unsupported privacy mode ${tag}`);
-  }
-}
-
-function encodeKaigiRoomPolicyValue(value, context) {
-  const policy = typeof value === "string" ? value : value?.policy ?? value?.room_policy;
-  const normalized = assertNonEmptyString(policy ?? "Authenticated", context).toLowerCase();
-  if (normalized === "public") {
-    return encodeEnumTagValue(0);
-  }
-  if (normalized === "authenticated") {
-    return encodeEnumTagValue(1);
-  }
-  throw new Error(`${context} must be Public or Authenticated`);
-}
-
-function decodeKaigiRoomPolicyValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const tag = reader.readU32LE("tag");
-  reader.assertEof();
-  switch (tag) {
-    case 0:
-      return { policy: "Public", state: null };
-    case 1:
-      return { policy: "Authenticated", state: null };
-    default:
-      throw new Error(`${context} uses unsupported room policy ${tag}`);
-  }
-}
-
-function encodeZkAssetModeValue(value, context) {
-  const normalized = assertNonEmptyString(value, context).toLowerCase();
-  if (normalized === "zknative") {
-    return encodeEnumTagValue(0);
-  }
-  if (normalized === "hybrid") {
-    return encodeEnumTagValue(1);
-  }
-  throw new Error(`${context} must be ZkNative or Hybrid`);
-}
-
-function decodeZkAssetModeValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const tag = reader.readU32LE("tag");
-  reader.assertEof();
-  switch (tag) {
-    case 0:
-      return "ZkNative";
-    case 1:
-      return "Hybrid";
-    default:
-      throw new Error(`${context} uses unsupported zk asset mode ${tag}`);
-  }
-}
-
-function encodeConfidentialPolicyModeValue(value, context) {
-  const normalized = assertNonEmptyString(value, context).toLowerCase();
-  if (normalized === "transparentonly") {
-    return encodeEnumTagValue(0);
-  }
-  if (normalized === "shieldedonly") {
-    return encodeEnumTagValue(1);
-  }
-  if (normalized === "convertible") {
-    return encodeEnumTagValue(2);
-  }
-  throw new Error(`${context} must be TransparentOnly, ShieldedOnly, or Convertible`);
-}
-
-function decodeConfidentialPolicyModeValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const tag = reader.readU32LE("tag");
-  reader.assertEof();
-  switch (tag) {
-    case 0:
-      return "TransparentOnly";
-    case 1:
-      return "ShieldedOnly";
-    case 2:
-      return "Convertible";
-    default:
-      throw new Error(`${context} uses unsupported confidential policy mode ${tag}`);
-  }
-}
-
-function encodeVerifyingKeyIdValue(value, context) {
-  if (!isPlainObject(value)) {
-    throw new TypeError(`${context} must be an object`);
-  }
-  return encodeStructValue([
-    [encodeNoritoStringValue(assertNonEmptyString(value.backend, `${context}.backend`))],
-    [encodeNoritoStringValue(assertNonEmptyString(value.name, `${context}.name`))],
-  ]);
-}
-
-function decodeVerifyingKeyIdValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["backend", "name"]);
-  return {
-    backend: decodeStringValue(fields.backend, `${context}.backend`),
-    name: decodeStringValue(fields.name, `${context}.name`),
-  };
-}
-
-function encodeProofBoxValue(value, context) {
-  if (!isPlainObject(value)) {
-    throw new TypeError(`${context} must be an object`);
-  }
-  return encodeStructValue([
-    [encodeNoritoStringValue(assertNonEmptyString(value.backend, `${context}.backend`))],
-    [encodeByteVecValue(value.bytes, `${context}.bytes`)],
-  ]);
-}
-
-function decodeProofBoxValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["backend", "bytes"]);
-  return {
-    backend: decodeStringValue(fields.backend, `${context}.backend`),
-    bytes: Array.from(decodeByteVecValue(fields.bytes, `${context}.bytes`)),
-  };
-}
-
-function encodeVerifyingKeyBoxValue(value, context) {
-  if (!isPlainObject(value)) {
-    throw new TypeError(`${context} must be an object`);
-  }
-  return encodeStructValue([
-    [encodeNoritoStringValue(assertNonEmptyString(value.backend, `${context}.backend`))],
-    [encodeByteVecValue(value.bytes, `${context}.bytes`)],
-  ]);
-}
-
-function decodeVerifyingKeyBoxValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["backend", "bytes"]);
-  return {
-    backend: decodeStringValue(fields.backend, `${context}.backend`),
-    bytes: Array.from(decodeByteVecValue(fields.bytes, `${context}.bytes`)),
-  };
-}
-
-function encodeProofAttachmentValue(value, context) {
-  if (!isPlainObject(value)) {
-    throw new TypeError(`${context} must be an object`);
-  }
-  const parts = [
-    encodeNoritoField(encodeNoritoStringValue(assertNonEmptyString(value.backend, `${context}.backend`))),
-    encodeNoritoField(encodeProofBoxValue(value.proof, `${context}.proof`)),
-    encodeNoritoField(encodeOptionValue(value.vk_ref, encodeVerifyingKeyIdValue, `${context}.vk_ref`)),
-    encodeNoritoField(encodeOptionValue(value.vk_inline, encodeVerifyingKeyBoxValue, `${context}.vk_inline`)),
-  ];
-  const hasLanePrivacy = value.lane_privacy !== undefined && value.lane_privacy !== null;
-  const hasEnvelopeHash = hasLanePrivacy || (value.envelope_hash !== undefined && value.envelope_hash !== null);
-  const hasVkCommitment = hasEnvelopeHash || (value.vk_commitment !== undefined && value.vk_commitment !== null);
-  if (hasVkCommitment) {
-    parts.push(
-      encodeNoritoField(
-        encodeOptionValue(
-          value.vk_commitment,
-          (entry, innerContext) =>
-            encodeFixedByteArrayArchiveValue(entry, 32, innerContext),
-          `${context}.vk_commitment`,
-        ),
+function decodeOpenVerifyEnvelopePayload(payload, context, flags = 0) {
+  return withNoritoLengthFlags(flags & COMPACT_LEN_FLAG, () => {
+    const fields = decodeStructFields(payload, context, [
+      "backend",
+      "circuit_id",
+      "vk_hash",
+      "public_inputs",
+      "proof_bytes",
+      "aux",
+    ]);
+    return {
+      backend: decodeBackendTagValue(fields.backend, `${context}${TEXT_BACKEND}`),
+      circuit_id: decodeStringValue(fields.circuit_id, `${context}.circuit_id`),
+      vk_hash: Array.from(decodeFixedBytesValue(fields.vk_hash, 32, `${context}.vk_hash`)),
+      public_inputs: Array.from(
+        decodeByteVecValue(fields.public_inputs, `${context}.public_inputs`),
       ),
-    );
-  }
-  if (hasEnvelopeHash) {
-    parts.push(
-      encodeNoritoField(
-        encodeOptionValue(
-          value.envelope_hash,
-          (entry, innerContext) =>
-            encodeFixedByteArrayArchiveValue(entry, 32, innerContext),
-          `${context}.envelope_hash`,
-        ),
+      proof_bytes: Array.from(
+        decodeByteVecValue(fields.proof_bytes, `${context}.proof_bytes`),
       ),
-    );
-  }
-  if (hasLanePrivacy) {
-    parts.push(
-      encodeNoritoField(
-        encodeOptionValue(value.lane_privacy, encodeLanePrivacyProofValue, `${context}.lane_privacy`),
-      ),
-    );
-  }
-  return Buffer.concat(parts);
+      aux: Array.from(decodeByteVecValue(fields.aux, `${context}.aux`)),
+    };
+  });
 }
 
-function decodeProofAttachmentValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const backend = decodeStringValue(readNoritoField(reader, "backend"), `${context}.backend`);
-  const proof = decodeProofBoxValue(readNoritoField(reader, "proof"), `${context}.proof`);
-  const vk_ref = decodeOptionValue(
-    readNoritoField(reader, "vk_ref"),
-    decodeVerifyingKeyIdValue,
+function normalizeCanonicalProofAttachmentValue(value, context) {
+  if (!isPlainObject(value)) {
+    rejectType(`${context}${TEXT_MUST_BE_AN_OBJECT}`);
+  }
+  assertOnlyObjectKeys(
+    value,
+    ["backend", "proof", "vk_ref", ("vk_" + TEXT_COMMITMENT), "envelope_hash", "lane_privacy"],
+    context,
+  );
+  for (const field of ["backend", "proof", "vk_ref"]) {
+    if (!Object.prototype.hasOwnProperty.call(value, field)) {
+      rejectType(`${context}.${field}${TEXT_IS_REQUIRED}`);
+    }
+  }
+  const backend = assertPortableProofIdField(value.backend, `${context}${TEXT_BACKEND}`);
+  const proof = normalizeCanonicalProofBoxValue(value.proof, backend, `${context}.proof`);
+  const vkRef = normalizeCanonicalProofVerifyingKeyId(
+    value.vk_ref,
     `${context}.vk_ref`,
   );
-  const vk_inline = decodeOptionValue(
-    readNoritoField(reader, "vk_inline"),
-    decodeVerifyingKeyBoxValue,
-    `${context}.vk_inline`,
-  );
-  const vk_commitment =
-    reader.offset < reader.buffer.length
-      ? decodeOptionValue(
-          readNoritoField(reader, "vk_commitment"),
-          (entry, innerContext) =>
-            Array.from(decodeFixedByteArrayArchiveValue(entry, 32, innerContext)),
-          `${context}.vk_commitment`,
-        )
-      : null;
-  const envelope_hash =
-    reader.offset < reader.buffer.length
-      ? decodeOptionValue(
-          readNoritoField(reader, "envelope_hash"),
-          (entry, innerContext) =>
-            Array.from(decodeFixedByteArrayArchiveValue(entry, 32, innerContext)),
-          `${context}.envelope_hash`,
-        )
-      : null;
-  const lane_privacy =
-    reader.offset < reader.buffer.length
-      ? decodeOptionValue(
-          readNoritoField(reader, "lane_privacy"),
-          decodeLanePrivacyProofValue,
-          `${context}.lane_privacy`,
-        )
-      : null;
-  reader.assertEof();
-  return {
-    backend,
-    proof,
-    vk_ref,
-    vk_inline,
-    vk_commitment,
-    envelope_hash,
-    lane_privacy,
-  };
-}
-
-function encodeLanePrivacyProofValue(value, context) {
-  return encodeStructValue([
-    [encodeU16Value(value.commitment_id, `${context}.commitment_id`)],
-    [encodeLanePrivacyWitnessValue(value.witness, `${context}.witness`)],
-  ]);
-}
-
-function decodeLanePrivacyProofValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["commitment_id", "witness"]);
-  return {
-    commitment_id: decodeU16Value(fields.commitment_id, `${context}.commitment_id`),
-    witness: decodeLanePrivacyWitnessValue(fields.witness, `${context}.witness`),
-  };
-}
-
-function encodeLanePrivacyWitnessValue(value, context) {
-  if (!isPlainObject(value)) {
-    throw new TypeError(`${context} must be an object`);
+  if (vkRef.backend !== backend) {
+    rejectType(`${context}.vk_ref.backend must match ${context}${TEXT_BACKEND}`);
   }
-  const kind = assertNonEmptyString(value.kind, `${context}.kind`).toLowerCase();
-  if (kind === "merkle") {
-    return encodeEnumTagValue(0, () =>
-      encodeStructValue([
-        [encodeFixedBytesValue(value.payload.leaf, 32, `${context}.payload.leaf`)],
-        [encodeMerkleProofValue(value.payload.proof, `${context}.payload.proof`)],
-      ]),
+
+  const normalized = { backend, proof, vk_ref: vkRef };
+  if (value.vk_commitment !== undefined && value.vk_commitment !== null) {
+    normalized.vk_commitment = normalizeNonZeroProofDigest(
+      value.vk_commitment,
+      `${context}.vk_${TEXT_COMMITMENT}`,
     );
   }
-  if (kind === "snark") {
-    return encodeEnumTagValue(1, () =>
-      encodeStructValue([
-        [encodeByteVecValue(value.payload.public_inputs, `${context}.payload.public_inputs`)],
-        [encodeByteVecValue(value.payload.proof, `${context}.payload.proof`)],
-      ]),
+  if (value.envelope_hash !== undefined && value.envelope_hash !== null) {
+    const envelopeHash = normalizeNonZeroProofDigest(
+      value.envelope_hash,
+      `${context}.envelope_hash`,
+    );
+    const expected = Array.from(blake2b256(Buffer.from(proof.bytes)));
+    expected[31] |= 1;
+    if (!envelopeHash.every((byte, index) => byte === expected[index])) {
+      rejectType(`${context}.envelope_hash must match proof bytes`);
+    }
+    normalized.envelope_hash = envelopeHash;
+  }
+  if (value.lane_privacy !== undefined && value.lane_privacy !== null) {
+    normalized.lane_privacy = normalizeCanonicalLanePrivacyProofValue(
+      value.lane_privacy,
+      `${context}.lane_privacy`,
     );
   }
-  throw new Error(`${context}.kind must be merkle or snark`);
+  return normalized;
 }
 
-function decodeLanePrivacyWitnessValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const tag = reader.readU32LE("tag");
-  const body = reader.offset < reader.buffer.length ? readNoritoField(reader, "body") : null;
-  reader.assertEof();
-  switch (tag) {
-    case 0: {
-      const fields = decodeStructFields(body ?? Buffer.alloc(0), `${context}.merkle`, [
-        "leaf",
-        "proof",
-      ]);
-      return {
-        kind: "merkle",
-        payload: {
-          leaf: Array.from(decodeFixedBytesValue(fields.leaf, 32, `${context}.payload.leaf`)),
-          proof: decodeMerkleProofValue(fields.proof, `${context}.payload.proof`),
-        },
-      };
-    }
-    case 1: {
-      const fields = decodeStructFields(body ?? Buffer.alloc(0), `${context}.snark`, [
-        "public_inputs",
-        "proof",
-      ]);
-      return {
-        kind: "snark",
-        payload: {
-          public_inputs: Array.from(
-            decodeByteVecValue(fields.public_inputs, `${context}.payload.public_inputs`),
-          ),
-          proof: Array.from(decodeByteVecValue(fields.proof, `${context}.payload.proof`)),
-        },
-      };
-    }
-    default:
-      throw new Error(`${context} uses unsupported lane privacy witness ${tag}`);
-  }
-}
-
-function encodeMerkleProofValue(value, context) {
-  return encodeTupleValue([
-    encodeU32Value(value.leaf_index ?? value.leafIndex, `${context}.leaf_index`),
-    encodeNoritoVec(value.audit_path ?? value.auditPath ?? [], (entry, index) =>
-      encodeOptionValue(
-        entry,
-        (item, innerContext) => encodeFixedBytesValue(item, 32, innerContext),
-        `${context}.audit_path[${index}]`,
-      ),
-    ),
-  ]);
-}
-
-function decodeMerkleProofValue(payload, context) {
-  const fields = decodeTupleFields(payload, context, ["leaf_index", "audit_path"]);
-  return {
-    leaf_index: decodeU32Value(fields.leaf_index, `${context}.leaf_index`),
-    audit_path: decodeNoritoVec(
-      fields.audit_path,
-      (entry, index) =>
-        decodeOptionValue(
-          entry,
-          (item, innerContext) => Array.from(decodeFixedBytesValue(item, 32, innerContext)),
-          `${context}.audit_path[${index}]`,
-        ),
-      `${context}.audit_path`,
-    ),
-  };
-}
-
-function encodeConfidentialEncryptedPayloadValue(value, context) {
+function normalizeCanonicalProofBoxValue(value, backend, context) {
   if (!isPlainObject(value)) {
-    throw new TypeError(`${context} must be an object`);
+    rejectType(`${context}${TEXT_MUST_BE_AN_OBJECT}`);
   }
-  const version = encodeU8Value(value.version, `${context}.version`);
-  const ephemeral = encodeFixedBytesValue(value.ephemeral_pubkey, 32, `${context}.ephemeral_pubkey`);
-  const nonce = encodeFixedBytesValue(value.nonce, 24, `${context}.nonce`);
-  const ciphertext = Buffer.from(normalizeFlexibleBytes(value.ciphertext, `${context}.ciphertext`));
-  return Buffer.concat([
-    version,
-    ephemeral,
-    nonce,
-    encodeCompactLength(ciphertext.length),
-    ciphertext,
-  ]);
+  assertExactObjectKeys(value, ["backend", "bytes"], context);
+  const proofBackend = assertPortableProofIdField(value.backend, `${context}${TEXT_BACKEND}`);
+  if (proofBackend !== backend) {
+    rejectType(`${context}.backend must match the attachment backend`);
+  }
+  if (typeof value.bytes === JS_TYPE_STRING) {
+    rejectType(`${context}.bytes${TEXT_MUST_BE}an exact non-empty byte sequence`);
+  }
+  const declaredLength = binaryByteLength(value.bytes);
+  if (declaredLength !== null && declaredLength > proofBoxMaxProofBytes(backend)) {
+    rejectRange(`${context}${TEXT_EXCEEDS_THE}complete ${PROOF_BOX_MAX_ENCODED_BYTES}-byte ProofBox limit`);
+  }
+  const bytes = Array.from(normalizeBytes(value.bytes));
+  if (bytes.length === 0) {
+    rejectType(`${context}.bytes${TEXT_MUST_NOT_BE}empty`);
+  }
+  if (!proofBoxFitsEncodedBudget(backend, bytes.length)) {
+    rejectRange(`${context}${TEXT_EXCEEDS_THE}complete ${PROOF_BOX_MAX_ENCODED_BYTES}-byte ProofBox limit`);
+  }
+  return { backend: proofBackend, bytes };
 }
 
-function decodeConfidentialEncryptedPayloadValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const version = reader.readU8("version");
-  const ephemeral_pubkey = Array.from(reader.readBytes(32, "ephemeral_pubkey"));
-  const nonce = Array.from(reader.readBytes(24, "nonce"));
-  const [ciphertextLength, lengthBytes] = decodeUnsignedLeb128(
-    payload,
-    reader.offset,
-    `${context}.ciphertext.length`,
-  );
-  reader.offset += lengthBytes;
-  const ciphertext = reader.readBytes(ciphertextLength, "ciphertext");
-  reader.assertEof();
-  return {
-    version,
-    ephemeral_pubkey,
-    nonce,
-    ciphertext: Buffer.from(ciphertext).toString("base64"),
-  };
-}
-
-function encodeContractManifestValue(value, context) {
+function normalizeCanonicalProofVerifyingKeyId(value, context) {
   if (!isPlainObject(value)) {
-    throw new TypeError(`${context} must be an object`);
+    rejectType(`${context}${TEXT_MUST_BE_AN_OBJECT}`);
   }
-  return encodeStructValue([
-    [encodeOptionValue(value.code_hash, encodeHashValue, `${context}.code_hash`)],
-    [encodeOptionValue(value.abi_hash, encodeHashValue, `${context}.abi_hash`)],
-    [encodeOptionValue(value.compiler_fingerprint, encodeNoritoStringValue, `${context}.compiler_fingerprint`)],
-    [encodeOptionValue(value.features_bitmap, encodeU64NumberValue, `${context}.features_bitmap`)],
-    [encodeOptionValue(value.access_set_hints, encodeAccessSetHintsValue, `${context}.access_set_hints`)],
-    [
-      encodeOptionValue(
-        value.entrypoints ?? null,
-        encodeEntrypointDescriptorsValue,
-        `${context}.entrypoints`,
-      ),
-    ],
-    [
-      encodeOptionValue(
-        value.kotoba ?? null,
-        encodeKotobaTranslationEntriesValue,
-        `${context}.kotoba`,
-      ),
-    ],
-    [
-      encodeOptionValue(
-        value.provenance ?? null,
-        encodeManifestProvenanceValue,
-        `${context}.provenance`,
-      ),
-    ],
-  ]);
-}
-
-function decodeContractManifestValue(payload, context) {
-  const fields = decodeStructFields(payload, context, [
-    "code_hash",
-    "abi_hash",
-    "compiler_fingerprint",
-    "features_bitmap",
-    "access_set_hints",
-    "entrypoints",
-    "kotoba",
-    "provenance",
-  ]);
-  const decoded = {
-    entrypoints: decodeOptionValue(
-      fields.entrypoints,
-      decodeEntrypointDescriptorsValue,
-      `${context}.entrypoints`,
-    ),
-    kotoba: decodeOptionValue(
-      fields.kotoba,
-      decodeKotobaTranslationEntriesValue,
-      `${context}.kotoba`,
-    ),
-  };
-  const code_hash = decodeOptionValue(fields.code_hash, decodeHashValue, `${context}.code_hash`);
-  const abi_hash = decodeOptionValue(fields.abi_hash, decodeHashValue, `${context}.abi_hash`);
-  const compiler_fingerprint = decodeOptionValue(
-    fields.compiler_fingerprint,
-    decodeStringValue,
-    `${context}.compiler_fingerprint`,
-  );
-  const features_bitmap = decodeOptionValue(
-    fields.features_bitmap,
-    decodeU64NumberValue,
-    `${context}.features_bitmap`,
-  );
-  const access_set_hints = decodeOptionValue(
-    fields.access_set_hints,
-    decodeAccessSetHintsValue,
-    `${context}.access_set_hints`,
-  );
-  const provenance = decodeOptionValue(
-    fields.provenance,
-    decodeManifestProvenanceValue,
-    `${context}.provenance`,
-  );
-  if (code_hash !== null) {
-    decoded.code_hash = code_hash;
-  }
-  if (abi_hash !== null) {
-    decoded.abi_hash = abi_hash;
-  }
-  if (compiler_fingerprint !== null) {
-    decoded.compiler_fingerprint = compiler_fingerprint;
-  }
-  if (features_bitmap !== null) {
-    decoded.features_bitmap = features_bitmap;
-  }
-  if (access_set_hints !== null) {
-    decoded.access_set_hints = access_set_hints;
-  }
-  if (provenance !== null) {
-    decoded.provenance = provenance;
-  }
-  return decoded;
-}
-
-function encodeAccessSetHintsValue(value, context) {
-  return encodeStructValue([
-    [encodeNoritoVec(value.read_keys ?? [], (entry, index) =>
-      encodeNoritoStringValue(assertNonEmptyString(entry, `${context}.read_keys[${index}]`)),
-    )],
-    [encodeNoritoVec(value.write_keys ?? [], (entry, index) =>
-      encodeNoritoStringValue(assertNonEmptyString(entry, `${context}.write_keys[${index}]`)),
-    )],
-  ]);
-}
-
-function decodeAccessSetHintsValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["read_keys", "write_keys"]);
+  assertExactObjectKeys(value, ["backend", "name"], context);
   return {
-    read_keys: decodeNoritoVec(
-      fields.read_keys,
-      (entry, index) => decodeStringValue(entry, `${context}.read_keys[${index}]`),
-      `${context}.read_keys`,
-    ),
-    write_keys: decodeNoritoVec(
-      fields.write_keys,
-      (entry, index) => decodeStringValue(entry, `${context}.write_keys[${index}]`),
-      `${context}.write_keys`,
-    ),
+    backend: assertPortableProofIdField(value.backend, `${context}${TEXT_BACKEND}`),
+    name: assertPortableProofIdField(value.name, `${context}.name`),
   };
 }
 
-function encodeEntrypointDescriptorsValue(value, context) {
-  if (!Array.isArray(value)) {
-    throw new TypeError(`${context} must be an array`);
+function assertPortableProofIdField(value, context) {
+  if (!isPortableVerifyingKeyIdField(value)) {
+    rejectType(`${context} must use portable verifier-key registry syntax`);
   }
-  return encodeNoritoVec(value, (entry, index) =>
-    encodeEntrypointDescriptorValue(entry, `${context}[${index}]`),
-  );
+  return value;
 }
 
-function decodeEntrypointDescriptorsValue(payload, context) {
-  return decodeNoritoVec(
-    payload,
-    (entry, index) => decodeEntrypointDescriptorValue(entry, `${context}[${index}]`),
-    context,
-  );
+function normalizeNonZeroProofDigest(value, context) {
+  const bytes = Array.from(encodeFixedBytesValue(value, 32, context));
+  if (bytes.every((byte) => byte === 0)) {
+    rejectType(`${context}${TEXT_MUST_BE}non-zero`);
+  }
+  return bytes;
 }
 
-function encodeEntrypointDescriptorValue(value, context) {
+function normalizeCanonicalLanePrivacyProofValue(value, context) {
   if (!isPlainObject(value)) {
-    throw new TypeError(`${context} must be an object`);
+    rejectType(`${context}${TEXT_MUST_BE_AN_OBJECT}`);
   }
-  const triggers = value.triggers ?? [];
-  if (!Array.isArray(triggers)) {
-    throw new TypeError(`${context}.triggers must be an array`);
-  }
-  if (triggers.length > 0) {
-    throw new Error(`${context}.triggers are not yet supported by the manifest codec`);
-  }
-  return encodeStructValue([
-    [encodeNoritoStringValue(assertNonEmptyString(value.name, `${context}.name`))],
-    [encodeEntryPointKindValue(value.kind, `${context}.kind`)],
-    [
-      encodeNoritoVec(value.params ?? [], (param, index) =>
-        encodeEntrypointParamDescriptorValue(param, `${context}.params[${index}]`),
-      ),
-    ],
-    [
-      encodeOptionValue(
-        value.return_type ?? value.returnType ?? null,
-        encodeNoritoStringValue,
-        `${context}.return_type`,
-      ),
-    ],
-    [
-      encodeOptionValue(
-        value.permission ?? null,
-        encodeNoritoStringValue,
-        `${context}.permission`,
-      ),
-    ],
-    [
-      encodeNoritoVec(value.read_keys ?? value.readKeys ?? [], (entry, index) =>
-        encodeNoritoStringValue(
-          assertNonEmptyString(entry, `${context}.read_keys[${index}]`),
-        ),
-      ),
-    ],
-    [
-      encodeNoritoVec(value.write_keys ?? value.writeKeys ?? [], (entry, index) =>
-        encodeNoritoStringValue(
-          assertNonEmptyString(entry, `${context}.write_keys[${index}]`),
-        ),
-      ),
-    ],
-    [
-      encodeOptionValue(
-        value.access_hints_complete ?? value.accessHintsComplete ?? null,
-        encodeBoolValue,
-        `${context}.access_hints_complete`,
-      ),
-    ],
-    [
-      encodeNoritoVec(
-        value.access_hints_skipped ?? value.accessHintsSkipped ?? [],
-        (entry, index) =>
-          encodeNoritoStringValue(
-            assertNonEmptyString(entry, `${context}.access_hints_skipped[${index}]`),
-          ),
-      ),
-    ],
-    [encodeNoritoVec(triggers, (entry, index) =>
-      encodeUnsupportedManifestTriggerValue(entry, `${context}.triggers[${index}]`),
-    )],
-  ]);
-}
-
-function decodeEntrypointDescriptorValue(payload, context) {
-  const fields = decodeStructFields(payload, context, [
-    "name",
-    "kind",
-    "params",
-    "return_type",
-    "permission",
-    "read_keys",
-    "write_keys",
-    "access_hints_complete",
-    "access_hints_skipped",
-    "triggers",
-  ]);
-  return {
-    name: decodeStringValue(fields.name, `${context}.name`),
-    kind: decodeEntryPointKindValue(fields.kind, `${context}.kind`),
-    params: decodeNoritoVec(
-      fields.params,
-      (entry, index) => decodeEntrypointParamDescriptorValue(entry, `${context}.params[${index}]`),
-      `${context}.params`,
-    ),
-    return_type: decodeOptionValue(
-      fields.return_type,
-      decodeStringValue,
-      `${context}.return_type`,
-    ),
-    permission: decodeOptionValue(
-      fields.permission,
-      decodeStringValue,
-      `${context}.permission`,
-    ),
-    read_keys: decodeNoritoVec(
-      fields.read_keys,
-      (entry, index) => decodeStringValue(entry, `${context}.read_keys[${index}]`),
-      `${context}.read_keys`,
-    ),
-    write_keys: decodeNoritoVec(
-      fields.write_keys,
-      (entry, index) => decodeStringValue(entry, `${context}.write_keys[${index}]`),
-      `${context}.write_keys`,
-    ),
-    access_hints_complete: decodeOptionValue(
-      fields.access_hints_complete,
-      decodeBoolValue,
-      `${context}.access_hints_complete`,
-    ),
-    access_hints_skipped: decodeNoritoVec(
-      fields.access_hints_skipped,
-      (entry, index) =>
-        decodeStringValue(entry, `${context}.access_hints_skipped[${index}]`),
-      `${context}.access_hints_skipped`,
-    ),
-    triggers: decodeNoritoVec(
-      fields.triggers,
-      (entry, index) => decodeUnsupportedManifestTriggerValue(entry, `${context}.triggers[${index}]`),
-      `${context}.triggers`,
-    ),
-  };
-}
-
-function encodeEntryPointKindValue(value, context) {
-  const kind =
-    typeof value === "string"
-      ? value
-      : value?.kind ?? value?.Kind ?? value?.variant ?? value?.tag;
-  const normalized = assertNonEmptyString(kind, context).toLowerCase();
-  switch (normalized) {
-    case "public":
-      return encodeEnumTagValue(0);
-    case "view":
-      return encodeEnumTagValue(1);
-    case "hajimari":
-      return encodeEnumTagValue(2);
-    case "kaizen":
-      return encodeEnumTagValue(3);
-    default:
-      throw new Error(`${context} must be Public, View, Hajimari, or Kaizen`);
-  }
-}
-
-function decodeEntryPointKindValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const tag = reader.readU32LE("tag");
-  reader.assertEof();
-  switch (tag) {
-    case 0:
-      return { kind: "Public", value: null };
-    case 1:
-      return { kind: "View", value: null };
-    case 2:
-      return { kind: "Hajimari", value: null };
-    case 3:
-      return { kind: "Kaizen", value: null };
-    default:
-      throw new Error(`${context} uses unsupported entrypoint kind ${tag}`);
-  }
-}
-
-function encodeEntrypointParamDescriptorValue(value, context) {
-  if (!isPlainObject(value)) {
-    throw new TypeError(`${context} must be an object`);
-  }
-  return encodeStructValue([
-    [encodeNoritoStringValue(assertNonEmptyString(value.name, `${context}.name`))],
-    [encodeNoritoStringValue(assertNonEmptyString(value.type_name ?? value.typeName, `${context}.type_name`))],
-  ]);
-}
-
-function decodeEntrypointParamDescriptorValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["name", "type_name"]);
-  return {
-    name: decodeStringValue(fields.name, `${context}.name`),
-    type_name: decodeStringValue(fields.type_name, `${context}.type_name`),
-  };
-}
-
-function encodeKotobaTranslationEntriesValue(value, context) {
-  if (!Array.isArray(value)) {
-    throw new TypeError(`${context} must be an array`);
-  }
-  return encodeNoritoVec(value, (entry, index) =>
-    encodeKotobaTranslationEntryValue(entry, `${context}[${index}]`),
-  );
-}
-
-function decodeKotobaTranslationEntriesValue(payload, context) {
-  return decodeNoritoVec(
-    payload,
-    (entry, index) => decodeKotobaTranslationEntryValue(entry, `${context}[${index}]`),
-    context,
-  );
-}
-
-function encodeKotobaTranslationEntryValue(value, context) {
-  if (!isPlainObject(value)) {
-    throw new TypeError(`${context} must be an object`);
-  }
-  return encodeStructValue([
-    [encodeNoritoStringValue(assertNonEmptyString(value.msg_id ?? value.msgId, `${context}.msg_id`))],
-    [
-      encodeNoritoVec(value.translations ?? [], (entry, index) =>
-        encodeKotobaTranslationValue(entry, `${context}.translations[${index}]`),
-      ),
-    ],
-  ]);
-}
-
-function decodeKotobaTranslationEntryValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["msg_id", "translations"]);
-  return {
-    msg_id: decodeStringValue(fields.msg_id, `${context}.msg_id`),
-    translations: decodeNoritoVec(
-      fields.translations,
-      (entry, index) => decodeKotobaTranslationValue(entry, `${context}.translations[${index}]`),
-      `${context}.translations`,
-    ),
-  };
-}
-
-function encodeKotobaTranslationValue(value, context) {
-  if (!isPlainObject(value)) {
-    throw new TypeError(`${context} must be an object`);
-  }
-  return encodeStructValue([
-    [encodeNoritoStringValue(assertNonEmptyString(value.lang, `${context}.lang`))],
-    [encodeNoritoStringValue(assertNonEmptyString(value.text, `${context}.text`))],
-  ]);
-}
-
-function decodeKotobaTranslationValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["lang", "text"]);
-  return {
-    lang: decodeStringValue(fields.lang, `${context}.lang`),
-    text: decodeStringValue(fields.text, `${context}.text`),
-  };
-}
-
-function encodeManifestProvenanceValue(value, context) {
-  if (!isPlainObject(value)) {
-    throw new TypeError(`${context} must be an object`);
-  }
-  const signatureLiteral = assertNonEmptyString(value.signature, `${context}.signature`);
+  assertExactObjectKeys(value, ["commitment_id", "witness"], context);
   if (
-    signatureLiteral.length % 2 !== 0 ||
-    !/^[0-9A-Fa-f]+$/u.test(signatureLiteral)
+    !Array.isArray(value.commitment_id) ||
+    value.commitment_id.length !== 1 ||
+    !Number.isInteger(value.commitment_id[0]) ||
+    value.commitment_id[0] < 0 ||
+    value.commitment_id[0] > 0xffff
   ) {
-    throw new Error(`${context}.signature must be an even-length hexadecimal string`);
+    rejectRange(`${context}.commitment_id must be an exact one-element u16 tuple`);
   }
-  return encodeStructValue([
-    [encodeNoritoStringValue(assertNonEmptyString(value.signer, `${context}.signer`))],
-    [
-      encodeNoritoVec(Array.from(Buffer.from(signatureLiteral, "hex")), (byte, index) =>
-        encodeU8Value(byte, `${context}.signature[${index}]`),
-      ),
-    ],
-  ]);
-}
-
-function decodeManifestProvenanceValue(payload, context) {
-  const fields = decodeStructFields(payload, context, ["signer", "signature"]);
   return {
-    signer: decodeStringValue(fields.signer, `${context}.signer`),
-    signature: Buffer.from(
-      decodeNoritoVec(
-        fields.signature,
-        (entry, index) => decodeU8Value(entry, `${context}.signature[${index}]`),
-        `${context}.signature`,
-      ),
-    ).toString("hex").toUpperCase(),
+    commitment_id: value.commitment_id,
+    witness: normalizeCanonicalLanePrivacyWitnessValue(
+      value.witness,
+      `${context}.witness`,
+    ),
   };
 }
 
-function encodeUnsupportedManifestTriggerValue(_value, context) {
-  throw new Error(`${context} is not yet supported by the manifest codec`);
+function normalizeCanonicalLanePrivacyWitnessValue(value, context) {
+  if (!isPlainObject(value)) {
+    rejectType(`${context}${TEXT_MUST_BE_AN_OBJECT}`);
+  }
+  assertExactObjectKeys(value, ["kind", "payload"], context);
+  if (value.kind !== "merkle") {
+    rejectType(`${context}.kind${TEXT_MUST_BE}exactly merkle`);
+  }
+  if (!isPlainObject(value.payload)) {
+    rejectType(`${context}.payload${TEXT_MUST_BE_AN_OBJECT_2}`);
+  }
+  assertExactObjectKeys(value.payload, ["leaf", "proof"], `${context}.payload`);
+  const leaf = Array.from(
+    encodeFixedBytesValue(value.payload.leaf, 32, `${context}.payload.leaf`),
+  );
+  if (!isPlainObject(value.payload.proof)) {
+    rejectType(`${context}.payload.proof${TEXT_MUST_BE_AN_OBJECT_2}`);
+  }
+  assertExactObjectKeys(
+    value.payload.proof,
+    ["leaf_index", "audit_path"],
+    `${context}.payload.proof`,
+  );
+  const leafIndex = value.payload.proof.leaf_index;
+  const auditPath = value.payload.proof.audit_path;
+  if (
+    !Array.isArray(auditPath) ||
+    auditPath.length < 1 ||
+    auditPath.length > LANE_PRIVACY_MERKLE_MAX_DEPTH
+  ) {
+    rejectRange(`${context}${TEXT_PAYLOAD_PROOF_AUDIT_PATH_MUST}contain 1..=${LANE_PRIVACY_MERKLE_MAX_DEPTH} siblings`);
+  }
+  if (!laneMerkleLeafIndexFitsDepth(leafIndex, auditPath.length)) {
+    rejectRange(`${context}.payload.proof.leaf_index is impossible for the Merkle path depth`);
+  }
+  const canonicalPath = auditPath.map((entry, index) => {
+    if (entry === null || entry === undefined) {
+      rejectType(`${context}.payload.proof.audit_path[${index}]${TEXT_MUST_CONTAIN}a sibling`);
+    }
+    const siblingContext = `${context}.payload.proof.audit_path[${index}]`;
+    if (typeof entry !== JS_TYPE_STRING) {
+      rejectType(`${siblingContext}${TEXT_MUST_BE_A}canonical HashOf literal`);
+    }
+    const siblingBytes = encodeHashLiteralBytes(entry, siblingContext);
+    const canonical = decodeHashLiteral(siblingBytes, siblingContext);
+    if (entry !== canonical) {
+      rejectType(`${siblingContext}${TEXT_MUST_BE_A}canonical HashOf literal`);
+    }
+    return canonical;
+  });
+  return {
+    kind: "merkle",
+    payload: {
+      leaf,
+      proof: { leaf_index: leafIndex, audit_path: canonicalPath },
+    },
+  };
 }
 
-function decodeUnsupportedManifestTriggerValue(_payload, context) {
-  throw new Error(`${context} is not yet supported by the manifest codec`);
+function binaryByteLength(value) {
+  if (Array.isArray(value) || Buffer.isBuffer(value)) {
+    return value.length;
+  }
+  if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+    return value.byteLength;
+  }
+  return null;
 }
 
-function encodeNumericValue(value, context) {
+  const decodeRecordFields = /* @__PURE__ */ createNoritoRecordDecoder(
+    decodeStructFields, decodeOptionValue, decodeNoritoVec,
+  );
+
+const confidentialMemoValueCodecs =
+  /* @__PURE__ */ createNoritoConfidentialMemoCodecs(
+    BufferReader, decodeUnsignedLeb128, encodeCompactLength, encodeFixedBytesValue,
+    encodeU8Value, isPlainObject, normalizeFlexibleBytes,
+  );
+
+const [encodeContractManifestSignaturePayloadValue, , , encodeManifestProvenanceValue, decodeManifestProvenanceValue] = /* @__PURE__ */ createNoritoContractCodecs(
+  contractDeclarationCodecsV1,
+  assertNonEmptyString,
+  assertOnlyObjectKeys,
+  decodeConstVecU8Value,
+  decodeHashValue,
+  decodeNoritoVec,
+  decodePublicKeyValue,
+  decodeStringValue,
+  decodeStructFields,
+  decodeU32Value,
+  decodeU64NumberValue,
+  encodeConstVecU8Value,
+  encodeHashValue,
+  encodeNoritoStringValue,
+  encodeNoritoVec,
+  encodeOptionValue,
+  encodePublicKeyValue,
+  encodeStringValue,
+  encodeStructValue,
+  encodeU32Value,
+  encodeU64NumberValue,
+  parsePublicKeyLiteral,
+  publicKeyLiteralFromParts,
+);
+
+
+const stakingCodecsV1 = /* @__PURE__ */ createNoritoStakingCodecs({
+  encodeU32Value, decodeU32Value, encodeBoolValue, decodeBoolValue,
+  encodeStructValue, decodeStructFields, encodeNoritoVec, decodeNoritoVec,
+  encodeEnumTagValue, encodeOptionValue, decodeOptionValue,
+  encodeU16Value, decodeU16Value, encodeU64Value, decodeU64Value,
+  encodeFixedBytesValue, decodeFixedBytesValue, encodeEscrowIdValue, decodeEscrowIdValue,
+  encodeAccountIdValue, decodeAccountIdValue, encodeAssetDefinitionIdValue, decodeAssetDefinitionIdValue,
+  encodePublicKeyValue, decodePublicKeyValue, parsePublicKeyLiteral, publicKeyLiteralFromParts, curveIdFromAlgorithm,
+  decodeConstVecU8Value, encodeQuantityValue, decodeQuantityValue,
+});
+const STAKING_VALUE_NAMES = new Set(["MonetaryPlan", "RewardClaimPlan", "ValidatorGeneration", "EpochAuthorization", "PreparationRequest", "Preparation"]);
+/** Encode a canonical staking plan, validator generation or epoch authorization. This does not authenticate state. */
+export function encodeValidatorStakingValueV1(name, value) {
+  if (!STAKING_VALUE_NAMES.has(name)) throw new TypeError("unknown staking value type");
+  return withNoritoCompactLengths(() => stakingCodecsV1.encode(name, value));
+}
+/** Decode the sole compact layout and reject noncanonical or trailing bytes. */
+export function decodeValidatorStakingValueV1(name, payload) {
+  if (!STAKING_VALUE_NAMES.has(name)) throw new TypeError("unknown staking value type");
+  const bytes = toBuffer(payload);
+  return withNoritoCompactLengths(() => {
+    const value = stakingCodecsV1.decode(name, bytes);
+    if (!stakingCodecsV1.encode(name, value).equals(bytes)) throw new TypeError("staking value is not byte-canonical");
+    return value;
+  });
+}
+const STAKING_PREPARATION_FRAMES_V1 = Object.freeze({
+  PreparationRequest: ["iroha_data_model::nexus::staking_preparation::PublicLanePreparationRequestV1", 64 * 1024],
+  Preparation: ["iroha_data_model::nexus::staking_preparation::PublicLanePreparationV1", 256 * 1024],
+});
+/** Exact canonical observation frames, never finality or execution proofs. */
+export function encodeValidatorStakingPreparationFrameV1(name, value) {
+  if (!Object.hasOwn(STAKING_PREPARATION_FRAMES_V1, name)) throw new TypeError("unknown staking preparation frame");
+  const [schema, limit] = STAKING_PREPARATION_FRAMES_V1[name];
+  const payload = encodeValidatorStakingValueV1(name, value);
+  if (payload.length > limit - 40) throw new RangeError("staking preparation frame exceeds its byte bound");
+  return frameNoritoPayload(payload, schemaHashForTypeName(schema), COMPACT_LEN_FLAG, 0);
+}
+/** Reject retired layouts, alternate schemas, trailing bytes and oversized bodies. */
+export function decodeValidatorStakingPreparationFrameV1(name, input) {
+  if (!Object.hasOwn(STAKING_PREPARATION_FRAMES_V1, name)) throw new TypeError("unknown staking preparation frame");
+  const [schema, limit] = STAKING_PREPARATION_FRAMES_V1[name], bytes = toBuffer(input);
+  if (bytes.length > limit) throw new RangeError("staking preparation frame exceeds its byte bound");
+  const frame = validateNoritoFrame(bytes, { expectedTypeName: schema, expectedPaddingLength: 0, requireNonEmptyPayload: true });
+  if (frame.flags !== COMPACT_LEN_FLAG) throw new TypeError("staking preparation requires the canonical compact layout");
+  const value = decodeValidatorStakingValueV1(name, frame.payload);
+  if (!encodeValidatorStakingPreparationFrameV1(name, value).equals(bytes)) throw new TypeError("staking preparation frame is not byte-canonical");
+  return value;
+}
+/** Check exact request, network, pinned Global XOR, effects and balance-set binding. */
+export function validateValidatorStakingPreparationV1(prepared, request, networkId, xorDefinition) {
+  return withNoritoCompactLengths(() => stakingCodecsV1.validatePreparation(prepared, request, networkId, xorDefinition));
+}
+const nftMarketCodecsV1 = /* @__PURE__ */ createNoritoNftMarketCodecs({
+  encodeStructValue, decodeStructFields, encodeEscrowIdValue, decodeEscrowIdValue,
+  encodeNftIdValue, decodeNftIdValue, encodeAccountIdValue, decodeAccountIdValue,
+  encodeAssetDefinitionIdValue, decodeAssetDefinitionIdValue, encodeQuantityValue, decodeQuantityValue,
+  encodeMetadataValue, decodeMetadataValue, encodeU16Value, decodeU16Value, encodeU32Value, encodeU64Value, decodeU64Value,
+  encodeOptionValue, decodeOptionValue,
+});
+/** Canonical bounded native NFT offer and metadata value encoding. */
+export function noritoEncodeNftMarketValueV1(name, value) {
+  return withNoritoLengthFlags(COMPACT_LEN_FLAG, () => {
+    const bytes = nftMarketCodecsV1.encode(name, value);
+    if (bytes.length > 64 * 1024) throw new RangeError("native NFT value exceeds bound");
+    return bytes;
+  });
+}
+/** Exact decode, rejecting trailing bytes, alternate layouts and unknown fields. */
+export function noritoDecodeNftMarketValueV1(name, value) {
+  const bytes = toBuffer(value);
+  if (bytes.length > 64 * 1024) throw new RangeError("native NFT value exceeds bound");
+  return withNoritoLengthFlags(COMPACT_LEN_FLAG, () => {
+    const decoded = nftMarketCodecsV1.decode(name, bytes);
+    if (!nftMarketCodecsV1.encode(name, decoded).equals(bytes)) throw new TypeError("native NFT value is not byte-canonical");
+    return decoded;
+  });
+}
+// Resource primitives keep the same compact layout and exact re-encoding checks
+// as public values, without importing the complete application value catalog.
+const resourceCodecs = /* @__PURE__ */ createNoritoGameResourceEngine({
+  encodePrimitive(name, value) {
+    if (name !== "u8") return noritoEncodeNftMarketValueV1(name, value);
+    return withNoritoLengthFlags(COMPACT_LEN_FLAG, () => {
+      const bytes = instructionGameCodecsV1.encode(name, value);
+      if (bytes.length > gameValueMaximumBytesV1(name)) {
+        throw new RangeError(TEXT_NATIVE_GAME_VALUE_EXCEEDS_ITS_COMPILED_PAYLOAD_LIMIT);
+      }
+      return bytes;
+    });
+  },
+  decodePrimitive(name, value) {
+    if (name !== "u8") return noritoDecodeNftMarketValueV1(name, value);
+    const bytes = toBuffer(value);
+    if (bytes.length > gameValueMaximumBytesV1(name)) {
+      throw new RangeError(TEXT_NATIVE_GAME_VALUE_EXCEEDS_ITS_COMPILED_PAYLOAD_LIMIT);
+    }
+    return withNoritoLengthFlags(COMPACT_LEN_FLAG, () => {
+      const decoded = instructionGameCodecsV1.decode(name, bytes);
+      if (!instructionGameCodecsV1.encode(name, decoded).equals(bytes)) {
+        throw new TypeError(TEXT_NATIVE_GAME_VALUE_IS_NOT_BYTE_CANONICAL);
+      }
+      return decoded;
+    });
+  },
+});
+/** Encode one exact bounded resource value using the canonical primitive owner. */
+export function encodeGameResourceValueV1(name, value) {
+  return resourceCodecs.encode(name, value);
+}
+/** Decode one bounded resource value with byte-canonical re-encoding. */
+export function decodeGameResourceValueV1(name, value) {
+  return resourceCodecs.decode(name, value);
+}
+const gamePrimitivesV1 = {
+  resourceCodecs,
+  encodeNftIdValue, decodeNftIdValue,
+  encodeStructValue, decodeStructFields, encodeNoritoVec, decodeNoritoVec,
+  encodeEscrowIdValue, decodeEscrowIdValue,
+  encodeAssetDefinitionIdValue, decodeAssetDefinitionIdValue,
+  encodeQuantityValue, decodeQuantityValue, encodeBoolValue, decodeBoolValue,
+  encodeU8Value, encodeU16Value, encodeU32Value, encodeU64Value,
+  decodeU8Value, decodeU16Value, decodeU32Value, decodeU64Value,
+  encodePublicKeyValue, decodePublicKeyValue, parsePublicKeyLiteral, publicKeyLiteralFromParts,
+  encodeConstVecU8Value, decodeConstVecU8Value, encodeByteVecValue, decodeByteVecValue,
+  encodeOptionValue, decodeOptionValue, encodeAccountIdValue, decodeAccountIdValue, encodeEnumTagValue,
+};
+const instructionGameCodecsV1 = /* @__PURE__ */ createNoritoGameInstructionCodecs(gamePrimitivesV1);
+const gameCodecsV1 = /* @__PURE__ */ createNoritoGameCodecs(gamePrimitivesV1);
+
+/** Encode one exact native game or compiled adapter value with the consensus bare compact layout. */
+export function noritoEncodeGameValueV1(name, value) {
+  return withNoritoLengthFlags(COMPACT_LEN_FLAG, () => {
+    const bytes = gameCodecsV1.encode(name, value);
+    if (bytes.length > gameValueMaximumBytesV1(name)) throw new RangeError(TEXT_NATIVE_GAME_VALUE_EXCEEDS_ITS_COMPILED_PAYLOAD_LIMIT);
+    return bytes;
+  });
+}
+
+/** Decode an exact native game or compiled adapter value and reject noncanonical byte encodings. */
+export function noritoDecodeGameValueV1(name, value) {
+  const bytes = toBuffer(value);
+  if (bytes.length > gameValueMaximumBytesV1(name)) throw new RangeError(TEXT_NATIVE_GAME_VALUE_EXCEEDS_ITS_COMPILED_PAYLOAD_LIMIT);
+  return withNoritoLengthFlags(COMPACT_LEN_FLAG, () => {
+    const decoded = gameCodecsV1.decode(name, bytes);
+    if (!gameCodecsV1.encode(name, decoded).equals(bytes)) throw new TypeError(TEXT_NATIVE_GAME_VALUE_IS_NOT_BYTE_CANONICAL);
+    return decoded;
+  });
+}
+
+function encodeQuantityValue(value, context) {
   const { mantissa, scale } = parseNumericLiteral(value, context);
   const mantissaBytes = bigintToTwosBytes(mantissa);
   const mantissaPayload = Buffer.concat([
@@ -4390,6 +3363,14 @@ function encodeNumericValue(value, context) {
   ]);
 }
 
+/** @internal Exact compact-length Quantity value encoding for typed policy codecs. */
+export function encodeQuantityNoritoValue(value, context = "Quantity") {
+  return withNoritoCompactLengths(() =>
+    Uint8Array.from(encodeQuantityValue(value, context)),
+  );
+}
+
+// Low-level wire decoder retained for the NumericV1-backed Quantity payload.
 function decodeNumericValue(payload, context) {
   const reader = new BufferReader(payload, context);
   const mantissaPayload = readNoritoField(reader, "mantissa");
@@ -4398,60 +3379,37 @@ function decodeNumericValue(payload, context) {
 
   const mantissaReader = new BufferReader(mantissaPayload, `${context}.mantissa`);
   const byteLength = mantissaReader.readU32LE("byteLength");
+  if (byteLength > NumericV1.MAX_MANTISSA_BYTES) {
+    rejectRange(`${context}.mantissa${TEXT_EXCEEDS_THE}signed 512-bit bound`);
+  }
   const bytes = mantissaReader.readBytes(byteLength, "bytes");
   mantissaReader.assertEof();
+  if (bytes.length === 1 && bytes[0] === 0) {
+    rejectType(`${context}.mantissa uses a noncanonical zero encoding`);
+  }
+  if (bytes.length > 1) {
+    const last = bytes[bytes.length - 1];
+    const previous = bytes[bytes.length - 2];
+    if ((last === 0 && (previous & 0x80) === 0)
+      || (last === 0xff && (previous & 0x80) !== 0)) {
+      rejectType(`${context}.mantissa has redundant sign extension`);
+    }
+  }
 
   const scaleReader = new BufferReader(scalePayload, `${context}.scale`);
   const scale = scaleReader.readU32LE("value");
   scaleReader.assertEof();
+  if (scale > NumericV1.MAX_SCALE) {
+    rejectRange(`${context}.scale exceeds ${NumericV1.MAX_SCALE}`);
+  }
 
   const mantissa = twosBytesToBigInt(bytes);
-  return formatNumericLiteral(mantissa, scale);
+  return NumericV1.decodeQuantityJson(formatNumericLiteral(mantissa, scale)).toString();
 }
 
-function encodeU8Value(value, context) {
-  const normalized = Number(value);
-  if (!Number.isInteger(normalized) || normalized < 0 || normalized > 0xff) {
-    throw new TypeError(`${context} must be an unsigned 8-bit integer`);
-  }
-  return Buffer.of(normalized);
-}
-
-function decodeU8Value(payload, context) {
-  if (payload.length !== 1) {
-    throw new Error(`${context} must contain exactly one byte`);
-  }
-  return payload[0];
-}
-
-function encodeU16Value(value, context) {
-  const normalized = Number(value);
-  if (!Number.isInteger(normalized) || normalized < 0 || normalized > 0xffff) {
-    throw new TypeError(`${context} must be an unsigned 16-bit integer`);
-  }
-  return u16ToLittleEndianBuffer(normalized);
-}
-
-function decodeU16Value(payload, context) {
-  if (payload.length !== 2) {
-    throw new Error(`${context} must contain exactly two bytes`);
-  }
-  return payload.readUInt16LE(0);
-}
-
-function encodeU32Value(value, context) {
-  const normalized = Number(value);
-  if (!Number.isInteger(normalized) || normalized < 0 || normalized > 0xffff_ffff) {
-    throw new TypeError(`${context} must be an unsigned 32-bit integer`);
-  }
-  return u32ToLittleEndianBuffer(normalized);
-}
-
-function decodeU32Value(payload, context) {
-  if (payload.length !== 4) {
-    throw new Error(`${context} must contain exactly four bytes`);
-  }
-  return payload.readUInt32LE(0);
+function decodeQuantityValue(payload, context) {
+  const literal = decodeNumericValue(payload, context);
+  return NumericV1.decodeQuantityJson(literal).toString();
 }
 
 function encodeU64Value(value, context) {
@@ -4461,199 +3419,23 @@ function encodeU64Value(value, context) {
 
 function decodeU64Value(payload, context) {
   if (payload.length !== 8) {
-    throw new Error(`${context} must contain exactly eight bytes`);
+    rejectError(`${context}${TEXT_MUST_CONTAIN_EXACTLY}eight bytes`);
   }
   return payload.readBigUInt64LE(0).toString();
 }
 
-function encodeNoritoStringValue(value) {
-  return encodeNoritoField(Buffer.from(value, "utf8"));
-}
-
-function decodeStringValue(payload, context) {
-  const reader = new BufferReader(payload, context);
-  const stringBytes = readNoritoField(reader, "value");
-  reader.assertEof();
-  return stringBytes.toString("utf8");
-}
-
-function encodeNoritoJsonValue(value) {
-  return encodeNoritoField(Buffer.from(canonicalJsonStringify(value), "utf8"));
-}
-
-function decodeJsonValue(payload, context) {
-  return JSON.parse(decodeStringValue(payload, context));
-}
-
-function readNoritoField(reader, name) {
-  const length = reader.readLength(`${name}.length`);
-  return reader.readBytes(length, `${name}.payload`);
-}
-
-function encodeNoritoField(payload) {
-  return Buffer.concat([u64ToLittleEndianBuffer(payload.length), payload]);
-}
-
-function encodeNoritoVec(values, encode) {
-  const payloads = values.map(encode);
-  const parts = [u64ToLittleEndianBuffer(payloads.length)];
-  for (const payload of payloads) {
-    parts.push(u64ToLittleEndianBuffer(payload.length), payload);
-  }
-  return Buffer.concat(parts);
-}
-
-function decodeNoritoVec(payload, decode, context) {
-  const reader = new BufferReader(payload, context);
-  const count = reader.readLength("count");
-  const values = [];
-  for (let index = 0; index < count; index += 1) {
-    const itemLength = reader.readLength(`item${index}.length`);
-    const itemPayload = reader.readBytes(itemLength, `item${index}.payload`);
-    values.push(decode(itemPayload, index));
-  }
-  reader.assertEof();
-  return values;
-}
-
-function looksLikeNoritoFrame(buffer) {
-  return buffer.length >= 40 && buffer.subarray(0, 4).toString("ascii") === "NRT0";
-}
-
-function decodeNoritoFrame(buffer, context, expectedSchemaHash) {
-  const reader = new BufferReader(buffer, context);
-  const magic = reader.readBytes(4, "magic").toString("ascii");
-  if (magic !== "NRT0") {
-    throw new Error(`${context} is not an NRT0 frame`);
-  }
-  const major = reader.readU8("versionMajor");
-  const minor = reader.readU8("versionMinor");
-  if (major !== 0 || minor !== 0) {
-    throw new Error(`${context} uses unsupported NRT0 version ${major}.${minor}`);
-  }
-  const schemaHash = reader.readBytes(16, "schemaHash");
-  if (expectedSchemaHash && !schemaHash.equals(expectedSchemaHash)) {
-    throw new Error(`${context} schema hash did not match the expected type`);
-  }
-  reader.readU8("reserved");
-  const payloadLength = reader.readLength("payloadLength");
-  const expectedCrc = reader.readU64LE("payloadCrc");
-  reader.readU8("flags");
-  const paddingLength = reader.buffer.length - reader.offset - payloadLength;
-  if (paddingLength < 0) {
-    throw new Error(`${context} payload length exceeds the available frame bytes`);
-  }
-  if (paddingLength > 0) {
-    const padding = reader.readBytes(paddingLength, "padding");
-    if (padding.some((byte) => byte !== 0)) {
-      throw new Error(`${context} contains non-zero alignment padding`);
-    }
-  }
-  const payload = reader.readBytes(payloadLength, "payload");
-  reader.assertEof();
-  const actualCrc = crc64Ecma(payload);
-  if (actualCrc !== expectedCrc) {
-    throw new Error(`${context} CRC64 mismatch`);
-  }
-  return { payload, schemaHash };
-}
-
-function frameNoritoPayload(payload, schemaHash, flags = 0, padding = 0) {
-  const header = Buffer.concat([
-    Buffer.from("NRT0", "ascii"),
-    Buffer.from([0, 0]),
-    schemaHash,
-    Buffer.from([0]),
-    u64ToLittleEndianBuffer(payload.length),
-    u64ToLittleEndianBuffer(crc64Ecma(payload)),
-    Buffer.from([flags & 0xff]),
-  ]);
-  return Buffer.concat([header, Buffer.alloc(padding), payload]);
-}
-
-function crc64Ecma(payload) {
-  let crc = UINT64_MASK;
-  for (const byte of payload) {
-    const index = Number((crc ^ BigInt(byte)) & 0xffn);
-    crc = CRC64_TABLE[index] ^ (crc >> 8n);
-  }
-  return BigInt.asUintN(64, crc ^ UINT64_MASK);
-}
-
-function u16ToLittleEndianBuffer(value) {
-  const buffer = Buffer.allocUnsafe(2);
-  buffer.writeUInt16LE(value, 0);
-  return buffer;
-}
-
-function u32ToLittleEndianBuffer(value) {
-  const buffer = Buffer.allocUnsafe(4);
-  buffer.writeUInt32LE(value, 0);
-  return buffer;
-}
-
-function u64ToLittleEndianBuffer(value) {
-  const buffer = Buffer.allocUnsafe(8);
-  buffer.writeBigUInt64LE(normalizeU64Input(value, "u64"), 0);
-  return buffer;
-}
-
-function normalizeU64Input(value, context) {
-  if (typeof value === "bigint") {
-    if (value < 0n || value > UINT64_MASK) {
-      throw new RangeError(`${context} must fit in an unsigned 64-bit integer`);
-    }
-    return value;
-  }
-  if (typeof value === "number") {
-    if (!Number.isInteger(value) || value < 0 || !Number.isSafeInteger(value)) {
-      throw new TypeError(`${context} must be a non-negative safe integer or bigint`);
-    }
-    return BigInt(value);
-  }
-  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
-    const parsed = BigInt(value.trim());
-    if (parsed > UINT64_MASK) {
-      throw new RangeError(`${context} must fit in an unsigned 64-bit integer`);
-    }
-    return parsed;
-  }
-  throw new TypeError(`${context} must be a bigint, integer number, or decimal string`);
-}
-
-function bigintToSafeNumber(value, context) {
-  if (value > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new RangeError(`${context} exceeds JavaScript's safe integer range`);
-  }
-  return Number(value);
-}
-
 function parseNumericLiteral(value, context) {
-  let literal;
-  if (typeof value === "string") {
-    literal = value.trim();
-  } else if (typeof value === "number") {
-    if (!Number.isFinite(value)) {
-      throw new TypeError(`${context} must be a finite number`);
-    }
-    literal = String(value);
-  } else if (typeof value === "bigint") {
-    literal = value.toString();
+  let quantity;
+  if (value instanceof KotodamaQuantity) {
+    quantity = new KotodamaQuantity(value.mantissa, value.scale);
+  } else if (typeof value === JS_TYPE_STRING) {
+    quantity = NumericV1.decodeQuantityJson(value);
+  } else if (typeof value === JS_TYPE_BIGINT) {
+    quantity = new KotodamaQuantity(value, 0);
   } else {
-    throw new TypeError(`${context} must be a numeric string, number, or bigint`);
+    rejectType(`${context}${TEXT_MUST_BE_A}KotodamaQuantity,${TEXT_CANONICAL}quantity string, or bigint; JavaScript numbers are rejected`);
   }
-
-  if (!/^-?\d+(?:\.\d+)?$/.test(literal)) {
-    throw new TypeError(`${context} must use plain decimal notation`);
-  }
-
-  const negative = literal.startsWith("-");
-  const unsigned = negative ? literal.slice(1) : literal;
-  const [integerPart, fractionalPart = ""] = unsigned.split(".");
-  const scale = fractionalPart.length;
-  const digits = `${integerPart}${fractionalPart}`.replace(/^0+(?=\d)/, "");
-  const mantissa = BigInt(`${negative ? "-" : ""}${digits || "0"}`);
-  return { mantissa, scale };
+  return { mantissa: quantity.mantissa, scale: quantity.scale };
 }
 
 function formatNumericLiteral(mantissa, scale) {
@@ -4723,21 +3505,21 @@ function publicKeyLiteralFromParts(curve, publicKey, context) {
   validatePublicKeyForCurve(curve, bytes, context);
   const multicodec = publicKeyMulticodecForCurveId(curve);
   if (multicodec === null) {
-    throw new Error(`${context} uses unsupported public-key curve ${curve}`);
+    rejectError(`${context}${TEXT_USES_UNSUPPORTED}public-key curve ${curve}`);
   }
   const prefixHex = Buffer.concat([
     encodeUnsignedLeb128(multicodec),
     encodeUnsignedLeb128(bytes.length),
-  ]).toString("hex");
-  return `${prefixHex}${bytes.toString("hex").toUpperCase()}`;
+  ]).toString(HEX_ENCODING);
+  return `${prefixHex}${bytes.toString(HEX_ENCODING).toUpperCase()}`;
 }
 
 function parsePublicKeyLiteral(literal, context) {
   const normalized = assertNonEmptyString(literal, context);
   if (!MULTIHASH_LITERAL_RE.test(normalized) || normalized.length % 2 !== 0) {
-    throw new Error(`${context} must be a canonical public-key multihash literal`);
+    rejectError(`${context}${TEXT_MUST_BE_A}canonical public-key multihash literal`);
   }
-  const bytes = Buffer.from(normalized, "hex");
+  const bytes = Buffer.from(normalized, HEX_ENCODING);
   let offset = 0;
   const [multicodec, multicodecBytes] = decodeUnsignedLeb128(bytes, offset, `${context}.multicodec`);
   offset += multicodecBytes;
@@ -4745,7 +3527,7 @@ function parsePublicKeyLiteral(literal, context) {
   offset += payloadLengthBytes;
   const remaining = bytes.subarray(offset);
   if (remaining.length !== payloadLength) {
-    throw new Error(`${context} public-key multihash length header is invalid`);
+    rejectError(`${context} public-key multihash length header is invalid`);
   }
   const curve = curveIdForMulticodec(multicodec, context);
   const publicKey = remaining;
@@ -4754,37 +3536,10 @@ function parsePublicKeyLiteral(literal, context) {
   return { curve, publicKey: Buffer.from(publicKey) };
 }
 
-function encodeUnsignedLeb128(value) {
-  let remaining = BigInt(value);
-  const bytes = [];
-  while (remaining >= 0x80n) {
-    bytes.push(Number((remaining & 0x7fn) | 0x80n));
-    remaining >>= 7n;
-  }
-  bytes.push(Number(remaining));
-  return Buffer.from(bytes);
-}
-
-function decodeUnsignedLeb128(buffer, offset, context) {
-  let value = 0n;
-  let shift = 0n;
-  let cursor = offset;
-  while (cursor < buffer.length) {
-    const byte = BigInt(buffer[cursor]);
-    cursor += 1;
-    value |= (byte & 0x7fn) << shift;
-    if ((byte & 0x80n) === 0n) {
-      return [Number(value), cursor - offset];
-    }
-    shift += 7n;
-  }
-  throw new Error(`${context} varint is truncated`);
-}
-
 function curveIdForMulticodec(multicodec, context) {
   const entry = getCurveEntryByPublicKeyMulticodec(multicodec);
   if (!entry) {
-    throw new Error(`${context} uses unsupported public-key multicodec ${multicodec}`);
+    rejectError(`${context}${TEXT_USES_UNSUPPORTED}public-key multicodec ${multicodec}`);
   }
   return entry.id;
 }
@@ -4800,28 +3555,6 @@ function encodeCompactLength(length) {
   return Buffer.from(bytes);
 }
 
-function computeHashLiteralCrc(tag, body) {
-  let crc = 0xffff;
-  const processByte = (byte) => {
-    crc ^= (byte & 0xff) << 8;
-    for (let i = 0; i < 8; i += 1) {
-      if ((crc & 0x8000) !== 0) {
-        crc = ((crc << 1) ^ 0x1021) & 0xffff;
-      } else {
-        crc = (crc << 1) & 0xffff;
-      }
-    }
-  };
-  for (const byte of Buffer.from(tag, "utf8")) {
-    processByte(byte);
-  }
-  processByte(":".charCodeAt(0));
-  for (const byte of Buffer.from(body, "utf8")) {
-    processByte(byte);
-  }
-  return (crc & 0xffff).toString(16).toUpperCase().padStart(4, "0");
-}
-
 function assetDefinitionChecksum(payload) {
   return Buffer.from(blake3(payload)).subarray(0, 4);
 }
@@ -4831,7 +3564,7 @@ function decodeBase58(value, context) {
   for (const char of value) {
     const digit = BASE58_LOOKUP.get(char);
     if (digit === undefined) {
-      throw new Error(`${context} must be valid Base58`);
+      rejectError(`${context}${TEXT_MUST_BE}valid Base58`);
     }
     number = number * 58n + digit;
   }
@@ -4877,161 +3610,4 @@ function encodeBase58(bytes) {
   return encoded.reverse().join("") || "1";
 }
 
-function canonicalJsonStringify(value) {
-  return JSON.stringify(canonicalizeJsonValue(normalizeInstructionJsonValue(cloneJson(value))));
-}
-
-function canonicalizeJsonValue(value) {
-  if (Array.isArray(value)) {
-    return value.map(canonicalizeJsonValue);
-  }
-  if (isPlainObject(value)) {
-    const out = {};
-    for (const key of Object.keys(value).sort()) {
-      out[key] = canonicalizeJsonValue(value[key]);
-    }
-    return out;
-  }
-  return value;
-}
-
-function assertNonEmptyString(value, context) {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new TypeError(`${context} must be a non-empty string`);
-  }
-  return value.trim();
-}
-
-function describeInstructionShape(instruction) {
-  const topLevelKeys = Object.keys(instruction);
-  if (topLevelKeys.length === 0) {
-    return "an empty object";
-  }
-  const [topLevel] = topLevelKeys;
-  if (isPlainObject(instruction[topLevel])) {
-    const nestedKeys = Object.keys(instruction[topLevel]);
-    if (nestedKeys.length > 0) {
-      return `${topLevel}.${nestedKeys[0]}`;
-    }
-  }
-  return topLevel;
-}
-
-function isPlainObject(value) {
-  return Object.prototype.toString.call(value) === "[object Object]";
-}
-
-function isAlignmentError(error) {
-  const message = error && typeof error.message === "string" ? error.message : "";
-  return message.includes("requires 16-byte alignment");
-}
-
-function tryDecodeWithAlignedBuffer(native, buffer) {
-  const candidate = allocateAlignedBuffer(buffer.length);
-  if (candidate === null) {
-    return null;
-  }
-  buffer.copy(candidate);
-  try {
-    return native.noritoDecodeInstruction(candidate);
-  } catch (inner) {
-    if (isAlignmentError(inner)) {
-      return null;
-    }
-    throw inner;
-  }
-}
-
-function allocateAlignedBuffer(length) {
-  if (length === 0) {
-    return Buffer.alloc(0);
-  }
-  const candidate = Buffer.alloc(length);
-  if ((candidate.byteOffset & (ALIGNMENT - 1)) === 0) {
-    return candidate;
-  }
-  return null;
-}
-
-function tryDecodeBase64(value) {
-  if (!value) {
-    return null;
-  }
-  const compact = value.replace(/\s+/g, "");
-  if (compact.length === 0 || compact.length % 4 !== 0) {
-    return null;
-  }
-  const paddingIndex = compact.indexOf("=");
-  if (paddingIndex !== -1) {
-    const head = compact.slice(0, paddingIndex);
-    const padding = compact.slice(paddingIndex);
-    if (!/^[0-9A-Za-z+/]*$/.test(head) || !/^={1,2}$/.test(padding)) {
-      return null;
-    }
-  } else if (!/^[0-9A-Za-z+/]+$/.test(compact)) {
-    return null;
-  }
-  try {
-    const decoded = Buffer.from(compact, "base64");
-    if (decoded.length === 0) {
-      return null;
-    }
-    if (decoded.toString("base64") !== compact) {
-      return null;
-    }
-    return decoded;
-  } catch {
-    return null;
-  }
-}
-
-function tryDecodeHex(value) {
-  if (!value) {
-    return null;
-  }
-  const compact = value.replace(/^0x/i, "");
-  if (compact.length === 0 || compact.length % 2 !== 0 || /[^0-9A-Fa-f]/.test(compact)) {
-    return null;
-  }
-  try {
-    const decoded = Buffer.from(compact, "hex");
-    return decoded.length > 0 ? decoded : null;
-  } catch {
-    return null;
-  }
-}
-
-function tryDecodeWithRelocatedStorage(native, buffer) {
-  const extra = ALIGNMENT - 1;
-  const constructors = [];
-  if (typeof SharedArrayBuffer === "function") {
-    constructors.push((size) => new SharedArrayBuffer(size));
-  }
-  constructors.push((size) => new ArrayBuffer(size));
-
-  for (const createStorage of constructors) {
-    for (let pad = 0; pad <= extra; pad += 1) {
-      let storage;
-      try {
-        storage = createStorage(buffer.length + extra);
-      } catch {
-        continue;
-      }
-      const raw = new Uint8Array(storage);
-      raw.set(buffer, pad);
-      const candidate = Buffer.from(raw.buffer, pad, buffer.length);
-      if ((candidate.byteOffset & (ALIGNMENT - 1)) !== 0) {
-        continue;
-      }
-      try {
-        return native.noritoDecodeInstruction(candidate);
-      } catch (inner) {
-        if (isAlignmentError(inner)) {
-          continue;
-        }
-        throw inner;
-      }
-    }
-  }
-  return null;
-}
+export { exactRegisterDataspaceAssetDefinitionJson, validateNoritoFrame } from "./noritoValueCodecs.js";

@@ -1,5 +1,6 @@
 package org.hyperledger.iroha.sdk.address
 
+import org.hyperledger.iroha.sdk.crypto.SigningAlgorithm
 import org.hyperledger.iroha.sdk.crypto.SoftwareKeyProvider
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -9,7 +10,10 @@ class I105CanonicalTest {
     @Test
     fun `fromAccount produces 36 canonical bytes for ed25519`() {
         // Use SoftwareKeyProvider like the E2E test does.
-        val keyProvider = SoftwareKeyProvider(SoftwareKeyProvider.ProviderPolicy.BOUNCY_CASTLE_REQUIRED)
+        val keyProvider = SoftwareKeyProvider(
+            SoftwareKeyProvider.ProviderPolicy.BOUNCY_CASTLE_REQUIRED,
+            signingAlgorithm = SigningAlgorithm.ED25519,
+        )
         val keyPair = keyProvider.generateEphemeral()
         val spki = keyPair.public.encoded
         println("SPKI size: ${spki.size}")

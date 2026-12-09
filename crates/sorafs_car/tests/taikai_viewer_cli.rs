@@ -1,4 +1,9 @@
 #![cfg(feature = "cli")]
+use iroha_data_model::taikai::{
+    CEK_ROTATION_RECEIPT_VERSION_V1, CekRotationReceiptV1, TaikaiEventId, TaikaiStreamId,
+};
+use iroha_model_base::name::Name;
+use norito::json;
 use std::{
     env,
     error::Error,
@@ -8,23 +13,13 @@ use std::{
     str::FromStr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-
-use iroha_data_model::{
-    name::Name,
-    taikai::{
-        CEK_ROTATION_RECEIPT_VERSION_V1, CekRotationReceiptV1, TaikaiEventId, TaikaiStreamId,
-    },
-};
-use norito::json;
 use tempfile::tempdir;
-
 fn taikai_publisher_example_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("sdk/examples/taikai_publisher")
 }
-
 #[test]
 fn taikai_viewer_emits_metrics_and_summary() -> Result<(), Box<dyn Error>> {
     let python = env::var("PYTHON3").unwrap_or_else(|_| "python3".to_string());
@@ -32,7 +27,6 @@ fn taikai_viewer_emits_metrics_and_summary() -> Result<(), Box<dyn Error>> {
         eprintln!("skipping taikai_viewer test because `{python}` is unavailable");
         return Ok(());
     }
-
     let taikai_car_path = assert_cmd::cargo::cargo_bin!("taikai_car");
     let taikai_viewer_path = {
         let candidate = taikai_car_path
@@ -42,11 +36,14 @@ fn taikai_viewer_emits_metrics_and_summary() -> Result<(), Box<dyn Error>> {
         if candidate.exists() {
             candidate
         } else {
+            // `taikai_viewer` is a dev tool of the orchestrator package.
             let status = Command::new("cargo")
                 .args([
                     "build",
                     "-p",
                     "sorafs_orchestrator",
+                    "--features",
+                    "dev-tools",
                     "--bin",
                     "taikai_viewer",
                 ])
@@ -67,9 +64,9 @@ fn taikai_viewer_emits_metrics_and_summary() -> Result<(), Box<dyn Error>> {
     let config_primary = sample_dir.join("sample_config.json");
     let config_secondary = sample_dir.join("sample_config_720p.json");
     let temp = tempdir()?;
-    let out_dir = temp.path().join("publisher");
+    let temp_path = temp.path().canonicalize()?;
+    let out_dir = temp_path.join("publisher");
     let summary_path = out_dir.join("publisher_summary.json");
-
     let output = Command::new(&python)
         .arg(&script)
         .arg("--config")
@@ -92,7 +89,6 @@ fn taikai_viewer_emits_metrics_and_summary() -> Result<(), Box<dyn Error>> {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-
     let envelope_primary = out_dir.join("sample_segment_0001.norito");
     let car_primary = out_dir.join("sample_segment_0001.car");
     let envelope_ladder = out_dir.join("sample_segment_0001_720p.norito");
@@ -105,8 +101,7 @@ fn taikai_viewer_emits_metrics_and_summary() -> Result<(), Box<dyn Error>> {
     ] {
         assert!(required.exists(), "missing {}", required.display());
     }
-
-    let cek_path = temp.path().join("cek_receipt.norito");
+    let cek_path = temp_path.join("cek_receipt.norito");
     let receipt = CekRotationReceiptV1 {
         schema_version: CEK_ROTATION_RECEIPT_VERSION_V1,
         event_id: TaikaiEventId::new(Name::from_str("global-keynote")?),
@@ -125,10 +120,8 @@ fn taikai_viewer_emits_metrics_and_summary() -> Result<(), Box<dyn Error>> {
     };
     let receipt_buf = norito::to_bytes(&receipt).expect("encode cek receipt");
     fs::write(&cek_path, &receipt_buf)?;
-
-    let metrics_out = temp.path().join("metrics.prom");
-    let viewer_summary = temp.path().join("viewer_summary.json");
-
+    let metrics_out = temp_path.join("metrics.prom");
+    let viewer_summary = temp_path.join("viewer_summary.json");
     let viewer_output = Command::new(&taikai_viewer_path)
         .arg("--segment")
         .arg(format!(
@@ -166,7 +159,6 @@ fn taikai_viewer_emits_metrics_and_summary() -> Result<(), Box<dyn Error>> {
         String::from_utf8_lossy(&viewer_output.stdout),
         String::from_utf8_lossy(&viewer_output.stderr)
     );
-
     let metrics_text = fs::read_to_string(&metrics_out)?;
     assert!(
         metrics_text.contains(
@@ -188,7 +180,6 @@ fn taikai_viewer_emits_metrics_and_summary() -> Result<(), Box<dyn Error>> {
         metrics_text.contains("taikai_viewer_cek_rotation_seconds_ago{lane=\"lane-main\"}"),
         "CEK rotation gauge missing: {metrics_text}"
     );
-
     let summary_raw = fs::read(&viewer_summary)?;
     let summary: json::Value = json::from_slice(&summary_raw)?;
     assert_eq!(
@@ -209,6 +200,5 @@ fn taikai_viewer_emits_metrics_and_summary() -> Result<(), Box<dyn Error>> {
     );
     let cek = summary["cek"].as_object().expect("cek object in summary");
     assert_eq!(cek["duration_ms"], json::Value::from(25u64));
-
     Ok(())
 }

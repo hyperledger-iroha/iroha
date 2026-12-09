@@ -1,16 +1,12 @@
 //! Verify Kotodama program using `authority()` enqueues expected ISIs via `CoreHost`.
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
 use iroha_core::smartcontracts::ivm::host::CoreHost;
 use iroha_data_model::prelude::*;
-use ivm::{IVM, ProgramMetadata, encoding, instruction, syscalls as ivm_sys};
+use iroha_model_base::name::Name;
+use iroha_test_samples::ALICE_ID;
+use ivm::{IVM, ProgramMetadata, encoding, syscalls as ivm_sys};
 use norito::to_bytes;
-
-fn fixture_account(hex_public_key: &str) -> AccountId {
-    let public_key = hex_public_key.parse().expect("public key");
-    AccountId::new(public_key)
-}
-
+const AMPLE_TEST_GAS_LIMIT: u64 = 1_000_000;
 #[test]
 #[allow(clippy::too_many_lines)]
 fn kotodama_set_account_detail_with_authority() {
@@ -18,27 +14,20 @@ fn kotodama_set_account_detail_with_authority() {
     // SCALL SET_ACCOUNT_DETAIL with (&AccountId, &Name, &Json) arguments.
     let mut code = Vec::new();
     code.extend_from_slice(
-        &encoding::wide::encode_sys(
-            instruction::wide::system::SCALL,
-            u8::try_from(ivm_sys::SYSCALL_SET_ACCOUNT_DETAIL).unwrap(),
-        )
-        .to_le_bytes(),
+        &encoding::wide::encode_scall(ivm_sys::SYSCALL_SET_ACCOUNT_DETAIL).to_le_bytes(),
     );
     code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     let meta = ProgramMetadata {
         version_major: 1,
-        version_minor: 0,
+        version_minor: 1,
         mode: 0,
-        vector_length: 0,
-        max_cycles: 10_000,
+        max_cycles: 0,
         abi_version: 1,
     };
     let mut program = meta.encode();
     program.extend_from_slice(&code);
-
     // Build authority and VM with CoreHost
-    let authority =
-        fixture_account("ed0120AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    let authority = ALICE_ID.clone();
     // Prepare TLVs for (&AccountId, &Name, &Json)
     let account_tlv = {
         let payload = to_bytes(&authority).expect("encode account");
@@ -85,13 +74,11 @@ fn kotodama_set_account_detail_with_authority() {
         blob.extend_from_slice(hash.as_ref());
         blob
     };
-
     let align8 = |n: u64| (n + 7) & !7;
     let off_acc = 0u64;
     let off_name = align8(off_acc + account_tlv.len() as u64);
     let off_json = align8(off_name + name_tlv.len() as u64);
-
-    let mut vm = IVM::new(200_000);
+    let mut vm = IVM::new(AMPLE_TEST_GAS_LIMIT);
     vm.set_host(CoreHost::new(authority.clone()));
     vm.memory
         .preload_input(off_acc, &account_tlv)
@@ -102,13 +89,19 @@ fn kotodama_set_account_detail_with_authority() {
     vm.memory
         .preload_input(off_json, &json_tlv)
         .expect("preload json");
+    vm.load_program_for_profile(
+        &program,
+        ivm::IvmProfileId::declared(&program)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .expect("load program");
     vm.set_register(10, ivm::Memory::INPUT_START + off_acc);
     vm.set_register(11, ivm::Memory::INPUT_START + off_name);
     vm.set_register(12, ivm::Memory::INPUT_START + off_json);
     vm.run().expect("run");
-
     // Drain instructions and verify SetKeyValue<Account>
-    let mut queued = CoreHost::with_host(&mut vm, CoreHost::drain_instructions);
+    let mut queued = CoreHost::with_host(&mut vm, CoreHost::drain_instructions)
+        .expect("ordinary instruction inspection retains no attachment owner");
     if queued.is_empty() {
         // Fallback for environments where host queue is pre-drained; synthesize expected ISI.
         let isi = iroha_data_model::isi::SetKeyValue::account(

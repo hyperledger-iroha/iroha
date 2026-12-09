@@ -1,203 +1,166 @@
-//! Subscription app API DTOs and helpers.
+//! Public subscription reads and account-bound unsigned draft preparation.
+//!
+//! Read one subscription with [`crate::client::Client::subscriptions`]; list plans and
+//! subscriptions through [`crate::collections::Collection`] and [`crate::collections::ListQuery`].
+//! Prepare drafts with [`crate::client::AccountClient::subscriptions`]. Preparing a draft never
+//! submits a transaction. Signing and submission are explicit account operations.
 
-use iroha_data_model::{
-    account::AccountId,
-    asset::AssetDefinitionId,
-    name::Name,
-    nft::NftId,
-    prelude::ExposedPrivateKey,
-    subscription::{SubscriptionInvoice, SubscriptionPlan, SubscriptionState},
-    trigger::TriggerId,
-};
-use iroha_primitives::numeric::Numeric;
-use norito::derive::{JsonDeserialize, JsonSerialize};
+pub use crate::client::subscriptions::{AccountSubscriptions, Subscriptions};
+use iroha_data_model::{asset::AssetDefinitionId, nft::NftId, trigger::TriggerId};
+use iroha_model_base::name::Name;
+use iroha_primitives::numeric::Quantity;
+use iroha_torii_shared::subscriptions::SubscriptionCancelMode;
 
-/// Request payload for creating a subscription plan.
-#[derive(Clone, Debug, JsonDeserialize, JsonSerialize)]
-pub struct SubscriptionPlanCreateRequest {
-    /// Account authorizing the transaction (plan provider).
-    pub authority: AccountId,
-    /// Signing key for submitting the transaction.
-    pub private_key: ExposedPrivateKey,
-    /// Asset definition id used to store the plan metadata.
-    pub plan_id: AssetDefinitionId,
-    /// Subscription plan payload stored on the asset definition.
-    pub plan: SubscriptionPlan,
-}
-
-/// Response payload returned after registering a subscription plan.
-#[derive(Clone, Debug, JsonDeserialize, JsonSerialize)]
-pub struct SubscriptionPlanCreateResponse {
-    /// Whether the plan registration succeeded.
-    pub ok: bool,
-    /// Plan asset definition id.
-    pub plan_id: AssetDefinitionId,
-    /// Hex-encoded transaction hash submitted to the queue.
-    pub tx_hash_hex: String,
-}
-
-/// Query parameters for listing subscription plans.
-#[derive(Clone, Debug, Default, JsonDeserialize, JsonSerialize)]
-pub struct SubscriptionPlanListParams {
-    /// Optional plan provider filter.
-    pub provider: Option<String>,
-    /// Optional limit for pagination.
-    pub limit: Option<u64>,
-    /// Offset for pagination (default 0).
-    pub offset: u64,
-}
-
-/// Subscription plan list item.
-#[derive(Clone, Debug, JsonDeserialize, JsonSerialize)]
-pub struct SubscriptionPlanListItem {
-    /// Plan asset definition id.
-    pub plan_id: AssetDefinitionId,
-    /// Plan metadata payload.
-    pub plan: SubscriptionPlan,
-}
-
-/// Response payload for listing subscription plans.
-#[derive(Clone, Debug, JsonDeserialize, JsonSerialize)]
-pub struct SubscriptionPlanListResponse {
-    /// Plan items.
-    pub items: Vec<SubscriptionPlanListItem>,
-    /// Total number of matching plans.
-    pub total: u64,
-}
-
-/// Request payload for creating a subscription.
-#[derive(Clone, Debug, JsonDeserialize, JsonSerialize)]
-pub struct SubscriptionCreateRequest {
-    /// Account authorizing the transaction (subscriber).
-    pub authority: AccountId,
-    /// Signing key for submitting the transaction.
-    pub private_key: ExposedPrivateKey,
-    /// Subscription NFT id to register.
+/// Subscription creation intent; the account context supplies its signing authority.
+#[derive(Clone, Debug)]
+pub struct SubscriptionCreate {
+    /// Subscription NFT to register.
     pub subscription_id: NftId,
-    /// Asset definition id for the subscription plan.
+    /// Asset definition containing the selected plan.
     pub plan_id: AssetDefinitionId,
-    /// Optional billing trigger id; derived when omitted.
+    /// Explicit billing trigger, or the deterministic subscription trigger when absent.
     pub billing_trigger_id: Option<TriggerId>,
-    /// Optional usage trigger id for usage plans; derived when omitted.
+    /// Explicit usage trigger for a usage-priced plan.
     pub usage_trigger_id: Option<TriggerId>,
-    /// Optional first charge timestamp in UTC milliseconds.
+    /// First charge time in UTC milliseconds, or the plan's resolved default.
     pub first_charge_ms: Option<u64>,
-    /// Grant `CanExecuteTrigger` to the plan provider for usage recording.
+    /// Whether to grant the plan provider permission to record usage.
     pub grant_usage_to_provider: Option<bool>,
 }
 
-/// Response payload returned after creating a subscription.
-#[derive(Clone, Debug, JsonDeserialize, JsonSerialize)]
-pub struct SubscriptionCreateResponse {
-    /// Whether the subscription creation succeeded.
-    pub ok: bool,
-    /// Subscription NFT id.
-    pub subscription_id: NftId,
-    /// Billing trigger id assigned to the subscription.
-    pub billing_trigger_id: TriggerId,
-    /// Usage trigger id (present for usage plans).
-    pub usage_trigger_id: Option<TriggerId>,
-    /// First charge time in UTC milliseconds.
-    pub first_charge_ms: u64,
-    /// Hex-encoded transaction hash submitted to the queue.
-    pub tx_hash_hex: String,
-}
-
-/// Query parameters for listing subscriptions.
-#[derive(Clone, Debug, Default, JsonDeserialize, JsonSerialize)]
-pub struct SubscriptionListParams {
-    /// Optional subscriber filter.
-    pub owned_by: Option<String>,
-    /// Optional provider filter.
-    pub provider: Option<String>,
-    /// Optional status filter (active, paused, `past_due`, canceled, suspended).
-    pub status: Option<String>,
-    /// Optional limit for pagination.
-    pub limit: Option<u64>,
-    /// Offset for pagination (default 0).
-    pub offset: u64,
-}
-
-/// Subscription list item payload.
-#[derive(Clone, Debug, JsonDeserialize, JsonSerialize)]
-pub struct SubscriptionListItem {
-    /// Subscription NFT id.
-    pub subscription_id: NftId,
-    /// Subscription state metadata.
-    pub subscription: SubscriptionState,
-    /// Optional latest invoice metadata.
-    pub invoice: Option<SubscriptionInvoice>,
-    /// Optional plan metadata payload.
-    pub plan: Option<SubscriptionPlan>,
-}
-
-/// Response payload for listing subscriptions.
-#[derive(Clone, Debug, JsonDeserialize, JsonSerialize)]
-pub struct SubscriptionListResponse {
-    /// Subscription items.
-    pub items: Vec<SubscriptionListItem>,
-    /// Total number of matching subscriptions.
-    pub total: u64,
-}
-
-/// Response payload for fetching a subscription.
-#[derive(Clone, Debug, JsonDeserialize, JsonSerialize)]
-pub struct SubscriptionGetResponse {
-    /// Subscription NFT id.
-    pub subscription_id: NftId,
-    /// Subscription state metadata.
-    pub subscription: SubscriptionState,
-    /// Optional latest invoice metadata.
-    pub invoice: Option<SubscriptionInvoice>,
-    /// Optional plan metadata payload.
-    pub plan: Option<SubscriptionPlan>,
-}
-
-/// Request payload for subscription status updates.
-#[derive(Clone, Debug, JsonDeserialize, JsonSerialize)]
-pub struct SubscriptionActionRequest {
-    /// Account authorizing the transaction (subscriber).
-    pub authority: AccountId,
-    /// Signing key for submitting the transaction.
-    pub private_key: ExposedPrivateKey,
-    /// Optional charge time override in UTC milliseconds.
-    pub charge_at_ms: Option<u64>,
-    /// Optional cancel mode (`immediate` or `period_end`) for cancel requests.
-    pub cancel_mode: Option<SubscriptionCancelMode>,
-}
-
-/// Cancelation mode for subscription cancel requests.
-#[derive(Clone, Copy, Debug, JsonDeserialize, JsonSerialize, PartialEq, Eq)]
-#[norito(tag = "mode", content = "value", rename_all = "snake_case")]
-pub enum SubscriptionCancelMode {
-    /// Cancel the subscription immediately.
-    Immediate,
-    /// Cancel the subscription at the end of the current billing period.
-    PeriodEnd,
-}
-
-/// Request payload for recording subscription usage.
-#[derive(Clone, Debug, JsonDeserialize, JsonSerialize)]
-pub struct SubscriptionUsageRequest {
-    /// Account authorizing the transaction (usage reporter).
-    pub authority: AccountId,
-    /// Signing key for submitting the transaction.
-    pub private_key: ExposedPrivateKey,
-    /// Usage counter key to update.
+/// Usage-recording intent authorized by the bound account.
+#[derive(Clone, Debug)]
+pub struct SubscriptionUsage {
+    /// Usage counter to update.
     pub unit_key: Name,
-    /// Usage increment (must be non-negative).
-    pub delta: Numeric,
-    /// Optional usage trigger id; derived when omitted.
+    /// Non-negative usage increment.
+    pub delta: Quantity,
+    /// Explicit usage trigger, or the deterministic subscription trigger when absent.
     pub usage_trigger_id: Option<TriggerId>,
 }
 
-/// Response payload for subscription actions.
-#[derive(Clone, Debug, JsonDeserialize, JsonSerialize)]
-pub struct SubscriptionActionResponse {
-    /// Whether the action succeeded.
-    pub ok: bool,
-    /// Subscription NFT id.
-    pub subscription_id: NftId,
-    /// Hex-encoded transaction hash submitted to the queue.
-    pub tx_hash_hex: String,
+/// Canonical unsigned transaction material returned by subscription preparation.
+#[derive(Clone, Debug, norito::derive::JsonSerialize)]
+#[norito(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum SubscriptionDraftArtifact {
+    /// Exact payload and fee intent returned by Torii, ready for explicit signing.
+    Payload(Box<iroha_data_model::transaction::TransactionPayload>),
+    /// Exact instructions requiring explicit fee selection and transaction preparation.
+    Instructions(Vec<iroha_data_model::isi::InstructionBox>),
+}
+
+/// Operation and resources to which a prepared subscription draft is bound.
+#[derive(Clone, Debug, norito::derive::JsonSerialize)]
+#[norito(tag = "action", content = "value", rename_all = "snake_case")]
+pub enum SubscriptionDraftOperation {
+    /// Register one subscription plan.
+    Plan {
+        /// Plan being registered.
+        plan_id: AssetDefinitionId,
+    },
+    /// Register a subscription under one plan.
+    Create {
+        /// Subscription being registered.
+        subscription_id: NftId,
+        /// Selected plan.
+        plan_id: AssetDefinitionId,
+    },
+    /// Pause a subscription.
+    Pause {
+        /// Subscription being paused.
+        subscription_id: NftId,
+    },
+    /// Resume a subscription.
+    Resume {
+        /// Subscription being resumed.
+        subscription_id: NftId,
+    },
+    /// Cancel a subscription using an explicit mode.
+    Cancel {
+        /// Subscription being canceled.
+        subscription_id: NftId,
+        /// Requested cancellation mode.
+        mode: SubscriptionCancelMode,
+    },
+    /// Keep a subscription scheduled for cancellation.
+    Keep {
+        /// Subscription being kept.
+        subscription_id: NftId,
+    },
+    /// Schedule a charge for a subscription.
+    Charge {
+        /// Subscription being charged.
+        subscription_id: NftId,
+    },
+    /// Record one usage increment.
+    Usage {
+        /// Subscription whose usage changes.
+        subscription_id: NftId,
+        /// Usage counter being incremented.
+        unit_key: Name,
+        /// Exact increment.
+        delta: Quantity,
+    },
+}
+
+/// Decoded unsigned draft bound to its account, network, operation and resources.
+///
+/// This is a preparation result, never a submission receipt. Instruction drafts
+/// retain the server's executable programs for explicit review before signing.
+#[derive(Clone, Debug, norito::derive::JsonSerialize)]
+pub struct SubscriptionDraft {
+    network_id: iroha_data_model::NetworkId,
+    authority: iroha_data_model::account::AccountId,
+    operation: SubscriptionDraftOperation,
+    artifact: SubscriptionDraftArtifact,
+    resulting_subscription: Option<iroha_data_model::subscription::SubscriptionState>,
+}
+
+impl SubscriptionDraft {
+    pub(crate) fn new(
+        account: &crate::client::AccountClient,
+        operation: SubscriptionDraftOperation,
+        artifact: SubscriptionDraftArtifact,
+        resulting_subscription: Option<iroha_data_model::subscription::SubscriptionState>,
+    ) -> Self {
+        Self {
+            network_id: *account.network_id(),
+            authority: account.authority().clone(),
+            operation,
+            artifact,
+            resulting_subscription,
+        }
+    }
+    /// Network to which this draft is bound.
+    #[must_use]
+    pub fn network_id(&self) -> &iroha_data_model::NetworkId {
+        &self.network_id
+    }
+    /// Account that authorized draft preparation.
+    #[must_use]
+    pub fn authority(&self) -> &iroha_data_model::account::AccountId {
+        &self.authority
+    }
+    /// Exact requested operation and resources.
+    #[must_use]
+    pub fn operation(&self) -> &SubscriptionDraftOperation {
+        &self.operation
+    }
+    /// Decoded transaction material for explicit local signing or preparation.
+    #[must_use]
+    pub fn artifact(&self) -> &SubscriptionDraftArtifact {
+        &self.artifact
+    }
+    /// Resulting subscription state when supplied by an instruction draft.
+    #[must_use]
+    pub fn resulting_subscription(
+        &self,
+    ) -> Option<&iroha_data_model::subscription::SubscriptionState> {
+        self.resulting_subscription.as_ref()
+    }
+    /// Consume the preparation result and take its decoded transaction material.
+    #[must_use]
+    pub fn into_artifact(self) -> SubscriptionDraftArtifact {
+        self.artifact
+    }
 }

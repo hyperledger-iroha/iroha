@@ -1,0 +1,235 @@
+name: Native Kagami and Mochi developer bundle
+
+# Manual: native runners need at least 13 GiB RAM, 50 GiB free build storage.
+# Select existing runner labels with those resources; no paid runner is implicitly selected.
+# Hosted runner references:
+# https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+# https://docs.github.com/en/actions/reference/runners/larger-runners
+# This gate exercises local native behavior. Live Taira attachment and the
+# twenty-run reference-host latency campaign are separate acceptance requirements.
+on:
+  workflow_dispatch:
+    inputs:
+      linux_x86_runner:
+        description: Native Ubuntu x86-64 runner label with sufficient RAM and disk
+        required: true
+        type: string
+      linux_arm_runner:
+        description: Native Ubuntu ARM64 runner label with sufficient RAM and disk
+        required: true
+        type: string
+      macos_x86_runner:
+        description: Native macOS Intel runner label with sufficient RAM and disk
+        required: true
+        type: string
+      macos_arm_runner:
+        description: Native macOS ARM64 runner label with sufficient RAM and disk
+        required: true
+        type: string
+      windows_x86_runner:
+        description: Native Windows x86-64 MSVC runner label with sufficient RAM and disk
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devex-native-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  CARGO_BUILD_JOBS: "1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: 1.99.1
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: "false"
+
+jobs:
+  native:
+    name: Native ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ${{ inputs.linux_x86_runner }}
+            target: x86_64-unknown-linux-gnu
+            bundle_host: linux-x86_64
+          - runner: ${{ inputs.linux_arm_runner }}
+            target: aarch64-unknown-linux-gnu
+            bundle_host: linux-aarch64
+          - runner: ${{ inputs.macos_x86_runner }}
+            target: x86_64-apple-darwin
+            bundle_host: macos-x86_64
+          - runner: ${{ inputs.macos_arm_runner }}
+            target: aarch64-apple-darwin
+            bundle_host: macos-aarch64
+          - runner: ${{ inputs.windows_x86_runner }}
+            target: x86_64-pc-windows-msvc
+            bundle_host: windows-x86_64
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify exact workflow source
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          source_sha="$(git rev-parse "${EXPECTED_SHA}^{commit}")"
+          test "$(git rev-parse HEAD)" = "$source_sha"
+          test "$WORKFLOW_SHA" = "$source_sha"
+          test -z "$(git status --porcelain)"
+      - name: Require the approved release-owned network profile
+        run: |
+          set -euo pipefail
+          profile=defaults/developer/network-profiles.nrt
+          git ls-files --error-unmatch -- "$profile" >/dev/null
+          test -f "$profile" && test ! -L "$profile"
+          test "$(git hash-object --no-filters -- "$profile")" = "$(git rev-parse "HEAD:$profile")"
+          # Native packaging performs the bounded canonical/Taira validation before its build.
+          # No key or URL can be supplied by this workflow or by an HTTP response.
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          cache: "false"
+          toolchain: 1.99.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.11"
+      - name: Check native host and resource floor
+        env:
+          EXPECTED_TARGET: ${{ matrix.target }}
+          BUNDLE_HOST: ${{ matrix.bundle_host }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          python - <<'PY'
+          import ctypes
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import shutil
+          import subprocess
+
+          version = subprocess.check_output(["rustc", "-vV"], text=True)
+          host = next(line.removeprefix("host: ") for line in version.splitlines() if line.startswith("host: "))
+          expected_machine = "aarch64" if os.environ["EXPECTED_TARGET"].startswith("aarch64-") else "x86_64"
+          machine = {"arm64": "aarch64", "amd64": "x86_64"}.get(platform.machine().lower(), platform.machine().lower())
+          if platform.system() == "Windows":
+              kib = ctypes.c_ulonglong()
+              if not ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(kib)):
+                  raise SystemExit("cannot measure installed Windows memory")
+              memory = kib.value * 1024
+          elif platform.system() == "Darwin":
+              memory = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True))
+          else:
+              memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+          free = shutil.disk_usage(".").free
+          report = Path("target/devex-native/host.json")
+          report.parent.mkdir(parents=True, exist_ok=True)
+          report.write_text(json.dumps({
+              "source_sha": os.environ["SOURCE_SHA"], "rustc": version,
+              "host": host, "expected_target": os.environ["EXPECTED_TARGET"],
+              "ram_bytes": memory, "free_build_bytes": free,
+              "profile": "release", "reference_latency_qualified": False,
+          }, indent=2) + "\n", encoding="utf-8")
+          if host != os.environ["EXPECTED_TARGET"] or machine != expected_machine:
+              raise SystemExit("runner host differs from required native target; cross-build is not qualification")
+          if memory < 13 * 1024**3 or free < 50 * 1024**3:
+              raise SystemExit("select a native runner with at least 13 GiB RAM and 50 GiB free storage")
+          bundle_root = report.parent / ("mochi-" + os.environ["BUNDLE_HOST"] + "-release")
+          runtime_relative = "Mochi.app/Contents/MacOS" if platform.system() == "Darwin" else "bin"
+          binary_directory = (bundle_root / runtime_relative).resolve()
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              output.write("IROHA_DEVEX_BUNDLE_BIN=" + str(binary_directory) + "\n")
+              output.write("IROHA_TEST_RUNTIME_DIRECTORY=" + str(binary_directory) + "\n")
+          PY
+      - name: Install Linux desktop build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libudev-dev
+      - name: Check disposable loopback fixture controller tools
+        run: |
+          python -c 'import sys; assert sys.version_info >= (3, 10)'
+      - name: Test native filesystem, wallet, environment and contract deployment owners
+        run: cargo test --locked --release -p iroha_fs -p iroha_managed_ipc -p iroha_wallet -p iroha_deploy -p iroha_contract_deploy --lib -- --test-threads=1
+      - name: Test native Musubi publication, recovery and workspace execution
+        run: cargo test --locked --release -p musubi --lib -- --test-threads=1
+      - name: Test shared desktop services and GUI actions
+        run: cargo test --locked --release -p mochi-core -p mochi-ui --features mochi-ui/gui --lib --bins -- --test-threads=1
+      - name: Build standalone Kagami release bundle
+        run: cargo run --locked --release -p xtask --features dev-tools --bin xtask -- kagami-bundle --profile release --out target/devex-kagami-native
+      - name: Exercise standalone Kagami installed flows
+        env:
+          IROHA_DEVEX_BUNDLE_BIN: ${{ github.workspace }}/target/devex-kagami-native/kagami-${{ matrix.bundle_host }}-release/bin
+          IROHA_TEST_RUNTIME_DIRECTORY: ${{ github.workspace }}/target/devex-kagami-native/kagami-${{ matrix.bundle_host }}-release/bin
+        run: |
+          cargo test --locked --release -p xtask --features dev-tools --bin xtask mochi::developer_smoke::tests::installed_runtime_without_configuration -- --exact --ignored --test-threads=1 --nocapture
+          cargo test --locked --release -p xtask --features dev-tools --bin xtask mochi::developer_smoke::cold_start_smoke::tests::installed_bytecode_and_package_start_without_configuration -- --exact --ignored --test-threads=1 --nocapture
+          cargo test --locked --release -p iroha_deploy --lib managed::tests::attachment_installed::installed_parent_attachment_private_contracts_and_payload_isolation -- --exact --ignored --test-threads=1 --nocapture
+      - name: Build complete release bundle and exercise all deployment inputs
+        run: cargo run --locked --release -p xtask --features dev-tools --bin xtask -- mochi-bundle --profile release --out target/devex-native --matrix target/devex-native/matrix.json --smoke
+      - name: Extract the Mochi deliverable into a fresh installed directory
+        env:
+          BUNDLE_HOST: ${{ matrix.bundle_host }}
+        run: |
+          python - <<'PYEXTRACT'
+          import os
+          from pathlib import Path
+          import platform
+          import subprocess
+          import tempfile
+
+          name = "mochi-" + os.environ["BUNDLE_HOST"] + "-release"
+          archive = Path("target/devex-native", name + ".tar.gz").resolve(strict=True)
+          installed = Path(tempfile.mkdtemp(prefix="mochi-extracted-", dir=os.environ["RUNNER_TEMP"]))
+          subprocess.run(["tar", "-xzf", str(archive), "-C", str(installed)], check=True)
+          runtime_relative = "Mochi.app/Contents/MacOS" if platform.system() == "Darwin" else "bin"
+          runtime = (installed / name / runtime_relative).resolve(strict=True)
+          mochi = runtime / ("mochi.exe" if platform.system() == "Windows" else "mochi")
+          subprocess.run([str(mochi), "--help"], check=True, cwd=installed)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as output:
+              output.write("IROHA_DEVEX_BUNDLE_BIN=" + str(runtime) + "\n")
+              output.write("IROHA_TEST_RUNTIME_DIRECTORY=" + str(runtime) + "\n")
+          PYEXTRACT
+      - name: Exercise extracted Mochi installed flows
+        run: |
+          cargo test --locked --release -p xtask --features dev-tools --bin xtask mochi::developer_smoke::tests::installed_runtime_without_configuration -- --exact --ignored --test-threads=1 --nocapture
+          cargo test --locked --release -p xtask --features dev-tools --bin xtask mochi::developer_smoke::cold_start_smoke::tests::installed_bytecode_and_package_start_without_configuration -- --exact --ignored --test-threads=1 --nocapture
+      - name: Exercise real Mochi desktop actions against the extracted runtime
+        env:
+          MOCHI_PREVIEW_OUT: ${{ github.workspace }}/target/devex-native/mochi-preview
+        run: |
+          set -euo pipefail
+          export MOCHI_PREVIEW_RUNTIME="$IROHA_DEVEX_BUNDLE_BIN"
+          cargo test --locked --release -p mochi-ui --features gui --bin mochi gui::preview_tests::live_walkthrough_with_a_real_generation -- --exact --ignored --test-threads=1 --nocapture
+      - name: Exercise native private validators, persistence and listener isolation
+        run: cargo test --locked --release -p iroha_deploy --lib managed::tests::installed::installed_private_root_lifecycle_and_listener_isolation -- --exact --ignored --test-threads=1 --nocapture
+      - name: Exercise disposable parent attachment and private payload isolation
+        run: cargo test --locked --release -p iroha_deploy --lib managed::tests::attachment_installed::installed_parent_attachment_private_contracts_and_payload_isolation -- --exact --ignored --test-threads=1 --nocapture
+      - name: Retain public bundle inventory and host report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: devex-native-${{ matrix.target }}-${{ github.sha }}
+          path: |
+            target/devex-native/host.json
+            target/devex-native/matrix.json
+            target/devex-native/mochi-*/manifest.json
+            target/devex-native/mochi-preview/live/*.ppm
+            target/devex-kagami-native/kagami-*/manifest.json
+            target/devex-native/*.tar.gz
+            target/devex-native/*.zip
+          if-no-files-found: warn

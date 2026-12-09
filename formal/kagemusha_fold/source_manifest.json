@@ -1,0 +1,13 @@
+{
+  "files": {
+    "README.md": "8674da8220ef86d3de9a68f0349426274f5a0fd0bc856246e1457acc2f1dc7e7",
+    "algebra.py": "4ca52fd2996e5b722fa9837d5d8fbfe840bed1c8bdc649be4f7a181fc60898a4",
+    "test_algebra.py": "fd0ac57d9878731be08e58faa7ae59ee9e05960ca645db137a452cbf205fa00d"
+  },
+  "schema": "kagemusha.fold.polynomial-controls.v1",
+  "sources": {
+    "crates/iroha_plonk/src/pcs/ipa/mod.rs": "41a976aba4e9bfb07ee68636351cebcb722101f693317c785307eaf82c54b931",
+    "crates/iroha_plonk_recursion/src/accumulation.rs": "56c2fdcdce5052ba91ff1e932953ac0176662d0d63c8b04195e4ad18d25b8b4b",
+    "crates/iroha_plonk_recursion/src/claim.rs": "fdf3d3316c905fbe03a4650c2832a2348b3e8bae21e64095ef5b9262aa44f3b6"
+  }
+}

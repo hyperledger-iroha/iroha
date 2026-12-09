@@ -1,259 +1,47 @@
-# GOST Backend Hardening Plan
+# GOST implementation and qualification
 
-This document tracks the migration work needed to take the TC26 GOST R 34.10-2012
-support in `iroha_crypto` from the current `num-bigint` prototype to a
-production-grade, constant-time implementation. It mirrors the `GOST Production
-Hardening` roadmap line items and will be updated as decisions land.
+Iroha exposes five GOST R 34.10-2012 algorithm identities: CryptoPro 256-bit parameter sets A/B/C from RFC 4357 and 512-bit parameter sets A/B from RFC 7836. The algorithm discriminants, labels and canonical key/signature bytes are defined in `src/algorithm.rs`, `src/multihash.rs` and `src/signature/gost.rs`. Public points encode little-endian x followed by y; signatures encode little-endian r followed by s. These 256-bit labels must not be interpreted as the same-letter TC26 256-bit parameter identities.
 
-## Objectives
+The [parameter and verification owner specification](../../../specs/crypto/gost_parameter_owner.md) identifies the canonical literal owner, encoding, full verification relation and resource obligations. The production implementation has one fixed-width verification relation. Ordinary, typed, admission and explicit owned-key verification all use it. There is no second verifier, compatibility decoder or proposed backend rollout switch. The `gost` Cargo feature selects the algorithm family; it does not select alternate mathematical relations.
 
-- Eliminate secret-dependent branches, heap allocations, and timing variation
-  from signing and verification paths.
-- Adopt a deterministic nonce scheme equivalent to RFC 6979 while using the
-  Streebog hash family with an explicit domain separator.
-- Ensure scalar sampling is uniform in `[1, q-1]` for all TC26 parameter sets.
-- Pin audited dependencies (or vendor code) so the signature stack does not
-  depend on release-candidate crates.
-- Provide benchmark and timing harnesses that prove the implementation is both
-  secure and performant relative to our Ed25519 and Secp256k1 backends.
+## Arithmetic and allocation ownership
 
-## Current Status (Oct 2025)
+`src/signature/gost/constant_time.rs` implements fixed-width field operations and Jacobian point arithmetic using `crypto-bigint`. The borrowed verifier checks exact widths and canonical coordinates before fixed-integer conversion, validates the curve equation, constrains signature scalars, computes the Streebog-derived scalar relation, and rejects an infinite result before comparing affine x modulo the subgroup order. All admitted parameter literals have one owner shared with signing.
 
-- ✅ **Task G2 (constant-time backend) is merged:** the Montgomery field
-  arithmetic + Jacobian ops in `constant_time` now serve every production path
-  (sign, verify, derive, keygen). The compat `num-bigint` code only survives in
-  regression helpers.
-- ✅ **Task G3 (deterministic nonce) is wired through signing:** HMAC-Streebog
-  DRBG with an explicit domain tag now derives `k`; callers can provide hedged
-  entropy and the default API pulls fresh OS randomness. Tests can disable the
-  entropy to assert determinism.
-- ✅ **Wycheproof + TC26 fixtures imported:** `crates/iroha_crypto/tests/gost_wycheproof.rs`
-  covers all supported parameter sets; we also added regression tests for hedged
-  entropy behaviour.
-- 🚧 **Still pending:** dudect/criterion harnesses (timing + throughput), the
-  Streebog dependency audit (G4), and hardware-acceleration/FFI decisions (G5).
+Each field element carries a reduced residue and a pointer to its shared coordinate field. Addition and subtraction read the prime directly. Set 256-C keeps R² mod p and the negative inverse of the low modulus word for R = 2^256. The A and B sets at both widths keep ordinary residues. Each Montgomery reduction cancels one low word per round, adds the low and high halves of the digit products in separate carry chains, and finishes with one conditional subtraction. Multiplication and dedicated squaring share this reducer. [Montgomery multiplication algorithms and their space and time costs](https://www.microsoft.com/en-us/research/publication/analyzing-and-comparing-montgomery-multiplication-algorithms/).
 
-### Benchmark & Timing Harnesses
+On 64-bit hosts a Jacobian point occupies 120 bytes at 256 bits and 216 bytes at 512 bits. The immutable curve object and field parameters take 88 bytes each for 256-A and 256-B, 128 bytes for 256-C including its conversion constants, and 168 bytes for each 512-bit set. Signing and public derivation share a writable two-point comb initialized on first use. Including the comb brings those totals to 336, 376 and 608 bytes, respectively. For a scalar split into two half-width integers, the upper half multiplies `H = 2^(bits/2) G`. Scanning both halves together selects among infinity, `G`, `H`, and `G+H` with masks and takes 128 or 256 doubling-and-addition rounds. [Fixed-base comb multiplication](https://eprint.iacr.org/2005/222).
 
-- Criterion benches in `crates/iroha_crypto/benches/gost_sign.rs` now cover every TC26
-  parameter set. Run them with
-  `cargo bench -p iroha_crypto --bench gost_sign --features gost`. The harness runs
-  Ed25519, Secp256k1, and each TC26 curve with a 60-sample / 6 s window so slower GOST
-  variants complete without warnings.
-- Latest run on an Apple M2 Pro (big cores @ 3.5 GHz) produced the following sign + verify medians:
-  Reference medians live in `crates/iroha_crypto/benches/gost_perf_baseline.json`. Latest run on an Apple M2 Pro (big cores @ 3.5 GHz) produced the following sign + verify medians:
+All five curves satisfy `a = -3`. The fixed-width backend checks the literal coefficient `b = g_y² − g_x³ + 3g_x` at compile time. Public-key validation uses the equivalent equation `(y−g_y)(y+g_y) = x³−3x−(g_x³−3g_x)`, allowing the curve object to omit `b`. For 512-B, `g_x = 2` and the right side factors as `(x+1)²(x−2)`.
 
-  | Algorithm                      | Time (microseconds) | Relative to Ed25519 |
-  |--------------------------------|---------------------|----------------------|
-  | Ed25519                        |               69.6  | 1.0x                 |
-  | Secp256k1                      |              160.3  | 2.3x                 |
-  | GOST 256 ParamSet A            |            1158.3   | 16.6x                |
-  | GOST 256 ParamSet B            |            1148.4   | 16.5x                |
-  | GOST 256 ParamSet C            |            1151.7   | 16.6x                |
-  | GOST 512 ParamSet A            |            9104.6   | 131x                 |
-  | GOST 512 ParamSet B            |            8988.5   | 129x                 |
-- Dudect-style timing guard `gost_sign_constant_time_under_dudect` (unit test) samples every TC26
-  curve and fails when the Welch t-statistic exceeds 5. Run with
-  `cargo test -p iroha_crypto --features gost gost_sign_constant_time_under_dudect`
-  (~27 s on reference hardware).
-- After running the Criterion suite, validate the results against the recorded medians with
-  `cargo run -p iroha_crypto --bin gost_perf_check --features gost`. Use `--tolerance` (fractional)
-  to relax the 20% default; pass `--summary-only` in CI so the Markdown table lands in
-  `$GITHUB_STEP_SUMMARY`. When rebaselining deliberately, run the checker with
-  `--write-baseline crates/iroha_crypto/benches/gost_perf_baseline.json` after benchmarking to
-  snapshot the new medians.
-  The workflow `.github/workflows/gost-perf.yml` automates this sequence in CI.
-- For a one-liner locally, run `scripts/gost_bench.sh`. Add `--write-baseline` to that script to
-  refresh the checked-in medians after reviewing the results.
-- `make gost-bench` wraps the script (pass `GOST_BENCH_ARGS="--tolerance 0.25"` etc.); use
-  `make gost-bench-update` to rebaseline (`scripts/update_gost_baseline.sh` is a convenience helper).
-  `make gost-dudect` runs the constant-time timing guard in isolation. The full workflow is captured in
-  `docs/source/crypto/gost_performance.md`.
-- Streebog (`0.11.0-rc.2`) is mirrored under `vendor/streebog` and patched into the workspace so the
-  build no longer depends on crates.io for the hash implementation. Update the mirror when RustCrypto
-  publishes a stable `0.11.x` release.
-- Next steps: integrate dudect measurements alongside the Criterion harness and
-  gate CI on acceptable variance once the timing scripts stabilize.
+Doubling uses the equivalent Jacobian scale `Z' = YZ`, with slope numerator `3(X-Z²)(X+Z²)/2` computed by modular halving. Both widths use dedicated wide squaring. With 64-bit limbs, four 256-bit partial products form the full 1024-bit product for 512-bit multiplication. With 32-bit limbs, RustCrypto supplies that product directly.
 
-## Operator Guidance (Task G3)
+For 256-A and 512-A, write the full product as `L + R H` with `R = 2^bits`. The prime is `R − c`, with `c = 617` at 256 bits and `c = 569` at 512 bits. Two carry chains accumulate the low and high halves of the limb products to compute `L + cH = w + kR`. The residue is `w + kc` with at most one subtraction of the prime. The low-word carry from `w + (k+1)c` and an all-ones check on the upper words select the canonical result. [Arithmetic for the 512-A prime](https://www.aimsciences.org/article/doi/10.3934/amc.2020113), [pseudo-Mersenne reduction](https://eprint.iacr.org/2025/1322).
 
-- Build all binaries that need to handle TC26 keys (`irohad`, `iroha_cli`, tooling such as
-  `kagami`) with `--features gost` so the algorithm IDs and parsing helpers are available
-  end to end.
-- Provision validator keys with `kagami crypto generate --algorithm gost3410-2012-*-paramset-*`.
-  Use the `--seed` flag (32 bytes for 256-bit curves, 64 bytes for 512-bit curves) when you
-  need deterministic regeneration; otherwise rely on the default OS randomness.
-- When wiring the keys into genesis manifests or `iroha_config`, encode them as multihash
-  strings (see `docs/genesis.md` for examples such as `gost3410-2012-256-paramset-a:<hex>`).
-  Downstream services such as Torii and the CLI pick the algorithm from the multihash prefix.
-- Keep `/dev/urandom` (or the platform equivalent) available on validator hosts. The signer
-  hedges the deterministic HMAC-Streebog nonce with `scalar_len` bytes from `OsRng`; if the
-  OS RNG fails the call aborts, so treated as a host readiness problem. Integration tests can
-  reproduce deterministic output by calling the internal `sign_impl(.., extra_entropy=None)`
-  helper the Wycheproof suite already uses.
+For 256-B and 512-B the prime is `R/2 + d`, where `d = 3225` and `111`, respectively. The same limb-product fold reduces the upper half using `R ≡ −2d (mod p)`, then folds the top bit using `R/2 ≡ −d (mod p)`. The remaining excess fits one limb, so the final conditional subtraction updates only the lowest and highest limbs. Construction checks each sparse prime identity at its full width. [CryptoPro parameters](https://www.rfc-editor.org/rfc/rfc4357#section-11.4), [512-bit parameter definitions](https://www.rfc-editor.org/rfc/rfc7836#appendix-A.1).
 
-## Backend Evaluation (Task G1)
+Each curve stores the low half of its subgroup order, 128 bits per 256-bit set and 256 bits per 512-bit set. The upper half agrees with the prime’s upper half on the A and C sets. On the B sets its low bit is set. The order is odd, so its implicit low bit can hold the low bit of the generator abscissa. Construction checks the recovered order and abscissa against the complete literals at compile time. A digest is always below twice that order, so at most one subtraction reduces it. For subgroup order `q`, Montgomery reduction divides by the native-width radix `R` modulo `q`. The verifier reduces the nonzero digest scalar `e` to `e/R`, then obtains `R/e` using the shared 512-bit inverter. Applying Montgomery reduction to the products of `R/e` with `s` and `q−r` yields the ordinary verification scalars directly. Each product uses the curve’s own width. At 512 bits, scalar and coordinate products share the same wide multiplier. Verification keeps the final sum in Jacobian coordinates. For finite points it tests `X = r Z²` and, when `r+q < p`, `X = (r+q) Z²` in the coordinate field. It rejects `r >= p` even on sets whose subgroup order exceeds the field prime. The curve definitions check `a = -3` and `p < 2q` at compile time. [Jacobian formulas](https://hyperelliptic.org/EFD/g1p/auto-shortw-jacobian-3.html), [GOST verification equation](https://www.rfc-editor.org/rfc/rfc7091#section-6.2).
 
-### Option A — RustCrypto workspace
+The verifier scans the two public verification scalars in non-adjacent form. For a scalar `k`, the difference between the corresponding bits of `floor(3k/2)` and `floor(k/2)` gives each signed digit, including the carry above the top bit. The streams share a 256- or 512-column scan, with the top carry handled before the loop. An empty column doubles the accumulator. An occupied column computes `2P ± Q` by reusing the first secant in `(P ± Q) + P`. If both digits are present, the other addend follows in the same column. Equal points use the tangent, and cancellation produces projective infinity. [Merged doubling and addition, algorithm 11](https://www.microsoft.com/en-us/research/wp-content/uploads/2014/02/curves.pdf#page=32). The generator abscissa is 0 or 1 for the 256-bit sets and 3 or 2 for the 512-bit sets. Scaling it by Z² needs at most two modular additions. For the 256-C generator the scaled x coordinate is zero. Choosing the secant denominator H = X makes XH² = H³, so the mixed addition reuses that cube and computes the new x numerator as R² − H³, where R is the correspondingly signed secant numerator. No point-multiple table is required. The scan is variable-time in the signature, message digest and public key. Signing and private-key derivation use their masked fixed-base comb. [Signed addition chains](https://www.numdam.org/item/ITA_1990__24_6_531_0/), [mixed-coordinate arithmetic](https://hyperelliptic.org/EFD/g1p/auto-shortw-jacobian-3.html).
 
-- **Status:** As of Oct 19, 2025 there is **no RustCrypto-maintained GOST R 34.10-2012**
-  signature crate (sometimes referred to informally as “`gostdsa`”). The `signatures`
-  workspace exposes DSA/ECDSA/Ed25519, while `hashes` does provide Streebog, but there
-  is no TC26 signature implementation to adopt.
-- **Implication:** We cannot rely on RustCrypto for an off-the-shelf backend today.
-  Shipping production support therefore requires either authoring an in-tree constant-time
-  implementation or adopting/vetting third-party code outside the RustCrypto umbrella.
-+ **Next steps for this option:** Track upstream discussions; if RustCrypto ever publishes
-  a maintained crate we can reassess, but for now this path is blocked.
+Public verification uses variable-time safegcd for the message scalar. Field inversion in private operations uses RustCrypto’s fixed-time safegcd. Bernstein et al. studied the speed and verification of this family of modular inverters at EUROCRYPT 2026. Their implementation measurements apply to the platforms and moduli in their paper. [Bernstein–Yang](https://eprint.iacr.org/2019/266), [EUROCRYPT 2026](https://doi.org/10.1007/978-3-032-25336-1_21).
 
-### Option B — FFI-backed implementation
+Borrowed public validation and verification retain no heap-backed decoded key and bypass decoded-key caching. Compact construction still allocates its canonical payload. The explicit owned `gost::PublicKey` facade retains one payload allocation and invokes the same verification relation. Public malformed-key diagnostics still materialize String allocations, followed by further wrapping at some Norito boundaries. **TODO: fund these error allocations and include inline fixed scratch in execution stack admission before declaring complete resource custody.** A successful decode descriptor of zero parser heap units is not an error-path or whole-Crypto funding claim.
 
-- **Candidates:** OpenSSL 3.x GOST provider, Botan 3.x (C++), CryptoPro’s C library,
-  or `bee2` (Belarusian Academy of Sciences). We need TC26 certification or equivalent
-  assurance plus permissive licensing (Apache/MIT/BSD; GPL is unsuitable).
-- **Pros:** Mature, production-tested code paths; some have hardware acceleration hooks.
-- **Cons:** FFI surface widens the attack surface, increases build complexity, and may
-  require dynamic loading to respect licensing. Need to enforce constant-time behaviour
-  across the boundary and audit pointer ownership carefully.
-- **Questions:**
-  1. Neither OpenSSL’s GOST provider nor Botan currently exposes deterministic nonce
-     control for GOST 34.10-2012; both rely on secure randomness for `k`.
-  2. OpenSSL GOST provider is Apache-2.0 and packaged broadly; Botan is Simplified BSD.
-     CryptoPro is proprietary and therefore excluded.
-  3. Streebog integration is available in both OpenSSL and Botan, so digest interop is OK.
-  4. Deterministic behaviour for consensus would require either wrapping their RNG with a
-     deterministic DRBG seed (if configurable) or layering our own nonce derivation, which
-     neither exposes directly.
+Signing, nonce construction, private-key parsing, public derivation and key generation still use `num_bigint::BigUint` and allocated byte buffers. The fixed-base multiplier reads the fixed-width generator directly. Scalar conversion uses a fixed-width byte buffer and wipes it after decoding. The affine result takes the usual outer `BigUint` allocation. Production signing incorporates OS entropy into the HMAC-Streebog nonce process and rejects unavailable/all-zero entropy; tests can supply explicit entropy or use the internal deterministic path. Zeroization of private buffers does not by itself prove allocation custody or constant-time execution. The existing independent affine test arithmetic is a test oracle, not a parallel production verifier.
 
-> Captured findings (Oct 2025):
-> - OpenSSL GOST provider: production-ready, Apache-2.0, random nonces only.
-> - Botan: production-ready, Simplified BSD, random nonces only.
-> - CryptoPro: incompatible licensing.
+**TODO: qualify signing scalar sampling, full private arithmetic timing, private-buffer custody and stack bounds.** The fixed-width point backend and a finite timing sample do not establish constant-time behavior for the entire signer. Independent audit and exact-platform evidence remain required. GPU/SIMD/architecture execution and throughput claims need their own current-candidate receipts; this code does not imply such qualification.
 
-Given the nonce limitation and our desire for deterministic, constant-time behaviour,
-**shipping an FFI fallback would still require wrapping or forking to expose nonce control**.
-This increases maintenance burden and may still fall short of constant-time guarantees unless
-we audit/replicate the internals.
+## Vectors and validation
 
-### Decision Artefact
+`tests/fixtures/wycheproof_gost.json` contains locally generated deterministic vectors for all five admitted parameter sets: five positive signatures and five modified-signature negatives. The ignored `dump_wycheproof_vectors` helper in `src/signature/gost.rs` records their generation pattern. Its filename and historical labels are not evidence of an upstream Wycheproof import or independent certified GOST vectors. The grouped `gost_wycheproof` test exercises these unchanged bytes through the public API. Independent external signature KATs remain an open qualification gate.
 
-- **Interim conclusion:** With no RustCrypto backend available and FFI options lacking
-  deterministic nonce hooks, we need to pursue an **in-tree constant-time implementation**
-  (potentially leveraging `crypto-bigint`/`elliptic-curve` building blocks) while keeping
-  an FFI fallback as a last resort for tooling.
-- **Next actions:**
-  - Draft an implementation plan for a constant-time Rust backend (target Task G2).
-  - Specify nonce derivation API and deterministic DRBG requirements (Task G3).
-  - Keep the OpenSSL/Botan assessment handy should we need a temporary interoperability
-    bridge for tooling.
-- Once the in-tree plan is drafted, add migration checklist, owners, and acceptance tests
-  to this document.
+The parameter controls compare all six literal integers and widths, verify generator order against independent affine arithmetic, and exercise full native-width boundaries. Borrowed-verifier controls cover malformed lengths and coordinates, digest byte order/reduction/inversion, scalar bounds, signature/message/key mutations, exact error ordering, cache exclusion, and an explicitly infinite joint relation. For each of the three sets with `q < p`, an independent affine construction produces a valid signature whose verification point has `x = r+q`. The allocator target separately observes compact and owned construction, ordinary/typed/admission/owned verification, and still-allocating malformed diagnostics. A test name or prepared test is not evidence that it ran.
 
-## Immediate Action Items
+For a coordinated candidate, run the locked Crypto tests and the exact GOST namespace, all public-key allocator tests, GOST-only/no-PQC feature isolation, grouped vectors, codecs, doctests, native consumers and dependency-inclusive strict Clippy. Preserve the existing fixture-generator ignore but require every positive and negative verification control to execute. If source or dependency inputs drift during a build, preserve that run as unqualified engineering evidence and establish a fresh stable candidate before reporting qualification.
 
-- ✅ Import Wycheproof/TC26 fixture coverage for all supported parameter sets (`crates/iroha_crypto/tests/gost_wycheproof.rs`)
-  and extend the nonce tests to exercise hedged entropy permutations.
-- ✅ Stood up dudect timing harnesses plus Criterion benches to quantify the new
-  backend (links directly to roadmap items G3/G5). The helper also exports the table for
-  audit logs.
-- Complete the Streebog dependency audit/vendoring decision (roadmap item G4)
-  and document operator guidance for hedged nonce seeding/fallback scenarios.
+## Performance tooling
 
-## In-Tree Constant-Time Backend Plan (Task G2)
+`benches/gost_sign.rs`, `scripts/gost_bench.sh`, `scripts/update_gost_baseline.sh` and `src/bin/gost_perf_check.rs` own benchmark execution and comparison. The [performance workflow](../../../specs/crypto/gost_performance.md) describes their existing thresholds. Keep checked-in baselines tied to recorded hardware and artifacts; changing a baseline is not a performance pass. Historical medians and finite dudect-style samples do not establish current release readiness, timing resistance or hardware parity.
 
-> Status (Oct 2025): The steps below are implemented in the `constant_time`
-> module. We keep the blueprint here as reference while validation/audit work
-> proceeds.
-
-1. **Field Arithmetic**
-   - Use `crypto_bigint::Uint<256>` / `Uint<512>` with Montgomery reduction for the
-     respective prime fields (`p`) and subgroup orders (`q`).
-   - Precompute modulus constants and Montgomery parameters at compile time; expose
-     wrappers for addition, subtraction, multiplication, squaring, and inversion
-     implemented via Fermat exponentiation with fixed-window ladders.
-   - Ensure all operations are constant-time (no data-dependent branches or early
-     returns); rely on `subtle::Choice` for conditional selection.
-
-2. **Curve Representation**
-   - Represent points in Jacobian projective coordinates to eliminate per-operation
-     inversions.
-   - Encode generators/parameters as compile-time constants validated against existing
-     tests; provide conversion helpers to/from the little-endian affine form used by the
-     public API.
-   - Implement unified addition/doubling formulas to avoid exceptional cases.
-
-3. **Scalar Multiplication**
-   - Implement a constant-time double-and-add ladder for arbitrary scalars (windowing
-     remains a future optimisation).
-   - Provide specialised paths:
-     - `mul_base` detects the fixed generator and routes through the constant-time
-       backend without re-deriving curve parameters.
-     - `mul_add` performs `u1 * G + u2 * Q` with a joint ladder so verification doesn’t
-       materialise intermediate points.
-
-4. **Signature Algorithms**
-   - Port signing and verification to the new projective arithmetic.
-   - Reuse existing parsing helpers but rewrite them to validate coordinates using the
-     constant-time checks.
-   - Replace the current big-integer loop in `sign`/`verify` with constant-time calls.
-
-5. **Deterministic Nonce (Task G3 Interface)**
-   - Design a trait `DeterministicNonce` returning `Scalar` values; provide a Streebog +
-     HMAC-DRBG implementation seeded with private key, message hash, and optional RNG
-     entropy for hedging.
-   - Ensure the scalar sampling uses the same rejection logic and returns canonical bytes.
-
-6. **Testing & Validation**
-   - Adapt existing unit tests to exercise both the compat and new backends during the
-     transition.
-   - Add Wycheproof vectors for TC26 curves (if available) and integration tests covering
-     keygen/sign/verify.
-   - Integrate dudect timing harnesses to detect data-dependent leakage.
-
-7. **Rollout Strategy**
-   - Implement the constant-time backend behind a feature flag (`gost-ct`), default it on
-     once tests pass, and keep the compat bigint path under a temporary fallback feature.
-   - Remove the compat path after parity tests and audits are complete.
-
-8. **Implementation Checklist**
-   - **File Layout**
-     - `crates/iroha_crypto/src/gost/mod.rs`: expose the compat backend today; add a
-       `#[cfg(feature = "gost-ct")]` branch that re-exports the constant-time modules.
-     - `crates/iroha_crypto/src/gost/ct/mod.rs`: new entry point housing shared types,
-       trait impls, and feature gating for downstream crates.
-     - `crates/iroha_crypto/src/gost/ct/scalar.rs`: finite-field arithmetic implemented
-       with constant-time Montgomery reduction (backed by 64-bit limbs).
-     - `crates/iroha_crypto/src/gost/ct/point.rs`: curve arithmetic (add/double,
-       scalar multiplication, subgroup checks) using the abstractions in `scalar.rs`.
-     - `crates/iroha_crypto/src/gost/ct/nonce.rs`: host the `DeterministicNonce`
-       trait and the Streebog-based HMAC-DRBG sampler shared across signing paths.
-     - `crates/iroha_crypto/src/gost/ct/sign.rs` and `verify.rs`: constant-time
-       signing/verification entry points, reused by the Torii and executor stacks.
-     - `crates/iroha_crypto/tests/gost_ct.rs`: end-to-end regression vectors and
-       cross-checks against the bigint backend.
-   - **Module Skeletons**
-     - `DeterministicNonce` trait with `fn next(&mut self, key: &SecretKey, msg: &[u8]) -> Scalar`
-       plus an `HmacDrbg` builder that records personalization inputs.
-     - `Scalar` type implementing `Zeroize`, `Display`, `ConstantTimeEq`, conversion
-       helpers, and `TryFrom<[u8; 32]>` with strict range rejection.
-     - `Point` type exposing `identity`, `is_infinity`, and constant-time ladder-based
-       multiplication used by signing and verification.
-     - Public `sign_detached`/`verify_detached` APIs that dispatch to the new backend
-       behind the `gost-ct` feature while preserving the existing public surface.
-   - **Owner Assignments**
-     - *Crypto Backend*: @crypto-squad drives the `ct` module implementation and
-       sampling primitives.
-     - *Testing Harness*: @qa-verification maintains Wycheproof ingestion, dudect
-       benches, and integration with CI.
-     - *Rollout & Configuration*: @torii-runtime steers feature flag defaults,
-       config plumbing, and coordinates the deprecation of the compat path.
-
-## Open Questions
-
-- Preferred approach if RustCrypto progress stalls (e.g., fallback to an
-  internal fork versus adopting a vendor library).
-- Requirements for hardware acceleration hooks once the constant-time backend is
-  in place (SIMD, NEON, etc.).
-
-> If additional background or data is needed, prepare LLM prompt drafts for
-> @mtakemiya as noted in the roadmap coordination reminder.
+Non-consensus consumers obtain algorithm permission and authority from normal protocol state. This document makes no new validator-consensus signing claim and does not register State/proof admission or Musubi publication. Public operator guidance belongs in the [Iroha documentation](https://docs.iroha.tech/); this file stays coupled to the implementation and its open validation gates.

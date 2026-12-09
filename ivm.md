@@ -1,11 +1,11 @@
 # IVM Reference
 
 This file is the workspace-root entry point for IVM architecture and ABI notes.
-Detailed docs live under `docs/source/` and `crates/ivm/docs/`.
+Detailed docs live under `specs/` and `crates/ivm/docs/`.
 
 Related docs:
-- `docs/source/ivm_architecture_plan.md`
-- `docs/source/ivm_syscalls.md`
+- `specs/ivm_architecture_plan.md`
+- `specs/ivm_syscalls.md`
 - `crates/ivm/docs/pointer_abi.md`
 
 <!-- BEGIN GENERATED POINTER TYPES -->
@@ -22,8 +22,11 @@ Related docs:
 | 0x0009 | NoritoBytes | OK |
 | 0x000A | DataSpaceId | OK |
 | 0x000B | AxtDescriptor | OK |
-| 0x000C | AssetHandle | OK |
 | 0x000D | ProofBlob | OK |
 | 0x000E | SoracloudRequest | OK |
 | 0x000F | SoracloudResponse | OK |
+| 0x0010 | Quantity | OK |
+| 0x0011 | Int | OK |
+| 0x0012 | Decimal | OK |
+| 0x0013 | AxtAnchoredSpendV1 | OK |
 <!-- END GENERATED POINTER TYPES -->

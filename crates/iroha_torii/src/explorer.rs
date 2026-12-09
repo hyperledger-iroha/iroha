@@ -1,223 +1,531 @@
-//! Experimental explorer DTOs used for future Torii app API endpoints.
-
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
+//! Explorer DTOs and bounded collection projections for Torii's app API.
+//!
+//! The six world-backed collection routes use canonical, filter-bound seek cursors. A request
+//! returns at most 100 matches and applies secondary filters to at most 512 visible candidate keys,
+//! so sparse secondary filters cannot turn one read-admission token into a ledger-scale scan.
+//! Authorization filtering precedes cursor accounting so a continuation never exposes a hidden
+//! entity key. Block, transaction, and instruction history use a separate cursor that pins the
+//! committed chain snapshot and the caller's visible dataspace set; transaction and instruction
+//! continuations use authorized entrypoint hashes rather than physical block offsets.
+use crate::{
+    json_macros::{JsonDeserialize, JsonSerialize},
+    routing::{DataspaceReadVisibility, WorldReadVisibility},
 };
-
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use hex;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroha_core::state::WorldReadOnly;
+use iroha_core::state::range_bounds::{index_contains, index_members, index_members_after};
+use iroha_crypto::HashOf;
 use iroha_data_model::{
-    HasMetadata, Identifiable, ValidationFail,
+    HasMetadata, Identifiable,
     account::{AccountEntry, AccountId},
     asset::{AssetDefinition, AssetDefinitionId, AssetEntry, AssetId, Mintable},
-    block::SignedBlock,
-    domain::{Domain, DomainId},
+    domain::Domain,
     isi::{
-        self, CustomInstruction, ExecuteTrigger, GrantBox, Instruction as IsiInstruction,
-        InstructionBox, Log, MintBox, RegisterBox, RemoveAssetKeyValue, RemoveKeyValueBox,
-        RevokeBox, SetAssetKeyValue, SetKeyValueBox, SetParameter, TransferAssetBatch, TransferBox,
-        UnregisterBox, Upgrade,
-        mint_burn::BurnBox,
-        offline::{AuditOfflineNoteV2, IssueOfflineNoteV2, RedeemOfflineNoteV2},
-        runtime_upgrade::{ActivateRuntimeUpgrade, CancelRuntimeUpgrade, ProposeRuntimeUpgrade},
-        zk::{Shield, Unshield, ZkTransfer},
+        CustomInstruction, ExecuteTrigger, GrantBox, InstructionBox, Log, MintBox, RegisterBox,
+        RemoveAssetKeyValue, RemoveKeyValueBox, RevokeBox, SetAssetKeyValue, SetKeyValueBox,
+        SetParameter, TransferAssetBatch, TransferBox, UnregisterBox, Upgrade, mint_burn::BurnBox,
+        runtime_upgrade::AttestRuntimeSupportV1,
     },
-    metadata::Metadata,
     nft::{NftEntry, NftId},
-    peer::Peer,
-    rwa::RwaEntry,
-    transaction::{
-        error::TransactionRejectionReason,
-        executable::Executable,
-        signed::{SignedTransaction, TransactionResult},
-    },
+    rwa::{RwaEntry, RwaId, RwaParentRef},
+    sorafs_uri::SorafsUri,
+    transaction::signed::TransactionEntrypoint,
 };
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::{metadata::Metadata, name::Name, topology::DataSpaceId};
+use iroha_primitives::numeric::{Numeric, Quantity};
 use iroha_torii_shared::qr::{EcLevel, QrCode, QrError};
 use mv::storage::StorageReadOnly;
-use norito::{
-    codec::Encode,
-    json::{self, Map, Value},
+use norito::json::{self, Map, Value};
+use sha2::{Digest as _, Sha256};
+#[cfg(test)]
+use std::time::Duration;
+use std::{
+    fmt,
+    ops::Bound::{Excluded, Unbounded},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-
-use crate::{
-    account_literal,
-    json_macros::{JsonDeserialize, JsonSerialize},
-};
-
 const ACCOUNT_QR_DIMENSION_PX: u32 = 192;
 const ACCOUNT_QR_ERROR_CORRECTION: EcLevel = EcLevel::M;
 const ACCOUNT_QR_ERROR_CORRECTION_LABEL: &str = "M";
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ExplorerAggregates {
-    account_counters: BTreeMap<AccountId, AccountCounters>,
-    account_domains: BTreeMap<AccountId, BTreeSet<DomainId>>,
-    domain_counters: BTreeMap<DomainId, DomainCounters>,
-    definition_instances: BTreeMap<AssetDefinitionId, u32>,
-    definition_holders: BTreeMap<AssetDefinitionId, BTreeSet<AccountId>>,
+/// Default number of matching world records returned by an Explorer cursor page.
+pub(crate) const EXPLORER_CURSOR_DEFAULT_LIMIT: u32 = 25;
+/// Hard ceiling for matching world records returned by one Explorer cursor page.
+pub(crate) const EXPLORER_CURSOR_MAX_LIMIT: u32 = 100;
+/// Hard ceiling for summaries returned by one block-feed page. Block summaries
+/// are fixed-size rows, so one page carries ten ordinary pages; the other
+/// history and world collections keep `EXPLORER_CURSOR_MAX_LIMIT`.
+pub(crate) const EXPLORER_BLOCK_FEED_MAX_LIMIT: u32 = 1_000;
+/// Hard ceiling for candidate keys inspected by one Explorer cursor page.
+pub(crate) const EXPLORER_CURSOR_MAX_SCAN: usize = 512;
+const EXPLORER_CURSOR_MAGIC: [u8; 4] = *b"IXC1";
+const EXPLORER_CURSOR_FILTER_DOMAIN: &[u8] = b"iroha-explorer-filter-v2";
+const EXPLORER_CURSOR_MAX_KEY_BYTES: usize = 1_024;
+const EXPLORER_CURSOR_MAX_ENCODED_BYTES: usize = 1_424;
+const EXPLORER_HISTORY_CURSOR_MAGIC: [u8; 4] = *b"IHC2";
+const EXPLORER_HISTORY_FILTER_DOMAIN: &[u8] = b"iroha-explorer-history-filter-v2";
+const EXPLORER_HISTORY_CURSOR_FRAME_BYTES: usize = 4 + 1 + 8 + 32 + 32 + 32 + 8 + 32 + 4;
+/// Longest encoded history continuation a native page carries.
+pub(crate) const EXPLORER_HISTORY_CURSOR_MAX_ENCODED_BYTES: usize = 208;
+/// Maximum owned cursor and snapshot-hash text built after a history scan.
+pub(crate) const EXPLORER_HISTORY_RESPONSE_METADATA_BYTES: usize =
+    EXPLORER_HISTORY_CURSOR_MAX_ENCODED_BYTES + 64;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum ExplorerCursorCollection {
+    Accounts = 1,
+    Domains = 2,
+    AssetDefinitions = 3,
+    Assets = 4,
+    Nfts = 5,
+    Rwas = 6,
 }
-
+impl ExplorerCursorCollection {
+    const fn tag(self) -> u8 {
+        self as u8
+    }
+}
+/// Explorer cursor-page failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExplorerCursorError {
+    /// The requested page limit is outside this collection's bound of 1..=`max`.
+    InvalidLimit {
+        /// Largest page the collection serves.
+        max: u32,
+    },
+    /// The cursor is not the unique canonical base64url representation.
+    InvalidEncoding,
+    /// The cursor is malformed or exceeds its fixed transport bound.
+    InvalidFrame,
+    /// The cursor belongs to another collection or filter set.
+    ScopeMismatch,
+    /// The cursor contains a non-canonical collection key.
+    InvalidKey,
+    /// The cursor names a committed snapshot that this node cannot validate.
+    InvalidSnapshot,
+    /// Visibility could not be resolved within the bounded raw candidate scan.
+    ScanLimitExceeded,
+    /// Selection, cursor scratch or response encoding exceeded the retained byte owner.
+    ByteLimitExceeded,
+}
+impl fmt::Display for ExplorerCursorError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidLimit { max } => {
+                return write!(formatter, "limit must be between 1 and {max}");
+            }
+            Self::InvalidEncoding => "cursor is not canonical base64url without padding",
+            Self::InvalidFrame => "cursor frame is malformed or too large",
+            Self::ScopeMismatch => "cursor does not belong to these filters",
+            Self::InvalidKey => "cursor contains a non-canonical collection key",
+            Self::InvalidSnapshot => "cursor snapshot is not available on this node",
+            Self::ByteLimitExceeded => "Explorer response exceeded the retained byte capacity",
+            Self::ScanLimitExceeded => {
+                "Explorer visibility scan exceeded the bounded candidate limit"
+            }
+        })
+    }
+}
+impl std::error::Error for ExplorerCursorError {}
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct AccountCounters {
     domains: u32,
     assets: u32,
     nfts: u32,
 }
-
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DomainCounters {
     accounts: u32,
     assets: u32,
     nfts: u32,
 }
-
-impl ExplorerAggregates {
-    pub(crate) fn build(world: &impl WorldReadOnly) -> Self {
-        let mut agg = Self::default();
-
-        for account in world.accounts_iter() {
-            let account_id = account.id().clone();
-            agg.account_counters.entry(account_id.clone()).or_default();
-            let account_domains = agg.account_domains.entry(account_id).or_default();
-            let linked_domains = world
-                .bound_account_aliases(account.id())
-                .into_iter()
-                .filter_map(|alias| alias.domain_id(world.dataspace_catalog()).ok().flatten())
-                .collect::<BTreeSet<_>>();
-            for domain_id in linked_domains {
-                account_domains.insert(domain_id.clone());
-                let entry = agg.domain_counters.entry(domain_id).or_default();
-                entry.accounts = entry.accounts.saturating_add(1);
-            }
-        }
-
-        for domain in world.domains_iter() {
-            let entry = agg
-                .account_counters
-                .entry(domain.owned_by().clone())
-                .or_default();
-            entry.domains = entry.domains.saturating_add(1);
-            agg.domain_counters.entry(domain.id().clone()).or_default();
-        }
-
-        for asset in world.assets_iter() {
-            let account_id = asset.id().account().clone();
-            let definition_id = asset.id().definition().clone();
-
-            let account_entry = agg.account_counters.entry(account_id.clone()).or_default();
-            account_entry.assets = account_entry.assets.saturating_add(1);
-
-            if !definition_id.is_opaque_canonical() {
-                let domain_entry = agg
-                    .domain_counters
-                    .entry(definition_id.domain().clone())
-                    .or_default();
-                domain_entry.assets = domain_entry.assets.saturating_add(1);
-            }
-
-            *agg.definition_instances
-                .entry(definition_id.clone())
-                .or_default() += 1;
-            agg.definition_holders
-                .entry(definition_id)
-                .or_default()
-                .insert(account_id);
-        }
-
-        for (nft_id, nft) in world.nfts().iter() {
-            let owner_entry = agg
-                .account_counters
-                .entry(nft.owned_by.clone())
-                .or_default();
-            owner_entry.nfts = owner_entry.nfts.saturating_add(1);
-
-            let domain_entry = agg
-                .domain_counters
-                .entry(nft_id.domain().clone())
-                .or_default();
-            domain_entry.nfts = domain_entry.nfts.saturating_add(1);
-        }
-
-        agg
-    }
-
-    pub(crate) fn account_counters(&self, id: &AccountId) -> AccountCounters {
-        self.account_counters.get(id).copied().unwrap_or_default()
-    }
-
-    pub(crate) fn domain_counters(&self, id: &DomainId) -> DomainCounters {
-        self.domain_counters.get(id).copied().unwrap_or_default()
-    }
-
-    pub(crate) fn definition_instance_count(&self, id: &AssetDefinitionId) -> u32 {
-        self.definition_instances.get(id).copied().unwrap_or(0)
-    }
-
-    pub(crate) fn account_linked_to_domain(&self, account: &AccountId, domain: &DomainId) -> bool {
-        self.account_domains
-            .get(account)
-            .is_some_and(|domains| domains.contains(domain))
-    }
-
-    pub(crate) fn account_holds_definition(
-        &self,
-        definition: &AssetDefinitionId,
-        account: &AccountId,
-    ) -> bool {
-        self.definition_holders
-            .get(definition)
-            .map_or(false, |holders| holders.contains(account))
-    }
-}
-
+/// Cursor controls shared by the six world-backed Explorer collections.
 #[derive(Clone, Debug, JsonSerialize, JsonDeserialize)]
-pub(crate) struct ExplorerPaginationQuery {
-    #[norito(default = "default_page")]
-    pub page: u64,
-    #[norito(default = "default_per_page")]
-    pub per_page: u64,
+#[norito(deny_unknown_fields)]
+pub(crate) struct ExplorerCursorQuery {
+    /// Opaque cursor returned by the preceding request with the same filters.
+    #[norito(default)]
+    pub cursor: Option<String>,
+    /// Maximum matching records to return.
+    #[norito(default = "default_cursor_limit")]
+    pub limit: u32,
+}
+impl ExplorerCursorQuery {
+    pub(crate) fn validated_limit(&self) -> Result<usize, ExplorerCursorError> {
+        self.validated_limit_up_to(EXPLORER_CURSOR_MAX_LIMIT)
+    }
+
+    /// The requested page size, when it lies between 1 and `max_limit`.
+    pub(crate) fn validated_limit_up_to(
+        &self,
+        max_limit: u32,
+    ) -> Result<usize, ExplorerCursorError> {
+        if self.limit == 0 || self.limit > max_limit {
+            return Err(ExplorerCursorError::InvalidLimit { max: max_limit });
+        }
+        Ok(usize::try_from(self.limit).expect("bounded u32 Explorer limit fits usize"))
+    }
+}
+/// Seek-pagination metadata for a bounded world-backed Explorer collection.
+#[derive(Clone, Debug, JsonSerialize)]
+pub(crate) struct ExplorerCursorMeta {
+    /// Maximum matching records requested for this page.
+    pub limit: u32,
+    /// Opaque resume token, or `None` after the candidate range is exhausted.
+    pub next_cursor: Option<String>,
+    /// Whether the maintained candidate range has more keys to inspect.
+    pub has_more: bool,
 }
 
-#[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerPaginationMeta {
-    pub page: u64,
-    pub per_page: u64,
-    pub total_pages: u64,
-    pub total_items: u64,
+/// Chain-history collections with independent cursor domains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ExplorerHistoryCollection {
+    /// Committed blocks, newest first.
+    Blocks = 1,
+    /// Committed transactions, newest block first.
+    Transactions = 2,
+    /// The latest-transactions route.
+    LatestTransactions = 3,
+    /// Committed instructions, newest block first.
+    Instructions = 4,
+    /// The latest-instructions route.
+    LatestInstructions = 5,
 }
 
+impl ExplorerHistoryCollection {
+    const fn tag(self) -> u8 {
+        self as u8
+    }
+
+    /// Largest page this collection serves: fixed-size block summaries admit
+    /// larger pages than transaction and instruction rows.
+    pub(crate) const fn max_limit(self) -> u32 {
+        match self {
+            Self::Blocks => EXPLORER_BLOCK_FEED_MAX_LIMIT,
+            Self::Transactions
+            | Self::LatestTransactions
+            | Self::Instructions
+            | Self::LatestInstructions => EXPLORER_CURSOR_MAX_LIMIT,
+        }
+    }
+
+    const fn position_is_canonical(self, position: ExplorerHistoryPosition) -> bool {
+        if position.height == 0 {
+            return false;
+        }
+        match self {
+            Self::Blocks => position.entrypoint_hash.is_none() && position.instruction_index == 0,
+            Self::Transactions | Self::LatestTransactions => {
+                position.entrypoint_hash.is_some() && position.instruction_index == 0
+            }
+            Self::Instructions | Self::LatestInstructions => position.entrypoint_hash.is_some(),
+        }
+    }
+}
+
+/// Chain-history scan or visible resume position.
+///
+/// Encoded transaction and instruction cursors accept only positions with a stable entrypoint hash;
+/// hashless start positions remain internal to one request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExplorerHistoryPosition {
+    /// One-based committed block height.
+    pub height: u64,
+    /// Stable hash of the next caller-visible external entrypoint.
+    pub entrypoint_hash: Option<HashOf<TransactionEntrypoint>>,
+    /// Zero-based explicit instruction index within the visible entrypoint.
+    pub instruction_index: u32,
+}
+
+impl ExplorerHistoryPosition {
+    /// Construct a block position.
+    pub(crate) const fn block(height: u64) -> Self {
+        Self {
+            height,
+            entrypoint_hash: None,
+            instruction_index: 0,
+        }
+    }
+
+    /// Construct an internal start-of-block transaction scan position.
+    pub(crate) const fn transaction_start(height: u64) -> Self {
+        Self {
+            height,
+            entrypoint_hash: None,
+            instruction_index: 0,
+        }
+    }
+
+    /// Construct a stable caller-visible transaction position.
+    pub(crate) const fn transaction(
+        height: u64,
+        entrypoint_hash: HashOf<TransactionEntrypoint>,
+    ) -> Self {
+        Self {
+            height,
+            entrypoint_hash: Some(entrypoint_hash),
+            instruction_index: 0,
+        }
+    }
+
+    /// Construct an internal start-of-block instruction scan position.
+    pub(crate) const fn instruction_start(height: u64) -> Self {
+        Self {
+            height,
+            entrypoint_hash: None,
+            instruction_index: 0,
+        }
+    }
+
+    /// Construct a stable caller-visible instruction position.
+    pub(crate) const fn instruction(
+        height: u64,
+        entrypoint_hash: HashOf<TransactionEntrypoint>,
+        instruction_index: u32,
+    ) -> Self {
+        Self {
+            height,
+            entrypoint_hash: Some(entrypoint_hash),
+            instruction_index,
+        }
+    }
+}
+
+/// Validated state carried by a chain-history cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExplorerHistoryCursor {
+    /// Height of the immutable committed snapshot selected by the first page.
+    pub snapshot_height: u64,
+    /// Hash of the committed block at `snapshot_height`.
+    pub snapshot_hash: [u8; 32],
+    /// Next candidate to inspect.
+    pub position: ExplorerHistoryPosition,
+}
+
+/// Seek-pagination metadata for a snapshot-bound Explorer history page.
 #[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerAccountDto {
-    pub id: String,
+pub(crate) struct ExplorerHistoryCursorMeta {
+    /// Maximum matching records requested for this page.
+    pub limit: u32,
+    /// Height of the committed snapshot retained across pages.
+    pub snapshot_height: u64,
+    /// Hash of the committed block at `snapshot_height`, or `None` for an empty chain.
+    pub snapshot_hash: Option<String>,
+    /// Opaque resume token, or `None` after the snapshot range is exhausted.
+    pub next_cursor: Option<String>,
+    /// Whether the snapshot range has more candidates to inspect.
+    pub has_more: bool,
+}
+
+/// Compute the canonical digest of all filters accepted by one history route.
+pub(crate) fn explorer_history_filter_digest(
+    collection: ExplorerHistoryCollection,
+    filters: &[Option<String>],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(EXPLORER_HISTORY_FILTER_DOMAIN);
+    hasher.update([collection.tag()]);
+    hasher.update(
+        u32::try_from(filters.len())
+            .expect("fixed Explorer history filter list fits u32")
+            .to_be_bytes(),
+    );
+    for filter in filters {
+        match filter {
+            Some(value) => {
+                hasher.update([1]);
+                hasher.update(
+                    u32::try_from(value.len())
+                        .expect("bounded Explorer filter length fits u32")
+                        .to_be_bytes(),
+                );
+                hasher.update(value.as_bytes());
+            }
+            None => hasher.update([0]),
+        }
+    }
+    hasher.finalize().into()
+}
+
+fn encode_explorer_history_cursor(
+    collection: ExplorerHistoryCollection,
+    filter_digest: [u8; 32],
+    visibility_digest: [u8; 32],
+    cursor: ExplorerHistoryCursor,
+) -> Result<String, ExplorerCursorError> {
+    if cursor.position.height > cursor.snapshot_height
+        || !collection.position_is_canonical(cursor.position)
+    {
+        return Err(ExplorerCursorError::InvalidKey);
+    }
+    let mut frame = [0_u8; EXPLORER_HISTORY_CURSOR_FRAME_BYTES];
+    frame[..4].copy_from_slice(&EXPLORER_HISTORY_CURSOR_MAGIC);
+    frame[4] = collection.tag();
+    frame[5..13].copy_from_slice(&cursor.snapshot_height.to_be_bytes());
+    frame[13..45].copy_from_slice(&cursor.snapshot_hash);
+    frame[45..77].copy_from_slice(&filter_digest);
+    frame[77..109].copy_from_slice(&visibility_digest);
+    frame[109..117].copy_from_slice(&cursor.position.height.to_be_bytes());
+    if let Some(hash) = cursor.position.entrypoint_hash {
+        frame[117..149].copy_from_slice(hash.as_ref());
+    }
+    frame[149..153].copy_from_slice(&cursor.position.instruction_index.to_be_bytes());
+    explorer_base64_frame(&frame)
+}
+
+/// Decode and scope-check a snapshot-bound history cursor.
+pub(crate) fn decode_explorer_history_cursor(
+    encoded: &str,
+    collection: ExplorerHistoryCollection,
+    filter_digest: [u8; 32],
+    visibility_digest: [u8; 32],
+) -> Result<ExplorerHistoryCursor, ExplorerCursorError> {
+    if encoded.is_empty() || encoded.len() > EXPLORER_HISTORY_CURSOR_MAX_ENCODED_BYTES {
+        return Err(ExplorerCursorError::InvalidFrame);
+    }
+    let mut frame = [0_u8; EXPLORER_HISTORY_CURSOR_FRAME_BYTES];
+    let decoded_len = URL_SAFE_NO_PAD
+        .decode_slice(encoded.as_bytes(), &mut frame)
+        .map_err(|_| ExplorerCursorError::InvalidEncoding)?;
+    if decoded_len != frame.len() || explorer_base64_frame(&frame)? != encoded {
+        return Err(ExplorerCursorError::InvalidEncoding);
+    }
+    if frame.len() != EXPLORER_HISTORY_CURSOR_FRAME_BYTES
+        || frame[..4] != EXPLORER_HISTORY_CURSOR_MAGIC
+        || frame[4] != collection.tag()
+        || frame[45..77] != filter_digest
+        || frame[77..109] != visibility_digest
+    {
+        return Err(
+            if frame.len() == EXPLORER_HISTORY_CURSOR_FRAME_BYTES
+                && frame[..4] == EXPLORER_HISTORY_CURSOR_MAGIC
+            {
+                ExplorerCursorError::ScopeMismatch
+            } else {
+                ExplorerCursorError::InvalidFrame
+            },
+        );
+    }
+    let snapshot_height = u64::from_be_bytes(
+        frame[5..13]
+            .try_into()
+            .expect("fixed Explorer cursor snapshot-height slice"),
+    );
+    let snapshot_hash = frame[13..45]
+        .try_into()
+        .expect("fixed Explorer cursor snapshot-hash slice");
+    let position = ExplorerHistoryPosition {
+        height: u64::from_be_bytes(
+            frame[109..117]
+                .try_into()
+                .expect("fixed Explorer cursor position-height slice"),
+        ),
+        entrypoint_hash: decode_explorer_history_entrypoint_hash(
+            frame[117..149]
+                .try_into()
+                .expect("fixed Explorer cursor entrypoint-hash slice"),
+        )?,
+        instruction_index: u32::from_be_bytes(
+            frame[149..153]
+                .try_into()
+                .expect("fixed Explorer cursor instruction-index slice"),
+        ),
+    };
+    if snapshot_height == 0
+        || position.height > snapshot_height
+        || !collection.position_is_canonical(position)
+    {
+        return Err(ExplorerCursorError::InvalidKey);
+    }
+    Ok(ExplorerHistoryCursor {
+        snapshot_height,
+        snapshot_hash,
+        position,
+    })
+}
+
+fn decode_explorer_history_entrypoint_hash(
+    bytes: [u8; 32],
+) -> Result<Option<HashOf<TransactionEntrypoint>>, ExplorerCursorError> {
+    if bytes == [0; 32] {
+        return Ok(None);
+    }
+    let hash = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
+        iroha_crypto::Hash::prehashed(bytes),
+    );
+    if hash.as_ref() != &bytes {
+        return Err(ExplorerCursorError::InvalidKey);
+    }
+    Ok(Some(hash))
+}
+
+/// Build response metadata and, when needed, an opaque cursor for the next candidate.
+pub(crate) fn explorer_history_cursor_meta(
+    collection: ExplorerHistoryCollection,
+    filter_digest: [u8; 32],
+    visibility_digest: [u8; 32],
+    limit: u32,
+    snapshot_height: u64,
+    snapshot_hash: Option<[u8; 32]>,
+    next_position: Option<ExplorerHistoryPosition>,
+) -> Result<ExplorerHistoryCursorMeta, ExplorerCursorError> {
+    let next_cursor = match (snapshot_hash, next_position) {
+        (Some(snapshot_hash), Some(position)) => Some(encode_explorer_history_cursor(
+            collection,
+            filter_digest,
+            visibility_digest,
+            ExplorerHistoryCursor {
+                snapshot_height,
+                snapshot_hash,
+                position,
+            },
+        )?),
+        (None | Some(_), None) => None,
+        (None, Some(_)) => return Err(ExplorerCursorError::InvalidSnapshot),
+    };
+    Ok(ExplorerHistoryCursorMeta {
+        limit,
+        snapshot_height,
+        snapshot_hash: snapshot_hash
+            .map(|hash| {
+                let mut text = explorer_exact_vec::<u8>(64, 64)?;
+                text.resize(64, 0);
+                hex::encode_to_slice(hash, &mut text)
+                    .map_err(|_| ExplorerCursorError::InvalidKey)?;
+                String::from_utf8(text).map_err(|_| ExplorerCursorError::InvalidKey)
+            })
+            .transpose()?,
+        has_more: next_cursor.is_some(),
+        next_cursor,
+    })
+}
+#[derive(Clone, Debug, JsonSerialize)]
+pub(crate) struct ExplorerAccountDto<'world> {
+    pub id: &'world AccountId,
     pub network_prefix: u16,
-    pub metadata: Value,
+    pub metadata: &'world Metadata,
     pub owned_domains: u32,
     pub owned_assets: u32,
     pub owned_nfts: u32,
 }
-
-impl ExplorerAccountDto {
-    pub(crate) fn from_entry(entry: AccountEntry<'_>, counts: AccountCounters) -> Self {
+impl<'world> ExplorerAccountDto<'world> {
+    pub(crate) fn from_entry(entry: &AccountEntry<'world>, counts: AccountCounters) -> Self {
         Self {
-            id: entry.id().to_string(),
+            id: entry.id,
             network_prefix: iroha_data_model::account::address::chain_discriminant(),
-            metadata: metadata_to_json(entry.value().metadata()),
+            metadata: entry.value.metadata(),
             owned_domains: counts.domains,
             owned_assets: counts.assets,
             owned_nfts: counts.nfts,
         }
     }
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerAccountsPage {
-    pub pagination: ExplorerPaginationMeta,
-    pub items: Vec<ExplorerAccountDto>,
+pub(crate) struct ExplorerAccountsPage<'world> {
+    pub pagination: ExplorerCursorMeta,
+    pub items: Vec<ExplorerAccountDto<'world>>,
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
 pub(crate) struct ExplorerAccountQrDto {
     pub canonical_id: String,
@@ -228,7 +536,6 @@ pub(crate) struct ExplorerAccountQrDto {
     pub qr_version: u8,
     pub svg: String,
 }
-
 impl ExplorerAccountQrDto {
     pub(crate) fn build(account_id: &AccountId) -> Result<Self, QrError> {
         let network_prefix = iroha_data_model::account::address::chain_discriminant();
@@ -245,123 +552,88 @@ impl ExplorerAccountQrDto {
         })
     }
 }
-
 fn render_account_qr_svg(input: &str) -> Result<(String, u8), QrError> {
     let code = QrCode::with_error_correction_level(input.as_bytes(), ACCOUNT_QR_ERROR_CORRECTION)?;
     let version = code.version();
     let svg = code.to_svg(ACCOUNT_QR_DIMENSION_PX, "#000000", "#FFFFFF");
     Ok((svg, version))
 }
-
-pub(crate) fn paginate<T>(
-    mut items: Vec<T>,
-    page: u64,
-    per_page: u64,
-) -> (Vec<T>, ExplorerPaginationMeta) {
-    let per_page = per_page.max(1);
-    let total_items = items.len() as u64;
-    let total_pages = total_items.div_ceil(per_page);
-    let start = (page.saturating_sub(1))
-        .saturating_mul(per_page)
-        .min(total_items) as usize;
-    if start > 0 {
-        items.drain(0..start);
-    }
-    if items.len() > per_page as usize {
-        items.truncate(per_page as usize);
-    }
-    (
-        items,
-        ExplorerPaginationMeta {
-            page,
-            per_page,
-            total_pages,
-            total_items,
-        },
-    )
-}
-
 pub(crate) fn metadata_to_json(metadata: &Metadata) -> Value {
     norito::json::to_value(metadata).unwrap_or_else(|_| Value::Object(Map::new()))
 }
-
-const fn default_page() -> u64 {
-    1
+const fn default_cursor_limit() -> u32 {
+    EXPLORER_CURSOR_DEFAULT_LIMIT
 }
-
-const fn default_per_page() -> u64 {
-    10
-}
-
 #[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerDomainDto {
-    pub id: String,
-    pub logo: Option<String>,
-    pub metadata: Value,
-    pub owned_by: String,
+pub(crate) struct ExplorerDomainDto<'world> {
+    pub id: &'world DomainId,
+    pub logo: Option<&'world SorafsUri>,
+    pub metadata: &'world Metadata,
+    pub owned_by: &'world AccountId,
     pub accounts: u32,
     pub assets: u32,
     pub nfts: u32,
 }
-
-impl ExplorerDomainDto {
-    pub(crate) fn from_domain(domain: &Domain, counts: DomainCounters) -> Self {
+impl<'world> ExplorerDomainDto<'world> {
+    pub(crate) fn from_domain(domain: &'world Domain, counts: DomainCounters) -> Self {
         Self {
-            id: domain.id().to_string(),
-            logo: domain.logo().as_ref().map(ToString::to_string),
-            metadata: metadata_to_json(domain.metadata()),
-            owned_by: domain.owned_by().to_string(),
+            id: domain.id(),
+            logo: domain.logo().as_ref(),
+            metadata: domain.metadata(),
+            owned_by: domain.owned_by(),
             accounts: counts.accounts,
             assets: counts.assets,
             nfts: counts.nfts,
         }
     }
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerDomainsPage {
-    pub pagination: ExplorerPaginationMeta,
-    pub items: Vec<ExplorerDomainDto>,
+pub(crate) struct ExplorerDomainsPage<'world> {
+    pub pagination: ExplorerCursorMeta,
+    pub items: Vec<ExplorerDomainDto<'world>>,
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerAssetDefinitionDto {
-    pub id: String,
-    pub mintable: String,
-    pub logo: Option<String>,
-    pub metadata: Value,
-    pub owned_by: String,
+pub(crate) struct ExplorerAssetDefinitionDto<'world> {
+    pub id: &'world AssetDefinitionId,
+    /// Immutable domain home, absent for direct-dataspace and global definitions.
+    pub owning_domain: Option<&'world DomainId>,
+    /// Immutable direct dataspace home as an exact decimal string; never a balance bucket.
+    pub owning_dataspace: Option<String>,
+    pub mintable: ExplorerMintable,
+    pub logo: Option<&'world SorafsUri>,
+    pub metadata: &'world Metadata,
+    pub owned_by: &'world AccountId,
     pub assets: u32,
-    pub total_quantity: String,
-    pub locked_quantity: Option<String>,
-    pub circulating_quantity: Option<String>,
+    pub total_quantity: &'world Quantity,
+    pub locked_quantity: Option<&'world Quantity>,
+    pub circulating_quantity: Option<Quantity>,
 }
-
-impl ExplorerAssetDefinitionDto {
-    pub(crate) fn from_definition(
-        definition: &AssetDefinition,
-        aggregates: &ExplorerAggregates,
+impl<'world> ExplorerAssetDefinitionDto<'world> {
+    pub(crate) fn from_definition_with_asset_count(
+        definition: &'world AssetDefinition,
+        assets: u32,
+        owning_dataspace: Option<DataSpaceId>,
     ) -> Self {
         Self {
-            id: definition.id().to_string(),
-            mintable: mintable_label(definition.mintable()),
-            logo: definition.logo().as_ref().map(ToString::to_string),
-            metadata: metadata_to_json(definition.metadata()),
-            owned_by: definition.owned_by().to_string(),
-            assets: aggregates.definition_instance_count(definition.id()),
-            total_quantity: definition.total_quantity().to_string(),
+            id: definition.id(),
+            owning_domain: definition.owning_domain().as_ref(),
+            owning_dataspace: owning_dataspace.map(|dataspace| dataspace.as_u64().to_string()),
+            mintable: ExplorerMintable(definition.mintable()),
+            logo: definition.logo().as_ref(),
+            metadata: definition.metadata(),
+            owned_by: definition.owned_by(),
+            assets,
+            total_quantity: definition.total_quantity(),
             locked_quantity: None,
             circulating_quantity: None,
         }
     }
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerAssetDefinitionsPage {
-    pub pagination: ExplorerPaginationMeta,
-    pub items: Vec<ExplorerAssetDefinitionDto>,
+pub(crate) struct ExplorerAssetDefinitionsPage<'world> {
+    pub pagination: ExplorerCursorMeta,
+    pub items: Vec<ExplorerAssetDefinitionDto<'world>>,
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
 pub(crate) struct ExplorerEconometricsVelocityWindowDto {
     pub key: String,
@@ -370,9 +642,8 @@ pub(crate) struct ExplorerEconometricsVelocityWindowDto {
     pub transfers: u64,
     pub unique_senders: u64,
     pub unique_receivers: u64,
-    pub amount: String,
+    pub amount: Quantity,
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
 pub(crate) struct ExplorerEconometricsIssuanceWindowDto {
     pub key: String,
@@ -380,19 +651,17 @@ pub(crate) struct ExplorerEconometricsIssuanceWindowDto {
     pub end_ms: u64,
     pub mint_count: u64,
     pub burn_count: u64,
-    pub minted: String,
-    pub burned: String,
-    pub net: String,
+    pub minted: Quantity,
+    pub burned: Quantity,
+    pub net: Numeric,
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
 pub(crate) struct ExplorerEconometricsIssuanceSeriesPointDto {
     pub bucket_start_ms: u64,
-    pub minted: String,
-    pub burned: String,
-    pub net: String,
+    pub minted: Quantity,
+    pub burned: Quantity,
+    pub net: Numeric,
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
 pub(crate) struct ExplorerAssetDefinitionEconometricsDto {
     pub definition_id: String,
@@ -401,13 +670,11 @@ pub(crate) struct ExplorerAssetDefinitionEconometricsDto {
     pub issuance_windows: Vec<ExplorerEconometricsIssuanceWindowDto>,
     pub issuance_series: Vec<ExplorerEconometricsIssuanceSeriesPointDto>,
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
 pub(crate) struct ExplorerEconometricsLorenzPointDto {
     pub population: f64,
     pub share: f64,
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
 pub(crate) struct ExplorerEconometricsDistributionSnapshotDto {
     pub gini: f64,
@@ -421,173 +688,180 @@ pub(crate) struct ExplorerEconometricsDistributionSnapshotDto {
     pub top1: f64,
     pub top5: f64,
     pub top10: f64,
-    pub median: Option<String>,
-    pub p90: Option<String>,
-    pub p99: Option<String>,
+    pub median: Option<Quantity>,
+    pub p90: Option<Quantity>,
+    pub p99: Option<Quantity>,
     pub lorenz: Vec<ExplorerEconometricsLorenzPointDto>,
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
 pub(crate) struct ExplorerEconometricsTopHolderDto {
     pub account_id: String,
-    pub balance: String,
+    pub balance: Quantity,
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
 pub(crate) struct ExplorerAssetDefinitionSnapshotDto {
     pub definition_id: String,
     pub computed_at_ms: u64,
     pub holders_total: u64,
-    pub total_supply: String,
+    pub total_supply: Quantity,
     pub top_holders: Vec<ExplorerEconometricsTopHolderDto>,
     pub distribution: ExplorerEconometricsDistributionSnapshotDto,
 }
-
-fn mintable_label(mintable: Mintable) -> String {
-    match mintable {
-        Mintable::Infinitely => "Infinitely".to_string(),
-        Mintable::Once => "Once".to_string(),
-        Mintable::Not => "Not".to_string(),
-        Mintable::Limited(tokens) => format!("Limited({})", tokens.value()),
+/// Borrowed text projection for IDs whose native JSON representation is structured.
+/// Their native formatter visits bounded components without an owned literal.
+#[derive(Clone, Debug)]
+pub(crate) struct ExplorerText<'world, T: ?Sized>(&'world T);
+impl<T: fmt::Display + ?Sized> json::FastJsonWrite for ExplorerText<'_, T> {
+    fn write_json(&self, out: &mut String) {
+        json::write_json_unbounded(self, out);
+    }
+    fn write_json_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        json::write_json_display_to(self.0, out)
     }
 }
-
-#[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerAssetDto {
-    pub id: String,
-    pub definition_id: String,
-    pub account_id: String,
-    pub value: String,
-}
-
-impl ExplorerAssetDto {
-    pub(crate) fn from_entry(entry: AssetEntry<'_>) -> Self {
-        Self {
-            id: entry.id().to_string(),
-            definition_id: entry.id().definition().to_string(),
-            account_id: entry.id().account().to_string(),
-            value: entry.value().as_ref().to_string(),
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ExplorerMintable(Mintable);
+impl fmt::Display for ExplorerMintable {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Mintable::Infinitely => out.write_str("Infinitely"),
+            Mintable::Once => out.write_str("Once"),
+            Mintable::Not => out.write_str("Not"),
+            Mintable::Limited(tokens) => write!(out, "Limited({})", tokens.value()),
         }
     }
 }
-
-#[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerAssetsPage {
-    pub pagination: ExplorerPaginationMeta,
-    pub items: Vec<ExplorerAssetDto>,
+impl json::FastJsonWrite for ExplorerMintable {
+    fn write_json(&self, out: &mut String) {
+        json::write_json_unbounded(self, out);
+    }
+    fn write_json_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        json::write_json_display_to(self, out)
+    }
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerNftDto {
-    pub id: String,
-    pub owned_by: String,
-    pub metadata: Value,
+pub(crate) struct ExplorerAssetDto<'world> {
+    pub id: &'world AssetId,
+    pub definition_id: &'world AssetDefinitionId,
+    pub account_id: &'world AccountId,
+    pub value: &'world Quantity,
 }
-
-impl ExplorerNftDto {
-    pub(crate) fn from_entry(entry: NftEntry<'_>) -> Self {
+impl<'world> ExplorerAssetDto<'world> {
+    pub(crate) fn from_entry(entry: &AssetEntry<'world>) -> Self {
         Self {
-            id: entry.id().to_string(),
-            owned_by: entry.value().owned_by.to_string(),
-            metadata: metadata_to_json(&entry.value().content),
+            id: entry.id,
+            definition_id: entry.id.definition(),
+            account_id: entry.id.account(),
+            value: entry.value.as_ref(),
         }
     }
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerNftsPage {
-    pub pagination: ExplorerPaginationMeta,
-    pub items: Vec<ExplorerNftDto>,
+pub(crate) struct ExplorerAssetsPage<'world> {
+    pub pagination: ExplorerCursorMeta,
+    pub items: Vec<ExplorerAssetDto<'world>>,
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerRwaParentDto {
-    pub rwa: String,
-    pub quantity: String,
+pub(crate) struct ExplorerNftDto<'world> {
+    pub id: &'world NftId,
+    pub owned_by: &'world AccountId,
+    pub metadata: &'world Metadata,
 }
-
-impl ExplorerRwaParentDto {
-    fn from_parent(parent: &iroha_data_model::rwa::RwaParentRef) -> Self {
+impl<'world> ExplorerNftDto<'world> {
+    pub(crate) fn from_entry(entry: &NftEntry<'world>) -> Self {
         Self {
-            rwa: parent.rwa().to_string(),
-            quantity: parent.quantity().to_string(),
+            id: entry.id,
+            owned_by: &entry.value.owned_by,
+            metadata: &entry.value.content,
         }
     }
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerRwaDto {
-    pub id: String,
-    pub owned_by: String,
-    pub quantity: String,
-    pub held_quantity: String,
-    pub primary_reference: String,
-    pub status: Option<String>,
+pub(crate) struct ExplorerNftsPage<'world> {
+    pub pagination: ExplorerCursorMeta,
+    pub items: Vec<ExplorerNftDto<'world>>,
+}
+#[derive(Clone, Debug, JsonSerialize)]
+pub(crate) struct ExplorerRwaParentDto<'world> {
+    pub rwa: ExplorerText<'world, RwaId>,
+    pub quantity: &'world Quantity,
+}
+impl<'world> ExplorerRwaParentDto<'world> {
+    fn from_parent(parent: &'world RwaParentRef) -> Self {
+        Self {
+            rwa: ExplorerText(parent.rwa()),
+            quantity: parent.quantity(),
+        }
+    }
+}
+/// Canonical parent DTOs are projected one at a time from the retained World slice.
+#[derive(Clone, Debug)]
+pub(crate) struct ExplorerRwaParents<'world>(&'world [RwaParentRef]);
+impl json::FastJsonWrite for ExplorerRwaParents<'_> {
+    fn write_json(&self, out: &mut String) {
+        json::write_json_unbounded(self, out);
+    }
+    fn write_json_to(
+        &self,
+        out: &mut dyn json::JsonWriteSink,
+    ) -> Result<(), json::BoundedJsonError> {
+        out.begin_container()?;
+        let result = (|| {
+            out.push('[')?;
+            for (index, parent) in self.0.iter().enumerate() {
+                if index != 0 {
+                    out.push(',')?;
+                }
+                json::JsonSerialize::json_serialize_to(
+                    &ExplorerRwaParentDto::from_parent(parent),
+                    out,
+                )?;
+            }
+            out.push(']')
+        })();
+        out.end_container();
+        result
+    }
+}
+#[derive(Clone, Debug, JsonSerialize)]
+pub(crate) struct ExplorerRwaDto<'world> {
+    pub id: ExplorerText<'world, RwaId>,
+    pub owned_by: &'world AccountId,
+    pub quantity: &'world Quantity,
+    pub held_quantity: &'world Quantity,
+    pub primary_reference: &'world str,
+    pub status: Option<&'world Name>,
     pub is_frozen: bool,
-    pub metadata: Value,
-    pub parents: Vec<ExplorerRwaParentDto>,
+    pub metadata: &'world Metadata,
+    pub parents: ExplorerRwaParents<'world>,
 }
-
-impl ExplorerRwaDto {
-    pub(crate) fn from_entry(entry: RwaEntry<'_>) -> Self {
-        let value = entry.value();
+impl<'world> ExplorerRwaDto<'world> {
+    pub(crate) fn from_entry(entry: &RwaEntry<'world>) -> Self {
+        let value = entry.value.as_ref();
         Self {
-            id: entry.id().to_string(),
-            owned_by: value.owned_by.to_string(),
-            quantity: value.quantity.to_string(),
-            held_quantity: value.held_quantity.to_string(),
-            primary_reference: value.primary_reference.clone(),
-            status: value.status.as_ref().map(ToString::to_string),
+            id: ExplorerText(entry.id),
+            owned_by: &value.owned_by,
+            quantity: &value.quantity,
+            held_quantity: &value.held_quantity,
+            primary_reference: &value.primary_reference,
+            status: value.status.as_ref(),
             is_frozen: value.is_frozen,
-            metadata: metadata_to_json(&value.metadata),
-            parents: value
-                .parents
-                .iter()
-                .map(ExplorerRwaParentDto::from_parent)
-                .collect(),
+            metadata: &value.metadata,
+            parents: ExplorerRwaParents(&value.parents),
         }
     }
 }
-
 #[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerRwasPage {
-    pub pagination: ExplorerPaginationMeta,
-    pub items: Vec<ExplorerRwaDto>,
+pub(crate) struct ExplorerRwasPage<'world> {
+    pub pagination: ExplorerCursorMeta,
+    pub items: Vec<ExplorerRwaDto<'world>>,
 }
-
-#[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerBlockDto {
-    pub hash: String,
-    pub height: u64,
-    pub created_at: String,
-    pub prev_block_hash: Option<String>,
-    pub transactions_hash: Option<String>,
-    pub transactions_rejected: u32,
-    pub transactions_total: u32,
-}
-
-impl ExplorerBlockDto {
-    pub(crate) fn from_block(block: &SignedBlock) -> Self {
-        let header = block.header();
-        let external_total = block.external_transactions().len();
-        Self {
-            hash: block.hash().to_string(),
-            height: header.height().get(),
-            created_at: block_created_at(header.creation_time()),
-            prev_block_hash: header.prev_block_hash().map(|hash| hash.to_string()),
-            transactions_hash: header.merkle_root().map(|hash| hash.to_string()),
-            transactions_rejected: count_rejected_transactions(block, external_total),
-            transactions_total: saturating_usize_to_u32(external_total),
-        }
-    }
-}
-
-#[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerBlocksPage {
-    pub pagination: ExplorerPaginationMeta,
-    pub items: Vec<ExplorerBlockDto>,
-}
-
 #[derive(Clone, Debug, JsonSerialize)]
 pub(crate) struct ExplorerNetworkMetricsDto {
     pub peers: u64,
@@ -597,62 +871,15 @@ pub(crate) struct ExplorerNetworkMetricsDto {
     pub transactions_accepted: u64,
     pub transactions_rejected: u64,
     pub block: u64,
-    pub block_created_at: Option<String>,
+    pub block_created_at: Option<crate::explorer_history::HistoryTime>,
     pub finalized_block: u64,
     pub avg_commit_time: Option<ExplorerDurationDto>,
     pub avg_block_time: Option<ExplorerDurationDto>,
 }
-
-#[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerTransactionDto {
-    pub authority: String,
-    pub hash: String,
-    pub block: u64,
-    pub created_at: String,
-    pub executable: String,
-    pub status: String,
-}
-
-#[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerTransactionDetailDto {
-    pub authority: String,
-    pub hash: String,
-    pub block: u64,
-    pub created_at: String,
-    pub executable: String,
-    pub status: String,
-    pub rejection_reason: Option<ExplorerTransactionRejectionDto>,
-    pub executable_payload: Value,
-    pub metadata: Value,
-    pub nonce: Option<u64>,
-    pub signature: String,
-    pub time_to_live: Option<ExplorerDurationDto>,
-}
-
-#[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerTransactionRejectionDto {
-    pub encoded: String,
-    pub json: Value,
-    pub message: String,
-}
-
 #[derive(Clone, Debug, JsonSerialize)]
 pub(crate) struct ExplorerDurationDto {
     pub ms: u64,
 }
-
-#[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerTransactionsPage {
-    pub pagination: ExplorerPaginationMeta,
-    pub items: Vec<ExplorerTransactionDto>,
-}
-
-#[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerLatestTransactionsResponse {
-    pub sampled_at: String,
-    pub items: Vec<ExplorerTransactionDto>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExplorerInstructionKind {
     Register,
@@ -668,15 +895,8 @@ pub(crate) enum ExplorerInstructionKind {
     SetParameter,
     Upgrade,
     Log,
-    Shield,
-    ZkTransfer,
-    Unshield,
-    IssueOfflineNoteV2,
-    RedeemOfflineNoteV2,
-    AuditOfflineNoteV2,
     Custom,
 }
-
 impl ExplorerInstructionKind {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -693,20 +913,12 @@ impl ExplorerInstructionKind {
             Self::SetParameter => "SetParameter",
             Self::Upgrade => "Upgrade",
             Self::Log => "Log",
-            Self::Shield => "Shield",
-            Self::ZkTransfer => "ZkTransfer",
-            Self::Unshield => "Unshield",
-            Self::IssueOfflineNoteV2 => "IssueOfflineNoteV2",
-            Self::RedeemOfflineNoteV2 => "RedeemOfflineNoteV2",
-            Self::AuditOfflineNoteV2 => "AuditOfflineNoteV2",
             Self::Custom => "Custom",
         }
     }
 }
-
 impl std::str::FromStr for ExplorerInstructionKind {
     type Err = ();
-
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "register" => Ok(Self::Register),
@@ -722,59 +934,25 @@ impl std::str::FromStr for ExplorerInstructionKind {
             "setparameter" | "set_parameter" => Ok(Self::SetParameter),
             "upgrade" => Ok(Self::Upgrade),
             "log" => Ok(Self::Log),
-            "shield" => Ok(Self::Shield),
-            "zktransfer" | "zk_transfer" => Ok(Self::ZkTransfer),
-            "unshield" => Ok(Self::Unshield),
-            "issueofflinenotev2" | "issue_offline_note_v2" => Ok(Self::IssueOfflineNoteV2),
-            "redeemofflinenotev2" | "redeem_offline_note_v2" => Ok(Self::RedeemOfflineNoteV2),
-            "auditofflinenotev2" | "audit_offline_note_v2" => Ok(Self::AuditOfflineNoteV2),
             "custom" => Ok(Self::Custom),
             _ => Err(()),
         }
     }
 }
-
-#[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerInstructionBoxDto {
-    pub encoded: String,
-    pub json: Value,
-}
-
-#[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerInstructionDto {
-    pub authority: String,
-    pub created_at: String,
-    pub kind: String,
-    pub r#box: ExplorerInstructionBoxDto,
-    pub transaction_hash: String,
-    pub transaction_status: String,
-    pub block: u64,
-    pub index: u32,
-}
-
-#[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerInstructionsPage {
-    pub pagination: ExplorerPaginationMeta,
-    pub items: Vec<ExplorerInstructionDto>,
-}
-
-#[derive(Clone, Debug, JsonSerialize)]
-pub(crate) struct ExplorerLatestInstructionsResponse {
-    pub sampled_at: String,
-    pub items: Vec<ExplorerInstructionDto>,
-}
-
 #[derive(Clone, Debug, JsonSerialize)]
 pub(crate) struct ExplorerHealthDto {
     pub head_height: u64,
-    pub head_created_at: Option<String>,
-    pub sampled_at: String,
+    pub head_created_at: Option<crate::explorer_history::HistoryTime>,
+    pub sampled_at: crate::explorer_history::HistoryTime,
 }
-
 pub(crate) fn instruction_kind(instruction: &InstructionBox) -> ExplorerInstructionKind {
     let wire_id = instruction_wire_id(instruction);
     match wire_id {
-        id if id == RegisterBox::WIRE_ID => ExplorerInstructionKind::Register,
+        id if id == RegisterBox::WIRE_ID
+            || id == iroha_data_model::isi::RegisterDataspaceAssetDefinition::WIRE_ID =>
+        {
+            ExplorerInstructionKind::Register
+        }
         id if id == UnregisterBox::WIRE_ID => ExplorerInstructionKind::Unregister,
         id if id == MintBox::WIRE_ID => ExplorerInstructionKind::Mint,
         id if id == BurnBox::WIRE_ID => ExplorerInstructionKind::Burn,
@@ -787,18 +965,18 @@ pub(crate) fn instruction_kind(instruction: &InstructionBox) -> ExplorerInstruct
         id if id == RevokeBox::WIRE_ID => ExplorerInstructionKind::Revoke,
         id if id == ExecuteTrigger::WIRE_ID => ExplorerInstructionKind::ExecuteTrigger,
         id if id == SetParameter::WIRE_ID => ExplorerInstructionKind::SetParameter,
-        id if id == Upgrade::WIRE_ID
-            || id == ProposeRuntimeUpgrade::WIRE_ID
-            || id == ActivateRuntimeUpgrade::WIRE_ID
-            || id == CancelRuntimeUpgrade::WIRE_ID =>
-        {
+        id if id == Upgrade::WIRE_ID || id == AttestRuntimeSupportV1::WIRE_ID => {
             ExplorerInstructionKind::Upgrade
         }
         id if id == Log::WIRE_ID => ExplorerInstructionKind::Log,
         id if id == CustomInstruction::WIRE_ID => ExplorerInstructionKind::Custom,
         _ => {
             let any = (**instruction).as_any();
-            if any.downcast_ref::<RegisterBox>().is_some() {
+            if any.downcast_ref::<RegisterBox>().is_some()
+                || any
+                    .downcast_ref::<iroha_data_model::isi::RegisterDataspaceAssetDefinition>()
+                    .is_some()
+            {
                 ExplorerInstructionKind::Register
             } else if any.downcast_ref::<UnregisterBox>().is_some() {
                 ExplorerInstructionKind::Unregister
@@ -827,504 +1005,22 @@ pub(crate) fn instruction_kind(instruction: &InstructionBox) -> ExplorerInstruct
             } else if any.downcast_ref::<SetParameter>().is_some() {
                 ExplorerInstructionKind::SetParameter
             } else if any.downcast_ref::<Upgrade>().is_some()
-                || any.downcast_ref::<ProposeRuntimeUpgrade>().is_some()
-                || any.downcast_ref::<ActivateRuntimeUpgrade>().is_some()
-                || any.downcast_ref::<CancelRuntimeUpgrade>().is_some()
+                || any.downcast_ref::<AttestRuntimeSupportV1>().is_some()
             {
                 ExplorerInstructionKind::Upgrade
             } else if any.downcast_ref::<Log>().is_some() {
                 ExplorerInstructionKind::Log
-            } else if any.downcast_ref::<Shield>().is_some() {
-                ExplorerInstructionKind::Shield
-            } else if any.downcast_ref::<ZkTransfer>().is_some() {
-                ExplorerInstructionKind::ZkTransfer
-            } else if any.downcast_ref::<Unshield>().is_some() {
-                ExplorerInstructionKind::Unshield
-            } else if any.downcast_ref::<IssueOfflineNoteV2>().is_some() {
-                ExplorerInstructionKind::IssueOfflineNoteV2
-            } else if any.downcast_ref::<RedeemOfflineNoteV2>().is_some() {
-                ExplorerInstructionKind::RedeemOfflineNoteV2
-            } else if any.downcast_ref::<AuditOfflineNoteV2>().is_some() {
-                ExplorerInstructionKind::AuditOfflineNoteV2
             } else {
                 ExplorerInstructionKind::Custom
             }
         }
     }
 }
-
 fn instruction_wire_id(instruction: &InstructionBox) -> &str {
-    IsiInstruction::id(&**instruction)
+    iroha_data_model::isi::instruction_wire_id(instruction)
+        .expect("explorer instruction must have a canonical V1 wire identifier")
 }
-
-fn instruction_variant_from_wire_id(wire_id: &str) -> &str {
-    wire_id.rsplit("::").next().unwrap_or(wire_id)
-}
-
-fn instruction_display_kind(instruction: &InstructionBox, kind: ExplorerInstructionKind) -> String {
-    if kind != ExplorerInstructionKind::Custom {
-        return kind.as_str().to_string();
-    }
-    let variant = instruction_variant_from_wire_id(instruction_wire_id(instruction));
-    if variant.eq_ignore_ascii_case("CustomInstruction") || variant.trim().is_empty() {
-        return ExplorerInstructionKind::Custom.as_str().to_string();
-    }
-    variant.to_string()
-}
-
-pub(crate) fn instruction_dto_with_kind(
-    tx: &SignedTransaction,
-    block_height: u64,
-    result: &TransactionResult,
-    instruction: &InstructionBox,
-    kind: ExplorerInstructionKind,
-    index: u32,
-) -> ExplorerInstructionDto {
-    ExplorerInstructionDto {
-        authority: account_literal::display_literal(tx.authority()),
-        created_at: duration_to_rfc3339(tx.creation_time()),
-        kind: instruction_display_kind(instruction, kind),
-        r#box: instruction_box_dto(instruction, kind),
-        transaction_hash: tx.hash_as_entrypoint().to_string(),
-        transaction_status: transaction_status_label(result).to_string(),
-        block: block_height,
-        index,
-    }
-}
-
-fn instruction_box_dto(
-    instruction: &InstructionBox,
-    kind: ExplorerInstructionKind,
-) -> ExplorerInstructionBoxDto {
-    ExplorerInstructionBoxDto {
-        encoded: instruction_encoded_hex(instruction),
-        json: instruction_json_payload(instruction, kind),
-    }
-}
-
-fn instruction_encoded_hex(instruction: &InstructionBox) -> String {
-    let bytes = instruction.dyn_encode();
-    format!("0x{}", hex::encode(bytes))
-}
-
-fn instruction_json_payload(instruction: &InstructionBox, kind: ExplorerInstructionKind) -> Value {
-    let mut map = Map::new();
-    map.insert("kind".to_string(), Value::String(kind.as_str().to_string()));
-    map.insert(
-        "payload".to_string(),
-        structured_instruction_payload(instruction, kind),
-    );
-    map.insert(
-        "wire_id".to_string(),
-        Value::String(instruction_wire_id(instruction).to_string()),
-    );
-    map.insert(
-        "encoded".to_string(),
-        Value::String(hex::encode(instruction.dyn_encode())),
-    );
-    Value::Object(map)
-}
-
-fn structured_instruction_payload(
-    instruction: &InstructionBox,
-    kind: ExplorerInstructionKind,
-) -> Value {
-    match kind {
-        ExplorerInstructionKind::Register => register_payload(instruction),
-        ExplorerInstructionKind::Unregister => unregister_payload(instruction),
-        ExplorerInstructionKind::Mint => mint_payload(instruction),
-        ExplorerInstructionKind::Burn => burn_payload(instruction),
-        ExplorerInstructionKind::Transfer => transfer_payload(instruction),
-        ExplorerInstructionKind::SetKeyValue => set_key_value_payload(instruction),
-        ExplorerInstructionKind::RemoveKeyValue => remove_key_value_payload(instruction),
-        ExplorerInstructionKind::Grant => grant_payload(instruction),
-        ExplorerInstructionKind::Revoke => revoke_payload(instruction),
-        ExplorerInstructionKind::ExecuteTrigger => execute_trigger_payload(instruction),
-        ExplorerInstructionKind::SetParameter => set_parameter_payload(instruction),
-        ExplorerInstructionKind::Upgrade => upgrade_payload(instruction),
-        ExplorerInstructionKind::Log => log_payload(instruction),
-        ExplorerInstructionKind::Shield => zk_payload(instruction, "Shield"),
-        ExplorerInstructionKind::ZkTransfer => zk_payload(instruction, "ZkTransfer"),
-        ExplorerInstructionKind::Unshield => zk_payload(instruction, "Unshield"),
-        ExplorerInstructionKind::IssueOfflineNoteV2 => issue_offline_note_v2_payload(instruction),
-        ExplorerInstructionKind::RedeemOfflineNoteV2 => redeem_offline_note_v2_payload(instruction),
-        ExplorerInstructionKind::AuditOfflineNoteV2 => audit_offline_note_v2_payload(instruction),
-        ExplorerInstructionKind::Custom => custom_payload(instruction),
-    }
-    .unwrap_or_else(|| fallback_structured_payload(instruction))
-}
-
-fn fallback_instruction_payload(instruction: &InstructionBox) -> Value {
-    let mut object = Map::new();
-    object.insert(
-        "wire_id".to_string(),
-        Value::String(instruction_wire_id(instruction).to_string()),
-    );
-    object.insert(
-        "encoded".to_string(),
-        Value::String(hex::encode(instruction.dyn_encode())),
-    );
-    Value::Object(object)
-}
-
-fn fallback_structured_payload(instruction: &InstructionBox) -> Value {
-    instruction_variant_value(
-        instruction_variant_from_wire_id(instruction_wire_id(instruction)),
-        fallback_instruction_payload(instruction),
-    )
-}
-
-fn register_payload(instruction: &InstructionBox) -> Option<Value> {
-    let register = instruction.as_any().downcast_ref::<RegisterBox>()?;
-    let (variant, value) = match register {
-        RegisterBox::Peer(inner) => ("Peer", json::to_value(inner).ok()?),
-        RegisterBox::Domain(inner) => ("Domain", json::to_value(inner).ok()?),
-        RegisterBox::Account(inner) => ("Account", json::to_value(inner).ok()?),
-        RegisterBox::AssetDefinition(inner) => ("AssetDefinition", json::to_value(inner).ok()?),
-        RegisterBox::Nft(inner) => ("Nft", json::to_value(inner).ok()?),
-        RegisterBox::Role(inner) => ("Role", json::to_value(inner).ok()?),
-        RegisterBox::Trigger(inner) => ("Trigger", json::to_value(inner).ok()?),
-    };
-    Some(instruction_variant_value(variant, value))
-}
-
-fn unregister_payload(instruction: &InstructionBox) -> Option<Value> {
-    let unregister = instruction.as_any().downcast_ref::<UnregisterBox>()?;
-    let (variant, value) = match unregister {
-        UnregisterBox::Peer(inner) => ("Peer", json::to_value(inner).ok()?),
-        UnregisterBox::Domain(inner) => ("Domain", json::to_value(inner).ok()?),
-        UnregisterBox::Account(inner) => ("Account", json::to_value(inner).ok()?),
-        UnregisterBox::AssetDefinition(inner) => ("AssetDefinition", json::to_value(inner).ok()?),
-        UnregisterBox::Nft(inner) => ("Nft", json::to_value(inner).ok()?),
-        UnregisterBox::Role(inner) => ("Role", json::to_value(inner).ok()?),
-        UnregisterBox::Trigger(inner) => ("Trigger", json::to_value(inner).ok()?),
-    };
-    Some(instruction_variant_value(variant, value))
-}
-
-fn mint_payload(instruction: &InstructionBox) -> Option<Value> {
-    let mint = instruction.as_any().downcast_ref::<MintBox>()?;
-    let (variant, value) = match mint {
-        MintBox::Asset(inner) => ("Asset", json::to_value(inner).ok()?),
-        MintBox::TriggerRepetitions(inner) => ("TriggerRepetitions", json::to_value(inner).ok()?),
-    };
-    Some(instruction_variant_value(variant, value))
-}
-
-fn burn_payload(instruction: &InstructionBox) -> Option<Value> {
-    let burn = instruction.as_any().downcast_ref::<BurnBox>()?;
-    let (variant, value) = match burn {
-        BurnBox::Asset(inner) => ("Asset", json::to_value(inner).ok()?),
-        BurnBox::TriggerRepetitions(inner) => ("TriggerRepetitions", json::to_value(inner).ok()?),
-    };
-    Some(instruction_variant_value(variant, value))
-}
-
-fn transfer_payload(instruction: &InstructionBox) -> Option<Value> {
-    if let Some(batch) = instruction.as_any().downcast_ref::<TransferAssetBatch>() {
-        let value = json::to_value(batch).ok()?;
-        return Some(instruction_variant_value("AssetBatch", value));
-    }
-    let transfer = instruction.as_any().downcast_ref::<TransferBox>()?;
-    let (variant, value) = match transfer {
-        TransferBox::Domain(inner) => ("Domain", json::to_value(inner).ok()?),
-        TransferBox::AssetDefinition(inner) => ("AssetDefinition", json::to_value(inner).ok()?),
-        TransferBox::Asset(inner) => ("Asset", json::to_value(inner).ok()?),
-        TransferBox::Nft(inner) => ("Nft", json::to_value(inner).ok()?),
-    };
-    Some(instruction_variant_value(variant, value))
-}
-
-fn set_key_value_payload(instruction: &InstructionBox) -> Option<Value> {
-    if let Some(asset) = instruction.as_any().downcast_ref::<SetAssetKeyValue>() {
-        let value = json::to_value(asset).ok()?;
-        return Some(instruction_variant_value("Asset", value));
-    }
-    let setter = instruction.as_any().downcast_ref::<SetKeyValueBox>()?;
-    let (variant, value) = match setter {
-        SetKeyValueBox::Domain(inner) => ("Domain", json::to_value(inner).ok()?),
-        SetKeyValueBox::Account(inner) => ("Account", json::to_value(inner).ok()?),
-        SetKeyValueBox::AssetDefinition(inner) => ("AssetDefinition", json::to_value(inner).ok()?),
-        SetKeyValueBox::Nft(inner) => ("Nft", json::to_value(inner).ok()?),
-        SetKeyValueBox::Trigger(inner) => ("Trigger", json::to_value(inner).ok()?),
-    };
-    Some(instruction_variant_value(variant, value))
-}
-
-fn remove_key_value_payload(instruction: &InstructionBox) -> Option<Value> {
-    if let Some(asset) = instruction.as_any().downcast_ref::<RemoveAssetKeyValue>() {
-        let value = json::to_value(asset).ok()?;
-        return Some(instruction_variant_value("Asset", value));
-    }
-    let remover = instruction.as_any().downcast_ref::<RemoveKeyValueBox>()?;
-    let (variant, value) = match remover {
-        RemoveKeyValueBox::Domain(inner) => ("Domain", json::to_value(inner).ok()?),
-        RemoveKeyValueBox::Account(inner) => ("Account", json::to_value(inner).ok()?),
-        RemoveKeyValueBox::AssetDefinition(inner) => {
-            ("AssetDefinition", json::to_value(inner).ok()?)
-        }
-        RemoveKeyValueBox::Nft(inner) => ("Nft", json::to_value(inner).ok()?),
-        RemoveKeyValueBox::Trigger(inner) => ("Trigger", json::to_value(inner).ok()?),
-    };
-    Some(instruction_variant_value(variant, value))
-}
-
-fn grant_payload(instruction: &InstructionBox) -> Option<Value> {
-    let grant = instruction.as_any().downcast_ref::<GrantBox>()?;
-    let (variant, value) = match grant {
-        GrantBox::Permission(inner) => ("PermissionToAccount", json::to_value(inner).ok()?),
-        GrantBox::Role(inner) => ("RoleToAccount", json::to_value(inner).ok()?),
-        GrantBox::RolePermission(inner) => ("PermissionToRole", json::to_value(inner).ok()?),
-    };
-    Some(instruction_variant_value(variant, value))
-}
-
-fn revoke_payload(instruction: &InstructionBox) -> Option<Value> {
-    let revoke = instruction.as_any().downcast_ref::<RevokeBox>()?;
-    let (variant, value) = match revoke {
-        RevokeBox::Permission(inner) => ("PermissionFromAccount", json::to_value(inner).ok()?),
-        RevokeBox::Role(inner) => ("RoleFromAccount", json::to_value(inner).ok()?),
-        RevokeBox::RolePermission(inner) => ("PermissionFromRole", json::to_value(inner).ok()?),
-    };
-    Some(instruction_variant_value(variant, value))
-}
-
-fn execute_trigger_payload(instruction: &InstructionBox) -> Option<Value> {
-    let exec = instruction.as_any().downcast_ref::<ExecuteTrigger>()?;
-    let value = json::to_value(exec).ok()?;
-    Some(instruction_variant_value("ExecuteTrigger", value))
-}
-
-fn set_parameter_payload(instruction: &InstructionBox) -> Option<Value> {
-    let parameter = instruction.as_any().downcast_ref::<SetParameter>()?;
-    let value = json::to_value(parameter).ok()?;
-    Some(instruction_variant_value("SetParameter", value))
-}
-
-fn upgrade_payload(instruction: &InstructionBox) -> Option<Value> {
-    if let Some(propose) = instruction.as_any().downcast_ref::<ProposeRuntimeUpgrade>() {
-        let value = json::to_value(propose).ok()?;
-        return Some(instruction_variant_value("ProposeRuntimeUpgrade", value));
-    }
-    if let Some(activate) = instruction
-        .as_any()
-        .downcast_ref::<ActivateRuntimeUpgrade>()
-    {
-        let value = json::to_value(activate).ok()?;
-        return Some(instruction_variant_value("ActivateRuntimeUpgrade", value));
-    }
-    if let Some(cancel) = instruction.as_any().downcast_ref::<CancelRuntimeUpgrade>() {
-        let value = json::to_value(cancel).ok()?;
-        return Some(instruction_variant_value("CancelRuntimeUpgrade", value));
-    }
-    let upgrade = instruction.as_any().downcast_ref::<Upgrade>()?;
-    let value = json::to_value(upgrade).ok()?;
-    Some(instruction_variant_value("Upgrade", value))
-}
-
-fn log_payload(instruction: &InstructionBox) -> Option<Value> {
-    let log = instruction.as_any().downcast_ref::<Log>()?;
-    let value = json::to_value(log).ok()?;
-    Some(instruction_variant_value("Log", value))
-}
-
-fn issue_offline_note_v2_payload(instruction: &InstructionBox) -> Option<Value> {
-    let isi = instruction.as_any().downcast_ref::<IssueOfflineNoteV2>()?;
-    let issue = &isi.issue;
-    let mut value = Map::new();
-    value.insert(
-        "note_commitment".to_string(),
-        Value::String(issue.note_commitment.to_string()),
-    );
-    value.insert(
-        "account".to_string(),
-        Value::String(issue.key_certificate.account_id.to_string()),
-    );
-    value.insert(
-        "asset".to_string(),
-        json::to_value(&issue.asset).unwrap_or(Value::Null),
-    );
-    value.insert(
-        "amount".to_string(),
-        Value::String(issue.amount.to_string()),
-    );
-    Some(instruction_variant_value(
-        "IssueOfflineNoteV2",
-        Value::Object(value),
-    ))
-}
-
-fn redeem_offline_note_v2_payload(instruction: &InstructionBox) -> Option<Value> {
-    let isi = instruction.as_any().downcast_ref::<RedeemOfflineNoteV2>()?;
-    let redemption = &isi.redemption;
-    let mut value = Map::new();
-    value.insert(
-        "source_note_commitment".to_string(),
-        Value::String(redemption.source_note_commitment.to_string()),
-    );
-    value.insert(
-        "recipient".to_string(),
-        Value::String(redemption.recipient.to_string()),
-    );
-    value.insert(
-        "asset".to_string(),
-        json::to_value(&redemption.asset).unwrap_or(Value::Null),
-    );
-    value.insert(
-        "amount".to_string(),
-        Value::String(redemption.amount.to_string()),
-    );
-    value.insert(
-        "input_nullifier_count".to_string(),
-        Value::Number((redemption.input_nullifiers.len() as u64).into()),
-    );
-    Some(instruction_variant_value(
-        "RedeemOfflineNoteV2",
-        Value::Object(value),
-    ))
-}
-
-fn audit_offline_note_v2_payload(instruction: &InstructionBox) -> Option<Value> {
-    let isi = instruction.as_any().downcast_ref::<AuditOfflineNoteV2>()?;
-    let audit = &isi.audit;
-    let mut value = Map::new();
-    value.insert(
-        "token_id".to_string(),
-        Value::String(audit.token_id.to_string()),
-    );
-    value.insert(
-        "account".to_string(),
-        Value::String(audit.sender_key_certificate.account_id.to_string()),
-    );
-    value.insert(
-        "input_nullifier_count".to_string(),
-        Value::Number((audit.input_nullifiers.len() as u64).into()),
-    );
-    value.insert(
-        "input_claim_count".to_string(),
-        Value::Number((audit.input_claims.len() as u64).into()),
-    );
-    value.insert(
-        "output_commitment_count".to_string(),
-        Value::Number((audit.output_commitments.len() as u64).into()),
-    );
-    Some(instruction_variant_value(
-        "AuditOfflineNoteV2",
-        Value::Object(value),
-    ))
-}
-
-fn custom_payload(instruction: &InstructionBox) -> Option<Value> {
-    let custom = instruction.as_any().downcast_ref::<CustomInstruction>()?;
-    let parsed = json::parse_value(custom.payload.get())
-        .unwrap_or_else(|_| Value::String(custom.payload.get().clone()));
-    Some(instruction_variant_value("Custom", parsed))
-}
-
-fn zk_payload(instruction: &InstructionBox, variant: &'static str) -> Option<Value> {
-    match variant {
-        "Shield" => {
-            let shield = instruction.as_any().downcast_ref::<Shield>()?;
-            Some(instruction_variant_value(
-                "Shield",
-                json::to_value(shield).ok()?,
-            ))
-        }
-        "ZkTransfer" => {
-            let transfer = instruction.as_any().downcast_ref::<ZkTransfer>()?;
-            Some(instruction_variant_value(
-                "ZkTransfer",
-                json::to_value(transfer).ok()?,
-            ))
-        }
-        "Unshield" => {
-            let unshield = instruction.as_any().downcast_ref::<Unshield>()?;
-            Some(instruction_variant_value(
-                "Unshield",
-                json::to_value(unshield).ok()?,
-            ))
-        }
-        _ => None,
-    }
-}
-
-fn instruction_variant_value(variant: &str, value: Value) -> Value {
-    let mut map = Map::new();
-    map.insert("variant".to_string(), Value::String(variant.to_string()));
-    map.insert("value".to_string(), value);
-    Value::Object(map)
-}
-
-fn encode_norito_hex_prefixed<T: Encode>(value: &T) -> String {
-    let bytes = Encode::encode(value);
-    format!("0x{}", hex::encode(bytes))
-}
-
-fn executable_label(executable: &Executable) -> &'static str {
-    match executable {
-        Executable::Instructions(_) => "Instructions",
-        Executable::ContractCall(_) => "ContractCall",
-        Executable::Ivm(_) => "Ivm",
-        Executable::IvmProved(_) => "IvmProved",
-    }
-}
-
-fn usize_to_value(value: usize) -> Value {
-    Value::Number(u64::try_from(value).unwrap_or(u64::MAX).into())
-}
-
-fn executable_payload(executable: &Executable) -> Value {
-    match executable {
-        Executable::Instructions(instructions) => {
-            let mut map = Map::new();
-            map.insert(
-                "instruction_count".to_string(),
-                usize_to_value(instructions.len()),
-            );
-            Value::Object(map)
-        }
-        Executable::ContractCall(invocation) => {
-            norito::json::to_value(invocation).unwrap_or(Value::Null)
-        }
-        Executable::Ivm(bytecode) => {
-            let mut map = Map::new();
-            map.insert(
-                "bytecode_len".to_string(),
-                usize_to_value(bytecode.size_bytes()),
-            );
-            Value::Object(map)
-        }
-        Executable::IvmProved(proved) => {
-            let mut map = Map::new();
-            map.insert(
-                "bytecode_len".to_string(),
-                usize_to_value(proved.bytecode.size_bytes()),
-            );
-            map.insert(
-                "overlay_count".to_string(),
-                usize_to_value(proved.overlay.len()),
-            );
-            map.insert(
-                "events_commitment".to_string(),
-                Value::String(proved.events_commitment.to_string()),
-            );
-            map.insert(
-                "gas_policy_commitment".to_string(),
-                Value::String(proved.gas_policy_commitment.to_string()),
-            );
-            Value::Object(map)
-        }
-    }
-}
-
-fn transaction_status_label(result: &TransactionResult) -> &'static str {
-    if result.as_ref().is_ok() {
-        "Committed"
-    } else {
-        "Rejected"
-    }
-}
-
+#[cfg(test)]
 fn duration_to_rfc3339(duration: Duration) -> String {
     const FALLBACK: &str = "1970-01-01T00:00:00Z";
     let nanos = i128::from(duration.as_secs())
@@ -1335,364 +1031,1767 @@ fn duration_to_rfc3339(duration: Duration) -> String {
         .format(&Rfc3339)
         .unwrap_or_else(|_| FALLBACK.to_string())
 }
-
 pub(crate) fn now_rfc3339() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
-
-fn duration_ms(duration: Duration) -> u64 {
-    duration.as_millis().try_into().unwrap_or(u64::MAX)
+pub(crate) fn explorer_history_key_text<T: json::JsonSerialize + ?Sized>(
+    value: &T,
+) -> Result<String, ExplorerCursorError> {
+    explorer_checked_key_text(value, EXPLORER_CURSOR_MAX_KEY_BYTES)
 }
-
-fn ttl_to_dto(ttl: Option<Duration>) -> Option<ExplorerDurationDto> {
-    ttl.map(|value| ExplorerDurationDto {
-        ms: duration_ms(value),
-    })
+pub(crate) fn explorer_history_scalar_text(value: u64) -> Result<String, ExplorerCursorError> {
+    let encoded = json::to_json_bounded_boxed(&value, 20)
+        .map_err(|_| ExplorerCursorError::ByteLimitExceeded)?;
+    String::from_utf8(encoded.into_vec()).map_err(|_| ExplorerCursorError::InvalidKey)
 }
-
-pub(crate) fn transaction_summary_dto(
-    tx: &SignedTransaction,
-    block_height: u64,
-    result: &TransactionResult,
-) -> ExplorerTransactionDto {
-    ExplorerTransactionDto {
-        authority: account_literal::display_literal(tx.authority()),
-        hash: tx.hash_as_entrypoint().to_string(),
-        block: block_height,
-        created_at: duration_to_rfc3339(tx.creation_time()),
-        executable: executable_label(tx.instructions()).to_string(),
-        status: transaction_status_label(result).to_string(),
-    }
+pub(crate) fn explorer_history_literal_text(value: &str) -> Result<String, ExplorerCursorError> {
+    let mut bytes = explorer_exact_vec(value.len(), EXPLORER_CURSOR_MAX_KEY_BYTES)?;
+    bytes.extend_from_slice(value.as_bytes());
+    String::from_utf8(bytes).map_err(|_| ExplorerCursorError::InvalidKey)
 }
-
-pub(crate) fn transaction_detail_dto(
-    tx: &SignedTransaction,
-    block_height: u64,
-    result: &TransactionResult,
-) -> ExplorerTransactionDetailDto {
-    ExplorerTransactionDetailDto {
-        authority: account_literal::display_literal(tx.authority()),
-        hash: tx.hash_as_entrypoint().to_string(),
-        block: block_height,
-        created_at: duration_to_rfc3339(tx.creation_time()),
-        executable: executable_label(tx.instructions()).to_string(),
-        status: transaction_status_label(result).to_string(),
-        rejection_reason: result
-            .as_ref()
-            .err()
-            .map(|reason| ExplorerTransactionRejectionDto {
-                encoded: encode_norito_hex_prefixed(reason),
-                json: norito::json::to_value(reason).unwrap_or(Value::Null),
-                message: format_rejection_reason_message(reason),
-            }),
-        executable_payload: executable_payload(tx.instructions()),
-        metadata: metadata_to_json(tx.metadata()),
-        nonce: tx.nonce().map(|nonce| nonce.get().into()),
-        signature: hex::encode(tx.signature().payload().payload()),
-        time_to_live: ttl_to_dto(tx.time_to_live()),
-    }
+fn explorer_checked_key_text<T: json::JsonSerialize + ?Sized>(
+    value: &T,
+    max_bytes: usize,
+) -> Result<String, ExplorerCursorError> {
+    let encoded_bound = max_bytes
+        .checked_mul(6)
+        .and_then(|bytes| bytes.checked_add(2))
+        .ok_or(ExplorerCursorError::ByteLimitExceeded)?;
+    let encoded = json::to_json_bounded_boxed(value, encoded_bound)
+        .map_err(|_| ExplorerCursorError::ByteLimitExceeded)?;
+    let text = std::str::from_utf8(&encoded).map_err(|_| ExplorerCursorError::InvalidKey)?;
+    let mut preflight = json::Parser::new(text);
+    preflight
+        .skip_string_bounded(max_bytes)
+        .map_err(|_| ExplorerCursorError::InvalidKey)?;
+    json::from_slice::<String>(&encoded).map_err(|_| ExplorerCursorError::ByteLimitExceeded)
 }
-
-fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut message = error.to_string();
-    let mut source = error.source();
-
-    while let Some(next) = source {
-        let piece = next.to_string();
-        if !piece.is_empty() {
-            if !message.is_empty() {
-                message.push_str(": ");
+/// Borrow one optional selector as the checked JSON serializer hashed by
+/// [`explorer_filter_digest`]: an unsizing coercion, never an owned copy.
+fn explorer_filter<T: json::JsonSerialize>(value: Option<&T>) -> Option<&dyn json::JsonSerialize> {
+    let value: &dyn json::JsonSerialize = value?;
+    Some(value)
+}
+fn explorer_filter_digest(
+    collection: ExplorerCursorCollection,
+    filters: &[Option<&dyn json::JsonSerialize>],
+    visibility_digest: [u8; 32],
+    byte_budget: usize,
+) -> Result<[u8; 32], ExplorerCursorError> {
+    let mut hasher = Sha256::new();
+    hasher.update(EXPLORER_CURSOR_FILTER_DOMAIN);
+    hasher.update([collection.tag()]);
+    hasher.update(
+        u32::try_from(filters.len())
+            .expect("fixed Explorer filter list fits u32")
+            .to_be_bytes(),
+    );
+    for filter in filters {
+        match filter {
+            Some(value) => {
+                // Native checked ID serializers own their formatter scratch. Preserve the
+                // original digest's decoded text bytes, without Display-owned ID copies.
+                let text = explorer_checked_key_text(*value, byte_budget)?;
+                hasher.update([1]);
+                hasher.update(
+                    u32::try_from(text.len())
+                        .map_err(|_| ExplorerCursorError::ByteLimitExceeded)?
+                        .to_be_bytes(),
+                );
+                hasher.update(text.as_bytes());
             }
-            message.push_str(&piece);
+            None => hasher.update([0]),
         }
-        source = next.source();
+    }
+    hasher.update(visibility_digest);
+    Ok(hasher.finalize().into())
+}
+fn explorer_exact_vec<T>(count: usize, byte_budget: usize) -> Result<Vec<T>, ExplorerCursorError> {
+    let bytes = std::alloc::Layout::array::<T>(count)
+        .map_err(|_| ExplorerCursorError::ByteLimitExceeded)?
+        .size();
+    if bytes > byte_budget {
+        return Err(ExplorerCursorError::ByteLimitExceeded);
+    }
+    norito::core::reserve_decode_allocation(bytes)
+        .map_err(|_| ExplorerCursorError::ByteLimitExceeded)?;
+    crate::torii_routed_read_exact_vec(count, "Explorer selected records", bytes)
+        .map_err(|_| ExplorerCursorError::ByteLimitExceeded)
+}
+fn explorer_iterator<'world, T, I: Iterator<Item = T> + 'world>(
+    iterator: I,
+) -> Result<Box<dyn Iterator<Item = T> + 'world>, ExplorerCursorError> {
+    norito::core::reserve_decode_allocation(std::mem::size_of::<I>())
+        .map_err(|_| ExplorerCursorError::ByteLimitExceeded)?;
+    Ok(Box::new(iterator))
+}
+fn explorer_base64_frame(frame: &[u8]) -> Result<String, ExplorerCursorError> {
+    let length = frame
+        .len()
+        .checked_mul(4)
+        .and_then(|bytes| bytes.checked_add(2))
+        .ok_or(ExplorerCursorError::ByteLimitExceeded)?
+        / 3;
+    let mut encoded = explorer_exact_vec::<u8>(length, EXPLORER_CURSOR_MAX_ENCODED_BYTES)?;
+    encoded.resize(length, 0);
+    let written = URL_SAFE_NO_PAD
+        .encode_slice(frame, &mut encoded)
+        .map_err(|_| ExplorerCursorError::InvalidEncoding)?;
+    if written != length {
+        return Err(ExplorerCursorError::InvalidEncoding);
+    }
+    String::from_utf8(encoded).map_err(|_| ExplorerCursorError::InvalidEncoding)
+}
+fn encode_explorer_cursor(
+    collection: ExplorerCursorCollection,
+    filter_digest: [u8; 32],
+    key: &str,
+) -> Result<String, ExplorerCursorError> {
+    if key.is_empty() || key.len() > EXPLORER_CURSOR_MAX_KEY_BYTES {
+        return Err(ExplorerCursorError::InvalidKey);
+    }
+    let key_len = u16::try_from(key.len()).map_err(|_| ExplorerCursorError::InvalidKey)?;
+    let mut frame = explorer_exact_vec::<u8>(
+        4 + 1 + 32 + 2 + key.len(),
+        EXPLORER_CURSOR_MAX_ENCODED_BYTES,
+    )?;
+    frame.extend_from_slice(&EXPLORER_CURSOR_MAGIC);
+    frame.push(collection.tag());
+    frame.extend_from_slice(&filter_digest);
+    frame.extend_from_slice(&key_len.to_be_bytes());
+    frame.extend_from_slice(key.as_bytes());
+    explorer_base64_frame(&frame)
+}
+fn decode_explorer_cursor_key(
+    cursor: &str,
+    collection: ExplorerCursorCollection,
+    filter_digest: [u8; 32],
+) -> Result<String, ExplorerCursorError> {
+    const HEADER_LEN: usize = 4 + 1 + 32 + 2;
+
+    if cursor.is_empty() || cursor.len() > EXPLORER_CURSOR_MAX_ENCODED_BYTES {
+        return Err(ExplorerCursorError::InvalidFrame);
+    }
+    let decoded_bound = cursor.len().div_ceil(4) * 3;
+    let mut frame = explorer_exact_vec::<u8>(decoded_bound, EXPLORER_CURSOR_MAX_ENCODED_BYTES)?;
+    frame.resize(decoded_bound, 0);
+    let written = URL_SAFE_NO_PAD
+        .decode_slice(cursor.as_bytes(), &mut frame)
+        .map_err(|_| ExplorerCursorError::InvalidEncoding)?;
+    frame.truncate(written);
+    if explorer_base64_frame(&frame)? != cursor {
+        return Err(ExplorerCursorError::InvalidEncoding);
     }
 
-    message
+    if frame.len() < HEADER_LEN || frame[..4] != EXPLORER_CURSOR_MAGIC {
+        return Err(ExplorerCursorError::InvalidFrame);
+    }
+    if frame[4] != collection.tag() || frame[5..37] != filter_digest {
+        return Err(ExplorerCursorError::ScopeMismatch);
+    }
+    let key_len = usize::from(u16::from_be_bytes([frame[37], frame[38]]));
+    if key_len == 0
+        || key_len > EXPLORER_CURSOR_MAX_KEY_BYTES
+        || frame.len() != HEADER_LEN + key_len
+    {
+        return Err(ExplorerCursorError::InvalidFrame);
+    }
+    let mut key = explorer_exact_vec::<u8>(key_len, EXPLORER_CURSOR_MAX_KEY_BYTES)?;
+    key.extend_from_slice(&frame[HEADER_LEN..]);
+    String::from_utf8(key).map_err(|_| ExplorerCursorError::InvalidKey)
 }
-
-fn format_validation_fail_message(fail: &ValidationFail) -> String {
-    match fail {
-        ValidationFail::InstructionFailed(error) => {
-            format!(
-                "Instruction execution failed: {}",
-                format_instruction_execution_error_message(error)
+trait ExplorerCursorKeyText {
+    fn checked_cursor_text(&self) -> Result<String, ExplorerCursorError>;
+}
+impl<K: ExplorerCursorKeyText + ?Sized> ExplorerCursorKeyText for &K {
+    fn checked_cursor_text(&self) -> Result<String, ExplorerCursorError> {
+        (*self).checked_cursor_text()
+    }
+}
+macro_rules! impl_explorer_native_cursor_text {
+    ($($key:ty),+ $(,)?) => { $(
+        impl ExplorerCursorKeyText for $key {
+            fn checked_cursor_text(&self) -> Result<String, ExplorerCursorError> {
+                explorer_checked_key_text(self, EXPLORER_CURSOR_MAX_KEY_BYTES)
+            }
+        }
+    )+ };
+}
+impl_explorer_native_cursor_text!(AccountId, DomainId, AssetDefinitionId, AssetId, NftId);
+macro_rules! impl_explorer_display_cursor_text {
+    ($($key:ty),+ $(,)?) => { $(
+        impl ExplorerCursorKeyText for $key {
+            fn checked_cursor_text(&self) -> Result<String, ExplorerCursorError> {
+                explorer_checked_key_text(&ExplorerText(self), EXPLORER_CURSOR_MAX_KEY_BYTES)
+            }
+        }
+    )+ };
+}
+impl_explorer_display_cursor_text!(RwaId);
+#[cfg(test)]
+impl ExplorerCursorKeyText for u32 {
+    fn checked_cursor_text(&self) -> Result<String, ExplorerCursorError> {
+        explorer_checked_key_text(&ExplorerText(self), EXPLORER_CURSOR_MAX_KEY_BYTES)
+    }
+}
+trait CanonicalExplorerCursorKey: ExplorerCursorKeyText + Sized {
+    fn parse_canonical_cursor_key(key: &str) -> Result<Self, ExplorerCursorError>;
+}
+fn require_canonical_cursor_text<K: ExplorerCursorKeyText>(
+    key: &str,
+    parsed: K,
+) -> Result<K, ExplorerCursorError> {
+    if parsed.checked_cursor_text()? != key {
+        return Err(ExplorerCursorError::InvalidKey);
+    }
+    Ok(parsed)
+}
+impl CanonicalExplorerCursorKey for AccountId {
+    fn parse_canonical_cursor_key(key: &str) -> Result<Self, ExplorerCursorError> {
+        let parsed = json::JsonObjectKeyOwned::from_json_key_text(key).map_err(|error| {
+            if matches!(
+                error,
+                json::Error::DecodeResourceLimit
+                    | json::Error::DecodeResource(
+                        norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
+                            | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
+                            | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
+                            | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
+                            | norito::core::DecodeResourceError::TotalAllocationExceeded { .. }
+                    )
+            ) {
+                ExplorerCursorError::ByteLimitExceeded
+            } else {
+                ExplorerCursorError::InvalidKey
+            }
+        })?;
+        require_canonical_cursor_text(key, parsed)
+    }
+}
+impl CanonicalExplorerCursorKey for DomainId {
+    fn parse_canonical_cursor_key(key: &str) -> Result<Self, ExplorerCursorError> {
+        let parsed = json::JsonObjectKeyOwned::from_json_key_text(key).map_err(|error| {
+            if matches!(
+                error,
+                json::Error::DecodeResourceLimit
+                    | json::Error::DecodeResource(
+                        norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
+                            | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
+                            | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
+                            | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
+                            | norito::core::DecodeResourceError::TotalAllocationExceeded { .. }
+                    )
+            ) {
+                ExplorerCursorError::ByteLimitExceeded
+            } else {
+                ExplorerCursorError::InvalidKey
+            }
+        })?;
+        require_canonical_cursor_text(key, parsed)
+    }
+}
+impl CanonicalExplorerCursorKey for AssetId {
+    fn parse_canonical_cursor_key(key: &str) -> Result<Self, ExplorerCursorError> {
+        let encoded = json::to_json_bounded_boxed(key, EXPLORER_CURSOR_MAX_KEY_BYTES * 6 + 2)
+            .map_err(|_| ExplorerCursorError::ByteLimitExceeded)?;
+        let parsed = json::from_slice::<Self>(&encoded).map_err(|error| {
+            if matches!(
+                error,
+                json::Error::DecodeResourceLimit
+                    | json::Error::DecodeResource(
+                        norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
+                            | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
+                            | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
+                            | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
+                            | norito::core::DecodeResourceError::TotalAllocationExceeded { .. }
+                    )
+            ) {
+                ExplorerCursorError::ByteLimitExceeded
+            } else {
+                ExplorerCursorError::InvalidKey
+            }
+        })?;
+        require_canonical_cursor_text(key, parsed)
+    }
+}
+macro_rules! impl_canonical_explorer_cursor_key_from_str {
+    ($($key:ty),+ $(,)?) => { $(
+        impl CanonicalExplorerCursorKey for $key {
+            fn parse_canonical_cursor_key(key: &str) -> Result<Self, ExplorerCursorError> {
+                let parsed = key.parse::<Self>().map_err(|_| ExplorerCursorError::InvalidKey)?;
+                require_canonical_cursor_text(key, parsed)
+            }
+        }
+    )+ };
+}
+impl_canonical_explorer_cursor_key_from_str!(AssetDefinitionId);
+impl CanonicalExplorerCursorKey for NftId {
+    fn parse_canonical_cursor_key(key: &str) -> Result<Self, ExplorerCursorError> {
+        let (name, domain) = key.split_once('$').ok_or(ExplorerCursorError::InvalidKey)?;
+        let name = json::JsonObjectKeyOwned::from_json_key_text(name)
+            .map_err(|value| explorer_identifier_decode_error(&value))?;
+        let domain = json::JsonObjectKeyOwned::from_json_key_text(domain)
+            .map_err(|value| explorer_identifier_decode_error(&value))?;
+        require_canonical_cursor_text(key, NftId::new(domain, name))
+    }
+}
+impl CanonicalExplorerCursorKey for RwaId {
+    fn parse_canonical_cursor_key(key: &str) -> Result<Self, ExplorerCursorError> {
+        let (hash, domain) = key.split_once('$').ok_or(ExplorerCursorError::InvalidKey)?;
+        if hash.len() != iroha_crypto::Hash::LENGTH * 2 {
+            return Err(ExplorerCursorError::InvalidKey);
+        }
+        norito::core::reserve_decode_allocation(iroha_crypto::Hash::LENGTH)
+            .map_err(|_| ExplorerCursorError::ByteLimitExceeded)?;
+        let hash = hash.parse().map_err(|_| ExplorerCursorError::InvalidKey)?;
+        let domain = json::JsonObjectKeyOwned::from_json_key_text(domain)
+            .map_err(|value| explorer_identifier_decode_error(&value))?;
+        require_canonical_cursor_text(key, RwaId::new(domain, hash))
+    }
+}
+fn explorer_identifier_decode_error(error: &json::Error) -> ExplorerCursorError {
+    if matches!(
+        error,
+        json::Error::DecodeResourceLimit
+            | json::Error::DecodeResource(
+                norito::core::DecodeResourceError::ArchiveLengthExceeded { .. }
+                    | norito::core::DecodeResourceError::SequenceLengthExceeded { .. }
+                    | norito::core::DecodeResourceError::FieldLengthExceeded { .. }
+                    | norito::core::DecodeResourceError::TotalElementsExceeded { .. }
+                    | norito::core::DecodeResourceError::TotalAllocationExceeded { .. }
             )
-        }
-        _ => fail.to_string(),
+    ) {
+        ExplorerCursorError::ByteLimitExceeded
+    } else {
+        ExplorerCursorError::InvalidKey
     }
 }
-
-fn format_instruction_execution_error_message(
-    error: &isi::error::InstructionExecutionError,
-) -> String {
-    match error {
-        isi::error::InstructionExecutionError::Find(find_error) => find_error.to_string(),
-        isi::error::InstructionExecutionError::Repetition(repetition_error) => {
-            repetition_error.to_string()
-        }
-        _ => error.to_string(),
-    }
-}
-
-fn format_rejection_reason_message(reason: &TransactionRejectionReason) -> String {
-    match reason {
-        TransactionRejectionReason::Validation(fail) => {
-            format!(
-                "Validation failed: {}",
-                format_validation_fail_message(fail)
-            )
-        }
-        _ => format_error_chain(reason),
-    }
-}
-
-pub(crate) fn accounts_page<'world, I>(
-    accounts: I,
-    aggregates: &ExplorerAggregates,
-    domain_filter: Option<&DomainId>,
-    definition_filter: Option<&AssetDefinitionId>,
-    page: u64,
-    per_page: u64,
-) -> ExplorerAccountsPage
+fn canonical_cursor_key<K>(
+    cursor: Option<&str>,
+    collection: ExplorerCursorCollection,
+    filter_digest: [u8; 32],
+) -> Result<Option<K>, ExplorerCursorError>
 where
-    I: IntoIterator<Item = AccountEntry<'world>>,
+    K: CanonicalExplorerCursorKey,
 {
-    let mut items = Vec::new();
-    for entry in accounts {
-        if let Some(domain) = domain_filter {
-            if !aggregates.account_linked_to_domain(entry.id(), domain) {
-                continue;
-            }
-        }
-        if let Some(definition) = definition_filter {
-            if !aggregates.account_holds_definition(definition, entry.id()) {
-                continue;
-            }
-        }
-        let counts = aggregates.account_counters(entry.id());
-        items.push(ExplorerAccountDto::from_entry(entry, counts));
-    }
-    items.sort_by(|lhs, rhs| lhs.id.cmp(&rhs.id));
-    let (items, pagination) = paginate(items, page, per_page);
-    ExplorerAccountsPage { pagination, items }
+    let Some(cursor) = cursor else {
+        return Ok(None);
+    };
+    let key = decode_explorer_cursor_key(cursor, collection, filter_digest)?;
+    let parsed = K::parse_canonical_cursor_key(&key)?;
+    Ok(Some(parsed))
 }
-
-pub(crate) fn domains_page<'world, I>(
-    domains: I,
-    aggregates: &ExplorerAggregates,
-    owned_by: Option<&AccountId>,
-    page: u64,
-    per_page: u64,
-) -> ExplorerDomainsPage
-where
-    I: IntoIterator<Item = &'world Domain>,
-{
-    let mut items = Vec::new();
-    for domain in domains {
-        if let Some(owner) = owned_by {
-            if domain.owned_by() != owner {
-                continue;
-            }
-        }
-        let counts = aggregates.domain_counters(domain.id());
-        items.push(ExplorerDomainDto::from_domain(domain, counts));
-    }
-    items.sort_by(|lhs, rhs| lhs.id.cmp(&rhs.id));
-    let (items, pagination) = paginate(items, page, per_page);
-    ExplorerDomainsPage { pagination, items }
+#[derive(Debug)]
+struct ExplorerScanPage<K, T> {
+    items: Vec<T>,
+    last_scanned: Option<K>,
+    #[cfg(test)]
+    scanned: usize,
+    has_more: bool,
 }
-
-pub(crate) fn asset_definitions_page<'world, I>(
-    definitions: I,
-    aggregates: &ExplorerAggregates,
-    domain_filter: Option<&DomainId>,
-    owner_filter: Option<&AccountId>,
-    page: u64,
-    per_page: u64,
-) -> ExplorerAssetDefinitionsPage
+fn collect_explorer_cursor_page<I, Candidate, K, T>(
+    candidates: I,
+    limit: usize,
+    byte_budget: usize,
+    key_of: impl Fn(&Candidate) -> K,
+    visible: impl Fn(&Candidate) -> bool,
+    include: impl Fn(&Candidate) -> bool,
+    project: impl Fn(Candidate) -> Result<T, ExplorerCursorError>,
+) -> Result<ExplorerScanPage<K, T>, ExplorerCursorError>
 where
-    I: IntoIterator<Item = &'world AssetDefinition>,
+    I: IntoIterator<Item = Candidate>,
 {
-    let mut items = Vec::new();
-    for definition in definitions {
-        if let Some(domain) = domain_filter
-            && definition.id().try_domain() != Some(domain)
-        {
+    let scan_budget = limit
+        .saturating_mul(8)
+        .max(limit)
+        .min(EXPLORER_CURSOR_MAX_SCAN);
+    // Keep authorization outside the bounded secondary-filter scan. Besides making `has_more`
+    // describe only the caller-visible range, this ensures `last_scanned` can be serialized into a
+    // reversible cursor without disclosing a hidden entity key. Raw authorization work retains an
+    // independent hard cap; a page fails closed when that cap cannot prove a safe continuation.
+    let mut candidates = candidates.into_iter();
+    let mut items = explorer_exact_vec::<T>(limit, byte_budget)?;
+    let mut last_scanned = None;
+    let mut scanned = 0_usize;
+    let mut raw_scanned = 0_usize;
+    let mut exhausted = false;
+    while items.len() < limit && scanned < scan_budget {
+        if raw_scanned == EXPLORER_CURSOR_MAX_SCAN {
+            if candidates.size_hint().1 == Some(0) {
+                exhausted = true;
+                break;
+            }
+            return Err(ExplorerCursorError::ScanLimitExceeded);
+        }
+        let Some(candidate) = candidates.next() else {
+            exhausted = true;
+            break;
+        };
+        raw_scanned = raw_scanned.saturating_add(1);
+        if !visible(&candidate) {
             continue;
         }
-        if let Some(owner) = owner_filter {
-            if definition.owned_by() != owner {
-                continue;
-            }
+        last_scanned = Some(key_of(&candidate));
+        scanned = scanned.saturating_add(1);
+        if include(&candidate) {
+            items.push(project(candidate)?);
         }
-        items.push(ExplorerAssetDefinitionDto::from_definition(
-            definition, aggregates,
-        ));
     }
-    items.sort_by(|lhs, rhs| lhs.id.cmp(&rhs.id));
-    let (items, pagination) = paginate(items, page, per_page);
-    ExplorerAssetDefinitionsPage { pagination, items }
+    let has_more = if exhausted {
+        false
+    } else {
+        loop {
+            if raw_scanned == EXPLORER_CURSOR_MAX_SCAN {
+                if candidates.size_hint().1 == Some(0) {
+                    break false;
+                }
+                return Err(ExplorerCursorError::ScanLimitExceeded);
+            }
+            let Some(candidate) = candidates.next() else {
+                break false;
+            };
+            raw_scanned = raw_scanned.saturating_add(1);
+            if visible(&candidate) {
+                break true;
+            }
+        }
+    };
+    Ok(ExplorerScanPage {
+        items,
+        last_scanned,
+        #[cfg(test)]
+        scanned,
+        has_more,
+    })
 }
-
-pub(crate) fn assets_page<'world, I>(
-    assets: I,
-    owned_by: Option<&AccountId>,
-    definition_filter: Option<&AssetDefinitionId>,
-    asset_filter: Option<&AssetId>,
-    page: u64,
-    per_page: u64,
-) -> ExplorerAssetsPage
-where
-    I: IntoIterator<Item = AssetEntry<'world>>,
-{
-    let mut items = Vec::new();
-    for asset in assets {
-        if let Some(expected) = asset_filter {
-            if asset.id() != expected {
-                continue;
-            }
-        }
-        if let Some(account_id) = owned_by {
-            if asset.id().account() != account_id {
-                continue;
-            }
-        }
-        if let Some(definition_id) = definition_filter {
-            if asset.id().definition() != definition_id {
-                continue;
-            }
-        }
-        items.push(ExplorerAssetDto::from_entry(asset));
+fn explorer_cursor_meta<K: ExplorerCursorKeyText>(
+    collection: ExplorerCursorCollection,
+    filter_digest: [u8; 32],
+    limit: u32,
+    last_scanned: Option<&K>,
+    has_more: bool,
+) -> Result<ExplorerCursorMeta, ExplorerCursorError> {
+    let next_cursor = if has_more {
+        let last_scanned = last_scanned.ok_or(ExplorerCursorError::InvalidFrame)?;
+        Some(encode_explorer_cursor(
+            collection,
+            filter_digest,
+            &last_scanned.checked_cursor_text()?,
+        )?)
+    } else {
+        None
+    };
+    Ok(ExplorerCursorMeta {
+        limit,
+        next_cursor,
+        has_more,
+    })
+}
+/// Count one account's visible holdings. Every member check shares `visible`'s single
+/// committed-root decode, so the charge does not grow with the account's holdings.
+pub(crate) fn account_counters_from_world<W: WorldReadOnly>(
+    visible: &WorldReadVisibility<'_, W>,
+    id: &AccountId,
+) -> AccountCounters {
+    let (world, visibility) = (visible.world(), visible.visibility());
+    AccountCounters {
+        domains: saturating_usize_to_u32(
+            index_members(world.domains_by_owner(), id)
+                .filter(|domain| visibility.allows_domain(world, domain))
+                .count(),
+        ),
+        assets: saturating_usize_to_u32(
+            world
+                .assets_in_account_iter(id)
+                .filter(|asset| visible.allows_asset(asset.id()))
+                .count(),
+        ),
+        nfts: saturating_usize_to_u32(
+            index_members(world.nfts_by_owner(), id)
+                .filter(|nft| visibility.allows_nft(world, nft))
+                .count(),
+        ),
     }
-    items.sort_by(|lhs, rhs| lhs.id.cmp(&rhs.id));
-    let (items, pagination) = paginate(items, page, per_page);
-    ExplorerAssetsPage { pagination, items }
 }
-
-pub(crate) fn nfts_page<'world, I>(
-    nfts: I,
-    owned_by: Option<&AccountId>,
-    domain_filter: Option<&DomainId>,
-    page: u64,
-    per_page: u64,
-) -> ExplorerNftsPage
-where
-    I: IntoIterator<Item = NftEntry<'world>>,
-{
-    let mut items = Vec::new();
-    for nft in nfts {
-        if let Some(owner) = owned_by {
-            if nft.value().owned_by != *owner {
-                continue;
-            }
+/// Count one domain's visible members under `visible`'s single committed-root decode.
+pub(crate) fn domain_counters_from_world<W: WorldReadOnly>(
+    visible: &WorldReadVisibility<'_, W>,
+    id: &DomainId,
+) -> DomainCounters {
+    let (world, visibility) = (visible.world(), visible.visibility());
+    let accounts = world.account_scope_domain_key(id).map_or(0, |key| {
+        if visibility.can_read_all() {
+            return u32::try_from(
+                world
+                    .account_scope_account_counts()
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(0),
+            )
+            .unwrap_or(u32::MAX);
         }
-        if let Some(domain) = domain_filter {
-            if nft.id().domain() != domain {
-                continue;
-            }
-        }
-        items.push(ExplorerNftDto::from_entry(nft));
+        saturating_usize_to_u32(
+            index_members(world.account_scope_accounts(), &key)
+                .filter(|account| visible.allows_account(account))
+                .count(),
+        )
+    });
+    DomainCounters {
+        accounts,
+        assets: saturating_usize_to_u32(
+            index_members(world.assets_by_domain(), id)
+                .filter(|asset| visible.allows_asset(asset))
+                .count(),
+        ),
+        nfts: saturating_usize_to_u32(
+            index_members(world.nfts_by_domain(), id)
+                .filter(|nft| visibility.allows_nft(world, nft))
+                .count(),
+        ),
     }
-    items.sort_by(|lhs, rhs| lhs.id.cmp(&rhs.id));
-    let (items, pagination) = paginate(items, page, per_page);
-    ExplorerNftsPage { pagination, items }
 }
-
-pub(crate) fn rwas_page<'world, I>(
-    rwas: I,
-    owned_by: Option<&AccountId>,
-    domain_filter: Option<&DomainId>,
-    page: u64,
-    per_page: u64,
-) -> ExplorerRwasPage
-where
-    I: IntoIterator<Item = RwaEntry<'world>>,
-{
-    let mut items = Vec::new();
-    for rwa in rwas {
-        if let Some(owner) = owned_by {
-            if rwa.value().owned_by != *owner {
-                continue;
-            }
-        }
-        if let Some(domain) = domain_filter {
-            if rwa.id().domain() != domain {
-                continue;
-            }
-        }
-        items.push(ExplorerRwaDto::from_entry(rwa));
+pub(crate) fn definition_instance_count_from_world<W: WorldReadOnly>(
+    visible: &WorldReadVisibility<'_, W>,
+    id: &AssetDefinitionId,
+) -> u32 {
+    let world = visible.world();
+    if visible.visibility().can_read_all() {
+        return u32::try_from(
+            world
+                .asset_definition_asset_counts()
+                .get(id)
+                .copied()
+                .unwrap_or(0),
+        )
+        .unwrap_or(u32::MAX);
     }
-    items.sort_by(|lhs, rhs| lhs.id.cmp(&rhs.id));
-    let (items, pagination) = paginate(items, page, per_page);
-    ExplorerRwasPage { pagination, items }
+    saturating_usize_to_u32(
+        index_members(world.asset_definition_assets(), id)
+            .filter(|asset| visible.allows_asset(asset))
+            .count(),
+    )
 }
-
+fn account_holds_definition_from_world(
+    world: &impl WorldReadOnly,
+    definition: &AssetDefinitionId,
+    account: &AccountId,
+) -> bool {
+    index_contains(world.asset_definition_holders(), definition, account)
+}
+pub(crate) fn accounts_page_for_filters<'world>(
+    world: &'world impl WorldReadOnly,
+    domain_filter: Option<&'world DomainId>,
+    definition_filter: Option<&'world AssetDefinitionId>,
+    visibility: &'world DataspaceReadVisibility,
+    query: &ExplorerCursorQuery,
+    byte_budget: usize,
+) -> Result<ExplorerAccountsPage<'world>, ExplorerCursorError> {
+    let limit = query.validated_limit()?;
+    let filter_digest = explorer_filter_digest(
+        ExplorerCursorCollection::Accounts,
+        &[
+            explorer_filter(domain_filter),
+            explorer_filter(definition_filter),
+        ],
+        visibility.visible_route_set_digest(),
+        byte_budget,
+    )?;
+    let after = canonical_cursor_key::<AccountId>(
+        query.cursor.as_deref(),
+        ExplorerCursorCollection::Accounts,
+        filter_digest,
+    )?;
+    let selectors_visible = domain_filter
+        .is_none_or(|domain| visibility.allows_domain(world, domain))
+        && definition_filter
+            .is_none_or(|definition| visibility.allows_asset_definition(world, definition));
+    let domain_accounts = if let Some(domain) = domain_filter {
+        // The reverse index is the committed domain authority. Charge the one
+        // bounded lookup-name copy; do not clone account alias/domain graphs.
+        norito::core::reserve_decode_allocation(domain.name().as_ref().len())
+            .map_err(|_| ExplorerCursorError::ByteLimitExceeded)?;
+        world.account_scope_domain_key(domain)
+    } else {
+        None
+    };
+    let accounts: Box<dyn Iterator<Item = AccountEntry<'world>> + 'world> = if !selectors_visible {
+        explorer_iterator(std::iter::empty())?
+    } else if let Some(definition) = definition_filter {
+        let account_ids =
+            index_members_after(world.asset_definition_holders(), definition, after.as_ref());
+        explorer_iterator(account_ids.filter_map(move |account_id| {
+            world
+                .accounts()
+                .get_key_value(account_id)
+                .map(|(id, value)| AccountEntry::new(id, value))
+        }))?
+    } else if domain_filter.is_some() {
+        let account_ids: Box<dyn Iterator<Item = &'world AccountId> + 'world> =
+            match &domain_accounts {
+                Some(key) => explorer_iterator(index_members_after(
+                    world.account_scope_accounts(),
+                    key,
+                    after.as_ref(),
+                ))?,
+                None => explorer_iterator(std::iter::empty())?,
+            };
+        explorer_iterator(account_ids.filter_map(move |account_id| {
+            world
+                .accounts()
+                .get_key_value(account_id)
+                .map(|(id, value)| AccountEntry::new(id, value))
+        }))?
+    } else {
+        match after {
+            Some(after) => explorer_iterator(
+                world
+                    .accounts()
+                    .range((Excluded(after), Unbounded))
+                    .map(|(id, value)| AccountEntry::new(id, value)),
+            )?,
+            None => explorer_iterator(world.accounts_iter())?,
+        }
+    };
+    let visible = visibility.in_world(world);
+    let scanned = collect_explorer_cursor_page(
+        accounts,
+        limit,
+        byte_budget,
+        |entry| entry.id,
+        |entry| visible.allows_account(entry.id()),
+        |entry| {
+            (domain_filter.is_none()
+                || domain_accounts.as_ref().is_some_and(|key| {
+                    index_contains(world.account_scope_accounts(), key, entry.id())
+                }))
+                && definition_filter.is_none_or(|definition| {
+                    account_holds_definition_from_world(world, definition, entry.id())
+                })
+        },
+        |entry| {
+            let counts = account_counters_from_world(&visible, entry.id());
+            Ok(ExplorerAccountDto::from_entry(&entry, counts))
+        },
+    )?;
+    let pagination = explorer_cursor_meta(
+        ExplorerCursorCollection::Accounts,
+        filter_digest,
+        query.limit,
+        scanned.last_scanned.as_ref(),
+        scanned.has_more,
+    )?;
+    Ok(ExplorerAccountsPage {
+        pagination,
+        items: scanned.items,
+    })
+}
+pub(crate) fn domains_page_for_filters<'world>(
+    world: &'world impl WorldReadOnly,
+    owned_by: Option<&'world AccountId>,
+    visibility: &'world DataspaceReadVisibility,
+    query: &ExplorerCursorQuery,
+    byte_budget: usize,
+) -> Result<ExplorerDomainsPage<'world>, ExplorerCursorError> {
+    let limit = query.validated_limit()?;
+    let filter_digest = explorer_filter_digest(
+        ExplorerCursorCollection::Domains,
+        &[explorer_filter(owned_by)],
+        visibility.visible_route_set_digest(),
+        byte_budget,
+    )?;
+    let after = canonical_cursor_key::<DomainId>(
+        query.cursor.as_deref(),
+        ExplorerCursorCollection::Domains,
+        filter_digest,
+    )?;
+    let visible = visibility.in_world(world);
+    let domains: Box<dyn Iterator<Item = &'world Domain> + 'world> =
+        if owned_by.is_some_and(|owner| !visible.allows_account(owner)) {
+            explorer_iterator(std::iter::empty())?
+        } else if let Some(owner) = owned_by {
+            let domain_ids = index_members_after(world.domains_by_owner(), owner, after.as_ref());
+            explorer_iterator(domain_ids.filter_map(|domain_id| world.domains().get(domain_id)))?
+        } else {
+            match after {
+                Some(after) => explorer_iterator(
+                    world
+                        .domains()
+                        .range((Excluded(after), Unbounded))
+                        .map(|(_, domain)| domain),
+                )?,
+                None => explorer_iterator(world.domains_iter())?,
+            }
+        };
+    let scanned = collect_explorer_cursor_page(
+        domains,
+        limit,
+        byte_budget,
+        |domain| (*domain).id(),
+        |domain| visibility.allows_domain(world, domain.id()),
+        |domain| owned_by.is_none_or(|owner| domain.owned_by() == owner),
+        |domain| {
+            norito::core::reserve_decode_allocation(domain.id().name().as_ref().len())
+                .map_err(|_| ExplorerCursorError::ByteLimitExceeded)?;
+            let counts = domain_counters_from_world(&visible, domain.id());
+            Ok(ExplorerDomainDto::from_domain(domain, counts))
+        },
+    )?;
+    let pagination = explorer_cursor_meta(
+        ExplorerCursorCollection::Domains,
+        filter_digest,
+        query.limit,
+        scanned.last_scanned.as_ref(),
+        scanned.has_more,
+    )?;
+    Ok(ExplorerDomainsPage {
+        pagination,
+        items: scanned.items,
+    })
+}
+pub(crate) fn asset_definitions_page_for_filters<'world>(
+    world: &'world impl WorldReadOnly,
+    owning_domain_filter: Option<&'world DomainId>,
+    owner_filter: Option<&'world AccountId>,
+    visibility: &'world DataspaceReadVisibility,
+    query: &ExplorerCursorQuery,
+    byte_budget: usize,
+) -> Result<ExplorerAssetDefinitionsPage<'world>, ExplorerCursorError> {
+    let limit = query.validated_limit()?;
+    let filter_digest = explorer_filter_digest(
+        ExplorerCursorCollection::AssetDefinitions,
+        &[
+            explorer_filter(owning_domain_filter),
+            explorer_filter(owner_filter),
+        ],
+        visibility.visible_route_set_digest(),
+        byte_budget,
+    )?;
+    let after = canonical_cursor_key::<AssetDefinitionId>(
+        query.cursor.as_deref(),
+        ExplorerCursorCollection::AssetDefinitions,
+        filter_digest,
+    )?;
+    let visible = visibility.in_world(world);
+    let selectors_visible = owning_domain_filter
+        .is_none_or(|domain| visibility.allows_domain(world, domain))
+        && owner_filter.is_none_or(|owner| visible.allows_account(owner));
+    let definitions: Box<dyn Iterator<Item = &'world AssetDefinition> + 'world> =
+        if !selectors_visible {
+            explorer_iterator(std::iter::empty())?
+        } else if let Some(owner) = owner_filter {
+            let definition_ids =
+                index_members_after(world.asset_definitions_by_owner(), owner, after.as_ref());
+            explorer_iterator(definition_ids.filter_map(|id| world.asset_definitions().get(id)))?
+        } else if let Some(domain) = owning_domain_filter {
+            let definition_ids =
+                index_members_after(world.domain_asset_definitions(), domain, after.as_ref());
+            explorer_iterator(definition_ids.filter_map(|id| world.asset_definitions().get(id)))?
+        } else {
+            match after {
+                Some(after) => explorer_iterator(
+                    world
+                        .asset_definitions()
+                        .range((Excluded(after), Unbounded))
+                        .map(|(_, definition)| definition),
+                )?,
+                None => explorer_iterator(world.asset_definitions_iter())?,
+            }
+        };
+    let scanned = collect_explorer_cursor_page(
+        definitions,
+        limit,
+        byte_budget,
+        |definition| (*definition).id(),
+        |definition| visibility.allows_asset_definition(world, definition.id()),
+        |definition| {
+            owning_domain_filter.is_none_or(|domain| {
+                world.asset_definition_domains().get(definition.id()) == Some(domain)
+            }) && owner_filter.is_none_or(|owner| definition.owned_by() == owner)
+        },
+        |definition| {
+            Ok(
+                ExplorerAssetDefinitionDto::from_definition_with_asset_count(
+                    definition,
+                    definition_instance_count_from_world(&visible, definition.id()),
+                    world
+                        .asset_definition_dataspace(definition.id())
+                        .map_err(|_| ExplorerCursorError::InvalidSnapshot)?,
+                ),
+            )
+        },
+    )?;
+    let pagination = explorer_cursor_meta(
+        ExplorerCursorCollection::AssetDefinitions,
+        filter_digest,
+        query.limit,
+        scanned.last_scanned.as_ref(),
+        scanned.has_more,
+    )?;
+    Ok(ExplorerAssetDefinitionsPage {
+        pagination,
+        items: scanned.items,
+    })
+}
+pub(crate) fn assets_page_for_filters<'world>(
+    world: &'world impl WorldReadOnly,
+    owned_by: Option<&'world AccountId>,
+    definition_filter: Option<&'world AssetDefinitionId>,
+    asset_filter: Option<&'world AssetId>,
+    visibility: &'world DataspaceReadVisibility,
+    query: &ExplorerCursorQuery,
+    byte_budget: usize,
+) -> Result<ExplorerAssetsPage<'world>, ExplorerCursorError> {
+    let limit = query.validated_limit()?;
+    let filter_digest = explorer_filter_digest(
+        ExplorerCursorCollection::Assets,
+        &[
+            explorer_filter(owned_by),
+            explorer_filter(definition_filter),
+            explorer_filter(asset_filter),
+        ],
+        visibility.visible_route_set_digest(),
+        byte_budget,
+    )?;
+    let after = canonical_cursor_key::<AssetId>(
+        query.cursor.as_deref(),
+        ExplorerCursorCollection::Assets,
+        filter_digest,
+    )?;
+    if let (Some(after), Some(owner)) = (after.as_ref(), owned_by)
+        && after.account() != owner
+    {
+        return Err(ExplorerCursorError::InvalidKey);
+    }
+    if let (Some(after), Some(owner), Some(definition)) =
+        (after.as_ref(), owned_by, definition_filter)
+        && (after.account() != owner || after.definition() != definition)
+    {
+        return Err(ExplorerCursorError::InvalidKey);
+    }
+    let visible = visibility.in_world(world);
+    let selectors_visible = owned_by.is_none_or(|owner| visible.allows_account(owner))
+        && definition_filter
+            .is_none_or(|definition| visibility.allows_asset_definition(world, definition))
+        && asset_filter.is_none_or(|asset| visible.allows_asset(asset));
+    let assets: Box<dyn Iterator<Item = AssetEntry<'world>> + 'world> = if !selectors_visible {
+        explorer_iterator(std::iter::empty())?
+    } else if let Some(asset_id) = asset_filter {
+        let entry = after
+            .as_ref()
+            .is_none_or(|after| asset_id > after)
+            .then(|| world.assets().get_key_value(asset_id))
+            .flatten()
+            .map(|(id, value)| AssetEntry::new(id, value));
+        explorer_iterator(entry.into_iter())?
+    } else if let Some(owner) = owned_by {
+        if let Some(definition) = definition_filter {
+            match after {
+                Some(after) => explorer_iterator(
+                    world
+                        .assets()
+                        .range((Excluded(after), Unbounded))
+                        .take_while(move |(id, _)| {
+                            id.account() == owner && id.definition() == definition
+                        })
+                        .map(|(id, value)| AssetEntry::new(id, value)),
+                )?,
+                None => explorer_iterator(
+                    world.assets_in_account_by_definition_iter(owner, definition),
+                )?,
+            }
+        } else {
+            match after {
+                Some(after) => explorer_iterator(
+                    world
+                        .assets()
+                        .range((Excluded(after), Unbounded))
+                        .take_while(move |(id, _)| id.account() == owner)
+                        .map(|(id, value)| AssetEntry::new(id, value)),
+                )?,
+                None => explorer_iterator(world.assets_in_account_iter(owner))?,
+            }
+        }
+    } else if let Some(definition) = definition_filter {
+        let asset_ids =
+            index_members_after(world.asset_definition_assets(), definition, after.as_ref());
+        explorer_iterator(asset_ids.filter_map(move |asset_id| {
+            world
+                .assets()
+                .get_key_value(asset_id)
+                .map(|(id, value)| AssetEntry::new(id, value))
+        }))?
+    } else {
+        match after {
+            Some(after) => explorer_iterator(
+                world
+                    .assets()
+                    .range((Excluded(after), Unbounded))
+                    .map(|(id, value)| AssetEntry::new(id, value)),
+            )?,
+            None => explorer_iterator(world.assets_iter())?,
+        }
+    };
+    let scanned = collect_explorer_cursor_page(
+        assets,
+        limit,
+        byte_budget,
+        |entry| entry.id,
+        |asset| visible.allows_asset(asset.id()),
+        |asset| {
+            asset_filter.is_none_or(|expected| asset.id() == expected)
+                && owned_by.is_none_or(|owner| asset.id().account() == owner)
+                && definition_filter.is_none_or(|definition| asset.id().definition() == definition)
+        },
+        |entry| Ok(ExplorerAssetDto::from_entry(&(entry))),
+    )?;
+    let pagination = explorer_cursor_meta(
+        ExplorerCursorCollection::Assets,
+        filter_digest,
+        query.limit,
+        scanned.last_scanned.as_ref(),
+        scanned.has_more,
+    )?;
+    Ok(ExplorerAssetsPage {
+        pagination,
+        items: scanned.items,
+    })
+}
+pub(crate) fn nfts_page_for_filters<'world>(
+    world: &'world impl WorldReadOnly,
+    owned_by: Option<&'world AccountId>,
+    domain_filter: Option<&'world DomainId>,
+    visibility: &'world DataspaceReadVisibility,
+    query: &ExplorerCursorQuery,
+    byte_budget: usize,
+) -> Result<ExplorerNftsPage<'world>, ExplorerCursorError> {
+    let limit = query.validated_limit()?;
+    let filter_digest = explorer_filter_digest(
+        ExplorerCursorCollection::Nfts,
+        &[explorer_filter(owned_by), explorer_filter(domain_filter)],
+        visibility.visible_route_set_digest(),
+        byte_budget,
+    )?;
+    let after = canonical_cursor_key::<NftId>(
+        query.cursor.as_deref(),
+        ExplorerCursorCollection::Nfts,
+        filter_digest,
+    )?;
+    if owned_by.is_none()
+        && let (Some(after), Some(domain)) = (after.as_ref(), domain_filter)
+        && after.domain() != domain
+    {
+        return Err(ExplorerCursorError::InvalidKey);
+    }
+    let selectors_visible = owned_by.is_none_or(|owner| visibility.allows_account(world, owner))
+        && domain_filter.is_none_or(|domain| visibility.allows_domain(world, domain));
+    let nfts: Box<dyn Iterator<Item = NftEntry<'world>> + 'world> = if !selectors_visible {
+        explorer_iterator(std::iter::empty())?
+    } else if let Some(owner) = owned_by {
+        let nft_ids = index_members_after(world.nfts_by_owner(), owner, after.as_ref());
+        explorer_iterator(nft_ids.filter_map(move |nft_id| {
+            world
+                .nfts()
+                .get_key_value(nft_id)
+                .map(|(id, value)| NftEntry::new(id, value))
+        }))?
+    } else if let Some(domain) = domain_filter {
+        let nft_ids = index_members_after(world.nfts_by_domain(), domain, after.as_ref());
+        explorer_iterator(nft_ids.filter_map(move |nft_id| {
+            world
+                .nfts()
+                .get_key_value(nft_id)
+                .map(|(id, value)| NftEntry::new(id, value))
+        }))?
+    } else {
+        match after {
+            Some(after) => explorer_iterator(
+                world
+                    .nfts()
+                    .range((Excluded(after), Unbounded))
+                    .map(|(id, value)| NftEntry::new(id, value)),
+            )?,
+            None => explorer_iterator(world.nfts_iter())?,
+        }
+    };
+    let scanned = collect_explorer_cursor_page(
+        nfts,
+        limit,
+        byte_budget,
+        |entry| entry.id,
+        |nft| visibility.allows_nft(world, nft.id()),
+        |nft| {
+            owned_by.is_none_or(|owner| nft.value().owned_by == *owner)
+                && domain_filter.is_none_or(|domain| nft.id().domain() == domain)
+        },
+        |entry| Ok(ExplorerNftDto::from_entry(&(entry))),
+    )?;
+    let pagination = explorer_cursor_meta(
+        ExplorerCursorCollection::Nfts,
+        filter_digest,
+        query.limit,
+        scanned.last_scanned.as_ref(),
+        scanned.has_more,
+    )?;
+    Ok(ExplorerNftsPage {
+        pagination,
+        items: scanned.items,
+    })
+}
+pub(crate) fn rwas_page_for_filters<'world>(
+    world: &'world impl WorldReadOnly,
+    owned_by: Option<&'world AccountId>,
+    domain_filter: Option<&'world DomainId>,
+    visibility: &'world DataspaceReadVisibility,
+    query: &ExplorerCursorQuery,
+    byte_budget: usize,
+) -> Result<ExplorerRwasPage<'world>, ExplorerCursorError> {
+    let limit = query.validated_limit()?;
+    let filter_digest = explorer_filter_digest(
+        ExplorerCursorCollection::Rwas,
+        &[explorer_filter(owned_by), explorer_filter(domain_filter)],
+        visibility.visible_route_set_digest(),
+        byte_budget,
+    )?;
+    let after = canonical_cursor_key::<iroha_data_model::rwa::RwaId>(
+        query.cursor.as_deref(),
+        ExplorerCursorCollection::Rwas,
+        filter_digest,
+    )?;
+    if owned_by.is_none()
+        && let (Some(after), Some(domain)) = (after.as_ref(), domain_filter)
+        && after.domain() != domain
+    {
+        return Err(ExplorerCursorError::InvalidKey);
+    }
+    let selectors_visible = owned_by.is_none_or(|owner| visibility.allows_account(world, owner))
+        && domain_filter.is_none_or(|domain| visibility.allows_domain(world, domain));
+    let rwas: Box<dyn Iterator<Item = RwaEntry<'world>> + 'world> = if !selectors_visible {
+        explorer_iterator(std::iter::empty())?
+    } else if let Some(owner) = owned_by {
+        let rwa_ids = index_members_after(world.rwas_by_owner(), owner, after.as_ref());
+        explorer_iterator(rwa_ids.filter_map(move |rwa_id| {
+            world
+                .rwas()
+                .get_key_value(rwa_id)
+                .map(|(id, value)| RwaEntry::new(id, value))
+        }))?
+    } else if let Some(domain) = domain_filter {
+        match after {
+            Some(after) => explorer_iterator(
+                world
+                    .rwas()
+                    .range((Excluded(after), Unbounded))
+                    .take_while(move |(id, _)| id.domain() == domain)
+                    .map(|(id, value)| RwaEntry::new(id, value)),
+            )?,
+            None => explorer_iterator(world.rwas_in_domain_iter(domain))?,
+        }
+    } else {
+        match after {
+            Some(after) => explorer_iterator(
+                world
+                    .rwas()
+                    .range((Excluded(after), Unbounded))
+                    .map(|(id, value)| RwaEntry::new(id, value)),
+            )?,
+            None => explorer_iterator(world.rwas_iter())?,
+        }
+    };
+    let scanned = collect_explorer_cursor_page(
+        rwas,
+        limit,
+        byte_budget,
+        |entry| entry.id,
+        |rwa| visibility.allows_rwa(world, rwa.id()),
+        |rwa| {
+            owned_by.is_none_or(|owner| rwa.value().owned_by == *owner)
+                && domain_filter.is_none_or(|domain| rwa.id().domain() == domain)
+        },
+        |entry| Ok(ExplorerRwaDto::from_entry(&(entry))),
+    )?;
+    let pagination = explorer_cursor_meta(
+        ExplorerCursorCollection::Rwas,
+        filter_digest,
+        query.limit,
+        scanned.last_scanned.as_ref(),
+        scanned.has_more,
+    )?;
+    Ok(ExplorerRwasPage {
+        pagination,
+        items: scanned.items,
+    })
+}
+#[cfg(test)]
 pub(crate) fn block_created_at(duration: Duration) -> String {
     duration_to_rfc3339(duration)
 }
-
-fn count_rejected_transactions(block: &SignedBlock, external_total: usize) -> u32 {
-    if external_total == 0 || !block.has_results() {
-        return 0;
-    }
-    let rejected = block
-        .results()
-        .take(external_total)
-        .filter(|result| result.as_ref().is_err())
-        .count();
-    saturating_usize_to_u32(rejected)
-}
-
 fn saturating_usize_to_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
-
+/// Commit Explorer fixture lots through `RegisterRwa`, the only writer of the RWA table and
+/// its owner index. Each lot is `(domain, owner, quantity)`; the domain and the owner must
+/// already exist. Identifiers are generated, so callers read them back from the World.
+#[cfg(test)]
+pub(crate) fn register_rwa_lots_for_tests(
+    state: &iroha_core::state::State,
+    lots: &[(&DomainId, &AccountId, u32)],
+) {
+    use iroha_core::smartcontracts::Execute as _;
+    use iroha_data_model::{
+        block::BlockHeader,
+        isi::rwa::RegisterRwa,
+        rwa::{NewRwa, RwaControlPolicy},
+    };
+    let height = std::num::NonZeroU64::new(1).expect("fixture height is non-zero");
+    let mut block = state.block(BlockHeader::new(height, None, None, 0, 0));
+    let mut transaction = block.transaction();
+    // A generated identifier is derived from the entrypoint hash and a per-transaction ordinal.
+    transaction.tx_call_hash = Some(iroha_crypto::Hash::prehashed(
+        [0xB1; iroha_crypto::Hash::LENGTH],
+    ));
+    for (index, &(domain, owner, quantity)) in lots.iter().enumerate() {
+        RegisterRwa {
+            rwa: NewRwa::new(
+                domain.clone(),
+                Quantity::from(quantity),
+                iroha_primitives::numeric::NumericSpec::integer(),
+                format!("https://example.org/lot/{index}"),
+                None,
+                Metadata::default(),
+                Vec::new(),
+                RwaControlPolicy::default(),
+            ),
+        }
+        .execute(owner, &mut transaction)
+        .expect("register fixture lot");
+    }
+    transaction.apply();
+    block
+        .commit_world_overlay_for_testing()
+        .expect("commit fixture lots");
+}
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::BTreeSet, iter, num::NonZeroU32, str::FromStr, time::Duration as StdDuration,
-    };
-
+    use iroha_core::state::World;
     use iroha_data_model::{
-        ChainId, Registrable, ValidationFail,
-        account::AccountDetails,
-        asset::{AssetDefinitionId, AssetId, definition::MintabilityTokens},
+        NetworkId, Registrable, ValidationFail,
+        account::{Account, AccountDetails},
+        asset::{AssetDefinitionAlias, AssetDefinitionId, AssetId, definition::MintabilityTokens},
         block::{BlockHeader, builder::BlockBuilder},
         common::{Owned, Ref},
-        domain::DomainId,
+        domain::Domain,
         isi::{Register, Transfer},
-        metadata::Metadata,
-        nexus::DataSpaceId,
         nft::{NftData, NftId},
-        rwa::{RwaControlPolicy, RwaData, RwaId, RwaParentRef},
         smart_contract::ContractAddress,
         transaction::{
             error::TransactionRejectionReason,
             executable::{ContractInvocation, Executable},
-            signed::{TransactionBuilder, TransactionResultInner},
+            signed::{SignedTransaction, TransactionBuilder, TransactionResult},
         },
         trigger::DataTriggerSequence,
     };
-    use iroha_primitives::numeric::Numeric;
+    use iroha_model_base::domain::DomainId;
+    use iroha_model_base::metadata::Metadata;
+    use iroha_model_base::topology::DataSpaceId;
+    use iroha_primitives::numeric::Quantity;
     use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
-    use nonzero_ext::nonzero;
-
-    use super::*;
-
+    use std::{iter, num::NonZeroU32, time::Duration as StdDuration};
+    fn test_network_id() -> NetworkId {
+        NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            iroha_crypto::Hash::prehashed([0xA1; iroha_crypto::Hash::LENGTH]),
+        ))
+    }
     #[test]
-    fn paginate_truncates_correctly() {
-        let items = vec![1, 2, 3, 4, 5];
-        let (page, meta) = paginate(items, 2, 2);
-        assert_eq!(page, vec![3, 4]);
-        assert_eq!(meta.page, 2);
-        assert_eq!(meta.per_page, 2);
-        assert_eq!(meta.total_items, 5);
-        assert_eq!(meta.total_pages, 3);
+    fn legacy_world_offset_page_helpers_cannot_reenter() {
+        let source = include_str!("explorer.rs");
+        for name in [
+            "accounts_page",
+            "domains_page",
+            "asset_definitions_page",
+            "assets_page",
+            "nfts_page",
+            "rwas_page",
+        ] {
+            let declared = source.lines().map(str::trim_start).any(|line| {
+                let line = line.strip_prefix("pub(crate) ").unwrap_or(line);
+                line.strip_prefix("fn ")
+                    .and_then(|rest| rest.strip_prefix(name))
+                    .and_then(|tail| tail.as_bytes().first())
+                    .is_some_and(|byte| matches!(byte, b'(' | b'<'))
+            });
+            assert!(!declared, "legacy offset helper `{name}` must stay removed");
+        }
+    }
+    #[test]
+    fn asset_definition_owning_domain_filter_uses_stored_ownership() {
+        let domain_id =
+            DomainId::try_new("owned_explorer", "universal").expect("domain identifier");
+        let definition_id = AssetDefinitionId::derive_from_components(
+            domain_id.clone(),
+            "coin".parse().expect("asset name"),
+        );
+        let alias: AssetDefinitionAlias = "coin#owned_explorer.universal"
+            .parse()
+            .expect("qualified asset alias");
+        let definition = AssetDefinition::numeric(
+            definition_id.clone(),
+            "coin".to_owned(),
+            iroha_data_model::asset::AssetBalancePolicy::Global,
+            Some(domain_id.clone()),
+        )
+        .with_alias(Some(alias))
+        .build(&ALICE_ID);
+        let mut world = World::with_assets(
+            [Domain::new(domain_id.clone()).build(&ALICE_ID)],
+            [Account::new(ALICE_ID.clone()).build(&ALICE_ID)],
+            [definition],
+            [],
+            [],
+        );
+        crate::test_utils::bind_fixture_root(
+            &mut world,
+            iroha_data_model::block::consensus::SumeragiRootScope::Global,
+        );
+        let view = world.view();
+        assert_eq!(
+            view.asset_definition_domains().get(&definition_id),
+            Some(&domain_id),
+            "fixture must retain exact authoritative domain context"
+        );
+        let query = ExplorerCursorQuery {
+            cursor: None,
+            limit: EXPLORER_CURSOR_MAX_LIMIT,
+        };
+        let visibility = DataspaceReadVisibility::new(
+            std::collections::BTreeSet::from([iroha_model_base::topology::DataSpaceId::UNIVERSAL]),
+            false,
+        );
+        let domain_page = asset_definitions_page_for_filters(
+            &view,
+            Some(&domain_id),
+            None,
+            &visibility,
+            &query,
+            64 * 1024,
+        )
+        .expect("domain-filtered page");
+        assert_eq!(domain_page.items.len(), 1);
+        assert_eq!(domain_page.items[0].id, &definition_id);
+        assert_eq!(domain_page.items[0].owning_domain, Some(&domain_id));
+        let domain_and_owner_page = asset_definitions_page_for_filters(
+            &view,
+            Some(&domain_id),
+            Some(&ALICE_ID),
+            &visibility,
+            &query,
+            64 * 1024,
+        )
+        .expect("domain-and-owner-filtered page");
+        assert_eq!(domain_and_owner_page.items.len(), 1);
+        assert_eq!(domain_and_owner_page.items[0].id, &definition_id);
+
+        let hidden_visibility = DataspaceReadVisibility::default();
+        let hidden_page = asset_definitions_page_for_filters(
+            &view,
+            Some(&domain_id),
+            Some(&ALICE_ID),
+            &hidden_visibility,
+            &query,
+            64 * 1024,
+        )
+        .expect("hidden selector must be indistinguishable from an empty result");
+        assert!(hidden_page.items.is_empty());
+        assert!(!hidden_page.pagination.has_more);
+        assert!(hidden_page.pagination.next_cursor.is_none());
+    }
+    use super::*;
+    use iroha_primitives::nonzero;
+    #[test]
+    fn instruction_kind_filter_accepts_camelcase_and_snake_case() {
+        for raw in ["SetKeyValue", "set_key_value"] {
+            assert_eq!(
+                raw.parse::<ExplorerInstructionKind>()
+                    .expect("set-key-value kind"),
+                ExplorerInstructionKind::SetKeyValue
+            );
+        }
+        for raw in ["ExecuteTrigger", "execute_trigger"] {
+            assert_eq!(
+                raw.parse::<ExplorerInstructionKind>()
+                    .expect("execute-trigger kind"),
+                ExplorerInstructionKind::ExecuteTrigger
+            );
+        }
+        for retired in [
+            "KagemushaTopUp",
+            "kagemusha_top_up",
+            "KagemushaRedemption",
+            "kagemusha_redemption",
+        ] {
+            assert!(
+                retired.parse::<ExplorerInstructionKind>().is_err(),
+                "{retired} is not an explorer instruction kind"
+            );
+        }
+    }
+    #[test]
+    fn explorer_block_cursor_metadata_charges_owned_snapshot_text() {
+        let build = || {
+            explorer_history_cursor_meta(
+                ExplorerHistoryCollection::Blocks,
+                [0; 32],
+                [1; 32],
+                1,
+                1,
+                Some([2; 32]),
+                None,
+            )
+        };
+        for (limit, succeeds) in [(63, false), (64, true)] {
+            let budget = norito::core::DecodeBudgetContext::new(norito::DecodeLimits::new(
+                1024, 1024, 1024, limit, 16,
+            ));
+            let result = budget.with(build);
+            assert_eq!(result.is_ok(), succeeds);
+            if succeeds {
+                assert_eq!(budget.consumed_allocated_bytes(), 64);
+                assert_eq!(result.unwrap().snapshot_hash.unwrap(), "02".repeat(32));
+            }
+        }
     }
 
+    #[test]
+    fn history_cursor_is_snapshot_filter_visibility_and_route_bound() {
+        let collection = ExplorerHistoryCollection::Transactions;
+        let filter_digest =
+            explorer_history_filter_digest(collection, &[Some("authority".to_owned()), None]);
+        let visibility_digest = [0x22; 32];
+        let snapshot_hash = [0x33; 32];
+        let entrypoint_hash = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
+            iroha_crypto::Hash::prehashed([0x55; iroha_crypto::Hash::LENGTH]),
+        );
+        let position = ExplorerHistoryPosition::transaction(41, entrypoint_hash);
+        let meta = explorer_history_cursor_meta(
+            collection,
+            filter_digest,
+            visibility_digest,
+            17,
+            42,
+            Some(snapshot_hash),
+            Some(position),
+        )
+        .expect("history cursor metadata");
+        assert_eq!(meta.limit, 17);
+        assert_eq!(meta.snapshot_height, 42);
+        assert_eq!(
+            meta.snapshot_hash.as_deref(),
+            Some(hex::encode(snapshot_hash).as_str())
+        );
+        assert!(meta.has_more);
+        let encoded = meta.next_cursor.expect("continuation cursor");
+        let decoded =
+            decode_explorer_history_cursor(&encoded, collection, filter_digest, visibility_digest)
+                .expect("valid scoped history cursor");
+        assert_eq!(decoded.snapshot_height, 42);
+        assert_eq!(decoded.snapshot_hash, snapshot_hash);
+        assert_eq!(decoded.position, position);
+
+        let different_filter = explorer_history_filter_digest(
+            collection,
+            &[Some("another-authority".to_owned()), None],
+        );
+        assert_eq!(
+            decode_explorer_history_cursor(
+                &encoded,
+                collection,
+                different_filter,
+                visibility_digest,
+            ),
+            Err(ExplorerCursorError::ScopeMismatch),
+        );
+        assert_eq!(
+            decode_explorer_history_cursor(&encoded, collection, filter_digest, [0x44; 32],),
+            Err(ExplorerCursorError::ScopeMismatch),
+        );
+        assert_eq!(
+            decode_explorer_history_cursor(
+                &encoded,
+                ExplorerHistoryCollection::LatestTransactions,
+                filter_digest,
+                visibility_digest,
+            ),
+            Err(ExplorerCursorError::ScopeMismatch),
+        );
+    }
+    #[test]
+    fn history_cursor_stable_key_is_independent_of_hidden_entrypoint_positions() {
+        let collection = ExplorerHistoryCollection::Instructions;
+        let filter_digest = explorer_history_filter_digest(collection, &[]);
+        let visibility_digest = [0x22; 32];
+        let snapshot_hash = [0x33; 32];
+        let entrypoint_hash = HashOf::<TransactionEntrypoint>::from_untyped_unchecked(
+            iroha_crypto::Hash::prehashed([0x55; iroha_crypto::Hash::LENGTH]),
+        );
+        let encode_after_hidden_rows = |_hidden_before: usize| {
+            encode_explorer_history_cursor(
+                collection,
+                filter_digest,
+                visibility_digest,
+                ExplorerHistoryCursor {
+                    snapshot_height: 42,
+                    snapshot_hash,
+                    position: ExplorerHistoryPosition::instruction(41, entrypoint_hash, 7),
+                },
+            )
+            .expect("stable visible instruction cursor")
+        };
+
+        assert_eq!(
+            encode_after_hidden_rows(0),
+            encode_after_hidden_rows(37),
+            "hidden physical rows must not change a visible continuation key",
+        );
+        assert_eq!(
+            encode_explorer_history_cursor(
+                ExplorerHistoryCollection::Transactions,
+                explorer_history_filter_digest(ExplorerHistoryCollection::Transactions, &[]),
+                visibility_digest,
+                ExplorerHistoryCursor {
+                    snapshot_height: 42,
+                    snapshot_hash,
+                    position: ExplorerHistoryPosition::transaction_start(41),
+                },
+            ),
+            Err(ExplorerCursorError::InvalidKey),
+            "an internal physical scan sentinel must never be serialized",
+        );
+
+        let encoded = encode_after_hidden_rows(0);
+        let mut malformed_frame = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .expect("canonical history cursor frame");
+        malformed_frame[148] &= !1;
+        let malformed = URL_SAFE_NO_PAD.encode(malformed_frame);
+        assert_eq!(
+            decode_explorer_history_cursor(
+                &malformed,
+                collection,
+                filter_digest,
+                visibility_digest,
+            ),
+            Err(ExplorerCursorError::InvalidKey),
+            "a malformed stable anchor hash must fail as a generic invalid key",
+        );
+    }
+    #[test]
+    fn explorer_cursor_is_canonical_collection_and_filter_bound() {
+        let filters = [explorer_filter(Some(&"wonderland.universal")), None];
+        let visibility_digest = [0x11; 32];
+        let digest = explorer_filter_digest(
+            ExplorerCursorCollection::Accounts,
+            &filters,
+            visibility_digest,
+            64 * 1024,
+        )
+        .expect("bounded fixture digest");
+        let cursor = encode_explorer_cursor(
+            ExplorerCursorCollection::Accounts,
+            digest,
+            &ALICE_ID.to_string(),
+        )
+        .expect("bounded canonical cursor");
+        let decoded = canonical_cursor_key::<AccountId>(
+            Some(&cursor),
+            ExplorerCursorCollection::Accounts,
+            digest,
+        )
+        .expect("canonical account cursor")
+        .expect("cursor key");
+        assert_eq!(decoded, ALICE_ID.clone());
+        let other_filters = [explorer_filter(Some(&"garden.universal")), None];
+        let other_digest = explorer_filter_digest(
+            ExplorerCursorCollection::Accounts,
+            &other_filters,
+            visibility_digest,
+            64 * 1024,
+        )
+        .expect("bounded fixture digest");
+        assert_eq!(
+            canonical_cursor_key::<AccountId>(
+                Some(&cursor),
+                ExplorerCursorCollection::Accounts,
+                other_digest,
+            )
+            .unwrap_err(),
+            ExplorerCursorError::ScopeMismatch,
+        );
+        let other_visibility_digest = explorer_filter_digest(
+            ExplorerCursorCollection::Accounts,
+            &filters,
+            [0x22; 32],
+            64 * 1024,
+        )
+        .expect("bounded fixture digest");
+        assert_eq!(
+            canonical_cursor_key::<AccountId>(
+                Some(&cursor),
+                ExplorerCursorCollection::Accounts,
+                other_visibility_digest,
+            )
+            .unwrap_err(),
+            ExplorerCursorError::ScopeMismatch,
+        );
+        assert_eq!(
+            canonical_cursor_key::<AccountId>(
+                Some(&cursor),
+                ExplorerCursorCollection::Domains,
+                digest,
+            )
+            .unwrap_err(),
+            ExplorerCursorError::ScopeMismatch,
+        );
+        assert_eq!(
+            decode_explorer_cursor_key(
+                &format!("{cursor}="),
+                ExplorerCursorCollection::Accounts,
+                digest,
+            )
+            .unwrap_err(),
+            ExplorerCursorError::InvalidEncoding,
+        );
+    }
+    #[test]
+    fn explorer_cursor_uses_canonical_typed_identifier_decoders() {
+        let account_digest = explorer_filter_digest(
+            ExplorerCursorCollection::Accounts,
+            &[None, None],
+            [0; 32],
+            64 * 1024,
+        )
+        .expect("bounded fixture digest");
+        let noncanonical_account = format!(" {} ", *ALICE_ID);
+        let account_cursor = encode_explorer_cursor(
+            ExplorerCursorCollection::Accounts,
+            account_digest,
+            &noncanonical_account,
+        )
+        .expect("bounded non-canonical account cursor");
+        assert_eq!(
+            canonical_cursor_key::<AccountId>(
+                Some(&account_cursor),
+                ExplorerCursorCollection::Accounts,
+                account_digest,
+            )
+            .unwrap_err(),
+            ExplorerCursorError::InvalidKey,
+            "cursor decoding must not inherit AccountId parser whitespace normalization",
+        );
+        let domain =
+            DomainId::try_new("wonderland", "universal").expect("canonical domain identifier");
+        let domain_digest = explorer_filter_digest(
+            ExplorerCursorCollection::Domains,
+            &[None],
+            [0; 32],
+            64 * 1024,
+        )
+        .expect("bounded fixture digest");
+        let domain_cursor = encode_explorer_cursor(
+            ExplorerCursorCollection::Domains,
+            domain_digest,
+            &domain.to_string(),
+        )
+        .expect("bounded canonical domain cursor");
+        assert_eq!(
+            canonical_cursor_key::<DomainId>(
+                Some(&domain_cursor),
+                ExplorerCursorCollection::Domains,
+                domain_digest,
+            )
+            .expect("canonical domain cursor")
+            .expect("cursor key"),
+            domain,
+        );
+        let noncanonical_domain_cursor = encode_explorer_cursor(
+            ExplorerCursorCollection::Domains,
+            domain_digest,
+            "Wonderland.Universal",
+        )
+        .expect("bounded non-canonical domain cursor");
+        assert_eq!(
+            canonical_cursor_key::<DomainId>(
+                Some(&noncanonical_domain_cursor),
+                ExplorerCursorCollection::Domains,
+                domain_digest,
+            )
+            .unwrap_err(),
+            ExplorerCursorError::InvalidKey,
+        );
+    }
+    #[test]
+    fn explorer_cursor_query_defaults_and_rejects_retired_page_fields() {
+        let query: ExplorerCursorQuery =
+            json::from_str("{}").expect("default Explorer cursor query");
+        assert_eq!(query.limit, EXPLORER_CURSOR_DEFAULT_LIMIT);
+        assert!(query.cursor.is_none());
+        assert_eq!(query.validated_limit(), Ok(25));
+        let oversized: ExplorerCursorQuery =
+            json::from_str(r#"{"limit":101}"#).expect("typed oversized limit");
+        assert_eq!(
+            oversized.validated_limit(),
+            Err(ExplorerCursorError::InvalidLimit { max: 100 }),
+        );
+        assert_eq!(
+            ExplorerCursorError::InvalidLimit { max: 100 }.to_string(),
+            "limit must be between 1 and 100"
+        );
+        assert_eq!(
+            oversized.validated_limit_up_to(EXPLORER_BLOCK_FEED_MAX_LIMIT),
+            Ok(101),
+        );
+        assert!(
+            json::from_str::<ExplorerCursorQuery>(r#"{"page":1,"per_page":10}"#).is_err(),
+            "first-release cursor routes must reject retired offset/page controls",
+        );
+    }
+    #[test]
+    fn only_the_block_feed_admits_pages_beyond_one_hundred_rows() {
+        let query = |limit| ExplorerCursorQuery {
+            cursor: None,
+            limit,
+        };
+        let blocks = ExplorerHistoryCollection::Blocks.max_limit();
+        assert_eq!(blocks, EXPLORER_BLOCK_FEED_MAX_LIMIT);
+        assert_eq!(query(1_000).validated_limit_up_to(blocks), Ok(1_000));
+        assert_eq!(
+            query(1_001).validated_limit_up_to(blocks),
+            Err(ExplorerCursorError::InvalidLimit { max: 1_000 }),
+        );
+        assert_eq!(
+            query(0).validated_limit_up_to(blocks),
+            Err(ExplorerCursorError::InvalidLimit { max: 1_000 }),
+        );
+        assert_eq!(
+            ExplorerCursorError::InvalidLimit { max: blocks }.to_string(),
+            "limit must be between 1 and 1000",
+            "the block feed names its own ceiling"
+        );
+        for collection in [
+            ExplorerHistoryCollection::Transactions,
+            ExplorerHistoryCollection::LatestTransactions,
+            ExplorerHistoryCollection::Instructions,
+            ExplorerHistoryCollection::LatestInstructions,
+        ] {
+            let max = collection.max_limit();
+            assert_eq!(max, EXPLORER_CURSOR_MAX_LIMIT, "{collection:?}");
+            assert_eq!(query(100).validated_limit_up_to(max), Ok(100));
+            assert_eq!(
+                query(101).validated_limit_up_to(max),
+                Err(ExplorerCursorError::InvalidLimit { max: 100 }),
+                "{collection:?}",
+            );
+        }
+    }
+    #[test]
+    fn sparse_cursor_scan_is_bounded_and_does_not_skip_first_unreturned_match() {
+        let mut after = None;
+        let mut pages = 0_usize;
+        loop {
+            let candidates = (after.map_or(0, |value| value + 1))..2_000;
+            let page = collect_explorer_cursor_page(
+                candidates,
+                1,
+                64 * 1024,
+                |candidate| *candidate,
+                |_| true,
+                |candidate| *candidate == 1_000,
+                Ok,
+            )
+            .expect("bounded visible scan");
+            assert!(
+                page.scanned <= 8,
+                "one-token sparse scan exceeded its budget"
+            );
+            pages = pages.saturating_add(1);
+            if let Some(item) = page.items.first() {
+                assert_eq!(*item, 1_000, "the first matching key must not be skipped");
+                assert_eq!(page.last_scanned, Some(1_000));
+                break;
+            }
+            assert!(page.has_more, "sparse scan stopped before the matching key");
+            after = page.last_scanned;
+            assert!(pages < 200, "bounded continuation failed to make progress");
+        }
+    }
+    #[test]
+    fn hidden_candidates_never_become_reversible_cursor_boundaries() {
+        let page = collect_explorer_cursor_page(
+            0_u32..40,
+            1,
+            64 * 1024,
+            |candidate| *candidate,
+            |candidate| *candidate % 2 == 0,
+            |_| false,
+            Ok,
+        )
+        .expect("bounded authorized page");
+        assert_eq!(page.scanned, 8);
+        assert_eq!(page.last_scanned, Some(14));
+        assert!(page.has_more);
+
+        let digest =
+            explorer_filter_digest(ExplorerCursorCollection::Accounts, &[], [0; 32], 64 * 1024)
+                .expect("bounded fixture digest");
+        let meta = explorer_cursor_meta(
+            ExplorerCursorCollection::Accounts,
+            digest,
+            1,
+            page.last_scanned.as_ref(),
+            page.has_more,
+        )
+        .expect("visible cursor boundary");
+        let encoded = meta.next_cursor.expect("visible continuation cursor");
+        let decoded =
+            decode_explorer_cursor_key(&encoded, ExplorerCursorCollection::Accounts, digest)
+                .expect("reversible cursor key");
+        assert_eq!(decoded, "14");
+        assert!(
+            decoded.parse::<u32>().is_ok_and(|key| key % 2 == 0),
+            "a reversible cursor must never carry a hidden candidate key",
+        );
+
+        let hidden_tail = collect_explorer_cursor_page(
+            0_u32..40,
+            1,
+            64 * 1024,
+            |candidate| *candidate,
+            |candidate| *candidate == 0,
+            |_| false,
+            Ok,
+        )
+        .expect("bounded hidden tail");
+        assert!(!hidden_tail.has_more);
+    }
+    #[test]
+    fn hidden_candidate_scan_fails_closed_at_raw_work_limit() {
+        let inspected = std::cell::Cell::new(0_usize);
+        let error = collect_explorer_cursor_page(
+            0_u32..600,
+            1,
+            64 * 1024,
+            |candidate| *candidate,
+            |candidate| {
+                inspected.set(inspected.get().saturating_add(1));
+                *candidate == 599
+            },
+            |_| false,
+            Ok,
+        )
+        .expect_err("a visible candidate beyond the raw scan bound must fail closed");
+        assert_eq!(error, ExplorerCursorError::ScanLimitExceeded);
+        assert_eq!(inspected.get(), EXPLORER_CURSOR_MAX_SCAN);
+    }
     #[test]
     fn metadata_conversion_handles_entries() {
         let mut metadata = Metadata::default();
@@ -1709,21 +2808,37 @@ mod tests {
             _ => panic!("metadata should serialize into object"),
         }
     }
-
     #[test]
     fn mintable_label_matches_variants() {
-        assert_eq!(mintable_label(Mintable::Infinitely), "Infinitely");
-        assert_eq!(mintable_label(Mintable::Once), "Once");
-        assert_eq!(mintable_label(Mintable::Not), "Not");
+        assert_eq!(
+            ExplorerMintable(Mintable::Infinitely).to_string(),
+            "Infinitely"
+        );
+        assert_eq!(ExplorerMintable(Mintable::Once).to_string(), "Once");
+        assert_eq!(ExplorerMintable(Mintable::Not).to_string(), "Not");
         let tokens = MintabilityTokens::try_new(3).expect("non-zero tokens");
-        assert_eq!(mintable_label(Mintable::Limited(tokens)), "Limited(3)");
+        assert_eq!(
+            ExplorerMintable(Mintable::Limited(tokens)).to_string(),
+            "Limited(3)"
+        );
     }
-
+    fn assert_explorer_wire<T: json::JsonSerialize>(value: &T, expected: &Value) {
+        let ordinary = json::to_vec(value).expect("ordinary canonical DTO");
+        assert_eq!(
+            json::from_slice::<Value>(&ordinary).unwrap(),
+            expected.clone()
+        );
+        let bounded = json::to_json_bounded_boxed(value, ordinary.len())
+            .expect("exact canonical DTO boundary");
+        assert_eq!(&*bounded, ordinary.as_slice());
+        assert!(json::to_json_bounded_boxed(value, ordinary.len() - 1).is_err());
+    }
     #[test]
     fn domain_dto_reflects_counts() {
         let mut domain = iroha_data_model::domain::Domain::new(
             DomainId::try_new("test", "universal").expect("domain name"),
         )
+        .with_logo("sorafs://manifest/logo.png".parse().unwrap())
         .build(&ALICE_ID);
         domain.metadata_mut().insert(
             "label".parse().unwrap(),
@@ -1738,9 +2853,16 @@ mod tests {
         assert_eq!(dto.accounts, 2);
         assert_eq!(dto.assets, 3);
         assert_eq!(dto.nfts, 4);
-        assert_eq!(dto.owned_by, ALICE_ID.to_string());
+        assert_eq!(dto.owned_by, &*ALICE_ID);
+        assert!(std::ptr::eq(dto.metadata, domain.metadata()));
+        assert_explorer_wire(
+            &dto,
+            &(norito::json!({
+                "id": (domain.id().to_string()), "logo": "sorafs://manifest/logo.png", "metadata": {"label":"value"},
+                "owned_by": (ALICE_ID.to_string()), "accounts":2, "assets":3, "nfts":4
+            })),
+        );
     }
-
     #[test]
     fn account_dto_omits_redundant_i105_address_field() {
         let details = Owned::new(AccountDetails::new(
@@ -1752,7 +2874,7 @@ mod tests {
         let account_id = ALICE_ID.clone();
         let entry = Ref::new(&account_id, &details);
         let dto = ExplorerAccountDto::from_entry(
-            entry,
+            &(entry),
             AccountCounters {
                 domains: 1,
                 assets: 2,
@@ -1760,8 +2882,7 @@ mod tests {
             },
         );
         let expected_id = account_id.to_string();
-
-        assert_eq!(dto.id, expected_id);
+        assert_eq!(dto.id, &account_id);
         assert_eq!(
             dto.network_prefix,
             iroha_data_model::account::address::chain_discriminant()
@@ -1769,7 +2890,6 @@ mod tests {
         assert_eq!(dto.owned_domains, 1);
         assert_eq!(dto.owned_assets, 2);
         assert_eq!(dto.owned_nfts, 3);
-
         let payload = norito::json::to_value(&dto).expect("dto json");
         let object = payload
             .as_object()
@@ -1782,54 +2902,90 @@ mod tests {
             !object.contains_key("i105_address"),
             "explorer account detail should not emit redundant i105_address"
         );
+        assert!(std::ptr::eq(dto.metadata, details.metadata()));
+        assert_explorer_wire(
+            &dto,
+            &(norito::json!({
+                "id": expected_id, "network_prefix": (dto.network_prefix),
+                "metadata": {}, "owned_domains":1, "owned_assets":2, "owned_nfts":3
+            })),
+        );
     }
-
     #[test]
     fn asset_definition_dto_contains_metadata() {
-        let def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
+        let def_id: AssetDefinitionId =
+            iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+                DomainId::try_new("wonderland", "universal").unwrap(),
+                "rose".parse().unwrap(),
+            );
         let mut definition = {
             let __asset_definition_id = def_id.clone();
             iroha_data_model::asset::definition::AssetDefinition::numeric(
-                __asset_definition_id.clone(),
+                __asset_definition_id,
+                "rose".to_owned(),
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                None,
             )
-            .with_name(__asset_definition_id.name().to_string())
         }
         .build(&ALICE_ID);
         definition.set_mintable(Mintable::Once);
-        definition.total_quantity = Numeric::from(100u32);
+        definition.total_quantity = Quantity::from(100u32);
         definition.metadata_mut().insert(
             "ticker".parse().unwrap(),
             json::Value::String("ROSE".into()),
         );
-        let mut aggregates = ExplorerAggregates::default();
-        aggregates.definition_instances.insert(def_id.clone(), 7);
-        let dto = ExplorerAssetDefinitionDto::from_definition(&definition, &aggregates);
-        assert_eq!(dto.mintable, "Once");
+        let dto =
+            ExplorerAssetDefinitionDto::from_definition_with_asset_count(&definition, 7, None);
+        assert_eq!(dto.mintable.to_string(), "Once");
         assert_eq!(dto.assets, 7);
-        assert_eq!(dto.total_quantity, "100");
+        assert_eq!(dto.total_quantity, &Quantity::from(100_u32));
         assert!(dto.locked_quantity.is_none());
         assert!(dto.circulating_quantity.is_none());
-        assert_eq!(dto.owned_by, ALICE_ID.to_string());
+        assert_eq!(dto.owned_by, &*ALICE_ID);
+        assert_eq!(dto.owning_domain, None);
+        assert_eq!(dto.owning_dataspace, None);
+        let direct = ExplorerAssetDefinitionDto::from_definition_with_asset_count(
+            &definition,
+            7,
+            Some(DataSpaceId::new(8_648_377_547_929_788_715)),
+        );
+        assert_eq!(
+            direct.owning_dataspace.as_deref(),
+            Some("8648377547929788715")
+        );
+        assert!(direct.owning_domain.is_none());
+        assert!(std::ptr::eq(dto.metadata, definition.metadata()));
+        assert_explorer_wire(
+            &dto,
+            &(norito::json!({
+                "id":(def_id.to_string()), "owning_domain":null, "owning_dataspace":null, "mintable":"Once", "logo":null,
+                "metadata":{"ticker":"ROSE"}, "owned_by":(ALICE_ID.to_string()), "assets":7,
+                "total_quantity":"100", "locked_quantity":null, "circulating_quantity":null
+            })),
+        );
     }
-
     #[test]
     fn asset_dto_formats_value() {
-        let def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
+        let def_id: AssetDefinitionId =
+            iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+                DomainId::try_new("wonderland", "universal").unwrap(),
+                "rose".parse().unwrap(),
+            );
         let asset_id = AssetId::new(def_id, ALICE_ID.clone());
-        let value = Owned::new(Numeric::from(42u32));
+        let value = Owned::new(Quantity::from(42u32));
         let entry = Ref::new(&asset_id, &value);
-        let dto = ExplorerAssetDto::from_entry(entry);
-        assert_eq!(dto.id, asset_id.to_string());
-        assert_eq!(dto.value, "42");
-        assert_eq!(dto.account_id, ALICE_ID.to_string());
+        let dto = ExplorerAssetDto::from_entry(&(entry));
+        assert_eq!(dto.id, &asset_id);
+        assert_eq!(dto.value, &Quantity::from(42_u32));
+        assert_eq!(dto.account_id, &*ALICE_ID);
+        assert_explorer_wire(
+            &dto,
+            &(norito::json!({
+                "id":(asset_id.to_string()), "definition_id":(asset_id.definition().to_string()),
+                "account_id":(ALICE_ID.to_string()), "value":"42"
+            })),
+        );
     }
-
     #[test]
     fn nft_dto_includes_metadata() {
         let nft_id: NftId = "rose$wonderland.universal".parse().expect("nft id");
@@ -1843,51 +2999,907 @@ mod tests {
         );
         let value = Owned::new(data);
         let entry = Ref::new(&nft_id, &value);
-        let dto = ExplorerNftDto::from_entry(entry);
-        assert_eq!(dto.id, nft_id.to_string());
-        assert_eq!(dto.owned_by, ALICE_ID.to_string());
-        match dto.metadata {
-            Value::Object(map) => {
-                assert_eq!(map.get("artist").and_then(Value::as_str), Some("Alice"));
-            }
-            _ => panic!("metadata should be object"),
+        let dto = ExplorerNftDto::from_entry(&(entry));
+        assert_eq!(dto.id, &nft_id);
+        assert_eq!(dto.owned_by, &*ALICE_ID);
+        let payload = json::to_value(&dto).expect("canonical NFT DTO");
+        assert_eq!(
+            payload.get("id").and_then(Value::as_str),
+            Some(nft_id.to_string().as_str())
+        );
+        assert_eq!(
+            payload
+                .get("metadata")
+                .and_then(|metadata| metadata.get("artist"))
+                .and_then(Value::as_str),
+            Some("Alice")
+        );
+        assert!(std::ptr::eq(dto.metadata, &raw const value.content));
+        assert_explorer_wire(
+            &dto,
+            &(norito::json!({
+                "id":(nft_id.to_string()), "owned_by":(ALICE_ID.to_string()), "metadata":{"artist":"Alice"}
+            })),
+        );
+    }
+    #[test]
+    fn borrowed_metadata_refuses_body_without_copying_the_world_graph() {
+        let mut metadata = Metadata::default();
+        metadata.insert(
+            "large".parse().unwrap(),
+            Value::String("x".repeat(256 * 1024)),
+        );
+        let details = Owned::new(AccountDetails::new(metadata, None, None, Vec::new()));
+        let limits =
+            |bytes| norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, 32);
+        let (dto, construction) = norito::core::with_decode_limits_measured(limits(0), || {
+            ExplorerAccountDto::from_entry(
+                &(Ref::new(&ALICE_ID, &details)),
+                AccountCounters::default(),
+            )
+        });
+        assert_eq!(construction.total_allocated_bytes(), 0);
+        assert!(std::ptr::eq(dto.metadata, details.metadata()));
+        let (encoded, usage) = norito::core::with_decode_limits_measured(limits(4096), || {
+            json::to_json_bounded_boxed(&dto, 1024)
+        });
+        assert!(encoded.is_err());
+        assert!(
+            usage.total_allocated_bytes() < 4096,
+            "oversized metadata must fail during count, before a destination or metadata graph copy"
+        );
+    }
+    #[test]
+    fn rwa_parent_projection_borrows_slice_and_preserves_text_quantities() {
+        use iroha_data_model::rwa::{RwaControlPolicy, RwaData};
+        let id = RwaId::generated(
+            DomainId::try_new("vault", "universal").unwrap(),
+            iroha_crypto::Hash::prehashed([0x31; 32]),
+        );
+        let parent = RwaParentRef::new(id.clone(), Quantity::from(3_u32));
+        let value = Owned::new(RwaData {
+            quantity: Quantity::from(7_u32),
+            spec: iroha_primitives::numeric::NumericSpec::default(),
+            primary_reference: "https://example.org/certificate".to_owned(),
+            status: Some("held".parse().unwrap()),
+            metadata: Metadata::default(),
+            parents: vec![parent.clone()],
+            controls: RwaControlPolicy::default(),
+            owned_by: ALICE_ID.clone(),
+            is_frozen: true,
+            held_quantity: Quantity::from(2_u32),
+        });
+        let dto = ExplorerRwaDto::from_entry(&(Ref::new(&id, &value)));
+        assert!(std::ptr::eq(dto.metadata, &raw const value.metadata));
+        assert_eq!(dto.parents.0.as_ptr(), value.parents.as_ptr());
+        assert_explorer_wire(
+            &dto,
+            &(norito::json!({
+                "id":(id.to_string()), "owned_by":(ALICE_ID.to_string()), "quantity":"7", "held_quantity":"2",
+                "primary_reference":"https://example.org/certificate", "status":"held", "is_frozen":true,
+                "metadata":{}, "parents":[{"rwa":(id.to_string()),"quantity":"3"}]
+            })),
+        );
+        let many = vec![parent; 2048];
+        let projected = ExplorerRwaParents(&many);
+        let (encoded, usage) = norito::core::with_decode_limits_measured(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
+            || json::to_json_bounded_boxed(&projected, 64),
+        );
+        assert!(encoded.is_err());
+        assert_eq!(
+            usage.total_allocated_bytes(),
+            0,
+            "an oversized borrowed parent list must stop before any destination or parent Vec allocation"
+        );
+    }
+    #[test]
+    fn committed_account_visibility_is_borrowed_and_preserves_private_root_isolation() {
+        use iroha_data_model::block::consensus::SumeragiRootScope;
+        let mut world = World::with_assets(
+            [],
+            [
+                Account::new(ALICE_ID.clone()).build(&ALICE_ID),
+                Account::new(BOB_ID.clone()).build(&BOB_ID),
+            ],
+            [],
+            [],
+            [],
+        );
+        crate::test_utils::bind_fixture_root(&mut world, SumeragiRootScope::Global);
+        let global = world.view();
+        let public = DataspaceReadVisibility::new(
+            std::collections::BTreeSet::from([DataSpaceId::UNIVERSAL]),
+            false,
+        );
+        let old_scopes = global.account_dataspaces(&ALICE_ID).unwrap();
+        assert!(!old_scopes.is_empty());
+        let expected = old_scopes
+            .iter()
+            .all(|scope| *scope == DataSpaceId::UNIVERSAL);
+        // Authenticating the committed root decodes its metadata. The account
+        // directory lookup must add no charged allocation to that fixed cost.
+        let (root, root_usage) = norito::core::with_decode_limits_measured(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX, 32),
+            || iroha_core::sumeragi::lanes::routing::committed_root_scope(&global),
+        );
+        assert_eq!(root, Some(SumeragiRootScope::Global));
+        assert!(root_usage.total_allocated_bytes() > 0);
+        let (allowed, usage) = norito::core::with_decode_limits_measured(
+            norito::DecodeLimits::new(
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                root_usage.total_allocated_bytes(),
+                32,
+            ),
+            || public.allows_account(&global, &ALICE_ID),
+        );
+        assert_eq!(allowed, expected);
+        assert_eq!(
+            usage.total_allocated_bytes(),
+            root_usage.total_allocated_bytes()
+        );
+        let denied = norito::with_decode_limits_scope(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
+            || public.allows_account(&global, &ALICE_ID),
+        );
+        assert!(!denied, "root metadata refusal must fail closed");
+        assert!(!DataspaceReadVisibility::default().allows_account(&global, &ALICE_ID));
+        let exact = DataspaceReadVisibility::default().with_exact_account(
+            std::collections::BTreeSet::from([DataSpaceId::UNIVERSAL]),
+            ALICE_ID.clone(),
+        );
+        assert!(exact.allows_account(&global, &ALICE_ID));
+        assert!(!exact.allows_account(&global, &BOB_ID));
+        drop(global);
+        let private = DataSpaceId::new(7);
+        crate::test_utils::bind_fixture_root(
+            &mut world,
+            SumeragiRootScope::Dataspace {
+                parent_network_id: test_network_id(),
+                dataspace_id: private,
+            },
+        );
+        let private_world = world.view();
+        assert!(!public.allows_account(&private_world, &ALICE_ID));
+        assert!(
+            DataspaceReadVisibility::new(std::collections::BTreeSet::from([private]), false)
+                .allows_account(&private_world, &ALICE_ID)
+        );
+    }
+    #[test]
+    fn explorer_filter_digest_preserves_decoded_text_and_refuses_unfunded_id_scratch() {
+        let domain = DomainId::try_new("vault", "universal").unwrap();
+        let values = [domain.to_string(), ALICE_ID.to_string()];
+        let mut expected = Sha256::new();
+        expected.update(EXPLORER_CURSOR_FILTER_DOMAIN);
+        expected.update([ExplorerCursorCollection::Accounts.tag()]);
+        expected.update(2_u32.to_be_bytes());
+        for value in &values {
+            expected.update([1]);
+            expected.update(
+                u32::try_from(value.len())
+                    .expect("fixture filter length fits u32")
+                    .to_be_bytes(),
+            );
+            expected.update(value.as_bytes());
         }
+        expected.update([0x11; 32]);
+        let filters = [
+            explorer_filter(Some(&domain)),
+            explorer_filter(Some(&*ALICE_ID)),
+        ];
+        assert_eq!(
+            explorer_filter_digest(
+                ExplorerCursorCollection::Accounts,
+                &filters,
+                [0x11; 32],
+                64 * 1024
+            )
+            .unwrap(),
+            <[u8; 32]>::from(expected.finalize())
+        );
+        assert!(
+            norito::with_decode_limits_scope(
+                norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, 32),
+                || {
+                    explorer_filter_digest(
+                        ExplorerCursorCollection::Accounts,
+                        &filters,
+                        [0x11; 32],
+                        64 * 1024,
+                    )
+                }
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn explorer_filter_borrows_the_selector_and_keeps_absence() {
+        let domain = DomainId::try_new("vault", "universal").unwrap();
+        let borrowed = explorer_filter(Some(&domain)).expect("present selector");
+        assert!(std::ptr::addr_eq(
+            std::ptr::from_ref(borrowed),
+            std::ptr::from_ref(&domain)
+        ));
+        assert_eq!(
+            json::to_json(borrowed).unwrap(),
+            json::to_json(&domain).unwrap()
+        );
+        assert!(explorer_filter::<DomainId>(None).is_none());
+        let absent = [explorer_filter::<DomainId>(None)];
+        let present = [explorer_filter(Some(&domain))];
+        assert_ne!(
+            explorer_filter_digest(ExplorerCursorCollection::Domains, &absent, [0; 32], 1024)
+                .unwrap(),
+            explorer_filter_digest(ExplorerCursorCollection::Domains, &present, [0; 32], 1024)
+                .unwrap(),
+        );
+    }
+    /// Byte budget of the selector-binding page fixtures.
+    const SELECTOR_PAGE_BUDGET: usize = 64 * 1024;
+    /// Listed key texts with the pagination of one world-collection page.
+    type SelectorPage = Result<(Vec<String>, ExplorerCursorMeta), ExplorerCursorError>;
+    /// The decoded JSON text of one identifier, taken from the ordinary serializer and not
+    /// from the selector helper under test.
+    fn canonical_text<T: json::JsonSerialize>(value: &T) -> String {
+        match json::to_value(value).expect("identifier JSON") {
+            Value::String(text) => text,
+            other => panic!("an identifier must serialize as one JSON string, got {other:?}"),
+        }
+    }
+    /// Independent oracle for the world cursor issued to a global reader: the collection
+    /// tag, each selector's presence flag and text in route order, the visibility digest
+    /// and the last listed key.
+    fn selector_cursor_oracle(
+        collection: ExplorerCursorCollection,
+        selectors: &[Option<String>],
+        key: &str,
+    ) -> String {
+        let mut digest = Sha256::new();
+        digest.update(EXPLORER_CURSOR_FILTER_DOMAIN);
+        digest.update([collection.tag()]);
+        digest.update(
+            u32::try_from(selectors.len())
+                .expect("selector count fits u32")
+                .to_be_bytes(),
+        );
+        for selector in selectors {
+            match selector {
+                Some(text) => {
+                    digest.update([1]);
+                    digest.update(
+                        u32::try_from(text.len())
+                            .expect("selector length fits u32")
+                            .to_be_bytes(),
+                    );
+                    digest.update(text.as_bytes());
+                }
+                None => digest.update([0]),
+            }
+        }
+        digest.update(DataspaceReadVisibility::all_for_tests().visible_route_set_digest());
+        encode_explorer_cursor(collection, digest.finalize().into(), key).expect("oracle cursor")
+    }
+    /// Page two records one at a time under one selector combination and return the query
+    /// that carries its continuation cursor. The cursor must equal the oracle for exactly
+    /// `selectors` and must resume under the same combination.
+    #[track_caller]
+    fn issue_selector_bound_cursor(
+        collection: ExplorerCursorCollection,
+        selectors: &[Option<String>],
+        expected: [&str; 2],
+        page: impl Fn(&ExplorerCursorQuery) -> SelectorPage,
+    ) -> ExplorerCursorQuery {
+        let (listed, pagination) = page(&ExplorerCursorQuery {
+            cursor: None,
+            limit: 1,
+        })
+        .expect("first page");
+        assert_eq!(listed, [expected[0]]);
+        assert!(pagination.has_more);
+        let cursor = pagination.next_cursor.expect("continuation cursor");
+        assert_eq!(
+            cursor,
+            selector_cursor_oracle(collection, selectors, expected[0]),
+            "the cursor must bind exactly these selectors in route order"
+        );
+        let resume = ExplorerCursorQuery {
+            cursor: Some(cursor),
+            limit: 1,
+        };
+        let (listed, pagination) = page(&resume).expect("resumed page");
+        assert_eq!(listed, [expected[1]]);
+        assert!(!pagination.has_more);
+        assert!(pagination.next_cursor.is_none());
+        resume
+    }
+    /// A cursor replayed under another selector combination is out of scope.
+    #[track_caller]
+    fn assert_out_of_selector_scope(page: SelectorPage) {
+        assert_eq!(page.err(), Some(ExplorerCursorError::ScopeMismatch));
+    }
+    /// A World in which the selectors of the world collections match two records each.
+    struct SelectorWorld {
+        world: World,
+        /// Owned by ALICE.
+        alpha: DomainId,
+        /// Owned by ALICE.
+        beta: DomainId,
+        /// Owned by BOB.
+        gamma: DomainId,
+        /// Owned by ALICE in `alpha`; held by ALICE and by BOB.
+        coin: AssetDefinitionId,
+        /// Owned by ALICE in `alpha`; held by ALICE and by BOB.
+        gem: AssetDefinitionId,
+    }
+    /// The four balances of [`SelectorWorld`] in committed key order.
+    fn selector_world_assets(fixture: &SelectorWorld) -> [AssetId; 4] {
+        let mut assets = [
+            AssetId::new(fixture.coin.clone(), ALICE_ID.clone()),
+            AssetId::new(fixture.coin.clone(), BOB_ID.clone()),
+            AssetId::new(fixture.gem.clone(), ALICE_ID.clone()),
+            AssetId::new(fixture.gem.clone(), BOB_ID.clone()),
+        ];
+        assets.sort();
+        assets
+    }
+    fn selector_world() -> SelectorWorld {
+        let domain = |name: &str| DomainId::try_new(name, "universal").expect("fixture domain");
+        let (alpha, beta, gamma) = (domain("alpha"), domain("beta"), domain("gamma"));
+        let definition_id = |name: &str| {
+            AssetDefinitionId::derive_from_components(
+                alpha.clone(),
+                name.parse().expect("fixture asset name"),
+            )
+        };
+        let (coin, gem) = (definition_id("coin"), definition_id("gem"));
+        let definition = |id: &AssetDefinitionId, name: &str| {
+            AssetDefinition::numeric(
+                id.clone(),
+                name.to_owned(),
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                Some(alpha.clone()),
+            )
+            .build(&ALICE_ID)
+        };
+        let balance = |id: &AssetDefinitionId, holder: &AccountId, quantity: u32| {
+            iroha_data_model::asset::Asset::new(
+                AssetId::new(id.clone(), holder.clone()),
+                Quantity::from(quantity),
+            )
+        };
+        let nft = |id: &str, owner: &AccountId| {
+            iroha_data_model::nft::Nft::new(id.parse().expect("fixture NFT"), Metadata::default())
+                .build(owner)
+        };
+        let world = World::with_assets(
+            [
+                Domain::new(alpha.clone()).build(&ALICE_ID),
+                Domain::new(beta.clone()).build(&ALICE_ID),
+                Domain::new(gamma.clone()).build(&BOB_ID),
+            ],
+            [
+                Account::new(ALICE_ID.clone()).build(&ALICE_ID),
+                Account::new(BOB_ID.clone()).build(&BOB_ID),
+            ],
+            [definition(&coin, "coin"), definition(&gem, "gem")],
+            [
+                balance(&coin, &ALICE_ID, 5),
+                balance(&coin, &BOB_ID, 7),
+                balance(&gem, &ALICE_ID, 3),
+                balance(&gem, &BOB_ID, 2),
+            ],
+            [
+                nft("one$alpha.universal", &ALICE_ID),
+                nft("two$alpha.universal", &ALICE_ID),
+                nft("three$gamma.universal", &BOB_ID),
+            ],
+        );
+        SelectorWorld {
+            world,
+            alpha,
+            beta,
+            gamma,
+            coin,
+            gem,
+        }
+    }
+    #[test]
+    fn definition_counts_preserve_restricted_visibility() {
+        let fixture = selector_world();
+        let view = fixture.world.view();
+        let all = DataspaceReadVisibility::all_for_tests();
+        assert_eq!(
+            definition_instance_count_from_world(&all.in_world(&view), &fixture.coin),
+            2
+        );
+        let alice_only = DataspaceReadVisibility::default().with_exact_account(
+            std::collections::BTreeSet::from([iroha_model_base::topology::DataSpaceId::UNIVERSAL]),
+            ALICE_ID.clone(),
+        );
+        assert_eq!(
+            definition_instance_count_from_world(&alice_only.in_world(&view), &fixture.coin),
+            1
+        );
+        let hidden = DataspaceReadVisibility::new(std::collections::BTreeSet::new(), false);
+        assert_eq!(
+            definition_instance_count_from_world(&hidden.in_world(&view), &fixture.coin),
+            0
+        );
     }
 
     #[test]
+    fn accounts_page_binds_domain_and_definition_selectors_into_its_cursor() {
+        let fixture = selector_world();
+        let view = fixture.world.view();
+        let all = DataspaceReadVisibility::all_for_tests();
+        let page = |domain: Option<&DomainId>,
+                    definition: Option<&AssetDefinitionId>,
+                    query: &ExplorerCursorQuery|
+         -> SelectorPage {
+            accounts_page_for_filters(&view, domain, definition, &all, query, SELECTOR_PAGE_BUDGET)
+                .map(|page| {
+                    let listed = page.items.iter().map(|item| canonical_text(item.id));
+                    (listed.collect(), page.pagination)
+                })
+        };
+        let mut accounts = [ALICE_ID.clone(), BOB_ID.clone()];
+        accounts.sort();
+        let accounts = accounts.map(|account| canonical_text(&account));
+        let expected = [accounts[0].as_str(), accounts[1].as_str()];
+
+        // Both accounts hold `coin`.
+        let by_definition = issue_selector_bound_cursor(
+            ExplorerCursorCollection::Accounts,
+            &[None, Some(canonical_text(&fixture.coin))],
+            expected,
+            |query| page(None, Some(&fixture.coin), query),
+        );
+        assert_out_of_selector_scope(page(None, Some(&fixture.gem), &by_definition));
+        assert_out_of_selector_scope(page(None, None, &by_definition));
+        assert_out_of_selector_scope(page(
+            Some(&fixture.alpha),
+            Some(&fixture.coin),
+            &by_definition,
+        ));
+
+        let unfiltered = issue_selector_bound_cursor(
+            ExplorerCursorCollection::Accounts,
+            &[None, None],
+            expected,
+            |query| page(None, None, query),
+        );
+        assert_out_of_selector_scope(page(None, Some(&fixture.coin), &unfiltered));
+
+        // The fixture binds no account to a domain, so a domain selector lists nothing and
+        // issues no cursor. Replay the cursor the route would issue under it instead.
+        let by_domain = ExplorerCursorQuery {
+            cursor: Some(selector_cursor_oracle(
+                ExplorerCursorCollection::Accounts,
+                &[Some(canonical_text(&fixture.alpha)), None],
+                expected[0],
+            )),
+            limit: 1,
+        };
+        let (listed, pagination) = page(Some(&fixture.alpha), None, &by_domain)
+            .expect("the domain selector accepts its own cursor");
+        assert!(listed.is_empty());
+        assert!(!pagination.has_more);
+        assert_out_of_selector_scope(page(Some(&fixture.beta), None, &by_domain));
+        assert_out_of_selector_scope(page(None, None, &by_domain));
+        assert_out_of_selector_scope(page(Some(&fixture.alpha), Some(&fixture.coin), &by_domain));
+    }
+    #[test]
+    fn domains_page_binds_the_owner_selector_into_its_cursor() {
+        let fixture = selector_world();
+        let view = fixture.world.view();
+        let all = DataspaceReadVisibility::all_for_tests();
+        let page = |owner: Option<&AccountId>, query: &ExplorerCursorQuery| -> SelectorPage {
+            domains_page_for_filters(&view, owner, &all, query, SELECTOR_PAGE_BUDGET).map(|page| {
+                let listed = page.items.iter().map(|item| canonical_text(item.id));
+                (listed.collect(), page.pagination)
+            })
+        };
+        let mut owned = [fixture.alpha.clone(), fixture.beta.clone()];
+        owned.sort();
+        let owned = owned.map(|domain| canonical_text(&domain));
+
+        let by_owner = issue_selector_bound_cursor(
+            ExplorerCursorCollection::Domains,
+            &[Some(canonical_text(&*ALICE_ID))],
+            [owned[0].as_str(), owned[1].as_str()],
+            |query| page(Some(&ALICE_ID), query),
+        );
+        assert_out_of_selector_scope(page(Some(&BOB_ID), &by_owner));
+        assert_out_of_selector_scope(page(None, &by_owner));
+    }
+    #[test]
+    fn asset_definitions_page_binds_domain_and_owner_selectors_into_its_cursor() {
+        let fixture = selector_world();
+        let view = fixture.world.view();
+        let all = DataspaceReadVisibility::all_for_tests();
+        let page = |domain: Option<&DomainId>,
+                    owner: Option<&AccountId>,
+                    query: &ExplorerCursorQuery|
+         -> SelectorPage {
+            asset_definitions_page_for_filters(
+                &view,
+                domain,
+                owner,
+                &all,
+                query,
+                SELECTOR_PAGE_BUDGET,
+            )
+            .map(|page| {
+                let listed = page.items.iter().map(|item| canonical_text(item.id));
+                (listed.collect(), page.pagination)
+            })
+        };
+        let mut definitions = [fixture.coin.clone(), fixture.gem.clone()];
+        definitions.sort();
+        let definitions = definitions.map(|definition| canonical_text(&definition));
+        let expected = [definitions[0].as_str(), definitions[1].as_str()];
+
+        let by_domain = issue_selector_bound_cursor(
+            ExplorerCursorCollection::AssetDefinitions,
+            &[Some(canonical_text(&fixture.alpha)), None],
+            expected,
+            |query| page(Some(&fixture.alpha), None, query),
+        );
+        assert_out_of_selector_scope(page(Some(&fixture.gamma), None, &by_domain));
+        assert_out_of_selector_scope(page(None, None, &by_domain));
+        assert_out_of_selector_scope(page(Some(&fixture.alpha), Some(&ALICE_ID), &by_domain));
+
+        let by_owner = issue_selector_bound_cursor(
+            ExplorerCursorCollection::AssetDefinitions,
+            &[None, Some(canonical_text(&*ALICE_ID))],
+            expected,
+            |query| page(None, Some(&ALICE_ID), query),
+        );
+        assert_out_of_selector_scope(page(None, Some(&BOB_ID), &by_owner));
+        assert_out_of_selector_scope(page(None, None, &by_owner));
+        assert_out_of_selector_scope(page(Some(&fixture.alpha), Some(&ALICE_ID), &by_owner));
+    }
+    #[test]
+    fn assets_page_binds_owner_definition_and_asset_selectors_into_its_cursor() {
+        let fixture = selector_world();
+        let view = fixture.world.view();
+        let all = DataspaceReadVisibility::all_for_tests();
+        let page = |owner: Option<&AccountId>,
+                    definition: Option<&AssetDefinitionId>,
+                    asset: Option<&AssetId>,
+                    query: &ExplorerCursorQuery|
+         -> SelectorPage {
+            assets_page_for_filters(
+                &view,
+                owner,
+                definition,
+                asset,
+                &all,
+                query,
+                SELECTOR_PAGE_BUDGET,
+            )
+            .map(|page| {
+                let listed = page.items.iter().map(|item| canonical_text(item.id));
+                (listed.collect(), page.pagination)
+            })
+        };
+        let assets = selector_world_assets(&fixture);
+        let texts = |keep: &dyn Fn(&AssetId) -> bool| -> Vec<String> {
+            let kept = assets.iter().filter(|asset| keep(asset));
+            kept.map(canonical_text).collect()
+        };
+
+        let held_by_alice = texts(&|asset| asset.account() == &*ALICE_ID);
+        let by_owner = issue_selector_bound_cursor(
+            ExplorerCursorCollection::Assets,
+            &[Some(canonical_text(&*ALICE_ID)), None, None],
+            [held_by_alice[0].as_str(), held_by_alice[1].as_str()],
+            |query| page(Some(&ALICE_ID), None, None, query),
+        );
+        assert_out_of_selector_scope(page(Some(&BOB_ID), None, None, &by_owner));
+        assert_out_of_selector_scope(page(None, None, None, &by_owner));
+        assert_out_of_selector_scope(page(Some(&ALICE_ID), Some(&fixture.coin), None, &by_owner));
+        assert_out_of_selector_scope(page(Some(&ALICE_ID), None, Some(&assets[3]), &by_owner));
+
+        let coins = texts(&|asset| asset.definition() == &fixture.coin);
+        let by_definition = issue_selector_bound_cursor(
+            ExplorerCursorCollection::Assets,
+            &[None, Some(canonical_text(&fixture.coin)), None],
+            [coins[0].as_str(), coins[1].as_str()],
+            |query| page(None, Some(&fixture.coin), None, query),
+        );
+        assert_out_of_selector_scope(page(None, Some(&fixture.gem), None, &by_definition));
+        assert_out_of_selector_scope(page(None, None, None, &by_definition));
+        assert_out_of_selector_scope(page(
+            Some(&ALICE_ID),
+            Some(&fixture.coin),
+            None,
+            &by_definition,
+        ));
+
+        // An exact-asset selector lists at most one record and so issues no cursor. Replay
+        // the cursor the route would issue under it after a preceding key instead.
+        let (first, last) = (&assets[0], &assets[3]);
+        let by_asset = ExplorerCursorQuery {
+            cursor: Some(selector_cursor_oracle(
+                ExplorerCursorCollection::Assets,
+                &[None, None, Some(canonical_text(last))],
+                &canonical_text(first),
+            )),
+            limit: 1,
+        };
+        let (listed, pagination) = page(None, None, Some(last), &by_asset)
+            .expect("the asset selector accepts its own cursor");
+        assert_eq!(listed, [canonical_text(last)]);
+        assert!(!pagination.has_more);
+        assert_out_of_selector_scope(page(None, None, Some(&assets[1]), &by_asset));
+        assert_out_of_selector_scope(page(None, None, None, &by_asset));
+        assert_out_of_selector_scope(page(None, Some(last.definition()), None, &by_asset));
+    }
+    #[test]
+    fn nfts_page_binds_owner_and_domain_selectors_into_its_cursor() {
+        let fixture = selector_world();
+        let view = fixture.world.view();
+        let all = DataspaceReadVisibility::all_for_tests();
+        let page = |owner: Option<&AccountId>,
+                    domain: Option<&DomainId>,
+                    query: &ExplorerCursorQuery|
+         -> SelectorPage {
+            nfts_page_for_filters(&view, owner, domain, &all, query, SELECTOR_PAGE_BUDGET).map(
+                |page| {
+                    let listed = page.items.iter().map(|item| canonical_text(item.id));
+                    (listed.collect(), page.pagination)
+                },
+            )
+        };
+        let mut nfts: [NftId; 2] = ["one$alpha.universal", "two$alpha.universal"]
+            .map(|id| id.parse().expect("fixture NFT"));
+        nfts.sort();
+        let nfts = nfts.map(|nft| canonical_text(&nft));
+        let expected = [nfts[0].as_str(), nfts[1].as_str()];
+
+        let by_owner = issue_selector_bound_cursor(
+            ExplorerCursorCollection::Nfts,
+            &[Some(canonical_text(&*ALICE_ID)), None],
+            expected,
+            |query| page(Some(&ALICE_ID), None, query),
+        );
+        assert_out_of_selector_scope(page(Some(&BOB_ID), None, &by_owner));
+        assert_out_of_selector_scope(page(None, None, &by_owner));
+        assert_out_of_selector_scope(page(Some(&ALICE_ID), Some(&fixture.alpha), &by_owner));
+
+        let by_domain = issue_selector_bound_cursor(
+            ExplorerCursorCollection::Nfts,
+            &[None, Some(canonical_text(&fixture.alpha))],
+            expected,
+            |query| page(None, Some(&fixture.alpha), query),
+        );
+        assert_out_of_selector_scope(page(None, Some(&fixture.gamma), &by_domain));
+        assert_out_of_selector_scope(page(None, None, &by_domain));
+        assert_out_of_selector_scope(page(Some(&ALICE_ID), Some(&fixture.alpha), &by_domain));
+    }
+    #[test]
+    fn rwas_page_binds_owner_and_domain_selectors_into_its_cursor() {
+        let SelectorWorld {
+            world,
+            alpha,
+            gamma,
+            ..
+        } = selector_world();
+        let state = iroha_core::state::State::new_with_pre_genesis_nexus_for_testing(
+            world,
+            iroha_config::parameters::actual::Nexus::default(),
+            iroha_core::query::store::LiveQueryStore::start_test(),
+        );
+        register_rwa_lots_for_tests(
+            &state,
+            &[
+                (&alpha, &ALICE_ID, 7),
+                (&alpha, &ALICE_ID, 9),
+                (&gamma, &BOB_ID, 5),
+            ],
+        );
+        let view = state.world_view();
+        let all = DataspaceReadVisibility::all_for_tests();
+        let page = |owner: Option<&AccountId>,
+                    domain: Option<&DomainId>,
+                    query: &ExplorerCursorQuery|
+         -> SelectorPage {
+            rwas_page_for_filters(&view, owner, domain, &all, query, SELECTOR_PAGE_BUDGET).map(
+                |page| {
+                    let listed = page.items.iter().map(|item| item.id.0.to_string());
+                    (listed.collect(), page.pagination)
+                },
+            )
+        };
+        // `RegisterRwa` generates the identifiers: read ALICE's two `alpha` lots back from
+        // the primary table, which iterates in key order.
+        let lots: Vec<String> = view
+            .rwas_iter()
+            .filter(|lot| lot.value().owned_by == *ALICE_ID && lot.id().domain() == &alpha)
+            .map(|lot| lot.id().to_string())
+            .collect();
+        assert_eq!(lots.len(), 2);
+        assert_eq!(view.rwas_iter().count(), 3);
+        let expected = [lots[0].as_str(), lots[1].as_str()];
+
+        let by_owner = issue_selector_bound_cursor(
+            ExplorerCursorCollection::Rwas,
+            &[Some(canonical_text(&*ALICE_ID)), None],
+            expected,
+            |query| page(Some(&ALICE_ID), None, query),
+        );
+        assert_out_of_selector_scope(page(Some(&BOB_ID), None, &by_owner));
+        assert_out_of_selector_scope(page(None, None, &by_owner));
+        assert_out_of_selector_scope(page(Some(&ALICE_ID), Some(&alpha), &by_owner));
+
+        let by_domain = issue_selector_bound_cursor(
+            ExplorerCursorCollection::Rwas,
+            &[None, Some(canonical_text(&alpha))],
+            expected,
+            |query| page(None, Some(&alpha), query),
+        );
+        assert_out_of_selector_scope(page(None, Some(&gamma), &by_domain));
+        assert_out_of_selector_scope(page(None, None, &by_domain));
+        assert_out_of_selector_scope(page(Some(&ALICE_ID), Some(&alpha), &by_domain));
+    }
+    #[test]
+    fn explorer_selection_admits_exact_layout_before_projecting() {
+        let projected = std::cell::Cell::new(0);
+        let bytes = 2 * std::mem::size_of::<u32>();
+        let select = |budget| {
+            collect_explorer_cursor_page(
+                0_u32..3,
+                2,
+                budget,
+                |candidate| *candidate,
+                |_| true,
+                |_| true,
+                |candidate| {
+                    projected.set(projected.get() + 1);
+                    Ok(candidate)
+                },
+            )
+        };
+        assert_eq!(
+            select(bytes - 1).unwrap_err(),
+            ExplorerCursorError::ByteLimitExceeded
+        );
+        assert_eq!(projected.get(), 0);
+        let (page, usage) = norito::core::with_decode_limits_measured(
+            norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, bytes, 32),
+            || select(bytes),
+        );
+        let page = page.unwrap();
+        assert_eq!(page.items, [0, 1]);
+        assert_eq!(page.items.capacity(), 2);
+        assert_eq!(usage.total_allocated_bytes(), bytes);
+    }
+    #[test]
     fn block_dto_counts_rejections() {
-        let chain: ChainId = "test-chain".parse().expect("valid chain id");
-        let tx = TransactionBuilder::new(chain, ALICE_ID.clone())
-            .with_instructions(iter::empty::<iroha_data_model::isi::InstructionBox>())
-            .sign(ALICE_KEYPAIR.private_key());
-        let header = BlockHeader::new(nonzero!(3_u64), None, None, None, 1_700_000_000_000, 0);
+        let tx = TransactionBuilder::new(
+            test_network_id(),
+            ALICE_ID.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .with_instructions(iter::empty::<iroha_data_model::isi::InstructionBox>())
+        .sign(ALICE_KEYPAIR.private_key());
+        let header = BlockHeader::new(nonzero!(3_u64), None, None, 1_700_000_000_000, 0);
         let mut builder = BlockBuilder::new(header);
         builder.push_transaction(tx);
-        builder.push_result(TransactionResultInner::Err(
-            TransactionRejectionReason::Validation(ValidationFail::InternalError(
-                "boom".to_string(),
-            )),
-        ));
-        let block = builder.build_with_signature(0, ALICE_KEYPAIR.private_key());
-
-        let dto = ExplorerBlockDto::from_block(&block);
+        let mut block = builder.build_with_signature(0, ALICE_KEYPAIR.private_key());
+        crate::test_utils::attach_fixture_execution_outputs(
+            &mut block,
+            vec![
+                iroha_data_model::block::execution_output::ExecutionOutputV1::Network(
+                    iroha_data_model::block::execution_output::NetworkExecutionOutputV1 {
+                        input_index: 0,
+                        result: iroha_data_model::transaction::TransactionResult::new(Err(
+                            TransactionRejectionReason::Validation(ValidationFail::InternalError(
+                                "boom".to_string(),
+                            )),
+                        )),
+                        completions: vec![],
+                    },
+                ),
+            ],
+        );
+        let dto = crate::explorer_history::HistoryBlockRow::from_block(&block, |_| true);
         assert_eq!(dto.height, 3);
         assert_eq!(dto.transactions_total, 1);
         assert_eq!(dto.transactions_rejected, 1);
-        assert_eq!(dto.created_at, "2023-11-14T22:13:20Z");
+        assert_eq!(
+            json::to_value(&dto.created_at).unwrap().as_str(),
+            Some("2023-11-14T22:13:20Z")
+        );
         assert!(dto.transactions_hash.is_some());
     }
-
+    #[test]
+    fn block_dto_from_hash_only_reports_verified_hash_fields() {
+        let prev_hash = HashOf::<BlockHeader>::from_untyped_unchecked(
+            iroha_crypto::Hash::prehashed([0x11; iroha_crypto::Hash::LENGTH]),
+        );
+        let hash = HashOf::<BlockHeader>::from_untyped_unchecked(iroha_crypto::Hash::prehashed(
+            [0x22; iroha_crypto::Hash::LENGTH],
+        ));
+        let dto =
+            crate::explorer_history::HistoryBlockRow::from_hash_only(2, hash, Some(prev_hash));
+        assert_eq!(dto.height, 2);
+        assert_eq!(dto.hash, hash);
+        assert_eq!(dto.prev_block_hash, Some(prev_hash));
+        assert_eq!(json::to_value(&dto.created_at).unwrap().as_str(), Some(""));
+        assert_eq!(dto.transactions_hash, None);
+        assert_eq!(dto.transactions_rejected, 0);
+        assert_eq!(dto.transactions_total, 0);
+    }
+    #[test]
+    fn block_dto_counts_sealed_commitment_entrypoints() {
+        let network_id = test_network_id();
+        let tx = TransactionBuilder::new(
+            network_id,
+            ALICE_ID.clone(),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .sign(ALICE_KEYPAIR.private_key());
+        let reveal_deadline_height = 5;
+        let commitment =
+            iroha_data_model::transaction::signed::compute_sealed_transaction_commitment(
+                &network_id,
+                &tx,
+                [0x41; 32],
+                reveal_deadline_height,
+            );
+        let payload = iroha_data_model::transaction::signed::SealedTransactionCommitmentPayload {
+            network_id,
+            authority: ALICE_ID.clone(),
+            commitment,
+            reveal_after_height: 2,
+            reveal_deadline_height,
+            nonce: None,
+        };
+        let sealed_commitment =
+            iroha_data_model::transaction::signed::SignedSealedTransactionCommitment::sign(
+                payload,
+                ALICE_KEYPAIR.private_key(),
+            );
+        let header = BlockHeader::new(nonzero!(4_u64), None, None, 1_700_000_001_000, 0);
+        let mut builder = BlockBuilder::new(header);
+        builder.push_sealed_transaction_commitment(sealed_commitment);
+        let mut block = builder.build_with_signature(0, ALICE_KEYPAIR.private_key());
+        crate::test_utils::attach_fixture_execution_outputs(
+            &mut block,
+            vec![
+                iroha_data_model::block::execution_output::ExecutionOutputV1::Network(
+                    iroha_data_model::block::execution_output::NetworkExecutionOutputV1 {
+                        input_index: 0,
+                        result: iroha_data_model::transaction::TransactionResult::new(Err(
+                            TransactionRejectionReason::Validation(ValidationFail::InternalError(
+                                "boom".to_string(),
+                            )),
+                        )),
+                        completions: vec![],
+                    },
+                ),
+            ],
+        );
+        let dto = crate::explorer_history::HistoryBlockRow::from_block(&block, |_| true);
+        assert_eq!(dto.height, 4);
+        assert_eq!(dto.transactions_total, 1);
+        assert_eq!(dto.transactions_rejected, 1);
+        assert!(dto.transactions_hash.is_some());
+    }
     #[test]
     fn timestamp_format_handles_epoch() {
         let formatted = block_created_at(Duration::from_millis(0));
         assert_eq!(formatted, "1970-01-01T00:00:00Z");
     }
-
     #[test]
     fn network_metrics_json_serializes_valid_timestamp_once() {
         let timestamp = "2026-02-16T17:14:37.843Z";
-        let dto = ExplorerNetworkMetricsDto {
+        let mut dto = ExplorerNetworkMetricsDto {
             peers: 4,
             domains: 8,
             accounts: 258,
@@ -1895,439 +3907,30 @@ mod tests {
             transactions_accepted: 405,
             transactions_rejected: 61,
             block: 422,
-            block_created_at: Some(timestamp.to_string()),
+            block_created_at: Some(crate::explorer_history::HistoryTime(Duration::from_millis(
+                1_771_262_077_843,
+            ))),
             finalized_block: 422,
             avg_commit_time: Some(ExplorerDurationDto { ms: 302 }),
             avg_block_time: Some(ExplorerDurationDto { ms: 877_364 }),
         };
-
-        let bytes = norito::json::to_vec(&dto).expect("metrics dto should serialize");
-        let encoded = String::from_utf8(bytes).expect("metrics payload should be utf-8");
-        assert!(
-            norito::json::from_str::<Value>(&encoded).is_ok(),
-            "serialized metrics json must be parseable"
-        );
+        let bytes = norito::json::to_json_bounded_boxed(&dto, 4096)
+            .expect("metrics dto should serialize within its finite response");
+        let encoded = std::str::from_utf8(&bytes).expect("metrics payload should be utf-8");
+        let payload = norito::json::from_str::<Value>(encoded)
+            .expect("serialized metrics json must be parseable");
+        assert_eq!(payload["block_created_at"].as_str(), Some(timestamp));
         assert_eq!(
             encoded.matches(timestamp).count(),
             1,
             "timestamp should appear exactly once in serialized payload"
         );
+        assert!(norito::json::to_json_bounded_boxed(&dto, encoded.len() - 1).is_err());
+        dto.block_created_at = None;
+        let payload = norito::json::to_value(&dto).expect("metrics without a finalized block");
+        assert!(payload["block_created_at"].is_null());
     }
-
-    #[test]
-    fn transaction_summary_reflects_status() {
-        let chain: ChainId = "test-chain".parse().expect("valid chain id");
-        let tx = TransactionBuilder::new(chain, ALICE_ID.clone())
-            .with_instructions(iter::empty::<iroha_data_model::isi::InstructionBox>())
-            .sign(ALICE_KEYPAIR.private_key());
-        let result = TransactionResult(Ok(DataTriggerSequence::default()));
-        let dto = transaction_summary_dto(&tx, 5, &result);
-        assert_eq!(dto.block, 5);
-        assert_eq!(dto.authority, ALICE_ID.to_string());
-        assert_eq!(dto.status, "Committed");
-    }
-
-    #[test]
-    fn transaction_detail_includes_rejection_reason() {
-        let chain: ChainId = "test-chain".parse().expect("valid chain id");
-        let mut metadata = Metadata::default();
-        metadata.insert(
-            "purpose".parse().unwrap(),
-            json::Value::String("test".into()),
-        );
-        let mut builder = TransactionBuilder::new(chain, ALICE_ID.clone())
-            .with_instructions(iter::empty::<iroha_data_model::isi::InstructionBox>())
-            .with_metadata(metadata);
-        builder.set_creation_time(StdDuration::from_millis(1_700_000_000));
-        builder
-            .set_ttl(StdDuration::from_secs(30))
-            .set_nonce(NonZeroU32::new(7).expect("nonce"));
-        let tx = builder.sign(ALICE_KEYPAIR.private_key());
-        let rejection = TransactionRejectionReason::Validation(ValidationFail::TooComplex);
-        let result = TransactionResult(Err(rejection));
-        let dto = transaction_detail_dto(&tx, 12, &result);
-        assert_eq!(dto.block, 12);
-        assert_eq!(dto.status, "Rejected");
-        assert_eq!(dto.authority, ALICE_ID.to_string());
-        assert_eq!(dto.nonce, Some(7));
-        assert!(dto.time_to_live.is_some());
-        assert_eq!(
-            dto.metadata.get("purpose").and_then(Value::as_str),
-            Some("test")
-        );
-        assert!(dto.rejection_reason.is_some());
-
-        let serialized = json::to_value(dto.rejection_reason.as_ref().expect("rejection reason"))
-            .expect("rejection reason dto should serialize");
-        match serialized {
-            Value::Object(map) => {
-                assert!(map.contains_key("encoded"));
-                assert!(map.contains_key("message"));
-                assert!(!map.contains_key("scale"));
-                let message = map
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .expect("message should be serialized as string");
-                assert!(
-                    message.contains("Validation failed"),
-                    "message should include the root rejection reason"
-                );
-                assert!(
-                    message.contains("Operation is too complex"),
-                    "message should include the nested validation detail"
-                );
-            }
-            _ => panic!("rejection reason should serialize into object"),
-        }
-    }
-
-    #[test]
-    fn transaction_detail_includes_repetition_error_context_in_message() {
-        let chain: ChainId = "test-chain".parse().expect("valid chain id");
-        let tx = TransactionBuilder::new(chain, ALICE_ID.clone())
-            .with_instructions(iter::empty::<iroha_data_model::isi::InstructionBox>())
-            .sign(ALICE_KEYPAIR.private_key());
-        let rejection = TransactionRejectionReason::Validation(ValidationFail::InstructionFailed(
-            isi::error::InstructionExecutionError::Repetition(isi::error::RepetitionError {
-                instruction: isi::InstructionType::Register,
-                id: iroha_data_model::IdBox::DomainId(
-                    DomainId::try_new("acme", "universal").expect("domain id"),
-                ),
-            }),
-        ));
-        let result = TransactionResult(Err(rejection));
-        let dto = transaction_detail_dto(&tx, 21, &result);
-
-        let message = dto
-            .rejection_reason
-            .as_ref()
-            .map(|reason| reason.message.as_str())
-            .expect("rejection message should be present");
-        assert!(
-            message.contains("Validation failed: Instruction execution failed"),
-            "message should preserve validation and instruction context"
-        );
-        assert!(
-            message.contains("acme"),
-            "message should include repeated identifier details"
-        );
-    }
-
-    #[test]
-    fn transaction_detail_includes_contract_call_payload() {
-        let chain: ChainId = "test-chain".parse().expect("valid chain id");
-        let contract_address = ContractAddress::derive(0, &ALICE_ID, 1, DataSpaceId::UNIVERSAL)
-            .expect("contract address");
-        let mut payload = Map::new();
-        payload.insert("amount".to_string(), Value::Number(5_u64.into()));
-        let tx = TransactionBuilder::new(chain, ALICE_ID.clone())
-            .with_executable(Executable::ContractCall(ContractInvocation {
-                contract_address: contract_address.clone(),
-                entrypoint: "contribute".to_string(),
-                payload: Some(iroha_primitives::json::Json::new(Value::Object(payload))),
-            }))
-            .sign(ALICE_KEYPAIR.private_key());
-        let result = TransactionResult(Ok(DataTriggerSequence::default()));
-        let dto = transaction_detail_dto(&tx, 9, &result);
-
-        assert_eq!(dto.executable, "ContractCall");
-        match dto.executable_payload {
-            Value::Object(map) => {
-                assert_eq!(
-                    map.get("contract_address").and_then(Value::as_str),
-                    Some(contract_address.as_ref())
-                );
-                assert_eq!(
-                    map.get("entrypoint").and_then(Value::as_str),
-                    Some("contribute")
-                );
-                let payload = map
-                    .get("payload")
-                    .and_then(Value::as_object)
-                    .expect("contract call payload should be serialized as object");
-                assert_eq!(payload.get("amount").and_then(Value::as_u64), Some(5));
-            }
-            other => panic!("unexpected executable payload: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn accounts_page_filters_by_domain_and_definition() {
-        let def_id: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let mut aggregates = ExplorerAggregates::default();
-        aggregates.account_counters.insert(
-            ALICE_ID.clone(),
-            AccountCounters {
-                domains: 1,
-                assets: 2,
-                nfts: 0,
-            },
-        );
-        aggregates.account_counters.insert(
-            BOB_ID.clone(),
-            AccountCounters {
-                domains: 0,
-                assets: 1,
-                nfts: 0,
-            },
-        );
-        let mut holders = BTreeSet::new();
-        holders.insert(ALICE_ID.clone());
-        aggregates
-            .definition_holders
-            .insert(def_id.clone(), holders);
-
-        let alice_details = Owned::new(AccountDetails::new(
-            Metadata::default(),
-            None,
-            None,
-            Vec::new(),
-        ));
-        let bob_details = Owned::new(AccountDetails::new(
-            Metadata::default(),
-            None,
-            None,
-            Vec::new(),
-        ));
-        let alice_id = ALICE_ID.clone();
-        let bob_id = BOB_ID.clone();
-        let domain_filter: DomainId =
-            DomainId::try_new("wonderland", "universal").expect("domain id");
-        aggregates
-            .account_domains
-            .entry(alice_id.clone())
-            .or_default()
-            .insert(domain_filter.clone());
-        let accounts = vec![
-            Ref::new(&alice_id, &alice_details),
-            Ref::new(&bob_id, &bob_details),
-        ];
-
-        let page = accounts_page(
-            accounts,
-            &aggregates,
-            Some(&domain_filter),
-            Some(&def_id),
-            1,
-            10,
-        );
-        assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].id, alice_id.to_string());
-        assert_eq!(page.items[0].owned_assets, 2);
-        assert_eq!(page.pagination.total_items, 1);
-    }
-
-    #[test]
-    fn assets_page_filters_by_owner_and_definition() {
-        let rose_def: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let lily_def: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "lily".parse().unwrap(),
-        );
-        let alice_asset_id = AssetId::new(rose_def.clone(), ALICE_ID.clone());
-        let bob_asset_id = AssetId::new(lily_def.clone(), BOB_ID.clone());
-        let alice_value = Owned::new(Numeric::from(10u32));
-        let bob_value = Owned::new(Numeric::from(5u32));
-
-        let owned_page = assets_page(
-            vec![
-                Ref::new(&alice_asset_id, &alice_value),
-                Ref::new(&bob_asset_id, &bob_value),
-            ],
-            Some(&*ALICE_ID),
-            None,
-            None,
-            1,
-            10,
-        );
-        assert_eq!(owned_page.items.len(), 1);
-        assert_eq!(owned_page.items[0].id, alice_asset_id.to_string());
-
-        let definition_page = assets_page(
-            vec![
-                Ref::new(&alice_asset_id, &alice_value),
-                Ref::new(&bob_asset_id, &bob_value),
-            ],
-            None,
-            Some(&lily_def),
-            None,
-            1,
-            10,
-        );
-        assert_eq!(definition_page.items.len(), 1);
-        assert_eq!(definition_page.items[0].id, bob_asset_id.to_string());
-    }
-
-    #[test]
-    fn assets_page_filters_by_asset_id() {
-        let rose_def: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
-        );
-        let alice_asset_id = AssetId::new(rose_def.clone(), ALICE_ID.clone());
-        let bob_asset_id = AssetId::new(rose_def, BOB_ID.clone());
-        let alice_value = Owned::new(Numeric::from(10u32));
-        let bob_value = Owned::new(Numeric::from(5u32));
-
-        let page = assets_page(
-            vec![
-                Ref::new(&alice_asset_id, &alice_value),
-                Ref::new(&bob_asset_id, &bob_value),
-            ],
-            None,
-            None,
-            Some(&alice_asset_id),
-            1,
-            10,
-        );
-        assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].id, alice_asset_id.to_string());
-    }
-
-    #[test]
-    fn nfts_page_filters_by_owner_and_domain() {
-        let nft_alpha: NftId = "alpha$wonderland.universal".parse().expect("nft id");
-        let nft_beta: NftId = "beta$garden_of_live_flowers.universal"
-            .parse()
-            .expect("nft id");
-        let mut alpha_data = NftData {
-            content: Metadata::default(),
-            owned_by: ALICE_ID.clone(),
-        };
-        alpha_data.content.insert(
-            "series".parse().unwrap(),
-            json::Value::String("alpha".into()),
-        );
-        let alpha_value = Owned::new(alpha_data);
-        let beta_value = Owned::new(NftData {
-            content: Metadata::default(),
-            owned_by: BOB_ID.clone(),
-        });
-
-        let owner_page = nfts_page(
-            vec![
-                Ref::new(&nft_alpha, &alpha_value),
-                Ref::new(&nft_beta, &beta_value),
-            ],
-            Some(&*ALICE_ID),
-            None,
-            1,
-            10,
-        );
-        assert_eq!(owner_page.items.len(), 1);
-        assert_eq!(owner_page.items[0].id, nft_alpha.to_string());
-
-        let domain_filter = nft_beta.domain().clone();
-        let domain_page = nfts_page(
-            vec![
-                Ref::new(&nft_alpha, &alpha_value),
-                Ref::new(&nft_beta, &beta_value),
-            ],
-            None,
-            Some(&domain_filter),
-            1,
-            10,
-        );
-        assert_eq!(domain_page.items.len(), 1);
-        assert_eq!(domain_page.items[0].id, nft_beta.to_string());
-    }
-
-    #[test]
-    fn rwas_page_filters_by_owner_and_domain() {
-        let rwa_alpha: RwaId = format!(
-            "{}$wonderland.universal",
-            iroha_crypto::Hash::prehashed([7; iroha_crypto::Hash::LENGTH])
-        )
-        .parse()
-        .expect("rwa id");
-        let rwa_alpha_parent: RwaId = format!(
-            "{}$wonderland.universal",
-            iroha_crypto::Hash::prehashed([9; iroha_crypto::Hash::LENGTH])
-        )
-        .parse()
-        .expect("rwa parent id");
-        let rwa_beta: RwaId = format!(
-            "{}$garden_of_live_flowers.universal",
-            iroha_crypto::Hash::prehashed([8; iroha_crypto::Hash::LENGTH])
-        )
-        .parse()
-        .expect("rwa id");
-
-        let mut alpha_data = RwaData {
-            quantity: "10".parse().unwrap(),
-            spec: iroha_primitives::numeric::NumericSpec::integer(),
-            primary_reference: "https://example.test/rwa/alpha".to_owned(),
-            status: Some("vaulted".parse().unwrap()),
-            metadata: Metadata::default(),
-            parents: vec![RwaParentRef::new(
-                rwa_alpha_parent.clone(),
-                "4".parse().unwrap(),
-            )],
-            controls: RwaControlPolicy::default(),
-            owned_by: ALICE_ID.clone(),
-            is_frozen: false,
-            held_quantity: Numeric::zero(),
-        };
-        alpha_data.metadata.insert(
-            "series".parse().unwrap(),
-            json::Value::String("alpha".into()),
-        );
-        let alpha_value = Owned::new(alpha_data);
-        let beta_value = Owned::new(RwaData {
-            quantity: "6".parse().unwrap(),
-            spec: iroha_primitives::numeric::NumericSpec::integer(),
-            primary_reference: "https://example.test/rwa/beta".to_owned(),
-            status: None,
-            metadata: Metadata::default(),
-            parents: Vec::new(),
-            controls: RwaControlPolicy::default(),
-            owned_by: BOB_ID.clone(),
-            is_frozen: true,
-            held_quantity: "2".parse().unwrap(),
-        });
-
-        let owner_page = rwas_page(
-            vec![
-                Ref::new(&rwa_alpha, &alpha_value),
-                Ref::new(&rwa_beta, &beta_value),
-            ],
-            Some(&*ALICE_ID),
-            None,
-            1,
-            10,
-        );
-        assert_eq!(owner_page.items.len(), 1);
-        assert_eq!(owner_page.items[0].id, rwa_alpha.to_string());
-        assert_eq!(owner_page.items[0].parents.len(), 1);
-        assert_eq!(
-            owner_page.items[0].parents[0].rwa,
-            rwa_alpha_parent.to_string()
-        );
-        assert_eq!(owner_page.items[0].parents[0].quantity, "4");
-
-        let domain_filter = rwa_beta.domain().clone();
-        let domain_page = rwas_page(
-            vec![
-                Ref::new(&rwa_alpha, &alpha_value),
-                Ref::new(&rwa_beta, &beta_value),
-            ],
-            None,
-            Some(&domain_filter),
-            1,
-            10,
-        );
-        assert_eq!(domain_page.items.len(), 1);
-        assert_eq!(domain_page.items[0].id, rwa_beta.to_string());
-        assert_eq!(domain_page.items[0].held_quantity, "2");
-        assert!(domain_page.items[0].is_frozen);
-    }
-
+    include!("explorer_history_projection_tests.rs");
     #[test]
     fn instruction_kind_classifies_register_and_transfer() {
         let register = Register::domain(iroha_data_model::domain::Domain::new(
@@ -2338,153 +3941,33 @@ mod tests {
             instruction_kind(&register_box),
             ExplorerInstructionKind::Register
         );
-
-        let asset_def: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("wonderland", "universal").unwrap(),
-            "rose".parse().unwrap(),
+        let asset_def: AssetDefinitionId =
+            iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+                DomainId::try_new("wonderland", "universal").unwrap(),
+                "rose".parse().unwrap(),
+            );
+        let direct_registration: InstructionBox =
+            iroha_data_model::isi::RegisterDataspaceAssetDefinition::new(
+                DataSpaceId::new(7),
+                AssetDefinition::numeric(
+                    asset_def.clone(),
+                    "Rose",
+                    iroha_data_model::asset::AssetBalancePolicy::DataspaceRestricted,
+                    None,
+                ),
+            )
+            .expect("valid direct registration")
+            .into();
+        assert_eq!(
+            instruction_kind(&direct_registration),
+            ExplorerInstructionKind::Register
         );
         let asset_id = AssetId::new(asset_def.clone(), ALICE_ID.clone());
-        let transfer = Transfer::asset_numeric(asset_id, 1u32, BOB_ID.clone());
+        let transfer = Transfer::asset_quantity(asset_id, 1u32, BOB_ID.clone());
         let transfer_box: InstructionBox = transfer.into();
         assert_eq!(
             instruction_kind(&transfer_box),
             ExplorerInstructionKind::Transfer
         );
-    }
-
-    #[test]
-    fn fallback_structured_payload_uses_wire_variant_for_unmapped_isi() {
-        let instruction: InstructionBox = iroha_data_model::isi::AddSignatory::new(
-            ALICE_ID.clone(),
-            ALICE_KEYPAIR.public_key().clone(),
-        )
-        .into();
-        let kind = instruction_kind(&instruction);
-        assert_eq!(kind, ExplorerInstructionKind::Custom);
-
-        let dto = instruction_box_dto(&instruction, kind);
-        match dto.json {
-            Value::Object(mut map) => {
-                let payload = map.remove("payload").expect("payload");
-                assert_eq!(
-                    payload
-                        .get("variant")
-                        .and_then(Value::as_str)
-                        .expect("variant"),
-                    "AddSignatory"
-                );
-                assert!(
-                    payload
-                        .get("value")
-                        .and_then(|value| value.get("wire_id"))
-                        .and_then(Value::as_str)
-                        .expect("wire_id")
-                        .contains("AddSignatory")
-                );
-            }
-            _ => panic!("instruction payload should be a structured object"),
-        }
-    }
-
-    #[test]
-    fn instruction_dto_uses_wire_variant_for_unmapped_isi_kind() {
-        let instruction: InstructionBox = iroha_data_model::isi::AddSignatory::new(
-            ALICE_ID.clone(),
-            ALICE_KEYPAIR.public_key().clone(),
-        )
-        .into();
-        let kind = instruction_kind(&instruction);
-        assert_eq!(kind, ExplorerInstructionKind::Custom);
-
-        let chain: ChainId = "test-chain".parse().expect("chain id");
-        let tx = TransactionBuilder::new(chain, ALICE_ID.clone())
-            .with_instructions(core::iter::once(instruction.clone()))
-            .sign(ALICE_KEYPAIR.private_key());
-        let result = TransactionResult(Ok(DataTriggerSequence::default()));
-        let dto = instruction_dto_with_kind(&tx, 7, &result, &instruction, kind, 0);
-        assert_eq!(dto.kind, "AddSignatory");
-    }
-
-    #[test]
-    fn instruction_box_dto_wraps_payload_and_encoded() {
-        let register = Register::domain(iroha_data_model::domain::Domain::new(
-            DomainId::try_new("payload", "universal").expect("domain id"),
-        ));
-        let instruction: InstructionBox = register.into();
-        let dto = instruction_box_dto(&instruction, ExplorerInstructionKind::Register);
-        assert!(dto.encoded.starts_with("0x"));
-
-        let serialized = json::to_value(&dto).expect("instruction box dto should serialize");
-        match serialized {
-            Value::Object(map) => {
-                assert!(map.contains_key("encoded"));
-                assert!(!map.contains_key("scale"));
-            }
-            _ => panic!("instruction box dto should serialize into object"),
-        }
-
-        match dto.json {
-            Value::Object(map) => {
-                assert_eq!(
-                    map.get("kind")
-                        .and_then(Value::as_str)
-                        .expect("kind string"),
-                    "Register"
-                );
-                assert!(map.contains_key("payload"));
-                assert!(map.contains_key("wire_id"));
-                assert!(map.contains_key("encoded"));
-            }
-            _ => panic!("instruction payload should serialize into object"),
-        }
-    }
-
-    #[test]
-    fn custom_instruction_payload_preserves_json_body() {
-        let mut args = Map::new();
-        args.insert("foo".to_string(), Value::from(1_u64));
-        let mut root = Map::new();
-        root.insert("kind".to_string(), Value::String("Demo".to_string()));
-        root.insert("args".to_string(), Value::Object(args));
-        let payload = iroha_primitives::json::Json::new(Value::Object(root));
-        let custom = CustomInstruction::new(payload);
-        let instruction: InstructionBox = custom.into();
-        let dto = instruction_box_dto(&instruction, ExplorerInstructionKind::Custom);
-        match dto.json {
-            Value::Object(mut map) => {
-                let kind_value = map.remove("kind").expect("kind string");
-                assert_eq!(kind_value.as_str().expect("kind string"), "Custom");
-                let payload = map
-                    .remove("payload")
-                    .expect("payload")
-                    .get("value")
-                    .cloned()
-                    .expect("value key");
-                assert!(payload.get("args").is_some());
-            }
-            _ => panic!("custom payload should be a structured object"),
-        }
-    }
-
-    #[test]
-    fn instruction_dto_carries_index() {
-        let register = Register::domain(iroha_data_model::domain::Domain::new(
-            DomainId::try_new("index_test", "universal").expect("domain id"),
-        ));
-        let instruction = InstructionBox::from(register);
-        let chain: ChainId = "test-chain".parse().expect("chain id");
-        let tx = TransactionBuilder::new(chain, ALICE_ID.clone())
-            .with_instructions(core::iter::once(instruction.clone()))
-            .sign(ALICE_KEYPAIR.private_key());
-        let result = TransactionResult(Ok(DataTriggerSequence::default()));
-        let dto = instruction_dto_with_kind(
-            &tx,
-            5,
-            &result,
-            &instruction,
-            ExplorerInstructionKind::Register,
-            7,
-        );
-        assert_eq!(dto.index, 7);
     }
 }

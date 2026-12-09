@@ -1,0 +1,82 @@
+"""Production Kura storage owners and source rules consumed by the Sumeragi driver gate."""
+
+import re
+
+from sumeragi_rust_source import _scope
+
+KURA = "crates/iroha_core/src/kura.rs"
+DIRECTORY = "crates/iroha_core/src/kura"
+DURABLE = f"{DIRECTORY}/durable_block_and_atomic_sidecar_io.rs"
+WIRE = f"{DIRECTORY}/canonical_wire_identity.rs"
+FSYNC = f"{DIRECTORY}/canonical_cache_and_outbox.rs"
+
+RULES = {
+    "kuraConfirmMarker": (KURA, "BlockStore", "fn confirm_commit_marker("),
+    "kuraSyncDue": (FSYNC, "FsyncState", "fn is_due("),
+    "kuraHeightGuard": (DURABLE, "Kura", "fn validate_next_or_existing_block("),
+    "kuraReadSyncedMarker": (KURA, "BlockStore", "fn read_synced_commit_marker("),
+    "kuraExactWire": (WIRE, "Kura", "fn ensure_existing_block_wire_matches("),
+}
+
+WIRING = {
+    "kuraStrictOpen": (KURA, "BlockStore", "fn prepare_strict_journals("),
+    "kuraInitMarker": (KURA, "BlockStore", "fn init_commit_marker("),
+    "kuraRecoverStage": (KURA, "BlockStore", "fn recover_da_block_rewrite_stage("),
+    "kuraSyncDir": (f"{DIRECTORY}/file_error_support.rs", None, "fn sync_dir("),
+    "kuraStoreBlock": (KURA, "Kura", "pub fn store_block("),
+    "kuraStoreDurable": (DURABLE, "Kura", "fn store_block_durable("),
+    "kuraPersistHeight": (DURABLE, "Kura", "fn persist_block_at_height_while_locked("),
+    "kuraWireIdentity": (WIRE, "Kura", "fn canonical_block_wire_identity("),
+    "kuraIsEvicted": (KURA, "BlockIndex", "fn is_evicted("),
+    "kuraReadCount": (KURA, "BlockStore", "fn read_exact_durable_index_count("),
+    "kuraAppendBatch": (KURA, "BlockStore", "fn append_block_batch_at<B:"),
+    "kuraFlushPending": (KURA, "BlockStore", "fn flush_pending_fsync("),
+    "kuraCommitPending": (KURA, "BlockStore", "fn commit_pending_marker("),
+    "kuraSyncTarget": (KURA, "BlockStore", "fn sync_target("),
+    "kuraExpectedMarker": (KURA, "BlockStore", "fn commit_marker_for_count("),
+    "kuraWriteMarker": (KURA, "BlockStore", "fn write_commit_marker_value("),
+    "kuraReadMarker": (KURA, "BlockStore", "fn read_commit_marker("),
+    "kuraReadSyncedMarker": (KURA, "BlockStore", "fn read_synced_commit_marker("),
+    "kuraSyncMarker": (KURA, "BlockStore", "fn sync_commit_marker_file("),
+    "kuraSyncMarkerAfter": (KURA, "BlockStore", "fn sync_commit_marker_file_after("),
+}
+
+ATTRIBUTES = {"kuraAppendBatch": "#[allow(clippy::too_many_lines)]"}
+
+ARMS = {
+    "kuraMarkerReadback": ("kuraCommitPending", "if readback.as_ref() == Some(&expected_marker) {"),
+}
+
+STATEMENTS = {
+    "kuraCleanRestart": ("kuraStrictOpen", "self.validate_commit_marker_tip(&marker, marker.count)", 3),
+    "kuraAuditRestart": ("kuraInitMarker", "Kura::validate_committed_block_prefix(self, &hashes, None)", 2),
+    "kuraStageRestart": ("kuraRecoverStage", "self.confirm_commit_marker(&marker)", 5),
+    "kuraSyncSequence": ("kuraFlushPending", "self.sync_target(FsyncTarget::Data,", 5),
+    "kuraPushStored": ("kuraStoreDurable", "block_data.push((block_hash,", 1),
+}
+
+BINDING_TOKENS = {
+    "kuraModule": ("crates/iroha_core/src/lib.rs",
+                   "#[cfg_attr(test, deny(clippy::large_stack_arrays))] pub mod kura;"),
+    "kuraEvictedSlot": (KURA, "const EVICTED_BLOCK_START: u64 = u64::MAX;"),
+}
+
+def check_includes(text: str, masked: str) -> None:
+    """Check top-level unconditional include!s with their original literal paths.
+
+    The owner's lexical mask blanks out string literals. Compare the literal path
+    against the original tokens only after locating the actual macro in code.
+    """
+    expected = {f"kura/{name}.rs" for name in (
+        "file_error_support", "canonical_cache_and_outbox", "canonical_wire_identity", "durable_block_and_atomic_sidecar_io",
+    )}
+    found = []
+    for call in re.finditer(r'\binclude\s*!\s*\(\s*"([^"]+)"\s*\)\s*;', text):
+        if call[1] not in expected or masked[call.start():call.start() + 7] != "include":
+            continue
+        groups, boundary = _scope(masked, call.start())
+        if groups or masked[boundary:call.start()].strip():
+            raise ValueError(f"{KURA}: non-module or conditional storage include {call[1]}")
+        found.append(call[1])
+    if sorted(found) != sorted(expected):
+        raise ValueError(f"{KURA}: missing or duplicated Kura storage source binding")

@@ -1,118 +1,160 @@
-using System.Numerics;
 using System.Text;
 using System.Text.Json.Nodes;
 using Hyperledger.Iroha.Address;
 using Hyperledger.Iroha.Crypto;
 using Hyperledger.Iroha.Norito;
+using Hyperledger.Iroha.Numeric;
 
 namespace Hyperledger.Iroha.Transactions;
 
+/// <summary>
+/// Encodes validated transaction inputs in one explicit Norito layout: the compact layout (the
+/// default, and the only layout a ledger selects today) or the dense layout.
+/// </summary>
+/// <remarks>
+/// The transaction envelope shapes are written by <see cref="TransactionWireCodec"/>; this class
+/// validates and converts caller inputs to the wire model.
+/// </remarks>
 internal sealed class TransactionEncodingContext
 {
-    private const ushort DefaultNetworkPrefix = AccountAddress.DefaultChainDiscriminant;
     private const byte AssetDefinitionVersion = 1;
 
-    private static readonly Dictionary<CurveId, ulong> PublicKeyMultihashCodes = new()
+    private static readonly Dictionary<CurveId, byte> PublicKeyAlgorithmTags = new()
     {
-        [CurveId.Ed25519] = 0xED,
-        [CurveId.MlDsa] = 0xEE,
-        [CurveId.Sm2] = 0x1306,
+        [CurveId.Ed25519] = 0,
+        [CurveId.Secp256k1] = 1,
+        [CurveId.BlsNormal] = 2,
+        [CurveId.BlsSmall] = 3,
+        [CurveId.MlDsa] = 4,
+        [CurveId.Gost256A] = 5,
+        [CurveId.Gost256B] = 6,
+        [CurveId.Gost256C] = 7,
+        [CurveId.Gost512A] = 8,
+        [CurveId.Gost512B] = 9,
+        [CurveId.Sm2] = 10,
     };
 
     private static readonly Dictionary<char, int> Base58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
         .Select(static (character, index) => new KeyValuePair<char, int>(character, index))
         .ToDictionary();
 
-    public TransactionEncodingContext(string authorityAccountId)
+    public TransactionEncodingContext(
+        string authorityAccountId,
+        NoritoWireLayout layout = NoritoWireLayout.Compact)
     {
         AuthorityAccountId = CanonicalizeAccountId(authorityAccountId);
+        Layout = NoritoWireLayoutRules.RequireTyped(layout, nameof(layout));
     }
 
     public string AuthorityAccountId { get; }
 
-    public byte[] EncodeChainId(string chainId)
+    /// <summary>The layout every value this context encodes is written in.</summary>
+    public NoritoWireLayout Layout { get; }
+
+    /// <summary>A writer in this context's layout.</summary>
+    internal CanonicalNoritoWriter NewWriter() => new(Layout);
+
+    public byte[] EncodeNetworkDomain(NetworkId networkId)
     {
-        var writer = new OfflineNoritoWriter();
-        writer.WriteField(EncodeString(chainId.Trim()));
-        return writer.ToArray();
+        ArgumentNullException.ThrowIfNull(networkId);
+        return TransactionWireCodec.EncodeDomain(Layout, networkId.AsSpan());
     }
 
     public byte[] EncodeAccountId(string accountId)
     {
-        var writer = new OfflineNoritoWriter();
-        writer.WriteField(EncodeAccountController(accountId));
-        return writer.ToArray();
+        return EncodeAccountController(accountId);
     }
 
     public byte[] EncodeAccountController(string accountId)
     {
-        var parsed = AccountAddress.Parse(CanonicalizeAccountId(accountId), DefaultNetworkPrefix);
-        if (parsed.CurveIdentifier is null || parsed.PublicKey.Length == 0)
+        return TransactionWireCodec.EncodeAccountController(Layout, ToWireController(accountId));
+    }
+
+    /// <summary>The wire-level controller of a canonical, natively admitted account id.</summary>
+    internal WireAccountController ToWireController(string accountId)
+    {
+        var parsed = AccountAddress.Parse(CanonicalizeAccountId(accountId));
+        if (parsed.GetMultisigPolicy() is { } policy)
         {
-            throw new ArgumentException("Multisig account controllers are not yet supported by the managed transaction encoder.", nameof(accountId));
+            var members = new WireMultisigMember[policy.Members.Count];
+            for (var index = 0; index < members.Length; index++)
+            {
+                var member = policy.Members[index];
+                members[index] = new WireMultisigMember(
+                    TagPublicKey(member.Curve, member.PublicKey),
+                    member.Weight);
+            }
+
+            return new WireMultisigController(policy.Version, policy.Threshold, Array.AsReadOnly(members));
         }
 
-        if (!PublicKeyMultihashCodes.TryGetValue(parsed.CurveIdentifier.Value, out var multihashCode))
-        {
-            throw new ArgumentException($"Unsupported account curve `{parsed.CurveIdentifier}` for managed Norito encoding.", nameof(accountId));
-        }
+        return new WireSingleKeyController(TagPublicKey(parsed.CurveIdentifier!.Value, parsed.PublicKey));
+    }
 
-        var multihash = FormatPublicKeyMultihash(multihashCode, parsed.PublicKey);
-        var keyPayload = EncodeString(multihash);
-
-        var writer = new OfflineNoritoWriter();
-        writer.WriteUInt32LittleEndian(0);
-        writer.WriteField(keyPayload);
-        return writer.ToArray();
+    private static byte[] TagPublicKey(CurveId curve, ReadOnlySpan<byte> publicKey)
+    {
+        if (!PublicKeyAlgorithmTags.TryGetValue(curve, out var algorithmTag))
+            throw new ArgumentException($"Unsupported account curve `{curve}` for managed Norito encoding.", nameof(curve));
+        var compactKey = new byte[publicKey.Length + 1];
+        compactKey[0] = algorithmTag;
+        publicKey.CopyTo(compactKey.AsSpan(1));
+        return compactKey;
     }
 
     public byte[] EncodeString(string value)
     {
-        var bytes = Encoding.UTF8.GetBytes(value);
-        var writer = new OfflineNoritoWriter();
-        writer.WriteLength((ulong)bytes.Length);
-        writer.WriteBytes(bytes);
-        return writer.ToArray();
+        return TransactionWireCodec.EncodeString(Layout, value);
     }
 
     public byte[] EncodeName(string value)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(value);
-        return EncodeString(value.Trim());
+        NameNative.ValidateCanonical(value, nameof(value));
+        return EncodeString(value);
+    }
+
+    internal static string CanonicalizeDomainId(string value, string paramName)
+    {
+        var exact = RequireExactNonBlank(value, paramName);
+        DomainIdNative.ValidateCanonical(exact, paramName);
+        return exact;
+    }
+
+    public byte[] EncodeDomainId(string value)
+    {
+        var exact = CanonicalizeDomainId(value, nameof(value));
+        var separator = exact.IndexOf('.');
+        var writer = NewWriter();
+        writer.WriteField(EncodeName(exact[..separator]));
+        writer.WriteField(EncodeName(exact[(separator + 1)..]));
+        return writer.ToArray();
     }
 
     public byte[] EncodeOptionalString(string? value)
     {
-        var normalized = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
-        var writer = new OfflineNoritoWriter();
-        if (normalized is null)
+        if (value is null)
         {
-            writer.WriteByte(0);
-            return writer.ToArray();
+            return TransactionWireCodec.EncodeNone(Layout);
         }
 
-        writer.WriteByte(1);
-        writer.WriteField(EncodeString(normalized));
-        return writer.ToArray();
+        value = RequireExactNonBlank(value, nameof(value));
+        return TransactionWireCodec.EncodeSome(Layout, EncodeString(value));
     }
 
     public byte[] EncodeJson(JsonNode? value)
     {
-        return EncodeString(WriteJsonNode(value));
+        return TransactionWireCodec.EncodeJsonText(Layout, CanonicalJson(value));
     }
+
+    internal static string CanonicalJson(JsonNode? value) => WriteJsonNode(value);
 
     public byte[] EncodeUInt32(uint value)
     {
-        var writer = new OfflineNoritoWriter();
-        writer.WriteUInt32LittleEndian(value);
-        return writer.ToArray();
+        return TransactionWireCodec.EncodeUInt32(Layout, value);
     }
 
     public byte[] EncodeUInt64(ulong value)
     {
-        var writer = new OfflineNoritoWriter();
-        writer.WriteUInt64LittleEndian(value);
-        return writer.ToArray();
+        return TransactionWireCodec.EncodeUInt64(Layout, value);
     }
 
     public byte[] EncodeHashLiteral(string literal)
@@ -134,138 +176,124 @@ internal sealed class TransactionEncodingContext
     public byte[] EncodeOption<T>(T? value, Func<T, byte[]> encoder)
         where T : struct
     {
-        var writer = new OfflineNoritoWriter();
-        if (!value.HasValue)
-        {
-            writer.WriteByte(0);
-            return writer.ToArray();
-        }
-
-        writer.WriteByte(1);
-        var payload = encoder(value.Value);
-        writer.WriteField(payload);
-        return writer.ToArray();
+        return value.HasValue
+            ? TransactionWireCodec.EncodeSome(Layout, encoder(value.Value))
+            : TransactionWireCodec.EncodeNone(Layout);
     }
 
     public byte[] EncodeEmptyMetadata()
     {
-        var writer = new OfflineNoritoWriter();
-        writer.WriteLength(0);
-        return writer.ToArray();
+        return TransactionWireCodec.EncodeMetadata(Layout, []);
     }
 
     public byte[] EncodeMetadata(IReadOnlyDictionary<string, JsonNode?> metadata)
     {
-        var writer = new OfflineNoritoWriter();
-        var orderedKeys = metadata.Keys.OrderBy(static key => key, StringComparer.Ordinal).ToArray();
-        writer.WriteLength((ulong)orderedKeys.Length);
-        foreach (var key in orderedKeys)
-        {
-            var entry = EncodeMetadataEntry(key, metadata[key]);
-            writer.WriteField(entry);
-        }
-
-        return writer.ToArray();
+        return TransactionWireCodec.EncodeMetadata(Layout, ToWireMetadata(metadata));
     }
 
-    public byte[] EncodeNumeric(string value)
+    /// <summary>The wire-level metadata entries in key order, each value as canonical JSON text.</summary>
+    internal static IReadOnlyList<WireMetadataEntry> ToWireMetadata(IReadOnlyDictionary<string, JsonNode?> metadata)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(value);
-
-        var trimmed = value.Trim();
-        var sign = 1;
-        if (trimmed[0] == '-')
+        ArgumentNullException.ThrowIfNull(metadata);
+        var orderedKeys = metadata.Keys.OrderBy(static key => key, StringComparer.Ordinal).ToArray();
+        var entries = new WireMetadataEntry[orderedKeys.Length];
+        for (var index = 0; index < orderedKeys.Length; index++)
         {
-            sign = -1;
-            trimmed = trimmed[1..];
-        }
-        else if (trimmed[0] == '+')
-        {
-            trimmed = trimmed[1..];
+            entries[index] = new WireMetadataEntry(orderedKeys[index], CanonicalJson(metadata[orderedKeys[index]]));
         }
 
-        var parts = trimmed.Split('.', 2);
-        if (parts.Length == 0 || parts.Any(static part => part.Length == 0 && part != string.Empty))
-        {
-            throw new ArgumentException($"Invalid numeric literal `{value}`.", nameof(value));
-        }
+        return Array.AsReadOnly(entries);
+    }
 
-        if (parts.Any(static part => part.Any(static character => character is < '0' or > '9')))
-        {
-            throw new ArgumentException($"Invalid numeric literal `{value}`.", nameof(value));
-        }
+    public byte[] EncodeQuantity(NumericV1.QuantityValue value)
+    {
+        return TransactionWireCodec.EncodeNumeric(Layout, ToWireNumeric(value));
+    }
 
-        var digits = string.Concat(parts);
-        if (digits.Length == 0)
-        {
-            throw new ArgumentException($"Invalid numeric literal `{value}`.", nameof(value));
-        }
-
-        var scale = parts.Length == 2 ? parts[1].Length : 0;
-        if (scale > 28)
-        {
-            throw new ArgumentOutOfRangeException(nameof(value), "Iroha numerics support at most 28 fractional digits.");
-        }
-
-        var bigInteger = BigInteger.Parse(digits, System.Globalization.CultureInfo.InvariantCulture);
-        if (sign < 0)
-        {
-            bigInteger = BigInteger.Negate(bigInteger);
-        }
-
-        var mantissaBytes = bigInteger.ToByteArray(isUnsigned: false, isBigEndian: false);
-
-        var mantissa = new OfflineNoritoWriter();
-        mantissa.WriteUInt32LittleEndian((uint)mantissaBytes.Length);
-        mantissa.WriteBytes(mantissaBytes);
-
-        var writer = new OfflineNoritoWriter();
-        writer.WriteField(mantissa.ToArray());
-        writer.WriteField(EncodeUInt32((uint)scale));
-        return writer.ToArray();
+    private static WireNumeric ToWireNumeric(NumericV1.QuantityValue value)
+    {
+        ArgumentNullException.ThrowIfNull(value);
+        return new WireNumeric(value.Mantissa, checked((uint)value.Scale));
     }
 
     public byte[] EncodeConstVec(ReadOnlySpan<byte> bytes)
     {
-        var writer = new OfflineNoritoWriter();
-        writer.WriteLength((ulong)bytes.Length);
-        foreach (var value in bytes)
-        {
-            writer.WriteLength(1);
-            writer.WriteByte(value);
-        }
-
-        return writer.ToArray();
+        return TransactionWireCodec.EncodeConstVec(Layout, bytes);
     }
 
     public byte[] EncodeInstruction(TransactionInstruction instruction)
     {
-        var framedInstruction = NoritoCodec.Encode(instruction.TypeName, instruction.EncodePayload(this));
+        return TransactionWireCodec.EncodeInstruction(Layout, ToWireInstruction(instruction));
+    }
 
-        var writer = new OfflineNoritoWriter();
-        writer.WriteField(EncodeString(instruction.WireId));
-        writer.WriteField(EncodeBytesVec(framedInstruction));
-        return writer.ToArray();
+    /// <summary>
+    /// The instruction's envelope in this context's layout: its wire id and its complete Norito
+    /// frame (compact) or its bare payload (dense).
+    /// </summary>
+    internal WireInstruction ToWireInstruction(TransactionInstruction instruction)
+    {
+        ArgumentNullException.ThrowIfNull(instruction);
+        return new WireInstruction(instruction.WireId, instruction.EncodeEnvelopePayload(this));
     }
 
     public byte[] EncodeInstructionsExecutable(IReadOnlyList<TransactionInstruction> instructions)
     {
-        var instructionsWriter = new OfflineNoritoWriter();
-        instructionsWriter.WriteLength((ulong)instructions.Count);
-        foreach (var instruction in instructions)
+        return TransactionWireCodec.EncodeExecutable(Layout, ToWireInstructionsExecutable(instructions));
+    }
+
+    internal WireExecutable ToWireInstructionsExecutable(IReadOnlyList<TransactionInstruction> instructions)
+    {
+        ArgumentNullException.ThrowIfNull(instructions);
+        var envelopes = new WireInstruction[instructions.Count];
+        for (var index = 0; index < envelopes.Length; index++)
         {
-            instructionsWriter.WriteField(EncodeInstruction(instruction));
+            envelopes[index] = ToWireInstruction(instructions[index]);
         }
 
-        var executable = new OfflineNoritoWriter();
-        executable.WriteUInt32LittleEndian(0);
-        executable.WriteField(instructionsWriter.ToArray());
-        return executable.ToArray();
+        return new WireInstructionsExecutable(Array.AsReadOnly(envelopes));
+    }
+
+    public byte[] EncodeExecutableBatch(IReadOnlyList<TransactionBatchEntry> entries)
+    {
+        return TransactionWireCodec.EncodeExecutable(Layout, ToWireBatchExecutable(entries));
+    }
+
+    internal WireExecutable ToWireBatchExecutable(IReadOnlyList<TransactionBatchEntry> entries)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        if (entries.Count == 0)
+        {
+            throw new ArgumentException("Executable batches must contain at least one item.", nameof(entries));
+        }
+
+        var items = new WireBatchItem[entries.Count];
+        for (var index = 0; index < items.Length; index++)
+        {
+            items[index] = entries[index] switch
+            {
+                TransactionBatchEntry.InstructionEntry instruction =>
+                    new WireBatchInstruction(ToWireInstruction(instruction.Value)),
+                TransactionBatchEntry.ContractCallEntry call =>
+                    new WireBatchContractCall(ToWireContractInvocation(call.Invocation)),
+                _ => throw new ArgumentException("Unknown executable batch entry.", nameof(entries)),
+            };
+        }
+
+        return new WireBatchExecutable(Array.AsReadOnly(items));
+    }
+
+    private static WireContractInvocation ToWireContractInvocation(TransactionContractInvocation invocation)
+    {
+        return new WireContractInvocation(
+            invocation.ContractAddress,
+            invocation.ExpectedCodeHashSpan.ToArray(),
+            invocation.Entrypoint,
+            invocation.HasArguments ? invocation.ArgumentsSpan.ToArray() : null);
     }
 
     public byte[] EncodeAssetId(string assetDefinitionId, string accountId, ulong? dataspaceId = null)
     {
-        var writer = new OfflineNoritoWriter();
+        var writer = NewWriter();
         writer.WriteField(EncodeAccountId(accountId));
         writer.WriteField(EncodeAssetDefinitionAddress(assetDefinitionId));
         writer.WriteField(EncodeAssetBalanceScope(dataspaceId));
@@ -277,56 +305,78 @@ internal sealed class TransactionEncodingContext
         return EncodeAssetDefinitionAddress(literal);
     }
 
-    public byte[] EncodeNftId(string nftId)
+    public byte[] EncodeFeePaymentIntent(FeePaymentIntent feePayment)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(nftId);
+        return TransactionWireCodec.EncodeFeePayment(Layout, ToWireFeePayment(feePayment));
+    }
 
-        var trimmed = nftId.Trim();
-        var separatorIndex = trimmed.IndexOf('$');
-        if (separatorIndex <= 0 || separatorIndex != trimmed.LastIndexOf('$') || separatorIndex == trimmed.Length - 1)
+    /// <summary>The wire-level fee payment of a validated intent.</summary>
+    internal WireFeePayment ToWireFeePayment(FeePaymentIntent feePayment)
+    {
+        ArgumentNullException.ThrowIfNull(feePayment);
+
+        var limits = new WireFeeChargeLimit[feePayment.ChargeLimits.Count];
+        for (var index = 0; index < limits.Length; index++)
         {
-            throw new ArgumentException($"Invalid NFT id `{nftId}`.", nameof(nftId));
+            limits[index] = ToWireFeeChargeLimit(feePayment.ChargeLimits[index]);
         }
 
-        var writer = new OfflineNoritoWriter();
-        writer.WriteField(EncodeName(trimmed[(separatorIndex + 1)..]));
-        writer.WriteField(EncodeName(trimmed[..separatorIndex]));
+        return feePayment switch
+        {
+            AuthorityFeePaymentIntent => new WireAuthorityFeePayment(Array.AsReadOnly(limits), feePayment.GasLimit),
+            SponsorFeePaymentIntent sponsor => new WireSponsorFeePayment(
+                ToWireController(sponsor.ProgramId.Sponsor),
+                RequireCanonicalName(sponsor.ProgramId.Name),
+                sponsor.ProgramRevision,
+                Array.AsReadOnly(limits),
+                feePayment.GasLimit),
+            _ => throw new ArgumentException("Unknown fee payment intent subtype.", nameof(feePayment)),
+        };
+    }
+
+    private static string RequireCanonicalName(string value)
+    {
+        NameNative.ValidateCanonical(value, nameof(value));
+        return value;
+    }
+
+    internal static string CanonicalizeNftId(string nftId, string paramName)
+    {
+        var exact = RequireExactNonBlank(nftId, paramName);
+        var separator = exact.IndexOf('$');
+        if (separator <= 0 || separator != exact.LastIndexOf('$') || separator == exact.Length - 1)
+            throw new ArgumentException("NFT ID must use exact name$domain.dataspace spelling.", paramName);
+        CanonicalizeDomainId(exact[(separator + 1)..], paramName);
+        return exact;
+    }
+
+    public byte[] EncodeNftId(string nftId)
+    {
+        var exact = CanonicalizeNftId(nftId, nameof(nftId));
+        var separator = exact.IndexOf('$');
+        var writer = NewWriter();
+        writer.WriteField(EncodeDomainId(exact[(separator + 1)..]));
+        writer.WriteField(EncodeName(exact[..separator]));
         return writer.ToArray();
     }
 
     public byte[] EncodeTriggerId(string triggerId)
     {
-        return EncodeName(triggerId);
+        var writer = NewWriter();
+        writer.WriteField(EncodeName(triggerId));
+        return writer.ToArray();
     }
 
     public void EnsureAuthorityMatchesPrivateKey(ReadOnlySpan<byte> privateKeySeed)
     {
         var publicKey = Ed25519Signer.GetPublicKey(privateKeySeed);
-        var expected = AccountAddress.FromPublicKey(publicKey, "ed25519").ToI105(DefaultNetworkPrefix);
-        if (!string.Equals(expected, AuthorityAccountId, StringComparison.Ordinal))
+        var authority = AccountAddress.Parse(AuthorityAccountId);
+        if (authority.CurveIdentifier != CurveId.Ed25519
+            || !authority.PublicKey.AsSpan().SequenceEqual(publicKey))
         {
             throw new InvalidOperationException(
-                $"The signing key derives account `{expected}`, but the transaction authority is `{AuthorityAccountId}`.");
+                $"The signing key does not control transaction authority `{AuthorityAccountId}`.");
         }
-    }
-
-    private byte[] EncodeBytesVec(ReadOnlySpan<byte> bytes)
-    {
-        var writer = new OfflineNoritoWriter();
-        writer.WriteLength((ulong)bytes.Length);
-        writer.WriteBytes(bytes);
-        return writer.ToArray();
-    }
-
-    private byte[] EncodeMetadataEntry(string key, JsonNode? value)
-    {
-        var writer = new OfflineNoritoWriter();
-        writer.WriteField(EncodeString(key));
-        var jsonString = EncodeJson(value);
-        var jsonField = new OfflineNoritoWriter();
-        jsonField.WriteField(jsonString);
-        writer.WriteField(jsonField.ToArray());
-        return writer.ToArray();
     }
 
     private static string WriteJsonNode(JsonNode? node)
@@ -380,7 +430,9 @@ internal sealed class TransactionEncodingContext
                     }
 
                     first = false;
-                    builder.Append(JsonValue.Create(pair.Key)!.ToJsonString());
+                    var keyNode = JsonValue.Create(pair.Key)
+                        ?? throw new InvalidOperationException("JSON object key must not be null.");
+                    builder.Append(keyNode.ToJsonString());
                     builder.Append(':');
                     if (pair.Value is JsonNode child)
                     {
@@ -400,85 +452,74 @@ internal sealed class TransactionEncodingContext
         }
     }
 
-    private byte[] EncodeAssetDefinitionAddress(string literal)
+    internal static string CanonicalizeAssetDefinitionId(
+        string literal,
+        string paramName = "assetDefinitionId")
     {
-        var trimmed = literal.Trim();
-        if (trimmed.Length == 0 || trimmed.IndexOfAny([':', '#', '@', '$']) >= 0)
+        var exactLiteral = RequireExactNonBlank(literal, paramName);
+        if (exactLiteral.IndexOfAny([':', '#', '@', '$']) >= 0)
         {
-            throw new ArgumentException($"Invalid asset definition id `{literal}`.", nameof(literal));
+            throw new ArgumentException($"Invalid asset definition id `{literal}`.", paramName);
         }
 
-        var payload = DecodeBase58(trimmed);
+        var payload = DecodeBase58(exactLiteral, paramName);
         if (payload.Length != 21 || payload[0] != AssetDefinitionVersion)
         {
-            throw new ArgumentException($"Invalid asset definition id `{literal}`.", nameof(literal));
+            throw new ArgumentException($"Invalid asset definition id `{literal}`.", paramName);
         }
 
         var uuidBytes = payload.AsSpan(1, 16);
         if ((uuidBytes[6] >> 4) != 0x4 || (uuidBytes[8] & 0xC0) != 0x80)
         {
-            throw new ArgumentException($"Invalid asset definition id `{literal}`.", nameof(literal));
+            throw new ArgumentException($"Invalid asset definition id `{literal}`.", paramName);
         }
 
-        var writer = new OfflineNoritoWriter();
-        foreach (var value in uuidBytes)
-        {
-            writer.WriteLength(1);
-            writer.WriteByte(value);
-        }
+        return exactLiteral;
+    }
+
+    private byte[] EncodeAssetDefinitionAddress(string literal)
+    {
+        var exactLiteral = CanonicalizeAssetDefinitionId(literal, nameof(literal));
+        var payload = DecodeBase58(exactLiteral, nameof(literal));
+        var uuidBytes = payload.AsSpan(1, TransactionWireCodec.AssetDefinitionIdLength);
+
+        var writer = NewWriter();
+        writer.WriteByteElements(uuidBytes);
 
         return writer.ToArray();
     }
 
     private byte[] EncodeAssetBalanceScope(ulong? dataspaceId)
     {
-        var writer = new OfflineNoritoWriter();
+        var writer = NewWriter();
         if (!dataspaceId.HasValue)
         {
-            writer.WriteUInt32LittleEndian(0);
+            writer.WriteEnumTag(0);
             return writer.ToArray();
         }
 
-        writer.WriteUInt32LittleEndian(1);
-        var dataspaceWriter = new OfflineNoritoWriter();
-        dataspaceWriter.WriteUInt64LittleEndian(dataspaceId.Value);
+        writer.WriteEnumTag(1);
+        var dataspaceWriter = NewWriter();
+        dataspaceWriter.WriteField(EncodeUInt64(dataspaceId.Value));
         writer.WriteField(dataspaceWriter.ToArray());
         return writer.ToArray();
     }
 
-    private static string CanonicalizeAccountId(string accountId)
+    internal static string CanonicalizeAccountId(string accountId, string paramName = "accountId")
     {
-        return AccountAddress.Parse(accountId.Trim(), DefaultNetworkPrefix).ToI105(DefaultNetworkPrefix);
-    }
-
-    private static string FormatPublicKeyMultihash(ulong functionCode, ReadOnlySpan<byte> payload)
-    {
-        var functionHex = Convert.ToHexString(EncodeVarint(functionCode)).ToLowerInvariant();
-        var lengthHex = Convert.ToHexString(EncodeVarint((ulong)payload.Length)).ToLowerInvariant();
-        var payloadHex = Convert.ToHexString(payload).ToUpperInvariant();
-        return functionHex + lengthHex + payloadHex;
-    }
-
-    private static byte[] EncodeVarint(ulong value)
-    {
-        var bytes = new List<byte>();
-        do
+        var exact = RequireExactNonBlank(accountId, paramName);
+        try
         {
-            var current = (byte)(value & 0x7F);
-            value >>= 7;
-            if (value != 0)
-            {
-                current |= 0x80;
-            }
-
-            bytes.Add(current);
+            _ = AccountAddress.Parse(exact);
+            return exact;
         }
-        while (value != 0);
-
-        return [.. bytes];
+        catch (AccountAddressException exception)
+        {
+            throw new ArgumentException("Account id must be a canonical I105 account id.", paramName, exception);
+        }
     }
 
-    private static byte[] DecodeBase58(string literal)
+    private static byte[] DecodeBase58(string literal, string paramName)
     {
         var zeroCount = literal.TakeWhile(static character => character == '1').Count();
         var bytes = new List<byte> { 0 };
@@ -487,7 +528,7 @@ internal sealed class TransactionEncodingContext
         {
             if (!Base58Alphabet.TryGetValue(character, out var value))
             {
-                throw new ArgumentException($"Invalid asset definition id `{literal}`.", nameof(literal));
+                throw new ArgumentException($"Invalid asset definition id `{literal}`.", paramName);
             }
 
             var carry = value;
@@ -519,11 +560,30 @@ internal sealed class TransactionEncodingContext
         return decoded;
     }
 
+    private static WireFeeChargeLimit ToWireFeeChargeLimit(FeeChargeLimit limit)
+    {
+        var kind = limit.Kind switch
+        {
+            FeeChargeKind.Nexus => 0u,
+            FeeChargeKind.PipelineGas => 1u,
+            _ => throw new ArgumentOutOfRangeException(nameof(limit), "Unknown fee charge kind."),
+        };
+
+        var exactLiteral = CanonicalizeAssetDefinitionId(limit.AssetDefinitionId, nameof(limit));
+        var assetDefinitionId = DecodeBase58(exactLiteral, nameof(limit))
+            .AsSpan(1, TransactionWireCodec.AssetDefinitionIdLength)
+            .ToArray();
+
+        return new WireFeeChargeLimit(
+            kind,
+            assetDefinitionId,
+            ToWireNumeric(NumericV1.QuantityValue.ParseCanonical(limit.MaxAmount)));
+    }
+
     private static byte[] DecodeFixedBytesLiteral(string literal, int expectedLength)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(literal);
+        var normalized = RequireExactNonBlank(literal, nameof(literal));
 
-        var normalized = literal.Trim();
         if (normalized.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
         {
             normalized = normalized[2..];
@@ -545,5 +605,26 @@ internal sealed class TransactionEncodingContext
         }
 
         return bytes;
+    }
+
+    private static string RequireExactNonBlank(string? value, string paramName)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            throw new ArgumentException("Value cannot be null or whitespace.", paramName);
+        }
+        if (!string.Equals(value.Trim(), value, StringComparison.Ordinal))
+        {
+            throw new ArgumentException("Value must not contain surrounding whitespace.", paramName);
+        }
+        if (value.Any(char.IsWhiteSpace))
+        {
+            throw new ArgumentException("Value must not contain whitespace.", paramName);
+        }
+        if (value.Any(char.IsControl))
+        {
+            throw new ArgumentException("Value must not contain control characters.", paramName);
+        }
+        return value;
     }
 }

@@ -1,30 +1,19 @@
 //! `CreateElection` must reject when a matching referendum exists in Plain mode.
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
 use iroha_core::{
     kura::Kura,
     query::store::LiveQueryStore,
     smartcontracts::Execute,
-    state::{State, World},
-    zk::hash_vk,
+    state::{State, World, WorldReadOnly},
 };
 use iroha_data_model::{
-    Registrable,
-    account::Account,
-    asset::AssetDefinition,
-    block::BlockHeader,
-    confidential::ConfidentialStatus,
-    domain::{Domain, DomainId},
-    isi::{verifying_keys, zk::CreateElection},
-    permission::Permission,
-    prelude::Grant,
-    proof::{VerifyingKeyBox, VerifyingKeyId, VerifyingKeyRecord},
-    zk::BackendTag,
+    Registrable, account::Account, asset::AssetDefinition, block::BlockHeader, domain::Domain,
+    isi::zk::CreateElection, permission::Permission, prelude::Grant, proof::VerifyingKeyId,
 };
 use iroha_executor_data_model::permission::governance::CanManageParliament;
-use iroha_primitives::json::Json;
-use nonzero_ext::nonzero;
-
+use iroha_model_base::domain::DomainId;
+use iroha_primitives::nonzero;
+use mv::storage::StorageReadOnly;
 #[test]
 fn create_election_rejects_plain_conflict() {
     let kura = Kura::blank_kura_for_testing();
@@ -33,13 +22,32 @@ fn create_election_rejects_plain_conflict() {
     let domain = Domain::new(domain_id.clone()).build(&iroha_test_samples::ALICE_ID);
     let account =
         Account::new(iroha_test_samples::ALICE_ID.clone()).build(&iroha_test_samples::ALICE_ID);
-    let world = World::with([domain], [account], Vec::<AssetDefinition>::new());
+    let mut world = World::with([domain], [account], Vec::<AssetDefinition>::new());
+    // Explicit prerequisite for this isolated component, not signed-genesis authority.
+    // The funding helper still executes ordinary account admission without defaults.
+    let policy = iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+        iroha_crypto::Algorithm::Ed25519,
+    ])
+    .expect("explicit governance component signing algorithm");
+    world
+        .set_parameter_for_testing(
+            policy
+                .into_parameter()
+                .expect("canonical governance component policy"),
+        )
+        .expect("admit the governance component's original policy");
     let state = State::new_for_testing(world, kura, query_handle);
-    let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
+    let header = BlockHeader::new(nonzero!(1_u64), None, None, 0, 0);
     let mut sblock = state.block(header);
     let mut stx = sblock.transaction();
-
     // Seed a Plain referendum with the same id
+    iroha_core::query::standalone_plain_test_fixture::fund_voter(
+        &mut stx,
+        &iroha_test_samples::ALICE_ID,
+        1_000_000_u64.into(),
+        0,
+    );
+    let plain_context = iroha_core::query::standalone_plain_test_fixture::context(&stx.gov, 0);
     stx.world.governance_referenda_mut().insert(
         "ref-conflict".to_string(),
         iroha_core::state::GovernanceReferendumRecord {
@@ -47,43 +55,18 @@ fn create_election_rejects_plain_conflict() {
             h_end: 10,
             status: iroha_core::state::GovernanceReferendumStatus::Proposed,
             mode: iroha_core::state::GovernanceReferendumMode::Plain,
+            plain_context,
+            plain_result: iroha_data_model::governance::conviction::PlainVotingResultV1::Pending,
         },
     );
-
-    let vk_box = VerifyingKeyBox::new("halo2/ipa".into(), vec![1, 2, 3, 4]);
-    let vk_id = VerifyingKeyId::new("halo2/ipa", "vk-conflict");
-    let mut vk_record = VerifyingKeyRecord::new(
-        1,
-        "vk-conflict",
-        BackendTag::Halo2IpaPasta,
-        "pallas",
-        [0x11; 32],
-        hash_vk(&vk_box),
-    );
-    vk_record.status = ConfidentialStatus::Active;
-    vk_record.gas_schedule_id = Some("halo2_default".to_string());
-    vk_record.key = Some(vk_box);
-    vk_record.vk_len = vk_record.key.as_ref().map_or(0_u32, |k| {
-        u32::try_from(k.bytes.len()).expect("vk length fits in u32")
-    });
-    let perm_vk = Permission::new("CanManageVerifyingKeys".to_string(), Json::new(()));
+    let vk_id = VerifyingKeyId::new("halo2/ipa", "unqualified");
     let perm_parliament: Permission = CanManageParliament.into();
-    Grant::account_permission(perm_vk, iroha_test_samples::ALICE_ID.clone())
-        .execute(&iroha_test_samples::ALICE_ID, &mut stx)
-        .expect("grant vk permission");
     Grant::account_permission(perm_parliament, iroha_test_samples::ALICE_ID.clone())
         .execute(&iroha_test_samples::ALICE_ID, &mut stx)
         .expect("grant parliament permission");
-    verifying_keys::RegisterVerifyingKey {
-        id: vk_id.clone(),
-        record: vk_record.clone(),
-    }
-    .execute(&iroha_test_samples::ALICE_ID, &mut stx)
-    .expect("register verifying key");
-
     let create = CreateElection {
         election_id: "ref-conflict".to_string(),
-        options: 1,
+        options: 2,
         eligible_root: [0u8; 32],
         start_ts: 0,
         end_ts: 0,
@@ -96,4 +79,13 @@ fn create_election_rejects_plain_conflict() {
         .expect_err("plain-mode referendum conflict should fail");
     let s = format!("{err}");
     assert!(s.contains("mode mismatch"), "unexpected error message: {s}");
+    assert!(stx.world.elections().get("ref-conflict").is_none());
+    assert_eq!(
+        stx.world
+            .governance_referenda()
+            .get("ref-conflict")
+            .expect("retained referendum")
+            .mode,
+        iroha_core::state::GovernanceReferendumMode::Plain
+    );
 }

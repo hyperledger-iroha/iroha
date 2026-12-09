@@ -1,8 +1,9 @@
+using System.Globalization;
 using System.Text;
 
 namespace Hyperledger.Iroha.Address;
 
-public sealed class AccountAddress
+public sealed class AccountAddress : IEquatable<AccountAddress>
 {
     public const ushort DefaultChainDiscriminant = 0x02F1;
     public const ushort DevChainDiscriminant = 0x0000;
@@ -12,6 +13,8 @@ public sealed class AccountAddress
     private const byte DefaultNormalizationVersion = 1;
     private const byte SingleKeyControllerTag = 0x00;
     private const byte MultisigControllerTag = 0x01;
+    private const byte ExtendedSingleKeyControllerTag = 0x02;
+    private const int MlDsa65PublicKeyLength = 1_952;
     private const int I105ChecksumLength = 6;
     private const int I105Base = 105;
     private const int Bech32mConst = 0x2BC830A3;
@@ -25,25 +28,6 @@ public sealed class AccountAddress
     ];
 
     private static readonly IReadOnlyDictionary<string, int> I105Index = BuildI105Index();
-    private static readonly IReadOnlyDictionary<string, CurveId> CurveAliases = new Dictionary<string, CurveId>(StringComparer.OrdinalIgnoreCase)
-    {
-        ["ed"] = CurveId.Ed25519,
-        ["ed25519"] = CurveId.Ed25519,
-        ["gost-256-a"] = CurveId.Gost256A,
-        ["gost-256-b"] = CurveId.Gost256B,
-        ["gost-256-c"] = CurveId.Gost256C,
-        ["gost-512-a"] = CurveId.Gost512A,
-        ["gost-512-b"] = CurveId.Gost512B,
-        ["gost256a"] = CurveId.Gost256A,
-        ["gost256b"] = CurveId.Gost256B,
-        ["gost256c"] = CurveId.Gost256C,
-        ["gost512a"] = CurveId.Gost512A,
-        ["gost512b"] = CurveId.Gost512B,
-        ["ml-dsa"] = CurveId.MlDsa,
-        ["mldsa"] = CurveId.MlDsa,
-        ["ml_dsa"] = CurveId.MlDsa,
-        ["sm2"] = CurveId.Sm2,
-    };
 
     private readonly byte[] canonicalBytes;
     private readonly byte[] controllerBytes;
@@ -83,12 +67,33 @@ public sealed class AccountAddress
 
     public byte[] PublicKey => publicKey is null ? [] : [.. publicKey];
 
-    public static string I105Warning =>
-        "i105 addresses use the canonical I105 alphabet: Base58 plus the 47 half-width katakana from the Iroha poem. Render and validate them with the intended chain discriminant.";
-
     public byte[] CanonicalBytes() => [.. canonicalBytes];
 
     public byte[] ControllerBytes() => [.. controllerBytes];
+
+    /// <inheritdoc />
+    public bool Equals(AccountAddress? other) =>
+        other is not null && canonicalBytes.AsSpan().SequenceEqual(other.canonicalBytes);
+
+    /// <inheritdoc />
+    public override bool Equals(object? obj) => obj is AccountAddress other && Equals(other);
+
+    /// <inheritdoc />
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        foreach (var value in canonicalBytes)
+        {
+            hash.Add(value);
+        }
+        return hash.ToHashCode();
+    }
+
+    public static bool operator ==(AccountAddress? left, AccountAddress? right) =>
+        Equals(left, right);
+
+    public static bool operator !=(AccountAddress? left, AccountAddress? right) =>
+        !Equals(left, right);
 
     public static AccountAddress FromCanonicalBytes(ReadOnlySpan<byte> payload)
     {
@@ -119,6 +124,7 @@ public sealed class AccountAddress
         }
 
         var canonicalBytes = payload.ToArray();
+        AccountAddressNative.ValidateCanonical(canonicalBytes);
         return classBits switch
         {
             (byte)AddressClass.SingleKey => ParseSingleKey(canonicalBytes, headerVersion, normalizationVersion),
@@ -127,27 +133,48 @@ public sealed class AccountAddress
         };
     }
 
-    public static AccountAddress FromPublicKey(ReadOnlySpan<byte> publicKey, string algorithm = "ed25519")
+    public static AccountAddress FromPublicKey(
+        ReadOnlySpan<byte> publicKey,
+        CurveId curveIdentifier = CurveId.Ed25519)
     {
-        if (!CurveAliases.TryGetValue(algorithm.Trim(), out var curveId))
+        if (!Enum.IsDefined(typeof(CurveId), curveIdentifier))
         {
-            throw NewError(AccountAddressErrorCode.UnsupportedAlgorithm, $"unsupported signing algorithm: {algorithm}");
+            throw NewError(
+                AccountAddressErrorCode.UnknownCurve,
+                $"unknown curve id: {(byte)curveIdentifier}");
         }
 
-        if (publicKey.IsEmpty || publicKey.Length > byte.MaxValue)
+        if (publicKey.Length > ushort.MaxValue)
         {
-            throw NewError(AccountAddressErrorCode.InvalidPublicKey, "public key length must be between 1 and 255 bytes");
+            throw NewError(AccountAddressErrorCode.InvalidPublicKey, "public key length must be between 1 and 65535 bytes");
+        }
+        ValidateControllerPublicKey(curveIdentifier, publicKey);
+        if (publicKey.IsEmpty)
+        {
+            throw NewError(AccountAddressErrorCode.InvalidPublicKey, "public key length must be between 1 and 65535 bytes");
         }
 
-        var controllerBytes = new byte[3 + publicKey.Length];
-        controllerBytes[0] = SingleKeyControllerTag;
-        controllerBytes[1] = (byte)curveId;
-        controllerBytes[2] = (byte)publicKey.Length;
-        publicKey.CopyTo(controllerBytes.AsSpan(3));
+        var extended = publicKey.Length > byte.MaxValue;
+        var keyOffset = extended ? 4 : 3;
+        var controllerBytes = new byte[keyOffset + publicKey.Length];
+        controllerBytes[0] = extended ? ExtendedSingleKeyControllerTag : SingleKeyControllerTag;
+        controllerBytes[1] = (byte)curveIdentifier;
+        if (extended)
+        {
+            controllerBytes[2] = (byte)(publicKey.Length >> 8);
+            controllerBytes[3] = (byte)publicKey.Length;
+        }
+        else
+        {
+            controllerBytes[2] = (byte)publicKey.Length;
+        }
+        publicKey.CopyTo(controllerBytes.AsSpan(keyOffset));
 
         var canonicalBytes = new byte[1 + controllerBytes.Length];
         canonicalBytes[0] = EncodeHeader(AddressClass.SingleKey);
         controllerBytes.CopyTo(canonicalBytes.AsSpan(1));
+
+        AccountAddressNative.ValidateCanonical(canonicalBytes);
 
         return new AccountAddress(
             DefaultHeaderVersion,
@@ -155,8 +182,8 @@ public sealed class AccountAddress
             AddressClass.SingleKey,
             canonicalBytes,
             controllerBytes,
-            curveId,
-            CurveIdToAlgorithm(curveId),
+            curveIdentifier,
+            CurveIdToAlgorithm(curveIdentifier),
             publicKey.ToArray());
     }
 
@@ -170,19 +197,24 @@ public sealed class AccountAddress
             throw NewError(AccountAddressErrorCode.InvalidLength, "invalid length for address payload");
         }
 
-        if (trimmed.Contains('@', StringComparison.Ordinal))
+        if (!string.Equals(trimmed, encoded, StringComparison.Ordinal))
+        {
+            throw NewError(AccountAddressErrorCode.UnsupportedAddressFormat, "account address literals must not contain surrounding whitespace");
+        }
+
+        if (encoded.Contains('@', StringComparison.Ordinal))
         {
             throw NewError(AccountAddressErrorCode.UnsupportedAddressFormat, "account address literals must not include @domain; use canonical I105 form");
         }
 
-        if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        if (encoded.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
         {
             throw NewError(AccountAddressErrorCode.UnsupportedAddressFormat, "canonical hex account addresses are not accepted; use canonical I105 form");
         }
 
-        var (discriminant, payload) = DecodeI105(trimmed, expectedDiscriminant);
+        var (discriminant, payload) = DecodeI105(encoded, expectedDiscriminant);
         var address = FromCanonicalBytes(payload);
-        if (!string.Equals(address.ToI105(discriminant), trimmed, StringComparison.Ordinal))
+        if (!string.Equals(address.ToI105(discriminant), encoded, StringComparison.Ordinal))
         {
             throw NewError(AccountAddressErrorCode.UnsupportedAddressFormat, "account address literals must use canonical I105 form");
         }
@@ -190,9 +222,19 @@ public sealed class AccountAddress
         return address;
     }
 
-    public AddressDisplayFormats GetDisplayFormats(ushort chainDiscriminant = DefaultChainDiscriminant)
+    /// <summary>The chain discriminant spelled by an I105 literal's sentinel, without full validation.</summary>
+    internal static bool TryGetI105Discriminant(string encoded, out ushort discriminant)
     {
-        return new AddressDisplayFormats(ToI105(chainDiscriminant), chainDiscriminant, I105Warning);
+        try
+        {
+            (discriminant, _) = SplitI105Sentinel(encoded);
+            return true;
+        }
+        catch (AccountAddressException)
+        {
+            discriminant = DefaultChainDiscriminant;
+            return false;
+        }
     }
 
     public string ToI105(ushort chainDiscriminant = DefaultChainDiscriminant)
@@ -216,9 +258,32 @@ public sealed class AccountAddress
 
     public override string ToString() => ToI105();
 
+    internal sealed record MultisigMember(CurveId Curve, ushort Weight, byte[] PublicKey);
+    internal sealed record MultisigPolicy(byte Version, ushort Threshold, IReadOnlyList<MultisigMember> Members);
+
+    /// <summary>Return the complete already-validated controller for canonical transaction encoding.</summary>
+    internal MultisigPolicy? GetMultisigPolicy()
+    {
+        if (AddressClass != AddressClass.MultiSig) return null;
+        var cursor = 2;
+        var version = canonicalBytes[cursor++];
+        var threshold = ReadUInt16(canonicalBytes, ref cursor);
+        var count = ReadUInt16(canonicalBytes, ref cursor);
+        var members = new MultisigMember[count];
+        for (var index = 0; index < count; index++)
+        {
+            var curve = (CurveId)canonicalBytes[cursor++];
+            var weight = ReadUInt16(canonicalBytes, ref cursor);
+            var keyLength = ReadUInt16(canonicalBytes, ref cursor);
+            members[index] = new MultisigMember(curve, weight, canonicalBytes.AsSpan(cursor, keyLength).ToArray());
+            cursor += keyLength;
+        }
+        return new MultisigPolicy(version, threshold, Array.AsReadOnly(members));
+    }
+
     private static AccountAddress ParseMultisig(byte[] canonicalBytes, byte headerVersion, byte normalizationVersion)
     {
-        if (canonicalBytes.Length < 3)
+        if (canonicalBytes.Length < 8)
         {
             throw NewError(AccountAddressErrorCode.InvalidLength, "invalid length for multisig address payload");
         }
@@ -226,6 +291,59 @@ public sealed class AccountAddress
         if (canonicalBytes[1] != MultisigControllerTag)
         {
             throw NewError(AccountAddressErrorCode.UnknownControllerTag, $"unknown multisig controller tag: {canonicalBytes[1]}");
+        }
+
+        var cursor = 2;
+        var policyVersion = canonicalBytes[cursor++];
+        if (policyVersion != 1)
+        {
+            throw NewError(AccountAddressErrorCode.InvalidLength, $"unsupported multisig policy version: {policyVersion}");
+        }
+        var threshold = ReadUInt16(canonicalBytes, ref cursor);
+        var memberCount = ReadUInt16(canonicalBytes, ref cursor);
+        if (threshold == 0 || memberCount == 0)
+        {
+            throw NewError(AccountAddressErrorCode.InvalidLength, "invalid multisig threshold or member count");
+        }
+        var totalWeight = 0UL;
+        byte[]? previousSortKey = null;
+        for (var index = 0; index < memberCount; index++)
+        {
+            if (cursor >= canonicalBytes.Length)
+            {
+                throw NewError(AccountAddressErrorCode.InvalidLength, "truncated multisig member");
+            }
+            var curveRaw = canonicalBytes[cursor++];
+            if (!Enum.IsDefined(typeof(CurveId), curveRaw))
+            {
+                throw NewError(AccountAddressErrorCode.UnknownCurve, $"unknown curve id: {curveRaw}");
+            }
+            var weight = ReadUInt16(canonicalBytes, ref cursor);
+            var keyLength = ReadUInt16(canonicalBytes, ref cursor);
+            if (weight == 0 || keyLength == 0 || cursor + keyLength > canonicalBytes.Length)
+            {
+                throw NewError(AccountAddressErrorCode.InvalidLength, "invalid multisig member payload");
+            }
+            ValidateControllerPublicKey(
+                (CurveId)curveRaw,
+                canonicalBytes.AsSpan(cursor, keyLength));
+            var algorithm = Encoding.ASCII.GetBytes(CurveIdToAlgorithm((CurveId)curveRaw));
+            var sortKey = new byte[algorithm.Length + 1 + keyLength];
+            algorithm.CopyTo(sortKey, 0);
+            canonicalBytes.AsSpan(cursor, keyLength).CopyTo(sortKey.AsSpan(algorithm.Length + 1));
+            if (previousSortKey is not null && previousSortKey.AsSpan().SequenceCompareTo(sortKey) >= 0)
+                throw NewError(AccountAddressErrorCode.InvalidLength, "multisig members must be unique and canonically ordered by algorithm and public key");
+            previousSortKey = sortKey;
+            cursor += keyLength;
+            totalWeight += weight;
+        }
+        if (cursor != canonicalBytes.Length)
+        {
+            throw NewError(AccountAddressErrorCode.UnexpectedTrailingBytes, "unexpected trailing bytes in canonical payload");
+        }
+        if (totalWeight < threshold)
+        {
+            throw NewError(AccountAddressErrorCode.InvalidLength, "multisig threshold exceeds total weight");
         }
 
         return new AccountAddress(
@@ -247,7 +365,7 @@ public sealed class AccountAddress
         }
 
         var tag = canonicalBytes[1];
-        if (tag != SingleKeyControllerTag)
+        if (tag != SingleKeyControllerTag && tag != ExtendedSingleKeyControllerTag)
         {
             throw NewError(AccountAddressErrorCode.UnknownControllerTag, $"unknown controller payload tag: {tag}");
         }
@@ -258,12 +376,25 @@ public sealed class AccountAddress
         }
 
         var curveId = (CurveId)canonicalBytes[2];
-        var length = canonicalBytes[3];
-        var expectedLength = 4 + length;
+        var extended = tag == ExtendedSingleKeyControllerTag;
+        if (extended && canonicalBytes.Length < 5)
+        {
+            throw NewError(AccountAddressErrorCode.InvalidLength, "invalid extended single-key address payload");
+        }
+        var length = extended
+            ? (canonicalBytes[3] << 8) | canonicalBytes[4]
+            : canonicalBytes[3];
+        if (extended && length <= byte.MaxValue)
+        {
+            throw NewError(AccountAddressErrorCode.InvalidLength, "short public keys must use the compact controller tag");
+        }
+        var keyOffset = extended ? 5 : 4;
+        var expectedLength = keyOffset + length;
         if (expectedLength != canonicalBytes.Length)
         {
             throw NewError(AccountAddressErrorCode.UnexpectedTrailingBytes, "unexpected trailing bytes in canonical payload");
         }
+        ValidateControllerPublicKey(curveId, canonicalBytes.AsSpan(keyOffset, length));
 
         return new AccountAddress(
             headerVersion,
@@ -273,7 +404,66 @@ public sealed class AccountAddress
             canonicalBytes[1..],
             curveId,
             CurveIdToAlgorithm(curveId),
-            canonicalBytes[4..].ToArray());
+            canonicalBytes[keyOffset..].ToArray());
+    }
+
+    private static ushort ReadUInt16(byte[] bytes, ref int cursor)
+    {
+        if (cursor + 1 >= bytes.Length)
+        {
+            throw NewError(AccountAddressErrorCode.InvalidLength, "truncated canonical address payload");
+        }
+        var value = (ushort)((bytes[cursor] << 8) | bytes[cursor + 1]);
+        cursor += 2;
+        return value;
+    }
+
+    private static void ValidateControllerPublicKey(CurveId curveId, ReadOnlySpan<byte> publicKey)
+    {
+        // This validates the canonical key envelope. Signature/proof verification
+        // and cryptographic group admission remain separate responsibilities.
+        var expectedLength = curveId switch
+        {
+            CurveId.Ed25519 => 32,
+            CurveId.Secp256k1 => 33,
+            CurveId.BlsNormal => 48,
+            CurveId.BlsSmall => 96,
+            CurveId.MlDsa => MlDsa65PublicKeyLength,
+            CurveId.Gost256A or CurveId.Gost256B or CurveId.Gost256C => 64,
+            CurveId.Gost512A or CurveId.Gost512B => 128,
+            CurveId.Sm2 => 0,
+            _ => throw NewError(AccountAddressErrorCode.UnknownCurve, "unknown public key curve"),
+        };
+        if (curveId == CurveId.Sm2)
+        {
+            if (publicKey.Length < 67) throw NewError(AccountAddressErrorCode.InvalidPublicKey, "invalid SM2 public key envelope");
+            var identityLength = (publicKey[0] << 8) | publicKey[1];
+            if (identityLength > ushort.MaxValue / 8 || publicKey.Length != 2 + identityLength + 65
+                || publicKey[2 + identityLength] != 4)
+                throw NewError(AccountAddressErrorCode.InvalidPublicKey, "invalid SM2 public key envelope");
+            try { _ = new UTF8Encoding(false, true).GetCharCount(publicKey.Slice(2, identityLength)); }
+            catch (DecoderFallbackException) { throw NewError(AccountAddressErrorCode.InvalidPublicKey, "invalid SM2 distinguishing identifier"); }
+            return;
+        }
+        if (publicKey.Length != expectedLength || IsAllZero(publicKey)
+            || curveId == CurveId.Secp256k1 && publicKey[0] is not (2 or 3))
+            throw NewError(AccountAddressErrorCode.InvalidPublicKey, curveId switch {
+                CurveId.Ed25519 => "invalid Ed25519 public key: expected a nonzero 32-byte key",
+                CurveId.MlDsa => "invalid ML-DSA public key: expected a nonzero 1952-byte ML-DSA-65 key",
+                _ => $"invalid {CurveIdToAlgorithm(curveId)} public key envelope",
+            });
+    }
+
+    private static bool IsAllZero(ReadOnlySpan<byte> bytes)
+    {
+        foreach (var value in bytes)
+        {
+            if (value != 0)
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static byte EncodeHeader(AddressClass addressClass)
@@ -290,12 +480,15 @@ public sealed class AccountAddress
         return curveId switch
         {
             CurveId.Ed25519 => "ed25519",
+            CurveId.Secp256k1 => "secp256k1",
+            CurveId.BlsNormal => "bls_normal",
+            CurveId.BlsSmall => "bls_small",
             CurveId.MlDsa => "ml-dsa",
-            CurveId.Gost256A => "gost-256-a",
-            CurveId.Gost256B => "gost-256-b",
-            CurveId.Gost256C => "gost-256-c",
-            CurveId.Gost512A => "gost-512-a",
-            CurveId.Gost512B => "gost-512-b",
+            CurveId.Gost256A => "gost3410-2012-256-paramset-a",
+            CurveId.Gost256B => "gost3410-2012-256-paramset-b",
+            CurveId.Gost256C => "gost3410-2012-256-paramset-c",
+            CurveId.Gost512A => "gost3410-2012-512-paramset-a",
+            CurveId.Gost512B => "gost3410-2012-512-paramset-b",
             CurveId.Sm2 => "sm2",
             _ => throw NewError(AccountAddressErrorCode.UnknownCurve, $"unknown curve id: {curveId}"),
         };
@@ -375,7 +568,7 @@ public sealed class AccountAddress
                 throw NewError(AccountAddressErrorCode.MissingI105Sentinel, "i105 address is missing the expected chain-discriminant sentinel");
             }
 
-            if (!ushort.TryParse(digits.ToString(), out var discriminant))
+            if (!ushort.TryParse(digits.ToString(), NumberStyles.None, CultureInfo.InvariantCulture, out var discriminant))
             {
                 throw NewError(AccountAddressErrorCode.InvalidI105Discriminant, "i105 chain discriminant must fit in an unsigned 16-bit integer");
             }

@@ -1,14 +1,22 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 
-import { canonicalizeMultihashHex } from "./normalizers.js";
-import { publicKeyFromPrivate, signEd25519 } from "./crypto.js";
-import { getNativeBinding } from "./native.js";
+import { blake3 } from "@noble/hashes/blake3.js";
+import { AccountAddress } from "./address.js";
+import { canonicalPublicKeyMultihashHex } from "./normalizers.js";
+import { publicKeyFromPrivate, publicKeyMultihash, signEd25519 } from "./crypto.js";
+import {
+  defaultNativeRuntime,
+  resolveNativeRuntimeBinding,
+} from "./nativeRuntime.js";
+import { NetworkId, networkIdBytes } from "./networkId.js";
+import { normalizeSorafsPinU64 } from "./sorafsPinDetail.js";
 
 const DEFAULT_CHUNK_SIZE = 262_144;
 const DEFAULT_ERASURE_PROFILE = {
   dataShards: 10,
   parityShards: 4,
+  rowParityStripes: 0,
   chunkAlignment: 10,
   fecScheme: "Rs12_10",
 };
@@ -19,24 +27,93 @@ const DEFAULT_RETENTION_POLICY = {
   storageClass: "Hot",
   governanceTag: "da.default",
 };
-const ED25519_FUNCTION_CODE = 0xed;
 const MAX_SAFE_UINT = Number.MAX_SAFE_INTEGER;
 const MAX_SAFE_UINT_BIGINT = BigInt(MAX_SAFE_UINT);
+const DA_INGEST_REQUEST_SIGNING_DOMAIN_V1 = Buffer.from(
+  "iroha:da-ingest-request:v1\0",
+  "utf8",
+);
+const DA_INGEST_REQUEST_CONTENT_DOMAIN_V1 = Buffer.from(
+  "iroha:da-ingest-request:content:v1\0",
+  "utf8",
+);
+
+const DA_PART_BYTES = 1024 * 1024;
+const DA_MAX_WIRE_BYTES = 64 * DA_PART_BYTES;
+
+// Send the same signed request through either Torii representation. A new caller
+// resumes from the acknowledged prefix, including when a prior Finish was interrupted.
+export async function postDaIngestPhase(request, wireBytes, post) {
+  if (!Buffer.isBuffer(wireBytes) || wireBytes.length === 0 || wireBytes.length > DA_MAX_WIRE_BYTES) {
+    throw new RangeError("DA transmitted payload must contain 1 byte to 64 MiB");
+  }
+  if (wireBytes.length <= DA_PART_BYTES) return post("/v1/da/ingest", request, 202);
+  const upload = {
+    network_id: request.network_id,
+    lane_id: request.lane_id,
+    epoch: request.epoch,
+    wire_bytes: wireBytes.length,
+    wire_hash: [Array.from(blake3(wireBytes))],
+  };
+  const exchange = (kind, value, status) =>
+    post("/v1/da/ingest/parts", { upload, action: { kind, value } }, status);
+  const count = Math.ceil(wireBytes.length / DA_PART_BYTES);
+  const next = async (kind, value) => {
+    const progress = await exchange(kind, value, 200);
+    if (!progress || Object.keys(progress).length !== 1 ||
+        !Number.isSafeInteger(progress.next_part) || progress.next_part < 0 || progress.next_part > count) {
+      throw new Error("Torii returned invalid DA upload progress");
+    }
+    return progress.next_part;
+  };
+  for (let index = await next("Begin", null); index < count; index += 1) {
+    const part = wireBytes.subarray(index * DA_PART_BYTES, (index + 1) * DA_PART_BYTES);
+    if (await next("Put", { index, bytes_b64: part.toString("base64") }) !== index + 1) {
+      throw new Error("Torii returned inconsistent DA part acknowledgment");
+    }
+  }
+  return exchange("Finish", { ...request, payload: "" }, 202);
+}
 
 export function buildDaIngestRequest(options = {}) {
-  const payloadBuffer = toBuffer(options.payload, "payload");
-  if (payloadBuffer.length === 0) {
-    throw new Error("payload must contain at least one byte");
-  }
+  const { request, artifacts } = prepareDaIngest(options, true);
+  return { request, artifacts };
+}
 
+function boundedDaBytes(value, name) {
+  const length = typeof value === "string" ? Buffer.byteLength(value) : value?.byteLength ?? value?.length;
+  if (!Number.isSafeInteger(length) || length < 1 || length > DA_MAX_WIRE_BYTES) {
+    throw new RangeError(`${name} must contain 1 byte to 64 MiB`);
+  }
+  return toBuffer(value, name);
+}
+
+export function prepareDaIngest(options, includeFullPayload) {
+  networkIdBytes(options.networkId, "networkId");
+  const networkId = options.networkId.toString();
+  const owner = requireNonEmptyString(options.owner, "owner");
+  if (owner !== options.owner) {
+    throw new TypeError("owner must be an exact canonical I105 account id");
+  }
+  AccountAddress.fromI105(owner);
+  const payloadBuffer = boundedDaBytes(options.payload, "payload");
+  const compression = normalizeEnumLiteral(options.compression ?? "Identity", "compression", [
+    "Identity", "Gzip", "Deflate", "Zstd",
+  ]);
+  if ((compression === "Identity") !== (options.compressedPayload == null)) {
+    throw new TypeError("compressedPayload is required exactly when DA transport compression is selected");
+  }
+  const wire = compression === "Identity" ? payloadBuffer : boundedDaBytes(options.compressedPayload, "compressedPayload");
+  // A caller may mutate a Buffer while an HTTP acknowledgment is pending.
+  const wireBytes = wire.length > DA_PART_BYTES ? Buffer.from(wire) : wire;
   const chunkSize = normalizeUnsignedInteger(
     options.chunkSize ?? DEFAULT_CHUNK_SIZE,
     "chunkSize",
     { allowZero: false },
   );
-  const laneId = normalizeUnsignedInteger(options.laneId ?? 0, "laneId");
-  const epoch = normalizeUnsignedInteger(options.epoch ?? 0, "epoch");
-  const sequence = normalizeUnsignedInteger(options.sequence ?? 0, "sequence");
+  const laneId = normalizeSorafsPinU64(options.laneId ?? 0, "laneId", 0xffff_ffffn);
+  const epoch = normalizeSorafsPinU64(options.epoch ?? 0, "epoch");
+  const sequence = normalizeSorafsPinU64(options.sequence ?? 0, "sequence");
 
   const codec = tupleWrap(
     requireNonEmptyString(options.codec ?? "application/octet-stream", "codec"),
@@ -47,9 +124,10 @@ export function buildDaIngestRequest(options = {}) {
   const metadata = encodeMetadata(options.metadata);
 
   const { digestTuple, digestHex } = resolveClientBlobId(options.clientBlobId, payloadBuffer);
-  const signatureInfo = resolveSignature(options, payloadBuffer);
-
+  const payloadHash = Buffer.from(blake3(payloadBuffer));
   const request = {
+    network_id: networkId,
+    owner,
     client_blob_id: digestTuple,
     lane_id: laneId,
     epoch,
@@ -60,51 +138,246 @@ export function buildDaIngestRequest(options = {}) {
     retention_policy: retentionPolicy,
     chunk_size: chunkSize,
     total_size: payloadBuffer.length,
-    payload: payloadBuffer.toString("base64"),
+    payload_hash: tupleWrap(encodeFixedBytes(payloadHash, 32)),
+    compression: { kind: compression, value: null },
+    norito_manifest:
+      options.noritoManifest === undefined || options.noritoManifest === null
+        ? null
+        : toBuffer(options.noritoManifest, "noritoManifest").toString("base64"),
+    payload: includeFullPayload || wireBytes.length <= DA_PART_BYTES ? wireBytes.toString("base64") : "",
     metadata,
-    submitter: signatureInfo.submitterPublicKey,
-    signature: signatureInfo.signatureHex,
   };
 
-  if (options.compression !== undefined) {
-    request.compression = normalizeEnumLiteral(
-      options.compression,
-      "compression",
-      ["Identity", "Gzip", "Deflate", "Zstd"],
-    );
-  }
+  const signingDigest = daSigningDigest(request, wireBytes);
+  const signatureInfo = resolveSignature(options, signingDigest);
+  request.signatures = [{
+    signer: signatureInfo.signerPublicKey,
+    signature: signatureInfo.signatureHex,
+  }];
 
-  if (options.noritoManifest !== undefined && options.noritoManifest !== null) {
-    request.norito_manifest = toBuffer(options.noritoManifest, "noritoManifest").toString("base64");
+  request.pin_scope_signatures = [];
+  if (options.pinScopeSignatureHex !== undefined) {
+    const signature = canonicalizeHex(options.pinScopeSignatureHex, "pinScopeSignatureHex");
+    if (signature.length !== 128) throw new RangeError("pinScopeSignatureHex must be a 64-byte Ed25519 signature");
+    request.pin_scope_signatures.push({ signer: signatureInfo.signerPublicKey, signature });
   }
 
   return {
     request,
+    wireBytes,
     artifacts: {
       clientBlobIdHex: digestHex,
-      submitterPublicKey: signatureInfo.submitterPublicKey,
+      payloadHashHex: bufferToHex(payloadHash),
+      signerPublicKey: signatureInfo.signerPublicKey,
       signatureHex: signatureInfo.signatureHex,
+      signingDigestHex: bufferToHex(signingDigest),
       payloadLength: payloadBuffer.length,
     },
   };
 }
 
+/**
+ * Compute the version-one domain-separated DA request signing digest.
+ *
+ * The input is the normalized request object returned by
+ * {@link buildDaIngestRequest}, excluding the `signatures` witness vector.
+ */
+export function computeDaIngestSigningDigest(requestInput) {
+  const request = ensureRecord(requestInput, "DA ingest signing request");
+  return daSigningDigest(request, Buffer.from(request.payload, "base64"));
+}
+
+function daSigningDigest(request, wireBytes) {
+  const content = blake3.create().update(DA_INGEST_REQUEST_CONTENT_DOMAIN_V1);
+  const append = (...pieces) => { for (const piece of pieces) content.update(piece); };
+
+  append(
+    fixedDigestFromTuple(request.client_blob_id, "client_blob_id"),
+  );
+
+  const blobClass = ensureRecord(request.blob_class, "blob_class");
+  const blobClassTags = {
+    TaikaiSegment: 0,
+    NexusLaneSidecar: 1,
+    GovernanceArtifact: 2,
+    Custom: 3,
+  };
+  const blobClassName = requireEnumKey(blobClass.class, blobClassTags, "blob_class.class");
+  append(
+    Buffer.of(blobClassTags[blobClassName]),
+    encodeUnsignedLe(blobClassName === "Custom" ? blobClass.value : 0, 2, "blob_class.value"),
+  );
+  append(encodeLengthPrefixedUtf8(unwrapTupleString(request.codec, "codec")));
+
+  const erasure = ensureRecord(request.erasure_profile, "erasure_profile");
+  append(
+    encodeUnsignedLe(erasure.data_shards, 2, "erasure_profile.data_shards"),
+    encodeUnsignedLe(erasure.parity_shards, 2, "erasure_profile.parity_shards"),
+    encodeUnsignedLe(erasure.row_parity_stripes, 2, "erasure_profile.row_parity_stripes"),
+    encodeUnsignedLe(erasure.chunk_alignment, 2, "erasure_profile.chunk_alignment"),
+  );
+  const fec = ensureRecord(erasure.fec_scheme, "erasure_profile.fec_scheme");
+  const fecTags = { Rs12_10: 0, RsWin14_10: 1, Rs18_14: 2, Custom: 3 };
+  const fecName = requireEnumKey(fec.scheme, fecTags, "erasure_profile.fec_scheme.scheme");
+  append(
+    Buffer.of(fecTags[fecName]),
+    encodeUnsignedLe(fecName === "Custom" ? fec.value : 0, 2, "erasure_profile.fec_scheme.value"),
+  );
+
+  const retention = ensureRecord(request.retention_policy, "retention_policy");
+  append(
+    encodeUnsignedLe(retention.hot_retention_secs, 8, "retention_policy.hot_retention_secs"),
+    encodeUnsignedLe(retention.cold_retention_secs, 8, "retention_policy.cold_retention_secs"),
+    encodeUnsignedLe(retention.required_replicas, 2, "retention_policy.required_replicas"),
+  );
+  const storage = ensureRecord(retention.storage_class, "retention_policy.storage_class");
+  const storageTags = { Hot: 0, Warm: 1, Cold: 2 };
+  const storageName = requireEnumKey(
+    storage.type,
+    storageTags,
+    "retention_policy.storage_class.type",
+  );
+  append(
+    Buffer.of(storageTags[storageName]),
+    encodeLengthPrefixedUtf8(unwrapTupleString(retention.governance_tag, "governance_tag")),
+    encodeUnsignedLe(request.chunk_size, 4, "chunk_size"),
+  );
+
+  const compressionTags = { Identity: 0, Gzip: 1, Deflate: 2, Zstd: 3 };
+  const compressionName = requireEnumKey(
+    request.compression?.kind,
+    compressionTags,
+    "compression",
+  );
+  if (request.compression.value !== null) throw new TypeError("compression requires a null tagged value");
+  append(Buffer.of(compressionTags[compressionName]));
+
+  if (!Object.prototype.hasOwnProperty.call(request, "norito_manifest")) {
+    throw new TypeError("norito_manifest is required and must be null or a base64 string");
+  }
+  if (request.norito_manifest === null) {
+    append(Buffer.of(0));
+  } else {
+    append(
+      Buffer.of(1),
+      encodeLengthPrefixedBytes(
+        Buffer.from(request.norito_manifest, "base64"),
+        "norito_manifest",
+      ),
+    );
+  }
+  append(encodeUnsignedLe(wireBytes.length, 8, "payload.length"), wireBytes);
+
+  const metadata = ensureRecord(request.metadata, "metadata");
+  const items = Array.isArray(metadata.items) ? metadata.items : [];
+  append(encodeUnsignedLe(items.length, 8, "metadata.items.length"));
+  items.forEach((entryInput, index) => {
+    const entry = ensureRecord(entryInput, `metadata.items[${index}]`);
+    append(
+      encodeLengthPrefixedUtf8(entry.key),
+      encodeLengthPrefixedBytes(
+        Buffer.from(entry.value, "base64"),
+        `metadata.items[${index}].value`,
+      ),
+    );
+    const visibility = ensureRecord(
+      entry.visibility,
+      `metadata.items[${index}].visibility`,
+    );
+    const visibilityTags = { Public: 0, GovernanceOnly: 1 };
+    const visibilityName = requireEnumKey(
+      visibility.visibility,
+      visibilityTags,
+      `metadata.items[${index}].visibility.visibility`,
+    );
+    append(Buffer.of(visibilityTags[visibilityName]));
+
+    const encryption = ensureRecord(
+      entry.encryption,
+      `metadata.items[${index}].encryption`,
+    );
+    if (encryption.cipher === "None") {
+      append(Buffer.of(0));
+    } else if (encryption.cipher === "ChaCha20Poly1305") {
+      append(Buffer.of(1));
+      const label = encryption.params?.key_label;
+      if (label === undefined || label === null) {
+        append(Buffer.of(0));
+      } else {
+        append(Buffer.of(1), encodeLengthPrefixedUtf8(String(label)));
+      }
+    } else {
+      throw new TypeError(
+        `metadata.items[${index}].encryption.cipher is not supported`,
+      );
+    }
+  });
+
+  // The signed content commitment is an Iroha hash: BLAKE3 with its final bit set.
+  const contentHash = Buffer.from(content.digest());
+  contentHash[contentHash.length - 1] |= 1;
+  const networkId = NetworkId.parse(
+    requireNonEmptyString(request.network_id, "network_id"),
+  );
+  const owner = requireNonEmptyString(request.owner, "owner");
+  const ownerAddress = AccountAddress.fromI105(owner);
+  const payloadHash = fixedDigestFromTuple(request.payload_hash, "payload_hash");
+  const authorizationParts = [
+    DA_INGEST_REQUEST_SIGNING_DOMAIN_V1,
+    Buffer.from(networkIdBytes(networkId, "network_id")),
+    encodeLengthPrefixedBytes(Buffer.from(ownerAddress.canonicalBytes()), "owner"),
+    encodeUnsignedLe(request.lane_id, 4, "lane_id"),
+    encodeUnsignedLe(request.epoch, 8, "epoch"),
+    encodeUnsignedLe(request.sequence, 8, "sequence"),
+    payloadHash,
+    encodeUnsignedLe(request.total_size, 8, "total_size"),
+    contentHash,
+  ];
+  return Buffer.from(blake3(Buffer.concat(authorizationParts)));
+}
+
 export function deriveDaChunkerHandle(manifestBytes, options = {}) {
+  return deriveDaChunkerHandleWithRuntime(
+    defaultNativeRuntime,
+    manifestBytes,
+    options,
+  );
+}
+
+function deriveDaChunkerHandleWithRuntime(
+  nativeRuntime,
+  manifestBytes,
+  options = {},
+) {
   const record =
     options === undefined || options === null
       ? {}
       : ensureRecord(options, "deriveDaChunkerHandle options");
   assertSupportedOptionKeys(
     record,
-    new Set(["__nativeBinding"]),
+    new Set(),
     "deriveDaChunkerHandle options",
   );
-  const binding = resolveDaNativeBinding(record.__nativeBinding, "daManifestChunkerHandle");
+  const binding = resolveDaNativeBinding(nativeRuntime, "daManifestChunkerHandle");
   const buffer = toBuffer(manifestBytes, "deriveDaChunkerHandle.manifestBytes");
   return binding.daManifestChunkerHandle(buffer);
 }
 
 export function generateDaProofSummary(
+  manifestBytesInput,
+  payloadBytesInput,
+  options = {},
+) {
+  return generateDaProofSummaryWithRuntime(
+    defaultNativeRuntime,
+    manifestBytesInput,
+    payloadBytesInput,
+    options,
+  );
+}
+
+function generateDaProofSummaryWithRuntime(
+  nativeRuntime,
   manifestBytesInput,
   payloadBytesInput,
   options = {},
@@ -122,7 +395,6 @@ export function generateDaProofSummary(
   assertSupportedOptionKeys(
     optionsRecord,
     new Set([
-      "__nativeBinding",
       "sampleCount",
       "sampleSeed",
       "leafIndexes",
@@ -132,15 +404,33 @@ export function generateDaProofSummary(
     ]),
     "generateDaProofSummary options",
   );
-  const { __nativeBinding: injectedBinding, ...rest } = optionsRecord;
-  const binding = resolveDaNativeBinding(injectedBinding, "daGenerateProofs");
-  const nativeOptions = normalizeProofOptions(rest);
+  const binding = resolveDaNativeBinding(nativeRuntime, "daGenerateProofs");
+  const nativeOptions = normalizeProofOptions(optionsRecord);
   const rawSummary = binding.daGenerateProofs(
     manifestBytes,
     payloadBytes,
     nativeOptions,
   );
   return transformDaProofSummary(rawSummary);
+}
+
+/** @internal Source-level DA facade bound to one immutable native runtime. */
+export function _createDataAvailabilityApi(nativeRuntime) {
+  return Object.freeze({
+    deriveDaChunkerHandle: (manifestBytes, options = {}) =>
+      deriveDaChunkerHandleWithRuntime(nativeRuntime, manifestBytes, options),
+    generateDaProofSummary: (
+      manifestBytes,
+      payloadBytes,
+      options = {},
+    ) =>
+      generateDaProofSummaryWithRuntime(
+        nativeRuntime,
+        manifestBytes,
+        payloadBytes,
+        options,
+      ),
+  });
 }
 
 export function buildDaProofSummaryArtifact(summaryInput, options = {}) {
@@ -226,45 +516,99 @@ function resolveClientBlobId(explicit, payloadBuffer) {
       digestHex: bufferToHex(digestBuffer),
     };
   }
-  const binding = getNativeBinding();
-  if (!binding || typeof binding.blake3Hash !== "function") {
-    throw new Error(
-      "blake3 hashing requires the native iroha_js_host binding. Run `npm run build:native` before calling submitDaBlob().",
-    );
-  }
-  const digestBuffer = Buffer.from(binding.blake3Hash(payloadBuffer));
-  if (digestBuffer.length !== 32) {
-    throw new Error("native blake3Hash returned an unexpected digest length");
-  }
+  const digestBuffer = Buffer.from(blake3(payloadBuffer));
   return {
     digestTuple: tupleWrap(encodeFixedBytes(digestBuffer, 32)),
     digestHex: bufferToHex(digestBuffer),
   };
 }
 
-function resolveSignature(options, payloadBuffer) {
-  const submitter = options.submitterPublicKey
-    ? canonicalizePublicKey(options.submitterPublicKey, "submitterPublicKey")
+function resolveSignature(options, signingDigest) {
+  const signer = options.signerPublicKey
+    ? canonicalPublicKeyMultihashHex(options.signerPublicKey, "signerPublicKey")
     : null;
 
+  const ed25519 = { algorithm: "ed25519" };
   if (options.signatureHex) {
     const signatureHex = canonicalizeHex(options.signatureHex, "signatureHex");
-    if (!submitter && !options.privateKey && !options.privateKeyHex) {
-      throw new TypeError("submitterPublicKey or privateKey is required when providing signatureHex");
+    if (!signer && !options.privateKey && !options.privateKeyHex) {
+      throw new TypeError("signerPublicKey or privateKey is required when providing signatureHex");
     }
     return {
       signatureHex,
-      submitterPublicKey:
-        submitter ?? encodeEd25519Multihash(publicKeyFromPrivate(normalizePrivateKey(options))),
+      signerPublicKey:
+        signer ?? publicKeyMultihash(publicKeyFromPrivate(normalizePrivateKey(options), ed25519), ed25519),
     };
   }
 
   const privateKey = normalizePrivateKey(options);
-  const signature = signEd25519(payloadBuffer, privateKey);
+  const signature = signEd25519(signingDigest, privateKey);
   const signatureHex = bufferToHex(signature);
-  const submitterPublicKey =
-    submitter ?? encodeEd25519Multihash(publicKeyFromPrivate(privateKey));
-  return { signatureHex, submitterPublicKey };
+  const signerPublicKey = publicKeyMultihash(publicKeyFromPrivate(privateKey, ed25519), ed25519);
+  if (signer !== null && signer !== signerPublicKey) {
+    throw new TypeError("signerPublicKey must match the signing private key");
+  }
+  return { signatureHex, signerPublicKey };
+}
+
+function fixedDigestFromTuple(value, name) {
+  if (
+    !Array.isArray(value) ||
+    value.length !== 1 ||
+    !Array.isArray(value[0])
+  ) {
+    throw new TypeError(`${name} must be a single fixed-byte tuple`);
+  }
+  const bytes = normalizeByteArray(value[0], name);
+  if (bytes.length !== 32) {
+    throw new RangeError(`${name} must contain exactly 32 bytes`);
+  }
+  return bytes;
+}
+
+function encodeUnsignedLe(value, width, name) {
+  const maximum = (1n << BigInt(width * 8)) - 1n;
+  const integer = BigInt(normalizeSorafsPinU64(value, name, maximum));
+  const bytes = Buffer.alloc(width);
+  let remaining = integer;
+  for (let index = 0; index < width; index += 1) {
+    bytes[index] = Number(remaining & 0xffn);
+    remaining >>= 8n;
+  }
+  return bytes;
+}
+
+function encodeLengthPrefixedUtf8(value) {
+  if (typeof value !== "string") {
+    throw new TypeError("signing string must be a string");
+  }
+  return encodeLengthPrefixedBytes(
+    Buffer.from(value, "utf8"),
+    "signing string",
+  );
+}
+
+function encodeLengthPrefixedBytes(bytes, name) {
+  const normalized = toBuffer(bytes, name);
+  return Buffer.concat([
+    encodeUnsignedLe(normalized.length, 8, `${name}.length`),
+    normalized,
+  ]);
+}
+
+function unwrapTupleString(value, name) {
+  if (!Array.isArray(value) || value.length !== 1 || typeof value[0] !== "string") {
+    throw new TypeError(`${name} must be a single-string tuple`);
+  }
+  return value[0];
+}
+
+function requireEnumKey(value, tags, name) {
+  const key = requireNonEmptyString(value, name);
+  if (!Object.prototype.hasOwnProperty.call(tags, key)) {
+    throw new TypeError(`${name} contains unsupported variant ${key}`);
+  }
+  return key;
 }
 
 function normalizePrivateKey(options) {
@@ -353,6 +697,10 @@ function encodeErasureProfile(profile = {}) {
   return {
     data_shards: normalizeUnsignedInteger(merged.dataShards, "erasureProfile.dataShards", { allowZero: false }),
     parity_shards: normalizeUnsignedInteger(merged.parityShards, "erasureProfile.parityShards", { allowZero: false }),
+    row_parity_stripes: normalizeUnsignedInteger(
+      merged.rowParityStripes,
+      "erasureProfile.rowParityStripes",
+    ),
     chunk_alignment: normalizeUnsignedInteger(merged.chunkAlignment, "erasureProfile.chunkAlignment", { allowZero: false }),
     fec_scheme: encodeFecScheme(merged.fecScheme),
   };
@@ -390,12 +738,15 @@ function encodeRetentionPolicy(policy = {}) {
     ...DEFAULT_RETENTION_POLICY,
     ...(policy ?? {}),
   };
+  if (typeof merged.governanceTag !== "string") {
+    throw new TypeError("retentionPolicy.governanceTag must be a string");
+  }
   return {
-    hot_retention_secs: normalizeUnsignedInteger(merged.hotRetentionSecs, "retentionPolicy.hotRetentionSecs", { allowZero: false }),
-    cold_retention_secs: normalizeUnsignedInteger(merged.coldRetentionSecs, "retentionPolicy.coldRetentionSecs", { allowZero: false }),
-    required_replicas: normalizeUnsignedInteger(merged.requiredReplicas, "retentionPolicy.requiredReplicas", { allowZero: false }),
+    hot_retention_secs: normalizeSorafsPinU64(merged.hotRetentionSecs, "retentionPolicy.hotRetentionSecs"),
+    cold_retention_secs: normalizeSorafsPinU64(merged.coldRetentionSecs, "retentionPolicy.coldRetentionSecs"),
+    required_replicas: normalizeSorafsPinU64(merged.requiredReplicas, "retentionPolicy.requiredReplicas", 0xffffn),
     storage_class: encodeStorageClass(merged.storageClass),
-    governance_tag: tupleWrap(requireNonEmptyString(merged.governanceTag, "retentionPolicy.governanceTag")),
+    governance_tag: tupleWrap(merged.governanceTag),
   };
 }
 
@@ -467,8 +818,8 @@ function encodeTaggedEnum(tag, variant, value) {
   };
 }
 
-function resolveDaNativeBinding(bindingOverride, methodName) {
-  const binding = bindingOverride ?? getNativeBinding();
+function resolveDaNativeBinding(nativeRuntime, methodName) {
+  const binding = resolveNativeRuntimeBinding(nativeRuntime);
   if (!binding || typeof binding[methodName] !== "function") {
     throw new Error(
       `DA helpers require the native iroha_js_host module (${methodName}). Run \`npm run build:native\` before using this helper.`,
@@ -566,11 +917,10 @@ function toBuffer(value, name) {
 function normalizeByteArray(value, name) {
   const bytes = Array.from(value);
   const normalized = bytes.map((entry, index) => {
-    const numeric = Number(entry);
-    if (!Number.isInteger(numeric) || numeric < 0 || numeric > 0xff) {
+    if (!Number.isInteger(entry) || entry < 0 || entry > 0xff) {
       throw new TypeError(`${name}[${index}] must be a byte`);
     }
-    return numeric;
+    return entry;
   });
   return Buffer.from(normalized);
 }
@@ -665,8 +1015,9 @@ function transformDaProofRecord(raw) {
     chunk_segments_hex: Array.isArray(raw.chunk_segments_hex)
       ? raw.chunk_segments_hex.slice()
       : [],
-    chunk_roots_hex: Array.isArray(raw.chunk_roots_hex)
-      ? raw.chunk_roots_hex.slice()
+    chunk_count: toSafeIntegerLike(raw.chunk_count),
+    chunk_merkle_path_hex: Array.isArray(raw.chunk_merkle_path_hex)
+      ? raw.chunk_merkle_path_hex.slice()
       : [],
     verified: Boolean(raw.verified),
   };
@@ -681,34 +1032,6 @@ function requireNonEmptyString(value, name) {
     throw new TypeError(`${name} must be a non-empty string`);
   }
   return trimmed;
-}
-
-function canonicalizePublicKey(value, name) {
-  const trimmed = requireNonEmptyString(value, name);
-  if (trimmed.includes(":")) {
-    const [, body] = trimmed.split(":", 2);
-    return canonicalizeMultihashHex(body, name);
-  }
-  return canonicalizeMultihashHex(trimmed, name);
-}
-
-function encodeEd25519Multihash(publicKey) {
-  if (publicKey.length !== 32) {
-    throw new Error("publicKeyFromPrivate returned an unexpected length");
-  }
-  const bytes = [...encodeVarint(ED25519_FUNCTION_CODE), ...encodeVarint(publicKey.length), ...publicKey];
-  return bufferToHex(Buffer.from(bytes));
-}
-
-function encodeVarint(value) {
-  const bytes = [];
-  let remaining = value >>> 0;
-  while (remaining >= 0x80) {
-    bytes.push((remaining & 0x7f) | 0x80);
-    remaining >>>= 7;
-  }
-  bytes.push(remaining);
-  return bytes;
 }
 
 function bufferToHex(buffer) {
@@ -810,9 +1133,13 @@ function buildDaProofRecord(proofInput, index) {
       proof.chunk_segments_hex,
       `daProofSummary.proofs[${index}].chunk_segments_hex`,
     ),
-    chunk_roots: normalizeHexArray(
-      proof.chunk_roots_hex,
-      `daProofSummary.proofs[${index}].chunk_roots_hex`,
+    chunk_count: toJsonInteger(
+      proof.chunk_count,
+      `daProofSummary.proofs[${index}].chunk_count`,
+    ),
+    chunk_merkle_path: normalizeHexArray(
+      proof.chunk_merkle_path_hex,
+      `daProofSummary.proofs[${index}].chunk_merkle_path_hex`,
     ),
     verified: Boolean(proof.verified),
   };

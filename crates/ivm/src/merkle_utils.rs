@@ -1,11 +1,8 @@
 //! Utilities for working with Merkle proofs emitted by the VM.
-
-use iroha_crypto::{CompactMerkleProof, Hash, HashOf};
+use crate::{Memory, Registers, VMError};
+use iroha_crypto::{CompactMerkleProof, Hash, HashOf, MerkleError, MerkleProof};
 use norito::codec::{Decode, Encode};
 use sha2::Digest as _;
-
-use crate::{Memory, Registers};
-
 /// Decode a compact Merkle proof from bytes written by the GET_MERKLE_COMPACT syscall.
 ///
 /// Layout: `[u8 depth][u32 dirs_le][u32 count][count*32 siblings]`
@@ -51,9 +48,15 @@ pub fn decode_compact_proof_bytes(
         }
     }
     let proof = CompactMerkleProof::from_parts(depth as u8, dirs, siblings);
+    // This is an externally supplied protocol encoding. Reject unused
+    // direction bits here instead of allowing malleable encodings to flow
+    // into later verification code.
+    proof
+        .clone()
+        .try_into_full()
+        .map_err(|_| "non-canonical compact proof")?;
     Ok((proof, need))
 }
-
 /// Build a compact Merkle proof for a given leaf index from a vector of
 /// authentication siblings encoded as raw bytes (leaf→root). Zeros encode
 /// missing siblings. `depth_cap` limits the number of levels used (<= 32).
@@ -82,31 +85,22 @@ pub fn make_compact_from_path_bytes(
         .collect();
     CompactMerkleProof::from_parts(depth as u8, dirs, siblings)
 }
-
-/// Compute the SHA-256 digest used as a memory leaf from a 32-byte chunk.
-/// The memory leaf is `SHA-256(chunk)` where the last partial chunk is
-/// zero-padded to 32 bytes before hashing.
+/// Compute the SHA-256 digest used as a memory leaf from a 32-byte chunk. The memory leaf is
+/// `SHA-256(chunk)` where the last partial chunk is zero-padded to 32 bytes before hashing.
 pub fn compute_memory_leaf_digest(chunk: &[u8; 32]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&sha2::Sha256::digest(chunk));
     out
 }
-
-/// Compute the SHA-256 digest used as a register leaf from a value and tag.
-/// The register leaf is `SHA-256([tag(1)] || value_le(8))` where `tag=false`
-/// is encoded as 0 and `tag=true` as 1.
-pub fn compute_register_leaf_digest(value: u64, tag: bool) -> [u8; 32] {
-    let mut bytes = [0u8; 9];
-    bytes[0] = if tag { 1 } else { 0 };
-    bytes[1..].copy_from_slice(&value.to_le_bytes());
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&sha2::Sha256::digest(bytes));
-    out
-}
-
 /// A compact proof bundle suitable for IPC: includes the compact proof header
 /// (depth, dirs), the sibling list encoded as raw bytes (32‑zero indicates a
-/// missing sibling), and the Merkle root bytes.
+/// missing sibling), and the proof-local root bytes.
+///
+/// When a builder is given a depth cap shorter than the complete audit path,
+/// `root` is a partial-path root. Such a root does not authenticate a leaf
+/// count and must not be treated as a Merkle membership commitment.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "ivm::merkle_utils::CompactProofBundle")]
 #[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
 pub struct CompactProofBundle {
     /// Number of levels in the proof (≤ 32).
@@ -115,13 +109,11 @@ pub struct CompactProofBundle {
     pub dirs: u32,
     /// Sibling list (leaf→root), with 32‑byte zero indicating a missing node.
     pub siblings: Vec<[u8; 32]>,
-    /// Merkle root bytes associated with this proof.
+    /// Full-tree root, or a partial-path root when the proof was depth-capped.
     pub root: [u8; 32],
 }
-
 impl CompactProofBundle {
-    /// Convert this bundle back into a typed `CompactMerkleProof` using
-    /// `None` for zero-siblings.
+    /// Convert this bundle back into a typed `CompactMerkleProof` using `None` for zero-siblings.
     pub fn to_compact_proof(&self) -> CompactMerkleProof<[u8; 32]> {
         let siblings = self
             .siblings
@@ -136,32 +128,35 @@ impl CompactProofBundle {
             .collect();
         CompactMerkleProof::from_parts(self.depth, self.dirs, siblings)
     }
-
-    /// Convert this bundle into a full Merkle proof by first converting to a
-    /// typed compact proof and then expanding with the given `leaf_index`.
-    pub fn into_full_proof(self, leaf_index: u32) -> iroha_crypto::MerkleProof<[u8; 32]> {
+    /// Expand the canonical compact encoding into a full proof.
+    ///
+    /// The direction bitset already is the proof's leaf index; accepting a
+    /// second caller-provided index would permit the path and index to diverge.
+    ///
+    /// # Errors
+    /// Returns [`MerkleError::NonCanonicalCompactProof`] when the encoded
+    /// depth, sibling count, or unused direction bits are inconsistent.
+    pub fn try_into_full_proof(self) -> Result<MerkleProof<[u8; 32]>, MerkleError> {
         if crate::dev_env::debug_compact_enabled() {
             eprintln!(
-                "[bundle→full] depth={} dirs=0x{:08x} leaf_index={}",
-                self.depth, self.dirs, leaf_index
+                "[bundle→full] depth={} dirs=0x{:08x}",
+                self.depth, self.dirs
             );
         }
-        // Build directly from raw sibling bytes to avoid any ambiguity in
-        // direction-bit interpretation across crates.
-        iroha_crypto::MerkleProof::<[u8; 32]>::from_audit_path_bytes(leaf_index, self.siblings)
+        self.to_compact_proof().try_into_full()
     }
 }
-
 // Norito encoding/decoding derives are used so bundles can be passed via INPUT/OUTPUT.
-
-/// Build a `CompactProofBundle` for a memory address using the in‑process
-/// compact builder.
+/// Build a `CompactProofBundle` for a memory address using the in‑process compact builder.
+///
+/// # Errors
+/// Returns [`crate::error::VmTrap::MemoryOutOfBounds`] unless `addr` names an exact byte in the memory image.
 pub fn memory_compact_bundle(
     mem: &mut Memory,
     addr: u64,
     depth_cap: Option<usize>,
-) -> CompactProofBundle {
-    let (cp, root) = mem.merkle_compact(addr, depth_cap);
+) -> Result<CompactProofBundle, VMError> {
+    let (cp, root) = mem.merkle_compact(addr, depth_cap)?;
     if crate::dev_env::debug_compact_enabled() {
         eprintln!(
             "[mem-compact] addr=0x{addr:08x} depth={} dirs=0x{:08x}",
@@ -176,32 +171,33 @@ pub fn memory_compact_bundle(
         .map(|opt| opt.map(|h| *h.as_ref()).unwrap_or([0u8; 32]))
         .collect();
     let root_bytes = *root.as_ref();
-    CompactProofBundle {
+    Ok(CompactProofBundle {
         depth: cp.depth(),
         dirs: cp.dirs(),
         siblings,
         root: root_bytes,
-    }
+    })
 }
-
-/// Build a `CompactProofBundle` for a register index using the in‑process
-/// compact builder.
+/// Build a `CompactProofBundle` for a register index using the in-process compact builder.
+///
+/// # Errors
+/// Returns [`crate::error::VmTrap::RegisterOutOfBounds`] when `idx` is not a register index.
 pub fn registers_compact_bundle(
     regs: &Registers,
     idx: usize,
     depth_cap: Option<usize>,
-) -> CompactProofBundle {
-    let (cp, root) = regs.merkle_compact(idx, depth_cap);
+) -> Result<CompactProofBundle, VMError> {
+    let (cp, root) = regs.merkle_compact(idx, depth_cap)?;
     let siblings: Vec<[u8; 32]> = cp
         .siblings()
         .iter()
         .map(|opt| opt.map(|h| *h.as_ref()).unwrap_or([0u8; 32]))
         .collect();
     let root_bytes = *root.as_ref();
-    CompactProofBundle {
+    Ok(CompactProofBundle {
         depth: cp.depth(),
         dirs: cp.dirs(),
         siblings,
         root: root_bytes,
-    }
+    })
 }

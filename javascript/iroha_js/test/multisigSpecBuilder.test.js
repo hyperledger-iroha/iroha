@@ -8,15 +8,15 @@ import { AccountAddress } from "../src/address.js";
 
 const DOMAIN = "wonderland";
 const ALICE_KEY = Buffer.from(
-  "B935AAF1F4E44B3DB79E5E5A9BA4569E6F3E2310C219F3DDD56D3277828D5480",
+  "68F4B6017D0F876A55C80A82B8388A54AAD264D367269E2DE8BE079C935B5F96",
   "hex",
 );
 const BOB_KEY = Buffer.from(
   "641297079357229F295938A4B5A333DE35069BF47B9D0704E45805713D13C201",
   "hex",
 );
-const ALICE_ID = AccountAddress.fromAccount({ publicKey: ALICE_KEY }).toI105();
-const BOB_ID = AccountAddress.fromAccount({ publicKey: BOB_KEY }).toI105();
+const ALICE_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALICE_KEY }).toI105();
+const BOB_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: BOB_KEY }).toI105();
 
 test("builder produces deterministic payload and json", () => {
   const builder = new MultisigSpecBuilder()

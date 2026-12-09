@@ -2,6 +2,7 @@ package org.hyperledger.iroha.android.nexus;
 
 import java.util.List;
 import java.util.Objects;
+import org.hyperledger.iroha.android.numeric.NumericV1;
 
 /** Immutable view over `/v1/accounts/{uaid}/portfolio` responses. */
 public final class UaidPortfolioResponse {
@@ -13,7 +14,7 @@ public final class UaidPortfolioResponse {
       final String uaid,
       final UaidPortfolioTotals totals,
       final List<UaidPortfolioDataspace> dataspaces) {
-    this.uaid = Objects.requireNonNull(uaid, "uaid");
+    this.uaid = UaidLiteral.canonicalize(uaid, "uaid");
     this.totals = Objects.requireNonNull(totals, "totals");
     this.dataspaces = List.copyOf(Objects.requireNonNull(dataspaces, "dataspaces"));
   }
@@ -36,8 +37,11 @@ public final class UaidPortfolioResponse {
     private final long positions;
 
     public UaidPortfolioTotals(final long accounts, final long positions) {
-      this.accounts = Math.max(0L, accounts);
-      this.positions = Math.max(0L, positions);
+      if (accounts < 0L || positions < 0L) {
+        throw new IllegalArgumentException("UAID portfolio totals must be non-negative");
+      }
+      this.accounts = accounts;
+      this.positions = positions;
     }
 
     public long accounts() {
@@ -105,23 +109,24 @@ public final class UaidPortfolioResponse {
 
   /** Asset balance entry associated with an account. */
   public static final class UaidPortfolioAsset {
-    private final String asset;
-    private final String scope;
+    private final String assetId;
+    private final String assetDefinitionId;
     private final String quantity;
 
-    public UaidPortfolioAsset(
-        final String asset, final String scope, final String quantity) {
-      this.asset = Objects.requireNonNull(asset, "asset");
-      this.scope = Objects.requireNonNull(scope, "scope");
-      this.quantity = Objects.requireNonNull(quantity, "quantity");
+    public UaidPortfolioAsset(final String assetId, final String assetDefinitionId, final String quantity) {
+      this.assetId = Objects.requireNonNull(assetId, "assetId");
+      this.assetDefinitionId = Objects.requireNonNull(assetDefinitionId, "assetDefinitionId");
+      this.quantity =
+          NumericV1.QuantityValue.parseCanonical(Objects.requireNonNull(quantity, "quantity"))
+              .toString();
     }
 
-    public String asset() {
-      return asset;
+    public String assetId() {
+      return assetId;
     }
 
-    public String scope() {
-      return scope;
+    public String assetDefinitionId() {
+      return assetDefinitionId;
     }
 
     public String quantity() {

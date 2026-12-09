@@ -2,6 +2,8 @@ package org.hyperledger.iroha.sdk.address
 
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
+import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission
+import org.hyperledger.iroha.sdk.crypto.MlDsaPublicKeyAdmission
 
 private const val I105_WARNING =
     "i105 addresses use the canonical I105 alphabet: Base58 plus the 47 half-width katakana from the Iroha poem. " +
@@ -12,6 +14,13 @@ private const val I105_DISCRIMINANT_TEST = 0x0171
 private const val I105_DISCRIMINANT_DEV = 0x0000
 private const val I105_CHECKSUM_LEN = 6
 private const val BECH32M_CONST = 0x2bc830a3
+private const val HEADER_VERSION_V1 = 0
+private const val HEADER_NORM_VERSION_V1 = 1
+private const val ADDRESS_CLASS_SINGLE_KEY = 0
+private const val ADDRESS_CLASS_MULTISIG = 1
+private const val CONTROLLER_SINGLE_KEY_TAG = 0x00
+private const val CONTROLLER_MULTISIG_TAG = 0x01
+private const val CONTROLLER_SINGLE_KEY_EXTENDED_TAG = 0x02
 private const val I105_SENTINEL_SORA = "sora"
 private const val I105_SENTINEL_TEST = "test"
 private const val I105_SENTINEL_DEV = "dev"
@@ -25,14 +34,6 @@ private val IROHA_POEM_KANA_HALFWIDTH = arrayOf(
 )
 private val I105_ALPHABET = BASE58_ALPHABET + IROHA_POEM_KANA_HALFWIDTH
 
-@Volatile
-private var allowMlDsa = false
-@Volatile
-private var allowBls = false
-@Volatile
-private var allowGost = false
-@Volatile
-private var allowSm2 = false
 
 private fun lookupI105Digit(symbol: String): Int? {
     val canonicalIndex = I105_ALPHABET.indexOf(symbol)
@@ -45,6 +46,10 @@ private fun lookupI105Digit(symbol: String): Int? {
 class AccountAddress private constructor(canonicalBytes: ByteArray) {
 
     private val _canonicalBytes: ByteArray = canonicalBytes.copyOf()
+
+    init {
+        AccountAddressNative.validateCanonical(_canonicalBytes)
+    }
 
     val canonicalBytes: ByteArray get() = _canonicalBytes.copyOf()
 
@@ -73,14 +78,9 @@ class AccountAddress private constructor(canonicalBytes: ByteArray) {
     @Throws(AccountAddressException::class)
     fun singleKeyPayload(): SingleKeyPayload? {
         parseCanonical(_canonicalBytes)
-        return extractSingleKeyPayload(_canonicalBytes, false)
+        return extractSingleKeyPayload(_canonicalBytes)
     }
 
-    @Throws(AccountAddressException::class)
-    fun singleKeyPayloadIgnoringCurveSupport(): SingleKeyPayload? {
-        parseCanonical(_canonicalBytes, true)
-        return extractSingleKeyPayload(_canonicalBytes, true)
-    }
 
     /**
      * Returns the multisig policy payload when this address encodes a multisig controller.
@@ -90,14 +90,9 @@ class AccountAddress private constructor(canonicalBytes: ByteArray) {
     @Throws(AccountAddressException::class)
     fun multisigPolicyPayload(): MultisigPolicyPayload? {
         parseCanonical(_canonicalBytes)
-        return extractMultisigPayload(_canonicalBytes, false)
+        return extractMultisigPayload(_canonicalBytes)
     }
 
-    @Throws(AccountAddressException::class)
-    fun multisigPolicyPayloadIgnoringCurveSupport(): MultisigPolicyPayload? {
-        parseCanonical(_canonicalBytes, true)
-        return extractMultisigPayload(_canonicalBytes, true)
-    }
 
     companion object {
         const val DEFAULT_I105_DISCRIMINANT = 753
@@ -111,27 +106,47 @@ class AccountAddress private constructor(canonicalBytes: ByteArray) {
             publicKey: ByteArray,
             algorithm: String,
         ): AccountAddress {
-            if (publicKey.size > 0xFF) {
+            val curveId = curveIdForAlgorithm(algorithm).toInt() and 0xFF
+            if (publicKey.size > 0xFFFF) {
                 throw AccountAddressException(
                     AccountAddressErrorCode.KEY_PAYLOAD_TOO_LONG,
                     "key payload too long: ${publicKey.size}",
                 )
             }
-            val header = encodeHeader(0, 0, 1)
+            val ownedKey = publicKey.copyOf()
+            validateControllerPublicKey(curveId, ownedKey)
+            val header = encodeHeader(0, ADDRESS_CLASS_SINGLE_KEY, 1)
 
             val out = ByteArrayOutputStream()
             out.write(header.toInt())
-            out.write(0x00)
-            out.write(curveIdForAlgorithm(algorithm).toInt())
-            out.write(publicKey.size)
-            out.write(publicKey, 0, publicKey.size)
+            if (ownedKey.size <= 0xFF) {
+                out.write(CONTROLLER_SINGLE_KEY_TAG)
+                out.write(curveId)
+                out.write(ownedKey.size)
+            } else {
+                out.write(CONTROLLER_SINGLE_KEY_EXTENDED_TAG)
+                out.write(curveId)
+                out.write((ownedKey.size shr 8) and 0xFF)
+                out.write(ownedKey.size and 0xFF)
+            }
+            out.write(ownedKey, 0, ownedKey.size)
 
             return fromCanonicalBytes(out.toByteArray())
         }
 
+        /**
+         * Constructs the Rust-compatible V1 identity by sorting complete keys without changing
+         * caller members or their weights. Duplicate keys and invalid V1 policies are rejected.
+         */
         @JvmStatic
         @Throws(AccountAddressException::class)
         fun fromMultisigPolicy(policy: MultisigPolicyPayload): AccountAddress {
+            if (policy.version != 1 || policy.threshold !in 1..0xFFFF) {
+                throw AccountAddressException(
+                    AccountAddressErrorCode.INVALID_MULTISIG_POLICY,
+                    "InvalidMultisigPolicy: expected version 1 and a nonzero u16 threshold",
+                )
+            }
             val members = policy.members
             if (members.isEmpty()) {
                 throw AccountAddressException(
@@ -160,7 +175,7 @@ class AccountAddress private constructor(canonicalBytes: ByteArray) {
                         "InvalidMultisigPolicy: weight too large",
                     )
                 }
-                ensureCurveEnabled(member.curveId, "curve id ${member.curveId}")
+                ensureKnownCurve(member.curveId, "curve id ${member.curveId}")
                 if (member.publicKey.isEmpty()) {
                     throw AccountAddressException(
                         AccountAddressErrorCode.INVALID_MULTISIG_POLICY,
@@ -173,6 +188,7 @@ class AccountAddress private constructor(canonicalBytes: ByteArray) {
                         "InvalidMultisigPolicy: key too long",
                     )
                 }
+                validateControllerPublicKey(member.curveId, member.publicKey)
                 totalWeight += member.weight
             }
             if (policy.threshold <= 0) {
@@ -187,19 +203,28 @@ class AccountAddress private constructor(canonicalBytes: ByteArray) {
                     "InvalidMultisigPolicy: threshold exceeds total weight",
                 )
             }
+            val sortedMembers = members.sortedWith(::compareMultisigMemberKeys)
+            for (index in 1 until sortedMembers.size) {
+                if (compareMultisigMemberKeys(sortedMembers[index - 1], sortedMembers[index]) == 0) {
+                    throw AccountAddressException(
+                        AccountAddressErrorCode.INVALID_MULTISIG_POLICY,
+                        "InvalidMultisigPolicy: duplicate member",
+                    )
+                }
+            }
 
-            val header = encodeHeader(0, 0, 1)
+            val header = encodeHeader(0, ADDRESS_CLASS_MULTISIG, 1)
             val out = ByteArrayOutputStream()
             out.write(header.toInt())
 
-            out.write(0x01) // multisig controller tag
+            out.write(CONTROLLER_MULTISIG_TAG)
             out.write(policy.version and 0xFF)
             out.write((policy.threshold shr 8) and 0xFF)
             out.write(policy.threshold and 0xFF)
             out.write((members.size shr 8) and 0xFF)
             out.write(members.size and 0xFF)
 
-            for (member in members) {
+            for (member in sortedMembers) {
                 val curveId = member.curveId and 0xFF
                 val weight = member.weight
                 val keyBytes = member.publicKey
@@ -217,6 +242,7 @@ class AccountAddress private constructor(canonicalBytes: ByteArray) {
         @JvmStatic
         @Throws(AccountAddressException::class)
         fun fromCanonicalBytes(canonical: ByteArray): AccountAddress {
+            AccountAddressNative.requireCanonicalSize(canonical.size)
             val copy = canonical.copyOf()
             parseCanonical(copy)
             return AccountAddress(copy)
@@ -224,27 +250,18 @@ class AccountAddress private constructor(canonicalBytes: ByteArray) {
 
         @JvmStatic
         @Throws(AccountAddressException::class)
-        fun fromCanonicalHex(encoded: String): AccountAddress {
-            val body = if (encoded.startsWith("0x") || encoded.startsWith("0X")) {
-                encoded.substring(2)
-            } else {
-                encoded
-            }
-            return fromCanonicalBytes(hexToBytes(body))
-        }
-
-        @JvmStatic
-        @Throws(AccountAddressException::class)
         fun fromI105(encoded: String, expectedDiscriminant: Int?): AccountAddress {
+            requireExactAccountLiteral(encoded)
             val canonical = decodeI105(encoded, expectedDiscriminant)
             val address = fromCanonicalBytes(canonical)
-            ensureCanonicalI105Literal(encoded.trim(), address)
+            ensureCanonicalI105Literal(encoded, address)
             return address
         }
 
         @JvmStatic
         @Throws(AccountAddressException::class)
-        fun parseAny(input: String, expectedPrefix: Int?): ParseResult {
+        fun parseEncoded(input: String, expectedPrefix: Int?): AccountAddress {
+            requireExactAccountLiteral(input)
             val trimmed = input.trim()
             if (trimmed.isEmpty()) {
                 throw AccountAddressException(
@@ -263,54 +280,26 @@ class AccountAddress private constructor(canonicalBytes: ByteArray) {
                     "canonical hex account addresses are not accepted; use canonical I105 form",
                 )
             }
-            return ParseResult(fromI105(trimmed, expectedPrefix), AccountAddressFormat.I105)
-        }
-
-        @JvmStatic
-        @Throws(AccountAddressException::class)
-        fun parseEncodedIgnoringCurveSupport(input: String, expectedPrefix: Int?): ParseResult {
-            val trimmed = input.trim()
-            if (trimmed.isEmpty()) {
-                throw AccountAddressException(
-                    AccountAddressErrorCode.INVALID_LENGTH, "address string is empty",
-                )
-            }
-            if (trimmed.contains("@")) {
-                throw AccountAddressException(
-                    AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
-                    "account address literals must not include @domain; use canonical I105 form",
-                )
-            }
-            if (trimmed.startsWith("0x") || trimmed.startsWith("0X")) {
-                throw AccountAddressException(
-                    AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
-                    "canonical hex account addresses are not accepted; use canonical I105 form",
-                )
-            }
-            val canonical = decodeI105(trimmed, expectedPrefix)
-            parseCanonical(canonical, true)
-            val address = AccountAddress(canonical)
-            ensureCanonicalI105Literal(trimmed, address)
-            return ParseResult(address, AccountAddressFormat.I105)
+            return fromI105(trimmed, expectedPrefix)
         }
 
         @JvmStatic
         fun detectI105Discriminant(input: String): Int? =
             parseI105SentinelAndPayload(input.trim())?.first
 
-        @JvmStatic
-        fun configureCurveSupport(config: CurveSupportConfig) {
-            allowMlDsa = config.allowMlDsa
-            allowBls = config.allowBls
-            allowGost = config.allowGost
-            allowSm2 = config.allowSm2
-        }
     }
 }
 
 // -- Private helper classes --
 
 private class I105PrefixResult(val discriminant: Int, val prefixLength: Int)
+
+private fun requireExactAccountLiteral(input: String) {
+    if (input != input.trim()) {
+        throw AccountAddressException(AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
+            "account address must not contain surrounding whitespace")
+    }
+}
 
 @Throws(AccountAddressException::class)
 private fun ensureCanonicalI105Literal(literal: String, address: AccountAddress) {
@@ -327,31 +316,41 @@ private fun ensureCanonicalI105Literal(literal: String, address: AccountAddress)
 // -- Canonical decoding helpers --
 
 @Throws(AccountAddressException::class)
-private fun parseCanonical(canonical: ByteArray, ignoreCurveSupport: Boolean = false) {
+private fun parseCanonical(canonical: ByteArray) {
     if (canonical.size < 4) {
         throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length")
     }
-    decodeHeader(canonical[0])
+    val addressClass = decodeHeader(canonical[0])
     var cursor = 1
 
     if (cursor >= canonical.size) {
         throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length")
     }
-    val controllerTag = canonical[cursor++]
-    when (controllerTag.toInt()) {
-        0x00 -> {
+    val controllerTag = canonical[cursor++].toInt() and 0xFF
+    val controllerClass = when (controllerTag) {
+        CONTROLLER_SINGLE_KEY_TAG, CONTROLLER_SINGLE_KEY_EXTENDED_TAG -> ADDRESS_CLASS_SINGLE_KEY
+        CONTROLLER_MULTISIG_TAG -> ADDRESS_CLASS_MULTISIG
+        else -> null
+    }
+    if (controllerClass != null && controllerClass != addressClass) {
+        throw AccountAddressException(
+            AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
+            "address header class does not match controller tag",
+        )
+    }
+    when (controllerTag) {
+        CONTROLLER_SINGLE_KEY_TAG -> {
             if (cursor + 2 > canonical.size) {
                 throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length")
             }
             val curveId = canonical[cursor++].toInt() and 0xFF
-            if (!ignoreCurveSupport) {
-                ensureCurveEnabled(curveId, "curve id $curveId")
-            }
+            ensureKnownCurve(curveId, "curve id $curveId")
             val keyLen = canonical[cursor++].toInt() and 0xFF
             val end = cursor + keyLen
             if (end > canonical.size) {
                 throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length")
             }
+            validateControllerPublicKey(curveId, canonical.copyOfRange(cursor, end))
             if (end != canonical.size) {
                 throw AccountAddressException(
                     AccountAddressErrorCode.UNEXPECTED_TRAILING_BYTES,
@@ -359,11 +358,44 @@ private fun parseCanonical(canonical: ByteArray, ignoreCurveSupport: Boolean = f
                 )
             }
         }
-        0x01 -> {
+        CONTROLLER_SINGLE_KEY_EXTENDED_TAG -> {
+            if (cursor + 3 > canonical.size) {
+                throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length")
+            }
+            val curveId = canonical[cursor++].toInt() and 0xFF
+            ensureKnownCurve(curveId, "curve id $curveId")
+            val keyLen = ((canonical[cursor].toInt() and 0xFF) shl 8) or
+                (canonical[cursor + 1].toInt() and 0xFF)
+            cursor += 2
+            if (keyLen <= 0xFF) {
+                throw AccountAddressException(
+                    AccountAddressErrorCode.INVALID_LENGTH,
+                    "extended single-key payload must exceed 255 bytes",
+                )
+            }
+            val end = cursor + keyLen
+            if (end > canonical.size) {
+                throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length")
+            }
+            validateControllerPublicKey(curveId, canonical.copyOfRange(cursor, end))
+            if (end != canonical.size) {
+                throw AccountAddressException(
+                    AccountAddressErrorCode.UNEXPECTED_TRAILING_BYTES,
+                    "unexpected trailing bytes in canonical payload",
+                )
+            }
+        }
+        CONTROLLER_MULTISIG_TAG -> {
             if (cursor + 5 > canonical.size) {
                 throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length")
             }
-            cursor++ // version
+            val version = canonical[cursor++].toInt() and 0xFF
+            if (version != 1) {
+                throw AccountAddressException(
+                    AccountAddressErrorCode.INVALID_MULTISIG_POLICY,
+                    "InvalidMultisigPolicy: unsupported version $version",
+                )
+            }
             val threshold = ((canonical[cursor].toInt() and 0xFF) shl 8) or
                 (canonical[cursor + 1].toInt() and 0xFF)
             cursor += 2
@@ -377,6 +409,7 @@ private fun parseCanonical(canonical: ByteArray, ignoreCurveSupport: Boolean = f
                 )
             }
             var totalWeight = 0L
+            var previousMember: MultisigMemberPayload? = null
             for (i in 0 until memberCount) {
                 if (cursor + 5 > canonical.size) {
                     throw AccountAddressException(
@@ -384,9 +417,7 @@ private fun parseCanonical(canonical: ByteArray, ignoreCurveSupport: Boolean = f
                     )
                 }
                 val curveId = canonical[cursor++].toInt() and 0xFF
-                if (!ignoreCurveSupport) {
-                    ensureCurveEnabled(curveId, "curve id $curveId")
-                }
+                ensureKnownCurve(curveId, "curve id $curveId")
                 val weight = ((canonical[cursor].toInt() and 0xFF) shl 8) or
                     (canonical[cursor + 1].toInt() and 0xFF)
                 cursor += 2
@@ -410,6 +441,16 @@ private fun parseCanonical(canonical: ByteArray, ignoreCurveSupport: Boolean = f
                         AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length",
                     )
                 }
+                val key = canonical.copyOfRange(cursor, cursor + keyLen)
+                validateControllerPublicKey(curveId, key)
+                val member = MultisigMemberPayload(curveId, weight, key)
+                if (previousMember != null && compareMultisigMemberKeys(previousMember, member) >= 0) {
+                    throw AccountAddressException(
+                        AccountAddressErrorCode.INVALID_MULTISIG_POLICY,
+                        "InvalidMultisigPolicy: members must be unique and in canonical key order",
+                    )
+                }
+                previousMember = member
                 cursor += keyLen
                 totalWeight += weight
             }
@@ -445,9 +486,21 @@ private fun parseCanonical(canonical: ByteArray, ignoreCurveSupport: Boolean = f
 }
 
 @Throws(AccountAddressException::class)
+private fun validateControllerPublicKey(curveId: Int, publicKey: ByteArray) {
+    if (curveId == 0x01 && !Ed25519PublicKeyAdmission.isValid(publicKey)) {
+        throw AccountAddressException(
+            AccountAddressErrorCode.INVALID_PUBLIC_KEY,
+            "invalid Ed25519 public key: expected a canonical point in the prime-order subgroup",
+        )
+    }
+    MlDsaPublicKeyAdmission.rejection(curveId, publicKey)?.let { reason ->
+        throw AccountAddressException(AccountAddressErrorCode.INVALID_PUBLIC_KEY, reason)
+    }
+}
+
+@Throws(AccountAddressException::class)
 private fun extractSingleKeyPayload(
     canonical: ByteArray,
-    ignoreCurveSupport: Boolean,
 ): SingleKeyPayload? {
     if (canonical.size < 4) {
         throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length")
@@ -458,16 +511,30 @@ private fun extractSingleKeyPayload(
     if (cursor >= canonical.size) {
         throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length")
     }
-    val controllerTag = canonical[cursor++]
-    if (controllerTag.toInt() != 0x00) return null
-    if (cursor + 2 > canonical.size) {
+    val controllerTag = canonical[cursor++].toInt() and 0xFF
+    if (controllerTag != CONTROLLER_SINGLE_KEY_TAG && controllerTag != CONTROLLER_SINGLE_KEY_EXTENDED_TAG) {
+        return null
+    }
+    val lengthBytes = if (controllerTag == CONTROLLER_SINGLE_KEY_TAG) 1 else 2
+    if (cursor + 1 + lengthBytes > canonical.size) {
         throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length")
     }
     val curveId = canonical[cursor++].toInt() and 0xFF
-    if (!ignoreCurveSupport) {
-        ensureCurveEnabled(curveId, "curve id $curveId")
+    ensureKnownCurve(curveId, "curve id $curveId")
+    val keyLen = if (controllerTag == CONTROLLER_SINGLE_KEY_TAG) {
+        canonical[cursor++].toInt() and 0xFF
+    } else {
+        val length = ((canonical[cursor].toInt() and 0xFF) shl 8) or
+            (canonical[cursor + 1].toInt() and 0xFF)
+        cursor += 2
+        if (length <= 0xFF) {
+            throw AccountAddressException(
+                AccountAddressErrorCode.INVALID_LENGTH,
+                "extended single-key payload must exceed 255 bytes",
+            )
+        }
+        length
     }
-    val keyLen = canonical[cursor++].toInt() and 0xFF
     val end = cursor + keyLen
     if (end > canonical.size) {
         throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length")
@@ -479,13 +546,13 @@ private fun extractSingleKeyPayload(
         )
     }
     val key = canonical.copyOfRange(cursor, end)
+    validateControllerPublicKey(curveId, key)
     return SingleKeyPayload(curveId, key)
 }
 
 @Throws(AccountAddressException::class)
 private fun extractMultisigPayload(
     canonical: ByteArray,
-    ignoreCurveSupport: Boolean,
 ): MultisigPolicyPayload? {
     if (canonical.size < 4) {
         throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length")
@@ -497,7 +564,7 @@ private fun extractMultisigPayload(
         throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length")
     }
     val controllerTag = canonical[cursor++]
-    if (controllerTag.toInt() != 0x01) return null
+    if (controllerTag.toInt() != CONTROLLER_MULTISIG_TAG) return null
     if (cursor + 5 > canonical.size) {
         throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length")
     }
@@ -521,9 +588,7 @@ private fun extractMultisigPayload(
             throw AccountAddressException(AccountAddressErrorCode.INVALID_LENGTH, "invalid canonical length")
         }
         val curveId = canonical[cursor++].toInt() and 0xFF
-        if (!ignoreCurveSupport) {
-            ensureCurveEnabled(curveId, "curve id $curveId")
-        }
+        ensureKnownCurve(curveId, "curve id $curveId")
         val weight = ((canonical[cursor].toInt() and 0xFF) shl 8) or
             (canonical[cursor + 1].toInt() and 0xFF)
         cursor += 2
@@ -573,9 +638,23 @@ private fun encodeHeader(version: Int, classId: Int, normVersion: Int): Byte {
 }
 
 @Throws(AccountAddressException::class)
-private fun decodeHeader(header: Byte) {
+private fun decodeHeader(header: Byte): Int {
+    val version = (header.toInt() ushr 5) and 0b111
     val classBits = (header.toInt() shr 3) and 0b11
+    val normVersion = (header.toInt() shr 1) and 0b11
     val extFlag = header.toInt() and 0x01
+    if (version != HEADER_VERSION_V1) {
+        throw AccountAddressException(
+            AccountAddressErrorCode.INVALID_HEADER_VERSION,
+            "unsupported address header version: $version",
+        )
+    }
+    if (normVersion != HEADER_NORM_VERSION_V1) {
+        throw AccountAddressException(
+            AccountAddressErrorCode.INVALID_NORM_VERSION,
+            "unsupported normalization version: $normVersion",
+        )
+    }
     if (extFlag != 0) {
         throw AccountAddressException(
             AccountAddressErrorCode.UNEXPECTED_EXTENSION_FLAG,
@@ -587,79 +666,43 @@ private fun decodeHeader(header: Byte) {
             AccountAddressErrorCode.UNKNOWN_ADDRESS_CLASS, "unknown address class: $classBits",
         )
     }
+    return classBits
 }
 
 // -- Encoding helpers --
 
 @Throws(AccountAddressException::class)
-private fun curveIdForAlgorithm(algorithm: String): Byte {
-    val normalized = algorithm.trim().lowercase()
-    val curveId = when (normalized) {
-        "ed25519", "ed" -> 0x01
-        "ml-dsa", "mldsa", "ml_dsa" -> 0x02
-        "bls_normal", "bls-normal", "blsnormal", "bls12-381-g1" -> 0x03
-        "secp256k1", "secp-256k1", "secp" -> 0x04
-        "bls_small", "bls-small", "blssmall", "bls12-381-g2" -> 0x05
-        "gost256a", "gost-256-a" -> 0x0A
-        "gost3410-2012-256-paramset-a" -> 0x0A
-        "gost256b", "gost-256-b" -> 0x0B
-        "gost3410-2012-256-paramset-b" -> 0x0B
-        "gost256c", "gost-256-c" -> 0x0C
-        "gost3410-2012-256-paramset-c" -> 0x0C
-        "gost512a", "gost-512-a" -> 0x0D
-        "gost3410-2012-512-paramset-a" -> 0x0D
-        "gost512b", "gost-512-b" -> 0x0E
-        "gost3410-2012-512-paramset-b" -> 0x0E
-        "sm2", "sm-2" -> 0x0F
+internal fun curveIdForAlgorithm(algorithm: String): Byte {
+    val curveId = when (algorithm) {
+        "ed25519" -> 1
+        "secp256k1" -> 4
+        "ml-dsa" -> 2
+        "bls_normal" -> 3
+        "bls_small" -> 5
+        "gost3410-2012-256-paramset-a" -> 10
+        "gost3410-2012-256-paramset-b" -> 11
+        "gost3410-2012-256-paramset-c" -> 12
+        "gost3410-2012-512-paramset-a" -> 13
+        "gost3410-2012-512-paramset-b" -> 14
+        "sm2" -> 15
+        "ml-dsa-87" -> 16
+        "aigis-sig2-sm3" -> 17
         else -> throw AccountAddressException(
-            AccountAddressErrorCode.UNSUPPORTED_ALGORITHM,
-            "unsupported signing algorithm: $algorithm",
+            AccountAddressErrorCode.UNKNOWN_ALGORITHM,
+            "unknown canonical signing algorithm: $algorithm",
         )
     }
-    ensureCurveEnabled(curveId, "signing algorithm: $normalized")
     return curveId.toByte()
 }
 
 @Throws(AccountAddressException::class)
-private fun ensureCurveEnabled(curveId: Int, context: String) {
-    if (!isCurveEnabled(curveId)) {
-        val known = isKnownCurveId(curveId)
-        val code = if (known) AccountAddressErrorCode.UNSUPPORTED_ALGORITHM
-        else AccountAddressErrorCode.UNKNOWN_CURVE
-        val reason = if (known) "$context disabled by configuration: ${curveName(curveId)}"
-        else "unknown curve id: ${curveName(curveId)}"
-        throw AccountAddressException(code, reason)
+private fun ensureKnownCurve(curveId: Int, context: String) {
+    if (algorithmForCurveId(curveId) == null) {
+        throw AccountAddressException(
+            AccountAddressErrorCode.UNKNOWN_CURVE,
+            "$context: unknown curve id $curveId",
+        )
     }
-}
-
-private fun isCurveEnabled(curveId: Int): Boolean = when (curveId and 0xFF) {
-    0x01 -> true
-    0x02 -> allowMlDsa
-    0x03, 0x05 -> allowBls
-    0x04 -> true
-    0x0A, 0x0B, 0x0C, 0x0D, 0x0E -> allowGost
-    0x0F -> allowSm2
-    else -> false
-}
-
-private fun isKnownCurveId(curveId: Int): Boolean = when (curveId and 0xFF) {
-    0x01, 0x02, 0x03, 0x04, 0x05, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F -> true
-    else -> false
-}
-
-private fun curveName(curveId: Int): String = when (curveId and 0xFF) {
-    0x01 -> "ed25519"
-    0x02 -> "ml-dsa"
-    0x03 -> "bls_normal"
-    0x04 -> "secp256k1"
-    0x05 -> "bls_small"
-    0x0A -> "gost256a"
-    0x0B -> "gost256b"
-    0x0C -> "gost256c"
-    0x0D -> "gost512a"
-    0x0E -> "gost512b"
-    0x0F -> "sm2"
-    else -> "0x${Integer.toHexString(curveId and 0xFF)}"
 }
 
 @Throws(AccountAddressException::class)
@@ -911,24 +954,4 @@ private fun bytesToHex(bytes: ByteArray): String = buildString(bytes.size * 2) {
     for (b in bytes) {
         append(String.format("%02x", b.toInt() and 0xFF))
     }
-}
-
-@Throws(AccountAddressException::class)
-private fun hexToBytes(hex: String): ByteArray {
-    if ((hex.length and 1) == 1) {
-        throw AccountAddressException(
-            AccountAddressErrorCode.INVALID_HEX_ADDRESS, "hex string must have even length",
-        )
-    }
-    val out = ByteArray(hex.length / 2)
-    for (i in out.indices) {
-        try {
-            out[i] = Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16).toByte()
-        } catch (_: NumberFormatException) {
-            throw AccountAddressException(
-                AccountAddressErrorCode.INVALID_HEX_ADDRESS, "invalid hex string",
-            )
-        }
-    }
-    return out
 }

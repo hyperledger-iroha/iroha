@@ -4,10 +4,13 @@ import { fileURLToPath } from "node:url";
 import { test as baseTest } from "node:test";
 import assert from "node:assert/strict";
 
-import { SorafsGatewayFetchError, sorafsGatewayFetch } from "../src/sorafs.js";
-import { makeNativeTest } from "./helpers/native.js";
-
-const test = makeNativeTest(baseTest);
+import {
+  _createSorafsGatewayApi,
+  SorafsGatewayFetchError,
+  sorafsGatewayFetch as defaultSorafsGatewayFetch,
+} from "../src/sorafs.js";
+import { createNativeRuntime } from "../src/nativeRuntime.js";
+const test = baseTest;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,6 +18,56 @@ const __dirname = path.dirname(__filename);
 const MANIFEST_HEX = "aa".repeat(32);
 const PROVIDER_ID_HEX = "bb".repeat(32);
 const SECOND_PROVIDER_ID_HEX = "cc".repeat(32);
+const GATEWAY_PUBLIC_KEY_HEX = "dd".repeat(32);
+
+function sorafsGatewayFetchWithBinding(
+  binding,
+  manifestIdHex,
+  chunkerHandle,
+  planJson,
+  providers,
+  options = {},
+) {
+  return _createSorafsGatewayApi(createNativeRuntime(binding))
+    .sorafsGatewayFetch(
+      manifestIdHex,
+      chunkerHandle,
+      planJson,
+      providers,
+      options,
+    );
+}
+
+function sorafsGatewayFetch(
+  manifestIdHex,
+  chunkerHandle,
+  planJson,
+  providers,
+  options = {},
+) {
+  if (
+    options !== null &&
+    typeof options === "object" &&
+    Object.prototype.hasOwnProperty.call(options, "__nativeBinding")
+  ) {
+    const { __nativeBinding, ...publicOptions } = options;
+    return sorafsGatewayFetchWithBinding(
+      __nativeBinding,
+      manifestIdHex,
+      chunkerHandle,
+      planJson,
+      providers,
+      publicOptions,
+    );
+  }
+  return defaultSorafsGatewayFetch(
+    manifestIdHex,
+    chunkerHandle,
+    planJson,
+    providers,
+    options,
+  );
+}
 
 function createStubResult() {
   return {
@@ -109,13 +162,15 @@ test("sorafsGatewayFetch normalises native gateway bindings", (_t) => {
     {
       name: "alpha",
       providerIdHex: PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
       baseUrl: "https://gateway.test/",
       streamTokenB64: "dG9rZW4=",
-      privacyEventsUrl: "https://gateway.test/privacy",
+      privacyEventsUrl: "https://gateway.test/privacy/events",
     },
     {
       name: "beta",
       providerIdHex: SECOND_PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
       baseUrl: "https://beta-gateway.test/",
       streamTokenB64: "bWV0cmljc19hY2Nlc3M=",
     },
@@ -146,20 +201,6 @@ test("sorafsGatewayFetch normalises native gateway bindings", (_t) => {
       noritoBridge: { spoolDir: "/tmp/norito", extension: "norito" },
       carBridge: { cacheDir: "/tmp/car", extension: "car", allowZst: false },
       kaigiBridge: { spoolDir: "/tmp/kaigi", extension: "norito", roomPolicy: "authenticated" },
-    },
-    taikaiCache: {
-      hotCapacityBytes: 8_388_608,
-      hotRetentionSecs: 45,
-      warmCapacityBytes: 33_554_432,
-      warmRetentionSecs: 180,
-      coldCapacityBytes: 268_435_456,
-      coldRetentionSecs: 3_600,
-      qos: {
-        priorityRateBps: 83_886_080,
-        standardRateBps: 41_943_040,
-        bulkRateBps: 12_582_912,
-        burstMultiplier: 4,
-      },
     },
     scoreboardOutPath: "/tmp/scoreboard.json",
     scoreboardNowUnixSecs: 1_700_000_000n,
@@ -211,15 +252,14 @@ test("sorafsGatewayFetch normalises native gateway bindings", (_t) => {
   assert.equal(handleArg, "sorafs.sf1@1.0.0");
   assert.equal(planArg, "[]");
   assert.equal(providerArgs.length, 2);
-  assert.equal(providerArgs[0].provider_id_hex, PROVIDER_ID_HEX.toLowerCase());
-  assert.equal(providerArgs[1].provider_id_hex, SECOND_PROVIDER_ID_HEX.toLowerCase());
+  assert.equal(providerArgs[0].provider_id_hex, PROVIDER_ID_HEX);
+  assert.equal(providerArgs[0].gateway_public_key_hex, GATEWAY_PUBLIC_KEY_HEX);
+  assert.equal(providerArgs[0].privacy_events_url, "https://gateway.test/privacy/events");
+  assert.equal(providerArgs[1].provider_id_hex, SECOND_PROVIDER_ID_HEX);
   assert.equal(optionArg.telemetry_region, "ci-region");
   assert(optionArg.local_proxy);
   assert.equal(optionArg.local_proxy.kaigi_bridge.spool_dir, "/tmp/kaigi");
   assert.equal(optionArg.local_proxy.kaigi_bridge.room_policy, "authenticated");
-  assert(optionArg.taikai_cache);
-  assert.equal(optionArg.taikai_cache.hot_capacity_bytes, 8_388_608);
-  assert.equal(optionArg.taikai_cache.qos.burst_multiplier, 4);
   assert.equal(optionArg.scoreboard_out_path, "/tmp/scoreboard.json");
   assert.equal(optionArg.scoreboard_now_unix_secs, 1_700_000_000n);
   assert.equal(optionArg.scoreboard_telemetry_label, "ci-fixture");
@@ -239,6 +279,107 @@ test("sorafsGatewayFetch normalises native gateway bindings", (_t) => {
   assert.equal(optionArg.policy_override.anonymity_policy, "anon-strict-pq");
 });
 
+test("sorafsGatewayFetch rejects policy aliases before native dispatch", () => {
+  let calls = 0;
+  const stubBinding = {
+    sorafsGatewayFetch: () => {
+      calls += 1;
+      return createStubResult();
+    },
+  };
+  const providers = [
+    {
+      name: "alpha",
+      providerIdHex: PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
+      baseUrl: "https://gateway.test/",
+      streamTokenB64: "dG9rZW4=",
+    },
+    {
+      name: "beta",
+      providerIdHex: SECOND_PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
+      baseUrl: "https://beta-gateway.test/",
+      streamTokenB64: "bWV0cmljc19hY2Nlc3M=",
+    },
+  ];
+  const invoke = (options) =>
+    sorafsGatewayFetch(
+      MANIFEST_HEX,
+      "sorafs.sf1@1.0.0",
+      "[]",
+      providers,
+      { ...options, __nativeBinding: stubBinding },
+    );
+
+  for (const [field, aliases] of [
+    [
+      "rolloutPhase",
+      ["stage-b", "RAMP", " ramp", "ramp ", "ramp_stage", "", null, 1],
+    ],
+    [
+      "transportPolicy",
+      [
+        "soranet_first",
+        "soranet-only",
+        "SORANET-FIRST",
+        " soranet-first",
+        "soranet-first ",
+        "",
+        null,
+        1,
+      ],
+    ],
+    [
+      "anonymityPolicy",
+      [
+        "anon_guard_pq",
+        "stage-a",
+        "stage_b",
+        "stagec",
+        "ANON-GUARD-PQ",
+        " anon-guard-pq",
+        "anon-guard-pq ",
+        "",
+        null,
+        1,
+      ],
+    ],
+    [
+      "writeMode",
+      [
+        "read_only",
+        "upload_pq_only",
+        "UPLOAD-PQ-ONLY",
+        " read-only",
+        "read-only ",
+        "",
+        null,
+        1,
+      ],
+    ],
+  ]) {
+    for (const alias of aliases) {
+      assert.throws(
+        () => invoke({ [field]: alias }),
+        new RegExp(`${field} must be one of`),
+        `${field} accepted ${alias}`,
+      );
+    }
+  }
+  for (const [field, value] of [
+    ["transportPolicy", "soranet_first"],
+    ["anonymityPolicy", "stage-a"],
+  ]) {
+    assert.throws(
+      () => invoke({ policyOverride: { [field]: value } }),
+      new RegExp(`policyOverride\\.${field} must be one of`),
+      `policyOverride.${field} accepted ${value}`,
+    );
+  }
+  assert.equal(calls, 0);
+});
+
 test("sorafsGatewayFetch rejects non-hex provider ids", () => {
   let calls = 0;
   const stubBinding = {
@@ -251,6 +392,7 @@ test("sorafsGatewayFetch rejects non-hex provider ids", () => {
     {
       name: "alpha",
       providerIdHex: "zz".repeat(32),
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
       baseUrl: "https://gateway.test/",
       streamTokenB64: "dG9rZW4=",
     },
@@ -264,9 +406,91 @@ test("sorafsGatewayFetch rejects non-hex provider ids", () => {
         providers,
         { __nativeBinding: stubBinding },
       ),
-    /provider\.providerIdHex must be a 32-byte hex string/,
+    /provider\.providerIdHex must be non-zero canonical lowercase 32-byte hex/,
   );
   assert.equal(calls, 0);
+});
+
+baseTest("sorafsGatewayFetch requires a canonical gateway trust key", () => {
+  const stubBinding = {
+    sorafsGatewayFetch: () => {
+      throw new Error("native binding must not be called");
+    },
+  };
+  const provider = {
+    name: "alpha",
+    providerIdHex: PROVIDER_ID_HEX,
+    gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
+    baseUrl: "https://gateway.test/",
+    streamTokenB64: "dG9rZW4=",
+  };
+  for (const gatewayPublicKeyHex of [
+    undefined,
+    "00".repeat(32),
+    "DD".repeat(32),
+    `0x${GATEWAY_PUBLIC_KEY_HEX}`,
+    ` ${GATEWAY_PUBLIC_KEY_HEX}`,
+    GATEWAY_PUBLIC_KEY_HEX.slice(2),
+  ]) {
+    assert.throws(
+      () =>
+        sorafsGatewayFetch(
+          MANIFEST_HEX,
+          "sorafs.sf1@1.0.0",
+          "[]",
+          [{ ...provider, gatewayPublicKeyHex }],
+          { __nativeBinding: stubBinding },
+        ),
+      /gatewayPublicKeyHex must be non-zero canonical lowercase 32-byte hex/,
+    );
+  }
+});
+
+baseTest("sorafsGatewayFetch rejects noncanonical and non-public gateway URLs", () => {
+  const stubBinding = {
+    sorafsGatewayFetch: () => {
+      throw new Error("native binding must not be called");
+    },
+  };
+  const provider = {
+    name: "alpha",
+    providerIdHex: PROVIDER_ID_HEX,
+    gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
+    baseUrl: "https://gateway.test/",
+    streamTokenB64: "dG9rZW4=",
+  };
+  for (const baseUrl of [
+    "http://gateway.test/",
+    "https://user@gateway.test/",
+    "https://gateway.test:443/",
+    "https://gateway.test:444/",
+    "https://gateway.test/path",
+    "https://gateway.test/?query=1",
+    "https://gateway.test/#fragment",
+    "https://localhost/",
+    "https://node.localhost/",
+    "https://node.local/",
+    "https://node.internal/",
+    "https://node.lan/",
+    "https://127.0.0.1/",
+    "https://10.0.0.1/",
+    "https://192.0.2.1/",
+    "https://[::1]/",
+    "https://[2001:db8::1]/",
+  ]) {
+    assert.throws(
+      () =>
+        sorafsGatewayFetch(
+          MANIFEST_HEX,
+          "sorafs.sf1@1.0.0",
+          "[]",
+          [{ ...provider, baseUrl }],
+          { __nativeBinding: stubBinding },
+        ),
+      /provider\.baseUrl must be/,
+      baseUrl,
+    );
+  }
 });
 
 test("sorafsGatewayFetch rejects invalid manifest ids", () => {
@@ -281,6 +505,7 @@ test("sorafsGatewayFetch rejects invalid manifest ids", () => {
     {
       name: "alpha",
       providerIdHex: PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
       baseUrl: "https://gateway.test/",
       streamTokenB64: "dG9rZW4=",
     },
@@ -311,12 +536,14 @@ test("sorafsGatewayFetch rejects invalid manifest envelopes", () => {
     {
       name: "alpha",
       providerIdHex: PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
       baseUrl: "https://gateway.test/",
       streamTokenB64: "dG9rZW4=",
     },
     {
       name: "beta",
       providerIdHex: SECOND_PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
       baseUrl: "https://beta-gateway.test/",
       streamTokenB64: "bWV0cmljc19hY2Nlc3M=",
     },
@@ -347,12 +574,14 @@ test("sorafsGatewayFetch rejects fractional maxPeers", () => {
     {
       name: "alpha",
       providerIdHex: PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
       baseUrl: "https://gateway.test/",
       streamTokenB64: "dG9rZW4=",
     },
     {
       name: "beta",
       providerIdHex: SECOND_PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
       baseUrl: "https://beta-gateway.test/",
       streamTokenB64: "bWV0cmljc19hY2Nlc3M=",
     },
@@ -371,7 +600,7 @@ test("sorafsGatewayFetch rejects fractional maxPeers", () => {
   assert.equal(calls, 0);
 });
 
-test("sorafsGatewayFetch rejects invalid stream tokens", () => {
+test("sorafsGatewayFetch rejects invalid or oversized stream tokens", () => {
   let calls = 0;
   const stubBinding = {
     sorafsGatewayFetch: () => {
@@ -379,26 +608,75 @@ test("sorafsGatewayFetch rejects invalid stream tokens", () => {
       return createStubResult();
     },
   };
-  const providers = [
-    {
-      name: "alpha",
-      providerIdHex: PROVIDER_ID_HEX,
-      baseUrl: "https://gateway.test/",
-      streamTokenB64: "not-base64!!",
-    },
-  ];
+  for (const streamTokenB64 of [
+    "not-base64!!",
+    "A".repeat(4 * 1024 + 1),
+    Buffer.alloc(2 * 1024 + 1).toString("base64"),
+  ]) {
+    const providers = [
+      {
+        name: "alpha",
+        providerIdHex: PROVIDER_ID_HEX,
+        gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
+        baseUrl: "https://gateway.test/",
+        streamTokenB64,
+      },
+    ];
+    assert.throws(
+      () =>
+        sorafsGatewayFetch(
+          MANIFEST_HEX,
+          "sorafs.sf1@1.0.0",
+          "[]",
+          providers,
+          { __nativeBinding: stubBinding },
+        ),
+      /streamTokenB64 must be exact canonical standard base64/i,
+    );
+  }
+  assert.equal(calls, 0);
+});
+
+test("sorafsGatewayFetch accepts the exact stream-token wire ceiling", () => {
+  let calls = 0;
+  const providers = [PROVIDER_ID_HEX, SECOND_PROVIDER_ID_HEX].map(
+    (providerIdHex, index) => ({
+      name: `provider-${index}`,
+      providerIdHex,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
+      baseUrl: `https://gateway-${index}.test/`,
+      streamTokenB64: Buffer.alloc(2 * 1024).toString("base64"),
+    }),
+  );
+  sorafsGatewayFetch(
+    MANIFEST_HEX,
+    "sorafs.sf1@1.0.0",
+    "[]",
+    providers,
+    { __nativeBinding: { sorafsGatewayFetch: () => { calls += 1; return createStubResult(); } } },
+  );
+  assert.equal(calls, 1);
+});
+
+test("sorafsGatewayFetch rejects provider lists above the protocol ceiling", () => {
+  const provider = {
+    name: "alpha",
+    providerIdHex: PROVIDER_ID_HEX,
+    gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
+    baseUrl: "https://gateway.test/",
+    streamTokenB64: "dG9rZW4=",
+  };
   assert.throws(
     () =>
       sorafsGatewayFetch(
         MANIFEST_HEX,
         "sorafs.sf1@1.0.0",
         "[]",
-        providers,
-        { __nativeBinding: stubBinding },
+        Array.from({ length: 257 }, () => provider),
+        { __nativeBinding: { sorafsGatewayFetch: () => createStubResult() } },
       ),
-    /streamTokenB64 must be a valid base64/i,
+    /at most 256 entries/,
   );
-  assert.equal(calls, 0);
 });
 
 test("sorafsGatewayFetch rejects fractional scoreboardNowUnixSecs", () => {
@@ -413,12 +691,14 @@ test("sorafsGatewayFetch rejects fractional scoreboardNowUnixSecs", () => {
     {
       name: "alpha",
       providerIdHex: PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
       baseUrl: "https://gateway.test/",
       streamTokenB64: "dG9rZW4=",
     },
     {
       name: "beta",
       providerIdHex: SECOND_PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
       baseUrl: "https://beta-gateway.test/",
       streamTokenB64: "bWV0cmljc19hY2Nlc3M=",
     },
@@ -437,58 +717,6 @@ test("sorafsGatewayFetch rejects fractional scoreboardNowUnixSecs", () => {
   assert.equal(calls, 0);
 });
 
-test("sorafsGatewayFetch rejects fractional taikai cache burst multipliers", () => {
-  let calls = 0;
-  const stubBinding = {
-    sorafsGatewayFetch: () => {
-      calls += 1;
-      return createStubResult();
-    },
-  };
-  const providers = [
-    {
-      name: "alpha",
-      providerIdHex: PROVIDER_ID_HEX,
-      baseUrl: "https://gateway.test/",
-      streamTokenB64: "dG9rZW4=",
-    },
-    {
-      name: "beta",
-      providerIdHex: SECOND_PROVIDER_ID_HEX,
-      baseUrl: "https://beta-gateway.test/",
-      streamTokenB64: "bWV0cmljc19hY2Nlc3M=",
-    },
-  ];
-  assert.throws(
-    () =>
-      sorafsGatewayFetch(
-        MANIFEST_HEX,
-        "sorafs.sf1@1.0.0",
-        "[]",
-        providers,
-        {
-          taikaiCache: {
-            hotCapacityBytes: 8_388_608,
-            hotRetentionSecs: 45,
-            warmCapacityBytes: 33_554_432,
-            warmRetentionSecs: 180,
-            coldCapacityBytes: 268_435_456,
-            coldRetentionSecs: 3_600,
-            qos: {
-              priorityRateBps: 83_886_080,
-              standardRateBps: 41_943_040,
-              bulkRateBps: 12_582_912,
-              burstMultiplier: 1.5,
-            },
-          },
-          __nativeBinding: stubBinding,
-        },
-      ),
-    /taikaiCache\.qos\.burstMultiplier must be an integer/i,
-  );
-  assert.equal(calls, 0);
-});
-
 test("sorafsGatewayFetch forwards retryBudget zero to disable cap", () => {
   const calls = [];
   const stubResult = createStubResult();
@@ -502,12 +730,14 @@ test("sorafsGatewayFetch forwards retryBudget zero to disable cap", () => {
     {
       name: "alpha",
       providerIdHex: PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
       baseUrl: "https://gateway.test/",
       streamTokenB64: "dG9rZW4=",
     },
     {
       name: "beta",
       providerIdHex: SECOND_PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
       baseUrl: "https://beta-gateway.test/",
       streamTokenB64: "YmltZXRyaWNz",
     },
@@ -540,12 +770,14 @@ test("sorafsGatewayFetch surfaces structured multi-source errors", () => {
     {
       name: "alpha",
       providerIdHex: PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
       baseUrl: "https://gateway.test/",
       streamTokenB64: "dG9rZW4=",
     },
     {
       name: "beta",
       providerIdHex: SECOND_PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
       baseUrl: "https://beta-gateway.test/",
       streamTokenB64: "Y2hhbm5lbA==",
     },
@@ -567,46 +799,6 @@ test("sorafsGatewayFetch surfaces structured multi-source errors", () => {
   );
 });
 
-test("sorafsGatewayFetch validates Taikai cache options", () => {
-  const stubBinding = {
-    sorafsGatewayFetch: () => createStubResult(),
-  };
-  const providers = [
-    {
-      name: "alpha",
-      providerIdHex: PROVIDER_ID_HEX,
-      baseUrl: "https://gateway.test/",
-      streamTokenB64: "dG9rZW4=",
-    },
-    {
-      name: "beta",
-      providerIdHex: SECOND_PROVIDER_ID_HEX,
-      baseUrl: "https://beta-gateway.test/",
-      streamTokenB64: "Z2FsbG9w",
-    },
-  ];
-
-  assert.throws(() => {
-    sorafsGatewayFetch(MANIFEST_HEX, "sorafs.sf1@1.0.0", "[]", providers, {
-      taikaiCache: {
-        hotCapacityBytes: 0,
-        hotRetentionSecs: 45,
-        warmCapacityBytes: 1,
-        warmRetentionSecs: 1,
-        coldCapacityBytes: 1,
-        coldRetentionSecs: 1,
-        qos: {
-          priorityRateBps: 1,
-          standardRateBps: 1,
-          bulkRateBps: 1,
-          burstMultiplier: 0,
-        },
-      },
-      __nativeBinding: stubBinding,
-    });
-  }, /burstMultiplier/i);
-});
-
 test("sorafsGatewayFetch rejects single-provider sessions without override", () => {
   const stubBinding = {
     sorafsGatewayFetch: () => createStubResult(),
@@ -621,6 +813,7 @@ test("sorafsGatewayFetch rejects single-provider sessions without override", () 
           {
             name: "alpha",
             providerIdHex: PROVIDER_ID_HEX,
+            gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
             baseUrl: "https://gateway.test/",
             streamTokenB64: "dG9rZW4=",
           },
@@ -636,12 +829,14 @@ test("sorafsGatewayFetch validates option types", () => {
     {
       name: "alpha",
       providerIdHex: PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
       baseUrl: "https://gateway.test/",
       streamTokenB64: "dG9rZW4=",
     },
     {
       name: "beta",
       providerIdHex: SECOND_PROVIDER_ID_HEX,
+      gatewayPublicKeyHex: GATEWAY_PUBLIC_KEY_HEX,
       baseUrl: "https://beta-gateway.test/",
       streamTokenB64: "bWV0YQ==",
     },

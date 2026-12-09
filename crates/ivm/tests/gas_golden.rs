@@ -1,71 +1,48 @@
 //! Gas cost golden tests for IVM opcodes and syscalls.
-
-mod common;
-
+use crate::common;
 use instruction::wide;
-use ivm::{IVM, VMError, cost_of as cost_of_opt, instruction};
-
+use ivm::{
+    IVM, VMError, cost_of as cost_of_opt,
+    host::{DefaultHost, IVMHost},
+    instruction,
+};
+use ivm_abi::error::VmTrap;
 fn push32(code: &mut Vec<u8>, word: u32) {
     code.extend_from_slice(&word.to_le_bytes());
 }
 fn halt32(code: &mut Vec<u8>) {
     code.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
 }
-
-fn make_tlv(type_id: u16, payload: &[u8]) -> Vec<u8> {
-    use iroha_crypto::Hash;
-    let mut out = Vec::with_capacity(7 + payload.len() + Hash::LENGTH);
-    out.extend_from_slice(&type_id.to_be_bytes());
-    out.push(1);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(payload.as_ref());
-    let h: [u8; Hash::LENGTH] = Hash::new(payload).into();
-    out.extend_from_slice(&h);
-    out
-}
-
-// Execution mode flag for VECTOR operations in ProgramMetadata
-const MODE_VECTOR: u8 = 0x02;
-
 fn cost_of(word: u32) -> u64 {
     cost_of_opt(word).expect("valid opcode must have gas cost")
 }
-
 fn wide_rr(op: u8, rd: u8, rs1: u8, rs2: u8) -> u32 {
     ivm::encoding::wide::encode_rr(op, rd, rs1, rs2)
 }
-
-fn wide_ri(op: u8, rd: u8, rs1: u8, imm: i8) -> u32 {
+fn wide_ri(op: u8, rd: u8, rs1: u8, imm: i16) -> u32 {
     ivm::encoding::wide::encode_ri(op, rd, rs1, imm)
 }
-
-fn wide_load(op: u8, rd: u8, base: u8, imm: i8) -> u32 {
+fn wide_load(op: u8, rd: u8, base: u8, imm: i16) -> u32 {
     ivm::encoding::wide::encode_load(op, rd, base, imm)
 }
-
-fn wide_store(op: u8, base: u8, rs: u8, imm: i8) -> u32 {
+fn wide_store(op: u8, base: u8, rs: u8, imm: i16) -> u32 {
     ivm::encoding::wide::encode_store(op, base, rs, imm)
 }
-
-fn wide_branch(op: u8, rs1: u8, rs2: u8, offset_words: i8) -> u32 {
+fn wide_branch(op: u8, rs1: u8, rs2: u8, offset_words: i16) -> u32 {
     ivm::encoding::wide::encode_branch(op, rs1, rs2, offset_words)
 }
-
-fn wide_jump(op: u8, rd: u8, offset_words: i16) -> u32 {
+fn wide_jump(op: u8, rd: u8, offset_words: i32) -> u32 {
     ivm::encoding::wide::encode_jump(op, rd, offset_words)
 }
-
-fn wide_sys(op: u8, imm8: u8) -> u32 {
-    ivm::encoding::wide::encode_sys(op, imm8)
+fn wide_sys(number: u32) -> u32 {
+    ivm::encoding::wide::encode_scall(number)
 }
-
 fn classic_encode_r16(op: u8, rd: u8, rs1: u8, rs2: u8) -> u16 {
     ((op & 0xF) as u16) << 12
         | ((rd & 0xF) as u16) << 8
         | ((rs1 & 0xF) as u16) << 4
         | (rs2 & 0xF) as u16
 }
-
 fn gas_for(instr: u32) -> u64 {
     let mut body = Vec::new();
     push32(&mut body, instr);
@@ -89,7 +66,6 @@ fn gas_for(instr: u32) -> u64 {
         ),
     }
 }
-
 #[test]
 fn gas_add_mul_div_load_store_branch() {
     let add = wide_rr(wide::arithmetic::ADD, 1, 2, 3);
@@ -105,7 +81,6 @@ fn gas_add_mul_div_load_store_branch() {
     let beq = wide_branch(wide::control::BEQ, 2, 3, 2);
     assert_eq!(gas_for(beq), cost_of(beq));
 }
-
 #[test]
 fn gas_branches_always_one() {
     // Construct BEQ/BNE/BLT/BGE/BLTU/BGEU encodings with zero offset
@@ -123,11 +98,15 @@ fn gas_branches_always_one() {
         assert_eq!(cost_of(mkb(op)), 1);
     }
 }
-
 #[test]
-fn gas_getgas_and_jumps_and_vector_sha() {
+fn indexed_scalar_load_has_one_gas_base_cost() {
+    let load = ivm::encoding::wide::encode_literal(wide::memory::LDI64, 7, u16::MAX);
+    assert_eq!(cost_of(load), 1);
+}
+#[test]
+fn gas_linear_sequence_syscall_and_jumps() {
     // Property: sum(cost_of) over a linear sequence equals runtime gas
-    // Build a linear sequence with ALU + LOAD/STORE + GETGAS and compare sums
+    // Build a linear sequence with ALU + LOAD/STORE and compare sums
     {
         let mut code = Vec::new();
         // ADD r1 = r2 + r3
@@ -138,8 +117,6 @@ fn gas_getgas_and_jumps_and_vector_sha() {
         push32(&mut code, wide_store(wide::memory::STORE64, 6, 4, 0));
         // LD r7 = [r6+0]
         push32(&mut code, wide_load(wide::memory::LOAD64, 7, 6, 0));
-        // GETGAS rd=8
-        push32(&mut code, wide_rr(wide::system::GETGAS, 8, 0, 0));
         halt32(&mut code);
         // Sum schedule
         let words: Vec<u32> = code
@@ -159,63 +136,65 @@ fn gas_getgas_and_jumps_and_vector_sha() {
         vm.run().unwrap();
         assert_eq!(start - vm.gas_remaining, expected);
     }
-    // GETGAS: low 7 bits = 0x51
-    let getgas = wide_rr(wide::system::GETGAS, 0, 0, 0);
-    assert_eq!(cost_of(getgas), 0);
+    let scall = ivm::encoding::wide::encode_scall(ivm::syscalls::SYSCALL_SYSVAR_BLOCK_TIME_MS);
+    assert_eq!(cost_of(scall), 5);
     // JAL: opcode 0x6F (test schedule via low 7-bit opcode)
     let jal = wide_jump(wide::control::JAL, 0, 0);
     assert_eq!(cost_of(jal), 2);
     // JALR: I-type, opcode 0x67
     let jalr = wide_ri(wide::control::JALR, 2, 1, 0);
     assert_eq!(cost_of(jalr), 2);
-
-    // VADD32: high byte 0x60
-    let vadd32 = wide_rr(wide::crypto::VADD32, 0, 0, 0);
-    assert_eq!(cost_of(vadd32), 2);
-
-    // SHA256BLOCK: high byte 0x70
-    let sha256blk = wide_rr(wide::crypto::SHA256BLOCK, 0, 0, 0);
-    assert_eq!(cost_of(sha256blk), 50);
 }
-
 #[test]
 fn schedule_vs_runtime_syscall_extra() {
-    // Sequence with a syscall that charges extra (ALLOC returns +1 extra gas)
+    // Sequence with a syscall that charges by contiguous eight-byte ABI words.
     // Program: MOV r10=16; SCALL ALLOC; HALT
     let mut code = Vec::new();
     // ADDI r10 = r0 + 16 (wide: opcode 0x20 → rd=10, rs1=0, imm=16)
     let addi_r10_16 = wide_ri(wide::arithmetic::ADDI, 10, 0, 16);
     push32(&mut code, addi_r10_16);
     // SCALL with imm8 = SYSCALL_ALLOC
-    let scall = wide_sys(wide::system::SCALL, ivm::syscalls::SYSCALL_ALLOC as u8);
+    let scall = wide_sys(ivm::syscalls::SYSCALL_ALLOC);
     push32(&mut code, scall);
     halt32(&mut code);
-
-    // Sum base schedule; extra (1) from host must be added
+    // Sum base schedule; 16 bytes cost base 1 + two ABI words.
     let words: Vec<u32> = code
         .chunks(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let program = common::assemble(&code);
     let base: u64 = words.iter().map(|&w| cost_of(w)).sum();
-    let expected = base + 1; // ALLOC extra cost
-
+    let expected = base + 3;
     let start = 10_000u64;
     let mut vm = IVM::new(start);
     vm.load_program(&program).unwrap();
     vm.run().unwrap();
     assert_eq!(start - vm.gas_remaining, expected);
 }
-
-fn run_gas(code: &[u8]) -> u64 {
-    let start = 10_000u64;
-    let mut vm = IVM::new(start);
-    let program = common::assemble(code);
-    vm.load_program(&program).unwrap();
-    vm.run().unwrap();
-    start - vm.gas_remaining
+#[test]
+fn v1_numeric_syscalls_use_staged_metering_without_a_quote() {
+    let vm = IVM::new(10_000);
+    assert_eq!(
+        DefaultHost::new()
+            .prepare_syscall(ivm::syscalls::SYSCALL_QUANTITY_ADD, vm.syscall_quote())
+            .expect("prepare quantity addition"),
+        0,
+        "numeric calls debit each bounded phase immediately and never reserve/refund a quote",
+    );
 }
-
+#[test]
+fn v1_json_build_charge_golden() {
+    assert_eq!(
+        ivm::json::build_json_gas(11, 7, 3, 2, 19),
+        74,
+        "JSON_BUILD charges its base plus schema, source, word, collection, and output bytes"
+    );
+    assert_eq!(
+        ivm::json::typed_getter_gas(11, 19),
+        46,
+        "typed JSON getters charge their base plus inspected and materialized bytes"
+    );
+}
 #[test]
 fn branch_run_cost_taken_and_not_taken() {
     let mk_code = |branch: u32, r1: u64, r2: u64, with_filler: bool| -> u64 {
@@ -272,195 +251,6 @@ fn branch_run_cost_taken_and_not_taken() {
     assert_eq!(mk_code(beq_not_taken, 1, 2, true), expected_not_taken);
     assert_eq!(mk_code(beq_taken, 5, 5, true), expected_taken);
 }
-
-#[test]
-fn getgas_run_is_zero() {
-    // GETGAS with rd=1
-    let getgas = wide_rr(wide::system::GETGAS, 1, 0, 0);
-    let mut code = Vec::new();
-    push32(&mut code, getgas);
-    halt32(&mut code);
-    assert_eq!(run_gas(&code), 0);
-}
-
-#[test]
-fn vector_and_sha_run_costs() {
-    use ivm::ProgramMetadata;
-    // Build a tiny program with metadata (VECTOR enabled)
-    let mut program = ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: MODE_VECTOR,
-        vector_length: 0,
-        max_cycles: 0,
-        abi_version: 1,
-    }
-    .encode();
-    // VADD32 vd=0, vs1=0, vs2=0; HALT
-    let vadd32 = ivm::encoding::wide::encode_rr(wide::crypto::VADD32, 0, 0, 0);
-    program.extend_from_slice(&vadd32.to_le_bytes());
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-    let start = 10_000u64;
-    let mut vm = IVM::new(start);
-    vm.load_program(&program).unwrap();
-    // Seed vector registers
-    vm.set_vector_register(0, [1, 2, 3, 4]);
-    let before = vm.gas_remaining;
-    vm.run().unwrap();
-    assert_eq!(before - vm.gas_remaining, 2);
-
-    // Now SHA256BLOCK: needs a state in two vector registers and a 64-byte block in memory
-    let mut program2 = ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: MODE_VECTOR,
-        vector_length: 0,
-        max_cycles: 0,
-        abi_version: 1,
-    }
-    .encode();
-    // Place SHA256BLOCK with rd=0 (first vreg pair), rs1=1 (address in r1)
-    let sha_word = ivm::encoding::wide::encode_rr(wide::crypto::SHA256BLOCK, 0, 1, 0);
-    program2.extend_from_slice(&sha_word.to_le_bytes());
-    program2.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-    let start2 = 10_000u64;
-    let mut vm2 = IVM::new(start2);
-    vm2.load_program(&program2).unwrap();
-    // r1 points to a 64-byte block at HEAP_START
-    let base = ivm::Memory::HEAP_START + 0x500;
-    vm2.registers.set(1, base);
-    // Write a zero block (already zeroed, but write for clarity)
-    let block = [0u8; 64];
-    vm2.memory.store_bytes(base, &block).unwrap();
-    // Seed initial state (eight u32 zeros)
-    vm2.set_vector_register(0, [0; 4]);
-    vm2.set_vector_register(1, [0; 4]);
-    let before2 = vm2.gas_remaining;
-    vm2.run().unwrap();
-    assert_eq!(before2 - vm2.gas_remaining, 50);
-}
-
-#[test]
-fn vector_vand_vxor_vor_run_costs() {
-    use ivm::ProgramMetadata;
-    // Helper to run one vector op and measure gas
-    let run_vec = |op_hi: u8| -> u64 {
-        let mut program = ProgramMetadata {
-            version_major: 1,
-            version_minor: 1,
-            mode: MODE_VECTOR,
-            vector_length: 0,
-            max_cycles: 0,
-            abi_version: 1,
-        }
-        .encode();
-        let word = ivm::encoding::wide::encode_rr(op_hi, 0, 0, 0);
-        program.extend_from_slice(&word.to_le_bytes());
-        program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-        let start = 10_000u64;
-        let mut vm = IVM::new(start);
-        vm.load_program(&program).unwrap();
-        // Seed vector registers used
-        vm.set_vector_register(0, [0xFFFF_FFFF, 0x0, 0x1234_5678, 0xAAAA_AAAA]);
-        let before = vm.gas_remaining;
-        vm.run().unwrap();
-        before - vm.gas_remaining
-    };
-    assert_eq!(run_vec(wide::crypto::VAND), 1);
-    assert_eq!(run_vec(wide::crypto::VXOR), 1);
-    assert_eq!(run_vec(wide::crypto::VOR), 1);
-}
-
-#[test]
-fn getgas_variants_different_rd() {
-    // Build three GETGAS with different rd fields and HALT
-    let mk_getgas = |rd: u8| -> u32 { wide_rr(wide::system::GETGAS, rd, 0, 0) };
-    let mut code = Vec::new();
-    push32(&mut code, mk_getgas(1));
-    push32(&mut code, mk_getgas(15));
-    push32(&mut code, mk_getgas(31));
-    halt32(&mut code);
-    assert_eq!(run_gas(&code), 0);
-}
-
-#[test]
-fn getgas_operand_variants_invariant_cost() {
-    // Vary unused operand slots in GETGAS; gas remains 0
-    let mk = |rd: u8, rs1: u8, rs2: u8| -> u32 { wide_rr(wide::system::GETGAS, rd, rs1, rs2) };
-    let mut code = Vec::new();
-    push32(&mut code, mk(1, 0, 0));
-    push32(&mut code, mk(2, 5, 7));
-    push32(&mut code, mk(3, 0xAA, 0x55));
-    halt32(&mut code);
-    assert_eq!(run_gas(&code), 0);
-}
-
-#[test]
-fn vector_vadd64_vrot32_run_costs() {
-    use ivm::ProgramMetadata;
-    // VADD64
-    let mut program = ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: MODE_VECTOR,
-        vector_length: 0,
-        max_cycles: 0,
-        abi_version: 1,
-    }
-    .encode();
-    let vadd64 = ivm::encoding::wide::encode_rr(wide::crypto::VADD64, 0, 0, 0);
-    program.extend_from_slice(&vadd64.to_le_bytes());
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-    let start = 10_000u64;
-    let mut vm = IVM::new(start);
-    vm.load_program(&program).unwrap();
-    vm.set_vector_register(0, [1, 1, 1, 1]);
-    let before = vm.gas_remaining;
-    vm.run().unwrap();
-    assert_eq!(before - vm.gas_remaining, 2);
-
-    // VROT32 (rotate each lane by imm)
-    let mut program2 = ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: MODE_VECTOR,
-        vector_length: 0,
-        max_cycles: 0,
-        abi_version: 1,
-    }
-    .encode();
-    let word2 = ivm::encoding::wide::encode_ri(wide::crypto::VROT32, 0, 0, 5);
-    program2.extend_from_slice(&word2.to_le_bytes());
-    program2.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-    let start2 = 10_000u64;
-    let mut vm2 = IVM::new(start2);
-    vm2.load_program(&program2).unwrap();
-    vm2.set_vector_register(0, [0x0000_0001, 0x8000_0000, 0x1234_5678, 0xFFFF_FFFF]);
-    let before2 = vm2.gas_remaining;
-    vm2.run().unwrap();
-    assert_eq!(before2 - vm2.gas_remaining, 1);
-}
-
-#[test]
-fn getgas_imm_variants_invariant_cost() {
-    // Vary destination and unused operand fields in GETGAS; gas remains 0
-    let mut code = Vec::new();
-    push32(
-        &mut code,
-        ivm::encoding::wide::encode_rr(wide::system::GETGAS, 1, 0, 0),
-    );
-    push32(
-        &mut code,
-        ivm::encoding::wide::encode_rr(wide::system::GETGAS, 2, 5, 7),
-    );
-    push32(
-        &mut code,
-        ivm::encoding::wide::encode_rr(wide::system::GETGAS, 31, 0xAA, 0x55),
-    );
-    halt32(&mut code);
-    assert_eq!(run_gas(&code), 0);
-}
-
 #[test]
 fn mixed_sequence_cumulative_gas() {
     // Build: BEQ not taken (1) + ADD (1) + SD (3) + LD (3) + HALT (0) = 8
@@ -494,33 +284,6 @@ fn mixed_sequence_cumulative_gas() {
     vm.run().unwrap();
     assert_eq!(start - vm.gas_remaining, expected);
 }
-
-#[test]
-fn vector_vadd64_vl_override_gas() {
-    use ivm::ProgramMetadata;
-    // Set an explicit vector_length to a non-zero value and verify gas remains as per schedule
-    let mut program = ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: MODE_VECTOR,
-        vector_length: 8,
-        max_cycles: 0,
-        abi_version: 1,
-    }
-    .encode();
-    let word = ivm::encoding::wide::encode_rr(wide::crypto::VADD64, 0, 0, 0);
-    program.extend_from_slice(&word.to_le_bytes());
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-    let start = 10_000u64;
-    let mut vm = IVM::new(start);
-    vm.load_program(&program).unwrap();
-    vm.set_vector_register(0, [0x1, 0x2, 0x3, 0x4]);
-    let before = vm.gas_remaining;
-    vm.run().unwrap();
-    // Current schedule is constant per op; vector_length override does not change gas here
-    assert_eq!(before - vm.gas_remaining, 2);
-}
-
 #[test]
 fn jalr_invariance_gas() {
     // Helper to encode I-type JALR
@@ -529,7 +292,6 @@ fn jalr_invariance_gas() {
         assert_eq!(cost_of(jalr), 2);
     }
 }
-
 #[test]
 fn alignment_error_gas_charged_then_error() {
     // LD r1, 1(r2) → misaligned (addr % 8 != 0), should charge load gas then error
@@ -544,39 +306,12 @@ fn alignment_error_gas_charged_then_error() {
     // r2 base aligned; add 1 offset makes misalignment
     vm.registers.set(2, ivm::Memory::HEAP_START);
     let res = vm.run();
-    assert!(matches!(res, Err(VMError::MisalignedAccess { .. })));
+    assert!(matches!(
+        res,
+        Err(VMError::Trap(VmTrap::MisalignedAccess { .. }))
+    ));
     assert_eq!(start - vm.gas_remaining, cost_of(ld));
 }
-
-#[test]
-fn vector_vand_vxor_vor_vl_override_gas() {
-    use ivm::ProgramMetadata;
-    let run_vec = |op_hi: u8| -> u64 {
-        let mut program = ProgramMetadata {
-            version_major: 1,
-            version_minor: 1,
-            mode: MODE_VECTOR,
-            vector_length: 8,
-            max_cycles: 0,
-            abi_version: 1,
-        }
-        .encode();
-        let word = ivm::encoding::wide::encode_rr(op_hi, 0, 0, 0);
-        program.extend_from_slice(&word.to_le_bytes());
-        program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-        let start = 10_000u64;
-        let mut vm = IVM::new(start);
-        vm.load_program(&program).unwrap();
-        vm.set_vector_register(0, [0xFFFF_FFFF, 0x0, 0x1234_5678, 0xAAAA_AAAA]);
-        let before = vm.gas_remaining;
-        vm.run().unwrap();
-        before - vm.gas_remaining
-    };
-    assert_eq!(run_vec(wide::crypto::VAND), 1);
-    assert_eq!(run_vec(wide::crypto::VXOR), 1);
-    assert_eq!(run_vec(wide::crypto::VOR), 1);
-}
-
 #[test]
 fn alignment_error_misaligned_offsets() {
     // STORE64 with offset 1 should misalign and still deduct cost
@@ -592,10 +327,12 @@ fn alignment_error_misaligned_offsets() {
         vm.registers.set(2, ivm::Memory::HEAP_START);
         vm.registers.set(3, 0xABCD_EF01_2345_6789);
         let res = vm.run();
-        assert!(matches!(res, Err(VMError::MisalignedAccess { .. })));
+        assert!(matches!(
+            res,
+            Err(VMError::Trap(VmTrap::MisalignedAccess { .. }))
+        ));
         assert_eq!(start - vm.gas_remaining, cost_of(store));
     }
-
     // LOAD64 with offset 2 should misalign and charge cost
     {
         let load = wide_load(wide::memory::LOAD64, 1, 2, 2);
@@ -608,11 +345,13 @@ fn alignment_error_misaligned_offsets() {
         vm.load_program(&program).unwrap();
         vm.registers.set(2, ivm::Memory::HEAP_START);
         let res = vm.run();
-        assert!(matches!(res, Err(VMError::MisalignedAccess { .. })));
+        assert!(matches!(
+            res,
+            Err(VMError::Trap(VmTrap::MisalignedAccess { .. }))
+        ));
         assert_eq!(start - vm.gas_remaining, cost_of(load));
     }
 }
-
 #[test]
 fn alignment_error_store_doubleword() {
     // SD misaligned: funct3=0x3, offset=4
@@ -626,11 +365,13 @@ fn alignment_error_store_doubleword() {
     vm.registers.set(2, ivm::Memory::HEAP_START);
     vm.registers.set(3, 0xDEAD_BEEF_F00D_BAAFu64);
     let res = vm.run();
-    assert!(matches!(res, Err(VMError::MisalignedAccess { .. })));
+    assert!(matches!(
+        res,
+        Err(VMError::Trap(VmTrap::MisalignedAccess { .. }))
+    ));
     let store = wide_store(wide::memory::STORE64, 2, 3, 4);
     assert_eq!(start - vm.gas_remaining, cost_of(store));
 }
-
 #[test]
 fn aligned_load_store_ok_gas() {
     // STORE64 followed by LOAD64 at aligned base should succeed.
@@ -652,20 +393,17 @@ fn aligned_load_store_ok_gas() {
     assert_eq!(start - vm.gas_remaining, expected);
     assert_eq!(vm.registers.get(4), 0x0000_0000_0000_0080u64);
 }
-
 #[test]
 fn jal_and_jalr_offsets_gas() {
     // JAL forward by 4 bytes (skip filler); schedule gas = 2
     let jal = wide_jump(wide::control::JAL, 1, 1);
     assert_eq!(cost_of(jal), 2);
-
     // JALR with imm offsets 0 and 0x20; gas 2
     for &imm in &[0i32, 0x20] {
-        let jalr = wide_ri(wide::control::JALR, 1, 2, imm as i8);
+        let jalr = wide_ri(wide::control::JALR, 1, 2, imm as i16);
         assert_eq!(cost_of(jalr), 2);
     }
 }
-
 #[test]
 fn executed_set_all_branch_variants() {
     // For each branch funct3 variant, test both taken and not taken
@@ -707,7 +445,6 @@ fn executed_set_all_branch_variants() {
         assert_eq!(start - vm.gas_remaining, expected);
     }
 }
-
 #[test]
 fn mixed_16_32_sequence_cumulative_gas() {
     // Mixed-width sequences are no longer supported: decoder rejects 16-bit words.
@@ -716,79 +453,25 @@ fn mixed_16_32_sequence_cumulative_gas() {
     code.extend_from_slice(&add16.to_le_bytes());
     push32(&mut code, wide_rr(wide::arithmetic::ADD, 4, 4, 4));
     push32(&mut code, ivm::encoding::wide::encode_halt());
-
     let start = 10_000u64;
     let mut vm = IVM::new(start);
     let program = common::assemble(&code);
     let load_res = vm.load_program(&program);
     match load_res {
-        Err(VMError::MemoryAccessViolation { .. }) => {}
+        Err(VMError::Trap(VmTrap::MemoryAccessViolation { .. })) => {}
         Err(other) => panic!("expected loader to reject mixed-width stream, got {other:?}"),
         Ok(()) => {
             let res = vm.run();
             assert!(
-                matches!(res, Err(VMError::MemoryAccessViolation { .. })),
+                matches!(
+                    res,
+                    Err(VMError::Trap(VmTrap::MemoryAccessViolation { .. }))
+                ),
                 "expected mixed stream to be rejected at execution, got {res:?}"
             );
         }
     }
 }
-
-#[test]
-fn vector_sequence_cumulative_gas() {
-    use ivm::ProgramMetadata;
-    let mut program = ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: MODE_VECTOR,
-        vector_length: 0,
-        max_cycles: 0,
-        abi_version: 1,
-    }
-    .encode();
-    // VAND vd=0, vs1=0, vs2=0; VXOR vd=0, vs1=0, vs2=0; VROT32 vd=0, vs=0, imm=3
-    let vand = ivm::encoding::wide::encode_rr(wide::crypto::VAND, 0, 0, 0);
-    let vxor = ivm::encoding::wide::encode_rr(wide::crypto::VXOR, 0, 0, 0);
-    let vrot = ivm::encoding::wide::encode_ri(wide::crypto::VROT32, 0, 0, 3);
-    program.extend_from_slice(&vand.to_le_bytes());
-    program.extend_from_slice(&vxor.to_le_bytes());
-    program.extend_from_slice(&vrot.to_le_bytes());
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-    let words: Vec<u32> = program[ivm::ProgramMetadata::default().encode().len()..]
-        .chunks(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    let expected: u64 = words.iter().map(|&w| cost_of(w)).sum();
-    let start = 10_000u64;
-    let mut vm = IVM::new(start);
-    vm.load_program(&program).unwrap();
-    // Seed vector regs
-    vm.set_vector_register(0, [0xFFFF_FFFF, 0x0, 0x1234_5678, 0xAAAA_AAAA]);
-    vm.run().unwrap();
-    assert_eq!(start - vm.gas_remaining, expected);
-}
-
-#[test]
-fn poseidon_cost_property() {
-    // Build POSEIDON2 (load two u64 words) and HALT
-    let word = wide_load(wide::crypto::POSEIDON2, 6, 2, 0); // base=r2, rd=r6, imm=0
-    let mut code = Vec::new();
-    push32(&mut code, word);
-    halt32(&mut code);
-    let expected: u64 = cost_of(word) + cost_of(ivm::encoding::wide::encode_halt());
-    let start = 10_000u64;
-    let mut vm = IVM::new(start);
-    let program = common::assemble(&code);
-    vm.load_program(&program).unwrap();
-    let base = ivm::Memory::HEAP_START + 0xA00;
-    vm.registers.set(2, base);
-    // Store two 64-bit inputs at base
-    vm.memory.store_u64(base, 1234).unwrap();
-    vm.memory.store_u64(base + 8, 5678).unwrap();
-    vm.run().unwrap();
-    assert_eq!(start - vm.gas_remaining, expected);
-}
-
 #[test]
 fn nested_branches_executed_set_property() {
     // Layout:
@@ -805,13 +488,11 @@ fn nested_branches_executed_set_property() {
     push32(&mut code, wide_branch(wide::control::BNE, 3, 4, 1));
     // HALT
     halt32(&mut code);
-
     let words: Vec<u32> = code
         .chunks(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let program = common::assemble(&code);
-
     // Case A: BEQ taken (r1==r2), BNE executed then HALT
     {
         let executed = [0usize, 2usize, 3usize];
@@ -826,7 +507,6 @@ fn nested_branches_executed_set_property() {
         vm.run().unwrap();
         assert_eq!(start - vm.gas_remaining, expected);
     }
-
     // Case B: BEQ not taken (r1!=r2), executes XOR, BNE, HALT
     {
         let executed = [0usize, 1usize, 2usize, 3usize];
@@ -842,98 +522,6 @@ fn nested_branches_executed_set_property() {
         assert_eq!(start - vm.gas_remaining, expected);
     }
 }
-
-#[test]
-fn vector_long_chain_cumulative_gas() {
-    use ivm::ProgramMetadata;
-    // Build a longer vector chain and compare cumulative schedule vs runtime
-    let mut program = ProgramMetadata {
-        version_major: 1,
-        version_minor: 1,
-        mode: MODE_VECTOR,
-        vector_length: 0,
-        max_cycles: 0,
-        abi_version: 1,
-    }
-    .encode();
-    let seq = [
-        ivm::encoding::wide::encode_rr(wide::crypto::VAND, 0, 0, 0),
-        ivm::encoding::wide::encode_rr(wide::crypto::VOR, 0, 0, 0),
-        ivm::encoding::wide::encode_rr(wide::crypto::VXOR, 0, 0, 0),
-        ivm::encoding::wide::encode_rr(wide::crypto::VADD64, 0, 0, 0),
-        ivm::encoding::wide::encode_ri(wide::crypto::VROT32, 0, 0, 13),
-        ivm::encoding::wide::encode_rr(wide::crypto::VADD32, 0, 0, 0),
-    ];
-    for w in &seq {
-        program.extend_from_slice(&w.to_le_bytes());
-    }
-    program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-    let expected: u64 = seq.iter().map(|&w| cost_of(w)).sum();
-    let start = 10_000u64;
-    let mut vm = IVM::new(start);
-    vm.load_program(&program).unwrap();
-    vm.set_vector_register(0, [0x1234_5678, 0xFFFF_0000, 0x0, 0xAAAA_AAAA]);
-    vm.run().unwrap();
-    assert_eq!(start - vm.gas_remaining, expected);
-}
-
-#[test]
-fn crypto_schedule_cost_constants() {
-    // Validate cost_of for several crypto ops that may be unimplemented at runtime
-    let mk = |op_hi: u8| -> u32 { ivm::encoding::wide::encode_rr(op_hi, 0, 0, 0) };
-    assert_eq!(cost_of(mk(wide::crypto::AESENC)), 30);
-    assert_eq!(cost_of(mk(wide::crypto::AESDEC)), 30);
-    assert_eq!(cost_of(mk(wide::crypto::BLAKE2S)), 40);
-    assert_eq!(cost_of(mk(wide::crypto::SHA3BLOCK)), 50);
-    assert_eq!(cost_of(mk(wide::crypto::ED25519VERIFY)), 1000);
-    assert_eq!(cost_of(mk(wide::crypto::ED25519BATCHVERIFY)), 500);
-    assert_eq!(cost_of(mk(wide::crypto::ECDSAVERIFY)), 1500);
-    assert_eq!(cost_of(mk(wide::crypto::DILITHIUMVERIFY)), 5000);
-}
-
-#[test]
-fn ed25519_batchverify_charges_per_entry() {
-    use ed25519_dalek::{Signer, SigningKey};
-    let sk = SigningKey::from_bytes(&[6u8; 32]);
-    let pk_bytes = sk.verifying_key().to_bytes();
-    let entries = ["a-sample", "b-sample"]
-        .iter()
-        .map(|msg| {
-            let msg = msg.as_bytes();
-            let sig = sk.sign(msg);
-            ivm::signature::Ed25519BatchEntry {
-                message: msg.to_vec(),
-                signature: sig.to_bytes().to_vec(),
-                public_key: pk_bytes.to_vec(),
-            }
-        })
-        .collect();
-    let request = ivm::signature::Ed25519BatchRequest {
-        seed: [0u8; 32],
-        entries,
-    };
-    let payload = norito::to_bytes(&request).expect("encode request");
-    let tlv = make_tlv(ivm::PointerType::NoritoBytes as u16, &payload);
-
-    let word = ivm::encoding::wide::encode_rr(wide::crypto::ED25519BATCHVERIFY, 5, 1, 2);
-    let mut code = Vec::new();
-    push32(&mut code, word);
-    halt32(&mut code);
-    let program = common::assemble(&code);
-
-    let mut vm = IVM::new(10_000);
-    let ptr = vm.alloc_input_tlv(&tlv).expect("alloc request");
-    vm.set_register(1, ptr);
-    vm.set_register(2, 0xFFFF);
-    vm.load_program(&program).unwrap();
-    vm.run().unwrap();
-
-    let expected = cost_of(word) + 2 * 500;
-    assert_eq!(10_000 - vm.gas_remaining, expected);
-    assert_eq!(vm.register(5), 1);
-    assert_eq!(vm.register(2), 0);
-}
-
 #[test]
 fn back_to_back_branches_executed_set() {
     // Program layout (all 32-bit):
@@ -955,7 +543,6 @@ fn back_to_back_branches_executed_set() {
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let program = common::assemble(&code);
-
     // Case 1: BEQ taken (r1==r2), then BNE executes and is taken (r3!=r4): executed {0,1,3}
     {
         let executed = [0usize, 1usize, 3usize];
@@ -985,7 +572,6 @@ fn back_to_back_branches_executed_set() {
         assert_eq!(start - vm.gas_remaining, expected);
     }
 }
-
 #[test]
 fn load_store_pair_executed_set() {
     use ivm::ProgramMetadata;
@@ -996,13 +582,11 @@ fn load_store_pair_executed_set() {
     program.extend_from_slice(&load.to_le_bytes());
     program.extend_from_slice(&store.to_le_bytes());
     program.extend_from_slice(&ivm::encoding::wide::encode_halt().to_le_bytes());
-
     let words: Vec<u32> = program[ProgramMetadata::default().encode().len()..]
         .chunks(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     let expected: u64 = words.iter().map(|&w| cost_of(w)).sum();
-
     let start = 10_000u64;
     let mut vm = IVM::new(start);
     vm.load_program(&program).unwrap();
@@ -1014,104 +598,6 @@ fn load_store_pair_executed_set() {
     let stored = vm.memory.load_u64(base + 8).expect("store should succeed");
     assert_eq!(stored, 0x0102_0304_0506_0708u64);
 }
-
-// The following tests should be un-ignored once runtime handlers land for these ops.
-// They validate that runtime gas equals the schedule when execution succeeds.
-#[test]
-fn sha3block_runtime_gas_matches_schedule() {
-    // SHA3BLOCK with explicit state and block pointers
-    let word = ivm::encoding::wide::encode_rr(wide::crypto::SHA3BLOCK, 3, 1, 2); // rd=3 (out ptr), rs1=1 (state ptr), rs2=2 (block ptr)
-    let mut code = Vec::new();
-    push32(&mut code, word);
-    halt32(&mut code);
-    let expected = cost_of(word) + cost_of(ivm::encoding::wide::encode_halt());
-    let start = 10_000u64;
-    let mut vm = IVM::new(start);
-    let program = common::assemble(&code);
-    vm.load_program(&program).unwrap();
-    // Prepare state and block in memory
-    let base = ivm::Memory::HEAP_START + 0xD00;
-    let state_ptr = base;
-    let block_ptr = base + 25 * 8;
-    let out_ptr = base + 25 * 8 + 136;
-    vm.registers.set(1, state_ptr);
-    vm.registers.set(2, block_ptr);
-    vm.registers.set(3, out_ptr);
-    // 25 lanes zero, block zero by default; write explicitly
-    vm.memory.store_bytes(state_ptr, &[0u8; 25 * 8]).unwrap();
-    vm.memory.store_bytes(block_ptr, &[0u8; 136]).unwrap();
-    vm.run().unwrap();
-    assert_eq!(start - vm.gas_remaining, expected);
-}
-
-#[test]
-fn blake2s_runtime_gas_matches_schedule() {
-    let word = ivm::encoding::wide::encode_rr(wide::crypto::BLAKE2S, 5, 1, 0);
-    let mut code = Vec::new();
-    push32(&mut code, word);
-    halt32(&mut code);
-    let expected = cost_of(word) + cost_of(ivm::encoding::wide::encode_halt());
-    let start = 10_000u64;
-    let mut vm = IVM::new(start);
-    let program = common::assemble(&code);
-    vm.load_program(&program).unwrap();
-    let base = ivm::Memory::HEAP_START + 0xE00;
-    vm.registers.set(1, base);
-    // Fill 64 bytes input deterministically
-    let mut input = [0u8; 64];
-    for (i, b) in input.iter_mut().enumerate() {
-        *b = i as u8;
-    }
-    vm.memory.store_bytes(base, &input).unwrap();
-    vm.run().unwrap();
-    assert_eq!(start - vm.gas_remaining, expected);
-}
-
-#[test]
-fn ed25519verify_runtime_gas_matches_schedule() {
-    let word = ivm::encoding::wide::encode_rr(wide::crypto::ED25519VERIFY, 0, 0, 0);
-    let mut code = Vec::new();
-    push32(&mut code, word);
-    halt32(&mut code);
-    let expected = cost_of(word) + cost_of(ivm::encoding::wide::encode_halt());
-    let start = 10_000u64;
-    let mut vm = IVM::new(start);
-    let program = common::assemble(&code);
-    vm.load_program(&program).unwrap();
-    vm.run().unwrap();
-    assert_eq!(start - vm.gas_remaining, expected);
-}
-
-#[test]
-fn ecdsaverify_runtime_gas_matches_schedule() {
-    let word = ivm::encoding::wide::encode_rr(wide::crypto::ECDSAVERIFY, 0, 0, 0);
-    let mut code = Vec::new();
-    push32(&mut code, word);
-    halt32(&mut code);
-    let expected = cost_of(word) + cost_of(ivm::encoding::wide::encode_halt());
-    let start = 10_000u64;
-    let mut vm = IVM::new(start);
-    let program = common::assemble(&code);
-    vm.load_program(&program).unwrap();
-    vm.run().unwrap();
-    assert_eq!(start - vm.gas_remaining, expected);
-}
-
-#[test]
-fn dilithiumverify_runtime_gas_matches_schedule() {
-    let word = ivm::encoding::wide::encode_rr(wide::crypto::DILITHIUMVERIFY, 0, 0, 0);
-    let mut code = Vec::new();
-    push32(&mut code, word);
-    halt32(&mut code);
-    let expected = cost_of(word) + cost_of(ivm::encoding::wide::encode_halt());
-    let start = 10_000u64;
-    let mut vm = IVM::new(start);
-    let program = common::assemble(&code);
-    vm.load_program(&program).unwrap();
-    vm.run().unwrap();
-    assert_eq!(start - vm.gas_remaining, expected);
-}
-
 #[test]
 fn executed_set_branch_taken_and_not_taken() {
     // Helper encoders
@@ -1165,7 +651,6 @@ fn executed_set_branch_taken_and_not_taken() {
         assert_eq!(start - vm.gas_remaining, expected);
     }
 }
-
 #[test]
 fn executed_set_jal_and_jalr_alignment() {
     // JAL to skip filler to HALT: executed = {JAL, HALT}
@@ -1198,7 +683,6 @@ fn executed_set_jal_and_jalr_alignment() {
             base + penalty
         );
     }
-
     // JALR with odd target aligns to even: target=5 becomes 4; executed = {JALR, HALT at 4}
     {
         let mut code = Vec::new();

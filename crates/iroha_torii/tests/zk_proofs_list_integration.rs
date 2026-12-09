@@ -1,93 +1,65 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Integration tests for /v1/zk/proofs and /v1/zk/proofs/count.
 #![cfg(feature = "app_api")]
 #![allow(clippy::too_many_lines)]
-
-use std::{collections::HashSet, sync::Arc, time::Duration};
-
 use axum::{Router, routing::get};
 use http_body_util::BodyExt as _;
 use iroha_config::parameters::defaults;
 use iroha_core::{
     kura::Kura,
-    query::store::LiveQueryStore,
+    query::{insert_proof_tags_for_test, store::LiveQueryStore},
     state::{State, World},
 };
 use iroha_data_model::proof::{ProofId, ProofRecord, ProofStatus};
-use nonzero_ext::nonzero;
+use std::{sync::Arc, time::Duration};
 use tower::ServiceExt as _;
-
 #[tokio::test]
 async fn proofs_list_and_count_with_filters() {
     // Build minimal state
     let kura = Kura::blank_kura_for_testing();
     let query = LiveQueryStore::start_test();
-    let state = State::new_for_testing(World::new(), kura, query);
-
-    // Seed two proofs under the same backend; assign tags for one
-    let backend = "halo2/ipa";
-    {
-        let header =
-            iroha_data_model::block::BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = state.block(header);
-        let mut stx = block.transaction();
-        let id1 = ProofId {
-            backend: backend.into(),
-            proof_hash: [0x01; 32],
-        };
-        let rec1 = ProofRecord {
-            id: id1.clone(),
-            vk_ref: None,
-            vk_commitment: None,
-            status: ProofStatus::Verified,
-            verified_at_height: Some(1),
-            bridge: None,
-        };
-        stx.world.proofs_mut_for_testing().insert(id1.clone(), rec1);
-        // Tag index for id1
-        stx.world
-            .proof_tags_mut_for_testing()
-            .insert(id1.clone(), vec![*b"PROF", *b"I10P"]);
-        stx.world
-            .proofs_by_tag_mut_for_testing()
-            .insert(*b"PROF", vec![id1.clone()]);
-        stx.world
-            .proofs_by_tag_mut_for_testing()
-            .insert(*b"I10P", vec![id1.clone()]);
-
-        let id2 = ProofId {
-            backend: backend.into(),
-            proof_hash: [0x02; 32],
-        };
-        let rec2 = ProofRecord {
-            id: id2.clone(),
-            vk_ref: None,
-            vk_commitment: None,
-            status: ProofStatus::Rejected,
-            verified_at_height: Some(2),
-            bridge: None,
-        };
-        stx.world.proofs_mut_for_testing().insert(id2.clone(), rec2);
-        let id3 = ProofId {
-            backend: backend.into(),
-            proof_hash: [0x03; 32],
-        };
-        let rec3 = ProofRecord {
-            id: id3.clone(),
-            vk_ref: None,
-            vk_commitment: None,
-            status: ProofStatus::Submitted,
-            verified_at_height: None,
-            bridge: None,
-        };
-        stx.world.proofs_mut_for_testing().insert(id3.clone(), rec3);
-        stx.apply();
-        block
-            .transactions
-            .insert_block(HashSet::new(), nonzero!(1_usize));
-        let _ = block.commit();
-    }
-
+    let mut state = State::new_for_testing(World::new(), kura, query);
+    // Seed proofs through the helper so derived indexes such as proofs_by_status stay consistent.
+    let backend = "pipa-r/pasta";
+    let id1 = ProofId {
+        backend: backend.into(),
+        proof_hash: [0x01; 32],
+    };
+    let rec1 = ProofRecord {
+        id: id1.clone(),
+        vk_ref: None,
+        vk_commitment: None,
+        status: ProofStatus::Verified,
+        verified_at_height: Some(1),
+        bridge: None,
+    };
+    iroha_core::query::insert_proof_record_for_test(&mut state, id1.clone(), rec1);
+    let id2 = ProofId {
+        backend: backend.into(),
+        proof_hash: [0x02; 32],
+    };
+    let rec2 = ProofRecord {
+        id: id2.clone(),
+        vk_ref: None,
+        vk_commitment: None,
+        status: ProofStatus::Rejected,
+        verified_at_height: Some(2),
+        bridge: None,
+    };
+    iroha_core::query::insert_proof_record_for_test(&mut state, id2, rec2);
+    let id3 = ProofId {
+        backend: backend.into(),
+        proof_hash: [0x03; 32],
+    };
+    let rec3 = ProofRecord {
+        id: id3.clone(),
+        vk_ref: None,
+        vk_commitment: None,
+        status: ProofStatus::Submitted,
+        verified_at_height: None,
+        bridge: None,
+    };
+    iroha_core::query::insert_proof_record_for_test(&mut state, id3, rec3);
+    insert_proof_tags_for_test(&mut state, &(id1), vec![*b"PROF", *b"I10P"]);
     let state = Arc::new(state);
     let limits = iroha_torii::ProofApiLimits::default();
     let telemetry = iroha_torii::MaybeTelemetry::disabled();
@@ -112,7 +84,6 @@ async fn proofs_list_and_count_with_filters() {
                 }
             }),
         );
-
     // List all
     let resp_all = app
         .clone()
@@ -130,7 +101,6 @@ async fn proofs_list_and_count_with_filters() {
         norito::json::from_slice(&resp_all.into_body().collect().await.unwrap().to_bytes())
             .unwrap();
     assert_eq!(arr_all.len(), 3);
-
     // Count with status filter
     let resp_cnt = app
         .clone()
@@ -151,7 +121,6 @@ async fn proofs_list_and_count_with_filters() {
         vcnt.get("count").and_then(norito::json::Value::as_u64),
         Some(1)
     );
-
     // List with has_tag=PROF should return only id1
     let resp_tag = app
         .clone()
@@ -179,7 +148,6 @@ async fn proofs_list_and_count_with_filters() {
         .unwrap();
     assert_eq!(backend_s, backend);
     assert_eq!(hash_s, hex::encode([0x01u8; 32]));
-
     // Height lower-bound filter should return only proofs verified at or above height 2
     let resp_min = app
         .clone()
@@ -204,7 +172,6 @@ async fn proofs_list_and_count_with_filters() {
             .unwrap(),
         hex::encode([0x02u8; 32])
     );
-
     // Upper-bound filter should limit results to the earliest verified proof
     let resp_max = app
         .clone()
@@ -229,7 +196,6 @@ async fn proofs_list_and_count_with_filters() {
             .unwrap(),
         hex::encode([0x01u8; 32])
     );
-
     // Invalid range should yield a bad request.
     let resp_err = app
         .clone()
@@ -242,39 +208,93 @@ async fn proofs_list_and_count_with_filters() {
         )
         .await
         .unwrap();
-    let status_err = resp_err.status();
-    let err_body = resp_err.into_body().collect().await.unwrap().to_bytes();
-    let err_json: Vec<norito::json::Value> = norito::json::from_slice(&err_body).unwrap();
-    assert!(err_json.is_empty());
-    assert_eq!(status_err, http::StatusCode::OK);
-}
+    assert_eq!(resp_err.status(), http::StatusCode::BAD_REQUEST);
 
+    for uri in [
+        "/v1/zk/proofs?status=Unknown",
+        "/v1/zk/proofs?has_tag=%C3%A9%C3%A9",
+        "/v1/zk/proofs?order=sideways",
+        "/v1/zk/proofs/count?status=Unknown",
+        "/v1/zk/proofs/count?has_tag=%C3%A9%C3%A9",
+        "/v1/zk/proofs/count?limit=1",
+        "/v1/zk/proofs/count?offset=1",
+        "/v1/zk/proofs/count?order=asc",
+        "/v1/zk/proofs/count?ids_only=false",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                http::Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), http::StatusCode::BAD_REQUEST, "{uri}");
+    }
+}
 #[tokio::test]
-async fn proofs_list_rejects_over_limit() {
+async fn proofs_list_rejects_zero_and_over_limit() {
     let kura = Kura::blank_kura_for_testing();
     let query = LiveQueryStore::start_test();
     let state = State::new_for_testing(World::new(), kura, query);
-
     let state = Arc::new(state);
     let limits = iroha_torii::ProofApiLimits::new(
         5,
         Duration::from_millis(50),
         Duration::from_secs(defaults::torii::PROOF_CACHE_MAX_AGE_SECS),
         Duration::from_secs(defaults::torii::PROOF_RETRY_AFTER_SECS),
-        defaults::torii::PROOF_MAX_BODY_BYTES.get(),
+        usize::try_from(defaults::torii::PROOF_MAX_BODY_BYTES.get())
+            .expect("default proof body limit fits usize"),
+        Duration::from_millis(defaults::torii::PROOF_BODY_READ_TIMEOUT_MS),
+    );
+    for limit in [0, 50] {
+        let result = iroha_torii::handle_list_proofs(
+            state.clone(),
+            limits,
+            iroha_torii::MaybeTelemetry::disabled(),
+            iroha_torii::NoritoQuery(iroha_torii::ProofListQuery {
+                limit: Some(limit),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "invalid proof page limit {limit} must fail"
+        );
+    }
+}
+
+#[tokio::test]
+async fn proofs_list_rejects_excessive_ordered_window() {
+    let kura = Kura::blank_kura_for_testing();
+    let query = LiveQueryStore::start_test();
+    let state = Arc::new(State::new_for_testing(World::new(), kura, query));
+    let limits = iroha_torii::ProofApiLimits::new(
+        5,
+        Duration::from_millis(50),
+        Duration::from_secs(defaults::torii::PROOF_CACHE_MAX_AGE_SECS),
+        Duration::from_secs(defaults::torii::PROOF_RETRY_AFTER_SECS),
+        usize::try_from(defaults::torii::PROOF_MAX_BODY_BYTES.get())
+            .expect("default proof body limit fits usize"),
+        Duration::from_millis(defaults::torii::PROOF_BODY_READ_TIMEOUT_MS),
     );
     let result = iroha_torii::handle_list_proofs(
         state,
         limits,
         iroha_torii::MaybeTelemetry::disabled(),
         iroha_torii::NoritoQuery(iroha_torii::ProofListQuery {
-            limit: Some(50),
+            offset: Some(
+                u32::try_from(iroha_core::torii::zk::proofs::MAX_PROOF_QUERY_WINDOW)
+                    .expect("proof query window fits u32"),
+            ),
+            limit: Some(1),
             ..Default::default()
         }),
     )
     .await;
-    assert!(
-        result.is_err(),
-        "requests above the configured page cap must be rejected"
-    );
+    assert!(result.is_err(), "excessive ordered window must fail closed");
 }

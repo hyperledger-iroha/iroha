@@ -1,6 +1,22 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Integration tests for basic asset lifecycle operations.
-
+use eyre::{Report, Result, WrapErr, eyre};
+use integration_tests::{
+    sandbox,
+    sync::{get_status_with_retry_or_storage, sync_after_submission},
+};
+use iroha::query::QueryError;
+use iroha::{blocking::Client, crypto::KeyPair, data_model::prelude::*};
+use iroha_data_model::{
+    ValidationFail,
+    query::error::{FindError, QueryExecutionFail},
+};
+use iroha_executor_data_model::permission::asset::CanTransferAsset;
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::metadata::Metadata;
+use iroha_model_base::name::Name;
+use iroha_test_network::*;
+use iroha_test_samples::{ALICE_ID, gen_account_in};
+use iroha_torii_shared::status::Status;
 use std::{
     sync::{
         OnceLock,
@@ -9,42 +25,18 @@ use std::{
     thread::sleep,
     time::{Duration, Instant},
 };
-
-use eyre::{Report, Result, WrapErr, eyre};
-use integration_tests::{
-    sandbox,
-    sync::{get_status_with_retry_or_storage, sync_after_submission},
-};
-use iroha::{
-    client::{Client, Status},
-    crypto::KeyPair,
-    data_model::{
-        ValidationFail,
-        parameter::{Parameter, system::SumeragiParameter},
-        prelude::*,
-    },
-    query::QueryError,
-};
-use iroha_data_model::query::error::{FindError, QueryExecutionFail};
-use iroha_executor_data_model::permission::asset::CanTransferAsset;
-use iroha_test_network::*;
-use iroha_test_samples::{ALICE_ID, gen_account_in};
-use toml::Value as TomlValue;
-
 static GENESIS_STATUS: OnceLock<std::result::Result<(), ()>> = OnceLock::new();
 static SERIAL_NETWORK_GUARD: OnceLock<sandbox::NetworkParallelismGuard> = OnceLock::new();
 const QUERY_RETRIES: usize = 1_200;
 const QUERY_RETRY_DELAY: Duration = Duration::from_millis(100);
-const NON_EMPTY_BLOCK_TIMEOUT: Duration = Duration::from_secs(120);
-// DA-enabled consensus needs a wider pipeline in local test runs to avoid view-change stalls.
-const FAST_PIPELINE_TIME: Duration = Duration::from_secs(6);
+const NON_EMPTY_BLOCK_TIMEOUT: Duration = Duration::from_secs(240);
+// Allow DA-enabled consensus time while remaining below the signed payload-retry interval.
+const FAST_PIPELINE_TIME: Duration = Duration::from_secs(4);
 static ASSET_NAME_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 struct ClientPool {
     clients: Vec<Client>,
     index: usize,
 }
-
 impl ClientPool {
     fn new(network: &Network) -> Self {
         let clients = network
@@ -59,47 +51,62 @@ impl ClientPool {
         };
         Self { clients, index: 0 }
     }
-
     fn len(&self) -> usize {
         self.clients.len()
     }
-
     fn current(&self) -> &Client {
         &self.clients[self.index]
     }
-
     fn next(&mut self) -> &Client {
         let idx = self.index;
         self.index = (self.index + 1) % self.clients.len();
         &self.clients[idx]
     }
 }
-
-fn unique_asset_definition_id(domain_id_literal: &str, prefix: &str) -> AssetDefinitionId {
+fn unique_asset_definition_id(
+    domain_id_literal: &str,
+    prefix: &str,
+) -> (AssetDefinitionId, String) {
     let seq = ASSET_NAME_COUNTER.fetch_add(1, Ordering::Relaxed);
     let name: Name = format!("{prefix}{seq}")
         .parse()
         .expect("generated asset definition name should parse");
-    AssetDefinitionId::new(
-        DomainId::parse_fully_qualified(domain_id_literal)
-            .expect("domain literal should be fully qualified"),
-        name,
+    let display_name = name.to_string();
+    (
+        AssetDefinitionId::derive_from_components(
+            DomainId::parse_fully_qualified(domain_id_literal)
+                .expect("domain literal should be fully qualified"),
+            name,
+        ),
+        display_name,
     )
 }
-
 fn named_numeric_asset_definition(
     id: AssetDefinitionId,
+    name: String,
+    owning_domain: DomainId,
 ) -> iroha::data_model::asset::NewAssetDefinition {
-    AssetDefinition::numeric(id.clone()).with_name(id.name().to_string())
+    AssetDefinition::numeric(
+        id,
+        name,
+        iroha_data_model::asset::AssetBalancePolicy::Global,
+        Some(owning_domain),
+    )
 }
-
 fn named_asset_definition(
     id: AssetDefinitionId,
+    name: String,
     spec: NumericSpec,
+    owning_domain: DomainId,
 ) -> iroha::data_model::asset::NewAssetDefinition {
-    AssetDefinition::new(id.clone(), spec).with_name(id.name().to_string())
+    AssetDefinition::new(
+        id,
+        name,
+        spec,
+        iroha_data_model::asset::AssetBalancePolicy::Global,
+        Some(owning_domain),
+    )
 }
-
 fn is_transient_client_error(err: &Report) -> bool {
     const NEEDLES: [&str; 6] = [
         "Failed to send http",
@@ -114,7 +121,6 @@ fn is_transient_client_error(err: &Report) -> bool {
         NEEDLES.iter().any(|needle| text.contains(needle))
     })
 }
-
 fn retry_query<T, F>(mut f: F) -> Result<T>
 where
     F: FnMut() -> Result<T>,
@@ -128,11 +134,11 @@ where
     }
     unreachable!()
 }
-
-fn asset_value(clients: &mut ClientPool, asset_id: &AssetId) -> Result<Numeric> {
+fn asset_value(clients: &mut ClientPool, asset_id: &AssetId) -> Result<Quantity> {
     retry_query(|| {
         let client = clients.next();
         client
+            .client()
             .query_single(FindAssetById {
                 id: asset_id.clone(),
             })
@@ -140,22 +146,22 @@ fn asset_value(clients: &mut ClientPool, asset_id: &AssetId) -> Result<Numeric> 
             .map_err(Report::new)
     })
 }
-
 fn asset_exists(clients: &mut ClientPool, asset_id: &AssetId) -> Result<bool> {
     retry_query(|| {
         let client = clients.next();
-        match client.query_single(FindAssetById {
-            id: asset_id.clone(),
-        }) {
-            Ok(_) => Ok(true),
-            Err(QueryError::Validation(ValidationFail::QueryFailed(
-                QueryExecutionFail::Find(FindError::Asset(_)) | QueryExecutionFail::NotFound,
-            ))) => Ok(false),
-            Err(err) => Err(eyre!(err)),
+        match client
+            .client()
+            .query_single(FindAssetById::new(asset_id.clone()))
+        {
+            Ok(asset) if asset.id() == asset_id => Ok(true),
+            Ok(_) => Err(eyre!("exact asset query returned a different asset")),
+            Err(QueryError::Validation(ValidationFail::QueryFailed(QueryExecutionFail::Find(
+                FindError::Asset(missing),
+            )))) if missing.as_ref() == asset_id => Ok(false),
+            Err(error) => Err(eyre!(error)),
         }
     })
 }
-
 fn wait_for_asset_definition_owner(
     clients: &mut ClientPool,
     asset_definition_id: &AssetDefinitionId,
@@ -167,30 +173,23 @@ fn wait_for_asset_definition_owner(
     let deadline = Instant::now() + NON_EMPTY_BLOCK_TIMEOUT;
     loop {
         let client = clients.next();
-        let last_err = match client.query(FindAssetsDefinitions::new()).execute_all() {
-            Ok(definitions) => definitions
-                .into_iter()
-                .find(|asset_definition| asset_definition.id() == asset_definition_id)
-                .map_or_else(
-                    || Some(eyre!("{not_found_msg}")),
-                    |asset_definition| {
-                        if asset_definition.owned_by() == expected_owner {
-                            None
-                        } else {
-                            Some(eyre!(
-                                "{unexpected_owner_msg}: expected={expected_owner}, actual={}",
-                                asset_definition.owned_by()
-                            ))
-                        }
-                    },
-                ),
+        let last_err = match client
+            .client()
+            .query_single(FindAssetDefinitionById::new(asset_definition_id.clone()))
+        {
+            Ok(asset_definition) if asset_definition.id() != asset_definition_id => {
+                Some(eyre!("{not_found_msg}"))
+            }
+            Ok(asset_definition) if asset_definition.owned_by() != expected_owner => Some(eyre!(
+                "{unexpected_owner_msg}: expected={expected_owner}, actual={}",
+                asset_definition.owned_by()
+            )),
+            Ok(_) => None,
             Err(err) => Some(Report::new(err)),
         };
-
         if last_err.is_none() {
             return Ok(());
         }
-
         if Instant::now() >= deadline {
             return Err(last_err.unwrap_or_else(|| {
                 eyre!("timed out waiting for {timeout_msg} after {NON_EMPTY_BLOCK_TIMEOUT:?}")
@@ -199,17 +198,18 @@ fn wait_for_asset_definition_owner(
         sleep(QUERY_RETRY_DELAY);
     }
 }
-
 fn wait_for_asset_value(
     clients: &mut ClientPool,
     asset_id: &AssetId,
-    expected: &Numeric,
+    expected: &Quantity,
     context: &'static str,
 ) -> Result<()> {
     let deadline = Instant::now() + NON_EMPTY_BLOCK_TIMEOUT;
     loop {
         let client = clients.next();
-        if let Ok(asset) = client.query_single(FindAssetById::new(asset_id.clone()))
+        if let Ok(asset) = client
+            .client()
+            .query_single(FindAssetById::new(asset_id.clone()))
             && asset.value() == expected
         {
             return Ok(());
@@ -222,7 +222,6 @@ fn wait_for_asset_value(
         sleep(QUERY_RETRY_DELAY);
     }
 }
-
 fn wait_for_asset_absent(
     clients: &mut ClientPool,
     asset_id: &AssetId,
@@ -231,11 +230,16 @@ fn wait_for_asset_absent(
     let deadline = Instant::now() + NON_EMPTY_BLOCK_TIMEOUT;
     loop {
         let client = clients.next();
-        if let Err(QueryError::Validation(ValidationFail::QueryFailed(
-            QueryExecutionFail::Find(FindError::Asset(_)) | QueryExecutionFail::NotFound,
-        ))) = client.query_single(FindAssetById::new(asset_id.clone()))
+        match client
+            .client()
+            .query_single(FindAssetById::new(asset_id.clone()))
         {
-            return Ok(());
+            Ok(asset) if asset.id() == asset_id => {}
+            Ok(_) => return Err(eyre!("exact asset query returned a different asset")),
+            Err(QueryError::Validation(ValidationFail::QueryFailed(QueryExecutionFail::Find(
+                FindError::Asset(missing),
+            )))) if missing.as_ref() == asset_id => return Ok(()),
+            Err(error) => return Err(eyre!(error)),
         }
         if Instant::now() >= deadline {
             return Err(eyre!(
@@ -245,7 +249,6 @@ fn wait_for_asset_absent(
         sleep(QUERY_RETRY_DELAY);
     }
 }
-
 /// Ensure noisy tracing is silenced before any network is spawned.
 #[allow(unsafe_code)]
 fn install_quiet_tracing() {
@@ -259,59 +262,20 @@ fn install_quiet_tracing() {
         }
     });
 }
-
 fn ivm_build_profile_exists() -> bool {
-    use std::path::PathBuf;
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../crates/ivm/target/prebuilt/build_config.toml")
-        .exists()
+    iroha_test_samples::ivm_build_profile_path().is_file()
 }
-
 fn quiet_network_builder_base() -> NetworkBuilder {
     init_instruction_registry();
-    let mut sumeragi = toml::Table::new();
-    let mut collectors = toml::Table::new();
-    collectors.insert("redundant_send_r".into(), TomlValue::Integer(3));
-    sumeragi.insert("collectors".into(), TomlValue::Table(collectors));
-
-    let mut advanced = toml::Table::new();
-    let mut rbc = toml::Table::new();
-    rbc.insert("pending_ttl_ms".into(), TomlValue::Integer(120_000));
-    rbc.insert("session_ttl_ms".into(), TomlValue::Integer(240_000));
-    advanced.insert("rbc".into(), TomlValue::Table(rbc));
-
-    // Increase DA quorum/availability timeouts to tolerate slower CI and local hosts.
-    let mut da = toml::Table::new();
-    da.insert("quorum_timeout_multiplier".into(), TomlValue::Integer(6));
-    da.insert(
-        "availability_timeout_multiplier".into(),
-        TomlValue::Integer(3),
-    );
-    advanced.insert("da".into(), TomlValue::Table(da));
-    sumeragi.insert("advanced".into(), TomlValue::Table(advanced));
-    let mut nexus = toml::Table::new();
-    nexus.insert("enabled".into(), TomlValue::Boolean(false));
-    let mut layer = toml::Table::new();
-    layer.insert("sumeragi".into(), TomlValue::Table(sumeragi));
-    layer.insert("nexus".into(), TomlValue::Table(nexus));
     NetworkBuilder::new()
         .with_peers(4)
-        .with_pipeline_time(FAST_PIPELINE_TIME)
-        // Make DA/RBC traffic more tolerant of dropped packets during local runs.
-        .with_config_table(layer)
-        // Keep on-chain parameters aligned with the overrides we pass via config layers so
-        // consensus fingerprints and vote validation agree across peers.
-        .with_genesis_instruction(SetParameter::new(Parameter::Sumeragi(
-            SumeragiParameter::RedundantSendR(3),
-        )))
+        .with_block_cadence(FAST_PIPELINE_TIME)
         .with_ivm_fuel(IvmFuelConfig::Unset)
 }
-
 fn quiet_network_builder() -> NetworkBuilder {
     install_quiet_tracing();
     quiet_network_builder_base()
 }
-
 fn submit_or_skip(
     clients: &mut ClientPool,
     instruction: impl Into<InstructionBox>,
@@ -319,7 +283,6 @@ fn submit_or_skip(
 ) -> Result<Option<()>> {
     submit_or_tolerate_timeout(clients, instruction, context)
 }
-
 fn submit_tx_or_skip(
     clients: &mut ClientPool,
     tx: &iroha::data_model::transaction::SignedTransaction,
@@ -355,19 +318,35 @@ fn submit_tx_or_skip(
         )
     }
 }
-
 fn submit_or_tolerate_timeout(
     clients: &mut ClientPool,
     instruction: impl Into<InstructionBox>,
     context: &str,
 ) -> Result<Option<()>> {
-    let instruction = instruction.into();
-    let tx = clients
-        .current()
-        .build_transaction([instruction.clone()], Metadata::default());
+    let tx = signed_transaction(clients.current(), [instruction.into()])?;
     submit_tx_or_skip(clients, &tx, context)
 }
-
+fn signed_transaction(
+    client: &Client,
+    instructions: impl IntoIterator<Item = InstructionBox>,
+) -> Result<SignedTransaction> {
+    let account = client.account_client();
+    let mut payload = account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
+        instructions,
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        Metadata::default(),
+    ))?;
+    let quote = client
+        .quote_fees(iroha::client::FeeQuoteRequest::AccountSignature { payload: &payload })?;
+    eyre::ensure!(
+        payload
+            .fee_payment
+            .has_same_payer_and_gas_bound(&quote.intent),
+        "fee quote changed the selected payer or gas bound"
+    );
+    payload.fee_payment = quote.intent;
+    account.sign_transaction(payload).map_err(Into::into)
+}
 fn is_tx_confirmation_timeout(err: &Report) -> bool {
     const NEEDLES: [&str; 4] = [
         "haven't got tx confirmation within",
@@ -380,7 +359,6 @@ fn is_tx_confirmation_timeout(err: &Report) -> bool {
         NEEDLES.iter().any(|needle| text.contains(needle))
     })
 }
-
 fn is_duplicate_tx_error(err: &Report) -> bool {
     const NEEDLES: [&str; 6] = [
         "PRTRY:ALREADY_COMMITTED",
@@ -395,7 +373,6 @@ fn is_duplicate_tx_error(err: &Report) -> bool {
         NEEDLES.iter().any(|needle| text.contains(needle))
     })
 }
-
 fn start_test_network_with_builder(
     builder: NetworkBuilder,
 ) -> Option<(sandbox::SerializedNetwork, tokio::runtime::Runtime)> {
@@ -404,12 +381,10 @@ fn start_test_network_with_builder(
         return None;
     }
     SERIAL_NETWORK_GUARD.get_or_init(|| sandbox::override_network_parallelism(Some(true), None));
-
     if matches!(GENESIS_STATUS.get(), Some(Err(()))) {
         eprintln!("Skipping test: failed to start network (cached)");
         return None;
     }
-
     if let Err(err) = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)) {
         let report = Report::new(err);
         if let Some(reason) = sandbox::sandbox_reason(&report) {
@@ -420,18 +395,15 @@ fn start_test_network_with_builder(
         }
         panic!("failed during bind preflight: {report}");
     }
-
     let serial_guard = sandbox::serial_guard();
     if matches!(GENESIS_STATUS.get(), Some(Err(()))) {
         eprintln!("Skipping test: failed to start network (cached)");
         return None;
     }
-
     let (network, runtime) = builder
         .with_auto_populated_trusted_peers()
         .with_min_peers(4)
         .build_blocking();
-
     // Preflight binding check to avoid long hangs when the sandbox forbids sockets.
     if let Err(err) = network
         .peers()
@@ -448,7 +420,6 @@ fn start_test_network_with_builder(
             Err(err) => panic!("failed during bind preflight: {err}"),
         }
     }
-
     if let Err(err) = runtime.block_on(async { network.start_all().await }) {
         match sandbox::handle_result::<()>(Err(err), "start test network") {
             Ok(None) => return None,
@@ -469,14 +440,12 @@ fn start_test_network_with_builder(
             }
         }
     }
-
     let _ = GENESIS_STATUS.set(Ok(()));
     Some((
         sandbox::SerializedNetwork::new(network, serial_guard),
         runtime,
     ))
 }
-
 #[test]
 // This test is also covered at the UI level in the iroha_cli tests
 // in test_mint_assets.py
@@ -484,22 +453,37 @@ fn start_test_network_with_builder(
 fn client_add_asset_quantities_should_increase_asset_amounts() -> Result<()> {
     // Given
     let account_id = ALICE_ID.clone();
-    let asset_definition_id = unique_asset_definition_id("wonderland.universal", "xor");
-    let big_asset_definition_id = unique_asset_definition_id("wonderland.universal", "xorbig");
-    let decimal_definition_id = unique_asset_definition_id("wonderland.universal", "xorfrac");
-    let asset_definition = named_numeric_asset_definition(asset_definition_id.clone());
-    let big_asset_definition = named_numeric_asset_definition(big_asset_definition_id.clone());
-    let decimal_definition =
-        named_asset_definition(decimal_definition_id.clone(), NumericSpec::fractional(3));
-
+    let owning_domain =
+        DomainId::parse_fully_qualified("wonderland.universal").expect("fixture owning domain");
+    let (asset_definition_id, asset_definition_name) =
+        unique_asset_definition_id("wonderland.universal", "xor");
+    let (big_asset_definition_id, big_asset_definition_name) =
+        unique_asset_definition_id("wonderland.universal", "xorbig");
+    let (decimal_definition_id, decimal_definition_name) =
+        unique_asset_definition_id("wonderland.universal", "xorfrac");
+    let asset_definition = named_numeric_asset_definition(
+        asset_definition_id.clone(),
+        asset_definition_name,
+        owning_domain.clone(),
+    );
+    let big_asset_definition = named_numeric_asset_definition(
+        big_asset_definition_id.clone(),
+        big_asset_definition_name,
+        owning_domain.clone(),
+    );
+    let decimal_definition = named_asset_definition(
+        decimal_definition_id.clone(),
+        decimal_definition_name,
+        NumericSpec::fractional(3),
+        owning_domain,
+    );
     let builder = quiet_network_builder();
-
     let Some((network, _rt)) = start_test_network_with_builder(builder) else {
         return Ok(());
     };
     let env_dir = network.env_dir().to_path_buf();
     let mut clients = ClientPool::new(&network);
-    let torii = clients.current().torii_url.clone();
+    let torii = clients.current().client().endpoint().clone();
     if status_or_skip(
         get_status_with_retry_or_storage(&network, clients.next(), "initial status"),
         "initial status",
@@ -508,30 +492,23 @@ fn client_add_asset_quantities_should_increase_asset_amounts() -> Result<()> {
     {
         return Ok(());
     }
-
     for definition in [
         asset_definition.clone(),
         big_asset_definition.clone(),
         decimal_definition.clone(),
     ] {
         let register_instruction: InstructionBox = Register::asset_definition(definition).into();
-        if let Err(err) = clients
-            .next()
-            .submit_blocking::<InstructionBox>(register_instruction)
-        {
-            eprintln!(
-                "Skipping asset mint coverage: failed to register test asset definition: {err}"
-            );
-            return Ok(());
-        }
+        clients.next().submit::<InstructionBox>(
+            register_instruction,
+            iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )?;
     }
-
     for asset_definition_id in [
         &asset_definition_id,
         &big_asset_definition_id,
         &decimal_definition_id,
     ] {
-        if let Err(err) = wait_for_asset_definition_owner(
+        wait_for_asset_definition_owner(
             &mut clients,
             asset_definition_id,
             &account_id,
@@ -544,98 +521,72 @@ fn client_add_asset_quantities_should_increase_asset_amounts() -> Result<()> {
                 "asset definition registration wait; torii={torii}, env_dir={}",
                 env_dir.display()
             ))
-        }) {
-            eprintln!("Skipping asset mint coverage: {err}");
-            return Ok(());
-        }
+        })?;
     }
-
     // When: mint integer asset quantity
-    let quantity = numeric!(200);
+    let quantity = Quantity::from(200_u32);
     let asset_id = AssetId::new(asset_definition_id.clone(), account_id.clone());
     let mint_instruction: InstructionBox =
-        Mint::asset_numeric(quantity.clone(), asset_id.clone()).into();
-    if let Err(err) = clients
-        .next()
-        .submit_blocking::<InstructionBox>(mint_instruction)
-    {
-        eprintln!("Skipping asset mint coverage: integer mint failed: {err}");
-        return Ok(());
-    }
-    if let Err(err) = wait_for_asset_value(&mut clients, &asset_id, &quantity, "mint asset") {
-        eprintln!("Skipping asset mint coverage: {err}");
-        return Ok(());
-    }
-
+        Mint::asset_quantity(quantity.clone(), asset_id.clone()).into();
+    clients.next().submit::<InstructionBox>(
+        mint_instruction,
+        iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    wait_for_asset_value(&mut clients, &asset_id, &quantity, "mint asset")?;
     // And: mint large integer asset quantity
-    let big_quantity = Numeric::new(2_u128.pow(65), 0);
+    let big_quantity = Quantity::from(2_u128.pow(65));
     let big_asset_id = AssetId::new(big_asset_definition_id.clone(), account_id.clone());
     let mint_instruction: InstructionBox =
-        Mint::asset_numeric(big_quantity.clone(), big_asset_id.clone()).into();
-    if let Err(err) = clients
-        .next()
-        .submit_blocking::<InstructionBox>(mint_instruction)
-    {
-        eprintln!("Skipping asset mint coverage: large integer mint failed: {err}");
-        return Ok(());
-    }
-    if let Err(err) = wait_for_asset_value(
+        Mint::asset_quantity(big_quantity.clone(), big_asset_id.clone()).into();
+    clients.next().submit::<InstructionBox>(
+        mint_instruction,
+        iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    wait_for_asset_value(
         &mut clients,
         &big_asset_id,
         &big_quantity,
         "mint large asset",
-    ) {
-        eprintln!("Skipping asset mint coverage: {err}");
-        return Ok(());
-    }
-
+    )?;
     // And: mint decimal asset quantity
-    let decimal_quantity = numeric!(123.456);
+    let decimal_quantity = "123.456"
+        .parse::<Quantity>()
+        .expect("decimal mint quantity must be valid");
     let decimal_asset_id = AssetId::new(decimal_definition_id.clone(), account_id.clone());
     let mint_instruction: InstructionBox =
-        Mint::asset_numeric(decimal_quantity.clone(), decimal_asset_id.clone()).into();
-    if let Err(err) = clients
-        .next()
-        .submit_blocking::<InstructionBox>(mint_instruction)
-    {
-        eprintln!("Skipping asset mint coverage: decimal mint failed: {err}");
-        return Ok(());
-    }
-    if let Err(err) = wait_for_asset_value(
+        Mint::asset_quantity(decimal_quantity.clone(), decimal_asset_id.clone()).into();
+    clients.next().submit::<InstructionBox>(
+        mint_instruction,
+        iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    wait_for_asset_value(
         &mut clients,
         &decimal_asset_id,
         &decimal_quantity,
         "mint decimal asset",
-    ) {
-        eprintln!("Skipping asset mint coverage: {err}");
-        return Ok(());
-    }
-
+    )?;
     // Add some fractional part
-    let quantity2 = numeric!(0.55);
+    let quantity2 = "0.55"
+        .parse::<Quantity>()
+        .expect("fractional mint quantity must be valid");
     let mint: InstructionBox =
-        Mint::asset_numeric(quantity2.clone(), decimal_asset_id.clone()).into();
+        Mint::asset_quantity(quantity2.clone(), decimal_asset_id.clone()).into();
     // and check that it is added without errors
     let sum = decimal_quantity
-        .checked_add(quantity2)
-        .ok_or_else(|| eyre::eyre!("overflow"))?;
-    if let Err(err) = clients.next().submit_blocking::<InstructionBox>(mint) {
-        eprintln!("Skipping asset mint coverage: fractional mint failed: {err}");
-        return Ok(());
-    }
-    if let Err(err) = wait_for_asset_value(
+        .checked_add(&quantity2)
+        .map_err(|_| eyre::eyre!("overflow"))?;
+    clients.next().submit::<InstructionBox>(
+        mint,
+        iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    wait_for_asset_value(
         &mut clients,
         &decimal_asset_id,
         &sum,
         "mint fractional asset",
-    ) {
-        eprintln!("Skipping asset mint coverage: {err}");
-        return Ok(());
-    }
-
+    )?;
     Ok(())
 }
-
 #[allow(unused_must_use)]
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::expect_fun_call)]
@@ -650,23 +601,56 @@ fn find_rate_and_make_exchange_isi_should_succeed() -> Result<()> {
             DomainId::try_new("exchange", "universal").expect("domain should be valid");
         let company_domain: DomainId =
             DomainId::try_new("company", "universal").expect("domain should be valid");
-        let rate_def: AssetDefinitionId =
-            unique_asset_definition_id("exchange.universal", "btceth");
-        let btc_def: AssetDefinitionId = unique_asset_definition_id("crypto.universal", "btc");
-        let eth_def: AssetDefinitionId = unique_asset_definition_id("crypto.universal", "eth");
+        let crypto_domain =
+            DomainId::try_new("crypto", "universal").expect("domain should be valid");
+        let (rate_def, rate_name) = unique_asset_definition_id("exchange.universal", "btceth");
+        let (btc_def, btc_name) = unique_asset_definition_id("crypto.universal", "btc");
+        let (eth_def, eth_name) = unique_asset_definition_id("crypto.universal", "eth");
         let rate = AssetId::new(rate_def.clone(), dex_id.clone());
         let seller_btc = AssetId::new(btc_def.clone(), seller_id.clone());
         let buyer_eth = AssetId::new(eth_def.clone(), buyer_id.clone());
-
+        let genesis_id = AccountId::new(
+            iroha_test_samples::SAMPLE_GENESIS_ACCOUNT_KEYPAIR
+                .public_key()
+                .clone(),
+        );
+        let fee_asset_id: AssetDefinitionId =
+            iroha_config::parameters::defaults::nexus::fees::fee_asset_id()
+                .parse()
+                .expect("fixture fee asset definition");
         let mut builder = quiet_network_builder();
         builder = builder
             .with_genesis_instruction(register::domain("exchange.universal"))
             .with_genesis_instruction(register::domain("company.universal"))
             .with_genesis_instruction(register::domain("crypto.universal"))
+            // Runtime registration is authorized by each domain's committed owner.
+            .with_genesis_instruction(Transfer::domain(
+                genesis_id.clone(),
+                exchange_domain.clone(),
+                ALICE_ID.clone(),
+            ))
+            .with_genesis_instruction(Transfer::domain(
+                genesis_id,
+                crypto_domain.clone(),
+                ALICE_ID.clone(),
+            ))
             .with_genesis_instruction(register::account(dex_id.clone(), exchange_domain.clone()))
             .with_genesis_instruction(register::account(seller_id.clone(), company_domain.clone()))
-            .with_genesis_instruction(register::account(buyer_id.clone(), company_domain.clone()));
-
+            .with_genesis_instruction(register::account(buyer_id.clone(), company_domain.clone()))
+            // Each owner pays for its permission grant, using the same fee funding as
+            // the network's standard signers after the fee asset is bootstrapped.
+            .with_genesis_post_bootstrap_isi(
+                [seller_id.clone(), buyer_id.clone()]
+                    .into_iter()
+                    .map(|owner| {
+                        Mint::asset_quantity(
+                            1_000_000_u32,
+                            AssetId::new(fee_asset_id.clone(), owner),
+                        )
+                        .into()
+                    })
+                    .collect(),
+            );
         let Some((network, rt)) = start_test_network_with_builder(builder) else {
             return Ok(());
         };
@@ -679,32 +663,30 @@ fn find_rate_and_make_exchange_isi_should_succeed() -> Result<()> {
             None => return Ok(()),
         };
         let mut last_non_empty_height = status.blocks_non_empty;
-
-        for definition in [rate_def.clone(), btc_def.clone(), eth_def.clone()] {
-            let register_instruction: InstructionBox = Register::asset_definition(
-                AssetDefinition::numeric(definition.clone())
-                    .with_name(definition.name().to_string()),
-            )
-            .into();
-            if let Err(err) = clients
-                .next()
-                .submit_blocking::<InstructionBox>(register_instruction)
-            {
-                eprintln!(
-                    "Skipping exchange asset coverage: failed to register test asset definition: {err}"
-                );
-                return Ok(());
-            }
+        for (definition, name, owning_domain) in [
+            (rate_def.clone(), rate_name, exchange_domain),
+            (btc_def.clone(), btc_name, crypto_domain.clone()),
+            (eth_def.clone(), eth_name, crypto_domain),
+        ] {
+            let register_instruction: InstructionBox =
+                Register::asset_definition(AssetDefinition::numeric(
+                    definition.clone(),
+                    name,
+                    iroha_data_model::asset::AssetBalancePolicy::Global,
+                    Some(owning_domain),
+                ))
+                .into();
+            clients.next().submit::<InstructionBox>(
+                register_instruction,
+                iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )?;
         }
-
         let seed_instructions: [InstructionBox; 3] = [
-            Mint::asset_numeric(20_u32, rate.clone()).into(),
-            Mint::asset_numeric(10_u32, seller_btc.clone()).into(),
-            Mint::asset_numeric(200_u32, buyer_eth.clone()).into(),
+            Mint::asset_quantity(20_u32, rate.clone()).into(),
+            Mint::asset_quantity(10_u32, seller_btc.clone()).into(),
+            Mint::asset_quantity(200_u32, buyer_eth.clone()).into(),
         ];
-        let seed_tx = clients
-            .current()
-            .build_transaction(seed_instructions, Metadata::default());
+        let seed_tx = signed_transaction(clients.current(), seed_instructions)?;
         if submit_tx_or_skip(&mut clients, &seed_tx, "seed exchange balances")?.is_none() {
             return Ok(());
         }
@@ -722,11 +704,24 @@ fn find_rate_and_make_exchange_isi_should_succeed() -> Result<()> {
             None => return Ok(()),
         };
         last_non_empty_height = status.blocks_non_empty;
-
-        wait_for_asset_value(&mut clients, &rate, &numeric!(20), "seed rate asset")?;
-        wait_for_asset_value(&mut clients, &seller_btc, &numeric!(10), "seed seller btc")?;
-        wait_for_asset_value(&mut clients, &buyer_eth, &numeric!(200), "seed buyer eth")?;
-
+        wait_for_asset_value(
+            &mut clients,
+            &rate,
+            &Quantity::from(20_u32),
+            "seed rate asset",
+        )?;
+        wait_for_asset_value(
+            &mut clients,
+            &seller_btc,
+            &Quantity::from(10_u32),
+            "seed seller btc",
+        )?;
+        wait_for_asset_value(
+            &mut clients,
+            &buyer_eth,
+            &Quantity::from(200_u32),
+            "seed buyer eth",
+        )?;
         let alice_id = ALICE_ID.clone();
         {
             let mut alice_can_transfer_asset =
@@ -735,13 +730,9 @@ fn find_rate_and_make_exchange_isi_should_succeed() -> Result<()> {
                         asset: asset_id.clone(),
                     };
                     let instruction = Grant::account_permission(permission, alice_id.clone());
-                    let transaction = TransactionBuilder::new(
-                        ChainId::from("00000000-0000-0000-0000-000000000000"),
-                        asset_id.account().clone(),
-                    )
-                    .with_instructions([instruction])
-                    .sign(owner_key_pair.private_key());
-
+                    let owner_client = network.peers()[0]
+                        .client_for(asset_id.account(), owner_key_pair.private_key().clone());
+                    let transaction = signed_transaction(&owner_client, [instruction.into()])?;
                     if submit_tx_or_skip(&mut clients, &transaction, "grant transfer permission")?
                         .is_none()
                     {
@@ -766,17 +757,15 @@ fn find_rate_and_make_exchange_isi_should_succeed() -> Result<()> {
             alice_can_transfer_asset(seller_btc.clone(), seller_keypair)?;
             alice_can_transfer_asset(buyer_eth.clone(), buyer_keypair)?;
         }
-
         let rate: u32 = asset_value(&mut clients, &rate)?
+            .into_numeric()
             .try_into()
-            .expect("numeric should be u32 originally");
+            .expect("quantity should be u32 originally");
         let transfer_instructions: [InstructionBox; 2] = [
-            Transfer::asset_numeric(seller_btc.clone(), 10_u32, buyer_id.clone()).into(),
-            Transfer::asset_numeric(buyer_eth.clone(), 10_u32 * rate, seller_id.clone()).into(),
+            Transfer::asset_quantity(seller_btc.clone(), 10_u32, buyer_id.clone()).into(),
+            Transfer::asset_quantity(buyer_eth.clone(), 10_u32 * rate, seller_id.clone()).into(),
         ];
-        let transfer_tx = clients
-            .current()
-            .build_transaction(transfer_instructions, Metadata::default());
+        let transfer_tx = signed_transaction(clients.current(), transfer_instructions)?;
         if submit_tx_or_skip(&mut clients, &transfer_tx, "exchange transfers")?.is_none() {
             return Ok(());
         }
@@ -793,7 +782,6 @@ fn find_rate_and_make_exchange_isi_should_succeed() -> Result<()> {
         } else {
             return Ok(());
         }
-
         let seller_eth = AssetId::new(eth_def, seller_id.clone());
         let buyer_btc = AssetId::new(btc_def, buyer_id.clone());
         // after: seller has $ETH200 and buyer has $BTC10
@@ -802,37 +790,36 @@ fn find_rate_and_make_exchange_isi_should_succeed() -> Result<()> {
         wait_for_asset_value(
             &mut clients,
             &seller_eth,
-            &numeric!(200),
+            &Quantity::from(200_u32),
             "seller ETH balance",
         )?;
-        wait_for_asset_value(&mut clients, &buyer_btc, &numeric!(10), "buyer BTC balance")?;
-
+        wait_for_asset_value(
+            &mut clients,
+            &buyer_btc,
+            &Quantity::from(10_u32),
+            "buyer BTC balance",
+        )?;
         Ok(())
     })();
-
     let _ = sandbox::handle_result(
         result,
         stringify!(find_rate_and_make_exchange_isi_should_succeed),
     )?;
     Ok(())
 }
-
 #[test]
 #[allow(clippy::unnecessary_wraps)]
 fn transfer_asset_definition() -> Result<()> {
     let alice_id = ALICE_ID.clone();
     // Create a destination account we can register (in a domain Alice can manage)
     let (new_owner_id, _kp) = gen_account_in("domain");
-    let asset_definition_id: AssetDefinitionId =
+    let (asset_definition_id, asset_definition_name) =
         unique_asset_definition_id("wonderland.universal", "asset");
-
     let mut builder = quiet_network_builder();
     let domain_id: DomainId =
         DomainId::try_new("domain", "universal").expect("domain should be valid");
     builder = builder
-        .with_genesis_instruction(register::domain("domain.universal"))
         .with_genesis_instruction(register::account(new_owner_id.clone(), domain_id.clone()));
-
     let Some((network, _rt)) = start_test_network_with_builder(builder) else {
         return Ok(());
     };
@@ -845,22 +832,21 @@ fn transfer_asset_definition() -> Result<()> {
     {
         return Ok(());
     }
-
-    let register_instruction: InstructionBox = Register::asset_definition(
-        AssetDefinition::numeric(asset_definition_id.clone())
-            .with_name(asset_definition_id.name().to_string()),
-    )
-    .into();
-    if let Err(err) = clients
-        .next()
-        .submit_blocking::<InstructionBox>(register_instruction)
-    {
-        eprintln!(
-            "Skipping transfer asset-definition coverage: failed to register test asset definition: {err}"
-        );
-        return Ok(());
-    }
-
+    let register_instruction: InstructionBox =
+        Register::asset_definition(AssetDefinition::numeric(
+            asset_definition_id.clone(),
+            asset_definition_name,
+            iroha_data_model::asset::AssetBalancePolicy::Global,
+            Some(
+                DomainId::parse_fully_qualified("wonderland.universal")
+                    .expect("fixture owning domain"),
+            ),
+        ))
+        .into();
+    clients.next().submit::<InstructionBox>(
+        register_instruction,
+        iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
     wait_for_asset_definition_owner(
         &mut clients,
         &asset_definition_id,
@@ -869,7 +855,6 @@ fn transfer_asset_definition() -> Result<()> {
         "unexpected asset definition owner",
         "asset definition registration",
     )?;
-
     if submit_or_tolerate_timeout(
         &mut clients,
         Transfer::asset_definition(alice_id, asset_definition_id.clone(), new_owner_id.clone()),
@@ -879,7 +864,6 @@ fn transfer_asset_definition() -> Result<()> {
     {
         return Ok(());
     }
-
     wait_for_asset_definition_owner(
         &mut clients,
         &asset_definition_id,
@@ -890,7 +874,6 @@ fn transfer_asset_definition() -> Result<()> {
     )?;
     Ok(())
 }
-
 #[test]
 #[allow(clippy::unnecessary_wraps)]
 #[allow(clippy::too_many_lines)]
@@ -899,27 +882,27 @@ fn fail_if_dont_satisfy_spec() -> Result<()> {
         let alice_id = ALICE_ID.clone();
         // Prepare a transferable destination account under a manageable domain
         let (dest_id, _kp) = gen_account_in("domain");
-
-        let asset_definition_id: AssetDefinitionId =
+        let (asset_definition_id, asset_definition_name) =
             unique_asset_definition_id("wonderland.universal", "asset");
         let asset_id: AssetId = AssetId::new(asset_definition_id.clone(), alice_id.clone());
         // Create asset definition which accepts only integers
-        let asset_definition =
-            named_asset_definition(asset_definition_id.clone(), NumericSpec::integer());
-
+        let asset_definition = named_asset_definition(
+            asset_definition_id.clone(),
+            asset_definition_name,
+            NumericSpec::integer(),
+            DomainId::parse_fully_qualified("wonderland.universal").expect("fixture owning domain"),
+        );
         let mut builder = quiet_network_builder();
         let domain_id: DomainId =
             DomainId::try_new("domain", "universal").expect("domain should be valid");
-        builder = builder
-            .with_genesis_instruction(register::domain("domain.universal"))
-            .with_genesis_instruction(register::account(dest_id.clone(), domain_id.clone()));
-
+        builder =
+            builder.with_genesis_instruction(register::account(dest_id.clone(), domain_id.clone()));
         let Some((network, _rt)) = start_test_network_with_builder(builder) else {
             return Ok(());
         };
         let env_dir = network.env_dir().to_path_buf();
         let mut clients = ClientPool::new(&network);
-        let torii = clients.current().torii_url.clone();
+        let torii = clients.current().client().endpoint().clone();
         if status_or_skip(
             get_status_with_retry_or_storage(&network, clients.next(), "initial status"),
             "initial status",
@@ -934,23 +917,16 @@ fn fail_if_dont_satisfy_spec() -> Result<()> {
         {
             return Ok(());
         }
-
         let register_instruction: InstructionBox =
             Register::asset_definition(asset_definition.clone()).into();
-        if let Err(err) = clients
-            .next()
-            .submit_blocking::<InstructionBox>(register_instruction)
-        {
-            eprintln!(
-                "Skipping integer-only asset spec coverage: failed to register test asset definition: {err}"
-            );
-            return Ok(());
-        }
-
+        clients.next().submit::<InstructionBox>(
+            register_instruction,
+            iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )?;
         // Seed the registered asset definition under Alice's authority.
         if submit_or_skip(
             &mut clients,
-            Mint::asset_numeric(numeric!(1), asset_id.clone()),
+            Mint::asset_quantity(1_u32, asset_id.clone()),
             "seed mint integer asset",
         )
         .map_err(|err| {
@@ -963,23 +939,26 @@ fn fail_if_dont_satisfy_spec() -> Result<()> {
         {
             return Ok(());
         }
-        let isi = |value: Numeric| {
+        let isi = |quantity: Quantity| {
             [
-                Mint::asset_numeric(value.clone(), asset_id.clone()).into(),
-                Burn::asset_numeric(value.clone(), asset_id.clone()).into(),
-                Transfer::asset_numeric(asset_id.clone(), value, dest_id.clone()).into(),
+                Mint::asset_quantity(quantity.clone(), asset_id.clone()).into(),
+                Burn::asset_quantity(quantity.clone(), asset_id.clone()).into(),
+                Transfer::asset_quantity(asset_id.clone(), quantity, dest_id.clone()).into(),
             ]
         };
-
         // Fail if submitting fractional value
-        let fractional_value = numeric!(0.01);
-
+        let fractional_value = "0.01"
+            .parse::<Quantity>()
+            .expect("fractional test quantity must be valid");
         // No fractional operations should change the state
         let before = asset_value(&mut clients, &asset_id)?;
         let dest_asset_id = AssetId::new(asset_definition_id.clone(), dest_id.clone());
         for op in isi(fractional_value) {
             let client = clients.next();
-            match client.submit_blocking::<InstructionBox>(op) {
+            match client.submit::<InstructionBox>(
+                op,
+                iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            ) {
                 Ok(_) => panic!("Should be rejected due to non integer value"),
                 Err(err) => {
                     if let Some(reason) = sandbox::sandbox_reason(&eyre!(err.to_string())) {
@@ -998,60 +977,44 @@ fn fail_if_dont_satisfy_spec() -> Result<()> {
                 "fractional transfer must not create destination asset"
             );
         }
-
         // Everything works fine when submitting proper integer value
-        let integer_value = numeric!(1);
+        let integer_quantity = Quantity::one();
         let expected_after_mint = before
-            .clone()
-            .checked_add(integer_value.clone())
-            .ok_or_else(|| eyre!("integer mint overflow"))?;
+            .checked_add(&integer_quantity)
+            .map_err(|_| eyre!("integer mint overflow"))?;
         let expected_after_transfer = before
-            .clone()
-            .checked_sub(integer_value.clone())
-            .ok_or_else(|| eyre!("integer transfer underflow"))?;
-
+            .checked_sub(&integer_quantity)
+            .map_err(|_| eyre!("integer transfer underflow"))?;
         let mint_instruction: InstructionBox =
-            Mint::asset_numeric(integer_value.clone(), asset_id.clone()).into();
-        if let Err(err) = clients
-            .next()
-            .submit_blocking::<InstructionBox>(mint_instruction)
-        {
-            eprintln!("Skipping integer-only asset spec coverage: integer mint failed: {err}");
-            return Ok(());
-        }
+            Mint::asset_quantity(integer_quantity.clone(), asset_id.clone()).into();
+        clients.next().submit::<InstructionBox>(
+            mint_instruction,
+            iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )?;
         wait_for_asset_value(
             &mut clients,
             &asset_id,
             &expected_after_mint,
             "integer mint",
         )?;
-
         let burn_instruction: InstructionBox =
-            Burn::asset_numeric(integer_value.clone(), asset_id.clone()).into();
-        if let Err(err) = clients
-            .next()
-            .submit_blocking::<InstructionBox>(burn_instruction)
-        {
-            eprintln!("Skipping integer-only asset spec coverage: integer burn failed: {err}");
-            return Ok(());
-        }
+            Burn::asset_quantity(integer_quantity.clone(), asset_id.clone()).into();
+        clients.next().submit::<InstructionBox>(
+            burn_instruction,
+            iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )?;
         wait_for_asset_value(&mut clients, &asset_id, &before, "integer burn")?;
-
         let transfer_instruction: InstructionBox =
-            Transfer::asset_numeric(asset_id.clone(), integer_value, dest_id.clone()).into();
-        if let Err(err) = clients
-            .next()
-            .submit_blocking::<InstructionBox>(transfer_instruction)
-        {
-            eprintln!("Skipping integer-only asset spec coverage: integer transfer failed: {err}");
-            return Ok(());
-        }
-
+            Transfer::asset_quantity(asset_id.clone(), integer_quantity, dest_id.clone()).into();
+        clients.next().submit::<InstructionBox>(
+            transfer_instruction,
+            iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )?;
         // After integer ops: asset moved to destination, zero at source (purged)
         wait_for_asset_value(
             &mut clients,
             &dest_asset_id,
-            &numeric!(1),
+            &Quantity::one(),
             "integer transfer destination",
         )
         .wrap_err(format!(
@@ -1076,58 +1039,42 @@ fn fail_if_dont_satisfy_spec() -> Result<()> {
                 env_dir.display()
             ))?;
         }
-
         Ok(())
     })();
-
     if let Err(err) = result {
-        let message = err.to_string();
-        if message.contains("timed out waiting for")
-            || message.contains("asset definition not found")
-        {
-            eprintln!("Skipping fail_if_dont_satisfy_spec due stalled asset state: {err}");
-            return Ok(());
-        }
         let _ = sandbox::handle_result::<()>(Err(err), stringify!(fail_if_dont_satisfy_spec))?;
     }
     Ok(())
 }
-
 fn status_or_skip(res: Result<Status>, context: &str) -> Result<Option<Status>> {
     sandbox::handle_result(res, context)
 }
-
 mod register {
     use super::*;
-
     pub fn domain(id_literal: &str) -> Register<Domain> {
         Register::domain(Domain::new(
             DomainId::parse_fully_qualified(id_literal)
                 .expect("domain literal should be fully qualified"),
         ))
     }
-
     pub fn account(id: AccountId, _domain: DomainId) -> Register<Account> {
-        Register::account(Account::new(id.clone()))
+        Register::account(Account::new(id))
     }
 }
-
 #[cfg(test)]
 mod helper_tests {
     use super::*;
-
+    use iroha_data_model::parameter::SumeragiParameters;
     #[test]
     fn tx_confirmation_timeout_includes_fallback_status() {
         let err = eyre!("transaction confirmation timed out; fallback status check failed");
         assert!(is_tx_confirmation_timeout(&err));
     }
-
     #[test]
     fn tx_confirmation_timeout_includes_queue_stall() {
         let err = eyre!("transaction queued for too long");
         assert!(is_tx_confirmation_timeout(&err));
     }
-
     #[test]
     fn duplicate_tx_error_detects_queue_conflicts() {
         let committed = eyre!(
@@ -1143,7 +1090,6 @@ mod helper_tests {
         );
         assert!(!is_duplicate_tx_error(&other));
     }
-
     #[test]
     fn transient_client_error_detects_request_failures() {
         let err = eyre!("Failed to send http POST request to http://127.0.0.1:1/query");
@@ -1151,22 +1097,42 @@ mod helper_tests {
         let non_transient = eyre!("Transaction rejected");
         assert!(!is_transient_client_error(&non_transient));
     }
-
     #[test]
     fn quiet_network_builder_uses_fast_pipeline_time() {
         let builder = quiet_network_builder_base();
-        assert_eq!(builder.configured_pipeline_time(), Some(FAST_PIPELINE_TIME));
+        assert_eq!(builder.configured_block_cadence(), Some(FAST_PIPELINE_TIME));
+        let parameters = SumeragiParameters {
+            block_cadence_ms: u64::try_from(FAST_PIPELINE_TIME.as_millis())
+                .expect("fixture cadence fits the signed millisecond field")
+                .try_into()
+                .expect("fixture cadence is nonzero"),
+            ..SumeragiParameters::default()
+        };
+        iroha_data_model::sumeragi_finality::ChainParamsRecord::from_parameters(&parameters)
+            .validate()
+            .expect("fixture cadence satisfies the signed consensus transport bounds");
     }
-
     #[test]
-    fn named_asset_definition_uses_id_name() {
-        let numeric_id = unique_asset_definition_id("wonderland.universal", "named");
-        let numeric = named_numeric_asset_definition(numeric_id.clone()).build(&ALICE_ID);
-        assert_eq!(numeric.name(), &numeric_id.name().to_string());
-
-        let fractional_id = unique_asset_definition_id("wonderland.universal", "fractional");
-        let fractional = named_asset_definition(fractional_id.clone(), NumericSpec::fractional(3))
-            .build(&ALICE_ID);
-        assert_eq!(fractional.name(), &fractional_id.name().to_string());
+    fn asset_definition_uses_explicit_name() {
+        let owning_domain =
+            DomainId::parse_fully_qualified("wonderland.universal").expect("fixture owning domain");
+        let (numeric_id, numeric_name) =
+            unique_asset_definition_id("wonderland.universal", "named");
+        let numeric =
+            named_numeric_asset_definition(numeric_id, numeric_name.clone(), owning_domain.clone())
+                .build(&ALICE_ID);
+        assert_eq!(numeric.name(), &numeric_name);
+        assert_eq!(numeric.owning_domain(), &Some(owning_domain.clone()));
+        let (fractional_id, fractional_name) =
+            unique_asset_definition_id("wonderland.universal", "fractional");
+        let fractional = named_asset_definition(
+            fractional_id,
+            fractional_name.clone(),
+            NumericSpec::fractional(3),
+            owning_domain.clone(),
+        )
+        .build(&ALICE_ID);
+        assert_eq!(fractional.name(), &fractional_name);
+        assert_eq!(fractional.owning_domain(), &Some(owning_domain));
     }
 }

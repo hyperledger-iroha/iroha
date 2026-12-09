@@ -3,21 +3,14 @@ package org.hyperledger.iroha.android.connect;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Objects;
 import org.bouncycastle.crypto.InvalidCipherTextException;
-import org.bouncycastle.crypto.agreement.X25519Agreement;
-import org.bouncycastle.crypto.digests.Blake2bDigest;
 import org.bouncycastle.crypto.digests.SHA256Digest;
-import org.bouncycastle.crypto.generators.HKDFBytesGenerator;
 import org.bouncycastle.crypto.modes.ChaCha20Poly1305;
 import org.bouncycastle.crypto.params.AEADParameters;
-import org.bouncycastle.crypto.params.HKDFParameters;
 import org.bouncycastle.crypto.params.KeyParameter;
-import org.bouncycastle.crypto.params.X25519PrivateKeyParameters;
-import org.bouncycastle.crypto.params.X25519PublicKeyParameters;
-import org.hyperledger.iroha.android.address.AccountIdLiteral;
+import org.hyperledger.iroha.android.model.NetworkId;
 
 /** Cryptographic helpers for the wallet-role Connect session. */
 public final class ConnectCrypto {
@@ -25,10 +18,6 @@ public final class ConnectCrypto {
   private static final int KEY_LENGTH = 32;
   private static final int NONCE_LENGTH = 12;
   private static final int AEAD_TAG_BITS = 128;
-  private static final byte[] X25519_HKDF_SALT =
-      "iroha:x25519:hkdf:v1".getBytes(StandardCharsets.UTF_8);
-  private static final byte[] X25519_HKDF_INFO =
-      "iroha:x25519:session-key".getBytes(StandardCharsets.UTF_8);
   private static final byte[] RELAY_AUTH_DOMAIN =
       "iroha-connect|relay-auth|v1".getBytes(StandardCharsets.UTF_8);
 
@@ -77,46 +66,40 @@ public final class ConnectCrypto {
     }
   }
 
+  /** Generate the app's ephemeral ML-KEM-768 key pair with the Kotlin SDK. */
   public static KeyPair generateKeyPair() {
-    final X25519PrivateKeyParameters privateKey = new X25519PrivateKeyParameters(new SecureRandom());
-    final X25519PublicKeyParameters publicKey = privateKey.generatePublicKey();
-    final byte[] privateBytes = new byte[KEY_LENGTH];
-    final byte[] publicBytes = new byte[KEY_LENGTH];
-    privateKey.encode(privateBytes, 0);
-    publicKey.encode(publicBytes, 0);
-    return new KeyPair(publicBytes, privateBytes);
+    final org.hyperledger.iroha.sdk.connect.ConnectCrypto.KeyPair pair = org.hyperledger.iroha.sdk.connect.ConnectCrypto.generateKeyPair();
+    return new KeyPair(pair.publicKey(), pair.privateKey());
   }
 
-  public static DirectionKeys deriveDirectionKeys(
-      final byte[] localPrivateKey,
-      final byte[] peerPublicKey,
-      final byte[] sessionId)
-      throws ConnectProtocolException {
-    requireLength(localPrivateKey, KEY_LENGTH, "localPrivateKey");
-    requireLength(peerPublicKey, KEY_LENGTH, "peerPublicKey");
-    requireLength(sessionId, KEY_LENGTH, "sessionId");
-
-    final X25519PrivateKeyParameters local = new X25519PrivateKeyParameters(localPrivateKey, 0);
-    final X25519PublicKeyParameters peer = new X25519PublicKeyParameters(peerPublicKey, 0);
-    final X25519Agreement agreement = new X25519Agreement();
-    agreement.init(local);
-    final byte[] shared = new byte[KEY_LENGTH];
-    agreement.calculateAgreement(peer, shared, 0);
-    if (isAllZero(shared)) {
-      Arrays.fill(shared, (byte) 0);
-      throw new ConnectProtocolException(
-          "x25519 shared secret is all-zero (invalid public key)");
+  static <T> T checked(final CheckedCall<T> call) throws ConnectProtocolException {
+    try {
+      return call.run();
+    } catch (org.hyperledger.iroha.sdk.connect.ConnectProtocolException ex) {
+      throw new ConnectProtocolException(ex.getMessage(), ex);
     }
+  }
 
-    final byte[] sessionKey = hkdfExpand(shared, X25519_HKDF_SALT, X25519_HKDF_INFO);
-    final byte[] salt = blake2b32("iroha-connect|salt|".getBytes(StandardCharsets.UTF_8), sessionId);
-    final byte[] appKey =
-        hkdfExpand(sessionKey, salt, "iroha-connect|k_app".getBytes(StandardCharsets.UTF_8));
-    final byte[] walletKey =
-        hkdfExpand(sessionKey, salt, "iroha-connect|k_wallet".getBytes(StandardCharsets.UTF_8));
-    Arrays.fill(sessionKey, (byte) 0);
-    Arrays.fill(shared, (byte) 0);
-    return new DirectionKeys(appKey, walletKey);
+  interface CheckedCall<T> {
+    T run() throws org.hyperledger.iroha.sdk.connect.ConnectProtocolException;
+  }
+
+  public static byte[] deriveSessionId(final NetworkId networkId, final byte[] appPublicKey, final byte[] nonce)
+      throws ConnectProtocolException {
+    return checked(() -> org.hyperledger.iroha.sdk.connect.ConnectCrypto.deriveSessionId(org.hyperledger.iroha.sdk.core.model.NetworkId.fromBytes(networkId.bytes()), appPublicKey, nonce));
+  }
+
+  /** Encapsulate on the wallet and retain the ciphertext beside its traffic keys. */
+  public static kotlin.Pair<byte[], org.hyperledger.iroha.sdk.connect.ConnectCrypto.DirectionKeys> encapsulate(
+      final byte[] appPublicKey, final byte[] sessionId) throws ConnectProtocolException {
+    return checked(() -> org.hyperledger.iroha.sdk.connect.ConnectCrypto.encapsulate(appPublicKey, sessionId));
+  }
+
+  public static DirectionKeys decapsulate(final byte[] privateKey, final byte[] walletCiphertext, final byte[] sessionId)
+      throws ConnectProtocolException {
+    final org.hyperledger.iroha.sdk.connect.ConnectCrypto.DirectionKeys keys =
+        checked(() -> org.hyperledger.iroha.sdk.connect.ConnectCrypto.decapsulate(privateKey, walletCiphertext, sessionId));
+    return new DirectionKeys(keys.appToWallet(), keys.walletToApp());
   }
 
   public static byte[] encryptEnvelope(
@@ -131,8 +114,8 @@ public final class ConnectCrypto {
     Objects.requireNonNull(direction, "direction");
     Objects.requireNonNull(envelope, "envelope");
 
-    final byte[] aad = buildAad(sessionId, direction, sequence);
     final byte[] nonce = nonceFromSequence(sequence);
+    final byte[] aad = buildAad(sessionId, direction, sequence);
     return runAead(true, key, nonce, aad, envelope);
   }
 
@@ -148,77 +131,40 @@ public final class ConnectCrypto {
     Objects.requireNonNull(direction, "direction");
     Objects.requireNonNull(ciphertext, "ciphertext");
 
-    final byte[] aad = buildAad(sessionId, direction, sequence);
     final byte[] nonce = nonceFromSequence(sequence);
+    final byte[] aad = buildAad(sessionId, direction, sequence);
     return runAead(false, key, nonce, aad, ciphertext);
   }
 
   public static byte[] buildApprovePreimage(
+      final NetworkId networkId,
       final byte[] sessionId,
       final byte[] appPublicKey,
-      final byte[] walletPublicKey,
-      final String accountId,
-      final byte[] permissionsHash,
-      final byte[] proofHash)
-      throws ConnectProtocolException {
-    return buildApprovePreimage(
-        sessionId, appPublicKey, walletPublicKey, accountId, permissionsHash, proofHash, null);
-  }
-
-  public static byte[] buildApprovePreimage(
-      final byte[] sessionId,
-      final byte[] appPublicKey,
-      final byte[] walletPublicKey,
+      final byte[] walletCiphertext,
       final String accountId,
       final byte[] permissionsHash,
       final byte[] proofHash,
       final byte[] relayAuthHash)
       throws ConnectProtocolException {
-    requireLength(sessionId, KEY_LENGTH, "sessionId");
-    requireLength(appPublicKey, KEY_LENGTH, "appPublicKey");
-    requireLength(walletPublicKey, KEY_LENGTH, "walletPublicKey");
-    final String normalizedAccountId;
-    try {
-      normalizedAccountId =
-          AccountIdLiteral.requireCanonicalI105Address(accountId, "accountId");
-    } catch (final IllegalArgumentException ex) {
-      throw new ConnectProtocolException(ex.getMessage(), ex);
-    }
-
-    final byte[] domain = "iroha-connect|approve|v1".getBytes(StandardCharsets.UTF_8);
-    final byte[] accountBytes = normalizedAccountId.getBytes(StandardCharsets.UTF_8);
-    int size = taggedSize("domain", domain)
-        + taggedSize("sid", sessionId)
-        + taggedSize("app_pk", appPublicKey)
-        + taggedSize("wallet_pk", walletPublicKey)
-        + taggedSize("account_id", accountBytes);
-    if (permissionsHash != null) size += taggedSize("permissions", permissionsHash);
-    if (proofHash != null) size += taggedSize("proof", proofHash);
-    if (relayAuthHash != null) size += taggedSize("relay_auth", relayAuthHash);
-    final ByteBuffer buffer = ByteBuffer.allocate(size);
-    buffer.order(java.nio.ByteOrder.LITTLE_ENDIAN);
-    putTagged(buffer, "domain", domain);
-    putTagged(buffer, "sid", sessionId);
-    putTagged(buffer, "app_pk", appPublicKey);
-    putTagged(buffer, "wallet_pk", walletPublicKey);
-    putTagged(buffer, "account_id", accountBytes);
-    if (permissionsHash != null) putTagged(buffer, "permissions", permissionsHash);
-    if (proofHash != null) putTagged(buffer, "proof", proofHash);
-    if (relayAuthHash != null) putTagged(buffer, "relay_auth", relayAuthHash);
-    return buffer.array();
+    return checked(() -> org.hyperledger.iroha.sdk.connect.ConnectCrypto.buildApprovePreimage(org.hyperledger.iroha.sdk.core.model.NetworkId.fromBytes(networkId.bytes()), sessionId, appPublicKey, walletCiphertext, accountId, permissionsHash, proofHash, relayAuthHash));
   }
 
-  private static int taggedSize(final String tag, final byte[] value) {
-    return 2 + tag.getBytes(StandardCharsets.UTF_8).length + 8 + value.length;
+  /** Verifies an account-signed approval against the exact single-key account and session bindings. */
+  public static boolean verifyApprovalSignature(
+      final NetworkId networkId,
+      final byte[] sessionId,
+      final byte[] appPublicKey,
+      final byte[] walletCiphertext,
+      final String accountId,
+      final byte[] permissionsHash,
+      final byte[] proofHash,
+      final byte[] relayAuthHash,
+      final String algorithm,
+      final byte[] signature) {
+    return org.hyperledger.iroha.sdk.connect.ConnectCrypto.verifyApprovalSignature(org.hyperledger.iroha.sdk.core.model.NetworkId.fromBytes(networkId.bytes()), sessionId, appPublicKey, walletCiphertext, accountId, permissionsHash, proofHash, relayAuthHash, algorithm, signature);
   }
 
-  private static void putTagged(final ByteBuffer buffer, final String tag, final byte[] value) {
-    final byte[] tagBytes = tag.getBytes(StandardCharsets.UTF_8);
-    buffer.putShort((short) tagBytes.length);
-    buffer.put(tagBytes);
-    buffer.putLong(value.length);
-    buffer.put(value);
-  }
+
 
   public static byte[] relayAuthHash(final byte[] sessionId, final String relayToken)
       throws ConnectProtocolException {
@@ -236,7 +182,8 @@ public final class ConnectCrypto {
     return out;
   }
 
-  public static byte[] nonceFromSequence(final long sequence) {
+  public static byte[] nonceFromSequence(final long sequence) throws ConnectProtocolException {
+    requireNonNegativeSequence(sequence);
     final byte[] nonce = new byte[NONCE_LENGTH];
     final ByteBuffer buffer = ByteBuffer.wrap(nonce).order(ByteOrder.LITTLE_ENDIAN);
     buffer.putInt(0);
@@ -279,36 +226,12 @@ public final class ConnectCrypto {
     }
   }
 
-  private static byte[] hkdfExpand(final byte[] ikm, final byte[] salt, final byte[] info)
+
+  private static void requireNonNegativeSequence(final long sequence)
       throws ConnectProtocolException {
-    try {
-      final HKDFBytesGenerator hkdf = new HKDFBytesGenerator(new SHA256Digest());
-      hkdf.init(new HKDFParameters(ikm, salt, info));
-      final byte[] out = new byte[KEY_LENGTH];
-      hkdf.generateBytes(out, 0, out.length);
-      return out;
-    } catch (final RuntimeException ex) {
-      throw new ConnectProtocolException("Connect HKDF expansion failed", ex);
+    if (sequence < 0L) {
+      throw new ConnectProtocolException("sequence must be non-negative");
     }
-  }
-
-  private static byte[] blake2b32(final byte[]... segments) {
-    final Blake2bDigest digest = new Blake2bDigest(256);
-    for (final byte[] segment : segments) {
-      digest.update(segment, 0, segment.length);
-    }
-    final byte[] out = new byte[KEY_LENGTH];
-    digest.doFinal(out, 0);
-    return out;
-  }
-
-  private static boolean isAllZero(final byte[] value) {
-    for (final byte b : value) {
-      if (b != 0) {
-        return false;
-      }
-    }
-    return true;
   }
 
   private static void requireLength(final byte[] value, final int expected, final String name)

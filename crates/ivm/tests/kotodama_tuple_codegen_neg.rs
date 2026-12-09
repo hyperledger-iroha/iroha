@@ -1,51 +1,49 @@
-//! Codegen negative test: returning 14 values should fail with a clear message.
-
+//! Call-table return bounds, including products beyond the retired register allocation limit.
 #[test]
-fn compile_function_returning_fourteen_values_fails() {
-    use ivm::kotodama::compiler::Compiler;
-    // A function returning a 14-tuple. Codegen should reject with an error.
+fn compile_function_returning_fourteen_values_succeeds() {
+    use kotodama_lang::compiler::Compiler;
+    // Every product word is returned through the same table convention.
     let src = r#"
-        fn h(a:int,b:int,c:int,d:int,e:int,f:int,g:int,h:int,i:int,j:int,k:int,l:int,m:int,n:int)
-            -> (int,int,int,int,int,int,int,int,int,int,int,int,int,int) {
-            return (a,b,c,d,e,f,g,h,i,j,k,l,m,n);
+        seiyaku TooManyReturns {
+            view fn h() authorize(anyone) -> (int,int,int,int,int,int,int,int,int,int,int,int,int,int) {
+                return (1,2,3,4,5,6,7,8,9,10,11,12,13,14);
+            }
         }
     "#;
-    let err = Compiler::new()
+    Compiler::new_c10()
         .compile_source(src)
-        .expect_err("expected compile error for 14-value return");
-    assert!(
-        err.contains("too many return values"),
-        "unexpected error message: {err}"
-    );
+        .expect("14-word result fits the V1 table");
 }
-
 #[test]
-fn callmulti_with_fourteen_returns_fails() {
+fn callmulti_rejects_one_word_beyond_the_table_bound() {
     // Hit the CallMulti codegen guard via test helper without compiling a callee.
-    let err = ivm::kotodama::compiler::test_helpers::try_emit_callmulti_guard_only(14)
-        .expect_err("expected CallMulti guard error");
+    let err = kotodama_lang::compiler::test_helpers::try_emit_callmulti_guard_only(
+        ivm_abi::call::MAX_CALL_WORDS_V1 + 1,
+    )
+    .expect_err("expected CallMulti guard error");
     assert!(
         err.contains("too many return values in call"),
         "unexpected error message: {err}"
     );
 }
-
 #[test]
 fn compile_function_returning_thirteen_values_succeeds() {
-    use ivm::kotodama::compiler::Compiler;
+    use kotodama_lang::compiler::Compiler;
     let src = r#"
-        fn h(a:int,b:int,c:int,d:int,e:int,f:int,g:int,h:int,i:int,j:int,k:int,l:int,m:int)
-            -> (int,int,int,int,int,int,int,int,int,int,int,int,int) {
-            return (a,b,c,d,e,f,g,h,i,j,k,l,m);
+        seiyaku MaximumReturns {
+            view fn h(int a,int b,int c,int d,int e,int f,int g,int eighth,int i,int j,int k,int l,int m) authorize(anyone) -> (int,int,int,int,int,int,int,int,int,int,int,int,int) {
+                return (a,b,c,d,e,f,g,eighth,i,j,k,l,m);
+            }
         }
     "#;
-    Compiler::new()
+    Compiler::new_c10()
         .compile_source(src)
         .expect("expected 13-value return to compile");
 }
-
 #[test]
-fn callmulti_with_thirteen_returns_succeeds() {
-    ivm::kotodama::compiler::test_helpers::try_emit_callmulti_guard_only(13)
-        .expect("expected 13-value CallMulti to pass guard");
+fn callmulti_accepts_the_inclusive_table_word_bound() {
+    kotodama_lang::compiler::test_helpers::try_emit_callmulti_guard_only(
+        ivm_abi::call::MAX_CALL_WORDS_V1,
+    )
+    .expect("exact table word bound must pass guard");
 }

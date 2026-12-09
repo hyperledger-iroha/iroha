@@ -6,18 +6,18 @@ This guide explains how to create and operate a multi-signature account shared b
 
 __Prerequisites:__
 
-- Any account may submit the multisig registration transaction; the runtime materializes the
-  controller and related roles under the multisig home domain automatically.
+- Any account may submit the multisig registration transaction. The CLI creates a universal,
+  domainless controller and does not invent a home domain. A typed instruction may supply an
+  explicit `DomainId` when domain-owned routing and role ownership are intentionally required.
 - Signatory accounts do not need to exist in advance. Missing signatories are materialized during
   registration and tagged with metadata `iroha:created_via = "multisig"`.
-- The CLI expects canonical I105 account literals for `--account` and `--signatories`. The
-  multisig home domain is taken from the configured default domain.
+- The CLI expects canonical I105 account literals for `--signatories`. These literals identify
+  universal accounts and are never resolved through a node-local default.
 
 __Example usage:__
 
 ```bash
-iroha ledger multisig register \
---account <canonical-i105-controller> \
+iroha --fee-payer authority ledger multisig register \
 --signatories \
 <canonical-i105-signatory-1> \
 <canonical-i105-signatory-2> \
@@ -32,10 +32,9 @@ __Explanation:__
 To simplify explanations, the multisig controller is labeled `MSA` and the signatories are labeled
 `S1`, `S2`, and `S3`.
 
-- `MSA` represents the multi-signature __account__ you provide with `--account` (or let the CLI
-  generate in the signatory domain). The generated controller key is random and its private half is
-  discarded because direct multisig signing is forbidden (`torii_multisig_direct_sign_reject_total`).
-  Omit `--account` to generate a fresh controller or supply your own random id.
+- `MSA` represents the multi-signature __account__. Its ID is derived from the signatories, their
+  weights and the quorum, and the command prints it. It has no key of its own; direct multisig
+  signing is forbidden (`torii_multisig_direct_sign_reject_total`).
 
 - The multi-signature account consists of three __signatories__: `S1`, `S2`, and `S3`.
 - Each signatory has an assigned __weight__:
@@ -45,15 +44,13 @@ To simplify explanations, the multisig controller is labeled `MSA` and the signa
 - A transaction is executed once the total weight of approving signatories meets the __quorum__:
   - For example, `S1` (weight __1__) and `S2` (weight __2__) together meet the quorum (__3__).
   - Alternatively, `S3` (weight __3__) alone meets the quorum.
-- If the __transaction TTL__ expires before reaching the quorum, the proposal is discarded.
-  This TTL also acts as the policy cap for future proposals and nested relayers; overrides cannot exceed the registered value.
+- If the __transaction TTL__ expires before reaching the quorum, the occurrence is retained as expired and cannot execute.
+  The policy caps the original proposal TTL; retries never renew it. Nested multisig signatories are rejected.
 
-After submitting the registration, query for accounts whose metadata contains the key
-`multisig/spec` to discover the multisig account ID:
+Accounts whose metadata contains the key `multisig/spec` are multisig accounts:
 
 ```bash
-iroha ledger query account list \
-  filter '{"Atom":{"Metadata":{"Atom":{"Contains":{"key":"multisig/spec"}}}}}'
+iroha account list --all --filter 'exists(metadata.`multisig/spec`)'
 ```
 
 The resulting account ID, along with the stored specification, uniquely identifies the multisig
@@ -70,17 +67,21 @@ __Prerequisites:__
 __Example usage:__
 
 ```bash
-echo '"congratulations"' | iroha -o ledger account meta set \
+echo '"congratulations"' | iroha --emit-instructions account meta set \
 --id <canonical-i105-multisig> \
 --key success_marker \
-| iroha ledger multisig propose \
---account <canonical-i105-multisig>
+| iroha --fee-payer authority ledger multisig propose \
+--account <canonical-i105-multisig> \
+--proposal-nonce <64-lowercase-hex-nonzero-nonce>
 ```
 
 __Explanation:__
 
 - Proposes setting the string value "congratulations" for the key "success_marker" in the metadata of the multi-signature __account__.
 - The proposer automatically becomes the first __approver__.
+- Generate and persist a nonzero 32-byte nonce before the first attempt. Pass it with `--proposal-nonce` and retain it for retries. Use a fresh nonce only for a new intentional operation.
+- The native owner derives `proposal_id` from the network, original multisig account and nonce. The independent `instructions_hash` commits to the reviewed contents. Identical contents with distinct nonces are separate proposals.
+- Torii's `/v1/multisig/propose` endpoint accepts typed JSON instruction objects or base64 native Norito `InstructionBox` frames inside the JSON `instructions` array. Fully native clients may also send the whole `MultisigProposeDto` request body as `application/x-norito`.
 
 ## Listing Multi-Signature Transactions
 
@@ -92,14 +93,15 @@ __Assumptions:__
 __Usage:__
 
 ```bash
-iroha ledger multisig list all
+iroha ledger multisig list all --multisig-selector <canonical-i105-multisig>
 ```
 
 __Example text output (`--output-format text`):__
 
 ```text
 multisig_account_id: <canonical-i105-multisig>
-proposal_id: FB8AEBB405236A9B4CCD26BBA4988D0B8E03957FDC52DD2A1F9F0A6953079989
+proposal_id: <64-lowercase-hex-occurrence-id>
+instructions_hash: <reviewed-instruction-commitment>
 status: COLLECTING_SIGNATURES
 operation_type: SET_KEY_VALUE
 intent: null
@@ -109,7 +111,7 @@ proposed_at_ms: 1738871998000
 __Explanation:__
 
 - Each block represents one proposal visible to the authenticated signatory authority.
-- `proposal_id` is the stable proposal hash. `status`, `operation_type`, and `intent` come directly from the approvals API ordering and classification.
+- `proposal_id` identifies one intentional occurrence. `instructions_hash` is its content commitment. `status`, `operation_type`, and `intent` come directly from the approvals API ordering and classification.
 - `proposed_at_ms` is the proposal creation timestamp in milliseconds since the Unix epoch.
 - JSON mode remains machine-readable and emits one approval entry per array item using the same server ordering.
 
@@ -123,13 +125,31 @@ __Prerequisites:__
 __Example usage:__
 
 ```bash
-iroha ledger multisig approve \
+iroha --fee-payer authority ledger multisig approve \
 --account <canonical-i105-multisig> \
---instructions-hash FB8AEBB405236A9B4CCD26BBA4988D0B8E03957FDC52DD2A1F9F0A6953079989
+--proposal-id <64-lowercase-hex-occurrence-id> \
+--instructions-hash <reviewed-instruction-commitment>
 ```
 
 __Explanation:__
 
-- Approves a proposal linked to the given __instructions hash__ for the multi-signature __account__.
+- Approves the exact __proposal ID__ and __instruction commitment__ for the multi-signature __account__. An equal instruction hash never selects another proposal.
 - Approval may lead to either execution or expiration of the proposal.
 - If the approval meets the quorum but the multi-signature account lacks the necessary permissions to execute it, the final approval is discarded. Signatories who have not yet approved it can retry after the multi-signature account has acquired the required permissions.
+
+## Canceling a proposal
+
+```bash
+iroha --fee-payer authority ledger multisig cancel \
+--account <canonical-i105-multisig> \
+--proposal-id <target-occurrence-id> \
+--instructions-hash <target-instruction-commitment> \
+--proposal-nonce <new-cancellation-nonce>
+```
+
+Cancellation is a separate proposal containing a native `MultisigCancel` instruction
+bound to the target occurrence and content. The CLI prints `cancel_proposal_id` and
+`cancel_instructions_hash`. Later signers use `ledger multisig approve` with those two
+values. Re-running cancellation retains the original nonce and exact payload; it never
+switches automatically to approval. The wrapper and canceled target have separate
+permanent histories. See the [native occurrence contract](../../../specs/multisig_proposal_occurrences.md).

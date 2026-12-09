@@ -5,12 +5,12 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 
-/** Successful response emitted by `POST /v1/ram-lfe/programs/{program_id}/execute`. */
+/** Ciphertext and execution receipt; authenticated plaintext opening is a separate operation. */
 public final class RamLfeExecuteResponse {
   private final String programId;
   private final String opaqueHash;
   private final String receiptHash;
-  private final String outputHex;
+  private final String outputCiphertext;
   private final String outputHash;
   private final String associatedDataHash;
   private final long executedAtMs;
@@ -23,7 +23,7 @@ public final class RamLfeExecuteResponse {
       final String programId,
       final String opaqueHash,
       final String receiptHash,
-      final String outputHex,
+      final String outputCiphertext,
       final String outputHash,
       final String associatedDataHash,
       final long executedAtMs,
@@ -34,7 +34,7 @@ public final class RamLfeExecuteResponse {
     this.programId = Objects.requireNonNull(programId, "programId");
     this.opaqueHash = Objects.requireNonNull(opaqueHash, "opaqueHash");
     this.receiptHash = Objects.requireNonNull(receiptHash, "receiptHash");
-    this.outputHex = Objects.requireNonNull(outputHex, "outputHex");
+    this.outputCiphertext = Objects.requireNonNull(outputCiphertext, "outputCiphertext");
     this.outputHash = Objects.requireNonNull(outputHash, "outputHash");
     this.associatedDataHash = Objects.requireNonNull(associatedDataHash, "associatedDataHash");
     this.executedAtMs = executedAtMs;
@@ -57,8 +57,8 @@ public final class RamLfeExecuteResponse {
     return receiptHash;
   }
 
-  public String outputHex() {
-    return outputHex;
+  public String outputCiphertext() {
+    return outputCiphertext;
   }
 
   public String outputHash() {
@@ -88,4 +88,5 @@ public final class RamLfeExecuteResponse {
   public Map<String, Object> receipt() {
     return receipt;
   }
+
 }

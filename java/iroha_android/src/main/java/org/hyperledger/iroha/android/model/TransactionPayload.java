@@ -1,43 +1,54 @@
 package org.hyperledger.iroha.android.model;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import org.hyperledger.iroha.android.address.AccountAddress;
 import org.hyperledger.iroha.android.address.AccountIdLiteral;
+import org.hyperledger.iroha.android.model.instructions.ProofAttachment;
 
 /**
  * Representation of a transaction payload prior to Norito encoding.
  *
- * <p>The structure mirrors the Rust data model sufficiently for encoding and signing. Instruction
- * handling currently focuses on the IVM bytecode variant; support for general instruction lists will
- * be added alongside dedicated builders.
+ * <p>The structure mirrors the Rust data model for encoding and signing native instructions,
+ * deployed-contract calls, flat mixed batches, and IVM bytecode. The optional nonce uses a
+ * {@link Long} carrier so the full nonzero unsigned 32-bit wire range remains representable. The
+ * network identity is the exact canonical hash of the genesis header. Proof attachments are part
+ * of the signed payload and therefore affect both authorization signatures and the canonical
+ * transaction identifier.
  */
 public final class TransactionPayload {
 
-  private final String chainId;
+  private final NetworkId networkId;
   private final String authority;
   private final long creationTimeMs;
   private final Executable executable;
   private final Optional<Long> timeToLiveMs;
-  private final Optional<Integer> nonce;
-  private final Map<String, String> metadata;
+  private final Optional<Long> nonce;
+  private final FeePaymentIntent feePayment;
+  private final Map<String, JsonValue> metadata;
+  private final Optional<List<ProofAttachment>> attachments;
 
   private TransactionPayload(final Builder builder) {
-    this.chainId = builder.chainId;
+    this.networkId = builder.networkId;
     this.authority = builder.authority;
     this.creationTimeMs = builder.creationTimeMs;
     this.executable = builder.executable;
     this.timeToLiveMs = builder.timeToLiveMs;
     this.nonce = builder.nonce;
+    this.feePayment = Objects.requireNonNull(builder.feePayment, "feePayment");
     this.metadata = Collections.unmodifiableMap(new LinkedHashMap<>(builder.metadata));
+    this.attachments =
+        builder.attachments.map(
+            value -> Collections.unmodifiableList(new ArrayList<>(value)));
   }
 
-  public String chainId() {
-    return chainId;
+  /** Returns the exact canonical hash identity of the transaction's network. */
+  public NetworkId networkId() {
+    return networkId;
   }
 
   public String authority() {
@@ -56,23 +67,34 @@ public final class TransactionPayload {
     return timeToLiveMs;
   }
 
-  public Optional<Integer> nonce() {
+  public Optional<Long> nonce() {
     return nonce;
   }
 
-  public Map<String, String> metadata() {
+  public FeePaymentIntent feePayment() {
+    return feePayment;
+  }
+
+  public Map<String, JsonValue> metadata() {
     return metadata;
+  }
+
+  /** Returns ordered execution proof attachments included in the signed transaction intent. */
+  public Optional<List<ProofAttachment>> attachments() {
+    return attachments;
   }
 
   public Builder toBuilder() {
     return builder()
-        .setChainId(chainId)
+        .setNetworkId(networkId)
         .setAuthority(authority)
         .setCreationTimeMs(creationTimeMs)
         .setExecutable(executable)
         .setTimeToLiveMs(timeToLiveMs.orElse(null))
         .setNonce(nonce.orElse(null))
-        .setMetadata(metadata);
+        .setFeePayment(feePayment)
+        .setMetadata(metadata)
+        .setAttachments(attachments.orElse(null));
   }
 
   public static Builder builder() {
@@ -80,18 +102,21 @@ public final class TransactionPayload {
   }
 
   public static final class Builder {
-    private static final String DEFAULT_AUTHORITY = buildDefaultAuthority();
-
-    private String chainId = "00000000";
-    private String authority = DEFAULT_AUTHORITY;
+    private static final long MAX_U32 = 0xffff_ffffL;
+    private static final long DEFAULT_TRANSACTION_TTL_MS = 100_000L;
+    private NetworkId networkId;
+    private String authority;
     private long creationTimeMs = System.currentTimeMillis();
     private Executable executable = Executable.ivm(new byte[0]);
-    private Optional<Long> timeToLiveMs = Optional.empty();
-    private Optional<Integer> nonce = Optional.empty();
-    private final Map<String, String> metadata = new LinkedHashMap<>();
+    private Optional<Long> timeToLiveMs = Optional.of(DEFAULT_TRANSACTION_TTL_MS);
+    private Optional<Long> nonce = Optional.empty();
+    private FeePaymentIntent feePayment;
+    private final Map<String, JsonValue> metadata = new LinkedHashMap<>();
+    private Optional<List<ProofAttachment>> attachments = Optional.empty();
 
-    public Builder setChainId(final String chainId) {
-      this.chainId = normalize(chainId, "chainId");
+    /** Sets the exact canonical hash identity of the transaction's network. */
+    public Builder setNetworkId(final NetworkId networkId) {
+      this.networkId = Objects.requireNonNull(networkId, "networkId");
       return this;
     }
 
@@ -121,42 +146,137 @@ public final class TransactionPayload {
       return setExecutable(Executable.instructions(instructions));
     }
 
+    public Builder setContractCall(final ContractInvocation invocation) {
+      return setExecutable(Executable.contractCall(invocation));
+    }
+
+    public Builder setBatch(final List<? extends ExecutableBatchItem> items) {
+      return setExecutable(Executable.batch(items));
+    }
+
     public Builder setTimeToLiveMs(final Long ttlMs) {
       if (ttlMs == null) {
-        this.timeToLiveMs = Optional.empty();
+        throw new IllegalArgumentException(
+            "timeToLiveMs must be a positive signature-bound lifetime");
       } else if (ttlMs <= 0) {
-        throw new IllegalArgumentException("timeToLiveMs must be positive when present");
+        throw new IllegalArgumentException("timeToLiveMs must be positive");
       } else {
         this.timeToLiveMs = Optional.of(ttlMs);
       }
       return this;
     }
 
-    public Builder setNonce(final Integer nonce) {
+    /** Sets an optional transaction nonce in the exact nonzero unsigned 32-bit wire range. */
+    public Builder setNonce(final Long nonce) {
       if (nonce == null) {
         this.nonce = Optional.empty();
-      } else if (nonce <= 0) {
-        throw new IllegalArgumentException("nonce must be positive when present");
+      } else if (nonce <= 0 || nonce > MAX_U32) {
+        throw new IllegalArgumentException("nonce must fit in the nonzero u32 range");
       } else {
         this.nonce = Optional.of(nonce);
       }
       return this;
     }
 
+    /** Convenience overload for callers whose nonce already fits in a signed {@code int}. */
+    public Builder setNonce(final int nonce) {
+      return setNonce((long) nonce);
+    }
+
+    public Builder setFeePayment(final FeePaymentIntent feePayment) {
+      this.feePayment = Objects.requireNonNull(feePayment, "feePayment");
+      return this;
+    }
+
     public Builder putMetadata(final String key, final String value) {
+      return putMetadata(key, JsonValue.string(Objects.requireNonNull(value, "metadata value")));
+    }
+
+    public Builder putMetadata(final String key, final JsonValue value) {
       metadata.put(normalize(key, "metadata key"), Objects.requireNonNull(value, "metadata value"));
       return this;
     }
 
-    public Builder setMetadata(final Map<String, String> metadata) {
+    public Builder setMetadata(final Map<String, ?> metadata) {
       this.metadata.clear();
       if (metadata != null) {
-        metadata.forEach(this::putMetadata);
+        metadata.forEach((key, value) -> putMetadata(key, metadataValue(value)));
       }
       return this;
     }
 
+    /**
+     * Sets the ordered proof attachments that form part of the signed transaction intent.
+     *
+     * <p>Passing {@code null} encodes Rust {@code Option::None}; an empty list encodes
+     * {@code Some(ProofAttachmentList([]))}.
+     */
+    public Builder setAttachments(final List<ProofAttachment> attachments) {
+      if (attachments == null) {
+        this.attachments = Optional.empty();
+      } else {
+        final List<ProofAttachment> snapshot = new ArrayList<>(attachments.size());
+        for (final ProofAttachment attachment : attachments) {
+          snapshot.add(Objects.requireNonNull(attachment, "attachments must not contain null"));
+        }
+        this.attachments = Optional.of(Collections.unmodifiableList(snapshot));
+      }
+      return this;
+    }
+
+    private static JsonValue metadataValue(final Object value) {
+      if (value instanceof JsonValue) {
+        return (JsonValue) value;
+      }
+      if (value instanceof String) {
+        return JsonValue.string((String) value);
+      }
+      if (value instanceof Boolean) {
+        return JsonValue.bool((Boolean) value);
+      }
+      if (value instanceof Number) {
+        if (value instanceof Double && !Double.isFinite((Double) value)) {
+          throw new IllegalArgumentException("metadata number must be finite");
+        }
+        if (value instanceof Float && !Float.isFinite((Float) value)) {
+          throw new IllegalArgumentException("metadata number must be finite");
+        }
+        return JsonValue.parse(value.toString());
+      }
+      throw new IllegalArgumentException("Unsupported metadata value type: " + value);
+    }
+
     public TransactionPayload build() {
+      return build(true);
+    }
+
+    /**
+     * Decoder-only construction hook.
+     *
+     * <p>This permits the codec to materialize a wire payload before the encoder performs its
+     * admissibility check. Required payload fields remain mandatory, and encoding/signing still
+     * rejects gasless IVM or contract-call executables.
+     */
+    public TransactionPayload buildDecodedForCodec() {
+      return build(false);
+    }
+
+    private TransactionPayload build(final boolean validateExecutableGas) {
+      if (networkId == null) {
+        throw new IllegalStateException("networkId must be set explicitly");
+      }
+      if (authority == null) {
+        throw new IllegalStateException("authority must be set explicitly");
+      }
+      if (feePayment == null) {
+        throw new IllegalStateException("feePayment must be set explicitly");
+      }
+      if (validateExecutableGas
+          && executable.requiresTransactionGasLimit()
+          && feePayment.gasLimit() == null) {
+        throw new IllegalStateException(
+            "feePayment.gasLimit is required for IVM and contract-call executables");
+      }
       return new TransactionPayload(this);
     }
 
@@ -167,13 +287,13 @@ public final class TransactionPayload {
       return value;
     }
 
-    private static String buildDefaultAuthority() {
-      try {
-        return AccountAddress.fromAccount(new byte[32], "ed25519")
-            .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT);
-      } catch (final AccountAddress.AccountAddressException ex) {
-        throw new IllegalStateException("Failed to build default canonical authority", ex);
+    private static String normalizeExact(final String value, final String field) {
+      final String normalized = normalize(value, field);
+      if (!normalized.trim().equals(normalized)) {
+        throw new IllegalArgumentException(field + " must not contain surrounding whitespace");
       }
+      return normalized;
     }
+
   }
 }

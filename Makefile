@@ -1,21 +1,23 @@
-.PHONY: dev-workflow check-agents-guardrails check-dependency-discipline check-status-sync check-std-only check-missing-docs check-tests-guard check-todo-guard check-env-config-surface check-serde-guard check-telemetry-redaction-guard check-proc-macro-ui check-iroha-monitor-docs check-iroha-monitor-screenshots monitor-screenshots agents-preflight check-axt-fixtures check-docs-tests-metrics
+.PHONY: doctor dev-workflow check-agents-guardrails check-dependency-discipline check-status-sync check-std-only check-missing-docs check-tests-guard check-todo-guard check-env-config-surface check-serde-guard check-telemetry-redaction-guard check-proc-macro-ui check-iroha-monitor-docs check-iroha-monitor-screenshots monitor-screenshots agents-preflight check-axt-fixtures check-docs-tests-metrics
 .PHONY: examples examples-run examples-inspect docs-syscalls docs-da-threat-model check-docs guards swift-dashboards swift-docs-lint
 .PHONY: gost-bench gost-bench-update gost-dudect
 .PHONY: docs-cli docs-kagami-cli
 .PHONY: norito-matrix norito-matrix-downstream
-.PHONY: check-fastpq-row-usage check-fastpq-rollout check-nexus-lanes check-nexus-cross-dataspace check-sns-annex
+.PHONY: check-fhe-ownership refresh-fhe-ownership check-fhe-bgv-cost refresh-fhe-bgv-cost
+.PHONY: check-fastpq-row-usage check-fastpq-rollout check-nexus-lanes check-sns-annex
 .PHONY: bridge-xcframework bridge-checksum
 .PHONY: docs-syscalls
-.PHONY: android-fixtures android-fixtures-check
-.PHONY: android-tests android-lint android-transport-guard android-publish-snapshot
-.PHONY: swift-fixtures swift-fixtures-check swift-ci swift-status
+.PHONY: android-fixtures-check
+.PHONY: android-tests android-lint android-transport-guard android-publish-snapshot kotlin-reflection-guard
+.PHONY: swift-fixtures-check swift-ci swift-status
 .PHONY: python-checks
 .PHONY: python-release-smoke
-.PHONY: python-fixtures python-fixtures-check
-.PHONY: build build-i2
+.PHONY: python-fixtures-check
+.PHONY: build
+.PHONY: kotodama-goldens kotodama-goldens-check
 
-KOTO?=koto_compile
-IVM?=ivm_run
+KOTO?=koto
+IROHA?=iroha
 # Default downstream crate for Norito feature matrix local runs
 CRATE?=iroha_data_model
 
@@ -34,7 +36,11 @@ SWIFT_CI_FEED?=dashboards/data/mobile_ci.sample.json
 SWIFT_PIPELINE_METADATA_FEED?=dashboards/data/mobile_pipeline_metadata.sample.json
 
 build:
-	@bash scripts/build_line.sh --i3
+	@bash scripts/build_canonical_binaries.sh
+
+# Check that this machine has what the build and the contributor checks need.
+doctor:
+	@python3 scripts/dev_doctor.py
 
 dev-workflow:
 	@bash scripts/dev_workflow.sh
@@ -105,67 +111,101 @@ monitor-screenshots:
 check-proc-macro-ui:
 	@bash ci/check_proc_macro_ui.sh
 
-build-i2:
-	@bash scripts/build_line.sh --i2
+kotodama-goldens:
+	@python3 scripts/regenerate_kotodama_goldens.py --write \
+		--output-root "$${IROHA_KOTODAMA_V1_ARTIFACT_STAGE:?set an absent absolute publication root under ignored target or outside the workspace}"
+
+kotodama-goldens-check:
+	@python3 scripts/regenerate_kotodama_goldens.py --check
 
 examples:
 	@echo "Available examples:"
 	@echo "  - examples/hello/hello.ko"
 	@echo "  - examples/transfer/transfer.ko"
+	@echo "  - examples/nft/nft.ko"
+	@echo "  - examples/coffee-club (Musubi package)"
 
+# Compile each example and run an entrypoint locally where one works without a network.
 examples-run:
-	@command -v $(KOTO) >/dev/null 2>&1 || { echo "Missing $(KOTO). Set KOTO=<path> or install on PATH."; exit 1; }
-	@command -v $(IVM) >/dev/null 2>&1 || { echo "Missing $(IVM). Set IVM=<path> or install on PATH."; exit 1; }
+	@command -v $(KOTO) >/dev/null 2>&1 || { echo "Missing $(KOTO). Build it with cargo build -p kotodama_toolchain --bin koto, then set KOTO=<path> or add it to PATH."; exit 1; }
+	@command -v $(IROHA) >/dev/null 2>&1 || { echo "Missing $(IROHA). Build it with cargo build -p iroha_cli --bin iroha, then set IROHA=<path> or add it to PATH."; exit 1; }
 	@mkdir -p target/examples
-	$(KOTO) examples/hello/hello.ko -o target/examples/hello.to --abi 1 --max-cycles 0
-	$(IVM) target/examples/hello.to --args '{}'
-	$(KOTO) examples/transfer/transfer.ko -o target/examples/transfer.to --abi 1
-	$(IVM) target/examples/transfer.to --args '{}'
-	$(KOTO) examples/nft/nft.ko -o target/examples/nft.to --abi 1
-	$(IVM) target/examples/nft.to --args '{}'
+	$(KOTO) build examples/hello/hello.ko --out target/examples/hello.to
+	$(IROHA) --config defaults/client.toml contract debug-call --code-file target/examples/hello.to --entrypoint hajimari
+	$(KOTO) build examples/nft/nft.ko --out target/examples/nft.to
+	$(IROHA) --config defaults/client.toml contract debug-call --code-file target/examples/nft.to --entrypoint create
+	$(KOTO) build examples/transfer/transfer.ko --out target/examples/transfer.to
 
+# Print the code and ABI hashes each compiled example would deploy with.
 examples-inspect: examples-run
-	@command -v ivm_tool >/dev/null 2>&1 || { echo "Missing ivm_tool. Install or set IVM_TOOL_BIN and run the ignored integration test."; exit 1; }
-	ivm_tool inspect target/examples/hello.to
-	ivm_tool inspect target/examples/transfer.to
-	ivm_tool inspect target/examples/nft.to
+	$(IROHA) tools ivm manifest-gen --file target/examples/hello.to
+	$(IROHA) tools ivm manifest-gen --file target/examples/nft.to
+	$(IROHA) tools ivm manifest-gen --file target/examples/transfer.to
 
 docs-syscalls:
-	@python3 scripts/gen_syscall_doc.py > docs/source/ivm_syscalls_generated.md
-	@echo "Generated docs/source/ivm_syscalls_generated.md"
+	@python3 scripts/gen_syscall_doc.py --write
+	@echo "Generated specs/ivm_syscalls_generated.md"
 
 docs-da-threat-model:
 	@echo "Generating DA threat-model report JSON..."
-	@scripts/telemetry/run_da_threat_model_report.sh docs/source/da/_generated
-	@echo "Updating docs/source/da/threat_model.md and docs/portal/docs/da/threat-model.md..."
+	@scripts/telemetry/run_da_threat_model_report.sh specs/da/_generated
+	@echo "Updating specs/da/threat_model.md..."
 	@python3 scripts/docs/render_da_threat_model_tables.py \
-		--input docs/source/da/_generated/threat_model_report.json \
-		--docs docs/source/da/threat_model.md docs/portal/docs/da/threat-model.md
+		--input specs/da/_generated/threat_model_report.json \
+		--docs specs/da/threat_model.md
 	@echo "DA threat-model docs refreshed."
 
 check-docs:
 	@bash scripts/check_syscalls_doc.sh
 
-# Build NoritoBridge.xcframework and a reproducible zip + checksum for SPM
+# Build NoritoBridge.xcframework and a reproducible zip + checksum for SPM.
+# MOBILE_SDK_CARGO_LOCKFILE selects the owned canonical external read-only graph;
+# the builder authenticates it against the committed repository Cargo.lock.
 bridge-xcframework:
-	@bash scripts/build_norito_xcframework.sh
-	@cd dist && rm -f NoritoBridge.xcframework.zip && /usr/bin/zip -r -X NoritoBridge.xcframework.zip NoritoBridge.xcframework >/dev/null
+	@test -n "$$SOURCE_DATE_EPOCH" || { echo "SOURCE_DATE_EPOCH is required" >&2; exit 1; }
+	@test -n "$$NORITO_BRIDGE_OUT_DIR" || { echo "NORITO_BRIDGE_OUT_DIR is required" >&2; exit 1; }
+	@test -n "$$NORITO_BRIDGE_BUILD_DIR" || { echo "NORITO_BRIDGE_BUILD_DIR is required" >&2; exit 1; }
+	@test -n "$$NORITO_BRIDGE_ARCHIVE_OUTPUT" || { echo "NORITO_BRIDGE_ARCHIVE_OUTPUT is required" >&2; exit 1; }
+	@test -n "$$MOBILE_SDK_CARGO_LOCKFILE" || { echo "MOBILE_SDK_CARGO_LOCKFILE is required" >&2; exit 1; }
+	@bash scripts/build_norito_xcframework.sh \
+		--lockfile-path "$$MOBILE_SDK_CARGO_LOCKFILE" \
+		--archive-output "$$NORITO_BRIDGE_ARCHIVE_OUTPUT"
 	@$(MAKE) bridge-checksum
 
 bridge-checksum:
-	@echo "SPM checksum for dist/NoritoBridge.xcframework.zip:"
+	@test -n "$$NORITO_BRIDGE_ARCHIVE_OUTPUT" || { echo "NORITO_BRIDGE_ARCHIVE_OUTPUT is required" >&2; exit 1; }
+	@echo "SPM checksum for $$NORITO_BRIDGE_ARCHIVE_OUTPUT:"
 	@if command -v swift >/dev/null 2>&1; then \
-		swift package compute-checksum dist/NoritoBridge.xcframework.zip; \
+		swift package compute-checksum "$$NORITO_BRIDGE_ARCHIVE_OUTPUT"; \
 	else \
-		shasum -a 256 dist/NoritoBridge.xcframework.zip | awk '{print $$1}'; \
+		shasum -a 256 "$$NORITO_BRIDGE_ARCHIVE_OUTPUT" | awk '{print $$1}'; \
 	fi
 
-# Run serialization guards locally (deny direct serde/serde_json, ad-hoc AoS/NCB helpers)
+# Run every source guard and report all failures (see scripts/run_guards.py).
 guards:
-	@bash scripts/deny_serde_json.sh
-	@bash scripts/check_no_direct_serde.sh
-	@bash scripts/deny_handrolled_aos.sh
-	@bash scripts/check_no_scale.sh
+	@python3 scripts/run_guards.py
+
+# Check the FHE ownership inventory (specs/fhe_ownership_inventory.json) against the tree.
+check-fhe-ownership:
+	@python3 -I -S scripts/check_fhe_ownership_map.py
+	@python3 -m unittest scripts/tests/check_fhe_ownership_map_test.py
+
+# Recompute the derived facts of the FHE ownership inventory; classifications are kept.
+refresh-fhe-ownership:
+	@python3 -I -S scripts/check_fhe_ownership_map.py --refresh --write
+
+# Check the RNS-BGV cost summary (specs/fhe_bgv_cost_summary.json), the view of it that
+# `cargo test -p iroha_fhe --test bgv_cost_model_vectors` recomputes, the tables the
+# specifications embed and the independent known-answer vectors.
+check-fhe-bgv-cost:
+	@python3 -I -S scripts/fhe_bgv_cost_model.py
+	@python3 -I -S crates/iroha_fhe/tests/vectors/bgv_reference.py --check
+	@python3 -m unittest scripts/tests/fhe_bgv_cost_model_test.py
+
+# Recompute every derived block of the cost summary from the measured runs it holds, and
+# rewrite the view and the embedded tables. Measured values are kept.
+refresh-fhe-bgv-cost:
+	@python3 -I -S scripts/fhe_bgv_cost_model.py --rederive --write
 
 # Run a local subset of the Norito feature matrix (use --fast for fewer cases)
 norito-matrix:
@@ -189,9 +229,6 @@ check-nexus-lanes:
 	@bash ci/check_nexus_lane_smoke.sh
 	@bash ci/check_nexus_lane_registry_bundle.sh
 
-check-nexus-cross-dataspace:
-	@bash ci/check_nexus_cross_dataspace_localnet.sh
-
 check-sm-perf:
 	@bash ci/check_sm_perf.sh
 
@@ -204,15 +241,14 @@ check-sorafs-adoption:
 check-sns-annex:
 	@bash ci/check_sns_annex.sh
 
-# Regenerate CLI Markdown help from the live binaries
+# Render Iroha CLI Markdown help from the live binary. Unlike Kagami's compact
+# reference below, the full Iroha help is intentionally not checked in.
 docs-cli:
-	@echo "Regenerating iroha CLI Markdown help..."
-	@cargo run -p iroha_cli -- tools markdown-help > crates/iroha_cli/CommandLineHelp.md
-	@echo "Done: crates/iroha_cli/CommandLineHelp.md"
+	@cargo run -p iroha_cli -- tools markdown-help
 
 docs-kagami-cli:
 	@echo "Regenerating kagami CLI Markdown help..."
-	@cargo run -p iroha_kagami -- markdown-help > crates/iroha_kagami/CommandLineHelp.md
+	@cargo run -p iroha_kagami --bin kagami -- advanced markdown-help > crates/iroha_kagami/CommandLineHelp.md
 	@echo "Done: crates/iroha_kagami/CommandLineHelp.md"
 
 # Run GOST perf benchmark + tolerance check.
@@ -240,13 +276,9 @@ swift-dashboards:
 		$(if $(SWIFT_CI_NEON_MIN_THROUGHPUT), --ci-neon-min-throughput $(SWIFT_CI_NEON_MIN_THROUGHPUT),) \
 		"$(SWIFT_PARITY_FEED)" "$(SWIFT_CI_FEED)"
 	@python3 scripts/check_swift_pipeline_metadata.py "$(SWIFT_PIPELINE_METADATA_FEED)"
-	@python3 -m jsonschema --output pretty docs/source/references/ios_metrics.schema.json --instance "$(SWIFT_PARITY_FEED)"
-	@python3 -m jsonschema --output pretty docs/source/references/ios_metrics.schema.json --instance "$(SWIFT_CI_FEED)"
+	@python3 -m jsonschema --output pretty specs/references/ios_metrics.schema.json --instance "$(SWIFT_PARITY_FEED)"
+	@python3 -m jsonschema --output pretty specs/references/ios_metrics.schema.json --instance "$(SWIFT_CI_FEED)"
 	@./scripts/render_swift_dashboards.sh "$(SWIFT_PARITY_FEED)" "$(SWIFT_CI_FEED)" "$(SWIFT_PIPELINE_METADATA_FEED)"
-
-swift-fixtures:
-	@bash scripts/swift_fixture_regen.sh
-	@$(MAKE) swift-fixtures-check
 
 swift-fixtures-check:
 	@python3 scripts/check_swift_fixtures.py
@@ -259,10 +291,6 @@ swift-status:
 swift-docs-lint:
 	@python3 scripts/swift_doc_lint.py
 
-python-fixtures:
-	@bash scripts/python_fixture_regen.sh
-	@$(MAKE) python-fixtures-check
-
 python-fixtures-check:
 	@python3 scripts/check_python_fixtures.py
 
@@ -271,10 +299,6 @@ python-checks:
 
 python-release-smoke:
 	@bash python/iroha_python/scripts/release_smoke.sh
-
-android-fixtures:
-	@bash scripts/android_fixture_regen.sh
-	@$(MAKE) android-fixtures-check
 
 android-fixtures-check:
 	@bash ci/check_android_fixtures.sh
@@ -288,25 +312,34 @@ android-lint:
 android-transport-guard:
 	@bash ci/check_android_transport_guard.sh
 
+kotlin-reflection-guard:
+	@bash scripts/check_kotlin_no_reflection.sh
+
 android-codegen-docs:
-	@cargo run -p norito_codegen_exporter -- --out target-codex/android_codegen
+	@scripts/sumeragi_release_cargo_proxy.sh run --locked --offline -p norito_codegen_exporter --bin norito_codegen_exporter --features dev-tools -- --out target-codex/android_codegen
 	@python3 scripts/android_codegen_docs.py \
 		--manifest target-codex/android_codegen/instruction_manifest.json \
 		--builders target-codex/android_codegen/builder_index.json \
-		--out docs/source/sdk/android/generated \
-		--locale ja \
-		--locale he
+		--out specs/sdk/android/generated
 	@python3 scripts/android_codegen_replay_sorafs_fixture.py
 	@bash scripts/docs/hash_tree.sh \
-		docs/source/sdk/android/generated \
-		docs/source/sdk/android/generated/codegen_hash_tree.json
+		specs/sdk/android/generated \
+		specs/sdk/android/generated/codegen_hash_tree.json
 
 android-codegen-verify: android-codegen-docs
 	@python3 scripts/check_android_codegen_parity.py \
 		--manifest target-codex/android_codegen/instruction_manifest.json \
 		--builder-index target-codex/android_codegen/builder_index.json \
-		--metadata docs/source/sdk/android/generated/codegen_manifest_metadata.json \
+		--metadata specs/sdk/android/generated/codegen_manifest_metadata.json \
 		--json-out artifacts/android/codegen_parity_summary.json
 
 android-publish-snapshot:
 	@bash scripts/android_publish_snapshot.sh
+
+# ZK delivery plan task F.4: build iroha_core under several Cargo feature
+# selections and compare the validity record of one fixed scenario (certified
+# history, policy identities, limit decisions and verification gas). Two long
+# builds; not part of the default guards.
+.PHONY: check-zk-feature-parity
+check-zk-feature-parity:
+	@python3 scripts/check_zk_feature_parity.py

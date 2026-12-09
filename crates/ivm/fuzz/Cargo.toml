@@ -8,13 +8,25 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
-libfuzzer-sys = { version = "0.4.10", features = ["arbitrary-derive"] }
-arbitrary = { version = "1.4.2", features = ["derive"] }
+libfuzzer-sys = { version = "0.4.13", features = ["arbitrary-derive"] }
+arbitrary = { version = "1.5.0", features = ["derive"] }
 ivm = { path = ".." }
+ivm_abi = { path = "../../ivm_abi" }
+kotodama_lang = { path = "../../kotodama_lang" }
+iroha_primitives = { path = "../../iroha_primitives" }
+
+[dev-dependencies]
+iroha_allocation = { path = "../../iroha_allocation" }
 
 [workspace]
 members = ["."]
 
+[patch.crates-io]
+# Preserve applicable root workspace source and allocation custody patches.
+num-bigint = { path = "../../../vendor/num-bigint-0.5.1" }
+ark-ff = { path = "../../../vendor/ark-ff-0.5.0" }
+ark-bls12-381 = { path = "../../../vendor/ark-bls12-381-0.5.0" }
+halo2curves = { path = "../../../vendor/halo2curves-0.10.0" }
 [[bin]]
 name = "tlv_validate"
 path = "fuzz_targets/tlv_validate.rs"
@@ -25,6 +37,20 @@ bench = false
 [[bin]]
 name = "kotodama_lower"
 path = "fuzz_targets/kotodama_lower.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "numeric_v1"
+path = "fuzz_targets/numeric_v1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "artifact_admission_v1"
+path = "fuzz_targets/artifact_admission_v1.rs"
 test = false
 doc = false
 bench = false

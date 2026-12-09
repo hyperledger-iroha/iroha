@@ -1,0 +1,4 @@
+
+seiyaku CompilerFixture {
+view fn account() authorize(anyone) -> AccountId { return AccountId::parse("merchant@paynet"); }
+}

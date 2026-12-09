@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 
 import { Buffer } from "node:buffer";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import {
+  AccountAddress,
+  NetworkId,
   buildMintAssetInstruction,
   buildBurnAssetInstruction,
   buildTransferAssetInstruction,
@@ -12,17 +15,26 @@ import {
   noritoDecodeInstruction,
 } from "../src/index.js";
 
-const chainId = "batching-sample-chain";
-const authority =
-  "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D";
+const networkId = NetworkId.parse(
+  "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
+);
+const privateKey = Buffer.from(
+  "CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53",
+  "hex",
+);
+const authority = AccountAddress.fromAccount({
+  algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(privateKey)),
+}).toI105();
 const recipient =
-  "sorauﾛ1Pﾀﾚｿ1ﾍｶsFｲAfｾeB3ｽヱヱｳcyﾊyｹ1ﾂﾈヰヰ6ﾛヰEAﾃｱｳﾖLPN4XM";
+  "sorauﾛ1Prﾇuﾉﾉ4ﾒdﾛﾑｲﾄn5tﾆﾒrsR9ﾋ2Gｷ7gWeFzyﾁﾋﾁAHﾌTJQQ4L";
 const assetDefinitionId = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
 const assetId = `${assetDefinitionId}#${authority}`;
-const privateKey = Buffer.alloc(32, 0x11);
+// Local encoding-only intent. Live submissions must replace the empty maxima
+// through `quoteAndSignTransaction` before signing.
+const feePayment = { payer: "authority", chargeLimits: [] };
 
 function inspectInstruction(label, instruction) {
-  const decoded = noritoDecodeInstruction(noritoEncodeInstruction(instruction));
+  const decoded = noritoDecodeInstruction(noritoEncodeInstruction(instruction, 753), 753);
   console.log(`\\n=== ${label} ===`);
   console.log(JSON.stringify(decoded, null, 2));
 }
@@ -46,8 +58,9 @@ inspectInstruction("Transfer", transferInstruction);
 inspectInstruction("Burn", burnInstruction);
 
 const manualBatch = buildTransaction({
-  chainId,
+  networkId,
   authority,
+  feePayment,
   instructions: [mintInstruction, transferInstruction, burnInstruction],
   nonce: 1,
   ttlMs: 60_000,
@@ -57,8 +70,9 @@ const manualBatch = buildTransaction({
 console.log(`\\nManual batch hash: ${manualBatch.hash.toString("hex")}`);
 
 const mintAndTransfer = buildMintAndTransferTransaction({
-  chainId,
+  networkId,
   authority,
+  feePayment,
   mint: { assetId, quantity: "10" },
   transfers: [
     { quantity: "5", destinationAccountId: authority },
@@ -75,10 +89,14 @@ console.log(
 
 const registerMintTransfer = buildRegisterAssetDefinitionMintAndTransferTransaction(
   {
-    chainId,
+    networkId,
     authority,
+    feePayment,
     assetDefinition: {
       assetDefinitionId,
+      name: "Rose",
+      owningDomain: null,
+      balanceScopePolicy: "Global",
       metadata: { description: "Sample asset" },
     },
     mint: { accountId: authority, quantity: "6" },

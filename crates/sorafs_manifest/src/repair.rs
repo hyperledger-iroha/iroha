@@ -1,19 +1,15 @@
 //! Repair automation payloads for SoraFS (SF-8b).
 //!
-//! These types capture auditor-submitted repair reports, scheduler state, and
-//! slash proposals emitted when storage providers miss remediation SLAs. All
-//! payloads are Norito-encoded so governance, Torii, and tooling can exchange
-//! deterministic artefacts without bespoke serializers.
-
+//! These types capture auditor-submitted repair reports, scheduler state, and slash proposals
+//! emitted when storage providers miss remediation SLAs. All payloads are Norito-encoded so
+//! governance, Torii, and tooling can exchange deterministic artefacts without bespoke serializers.
 #![allow(clippy::size_of_ref)]
-
-use std::fmt;
-
+use crate::deal::{BASIS_POINTS_PER_UNIT, XorQuantity};
+#[cfg(test)]
+use iroha_crypto::numeric::Quantity;
 use norito::derive::{JsonDeserialize, JsonSerialize, NoritoDeserialize, NoritoSerialize};
+use std::fmt;
 use thiserror::Error;
-
-use crate::{deal::BASIS_POINTS_PER_UNIT, provider_advert::SignatureAlgorithm};
-
 /// Schema version for [`RepairEvidenceV1`].
 pub const REPAIR_EVIDENCE_VERSION_V1: u8 = 1;
 /// Schema version for [`RepairReportV1`].
@@ -34,15 +30,26 @@ pub const REPAIR_AUDIT_EVENT_VERSION_V1: u8 = 1;
 pub const GC_AUDIT_PAYLOAD_VERSION_V1: u8 = 1;
 /// Schema version for [`GcAuditEventV1`].
 pub const GC_AUDIT_EVENT_VERSION_V1: u8 = 1;
-/// Schema version for [`SignedAuditorRequestV1`].
-pub const SIGNED_AUDITOR_REQUEST_VERSION_V1: u8 = 1;
-/// Schema version for [`RepairWorkerSignaturePayloadV1`].
-pub const REPAIR_WORKER_SIGNATURE_VERSION_V1: u8 = 1;
-
+/// Canonical signer label for repair events without an explicit actor.
+pub const REPAIR_AUDIT_DEFAULT_SIGNER_V1: &str = "sorafs-repair";
+/// Canonical signer label for GC audit events.
+pub const GC_AUDIT_SIGNER_V1: &str = "sorafs-gc";
+/// GC reason used when an expired manifest has an associated provider.
+pub const GC_AUDIT_REASON_RETENTION_EXPIRED_V1: &str = "retention_expired";
+/// GC reason used when an expired manifest has no associated provider.
+pub const GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1: &str =
+    "retention_expired_provider_missing";
+/// GC block reason used while a repair task is active.
+pub const GC_AUDIT_BLOCKED_REPAIR_ACTIVE_V1: &str = "repair_active";
+/// GC block reason used while a storage deal is active.
+pub const GC_AUDIT_BLOCKED_DEAL_ACTIVE_V1: &str = "deal_active";
+/// GC block reason used while chunks are referenced by another manifest.
+pub const GC_AUDIT_BLOCKED_SHARED_CHUNKS_V1: &str = "shared_chunks";
 /// Maximum length permitted for ticket identifiers and string fields.
 const MAX_STRING_BYTES: usize = 256;
-
 /// Identifier assigned to a repair ticket (e.g., `REP-351`).
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairTicketId")]
 #[derive(
     Clone,
     Debug,
@@ -55,10 +62,20 @@ const MAX_STRING_BYTES: usize = 256;
     JsonSerialize,
     JsonDeserialize,
 )]
-#[norito(transparent)]
 pub struct RepairTicketId(pub String);
-
 impl RepairTicketId {
+    /// Return whether a borrowed ticket identifier satisfies the wire policy.
+    ///
+    /// This allocation-free predicate lets callers reject hostile source text
+    /// before constructing an owned [`RepairTicketId`].
+    #[must_use]
+    pub fn is_valid_str(ticket_id: &str) -> bool {
+        !ticket_id.is_empty()
+            && ticket_id.len() <= MAX_STRING_BYTES
+            && ticket_id.bytes().all(|byte| {
+                byte.is_ascii_uppercase() || byte.is_ascii_digit() || b"-_".contains(&byte)
+            })
+    }
     /// Validate the ticket identifier.
     pub fn validate(&self) -> Result<(), RepairValidationError> {
         validate_non_empty_string(&self.0, "ticket_id")?;
@@ -69,11 +86,7 @@ impl RepairTicketId {
                 max: MAX_STRING_BYTES,
             });
         }
-        if !self
-            .0
-            .chars()
-            .all(|ch| matches!(ch, 'A'..='Z' | '0'..='9' | '-' | '_' ))
-        {
+        if !Self::is_valid_str(&self.0) {
             return Err(RepairValidationError::InvalidTicketId {
                 ticket_id: self.0.clone(),
             });
@@ -81,135 +94,110 @@ impl RepairTicketId {
         Ok(())
     }
 }
-
 impl fmt::Display for RepairTicketId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
 }
-
-/// Worker actions supported by the repair scheduler.
+/// Proof-of-retrievability failure cause details.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairPorFailureCauseV1")]
 #[derive(
     Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
 )]
-#[norito(tag = "action", content = "details")]
-pub enum RepairWorkerActionV1 {
-    /// Claim a queued repair ticket.
-    #[norito(rename = "claim")]
-    Claim {
-        /// Unix timestamp when the claim was issued.
-        claimed_at_unix: u64,
-    },
-    /// Emit a worker heartbeat extending the lease.
-    #[norito(rename = "heartbeat")]
-    Heartbeat {
-        /// Unix timestamp when the heartbeat was issued.
-        heartbeat_at_unix: u64,
-    },
-    /// Mark the ticket as completed.
-    #[norito(rename = "complete")]
-    Complete {
-        /// Unix timestamp when the repair completed.
-        completed_at_unix: u64,
-        /// Optional resolution notes.
-        #[norito(default)]
-        resolution_notes: Option<String>,
-    },
-    /// Mark the ticket as failed.
-    #[norito(rename = "fail")]
-    Fail {
-        /// Unix timestamp when the failure was recorded.
-        failed_at_unix: u64,
-        /// Failure reason.
-        reason: String,
-    },
+pub struct RepairPorFailureCauseV1 {
+    /// PoR challenge identifier (BLAKE3-256 digest).
+    pub challenge_id: [u8; 32],
+    /// Number of samples that failed validation.
+    pub failed_samples: u16,
+    /// Optional digest of the offending proof, if available.
+    #[norito(default)]
+    pub proof_digest: Option<[u8; 32]>,
 }
-
-/// Canonical payload signed by repair workers to authenticate actions.
+/// Stable PDP failure category used by repair automation and governance archives.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairPdpFailureKindV1")]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    NoritoSerialize,
+    NoritoDeserialize,
+    JsonSerialize,
+    JsonDeserialize,
+)]
+#[norito(tag = "kind", content = "value")]
+pub enum RepairPdpFailureKindV1 {
+    /// The provider did not submit a proof before the governed deadline.
+    #[norito(rename = "deadline_expired")]
+    DeadlineExpired,
+    /// A PDP submission was malformed, unauthorized, misbound, or failed verification.
+    #[norito(rename = "invalid_proof")]
+    InvalidProof,
+    /// Governance revoked or otherwise removed the provider admission while pending.
+    #[norito(rename = "admission_revoked")]
+    AdmissionRevoked,
+    /// The admitted provider could not read the locally retained payload safely.
+    #[norito(rename = "storage_unavailable")]
+    StorageUnavailable,
+}
+/// Proof-of-data-possession failure details handed to the repair scheduler.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairPdpFailureCauseV1")]
 #[derive(
     Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
 )]
-pub struct RepairWorkerSignaturePayloadV1 {
-    /// Schema version (`REPAIR_WORKER_SIGNATURE_VERSION_V1`).
-    pub version: u8,
-    /// Ticket identifier associated with the action.
-    pub ticket_id: RepairTicketId,
-    /// Manifest digest under repair.
-    pub manifest_digest: [u8; 32],
-    /// Provider identifier owning the ticket.
-    pub provider_id: [u8; 32],
-    /// Worker account identifier (i105 form).
-    pub worker_id: String,
-    /// Idempotency key for the action.
-    pub idempotency_key: String,
-    /// Worker action details.
-    pub action: RepairWorkerActionV1,
+pub struct RepairPdpFailureCauseV1 {
+    /// PDP challenge identifier (BLAKE3-256 digest).
+    pub challenge_id: [u8; 32],
+    /// Challenge epoch whose hot replica failed validation.
+    pub epoch_id: u64,
+    /// Number of challenged hot leaves considered failed.
+    pub failed_samples: u16,
+    /// Optional digest of the authenticated offending proof.
+    #[norito(default)]
+    pub proof_digest: Option<[u8; 32]>,
+    /// Stable machine-readable failure category.
+    pub failure_kind: RepairPdpFailureKindV1,
 }
-
-impl RepairWorkerSignaturePayloadV1 {
-    /// Validate the worker signature payload.
-    pub fn validate(&self) -> Result<(), RepairValidationError> {
-        if self.version != REPAIR_WORKER_SIGNATURE_VERSION_V1 {
-            return Err(RepairValidationError::UnsupportedVersion {
-                field: "RepairWorkerSignaturePayloadV1",
-                version: self.version,
-            });
-        }
-        self.ticket_id.validate()?;
-        ensure_digest(&self.manifest_digest, "manifest_digest")?;
-        ensure_digest(&self.provider_id, "provider_id")?;
-        validate_non_empty_string(&self.worker_id, "worker_id")?;
-        if self.worker_id.len() > MAX_STRING_BYTES {
-            return Err(RepairValidationError::StringTooLong {
-                field: "worker_id",
-                length: self.worker_id.len(),
-                max: MAX_STRING_BYTES,
-            });
-        }
-        validate_non_empty_string(&self.idempotency_key, "idempotency_key")?;
-        if self.idempotency_key.len() > MAX_STRING_BYTES {
-            return Err(RepairValidationError::StringTooLong {
-                field: "idempotency_key",
-                length: self.idempotency_key.len(),
-                max: MAX_STRING_BYTES,
-            });
-        }
-        match &self.action {
-            RepairWorkerActionV1::Claim { claimed_at_unix } => {
-                ensure_timestamp(*claimed_at_unix, "claimed_at_unix")?;
-            }
-            RepairWorkerActionV1::Heartbeat { heartbeat_at_unix } => {
-                ensure_timestamp(*heartbeat_at_unix, "heartbeat_at_unix")?;
-            }
-            RepairWorkerActionV1::Complete {
-                completed_at_unix,
-                resolution_notes,
-            } => {
-                ensure_timestamp(*completed_at_unix, "completed_at_unix")?;
-                if let Some(notes) = resolution_notes {
-                    validate_optional_string(notes, "resolution_notes")?;
-                }
-            }
-            RepairWorkerActionV1::Fail {
-                failed_at_unix,
-                reason,
-            } => {
-                ensure_timestamp(*failed_at_unix, "failed_at_unix")?;
-                validate_non_empty_string(reason, "reason")?;
-                if reason.len() > MAX_STRING_BYTES {
-                    return Err(RepairValidationError::StringTooLong {
-                        field: "reason",
-                        length: reason.len(),
-                        max: MAX_STRING_BYTES,
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
+/// Latency SLA breach cause details.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairLatencySlaCauseV1")]
+#[derive(
+    Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
+)]
+pub struct RepairLatencySlaCauseV1 {
+    /// Observed latency in milliseconds.
+    pub observed_latency_ms: u32,
+    /// Optional digest of the PoTR receipt associated with the breach.
+    #[norito(default)]
+    pub receipt_digest: Option<[u8; 32]>,
 }
-
+/// Replica shortfall cause details.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairReplicaShortfallCauseV1")]
+#[derive(
+    Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
+)]
+pub struct RepairReplicaShortfallCauseV1 {
+    /// Estimated number of missing chunks.
+    pub missing_chunks: u32,
+}
+/// Manual repair cause details.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairManualCauseV1")]
+#[derive(
+    Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
+)]
+pub struct RepairManualCauseV1 {
+    /// Free-form description of the trigger.
+    pub reason: String,
+}
 /// Root cause captured by an auditor when scheduling repairs.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairCauseV1")]
 #[allow(clippy::size_of_ref)]
 #[derive(
     Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
@@ -218,71 +206,52 @@ impl RepairWorkerSignaturePayloadV1 {
 pub enum RepairCauseV1 {
     /// Proof-of-retrievability failure exceeding the allowed threshold.
     #[norito(rename = "por_failure")]
-    PorFailure {
-        /// PoR challenge identifier (BLAKE3-256 digest).
-        challenge_id: [u8; 32],
-        /// Number of samples that failed validation.
-        failed_samples: u16,
-        /// Optional digest of the offending proof, if available.
-        #[norito(default)]
-        proof_digest: Option<[u8; 32]>,
-    },
+    PorFailure(RepairPorFailureCauseV1),
+    /// Proof-of-data-possession failure for a hot replica.
+    #[norito(rename = "pdp_failure")]
+    PdpFailure(RepairPdpFailureCauseV1),
     /// Latency SLA breach for proof-of-time-to-retrieval sampling.
     #[norito(rename = "latency_sla")]
-    LatencySla {
-        /// Observed latency in milliseconds.
-        observed_latency_ms: u32,
-        /// Optional digest of the PoTR receipt associated with the breach.
-        #[norito(default)]
-        receipt_digest: Option<[u8; 32]>,
-    },
+    LatencySla(RepairLatencySlaCauseV1),
     /// Replica shortfall discovered during sampling.
     #[norito(rename = "replica_shortfall")]
-    ReplicaShortfall {
-        /// Estimated number of missing chunks.
-        missing_chunks: u32,
-    },
+    ReplicaShortfall(RepairReplicaShortfallCauseV1),
     /// Manually triggered remediation (operator supplied reason).
     #[norito(rename = "manual")]
-    Manual {
-        /// Free-form description of the trigger.
-        reason: String,
-    },
+    Manual(RepairManualCauseV1),
 }
-
 impl RepairCauseV1 {
     /// Validate the repair cause payload.
     pub fn validate(&self) -> Result<(), RepairValidationError> {
         match self {
-            Self::PorFailure {
-                challenge_id,
-                failed_samples,
-                ..
-            } => {
-                ensure_digest(challenge_id, "challenge_id")?;
-                if *failed_samples == 0 {
+            Self::PorFailure(cause) => {
+                ensure_digest(&cause.challenge_id, "challenge_id")?;
+                if cause.failed_samples == 0 {
                     return Err(RepairValidationError::InvalidSamples);
                 }
             }
-            Self::LatencySla {
-                observed_latency_ms,
-                ..
-            } => {
-                if *observed_latency_ms == 0 {
+            Self::PdpFailure(cause) => {
+                ensure_digest(&cause.challenge_id, "challenge_id")?;
+                if cause.epoch_id == 0 || cause.failed_samples == 0 {
+                    return Err(RepairValidationError::InvalidSamples);
+                }
+            }
+            Self::LatencySla(cause) => {
+                if cause.observed_latency_ms == 0 {
                     return Err(RepairValidationError::InvalidLatency);
                 }
             }
-            Self::ReplicaShortfall { missing_chunks } => {
-                if *missing_chunks == 0 {
+            Self::ReplicaShortfall(cause) => {
+                if cause.missing_chunks == 0 {
                     return Err(RepairValidationError::InvalidMissingChunks);
                 }
             }
-            Self::Manual { reason } => {
-                validate_non_empty_string(reason, "reason")?;
-                if reason.len() > MAX_STRING_BYTES {
+            Self::Manual(cause) => {
+                validate_non_empty_string(&cause.reason, "reason")?;
+                if cause.reason.len() > MAX_STRING_BYTES {
                     return Err(RepairValidationError::StringTooLong {
                         field: "reason",
-                        length: reason.len(),
+                        length: cause.reason.len(),
                         max: MAX_STRING_BYTES,
                     });
                 }
@@ -291,8 +260,9 @@ impl RepairCauseV1 {
         Ok(())
     }
 }
-
 /// Evidence accompanying a repair ticket.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairEvidenceV1")]
 #[derive(
     Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
 )]
@@ -315,7 +285,6 @@ pub struct RepairEvidenceV1 {
     #[norito(default)]
     pub notes: Option<String>,
 }
-
 impl RepairEvidenceV1 {
     /// Validate the evidence payload.
     pub fn validate(&self) -> Result<(), RepairValidationError> {
@@ -334,8 +303,9 @@ impl RepairEvidenceV1 {
         Ok(())
     }
 }
-
 /// Auditor-submitted repair report.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairReportV1")]
 #[derive(
     Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
 )]
@@ -354,7 +324,6 @@ pub struct RepairReportV1 {
     #[norito(default)]
     pub notes: Option<String>,
 }
-
 impl RepairReportV1 {
     /// Validate the repair report payload.
     pub fn validate(&self) -> Result<(), RepairValidationError> {
@@ -386,8 +355,9 @@ impl RepairReportV1 {
         Ok(())
     }
 }
-
 /// Payload describing a queued repair ticket.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::QueuedRepairStateV1")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 pub struct QueuedRepairStateV1 {
     /// Epoch when the ticket was enqueued.
@@ -396,8 +366,9 @@ pub struct QueuedRepairStateV1 {
     #[norito(default)]
     pub sla_deadline_unix: Option<u64>,
 }
-
 /// Payload describing an in-progress repair ticket.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::InProgressRepairStateV1")]
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 pub struct InProgressRepairStateV1 {
     /// Epoch when the ticket was enqueued.
@@ -408,8 +379,9 @@ pub struct InProgressRepairStateV1 {
     #[norito(default)]
     pub repair_agent: Option<String>,
 }
-
 /// Payload describing a completed repair ticket.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::CompletedRepairStateV1")]
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 pub struct CompletedRepairStateV1 {
     /// Epoch when the ticket was enqueued.
@@ -422,8 +394,9 @@ pub struct CompletedRepairStateV1 {
     #[norito(default)]
     pub resolution_notes: Option<String>,
 }
-
 /// Payload describing a failed repair ticket.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::FailedRepairStateV1")]
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 pub struct FailedRepairStateV1 {
     /// Epoch when the ticket was enqueued.
@@ -433,8 +406,9 @@ pub struct FailedRepairStateV1 {
     /// Human-readable reason.
     pub reason: String,
 }
-
 /// Payload describing an escalated repair ticket.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::EscalatedRepairStateV1")]
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 pub struct EscalatedRepairStateV1 {
     /// Epoch when the ticket was enqueued.
@@ -444,8 +418,9 @@ pub struct EscalatedRepairStateV1 {
     /// Escalation reason.
     pub reason: String,
 }
-
 /// Lifecycle state for a repair ticket.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairTaskStateV1")]
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 #[norito(tag = "state", content = "details")]
 pub enum RepairTaskStateV1 {
@@ -465,7 +440,6 @@ pub enum RepairTaskStateV1 {
     #[norito(rename = "escalated")]
     Escalated(EscalatedRepairStateV1),
 }
-
 impl RepairTaskStateV1 {
     /// Validate state invariants.
     pub fn validate(&self) -> Result<(), RepairValidationError> {
@@ -594,8 +568,9 @@ impl RepairTaskStateV1 {
         Ok(())
     }
 }
-
 /// Scheduler record describing the current state of a repair ticket.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairTaskRecordV1")]
 #[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
 pub struct RepairTaskRecordV1 {
     /// Schema version (`REPAIR_TASK_VERSION_V1`).
@@ -623,7 +598,6 @@ pub struct RepairTaskRecordV1 {
     #[norito(default)]
     pub slash_proposal_digest: Option<[u8; 32]>,
 }
-
 impl RepairTaskRecordV1 {
     /// Validate the task record.
     pub fn validate(&self) -> Result<(), RepairValidationError> {
@@ -654,8 +628,9 @@ impl RepairTaskRecordV1 {
         Ok(())
     }
 }
-
 /// Slash proposal generated after a repair escalation.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairTaskStatusV1")]
 #[derive(
     Clone,
     Copy,
@@ -682,7 +657,6 @@ pub enum RepairTaskStatusV1 {
     /// Ticket escalated to governance.
     Escalated,
 }
-
 impl fmt::Display for RepairTaskStatusV1 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let label = match self {
@@ -696,8 +670,9 @@ impl fmt::Display for RepairTaskStatusV1 {
         f.write_str(label)
     }
 }
-
 /// Append-only event emitted whenever a repair ticket changes status.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairTaskEventV1")]
 #[derive(
     Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
 )]
@@ -721,7 +696,6 @@ pub struct RepairTaskEventV1 {
     #[norito(default)]
     pub message: Option<String>,
 }
-
 impl RepairTaskEventV1 {
     /// Validate the event payload.
     pub fn validate(&self) -> Result<(), RepairValidationError> {
@@ -744,8 +718,9 @@ impl RepairTaskEventV1 {
         Ok(())
     }
 }
-
 /// Header metadata for audit trail payloads (ordering + signer + digest).
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::SorafsAuditHeaderV1")]
 #[derive(
     Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
 )]
@@ -759,8 +734,9 @@ pub struct SorafsAuditHeaderV1 {
     /// Digest of the payload encoded with Norito.
     pub payload_digest: [u8; 32],
 }
-
 /// Canonical audit event emitted for repair status transitions.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairAuditEventV1")]
 #[derive(
     Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
 )]
@@ -772,8 +748,32 @@ pub struct RepairAuditEventV1 {
     /// Repair task transition payload.
     pub payload: RepairTaskEventV1,
 }
-
+impl RepairAuditEventV1 {
+    /// Validate the canonical audit envelope and its payload binding.
+    pub fn validate(&self) -> Result<(), RepairValidationError> {
+        if self.version != REPAIR_AUDIT_EVENT_VERSION_V1 {
+            return Err(RepairValidationError::UnsupportedVersion {
+                field: "RepairAuditEventV1",
+                version: self.version,
+            });
+        }
+        self.payload.validate()?;
+        let expected_signer = self
+            .payload
+            .actor
+            .as_deref()
+            .unwrap_or(REPAIR_AUDIT_DEFAULT_SIGNER_V1);
+        validate_audit_header(
+            &self.header,
+            self.payload.occurred_at_unix,
+            expected_signer,
+            repair_audit_payload_digest_v1(&self.payload)?,
+        )
+    }
+}
 /// Canonical GC audit payload emitted when retention evicts data.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::GcAuditPayloadV1")]
 #[derive(
     Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
 )]
@@ -794,8 +794,46 @@ pub struct GcAuditPayloadV1 {
     #[norito(default)]
     pub blocked_reason: Option<String>,
 }
-
+impl GcAuditPayloadV1 {
+    /// Validate canonical GC reason, provider, and outcome invariants.
+    pub fn validate(&self) -> Result<(), RepairValidationError> {
+        if self.version != GC_AUDIT_PAYLOAD_VERSION_V1 {
+            return Err(RepairValidationError::UnsupportedVersion {
+                field: "GcAuditPayloadV1",
+                version: self.version,
+            });
+        }
+        ensure_digest(&self.manifest_digest, "manifest_digest")?;
+        ensure_timestamp(self.evicted_at_unix, "evicted_at_unix")?;
+        validate_optional_string(&self.reason, "reason")?;
+        let provider_missing = match self.reason.as_str() {
+            GC_AUDIT_REASON_RETENTION_EXPIRED_V1 => false,
+            GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1 => true,
+            _ => return Err(RepairValidationError::InvalidGcAuditReason),
+        };
+        if provider_missing != self.provider_id.iter().all(|byte| *byte == 0) {
+            return Err(RepairValidationError::InvalidGcAuditProviderBinding);
+        }
+        if let Some(reason) = self.blocked_reason.as_deref() {
+            validate_optional_string(reason, "blocked_reason")?;
+            if !matches!(
+                reason,
+                GC_AUDIT_BLOCKED_REPAIR_ACTIVE_V1
+                    | GC_AUDIT_BLOCKED_DEAL_ACTIVE_V1
+                    | GC_AUDIT_BLOCKED_SHARED_CHUNKS_V1
+            ) {
+                return Err(RepairValidationError::InvalidGcAuditBlockedReason);
+            }
+            if self.freed_bytes != 0 {
+                return Err(RepairValidationError::InvalidGcAuditFreedBytes);
+            }
+        }
+        Ok(())
+    }
+}
 /// Canonical audit event emitted for GC/retention actions.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::GcAuditEventV1")]
 #[derive(
     Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
 )]
@@ -807,8 +845,39 @@ pub struct GcAuditEventV1 {
     /// GC eviction payload.
     pub payload: GcAuditPayloadV1,
 }
-
+impl GcAuditEventV1 {
+    /// Validate the canonical audit envelope and its payload binding.
+    pub fn validate(&self) -> Result<(), RepairValidationError> {
+        if self.version != GC_AUDIT_EVENT_VERSION_V1 {
+            return Err(RepairValidationError::UnsupportedVersion {
+                field: "GcAuditEventV1",
+                version: self.version,
+            });
+        }
+        self.payload.validate()?;
+        validate_audit_header(
+            &self.header,
+            self.payload.evicted_at_unix,
+            GC_AUDIT_SIGNER_V1,
+            gc_audit_payload_digest_v1(&self.payload)?,
+        )
+    }
+}
+/// Compute the canonical header-bearing digest for a repair audit payload.
+pub fn repair_audit_payload_digest_v1(
+    payload: &RepairTaskEventV1,
+) -> Result<[u8; 32], RepairValidationError> {
+    canonical_audit_payload_digest("repair task event", payload)
+}
+/// Compute the canonical header-bearing digest for a GC audit payload.
+pub fn gc_audit_payload_digest_v1(
+    payload: &GcAuditPayloadV1,
+) -> Result<[u8; 32], RepairValidationError> {
+    canonical_audit_payload_digest("GC audit payload", payload)
+}
 /// Governance policy applied to repair escalations and slash proposals.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairEscalationPolicyV1")]
 #[derive(
     Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
 )]
@@ -823,10 +892,9 @@ pub struct RepairEscalationPolicyV1 {
     pub dispute_window_secs: u64,
     /// Appeal window in seconds after approval before a decision is final.
     pub appeal_window_secs: u64,
-    /// Maximum slash penalty allowed for repair escalations (nano-XOR).
-    pub max_penalty_nano: u128,
+    /// Maximum exact XOR-denominated slash penalty allowed for repair escalations.
+    pub max_penalty: XorQuantity,
 }
-
 impl RepairEscalationPolicyV1 {
     /// Validate the governance policy payload.
     pub fn validate(&self) -> Result<(), RepairValidationError> {
@@ -844,11 +912,15 @@ impl RepairEscalationPolicyV1 {
         if self.minimum_voters == 0 {
             return Err(RepairValidationError::InvalidMinimumVoters);
         }
+        if self.max_penalty.is_zero() {
+            return Err(RepairValidationError::InvalidMaxPenalty);
+        }
         Ok(())
     }
 }
-
 /// Governance approval summary attached to an escalation proposal.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairEscalationApprovalV1")]
 #[derive(
     Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
 )]
@@ -866,7 +938,6 @@ pub struct RepairEscalationApprovalV1 {
     /// Unix timestamp (seconds) when the decision became final after appeals.
     pub finalized_at_unix: u64,
 }
-
 impl RepairEscalationApprovalV1 {
     /// Validate the approval summary payload.
     pub fn validate(&self) -> Result<(), RepairValidationError> {
@@ -895,8 +966,9 @@ impl RepairEscalationApprovalV1 {
         Ok(())
     }
 }
-
 /// Slash proposal generated after a repair escalation.
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "sorafs_manifest::repair::RepairSlashProposalV1")]
 #[derive(
     Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize, JsonSerialize, JsonDeserialize,
 )]
@@ -911,8 +983,8 @@ pub struct RepairSlashProposalV1 {
     pub manifest_digest: [u8; 32],
     /// Auditor submitting the proposal.
     pub auditor_account: String,
-    /// Proposed bond penalty (nano-XOR).
-    pub proposed_penalty_nano: u128,
+    /// Proposed exact XOR-denominated bond penalty.
+    pub proposed_penalty: XorQuantity,
     /// Unix timestamp when the proposal was created.
     pub submitted_at_unix: u64,
     /// Human-readable rationale for governance review.
@@ -921,7 +993,6 @@ pub struct RepairSlashProposalV1 {
     #[norito(default)]
     pub approval: Option<RepairEscalationApprovalV1>,
 }
-
 impl RepairSlashProposalV1 {
     /// Validate the slash proposal payload.
     pub fn validate(&self) -> Result<(), RepairValidationError> {
@@ -942,7 +1013,7 @@ impl RepairSlashProposalV1 {
                 max: MAX_STRING_BYTES,
             });
         }
-        if self.proposed_penalty_nano == 0 {
+        if self.proposed_penalty.is_zero() {
             return Err(RepairValidationError::InvalidPenalty);
         }
         ensure_timestamp(self.submitted_at_unix, "submitted_at_unix")?;
@@ -960,105 +1031,6 @@ impl RepairSlashProposalV1 {
         Ok(())
     }
 }
-
-/// Signature envelope used by auditors.
-#[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
-pub struct AuditorSignatureV1 {
-    /// Signature algorithm identifier.
-    pub algorithm: SignatureAlgorithm,
-    /// Public key bytes corresponding to the signing key.
-    pub public_key: Vec<u8>,
-    /// Raw signature bytes.
-    pub signature: Vec<u8>,
-}
-
-impl AuditorSignatureV1 {
-    fn validate(&self) -> Result<(), RepairValidationError> {
-        if self.public_key.is_empty() {
-            return Err(RepairValidationError::InvalidPublicKey);
-        }
-        if self.signature.is_empty() {
-            return Err(RepairValidationError::InvalidSignature);
-        }
-        Ok(())
-    }
-}
-
-/// Payloads supported inside a signed auditor request.
-#[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
-#[norito(tag = "kind", content = "payload")]
-pub enum SignedAuditorRequestPayloadV1 {
-    /// Submit a new repair report.
-    #[norito(rename = "repair_report")]
-    RepairReport(RepairReportV1),
-    /// Submit a slash proposal linked to an escalation.
-    #[norito(rename = "slash_proposal")]
-    SlashProposal(RepairSlashProposalV1),
-}
-
-impl SignedAuditorRequestPayloadV1 {
-    fn auditor_account(&self) -> &str {
-        match self {
-            Self::RepairReport(report) => &report.auditor_account,
-            Self::SlashProposal(proposal) => &proposal.auditor_account,
-        }
-    }
-
-    fn validate_inner(&self) -> Result<(), RepairValidationError> {
-        match self {
-            Self::RepairReport(report) => report.validate(),
-            Self::SlashProposal(proposal) => proposal.validate(),
-        }
-    }
-}
-
-/// Signed envelope authorising an auditor action.
-#[derive(Clone, Debug, PartialEq, Eq, NoritoSerialize, NoritoDeserialize)]
-pub struct SignedAuditorRequestV1 {
-    /// Schema version (`SIGNED_AUDITOR_REQUEST_VERSION_V1`).
-    pub version: u8,
-    /// Auditor account submitting the request (I105 string form).
-    pub auditor_account: String,
-    /// Monotonic nonce used for replay protection.
-    pub nonce: u64,
-    /// Wrapped payload (`RepairReport` or `RepairSlashProposal`).
-    pub payload: SignedAuditorRequestPayloadV1,
-    /// Signature authenticating the payload.
-    pub signature: AuditorSignatureV1,
-}
-
-impl SignedAuditorRequestV1 {
-    /// Validate the signed request envelope.
-    pub fn validate(&self) -> Result<(), RepairValidationError> {
-        if self.version != SIGNED_AUDITOR_REQUEST_VERSION_V1 {
-            return Err(RepairValidationError::UnsupportedVersion {
-                field: "SignedAuditorRequestV1",
-                version: self.version,
-            });
-        }
-        validate_non_empty_string(&self.auditor_account, "auditor_account")?;
-        if self.auditor_account.len() > MAX_STRING_BYTES {
-            return Err(RepairValidationError::StringTooLong {
-                field: "auditor_account",
-                length: self.auditor_account.len(),
-                max: MAX_STRING_BYTES,
-            });
-        }
-        if self.nonce == 0 {
-            return Err(RepairValidationError::InvalidNonce);
-        }
-        self.payload.validate_inner()?;
-        if self.payload.auditor_account() != self.auditor_account {
-            return Err(RepairValidationError::EnvelopeAccountMismatch {
-                envelope: self.auditor_account.clone(),
-                payload: self.payload.auditor_account().to_owned(),
-            });
-        }
-        self.signature.validate()?;
-        Ok(())
-    }
-}
-
 /// Errors emitted while validating repair payloads.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum RepairValidationError {
@@ -1132,6 +1104,9 @@ pub enum RepairValidationError {
     /// Proposed penalty must be positive.
     #[error("proposed penalty must be greater than zero")]
     InvalidPenalty,
+    /// Maximum policy penalty must be positive.
+    #[error("maximum penalty must be greater than zero")]
+    InvalidMaxPenalty,
     /// Approval quorum exceeds basis point bounds.
     #[error("quorum_bps must be within 0..=10_000 (got {quorum_bps})")]
     InvalidQuorumBps {
@@ -1144,20 +1119,75 @@ pub enum RepairValidationError {
     /// Approval vote counts invalid.
     #[error("approval vote counts must be non-zero")]
     InvalidVoteCount,
-    /// Auditor signature public key missing.
-    #[error("auditor signature public key must not be empty")]
-    InvalidPublicKey,
-    /// Auditor signature payload missing.
-    #[error("auditor signature must not be empty")]
-    InvalidSignature,
-    /// Auditor request nonce invalid.
-    #[error("nonce must be greater than zero")]
-    InvalidNonce,
-    /// Envelope and payload auditor accounts disagree.
-    #[error("auditor account mismatch between envelope ({envelope}) and payload ({payload})")]
-    EnvelopeAccountMismatch { envelope: String, payload: String },
+    /// Canonical audit payload encoding failed.
+    #[error("failed to encode canonical {payload} audit payload: {reason}")]
+    AuditPayloadEncoding {
+        /// Logical payload type.
+        payload: &'static str,
+        /// Norito encoding failure.
+        reason: String,
+    },
+    /// Audit header ordering, timestamp, signer, or digest binding is invalid.
+    #[error("invalid audit header: {reason}")]
+    InvalidAuditHeader {
+        /// Stable rejected invariant.
+        reason: &'static str,
+    },
+    /// GC reason is outside the canonical first-release reason set.
+    #[error("GC audit reason is not canonical")]
+    InvalidGcAuditReason,
+    /// GC blocked reason is outside the canonical first-release reason set.
+    #[error("GC audit blocked reason is not canonical")]
+    InvalidGcAuditBlockedReason,
+    /// GC provider presence does not match the reason label.
+    #[error("GC audit provider identifier does not match the reason label")]
+    InvalidGcAuditProviderBinding,
+    /// A blocked GC outcome reported freed bytes.
+    #[error("blocked GC audit outcomes must report zero freed_bytes")]
+    InvalidGcAuditFreedBytes,
 }
-
+fn canonical_audit_payload_digest<T: norito::core::NoritoSerialize>(
+    payload_name: &'static str,
+    payload: &T,
+) -> Result<[u8; 32], RepairValidationError> {
+    let bytes = norito::encode_canonical(payload).map_err(|err| {
+        RepairValidationError::AuditPayloadEncoding {
+            payload: payload_name,
+            reason: err.to_string(),
+        }
+    })?;
+    Ok(*blake3::hash(&bytes).as_bytes())
+}
+fn validate_audit_header(
+    header: &SorafsAuditHeaderV1,
+    expected_timestamp: u64,
+    expected_signer: &str,
+    expected_payload_digest: [u8; 32],
+) -> Result<(), RepairValidationError> {
+    if header.sequence == 0 {
+        return Err(RepairValidationError::InvalidAuditHeader {
+            reason: "sequence must be non-zero",
+        });
+    }
+    ensure_timestamp(header.occurred_at_unix, "audit occurred_at_unix")?;
+    validate_optional_string(&header.signer, "audit signer")?;
+    if header.occurred_at_unix != expected_timestamp {
+        return Err(RepairValidationError::InvalidAuditHeader {
+            reason: "timestamp does not match payload",
+        });
+    }
+    if header.signer != expected_signer {
+        return Err(RepairValidationError::InvalidAuditHeader {
+            reason: "signer does not match payload actor",
+        });
+    }
+    if header.payload_digest != expected_payload_digest {
+        return Err(RepairValidationError::InvalidAuditHeader {
+            reason: "payload digest mismatch",
+        });
+    }
+    Ok(())
+}
 fn validate_non_empty_string(
     value: &str,
     field: &'static str,
@@ -1170,7 +1200,6 @@ fn validate_non_empty_string(
     }
     Ok(())
 }
-
 fn validate_optional_string(value: &str, field: &'static str) -> Result<(), RepairValidationError> {
     validate_non_empty_string(value, field)?;
     if value.len() > MAX_STRING_BYTES {
@@ -1182,56 +1211,73 @@ fn validate_optional_string(value: &str, field: &'static str) -> Result<(), Repa
     }
     Ok(())
 }
-
 fn ensure_timestamp(timestamp: u64, field: &'static str) -> Result<(), RepairValidationError> {
     if timestamp == 0 {
         return Err(RepairValidationError::InvalidTimestamp { field, timestamp });
     }
     Ok(())
 }
-
 fn ensure_digest(digest: &[u8; 32], field: &'static str) -> Result<(), RepairValidationError> {
     if digest.iter().all(|byte| *byte == 0) {
         return Err(RepairValidationError::EmptyString { field });
     }
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use norito::codec::{Decode, Encode};
-
     fn provider_id() -> [u8; 32] {
         [0xAA; 32]
     }
-
     fn manifest_digest() -> [u8; 32] {
         [0xBB; 32]
     }
-
     fn sample_evidence() -> RepairEvidenceV1 {
         RepairEvidenceV1 {
             version: REPAIR_EVIDENCE_VERSION_V1,
             manifest_digest: manifest_digest(),
             provider_id: provider_id(),
             por_history_id: Some(42),
-            cause: RepairCauseV1::PorFailure {
+            cause: RepairCauseV1::PorFailure(RepairPorFailureCauseV1 {
                 challenge_id: [0xCC; 32],
                 failed_samples: 4,
                 proof_digest: None,
-            },
+            }),
             evidence_json: None,
             notes: Some("provider reported disk failure".into()),
         }
     }
-
+    fn sample_escalation_policy(max_penalty: &str) -> RepairEscalationPolicyV1 {
+        RepairEscalationPolicyV1 {
+            version: REPAIR_ESCALATION_POLICY_VERSION_V1,
+            quorum_bps: 6_667,
+            minimum_voters: 3,
+            dispute_window_secs: 86_400,
+            appeal_window_secs: 604_800,
+            max_penalty: max_penalty.parse().expect("canonical XOR maximum penalty"),
+        }
+    }
+    fn sample_slash_proposal(proposed_penalty: &str) -> RepairSlashProposalV1 {
+        RepairSlashProposalV1 {
+            version: REPAIR_SLASH_PROPOSAL_VERSION_V1,
+            ticket_id: RepairTicketId("REP-351".into()),
+            provider_id: provider_id(),
+            manifest_digest: manifest_digest(),
+            auditor_account: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
+            proposed_penalty: proposed_penalty
+                .parse()
+                .expect("canonical XOR proposed penalty"),
+            submitted_at_unix: 1_704_361_600,
+            rationale: "Repeated PoR failures beyond SLA".into(),
+            approval: None,
+        }
+    }
     #[test]
     fn ticket_validation_succeeds() {
         let id = RepairTicketId("REP-351".into());
         assert!(id.validate().is_ok());
     }
-
     #[test]
     fn ticket_validation_rejects_lowercase() {
         let id = RepairTicketId("rep-351".into());
@@ -1240,26 +1286,73 @@ mod tests {
             Err(RepairValidationError::InvalidTicketId { .. })
         ));
     }
-
+    #[test]
+    fn borrowed_ticket_validation_rejects_before_ownership() {
+        assert!(RepairTicketId::is_valid_str("REP-351"));
+        assert!(!RepairTicketId::is_valid_str(""));
+        assert!(!RepairTicketId::is_valid_str("rep-351"));
+        assert!(!RepairTicketId::is_valid_str(
+            &"A".repeat(MAX_STRING_BYTES + 1)
+        ));
+    }
     #[test]
     fn evidence_validation_succeeds() {
         let evidence = sample_evidence();
         assert!(evidence.validate().is_ok());
     }
-
+    #[test]
+    fn evidence_norito_roundtrips() {
+        let evidence = sample_evidence();
+        let bytes = norito::to_bytes(&evidence).expect("encode evidence");
+        let decoded: RepairEvidenceV1 = norito::decode_from_bytes(&bytes).expect("decode evidence");
+        assert_eq!(decoded, evidence);
+    }
+    #[test]
+    fn pdp_failure_evidence_is_typed_bounded_and_roundtrips() {
+        let evidence = RepairEvidenceV1 {
+            version: REPAIR_EVIDENCE_VERSION_V1,
+            manifest_digest: manifest_digest(),
+            provider_id: provider_id(),
+            por_history_id: None,
+            cause: RepairCauseV1::PdpFailure(RepairPdpFailureCauseV1 {
+                challenge_id: [0xCD; 32],
+                epoch_id: 7,
+                failed_samples: 4,
+                proof_digest: Some([0xCE; 32]),
+                failure_kind: RepairPdpFailureKindV1::InvalidProof,
+            }),
+            evidence_json: None,
+            notes: Some("pdp_failure".to_owned()),
+        };
+        evidence.validate().expect("valid PDP failure evidence");
+        let encoded = norito::to_bytes(&evidence).expect("encode PDP failure evidence");
+        let decoded: RepairEvidenceV1 =
+            norito::decode_from_bytes(&encoded).expect("decode PDP failure evidence");
+        assert_eq!(decoded, evidence);
+        for (index, mut invalid) in [evidence.clone(), evidence.clone()].into_iter().enumerate() {
+            let RepairCauseV1::PdpFailure(cause) = &mut invalid.cause else {
+                unreachable!();
+            };
+            if index == 0 {
+                cause.epoch_id = 0;
+            } else {
+                cause.failed_samples = 0;
+            }
+            assert!(invalid.validate().is_err());
+        }
+    }
     #[test]
     fn report_validation_succeeds() {
         let report = RepairReportV1 {
             version: REPAIR_REPORT_VERSION_V1,
             ticket_id: RepairTicketId("REP-351".into()),
-            auditor_account: "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB".into(),
+            auditor_account: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
             submitted_at_unix: 1_704_361_600,
             evidence: sample_evidence(),
             notes: Some("auto-generated from PoR pipeline".into()),
         };
         assert!(report.validate().is_ok());
     }
-
     #[test]
     fn task_state_transitions_validate() {
         let queued = RepairTaskStateV1::Queued(QueuedRepairStateV1 {
@@ -1267,14 +1360,12 @@ mod tests {
             sla_deadline_unix: Some(2),
         });
         assert!(queued.validate().is_ok());
-
         let in_progress = RepairTaskStateV1::InProgress(InProgressRepairStateV1 {
             queued_at_unix: 1,
             started_at_unix: 2,
             repair_agent: Some("sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D".into()),
         });
         assert!(in_progress.validate().is_ok());
-
         let completed = RepairTaskStateV1::Completed(CompletedRepairStateV1 {
             queued_at_unix: 1,
             started_at_unix: 2,
@@ -1283,7 +1374,6 @@ mod tests {
         });
         assert!(completed.validate().is_ok());
     }
-
     #[test]
     fn task_record_validation_succeeds() {
         let record = RepairTaskRecordV1 {
@@ -1291,7 +1381,7 @@ mod tests {
             ticket_id: RepairTicketId("REP-351".into()),
             manifest_digest: manifest_digest(),
             provider_id: provider_id(),
-            auditor_account: "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB".into(),
+            auditor_account: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
             state: RepairTaskStateV1::Queued(QueuedRepairStateV1 {
                 queued_at_unix: 1,
                 sla_deadline_unix: Some(2),
@@ -1303,23 +1393,134 @@ mod tests {
         };
         assert!(record.validate().is_ok());
     }
-
     #[test]
     fn slash_proposal_validation_succeeds() {
-        let proposal = RepairSlashProposalV1 {
+        let proposal = sample_slash_proposal("1000000000");
+        assert!(proposal.validate().is_ok());
+    }
+    #[test]
+    fn repair_escalation_xor_penalties_roundtrip_exactly() {
+        let maximum = "6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824.503042047";
+        let policy = sample_escalation_policy(maximum);
+        let proposal = sample_slash_proposal("340282366920938463463374607431768211456.000000001");
+        let policy_bytes = norito::to_bytes(&policy).expect("encode escalation policy");
+        let decoded_policy: RepairEscalationPolicyV1 =
+            norito::decode_from_bytes(&policy_bytes).expect("decode escalation policy");
+        assert_eq!(decoded_policy, policy);
+        let proposal_bytes = norito::to_bytes(&proposal).expect("encode slash proposal");
+        let decoded_proposal: RepairSlashProposalV1 =
+            norito::decode_from_bytes(&proposal_bytes).expect("decode slash proposal");
+        assert_eq!(decoded_proposal, proposal);
+        let policy_json = norito::json::to_string(&policy).expect("encode escalation policy JSON");
+        assert!(policy_json.contains(&format!("\"max_penalty\":\"{maximum}\"")));
+        let decoded_policy: RepairEscalationPolicyV1 =
+            norito::json::from_str(&policy_json).expect("decode escalation policy JSON");
+        assert_eq!(decoded_policy, policy);
+        let proposal_json = norito::json::to_string(&proposal).expect("encode slash proposal JSON");
+        assert!(proposal_json.contains(
+            "\"proposed_penalty\":\"340282366920938463463374607431768211456.000000001\""
+        ));
+        let decoded_proposal: RepairSlashProposalV1 =
+            norito::json::from_str(&proposal_json).expect("decode slash proposal JSON");
+        assert_eq!(decoded_proposal, proposal);
+    }
+    #[test]
+    fn repair_escalation_xor_penalty_json_rejects_adversarial_values() {
+        let policy_json =
+            norito::json::to_string(&sample_escalation_policy("1")).expect("encode policy JSON");
+        let proposal_json =
+            norito::json::to_string(&sample_slash_proposal("1")).expect("encode proposal JSON");
+        let overflow = "6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042048";
+        let invalid_json_values = [
+            "\"0.0000000001\"".to_owned(),
+            "\"-1\"".to_owned(),
+            "\"01\"".to_owned(),
+            "\"1.0\"".to_owned(),
+            "\"+1\"".to_owned(),
+            "\"1e3\"".to_owned(),
+            "\"not-a-quantity\"".to_owned(),
+            "1".to_owned(),
+            format!("\"{overflow}\""),
+        ];
+        for invalid in invalid_json_values {
+            let forged_policy = policy_json.replace(
+                "\"max_penalty\":\"1\"",
+                &format!("\"max_penalty\":{invalid}"),
+            );
+            assert_ne!(forged_policy, policy_json, "policy fixture must be mutated");
+            assert!(
+                norito::json::from_str::<RepairEscalationPolicyV1>(&forged_policy).is_err(),
+                "policy accepted adversarial max_penalty {invalid}"
+            );
+            let forged_proposal = proposal_json.replace(
+                "\"proposed_penalty\":\"1\"",
+                &format!("\"proposed_penalty\":{invalid}"),
+            );
+            assert_ne!(
+                forged_proposal, proposal_json,
+                "proposal fixture must be mutated"
+            );
+            assert!(
+                norito::json::from_str::<RepairSlashProposalV1>(&forged_proposal).is_err(),
+                "proposal accepted adversarial proposed_penalty {invalid}"
+            );
+        }
+    }
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "sorafs_manifest::repair::tests::RawQuantityEscalationPolicyV1")]
+    #[derive(NoritoSerialize)]
+    struct RawQuantityEscalationPolicyV1 {
+        version: u8,
+        quorum_bps: u16,
+        minimum_voters: u32,
+        dispute_window_secs: u64,
+        appeal_window_secs: u64,
+        max_penalty: Quantity,
+    }
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "sorafs_manifest::repair::tests::RawQuantitySlashProposalV1")]
+    #[derive(NoritoSerialize)]
+    struct RawQuantitySlashProposalV1 {
+        version: u8,
+        ticket_id: RepairTicketId,
+        provider_id: [u8; 32],
+        manifest_digest: [u8; 32],
+        auditor_account: String,
+        proposed_penalty: Quantity,
+        submitted_at_unix: u64,
+        rationale: String,
+        approval: Option<RepairEscalationApprovalV1>,
+    }
+    #[test]
+    fn repair_escalation_norito_rejects_generic_scale_ten_quantities() {
+        let too_precise: Quantity = "0.0000000001"
+            .parse()
+            .expect("generic quantity permits scale ten");
+        let forged_policy = RawQuantityEscalationPolicyV1 {
+            version: REPAIR_ESCALATION_POLICY_VERSION_V1,
+            quorum_bps: 6_667,
+            minimum_voters: 3,
+            dispute_window_secs: 86_400,
+            appeal_window_secs: 604_800,
+            max_penalty: too_precise.clone(),
+        };
+        let policy_bytes = norito::to_bytes(&forged_policy).expect("encode raw quantity policy");
+        assert!(norito::decode_from_bytes::<RepairEscalationPolicyV1>(&policy_bytes).is_err());
+        let forged_proposal = RawQuantitySlashProposalV1 {
             version: REPAIR_SLASH_PROPOSAL_VERSION_V1,
             ticket_id: RepairTicketId("REP-351".into()),
             provider_id: provider_id(),
             manifest_digest: manifest_digest(),
-            auditor_account: "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB".into(),
-            proposed_penalty_nano: 1_000_000_000,
+            auditor_account: "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".into(),
+            proposed_penalty: too_precise,
             submitted_at_unix: 1_704_361_600,
             rationale: "Repeated PoR failures beyond SLA".into(),
             approval: None,
         };
-        assert!(proposal.validate().is_ok());
+        let proposal_bytes =
+            norito::to_bytes(&forged_proposal).expect("encode raw quantity slash proposal");
+        assert!(norito::decode_from_bytes::<RepairSlashProposalV1>(&proposal_bytes).is_err());
     }
-
     #[test]
     fn escalation_approval_validation_succeeds() {
         let approval = RepairEscalationApprovalV1 {
@@ -1332,20 +1533,26 @@ mod tests {
         };
         assert!(approval.validate().is_ok());
     }
-
     #[test]
     fn escalation_policy_validation_succeeds() {
+        let policy = sample_escalation_policy("1000");
+        assert!(policy.validate().is_ok());
+    }
+    #[test]
+    fn escalation_policy_validation_rejects_zero_maximum_penalty() {
         let policy = RepairEscalationPolicyV1 {
             version: REPAIR_ESCALATION_POLICY_VERSION_V1,
             quorum_bps: 6_667,
             minimum_voters: 3,
             dispute_window_secs: 86_400,
             appeal_window_secs: 604_800,
-            max_penalty_nano: 1_000,
+            max_penalty: XorQuantity::zero(),
         };
-        assert!(policy.validate().is_ok());
+        assert_eq!(
+            policy.validate(),
+            Err(RepairValidationError::InvalidMaxPenalty)
+        );
     }
-
     #[test]
     fn escalation_approval_validation_rejects_empty_votes() {
         let approval = RepairEscalationApprovalV1 {
@@ -1361,15 +1568,6 @@ mod tests {
             Err(RepairValidationError::InvalidVoteCount)
         ));
     }
-
-    fn sample_signature() -> AuditorSignatureV1 {
-        AuditorSignatureV1 {
-            algorithm: SignatureAlgorithm::Ed25519,
-            public_key: vec![1u8; 32],
-            signature: vec![2u8; 64],
-        }
-    }
-
     #[test]
     fn task_event_validation_succeeds() {
         let event = RepairTaskEventV1 {
@@ -1384,7 +1582,6 @@ mod tests {
         };
         assert!(event.validate().is_ok());
     }
-
     #[test]
     fn task_event_rejects_blank_actor() {
         let event = RepairTaskEventV1 {
@@ -1402,7 +1599,6 @@ mod tests {
             Err(RepairValidationError::BlankString { field: "actor" })
         ));
     }
-
     #[test]
     fn task_event_rejects_empty_manifest_digest() {
         let event = RepairTaskEventV1 {
@@ -1422,7 +1618,6 @@ mod tests {
             })
         ));
     }
-
     #[test]
     fn task_event_rejects_empty_provider_id() {
         let event = RepairTaskEventV1 {
@@ -1442,109 +1637,9 @@ mod tests {
             })
         ));
     }
-
-    #[test]
-    fn signed_auditor_request_validation_succeeds() {
-        let report = RepairReportV1 {
-            version: REPAIR_REPORT_VERSION_V1,
-            ticket_id: RepairTicketId("REP-351".into()),
-            auditor_account: "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB".into(),
-            submitted_at_unix: 1_704_361_600,
-            evidence: sample_evidence(),
-            notes: None,
-        };
-        let envelope = SignedAuditorRequestV1 {
-            version: SIGNED_AUDITOR_REQUEST_VERSION_V1,
-            auditor_account: "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB".into(),
-            nonce: 42,
-            payload: SignedAuditorRequestPayloadV1::RepairReport(report),
-            signature: sample_signature(),
-        };
-        assert!(envelope.validate().is_ok());
-    }
-
-    #[test]
-    fn signed_auditor_request_rejects_account_mismatch() {
-        let report = RepairReportV1 {
-            version: REPAIR_REPORT_VERSION_V1,
-            ticket_id: RepairTicketId("REP-351".into()),
-            auditor_account: "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB".into(),
-            submitted_at_unix: 1_704_361_600,
-            evidence: sample_evidence(),
-            notes: None,
-        };
-        let envelope = SignedAuditorRequestV1 {
-            version: SIGNED_AUDITOR_REQUEST_VERSION_V1,
-            auditor_account: "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D".into(),
-            nonce: 7,
-            payload: SignedAuditorRequestPayloadV1::RepairReport(report),
-            signature: sample_signature(),
-        };
-        assert!(matches!(
-            envelope.validate(),
-            Err(RepairValidationError::EnvelopeAccountMismatch { .. })
-        ));
-    }
-
-    #[test]
-    fn worker_signature_payload_validation_succeeds() {
-        let payload = RepairWorkerSignaturePayloadV1 {
-            version: REPAIR_WORKER_SIGNATURE_VERSION_V1,
-            ticket_id: RepairTicketId("REP-500".into()),
-            manifest_digest: manifest_digest(),
-            provider_id: provider_id(),
-            worker_id: "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE".into(),
-            idempotency_key: "claim-500".into(),
-            action: RepairWorkerActionV1::Claim {
-                claimed_at_unix: 1_704_361_700,
-            },
-        };
-        assert!(payload.validate().is_ok());
-    }
-
-    #[test]
-    fn worker_signature_payload_rejects_blank_reason() {
-        let payload = RepairWorkerSignaturePayloadV1 {
-            version: REPAIR_WORKER_SIGNATURE_VERSION_V1,
-            ticket_id: RepairTicketId("REP-501".into()),
-            manifest_digest: manifest_digest(),
-            provider_id: provider_id(),
-            worker_id: "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE".into(),
-            idempotency_key: "fail-501".into(),
-            action: RepairWorkerActionV1::Fail {
-                failed_at_unix: 1_704_361_800,
-                reason: " ".into(),
-            },
-        };
-        assert!(matches!(
-            payload.validate(),
-            Err(RepairValidationError::BlankString { field: "reason" })
-        ));
-    }
-
-    #[test]
-    fn worker_signature_payload_rejects_empty_manifest_digest() {
-        let payload = RepairWorkerSignaturePayloadV1 {
-            version: REPAIR_WORKER_SIGNATURE_VERSION_V1,
-            ticket_id: RepairTicketId("REP-502".into()),
-            manifest_digest: [0u8; 32],
-            provider_id: provider_id(),
-            worker_id: "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE".into(),
-            idempotency_key: "claim-502".into(),
-            action: RepairWorkerActionV1::Claim {
-                claimed_at_unix: 1_704_361_900,
-            },
-        };
-        assert!(matches!(
-            payload.validate(),
-            Err(RepairValidationError::EmptyString {
-                field: "manifest_digest"
-            })
-        ));
-    }
-
     #[test]
     fn repair_audit_event_roundtrips() {
+        let actor = "sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE";
         let payload = RepairTaskEventV1 {
             version: REPAIR_TASK_EVENT_VERSION_V1,
             ticket_id: RepairTicketId("REP-600".into()),
@@ -1552,15 +1647,14 @@ mod tests {
             provider_id: provider_id(),
             status: RepairTaskStatusV1::Queued,
             occurred_at_unix: 1_704_400_000,
-            actor: Some("sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE".into()),
+            actor: Some(actor.into()),
             message: Some("queued".into()),
         };
-        let digest = iroha_crypto::Hash::new(payload.encode());
         let header = SorafsAuditHeaderV1 {
             sequence: 7,
             occurred_at_unix: 1_704_400_000,
-            signer: "sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB".into(),
-            payload_digest: *digest.as_ref(),
+            signer: actor.into(),
+            payload_digest: repair_audit_payload_digest_v1(&payload).expect("audit digest"),
         };
         let event = RepairAuditEventV1 {
             version: REPAIR_AUDIT_EVENT_VERSION_V1,
@@ -1571,8 +1665,21 @@ mod tests {
         let mut input = bytes.as_slice();
         let decoded = RepairAuditEventV1::decode(&mut input).expect("decode repair audit event");
         assert_eq!(decoded, event);
+        decoded.validate().expect("validate repair audit event");
+        for flags in crate::canonical_test_support::supported_layouts() {
+            let _ambient = norito::core::DecodeFlagsGuard::enter(flags);
+            assert_eq!(
+                repair_audit_payload_digest_v1(&event.payload).expect("canonical audit identity"),
+                event.header.payload_digest
+            );
+            event
+                .validate()
+                .expect("audit remains valid under every layout");
+            let mut substituted = event.clone();
+            substituted.payload.message = Some("substituted".into());
+            assert!(substituted.validate().is_err());
+        }
     }
-
     #[test]
     fn gc_audit_event_roundtrips() {
         let payload = GcAuditPayloadV1 {
@@ -1584,12 +1691,11 @@ mod tests {
             reason: "retention_expired".into(),
             blocked_reason: None,
         };
-        let digest = iroha_crypto::Hash::new(payload.encode());
         let header = SorafsAuditHeaderV1 {
             sequence: 8,
             occurred_at_unix: 1_704_400_100,
-            signer: "operator#sora".into(),
-            payload_digest: *digest.as_ref(),
+            signer: GC_AUDIT_SIGNER_V1.into(),
+            payload_digest: gc_audit_payload_digest_v1(&payload).expect("audit digest"),
         };
         let event = GcAuditEventV1 {
             version: GC_AUDIT_EVENT_VERSION_V1,
@@ -1600,5 +1706,180 @@ mod tests {
         let mut input = bytes.as_slice();
         let decoded = GcAuditEventV1::decode(&mut input).expect("decode gc audit event");
         assert_eq!(decoded, event);
+        decoded.validate().expect("validate GC audit event");
+        for flags in crate::canonical_test_support::supported_layouts() {
+            let _ambient = norito::core::DecodeFlagsGuard::enter(flags);
+            assert_eq!(
+                gc_audit_payload_digest_v1(&event.payload).expect("canonical GC audit identity"),
+                event.header.payload_digest
+            );
+            event
+                .validate()
+                .expect("GC audit remains valid under every layout");
+            let mut substituted = event.clone();
+            substituted.payload.freed_bytes += 1;
+            assert!(substituted.validate().is_err());
+        }
     }
+    #[test]
+    fn repair_audit_event_rejects_header_tampering() {
+        let payload = RepairTaskEventV1 {
+            version: REPAIR_TASK_EVENT_VERSION_V1,
+            ticket_id: RepairTicketId("REP-601".into()),
+            manifest_digest: manifest_digest(),
+            provider_id: provider_id(),
+            status: RepairTaskStatusV1::Queued,
+            occurred_at_unix: 1_704_400_001,
+            actor: None,
+            message: None,
+        };
+        let event = RepairAuditEventV1 {
+            version: REPAIR_AUDIT_EVENT_VERSION_V1,
+            header: SorafsAuditHeaderV1 {
+                sequence: 1,
+                occurred_at_unix: payload.occurred_at_unix,
+                signer: REPAIR_AUDIT_DEFAULT_SIGNER_V1.into(),
+                payload_digest: repair_audit_payload_digest_v1(&payload).expect("audit digest"),
+            },
+            payload,
+        };
+        event.validate().expect("valid audit event");
+        let mut zero_sequence = event.clone();
+        zero_sequence.header.sequence = 0;
+        assert!(matches!(
+            zero_sequence.validate(),
+            Err(RepairValidationError::InvalidAuditHeader { .. })
+        ));
+        let mut wrong_version = event.clone();
+        wrong_version.version = 2;
+        assert!(matches!(
+            wrong_version.validate(),
+            Err(RepairValidationError::UnsupportedVersion {
+                field: "RepairAuditEventV1",
+                version: 2
+            })
+        ));
+        let mut wrong_timestamp = event.clone();
+        wrong_timestamp.header.occurred_at_unix += 1;
+        assert!(matches!(
+            wrong_timestamp.validate(),
+            Err(RepairValidationError::InvalidAuditHeader { .. })
+        ));
+        let mut wrong_signer = event.clone();
+        wrong_signer.header.signer = "wrong-signer".into();
+        assert!(matches!(
+            wrong_signer.validate(),
+            Err(RepairValidationError::InvalidAuditHeader { .. })
+        ));
+        let mut wrong_digest = event;
+        wrong_digest.header.payload_digest[0] ^= 0x80;
+        assert!(matches!(
+            wrong_digest.validate(),
+            Err(RepairValidationError::InvalidAuditHeader { .. })
+        ));
+    }
+    #[test]
+    fn gc_audit_payload_rejects_reason_provider_and_outcome_drift() {
+        let valid = GcAuditPayloadV1 {
+            version: GC_AUDIT_PAYLOAD_VERSION_V1,
+            manifest_digest: manifest_digest(),
+            provider_id: provider_id(),
+            evicted_at_unix: 1_704_400_100,
+            freed_bytes: 4_096,
+            reason: GC_AUDIT_REASON_RETENTION_EXPIRED_V1.into(),
+            blocked_reason: None,
+        };
+        valid.validate().expect("valid GC payload");
+        let mut unknown_reason = valid.clone();
+        unknown_reason.reason = "operator_override".into();
+        assert_eq!(
+            unknown_reason.validate(),
+            Err(RepairValidationError::InvalidGcAuditReason)
+        );
+        let mut missing_provider = valid.clone();
+        missing_provider.provider_id = [0; 32];
+        assert_eq!(
+            missing_provider.validate(),
+            Err(RepairValidationError::InvalidGcAuditProviderBinding)
+        );
+        let mut unexpected_provider = valid.clone();
+        unexpected_provider.reason = GC_AUDIT_REASON_RETENTION_EXPIRED_PROVIDER_MISSING_V1.into();
+        assert_eq!(
+            unexpected_provider.validate(),
+            Err(RepairValidationError::InvalidGcAuditProviderBinding)
+        );
+        let mut unknown_blocked_reason = valid.clone();
+        unknown_blocked_reason.freed_bytes = 0;
+        unknown_blocked_reason.blocked_reason = Some("operator_hold".into());
+        assert_eq!(
+            unknown_blocked_reason.validate(),
+            Err(RepairValidationError::InvalidGcAuditBlockedReason)
+        );
+        let mut blocked_with_freed_bytes = valid.clone();
+        blocked_with_freed_bytes.blocked_reason = Some(GC_AUDIT_BLOCKED_REPAIR_ACTIVE_V1.into());
+        assert_eq!(
+            blocked_with_freed_bytes.validate(),
+            Err(RepairValidationError::InvalidGcAuditFreedBytes)
+        );
+        let mut zero_byte_eviction = valid;
+        zero_byte_eviction.freed_bytes = 0;
+        zero_byte_eviction
+            .validate()
+            .expect("empty manifests may be evicted without freeing payload bytes");
+    }
+    #[test]
+    fn gc_audit_event_rejects_header_tampering() {
+        let payload = GcAuditPayloadV1 {
+            version: GC_AUDIT_PAYLOAD_VERSION_V1,
+            manifest_digest: manifest_digest(),
+            provider_id: provider_id(),
+            evicted_at_unix: 1_704_400_200,
+            freed_bytes: 1,
+            reason: GC_AUDIT_REASON_RETENTION_EXPIRED_V1.into(),
+            blocked_reason: None,
+        };
+        let event = GcAuditEventV1 {
+            version: GC_AUDIT_EVENT_VERSION_V1,
+            header: SorafsAuditHeaderV1 {
+                sequence: 9,
+                occurred_at_unix: payload.evicted_at_unix,
+                signer: GC_AUDIT_SIGNER_V1.into(),
+                payload_digest: gc_audit_payload_digest_v1(&payload).expect("audit digest"),
+            },
+            payload,
+        };
+        event.validate().expect("valid GC audit event");
+        let mut wrong_version = event.clone();
+        wrong_version.version = 2;
+        assert!(matches!(
+            wrong_version.validate(),
+            Err(RepairValidationError::UnsupportedVersion {
+                field: "GcAuditEventV1",
+                version: 2
+            })
+        ));
+        let mut wrong_timestamp = event.clone();
+        wrong_timestamp.header.occurred_at_unix += 1;
+        assert!(matches!(
+            wrong_timestamp.validate(),
+            Err(RepairValidationError::InvalidAuditHeader { .. })
+        ));
+        let mut wrong_signer = event.clone();
+        wrong_signer.header.signer = REPAIR_AUDIT_DEFAULT_SIGNER_V1.into();
+        assert!(matches!(
+            wrong_signer.validate(),
+            Err(RepairValidationError::InvalidAuditHeader { .. })
+        ));
+        let mut wrong_digest = event;
+        wrong_digest.header.payload_digest[31] ^= 1;
+        assert!(matches!(
+            wrong_digest.validate(),
+            Err(RepairValidationError::InvalidAuditHeader { .. })
+        ));
+    }
+
+    include!("repair/captured_fixture_identity_tests.rs");
 }
+
+#[cfg(test)]
+include!("repair/captured_owner_identity_tests.rs");

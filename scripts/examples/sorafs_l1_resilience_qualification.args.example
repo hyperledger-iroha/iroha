@@ -1,0 +1,22 @@
+# Template only. Replace every path, deployment value, timestamp, artifact
+# digest, topology binding, and trusted signer key with one real qualification
+# capture. Qualification requires an external software Ed25519 receipt.
+
+--receipt
+artifacts/sorafs/production-readiness/l1-resilience/resilience-receipt.json
+--artifact-root
+artifacts/sorafs/production-readiness/l1-resilience
+--topology-qualification-summary
+artifacts/sorafs/production-readiness/l1-topology-qualification.json
+--deployment-id
+sorafs-mainnet-2026-07
+--environment
+production
+--now-unix
+1800900000
+--max-evidence-age-secs
+86400
+--trusted-public-key-hex
+1212121212121212121212121212121212121212121212121212121212121212
+--summary-out
+artifacts/sorafs/production-readiness/l1-resilience-qualification.json

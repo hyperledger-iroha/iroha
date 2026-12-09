@@ -1,0 +1,1035 @@
+# Registry for generated source that intentionally remains checked in.
+#
+# Each repository-owned generator must provide a read-only drift-check command.
+# External entries record pinned provenance when the upstream input is not part
+# of this repository. Package, portal, cache, and build outputs are forbidden
+# below and must be regenerated in ignored staging directories.
+schema_version = 1
+
+[policy]
+forbidden_tracked_globs = [
+  "dist/**",
+  "javascript/iroha_js/dist/**",
+  ".swiftpm-build/**",
+  "build/**",
+  "**/build/**",
+  "target/**",
+  "**/target/**",
+  "**/node_modules/**",
+  "**/.docusaurus/**",
+  "**/__pycache__/**",
+  "**/.pytest_cache/**",
+  "**/.ruff_cache/**",
+  "**/.gradle/**",
+  "**/.swiftpm/**",
+  "**/.cache/**",
+  "**/*.pyc",
+  "**/*.pyo",
+  "**/*.class",
+]
+allowed_tracked_paths = ["dist/.gitkeep"]
+# Text evidence inside sealed validation records keeps the `target/` or `build/`
+# path segment it was captured under: each record's SHA256SUMS names these paths,
+# and the ignore files re-include exactly these roots. Only the listed text
+# suffixes are exempt, so a binary build output placed here is still forbidden.
+allowed_tracked_globs = [
+  "docs/validation/parliament_ballot_fatal_control/build/**/*.template",
+  "docs/validation/parliament_ballot_fatal_control/build/*.json",
+  "docs/validation/parliament_ballot_fatal_control/build/*.txt",
+  "docs/validation/parliament_ballot_component_families/record/capture/source/target/**/*.template",
+  "docs/validation/parliament_ballot_content_lifetime/source/target/**/*.template",
+  "docs/validation/parliament_ballot_family_domains/source/target/**/*.template",
+  "docs/validation/parliament_ballot_lifetime_ledger/capture/source-snapshots/target/**/*.template",
+  "docs/validation/parliament_ballot_request_machine/capture/source/target/**/*.template",
+  "docs/validation/parliament_ballot_request_machine/components/response-l0/source/target/**/*.template",
+  "docs/validation/parliament_ballot_sequence_composition/capture/source/target/**/*.template",
+]
+generated_source_extensions = [
+  ".go",
+  ".java",
+  ".js",
+  ".kt",
+  ".mjs",
+  ".py",
+  ".rs",
+  ".swift",
+  ".ts",
+  ".yaml",
+  ".yml",
+]
+
+[[generated]]
+name = "sdk-operation-inventory"
+kind = "file"
+outputs = ["specs/sdk_operation_inventory.tsv"]
+generator = "python3 scripts/sdk_operation_inventory.py --write"
+generator_sources = [
+  "scripts/sdk_operation_inventory.py",
+  "scripts/sdk_operation_inventory.rs",
+]
+inputs = [
+  "crates/iroha_torii_shared/src/route_catalog.rs",
+  "crates/iroha_torii_shared/src/route_catalog/**/*.rs",
+]
+check = "python3 scripts/sdk_operation_inventory.py"
+
+[[generated]]
+name = "makoto-crate-inventory"
+kind = "file"
+outputs = ["specs/makoto_crate_inventory.tsv"]
+generator = "python3 scripts/makoto_crate_inventory.py --write"
+generator_sources = ["scripts/makoto_crate_inventory.py"]
+inputs = [
+  "Cargo.toml",
+  "Cargo.lock",
+  "**/Cargo.toml",
+  "**/Cargo.lock",
+  "**/build.rs",
+  "**/src/lib.rs",
+  "**/src/main.rs",
+  "**/src/bin/**/*.rs",
+  "**/examples/**/*.rs",
+  "**/benches/**/*.rs",
+  "**/tests/**/*.rs",
+  "specs/makoto_crate_coverage.json",
+]
+check = "python3 scripts/makoto_crate_inventory.py --check"
+
+[[generated]]
+name = "musubi-v1-signed-fixtures"
+kind = "file"
+outputs = [
+  "fixtures/musubi/instructions_v1.json",
+  "fixtures/musubi/sdk_v1.json",
+]
+generator = "CARGO_TARGET_DIR=\"${IROHA_MUSUBI_FIXTURE_CARGO_TARGET_DIR:?set an existing absolute non-symbolic private external Cargo target directory}\" python3 scripts/write_musubi_fixtures.py --output-root \"${IROHA_MUSUBI_FIXTURE_OUTPUT_ROOT:?set an existing absolute non-symbolic empty private external staging root}\""
+generator_sources = [
+  "crates/iroha_data_model/Cargo.toml",
+  "crates/iroha_data_model/src/bin/musubi_fixture_values.rs",
+  "crates/iroha_data_model/src/bin/musubi_fixtures.rs",
+  "crates/iroha_data_model/src/bin/musubi_sdk_fixture_values.rs",
+  "scripts/check_musubi_fixtures.py",
+  "scripts/write_musubi_fixtures.py",
+]
+inputs = [
+  "crates/iroha_model_base/src/topology.rs",
+  "crates/iroha_data_model/src/id.rs",
+  "crates/iroha_model_base/Cargo.toml",
+  "crates/iroha_model_base/src/chain.rs",
+  "crates/iroha_primitives/src/chain_id.rs",
+  "crates/iroha_data_model/src/isi/mod.rs",
+  "crates/iroha_data_model/src/isi/musubi.rs",
+  "crates/iroha_data_model/src/musubi.rs",
+  "crates/iroha_data_model/src/musubi/archive_validation.rs",
+  "crates/iroha_data_model/src/musubi/publication_validation.rs",
+  "crates/iroha_data_model/src/musubi/query_models.rs",
+  "crates/iroha_data_model/src/sorafs/pin_registry.rs",
+]
+check = "CARGO_TARGET_DIR=\"${IROHA_MUSUBI_FIXTURE_CARGO_TARGET_DIR:?set an existing absolute non-symbolic private external Cargo target directory}\" python3 scripts/check_musubi_fixtures.py"
+
+[[generated]]
+name = "openapi-cargo-lock-pin"
+kind = "file"
+outputs = ["release/openapi-cargo-lock-v1.txt"]
+generator = "node tools/openapi/scripts/provision-openapi-cargo-lock.mjs pin --source=\"$PWD/Cargo.lock\" --output=\"${IROHA_OPENAPI_CARGO_LOCK_PIN_STAGE:?set an absolute external staging path}\""
+generator_sources = [
+  "tools/openapi/scripts/lib/openapi-safe-file.mjs",
+  "tools/openapi/scripts/provision-openapi-cargo-lock.mjs",
+]
+# Cargo.lock is the tracked root authority; the V1 pin is derived metadata and
+# the inventory binds both inputs into the release-source closure.
+inputs = ["Cargo.lock", "release/openapi-generator-inputs-v1.txt"]
+check = "node tools/openapi/scripts/provision-openapi-cargo-lock.mjs pin --source=\"$PWD/Cargo.lock\" --check=\"$PWD/release/openapi-cargo-lock-v1.txt\""
+
+[[generated]]
+name = "torii-openapi-release-bundle"
+kind = "file"
+outputs = [
+  "artifacts/openapi/torii.json",
+  "artifacts/openapi/manifest.json",
+  "artifacts/openapi/versions/current/torii.json",
+  "artifacts/openapi/versions/current/manifest.json",
+  "artifacts/openapi/versions.json",
+]
+generator = ": \"${IROHA_OPENAPI_STAGE:?set an existing empty absolute private /private/tmp <run>/artifacts/<stage> directory}\" && IROHA_RELEASE_ARTIFACT_ROOT=\"${IROHA_OPENAPI_STAGE%/*}\" IROHA_RELEASE_CANCEL_REQUEST_PATH=\"${IROHA_OPENAPI_STAGE%/*/*}/cancel-request.json\" bash ci/run_openapi_generator.sh --output-dir \"${IROHA_OPENAPI_STAGE}\" --unsigned-manifest"
+generator_sources = [
+  "ci/check_openapi_spec.sh",
+  "ci/run_openapi_generator.sh",
+  "crates/iroha_torii/src/openapi.rs",
+  "scripts/seal_workspace_source.py",
+  "scripts/sumeragi_release_process_policy.sh",
+  "tools/openapi/scripts/check-openapi-signatures.mjs",
+  "tools/openapi/scripts/generate-unsigned-openapi.mjs",
+  "tools/openapi/scripts/lib/openapi-manifest-v2.mjs",
+  "tools/openapi/scripts/lib/openapi-provenance.mjs",
+  "tools/openapi/scripts/lib/openapi-safe-file.mjs",
+  "tools/openapi/scripts/lib/openapi-signers.mjs",
+  "tools/openapi/scripts/lib/openapi-versions-index.mjs",
+  "tools/openapi/scripts/provision-openapi-cargo-lock.mjs",
+  "tools/openapi/scripts/sync-openapi.mjs",
+  "tools/openapi/scripts/verify-openapi-release-inputs.mjs",
+  "tools/openapi/scripts/verify-openapi-versions.mjs",
+  "xtask/src/main.rs",
+  "xtask/src/openapi_git.rs",
+]
+# The validated V1 inventory expands the complete Rust/SDK/tooling source
+# closure; the signer policy remains an input and is never generator-owned.
+inputs = [
+  "artifacts/openapi/allowed_signers.json",
+  "Cargo.lock",
+  "release/openapi-cargo-lock-v1.txt",
+  "release/openapi-generator-inputs-v1.txt",
+]
+check = "bash ci/check_openapi_spec.sh"
+
+[[generated]]
+name = "ivm-syscall-rust-assets"
+kind = "file"
+outputs = [
+  "crates/ivm_abi/src/gas_spec.rs",
+  "crates/ivm_abi/src/syscalls_doc_gen.rs",
+]
+generator = "cargo run --locked -p ivm --features dev-tools --bin gen_syscalls_doc -- --write"
+generator_sources = [
+  "crates/ivm/src/bin/gen_syscalls_doc.rs",
+  "crates/ivm/src/bin/support/mod.rs",
+]
+inputs = [
+  "crates/ivm/spec/syscalls.toml",
+  "crates/ivm/src/syscalls.rs",
+  "crates/ivm_abi/src/syscalls.rs",
+]
+check = "cargo run --locked -p ivm --features dev-tools --bin gen_syscalls_doc -- --check"
+
+[[generated]]
+name = "ivm-syscall-documentation-regions"
+kind = "regions"
+outputs = [
+  "crates/ivm/docs/syscalls.md",
+  "crates/ivm/tests/abi_syscall_list_golden.rs",
+]
+generator = "cargo run --locked -p ivm --features dev-tools --bin gen_syscalls_doc -- --write"
+generator_sources = [
+  "crates/ivm/src/bin/gen_syscalls_doc.rs",
+  "crates/ivm/src/bin/support/mod.rs",
+]
+inputs = [
+  "crates/ivm/spec/syscalls.toml",
+  "crates/ivm/src/syscalls.rs",
+  "crates/ivm_abi/src/syscalls.rs",
+]
+check = "cargo run --locked -p ivm --features dev-tools --bin gen_syscalls_doc -- --check"
+
+[[generated]]
+name = "kotodama-v1-policy-regions"
+kind = "regions"
+outputs = [
+  "crates/iroha_data_model/src/smart_contract/entrypoint.rs",
+  "crates/ivm_abi/src/access_hints.rs",
+  "crates/kotodama_surface/src/source_policy.rs",
+  "specs/kotodama_grammar.md",
+  "tools/kotodama_linguist/grammar-repo/syntaxes/kotodama.tmLanguage.json",
+  "javascript/iroha_js/src/numericV1.js",
+  "javascript/iroha_js/index.d.ts",
+  "python/iroha_python/src/iroha_python/numeric_v1.py",
+  "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/numeric/NumericV1.kt",
+  "java/iroha_android/src/main/java/org/hyperledger/iroha/android/numeric/NumericV1.java",
+  "IrohaSwift/Sources/IrohaSwift/NumericV1.swift",
+  "csharp/src/Hyperledger.Iroha.Sdk/Numeric/NumericV1.cs",
+  "javascript/iroha_js/src/kotodamaIdentifiers.js",
+  "python/iroha_python/src/iroha_python/client.py",
+  "kotlin/core-jvm/src/main/java/org/hyperledger/iroha/sdk/client/ContractManifestModels.kt",
+  "IrohaSwift/Sources/IrohaSwift/ToriiClient.swift",
+  "csharp/src/Hyperledger.Iroha.Sdk/Torii/ToriiContractManifestJson.cs",
+]
+generator = "python3 scripts/regenerate_kotodama_syntax.py --write"
+generator_sources = ["scripts/regenerate_kotodama_syntax.py"]
+inputs = [
+  "fixtures/kotodama_v1_policy.json",
+  "crates/kotodama_lang/grammar/v1.lex",
+  "crates/ivm_abi/src/pointer_abi.rs",
+  "crates/iroha_primitives/src/numeric_abi.rs",
+]
+check = "python3 scripts/regenerate_kotodama_syntax.py"
+
+[[generated]]
+name = "sorafs-sf1-fixtures"
+kind = "file"
+outputs = [
+  "fixtures/sorafs_chunker/manifest_blake3.json",
+  "fixtures/sorafs_chunker/manifest_signatures.json",
+  "fixtures/sorafs_chunker/sf1_profile_v1.go",
+  "fixtures/sorafs_chunker/sf1_profile_v1.json",
+  "fixtures/sorafs_chunker/sf1_profile_v1.rs",
+  "fixtures/sorafs_chunker/sf1_profile_v1.ts",
+  "fuzz/sorafs_chunker/sf1_profile_v1_backpressure.json",
+  "fuzz/sorafs_chunker/sf1_profile_v1_input.bin",
+]
+generator = "cargo run --locked --offline --jobs 1 -Z unstable-options --lockfile-path Cargo.lock -p sorafs_chunker --features dev-tools --bin export_vectors -- --write --staging-root \"${IROHA_SF1_FIXTURE_STAGE:?set an existing absolute empty mode-0700 private external staging root}\" --signing-key-file \"${IROHA_SF1_MANIFEST_SIGNING_KEY_FILE:?set an absolute private fixture-signing key file}\""
+generator_sources = [
+  "crates/sorafs_chunker/src/bin/export_vectors.rs",
+  "scripts/check_sf1_vectors.mjs",
+  "scripts/tests/check_sf1_vectors.test.mjs",
+]
+inputs = [
+  "crates/sorafs_chunker/Cargo.toml",
+  "crates/sorafs_chunker/src/**/*.rs",
+]
+check = "node --test scripts/tests/check_sf1_vectors.test.mjs && node scripts/check_sf1_vectors.mjs"
+
+[[generated]]
+name = "sorafs-por-aggregate-fixtures"
+kind = "file"
+outputs = [
+  "fixtures/sorafs_manifest/governance/dag_block_0_v1.json",
+  "fixtures/sorafs_manifest/governance/dag_block_0_v1.to",
+  "fixtures/sorafs_manifest/governance/dag_block_1_bad_predecessor_v1.json",
+  "fixtures/sorafs_manifest/governance/dag_block_1_bad_predecessor_v1.to",
+  "fixtures/sorafs_manifest/governance/dag_block_1_v1.json",
+  "fixtures/sorafs_manifest/governance/dag_block_1_v1.to",
+  "fixtures/sorafs_manifest/governance/dag_block_bad_signature_v1.json",
+  "fixtures/sorafs_manifest/governance/dag_block_bad_signature_v1.to",
+  "fixtures/sorafs_manifest/governance/dag_block_bad_signature_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/governance/dag_block_cid_mismatch_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/governance/dag_block_trailing_bytes_v1.to",
+  "fixtures/sorafs_manifest/governance/dag_block_trailing_bytes_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/governance/dag_block_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/governance/dag_head_bad_predecessor_v1.json",
+  "fixtures/sorafs_manifest/governance/dag_head_bad_predecessor_v1.to",
+  "fixtures/sorafs_manifest/governance/dag_head_bad_predecessor_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/governance/dag_head_bad_signature_v1.json",
+  "fixtures/sorafs_manifest/governance/dag_head_bad_signature_v1.to",
+  "fixtures/sorafs_manifest/governance/dag_head_bad_signature_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/governance/dag_head_reordered_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/governance/dag_head_v1.json",
+  "fixtures/sorafs_manifest/governance/dag_head_v1.to",
+  "fixtures/sorafs_manifest/governance/dag_head_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/governance/node_v1.json",
+  "fixtures/sorafs_manifest/governance/node_v1.to",
+  "fixtures/sorafs_manifest/governance/sdk_validation_inventory_v1.json",
+  "fixtures/sorafs_manifest/moderation/governance_node_v1.json",
+  "fixtures/sorafs_manifest/moderation/governance_node_v1.to",
+  "fixtures/sorafs_manifest/moderation/governance_node_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/por/challenge_v1.json",
+  "fixtures/sorafs_manifest/por/challenge_v1.to",
+  "fixtures/sorafs_manifest/por/proof_v1.json",
+  "fixtures/sorafs_manifest/por/proof_v1.to",
+  "fixtures/sorafs_manifest/por/verdict_v1.json",
+  "fixtures/sorafs_manifest/por/verdict_v1.to",
+  "fixtures/sorafs_manifest/potr/receipt_v1.json",
+  "fixtures/sorafs_manifest/potr/receipt_v1.to",
+  "fixtures/sorafs_manifest/reference_sdk/appeal_finance_cancel_asset_lock_positive_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/reference_sdk/appeal_finance_cancel_asset_lock_zero_expected_negative_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/reference_sdk/bundle_heterogeneous_positive_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/reference_sdk/bundle_orderbook_bad_signature_negative_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/reference_sdk/bundle_orderbook_trailing_bytes_negative_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/reference_sdk/bundle_pdp_duplicate_hot_leaf_negative_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/reference_sdk/bundle_pdp_missing_signature_negative_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/reference_sdk/bundle_pdp_wrong_provider_negative_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/reference_sdk/bundle_repair_manifest_mismatch_negative_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/reference_sdk/bundle_repair_provider_unassigned_negative_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/reference_sdk/bundle_routing_admission_positive_validation_outcome_v1.json",
+  "fixtures/sorafs_manifest/reference_sdk/pop_membership_current_v1.to",
+  "fixtures/sorafs_manifest/reference_sdk/pop_membership_current_v1_validation_outcome.json",
+  "fixtures/sorafs_manifest/reference_sdk/pop_membership_missing_binding_v1.to",
+  "fixtures/sorafs_manifest/reference_sdk/pop_membership_missing_binding_v1_validation_outcome.json",
+  "fixtures/sorafs_manifest/reference_sdk/pop_membership_zero_binding_v1.to",
+  "fixtures/sorafs_manifest/reference_sdk/pop_membership_zero_binding_v1_validation_outcome.json",
+  "fixtures/sorafs_manifest/reference_sdk_validation_inventory_v1.json",
+  "fixtures/sorafs_manifest/repair/negative/task_manifest_mismatch_v1.json",
+  "fixtures/sorafs_manifest/repair/negative/task_manifest_mismatch_v1.to",
+  "fixtures/sorafs_manifest/repair/negative/task_provider_unassigned_v1.json",
+  "fixtures/sorafs_manifest/repair/negative/task_provider_unassigned_v1.to",
+  "fixtures/sorafs_manifest/repair/task_v1.json",
+  "fixtures/sorafs_manifest/repair/task_v1.to",
+]
+generator = "NORITO_SKIP_BINDINGS_SYNC=1 cargo run --locked --offline --jobs 1 -Z unstable-options --lockfile-path Cargo.lock -p sorafs_manifest --features dev-tools --bin generate_por_fixtures -- --write --output-dir \"${IROHA_SORAFS_MANIFEST_STAGE:?set an absolute external complete sorafs_manifest staging tree}\""
+generator_sources = [
+  "crates/sorafs_manifest/Cargo.toml",
+  "crates/sorafs_manifest/src/bin/generate_por_fixtures.rs",
+  "crates/sorafs_manifest/src/bin/generate_por_fixtures/pop_membership_structural.rs",
+]
+inputs = [
+  "fixtures/sorafs_manifest/appeal_finance/**",
+  "fixtures/sorafs_manifest/orderbook/**",
+  "fixtures/sorafs_manifest/pdp/**",
+  "fixtures/sorafs_manifest/provider_admission/**",
+  "fixtures/sorafs_manifest/replication_order/**",
+]
+check = "NORITO_SKIP_BINDINGS_SYNC=1 cargo run --locked --offline --jobs 1 -Z unstable-options --lockfile-path Cargo.lock -p sorafs_manifest --features dev-tools --bin generate_por_fixtures -- --check"
+
+[[generated]]
+name = "ivm-pointer-abi-regions"
+kind = "regions"
+outputs = [
+  "crates/ivm/docs/pointer_abi.md",
+  "crates/ivm/tests/pointer_type_ids_golden.rs",
+  "ivm.md",
+]
+generator = "cargo run --locked -p ivm --features dev-tools --bin gen_pointer_types_doc -- --write"
+generator_sources = [
+  "crates/ivm/src/bin/gen_pointer_types_doc.rs",
+  "crates/ivm/src/bin/support/mod.rs",
+]
+inputs = [
+  "crates/ivm_abi/src/lib.rs",
+  "crates/ivm_abi/src/pointer_abi.rs",
+]
+check = "cargo run --locked -p ivm --features dev-tools --bin gen_pointer_types_doc -- --check"
+
+[[generated]]
+name = "ivm-header-and-abi-hash-regions"
+kind = "regions"
+outputs = [
+  "crates/ivm/tests/abi_hash_versions.rs",
+  "crates/ivm/tests/gas_schedule_hash.rs",
+  "specs/ivm_header.md",
+  "specs/samples/runtime_abi_hash.md",
+]
+generator = "cargo run --locked -p ivm --features dev-tools --bin gen_header_doc -- --write && cargo run --locked -p ivm --features dev-tools --bin gen_abi_hash_doc -- --write"
+generator_sources = [
+  "crates/ivm/src/bin/gen_header_doc.rs",
+  "crates/ivm/src/bin/gen_abi_hash_doc.rs",
+  "crates/ivm/src/bin/support/mod.rs",
+]
+inputs = [
+  "crates/iroha_model_base/Cargo.toml",
+  "crates/iroha_model_base/src/**/*.rs",
+  "crates/iroha_crypto/src/**/*.rs",
+  "crates/iroha_data_model/src/**/*.rs",
+  "crates/iroha_primitives/src/**/*.rs",
+  "crates/ivm/src/gas.rs",
+  "crates/ivm/src/host.rs",
+  "crates/ivm/src/instruction.rs",
+  "crates/ivm/src/memory.rs",
+  "crates/ivm/src/numeric_gas.rs",
+  "crates/ivm/src/syscall_metering.rs",
+  "crates/ivm/src/syscalls.rs",
+  "crates/ivm_abi/src/**/*.rs",
+  "crates/norito/src/**/*.rs",
+]
+check = "cargo run --locked -p ivm --features dev-tools --bin gen_header_doc -- --check && cargo run --locked -p ivm --features dev-tools --bin gen_abi_hash_doc -- --check"
+
+[[generated]]
+name = "kotodama-entrypoint-argument-record-v1"
+kind = "file"
+outputs = ["fixtures/kotodama/entrypoint_argument_record_v1.json"]
+generator = "cargo run --locked -p ivm --example entrypoint_argument_record_v1_fixture -- --write fixtures/kotodama/entrypoint_argument_record_v1.json"
+generator_sources = [
+  "crates/ivm/examples/entrypoint_argument_record_v1_fixture.rs",
+  "crates/ivm/examples/support/atomic_write.rs",
+]
+inputs = [
+  "Cargo.lock",
+  "Cargo.toml",
+  "crates/ivm/Cargo.toml",
+  "crates/ivm/src/**/*.rs",
+  "crates/ivm_abi/src/**/*.rs",
+  "crates/kotodama_lang/src/**/*.rs",
+  "crates/iroha_crypto/src/**/*.rs",
+  "crates/iroha_primitives/src/**/*.rs",
+  "crates/norito/src/**/*.rs",
+]
+check = "cargo run --locked -p ivm --example entrypoint_argument_record_v1_fixture -- --check fixtures/kotodama/entrypoint_argument_record_v1.json"
+
+[[generated]]
+name = "ivm-repository-fixtures"
+kind = "file"
+outputs = [
+  "crates/ivm/tests/fixtures/predecoder/mixed/artifacts/artifact_v1_1_mode00_cycles0_abi1.to",
+  "crates/ivm/tests/fixtures/predecoder/mixed/artifacts/artifact_v1_1_mode01_cycles1000_abi1.to",
+  "crates/ivm/tests/fixtures/predecoder/mixed/code.bin",
+  "crates/ivm/tests/fixtures/predecoder/mixed/decoded.json",
+  "crates/ivm/tests/fixtures/predecoder/mixed/index.json",
+  "defaults/executor.to",
+  "javascript/iroha_js/test/fixtures/contract_manifest_v1.json",
+  "specs/sdk/android/generated/fixtures/smart_contract_code_executor_hashes.json",
+]
+generator = "cargo run --locked -p ivm --features dev-tools --bin ivm_fixture_export -- --write"
+generator_sources = [
+  "crates/ivm/src/bin/ivm_fixture_export.rs",
+  "crates/ivm/src/bin/ivm_predecoder_export.rs",
+  "crates/ivm/src/prebuilt_fixtures.rs",
+  "crates/ivm/src/predecoder_fixtures.rs",
+]
+inputs = [
+  "crates/iroha_model_base/Cargo.toml",
+  "crates/iroha_model_base/src/**/*.rs",
+  "crates/iroha_crypto/src/**/*.rs",
+  "crates/iroha_data_model/src/**/*.rs",
+  "crates/iroha_primitives/src/**/*.rs",
+  "crates/ivm/src/**/*.rs",
+  "crates/ivm_abi/src/**/*.rs",
+  "crates/norito/src/**/*.rs",
+]
+check = "cargo run --locked -p ivm --features dev-tools --bin ivm_fixture_export -- --check"
+
+[[generated]]
+name = "javascript-current-rust-contract-artifact"
+kind = "file"
+outputs = [
+  "javascript/iroha_js/test/fixtures/current_rust_contract_artifact.json",
+]
+generator = "python3 scripts/regenerate_current_rust_contract_artifact.py --write --cache-root \"${IROHA_KOTODAMA_CACHE_ROOT:?set the absolute external task-cache root}\" --output \"${IROHA_JS_CURRENT_ARTIFACT_STAGE:?set the exact cache-root/current-rust-contract-artifact.<unique>/current_rust_contract_artifact.json staging path}\" --koto \"${CARGO_TARGET_DIR:-target}/debug/koto\" --git \"${IROHA_GIT:?set the exact non-symbolic Git executable}\""
+generator_sources = [
+  "scripts/regenerate_current_rust_contract_artifact.py",
+]
+inputs = [
+  ".cargo/config.toml",
+  "Cargo.lock",
+  "Cargo.toml",
+  "javascript/iroha_js/test/fixtures/current_rust_contract_artifact.ko",
+  "javascript/iroha_js/src/address.js",
+  "javascript/iroha_js/src/addressErrors.js",
+  "javascript/iroha_js/src/addressPrimitives.js",
+  "javascript/iroha_js/src/blake2b.js",
+  "javascript/iroha_js/src/commonLiterals.js",
+  "javascript/iroha_js/src/contractAddress.js",
+  "javascript/iroha_js/src/contractDeclarations.js",
+  "javascript/iroha_js/src/contractErrorTypes.js",
+  "javascript/iroha_js/src/contractManifestRules.js",
+  "javascript/iroha_js/src/crc64Xz.js",
+  "javascript/iroha_js/src/cryptoAlgorithms.js",
+  "javascript/iroha_js/src/curveRegistry.js",
+  "javascript/iroha_js/src/ed25519Strict.js",
+  "javascript/iroha_js/src/entrypointSchema.js",
+  "javascript/iroha_js/src/governanceSelector.js",
+  "javascript/iroha_js/src/ivmArtifact.js",
+  "javascript/iroha_js/src/kotodamaCompiler/embeddedCallSchema.js",
+  "javascript/iroha_js/src/kotodamaCompiler/embeddedNorito.js",
+  "javascript/iroha_js/src/kotodamaCompiler/embeddedStateSchema.js",
+  "javascript/iroha_js/src/kotodamaCompiler/normalize.js",
+  "javascript/iroha_js/src/kotodamaIdentifiers.js",
+  "javascript/iroha_js/src/kotodamaProducts.js",
+  "javascript/iroha_js/src/multisig.js",
+  "javascript/iroha_js/src/native.js",
+  "javascript/iroha_js/src/nativeArtifactHash.js",
+  "javascript/iroha_js/src/nativeRuntime.js",
+  "javascript/iroha_js/src/noritoContractCodecs.js",
+  "javascript/iroha_js/src/noritoContractMetadata.js",
+  "javascript/iroha_js/src/noritoGovernanceBoundary.js",
+  "javascript/iroha_js/src/noritoRecordDecoder.js",
+  "javascript/iroha_js/src/noritoValueCodecs.js",
+  "javascript/iroha_js/src/normalizers.js",
+  "javascript/iroha_js/src/numericV1.js",
+  "javascript/iroha_js/src/strictLosslessJson.js",
+  "javascript/iroha_js/src/validationError.js",
+  "javascript/iroha_js/src/validationThrow.js",
+  "rust-toolchain.toml",
+  "crates/**",
+  "vendor/**",
+]
+# The generator starts at the koto owner, crates/kotodama_toolchain, and resolves
+# its transitive local build-package closure from present indexed or nonignored-
+# untracked Cargo manifests. The platform-independent
+# fixture binds every present build input by path+bytes without depending on its
+# tracked state, so committing the same overlay does not stale the fixture.
+# Index-only deletions and tracked/untracked classifications are authenticated in
+# the private cache attestation and before/after inventory guards. The tracked
+# root Cargo.lock is an explicit owner input; its digest, the fresh koto
+# executable, and exact Git are also attested in private cache. Live-tree
+# publication remains a separate guarded operation.
+check = "python3 scripts/regenerate_current_rust_contract_artifact.py --check --cache-root \"${IROHA_KOTODAMA_CACHE_ROOT:?set the absolute external task-cache root}\" --koto \"${CARGO_TARGET_DIR:-target}/debug/koto\" --git \"${IROHA_GIT:?set the exact non-symbolic Git executable}\""
+
+[[generated]]
+name = "nexus-connect-transfer-v1-fixture"
+kind = "file"
+outputs = [
+  "fixtures/sdk/nexus_connect_transfer_v1.json",
+]
+generator = "cargo run --locked --offline --jobs 1 -Z unstable-options --lockfile-path Cargo.lock -p xtask --features dev-tools --bin xtask -- nexus-connect-fixture --print"
+generator_sources = [
+  "xtask/src/main.rs",
+  "xtask/src/nexus.rs",
+]
+inputs = [
+  "crates/iroha_model_base/Cargo.toml",
+  "crates/iroha_model_base/src/**/*.rs",
+  "Cargo.toml",
+  "crates/iroha/Cargo.toml",
+  "crates/iroha/src/nexus_app.rs",
+  "crates/iroha_crypto/src/**/*.rs",
+  "crates/iroha_data_model/src/**/*.rs",
+  "crates/iroha_primitives/src/**/*.rs",
+  "crates/norito/src/**/*.rs",
+  "rust-toolchain.toml",
+  "xtask/Cargo.toml",
+]
+check = "cargo run --locked --offline --jobs 1 -Z unstable-options --lockfile-path Cargo.lock -p xtask --features dev-tools --bin xtask -- nexus-connect-fixture --check --output-root \"$PWD\""
+
+[[generated]]
+name = "privacy-exact12-v1-fixtures"
+kind = "file"
+outputs = [
+  "fixtures/privacy/exact12_v1.tsv",
+  "fixtures/privacy/exact12_typed_fixture_bundle_v1.norito.b64",
+  "fixtures/privacy/exact12_compiled_profile_catalog_v1.norito.b64",
+  "fixtures/privacy/exact12_capability_manifest_v1.norito.b64",
+  "fixtures/privacy/exact12_capability_manifest_v1.json",
+]
+generator = "cargo run --locked --offline -p iroha_data_model --features dev-tools,privacy-exact12-conformance --bin privacy_exact12_fixtures -- --write --output-root \"${IROHA_PRIVACY_EXACT12_STAGE:?set an existing absolute external staging root}\""
+generator_sources = [
+  "crates/iroha_data_model/Cargo.toml",
+  "crates/iroha_data_model/src/bin/privacy_exact12_fixtures.rs",
+]
+inputs = [
+  "Cargo.lock",
+  "crates/iroha_data_model/src/privacy.rs",
+  "crates/iroha_data_model/src/privacy/**/*.rs",
+  "crates/iroha_data_model/src/transaction/**/*.rs",
+]
+check = "cargo run --locked --offline -p iroha_data_model --features dev-tools,privacy-exact12-conformance --bin privacy_exact12_fixtures -- --check --output-root \"$PWD\""
+
+[[generated]]
+name = "ivm-public-syscall-table"
+kind = "file"
+outputs = [
+  "specs/ivm_syscalls_generated.md",
+]
+generator = "python3 scripts/gen_syscall_doc.py --write"
+generator_sources = [
+  "scripts/gen_syscall_doc.py",
+]
+inputs = [
+  "crates/ivm/spec/syscalls.toml",
+  "crates/ivm_abi/src/syscalls.rs",
+]
+check = "python3 scripts/gen_syscall_doc.py --check"
+
+[[generated]]
+name = "ivm-proof-coverage-inventory"
+kind = "file"
+outputs = ["crates/ivm/docs/proof_coverage_inventory.json"]
+generator = "cargo run --locked -p ivm --features dev-tools --bin gen_proof_coverage_inventory -- --write"
+generator_sources = [
+  "crates/ivm/src/bin/gen_proof_coverage_inventory.rs",
+  "crates/ivm/src/bin/support/mod.rs",
+]
+inputs = [
+  "crates/ivm/src/proof_coverage.rs",
+  "crates/ivm/src/proof_coverage/*.rs",
+  "crates/ivm/src/host.rs",
+  "crates/ivm_abi/src/**/*.rs",
+]
+check = "cargo run --locked -p ivm --features dev-tools --bin gen_proof_coverage_inventory -- --check"
+
+[[generated]]
+name = "iroha-fhe-bgv-known-answers"
+kind = "file"
+outputs = ["crates/iroha_fhe/tests/vectors/bgv_kat_v1.txt"]
+generator = "python3 crates/iroha_fhe/tests/vectors/bgv_reference.py --write"
+generator_sources = ["crates/iroha_fhe/tests/vectors/bgv_reference.py"]
+# The reference holds its own parameters and seeds and reads no other file.
+inputs = ["crates/iroha_fhe/tests/vectors/bgv_reference.py"]
+check = "python3 crates/iroha_fhe/tests/vectors/bgv_reference.py --check"
+
+[[generated]]
+name = "iroha-fhe-bgv-cost-model-view"
+kind = "file"
+outputs = ["crates/iroha_fhe/tests/vectors/bgv_cost_model_v1.txt"]
+generator = "python3 scripts/fhe_bgv_cost_model.py --rederive --write"
+generator_sources = ["scripts/fhe_bgv_cost_model.py"]
+inputs = ["specs/fhe_bgv_cost_summary.json"]
+check = "python3 scripts/fhe_bgv_cost_model.py"
+
+[[generated]]
+name = "iroha-zkp-vole-crt-tables"
+kind = "file"
+outputs = [
+  "crates/iroha_zkp_vole/src/crt/generated/faest_128f_tables.rs",
+  "crates/iroha_zkp_vole/src/crt/generated/faest_128s_tables.rs",
+  "crates/iroha_zkp_vole/src/crt/generated/faest_192f_tables.rs",
+  "crates/iroha_zkp_vole/src/crt/generated/faest_192s_tables.rs",
+  "crates/iroha_zkp_vole/src/crt/generated/faest_256f_tables.rs",
+  "crates/iroha_zkp_vole/src/crt/generated/faest_256s_tables.rs",
+  "crates/iroha_zkp_vole/src/crt/generated/faest_em_192f_tables.rs",
+  "crates/iroha_zkp_vole/src/crt/generated/faest_em_192s_tables.rs",
+]
+generator = "cargo test -p iroha_zkp_vole --test conformance_crt -- --ignored"
+generator_sources = [
+  "crates/iroha_zkp_vole/src/crt/algo.rs",
+  "crates/iroha_zkp_vole/src/crt/bits.rs",
+  "crates/iroha_zkp_vole/src/crt/codec.rs",
+  "crates/iroha_zkp_vole/src/crt/cost.rs",
+  "crates/iroha_zkp_vole/src/crt/f4.rs",
+  "crates/iroha_zkp_vole/src/crt/generator.rs",
+  "crates/iroha_zkp_vole/src/crt/gf2poly.rs",
+  "crates/iroha_zkp_vole/src/crt/linalg.rs",
+  "crates/iroha_zkp_vole/src/crt/matrix.rs",
+  "crates/iroha_zkp_vole/tests/conformance_crt.rs",
+]
+# The generator derives every table from the profile parameters alone.
+inputs = [
+  "crates/iroha_zkp_vole/src/crt/tables.rs",
+  "crates/iroha_zkp_vole/src/field/poly.rs",
+]
+check = "cargo test -p iroha_zkp_vole --test conformance_crt"
+
+[[generated]]
+name = "norito-rpc-fixtures"
+kind = "file"
+outputs = [
+  "IrohaSwift/Fixtures/transaction_fixtures.manifest.json",
+  "IrohaSwift/Fixtures/transaction_payloads.json",
+  "fixtures/norito_rpc/alias_setup_v1/alias_setup_v1.json",
+  "fixtures/norito_rpc/asset_metadata_parity.norito",
+  "fixtures/norito_rpc/burn_asset.norito",
+  "fixtures/norito_rpc/executor_upgrade_demo.norito",
+  "fixtures/norito_rpc/grant_revoke_permission.norito",
+  "fixtures/norito_rpc/grant_revoke_role.norito",
+  "fixtures/norito_rpc/grant_revoke_role_permission.norito",
+  "fixtures/norito_rpc/iroha_compact_hash_vector.properties",
+  "fixtures/norito_rpc/mint_asset.norito",
+  "fixtures/norito_rpc/mixed_executable_batch.norito",
+  "fixtures/norito_rpc/register_asset_definition.norito",
+  "fixtures/norito_rpc/register_nft_demo.norito",
+  "fixtures/norito_rpc/register_peer_with_pop_demo.norito",
+  "fixtures/norito_rpc/register_pipeline_trigger_demo.norito",
+  "fixtures/norito_rpc/register_precommit_trigger_demo.norito",
+  "fixtures/norito_rpc/register_role_demo.norito",
+  "fixtures/norito_rpc/register_time_trigger_demo.norito",
+  "fixtures/norito_rpc/repo_initiate_tri_party.norito",
+  "fixtures/norito_rpc/repo_reverse_unwind.norito",
+  "fixtures/norito_rpc/schema_hashes.json",
+  "fixtures/norito_rpc/set_parameter_next_mode.norito",
+  "fixtures/norito_rpc/settlement_dvp_atomic.norito",
+  "fixtures/norito_rpc/settlement_pvp_net.norito",
+  "fixtures/norito_rpc/transaction_fixtures.dense.json",
+  "fixtures/norito_rpc/transaction_fixtures.manifest.json",
+  "fixtures/norito_rpc/transaction_payloads.json",
+  "fixtures/norito_rpc/transfer_asset.norito",
+  "fixtures/norito_rpc/transfer_asset_definition.norito",
+  "fixtures/norito_rpc/transfer_domain.norito",
+  "fixtures/norito_rpc/transfer_nft_demo.norito",
+  "fixtures/norito_rpc/trigger_repetitions_demo.norito",
+  "fixtures/norito_rpc/typed_fee_payment_gas_limit.norito",
+  "fixtures/norito_rpc/unregister_peer_demo.norito",
+  "java/iroha_android/src/test/resources/asset_metadata_parity.norito",
+  "java/iroha_android/src/test/resources/burn_asset.norito",
+  "java/iroha_android/src/test/resources/executor_upgrade_demo.norito",
+  "java/iroha_android/src/test/resources/grant_revoke_permission.norito",
+  "java/iroha_android/src/test/resources/grant_revoke_role.norito",
+  "java/iroha_android/src/test/resources/grant_revoke_role_permission.norito",
+  "java/iroha_android/src/test/resources/mint_asset.norito",
+  "java/iroha_android/src/test/resources/mixed_executable_batch.norito",
+  "java/iroha_android/src/test/resources/register_asset_definition.norito",
+  "java/iroha_android/src/test/resources/register_nft_demo.norito",
+  "java/iroha_android/src/test/resources/register_peer_with_pop_demo.norito",
+  "java/iroha_android/src/test/resources/register_pipeline_trigger_demo.norito",
+  "java/iroha_android/src/test/resources/register_precommit_trigger_demo.norito",
+  "java/iroha_android/src/test/resources/register_role_demo.norito",
+  "java/iroha_android/src/test/resources/register_time_trigger_demo.norito",
+  "java/iroha_android/src/test/resources/repo_initiate_tri_party.norito",
+  "java/iroha_android/src/test/resources/repo_reverse_unwind.norito",
+  "java/iroha_android/src/test/resources/set_parameter_next_mode.norito",
+  "java/iroha_android/src/test/resources/settlement_dvp_atomic.norito",
+  "java/iroha_android/src/test/resources/settlement_pvp_net.norito",
+  "java/iroha_android/src/test/resources/transaction_fixtures.manifest.json",
+  "java/iroha_android/src/test/resources/transaction_payloads.json",
+  "java/iroha_android/src/test/resources/transfer_asset.norito",
+  "java/iroha_android/src/test/resources/transfer_asset_definition.norito",
+  "java/iroha_android/src/test/resources/transfer_domain.norito",
+  "java/iroha_android/src/test/resources/transfer_nft_demo.norito",
+  "java/iroha_android/src/test/resources/trigger_repetitions_demo.norito",
+  "java/iroha_android/src/test/resources/typed_fee_payment_gas_limit.norito",
+  "java/iroha_android/src/test/resources/unregister_peer_demo.norito",
+  "python/iroha_python/tests/fixtures/transaction_fixtures.manifest.json",
+  "python/iroha_python/tests/fixtures/transaction_payloads.json",
+]
+# The owner writes one immutable, absent external root per invocation. Create
+# two independent roots and require identical exact path sets, entry types,
+# modes, completion manifests, and every file byte before refreshing tracked
+# outputs as an identity-relative reviewed patch from either sealed tree; then
+# run `norito-rpc-verify`.
+generator = "CARGO_TARGET_DIR=\"${IROHA_NORITO_RPC_FIXTURE_CARGO_TARGET_DIR:?set an existing absolute private external Cargo target directory}\" cargo run --locked --offline --jobs 1 -p xtask --features dev-tools --bin xtask -- norito-rpc-fixtures --output-root \"${IROHA_NORITO_RPC_FIXTURE_STAGE:?set an absent absolute publication root under ignored target or outside the workspace}\""
+generator_sources = [
+  "crates/iroha/Cargo.toml",
+  "crates/iroha/src/client.rs",
+  "tools/norito_codegen_exporter/Cargo.toml",
+  "tools/norito_codegen_exporter/src/lib.rs",
+  "tools/norito_codegen_exporter/src/norito_rpc.rs",
+  "tools/norito_codegen_exporter/src/norito_rpc/settlement_sources.rs",
+  "xtask/Cargo.toml",
+  "xtask/src/main.rs",
+  "xtask/src/norito_rpc.rs",
+  "xtask/src/norito_rpc/alias_setup_fixture.rs",
+]
+inputs = [
+  "crates/iroha_model_base/Cargo.toml",
+  "crates/iroha_model_base/src/**/*.rs",
+  "Cargo.lock",
+  "Cargo.toml",
+  "crates/iroha_crypto/src/**/*.rs",
+  "crates/iroha_data_model/src/**/*.rs",
+  "crates/iroha_primitives/src/**/*.rs",
+  "crates/norito/src/**/*.rs",
+  "fixtures/norito_rpc/transaction_payloads.json",
+  "rust-toolchain.toml",
+]
+check = "CARGO_TARGET_DIR=\"${IROHA_NORITO_RPC_FIXTURE_CARGO_TARGET_DIR:?set an existing absolute private external Cargo target directory}\" cargo run --locked --offline --jobs 1 -p xtask --features dev-tools --bin xtask -- norito-rpc-verify"
+
+[[generated]]
+name = "swift-parity-fixtures"
+kind = "file"
+outputs = [
+  "IrohaSwift/Fixtures/swift_burn_asset_basic.norito",
+  "IrohaSwift/Fixtures/swift_mint_asset_basic.norito",
+  "IrohaSwift/Fixtures/swift_transfer_asset_basic.norito",
+  "IrohaSwift/Fixtures/swift_parity_manifest.json",
+]
+generator = "cargo run --locked --offline -p connect_norito_bridge --features dev-tools --bin swift_parity_regen -- --write"
+generator_sources = [
+  "crates/connect_norito_bridge/src/bin/swift_parity_regen.rs",
+]
+inputs = [
+  "crates/iroha_model_base/Cargo.toml",
+  "crates/iroha_model_base/src/**/*.rs",
+  "IrohaSwift/Fixtures/swift_parity_payloads.json",
+  "crates/iroha_crypto/src/**/*.rs",
+  "crates/iroha_data_model/src/**/*.rs",
+  "crates/iroha_primitives/src/**/*.rs",
+  "crates/norito/src/**/*.rs",
+]
+check = "cargo run --locked --offline -p connect_norito_bridge --features dev-tools --bin swift_parity_regen -- --check"
+
+[[generated]]
+name = "mochi-canonical-torii-binary-fixtures"
+kind = "file"
+outputs = [
+  "mochi/mochi-core/tests/fixtures/canonical_block_wire.bin",
+  "mochi/mochi-core/tests/fixtures/canonical_event_message.bin",
+  "mochi/mochi-core/tests/fixtures/canonical_pipeline_event_message.bin",
+  "mochi/mochi-core/tests/fixtures/canonical_data_event_message.bin",
+]
+generator = "CARGO_TARGET_DIR=\"${IROHA_MOCHI_CANONICAL_FIXTURE_CARGO_TARGET_DIR:?set an existing absolute private external Cargo target directory}\" IROHA_MOCHI_CANONICAL_FIXTURE_STAGE=\"${IROHA_MOCHI_CANONICAL_FIXTURE_STAGE:?set an existing absolute empty mode-0700 external stage directory}\" cargo test --locked --offline -p mochi-core --lib canonical_torii_binary_fixture_owner -- --ignored"
+generator_sources = [
+  "mochi/mochi-core/Cargo.toml",
+  "mochi/mochi-core/src/torii.rs",
+  "mochi/mochi-core/src/torii/tests/canonical_fixture_owner.rs",
+  "mochi/mochi-core/src/torii/tests_part1.rs",
+]
+inputs = [
+  "crates/iroha_model_base/Cargo.toml",
+  "crates/iroha_model_base/src/**/*.rs",
+  "Cargo.toml",
+  "crates/iroha_crypto/src/**/*.rs",
+  "crates/iroha_data_model/src/**/*.rs",
+  "crates/iroha_primitives/src/**/*.rs",
+  "crates/iroha_telemetry/src/**/*.rs",
+  "crates/iroha_test_samples/src/**/*.rs",
+  "crates/iroha_torii_shared/src/**/*.rs",
+  "crates/iroha_version/src/**/*.rs",
+  "crates/norito/src/**/*.rs",
+  "rust-toolchain.toml",
+]
+check = "CARGO_TARGET_DIR=\"${IROHA_MOCHI_CANONICAL_FIXTURE_CARGO_TARGET_DIR:?set an existing absolute private external Cargo target directory}\" env -u IROHA_MOCHI_CANONICAL_FIXTURE_STAGE cargo test --locked --offline -p mochi-core --lib canonical_torii_binary_fixture_owner -- --ignored"
+
+[[generated]]
+name = "mochi-torii-replay-fixtures"
+kind = "file"
+outputs = [
+  "mochi/mochi-integration/tests/fixtures/torii_replay/status.json",
+  "mochi/mochi-integration/tests/fixtures/torii_replay/sumeragi.json",
+  "mochi/mochi-integration/tests/fixtures/torii_replay/sumeragi_diagnostics.json",
+  "mochi/mochi-integration/tests/fixtures/torii_replay/configuration.json",
+  "mochi/mochi-integration/tests/fixtures/torii_replay/metrics.prom",
+  "mochi/mochi-integration/tests/fixtures/torii_replay/query.bin",
+]
+generator = "CARGO_TARGET_DIR=\"${IROHA_MOCHI_REPLAY_FIXTURE_CARGO_TARGET_DIR:?set an existing absolute private external Cargo target directory}\" IROHA_MOCHI_REPLAY_FIXTURE_STAGE=\"${IROHA_MOCHI_REPLAY_FIXTURE_STAGE:?set an existing absolute empty mode-0700 external stage directory}\" cargo test --locked --offline -p mochi-integration --lib torii_replay_fixture_owner -- --ignored"
+generator_sources = [
+  "mochi/mochi-integration/Cargo.toml",
+  "mochi/mochi-integration/src/mock_torii.rs",
+  "mochi/mochi-integration/src/mock_torii/tests/replay_fixture_owner.rs",
+]
+inputs = [
+  "crates/iroha_model_base/Cargo.toml",
+  "crates/iroha_model_base/src/**/*.rs",
+  "Cargo.toml",
+  "crates/iroha_crypto/src/**/*.rs",
+  "crates/iroha_data_model/src/**/*.rs",
+  "crates/iroha_primitives/src/**/*.rs",
+  "crates/iroha_telemetry/src/**/*.rs",
+  "crates/iroha_torii_shared/src/**/*.rs",
+  "crates/norito/src/**/*.rs",
+  "mochi/mochi-core/src/**/*.rs",
+  "rust-toolchain.toml",
+]
+check = "CARGO_TARGET_DIR=\"${IROHA_MOCHI_REPLAY_FIXTURE_CARGO_TARGET_DIR:?set an existing absolute private external Cargo target directory}\" env -u IROHA_MOCHI_REPLAY_FIXTURE_STAGE cargo test --locked --offline -p mochi-integration --lib torii_replay_fixture_owner -- --ignored"
+
+[[generated]]
+name = "kotodama-v1-artifacts-and-manifests"
+kind = "file"
+outputs = [
+  "crates/iroha/tests/fixtures/contract_code_readback/code_readback.manifest.json",
+  "crates/iroha/tests/fixtures/contract_code_readback/code_readback.to",
+  "crates/ivm/docs/examples/01_hajimari.to",
+  "crates/ivm/docs/examples/02_view_public_fn.to",
+  "crates/ivm/docs/examples/03_kaizen_permission.to",
+  "crates/ivm/docs/examples/04_foreach_map.to",
+  "crates/ivm/docs/examples/05_range_for.to",
+  "crates/ivm/docs/examples/06_map_ops.to",
+  "crates/ivm/docs/examples/07_set_detail_authority.to",
+  "crates/ivm/docs/examples/08_call_transfer_asset.to",
+  "crates/ivm/docs/examples/09_struct_and_state.to",
+  "crates/ivm/docs/examples/10_meta_header.to",
+  "crates/ivm/docs/examples/11_detail_and_transfer.to",
+  "crates/ivm/docs/examples/12_nft_flow.to",
+  "crates/ivm/docs/examples/13_register_and_mint.to",
+  "crates/ivm/docs/examples/14_map_sum_take2.to",
+  "crates/ivm/docs/examples/15_modulo.to",
+  "crates/ivm/docs/examples/16_register_domain.to",
+  "crates/ivm/docs/examples/18_ternary.to",
+  "crates/ivm/docs/examples/19_contract_flow_test.to",
+  "crates/ivm/docs/examples/20_commit_reveal.to",
+  "crates/ivm/tests/data/add.to",
+  "crates/ivm/tests/data/amm.to",
+  "crates/ivm/tests/data/complex.to",
+  "crates/ivm/tests/data/control.to",
+  "crates/ivm/tests/data/mfc.to",
+  "crates/kotodama_lang/src/samples/asset_ops.to",
+  "crates/kotodama_lang/src/samples/create_nft_for_every_user_trigger.to",
+  "crates/kotodama_lang/src/samples/dex_contract.to",
+  "crates/kotodama_lang/src/samples/dex_simple.to",
+  "crates/kotodama_lang/src/samples/domain_ops.to",
+  "crates/kotodama_lang/src/samples/irohaswap.to",
+  "crates/kotodama_lang/src/samples/kotodama_swap.to",
+  "crates/kotodama_lang/src/samples/lending_simple.to",
+  "crates/kotodama_lang/src/samples/mint_rose_trigger.to",
+  "crates/kotodama_lang/src/samples/native_escrow.to",
+  "crates/kotodama_lang/src/samples/perp_funding.to",
+  "crates/kotodama_lang/src/samples/query_assets_and_save_cursor.to",
+  "crates/kotodama_lang/src/samples/smart_contract_can_filter_queries.to",
+  "crates/kotodama_lang/src/samples/stablecoin_simple.to",
+  "crates/kotodama_lang/src/samples/subscription_billing_trigger.to",
+  "crates/kotodama_lang/src/samples/subscription_usage_recorder.to",
+  "crates/kotodama_lang/src/samples/threshold_escrow.to",
+  "crates/kotodama_lang/src/samples/tuple_return_demo.to",
+  "crates/kotodama_lang/src/samples/zk_vote_ballot.to",
+  "demo/authority_probe.manifest.json",
+  "demo/authority_probe.to",
+  "demo/irohaswap.manifest.json",
+  "demo/irohaswap.to",
+  "demo/ivm_smoke.manifest.json",
+  "demo/ivm_smoke.to",
+  "demo/prediction_market.manifest.json",
+  "demo/prediction_market.to",
+  "demo/transfer.to",
+  "examples/hello/hello.to",
+  "examples/map/map.to",
+  "examples/nft/nft.to",
+  "examples/transfer/transfer.to",
+  "integration_tests/fixtures/ivm/create_nft_for_every_user_trigger.to",
+  "integration_tests/fixtures/ivm/mint_rose_trigger.to",
+  "integration_tests/fixtures/ivm/query_assets_and_save_cursor.to",
+  "integration_tests/fixtures/ivm/smart_contract_can_filter_queries.to",
+  "integration_tests/fixtures/ivm/threshold_escrow.to",
+]
+# The owner creates an immutable absent root under ignored target or outside the workspace. Refresh
+# tracked artifacts as a reviewed identity-relative patch from one of two
+# byte-identical sealed roots, then run the read-only check below.
+generator = "python3 scripts/regenerate_kotodama_goldens.py --write --output-root \"${IROHA_KOTODAMA_V1_ARTIFACT_STAGE:?set an absent absolute publication root under ignored target or outside the workspace}\" --koto target/debug/koto --admission-tool target/debug/ivm_artifact_admit"
+generator_sources = [
+  "scripts/regenerate_kotodama_goldens.py",
+]
+inputs = [
+  "crates/iroha_model_base/Cargo.toml",
+  "crates/iroha_model_base/src/**/*.rs",
+  "**/*.ko",
+  "crates/iroha_crypto/src/**/*.rs",
+  "crates/iroha_data_model/src/**/*.rs",
+  "crates/iroha_primitives/src/**/*.rs",
+  "crates/ivm/src/**/*.rs",
+  "crates/ivm_abi/src/**/*.rs",
+  "crates/ivm_artifact_admission/Cargo.toml",
+  "crates/ivm_artifact_admission/src/**/*.rs",
+  "crates/iroha_fs/Cargo.toml",
+  "crates/iroha_fs/src/**/*.rs",
+  "crates/kotodama_lang/src/**/*.rs",
+  "crates/norito/src/**/*.rs",
+  "scripts/ivm_artifacts.tsv",
+]
+check = "python3 scripts/regenerate_kotodama_goldens.py --check --koto target/debug/koto --admission-tool target/debug/ivm_artifact_admit"
+
+[[generated]]
+name = "kagami-norito-schemas"
+kind = "file"
+outputs = [
+  "specs/references/schema.json",
+  "specs/references/genesis_schema.json",
+]
+generator = "bash scripts/tests/consistency.sh --update schema"
+generator_sources = [
+  "scripts/tests/consistency.sh",
+  "crates/iroha_kagami/src/main.rs",
+  "crates/iroha_kagami/src/schema.rs",
+]
+inputs = [
+  "crates/iroha_data_model/src/**/*.rs",
+  "crates/iroha_genesis/src/**/*.rs",
+  "crates/iroha_schema/src/**/*.rs",
+  "crates/iroha_schema_gen/src/**/*.rs",
+]
+check = "bash scripts/tests/consistency.sh schema"
+
+[[generated]]
+name = "default-docker-compose"
+kind = "file"
+outputs = [
+  "defaults/docker-compose.local.yml",
+  "defaults/docker-compose.single.yml",
+  "defaults/docker-compose.yml",
+]
+generator = "bash scripts/tests/consistency.sh --update docker-compose"
+generator_sources = [
+  "scripts/tests/consistency.sh",
+  "crates/iroha_kagami/src/main.rs",
+  "crates/iroha_kagami/src/swarm.rs",
+  "crates/iroha_swarm/src/lib.rs",
+  "crates/iroha_swarm/src/path.rs",
+  "crates/iroha_swarm/src/peer.rs",
+  "crates/iroha_swarm/src/schema.rs",
+]
+inputs = [
+  "defaults/*.json",
+  "defaults/*.toml",
+]
+check = "bash scripts/tests/consistency.sh docker-compose"
+
+[[generated]]
+name = "bilateral-settlement-sdk-wire"
+kind = "file"
+outputs = ["fixtures/norito_rpc/bilateral_settlement_sdk_wire.properties"]
+generator = "cargo test --locked -p iroha_data_model --test bilateral_settlement_sdk_fixtures write_bilateral_settlement_sdk_fixtures -- --exact --ignored"
+generator_sources = [
+  "crates/iroha_data_model/Cargo.toml",
+  "crates/iroha_data_model/tests/bilateral_settlement_sdk_fixtures.rs",
+]
+inputs = [
+  "Cargo.lock",
+  "Cargo.toml",
+  "rust-toolchain.toml",
+  "crates/iroha_data_model/src/**/*.rs",
+  "crates/iroha_model_base/src/**/*.rs",
+  "crates/iroha_crypto/src/**/*.rs",
+  "crates/iroha_primitives/src/**/*.rs",
+  "crates/norito/src/**/*.rs",
+]
+check = "cargo test --locked -p iroha_data_model --test bilateral_settlement_sdk_fixtures bilateral_sdk_fixture_matches_current_rust_wire_and_complete_consent -- --exact"
+
+# Complete Kagami profile bundles are operator-generated release artifacts and are intentionally
+# untracked. Checked-in `.template.json` files are non-signable source references, not generated
+# outputs; production generation requires an externally provisioned public-authority directory.
+
+# The BOI repository owns the Taira tenant registry: its generator renders this
+# bridge selection file from ops/config/tenants.json, and both the header and
+# BOI_REGISTRY_SHA256 pin that input's SHA-256.
+[[generated]]
+name = "boi-taira-tenant-registry"
+kind = "file"
+outputs = ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/boi_registry.rs"]
+external = true
+provenance = "BOI repository tools/tenant-registry/generate.mjs from ops/config/tenants.json (make registry, architecture.md 2.4)"
+generator = "node \"${BOI_POC_ENV:?set the BOI repository checkout}/tools/tenant-registry/generate.mjs\" --iroha \"$PWD\""
+generator_sources = []
+inputs = []
+check = "node \"${BOI_POC_ENV:?set the BOI repository checkout}/tools/tenant-registry/generate.mjs\" --check --iroha \"$PWD\""

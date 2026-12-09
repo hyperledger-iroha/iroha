@@ -37,11 +37,6 @@ public final class NoritoRpcClientTests {
   private NoritoRpcClientTests() {}
 
   public static void main(final String[] args) throws Exception {
-    if (!isHttpServerSupported()) {
-      System.out.println(
-          "[IrohaAndroid] Norito RPC client tests skipped (HTTP server cannot bind in this environment).");
-      return;
-    }
     defaultHeadersAndPayloadAreApplied();
     requestOverridesApplyHeadersMethodAndQuery();
     nonSuccessStatusRaisesException();
@@ -75,8 +70,8 @@ public final class NoritoRpcClientTests {
       assert recorded.body().length == requestPayload.length : "Payload should be forwarded";
       assert "application/x-norito".equals(recorded.header("Content-Type"))
           : "Content-Type should default to application/x-norito";
-      assert "application/x-norito".equals(recorded.header("Accept"))
-          : "Accept should default to application/x-norito";
+      assert WireFormatPreference.NORITO_PREFERRED.acceptHeader().equals(recorded.header("Accept"))
+          : "Accept should default to Norito-preferred negotiation";
       assert "sample-token".equals(recorded.header("X-Test-Token"))
           : "Default headers must be preserved";
     }
@@ -94,7 +89,7 @@ public final class NoritoRpcClientTests {
       final NoritoRpcRequestOptions options =
           NoritoRpcRequestOptions.builder()
               .method("GET")
-              .accept(null)
+              .accept((String) null)
               .putHeader("X-Telemetry-Key", "sample")
               .putQueryParameter("version", "1")
               .timeout(Duration.ofSeconds(2))
@@ -298,8 +293,9 @@ public final class NoritoRpcClientTests {
         new RecordingHandler(200, "encoded".getBytes(StandardCharsets.UTF_8));
     try (SimpleHttpServer server = SimpleHttpServer.start("/rpc/codec", handler)) {
       final TransactionPayload payload =
-          TransactionPayload.builder()
-              .setChainId("00000001")
+          TransactionPayload.builder().setFeePayment(org.hyperledger.iroha.android.model.FeePaymentIntent.authority(java.util.Collections.emptyList(), 1L))
+              .setNetworkId(
+                  org.hyperledger.iroha.android.testing.TestNetworkIds.fromSeed(1L))
               .setAuthority(aliceAuthority)
               .setInstructionBytes(new byte[] {0x01, 0x02})
               .build();
@@ -348,16 +344,6 @@ public final class NoritoRpcClientTests {
     @Override
     public void close() {
       server.stop(0);
-    }
-  }
-
-  private static boolean isHttpServerSupported() {
-    try {
-      final HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-      server.stop(0);
-      return true;
-    } catch (final IOException ex) {
-      return false;
     }
   }
 

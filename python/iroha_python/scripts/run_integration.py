@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run Python SDK integration tests against a live Torii node.
 
-The harness optionally spins up the single-node docker compose topology, waits
+The harness optionally spins up the four-validator docker compose topology, waits
 for Torii to answer `/status`, and then invokes `pytest` with the integration
 marker. Pass `--no-start` to target an already running node.
 """
@@ -12,6 +12,7 @@ import argparse
 import atexit
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -23,9 +24,71 @@ from typing import Iterable, List, Sequence
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_COMPOSE_FILE = REPO_ROOT / "defaults" / "docker-compose.single.yml"
 DEFAULT_TORII_URL = "http://127.0.0.1:8080"
-DEFAULT_SERVICE = "irohad0"
 DEFAULT_WAIT_SECONDS = 90
 DEFAULT_PYTEST_PATH = "python/iroha_python/tests/integration"
+GENESIS_ARTIFACT_FILE_ENV = (
+    "IROHA_GENESIS_PUBLIC_KEY_FILE",
+    "IROHA_GENESIS_SIGNED_FILE",
+    "IROHA_GENESIS_EXPECTED_HASH_FILE",
+)
+
+
+def _is_canonical_checked_network_id_record(record: str) -> bool:
+    match = re.fullmatch(r"hash:([0-9A-F]{63}[13579BDF])#([0-9A-F]{4})\n", record)
+    if match is None:
+        return False
+    body, checksum = match.groups()
+    crc = 0xFFFF
+    for byte in f"hash:{body}".encode("ascii"):
+        crc ^= byte << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+    return checksum == f"{crc:04X}"
+
+
+def _validate_default_compose_genesis_artifacts(compose_file: pathlib.Path) -> None:
+    if compose_file.resolve() != DEFAULT_COMPOSE_FILE.resolve():
+        return
+    for name in GENESIS_ARTIFACT_FILE_ENV:
+        raw_path = os.environ.get(name)
+        if not raw_path:
+            raise RuntimeError(
+                f"{name} is required by the default Compose stack; generate "
+                "a signed genesis, verifier key, and checked network identity with kagami"
+            )
+        path = pathlib.Path(raw_path)
+        if name == "IROHA_GENESIS_SIGNED_FILE":
+            try:
+                if not path.is_file() or path.stat().st_size == 0:
+                    raise RuntimeError(f"{name} must point to a non-empty file")
+            except OSError as error:
+                raise RuntimeError(f"{name} cannot be read") from error
+            continue
+        try:
+            record = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise RuntimeError(f"{name} cannot be read") from error
+        payload = record.removesuffix("\n") if record.endswith("\n") else record
+        if (
+            not record.endswith("\n")
+            or not payload
+            or "\n" in payload
+            or "\r" in payload
+            or payload != payload.strip()
+        ):
+            raise RuntimeError(
+                f"{name} must contain exactly one non-empty record and a final newline"
+            )
+        if (
+            name == "IROHA_GENESIS_EXPECTED_HASH_FILE"
+            and not _is_canonical_checked_network_id_record(record)
+        ):
+            raise RuntimeError(
+                f"{name} must contain one canonical checked NetworkId record"
+            )
 
 
 def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
@@ -40,7 +103,7 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     else:
         compose_file_default = DEFAULT_COMPOSE_FILE
 
-    service_default = os.environ.get("COMPOSE_SERVICE", DEFAULT_SERVICE)
+    service_default = os.environ.get("COMPOSE_SERVICE")
     wait_env = os.environ.get("WAIT_SECONDS")
     if wait_env is not None:
         try:
@@ -68,7 +131,7 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument(
         "--service",
         default=service_default,
-        help=f"Compose service name to start (default: {DEFAULT_SERVICE}).",
+        help="Optional Compose service name to start instead of the full validator stack.",
     )
     parser.add_argument(
         "--wait-seconds",
@@ -193,8 +256,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise FileNotFoundError(f"compose file not found: {compose_file}")
 
     if args.start:
+        _validate_default_compose_genesis_artifacts(compose_file)
         compose_cmd = _find_compose_binary(args.compose_bin)
-        compose_args = ["-f", str(compose_file), "up", "-d", args.service]
+        compose_args = ["-f", str(compose_file), "up", "-d"]
+        if args.service:
+            compose_args.append(args.service)
         _run_compose(compose_cmd, compose_args)
 
         def _cleanup() -> None:

@@ -1,29 +1,42 @@
 import { test as baseTest } from "node:test";
 import assert from "node:assert/strict";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import {
-  hashSignedTransaction,
-  resignSignedTransaction,
-  submitSignedTransaction,
+  _createTransactionApi,
   buildMintAndTransferTransaction,
-  buildBurnAssetTransaction,
-  buildBurnTriggerTransaction,
   buildRegisterDomainAndMintTransaction,
   buildRegisterAccountAndTransferTransaction,
   buildRegisterAssetDefinitionAndMintTransaction,
   buildRegisterAssetDefinitionMintAndTransferTransaction,
 } from "../src/transaction.js";
-import { ToriiClient } from "../src/toriiClient.js";
+import { createNativeRuntime } from "../src/nativeRuntime.js";
+import {
+  LocalSigningContext,
+  ToriiClient as BaseToriiClient,
+} from "../src/toriiClient.js";
 import { AccountAddress } from "../src/address.js";
+import { NetworkId } from "../src/networkId.js";
+import { TORII_TEST_NATIVE_BINDING } from "../src/toriiTestHooks.js";
 import { makeNativeTest } from "./helpers/native.js";
 
-const BASE_URL = "http://localhost:8080";
-const AUTHORITY_ID_RAW =
-  "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D";
+const BASE_URL = "https://localhost:8080";
+const PRIVATE_KEY = Buffer.alloc(32, 0x11);
+const NETWORK_ID = NetworkId.parse(
+  "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
+);
+const AUTHORITY_FEE_PAYMENT = Object.freeze({
+  payer: "authority",
+  chargeLimits: Object.freeze([]),
+});
+const NEW_ACCOUNT_PRIVATE_KEY = Buffer.alloc(32, 0x22);
+const AUTHORITY_ID_RAW = AccountAddress.fromAccount({
+  algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(PRIVATE_KEY)),
+}).toI105();
 const AUTHORITY_ID = i105FromEd25519AccountId(AUTHORITY_ID_RAW);
 const AUTHORITY_ID_INPUT = i105FromEd25519AccountId(AUTHORITY_ID_RAW);
-const PRIVATE_KEY = Buffer.alloc(32, 0x11);
-const NEW_ACCOUNT_ID_RAW =
-  "sorauﾛ1Pﾀﾚｿ1ﾍｶsFｲAfｾeB3ｽヱヱｳcyﾊyｹ1ﾂﾈヰヰ6ﾛヰEAﾃｱｳﾖLPN4XM";
+const NEW_ACCOUNT_ID_RAW = AccountAddress.fromAccount({
+  algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(NEW_ACCOUNT_PRIVATE_KEY)),
+}).toI105();
 const NEW_ACCOUNT_ID = i105FromEd25519AccountId(NEW_ACCOUNT_ID_RAW);
 const NEW_ACCOUNT_ID_INPUT = i105FromEd25519AccountId(NEW_ACCOUNT_ID_RAW);
 const ASSET_DEFINITION_ID = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM";
@@ -31,9 +44,27 @@ const CANONICAL_ASSET_ID_INPUT = `${ASSET_DEFINITION_ID}#${AUTHORITY_ID}`;
 const SECOND_CANONICAL_ASSET_ID_INPUT = `${ASSET_DEFINITION_ID}#${NEW_ACCOUNT_ID}`;
 const ASSET_ID = CANONICAL_ASSET_ID_INPUT;
 const ASSET_ID_INPUT = CANONICAL_ASSET_ID_INPUT;
+const LOCAL_SIGNING_CONTEXT = new LocalSigningContext(NETWORK_ID, 753);
+const CANONICAL_REQUEST_AUTH = Object.freeze({
+  accountId: AUTHORITY_ID_RAW,
+  privateKey: Buffer.alloc(32, 0x31),
+});
+const CANONICAL_SIGNED_TRANSACTION_NATIVE = Object.freeze({
+  encodeSignedTransactionVersioned: (payload) => Buffer.from(payload),
+});
+class ToriiClient extends BaseToriiClient {
+  constructor(baseUrl, options = {}) {
+    super(baseUrl, {
+      [TORII_TEST_NATIVE_BINDING]: CANONICAL_SIGNED_TRANSACTION_NATIVE,
+      canonicalRequestAuth: CANONICAL_REQUEST_AUTH,
+      localSigningContext: LOCAL_SIGNING_CONTEXT,
+      ...options,
+    });
+  }
+}
 const NODE_CAPABILITIES = {
   abi_version: 1,
-  data_model_version: 1,
+  data_model_version: 4,
   crypto: {
     sm: {
       enabled: false,
@@ -52,6 +83,31 @@ const NODE_CAPABILITIES = {
     },
   },
 };
+
+function pipelineTransactionStatus(hashBytes, kind, content = null) {
+  const hashPrefix = Buffer.from(hashBytes).toString("hex");
+  assert.ok(hashPrefix.length > 0 && hashPrefix.length <= 64);
+  const hash = hashPrefix.padEnd(64, "0");
+  const status =
+    kind === "Applied"
+      ? { kind, block_height: 7 }
+      : { kind };
+  return {
+    hash,
+    status: {
+      ...status,
+      ...(content === null ? {} : { content }),
+    },
+    scope: "global",
+    resolved_from:
+      kind === "Applied" || kind === "Rejected" || kind === "Expired"
+        ? "state"
+        : kind === "Queued"
+          ? "queue"
+          : "cache",
+  };
+}
+
 const test = makeNativeTest(baseTest);
 
 function i105FromEd25519AccountId(raw) {
@@ -67,7 +123,7 @@ function i105FromEd25519AccountId(raw) {
   }
   const publicKeyHex = signatory.slice(6);
   const publicKey = Buffer.from(publicKeyHex, "hex");
-  return AccountAddress.fromAccount({ publicKey }).toI105();
+  return AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105();
 }
 
 function encodeAssetIdForKnownAccount(assetDefinitionId, accountId) {
@@ -84,16 +140,114 @@ function encodeAssetIdForKnownAccount(assetDefinitionId, accountId) {
 test("hashSignedTransaction delegates to native binding and returns hex", () => {
   const input = Buffer.from([0xde, 0xad]);
   const fakeHash = Buffer.from([0x01, 0x02, 0x03, 0x04]);
-  withNativeBinding({ hashSignedTransaction: () => fakeHash }, () => {
-    const result = hashSignedTransaction(input);
+  withTransactionApi({ hashSignedTransaction: () => fakeHash }, (transaction) => {
+    const result = transaction.hashSignedTransaction(input);
     assert.equal(result, fakeHash.toString("hex"));
   });
 });
 
-test("submitSignedTransaction submits payload and polls status until terminal", async () => {
+test("hashSignedTransactionPayload delegates to the native payload hasher", () => {
+  const input = Buffer.from([0xca, 0xfe]);
+  const fakeHash = Buffer.alloc(32, 0x5a);
+  withTransactionApi({ hashSignedTransactionPayload: () => fakeHash }, (transaction) => {
+    assert.equal(transaction.hashSignedTransactionPayload(input), fakeHash.toString("hex"));
+    assert.deepEqual(
+      transaction.hashSignedTransactionPayload(input, { encoding: "buffer" }),
+      fakeHash,
+    );
+  });
+});
+
+test("decodeSignedTransaction parses the native JSON inspection envelope", () => {
+  const input = Buffer.from([0xca, 0xfe]);
+  const decoded = {
+    payload: {
+      domain: { kind: "network", value: NETWORK_ID.literal },
+      authority: "account",
+    },
+  };
+  withTransactionApi(
+    { decodeSignedTransactionJson: () => JSON.stringify(decoded) },
+    (transaction) => assert.deepEqual(transaction.decodeSignedTransaction(input, 753), decoded),
+  );
+  withTransactionApi(
+    { decodeSignedTransactionJson: () => "[]" },
+    (transaction) =>
+      assert.throws(
+        () => transaction.decodeSignedTransaction(input, 753),
+        /must be an object/u,
+      ),
+  );
+});
+
+test("encodeContractArgumentRecord delegates exact JSON to the native encoder", () => {
+  const calls = [];
+  withTransactionApi(
+    {
+      encodeContractArgumentRecordJson: (schemaJson, payloadJson) => {
+        calls.push([schemaJson, payloadJson]);
+        return Buffer.from([1, 2, 3]);
+      },
+    },
+    (transaction) => {
+      assert.deepEqual(
+        transaction.encodeContractArgumentRecord(
+          { fields: [{ name: "amount" }] },
+          { amount: 10 },
+          753,
+        ),
+        Buffer.from([1, 2, 3]),
+      );
+    },
+  );
+  assert.deepEqual(calls, [
+    ['{"fields":[{"name":"amount"}]}', '{"amount":10}'],
+  ]);
+  withTransactionApi(
+    { encodeContractArgumentRecordJson: () => Buffer.alloc(0) },
+    (transaction) =>
+      assert.throws(
+        () => transaction.encodeContractArgumentRecord(undefined, { amount: 10 }, 753),
+        /must be JSON values/u,
+      ),
+  );
+});
+
+test("hashInstructionBatch serializes instructions and delegates to native", () => {
+  const fakeHash = Buffer.alloc(32, 0x6b);
+  const calls = [];
+  withTransactionApi(
+    {
+      hashInstructionBatch: (instructions) => {
+        calls.push(instructions);
+        return fakeHash;
+      },
+    },
+    (transaction) => {
+      assert.equal(
+        transaction.hashInstructionBatch([{ Log: { level: "INFO", msg: "bound" } }], 753),
+        fakeHash.toString("hex"),
+      );
+      assert.deepEqual(
+        transaction.hashInstructionBatch(
+          [JSON.stringify({ Fail: { message: "stop" } })],
+          753,
+          { encoding: "buffer" },
+        ),
+        fakeHash,
+      );
+    },
+  );
+  assert.deepEqual(calls, [
+    [JSON.stringify({ Log: { level: "INFO", msg: "bound" } })],
+    [JSON.stringify({ Fail: { message: "stop" } })],
+  ]);
+});
+
+test("submitSignedTransaction submits payload and polls until exact Applied finality", async () => {
   const txBytes = Buffer.from([0xaa]);
-  const signedBytes = Buffer.from([0xbb]);
-  const hashBytes = Buffer.from([0x10, 0x11, 0x12, 0x13]);
+  const signedBytes = Buffer.from([0x01, 0xbb]);
+  const hashBytes = Buffer.alloc(32, 0x11);
   const submissionResponse = createResponse({
     status: 202,
     jsonData: { status: "Accepted" },
@@ -101,18 +255,18 @@ test("submitSignedTransaction submits payload and polls status until terminal", 
   });
   const statusQueue = [
     createResponse({
-      status: 202,
-      jsonData: { status: "Accepted" },
+      status: 200,
+      jsonData: pipelineTransactionStatus(hashBytes, "Queued"),
       headers: { "content-type": "application/json" },
     }),
     createResponse({
       status: 200,
-      jsonData: { status: "Pending" },
+      jsonData: pipelineTransactionStatus(hashBytes, "Committed"),
       headers: { "content-type": "application/json" },
     }),
     createResponse({
       status: 200,
-      jsonData: { status: "Committed" },
+      jsonData: pipelineTransactionStatus(hashBytes, "Applied"),
       headers: { "content-type": "application/json" },
     }),
   ];
@@ -136,30 +290,110 @@ test("submitSignedTransaction submits payload and polls status until terminal", 
   const client = new ToriiClient(BASE_URL, { fetchImpl });
   const binding = {
     hashSignedTransaction: () => hashBytes,
-    signTransaction: (tx) => {
+    signTransaction: (networkId, tx) => {
+      assert.deepEqual(Buffer.from(networkId), Buffer.from(NETWORK_ID.toBytes()));
       assert.deepEqual([...tx.values()], [...txBytes.values()]);
       return signedBytes;
     },
   };
 
-  const result = await withNativeBinding(binding, () =>
-    submitSignedTransaction(client, txBytes, {
+  const result = await withTransactionApi(binding, (transaction) =>
+    transaction.submitSignedTransaction(client, txBytes, {
       waitForCommit: true,
       pollIntervalMs: 0,
+      networkId: NETWORK_ID,
       privateKey: Buffer.alloc(32, 0x01),
     }),
   );
 
   assert.equal(result.hash, hashBytes.toString("hex"));
-  assert.deepEqual(result.status, { status: "Committed" });
+  assert.equal(result.status.status.kind, "Applied");
+  assert.equal(result.status.scope, "global");
+  assert.equal(result.status.resolved_from, "state");
   assert.equal(calls.length >= 3, true);
+  const statusCalls = calls.filter((call) =>
+    String(call.url).includes("/v1/pipeline/transactions/status"),
+  );
+  assert.equal(statusCalls.length, 3);
+  assert.deepEqual(
+    statusCalls.map((call) => new URL(call.url).searchParams.get("scope")),
+    ["global", "global", "global"],
+  );
 });
 
-test("submitSignedTransaction times out when no terminal status", async () => {
+test("submitSignedTransaction rejects removed finality options before signing or submission", async () => {
+  const txBytes = Buffer.from([0xcc]);
+  let nativeCalls = 0;
+  const binding = {
+    hashSignedTransaction: () => {
+      nativeCalls += 1;
+      return Buffer.alloc(32, 0x66);
+    },
+    signTransaction: () => {
+      nativeCalls += 1;
+      return Buffer.from([0xdd]);
+    },
+  };
+  let fetchCalls = 0;
+  const client = new ToriiClient(BASE_URL, {
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      throw new Error("removed scope must fail before fetch");
+    },
+  });
+
+  for (const field of [
+    "allowShortHash",
+    "endpoints",
+    "failureStatuses",
+    "scope",
+    "statusEndpoints",
+    "successStatuses",
+    "terminalStatuses",
+    "transactionStatusScope",
+  ]) {
+    await assert.rejects(
+      withTransactionApi(binding, (transaction) =>
+        transaction.submitSignedTransaction(client, txBytes, {
+          waitForCommit: true,
+          networkId: NETWORK_ID,
+          privateKey: Buffer.alloc(32, 0x01),
+          [field]: null,
+        }),
+      ),
+      new RegExp(`${field} is unsupported`, "u"),
+    );
+  }
+  assert.equal(nativeCalls, 0);
+  assert.equal(fetchCalls, 0);
+});
+
+test("submitSignedTransaction rejects even null removed scope", async () => {
+  const client = new ToriiClient(BASE_URL, {
+    fetchImpl: async () => {
+      throw new Error("removed scope must fail before fetch");
+    },
+  });
+  const binding = {
+    hashSignedTransaction: () => Buffer.alloc(32, 0x67),
+    signTransaction: () => Buffer.from([0xdd]),
+  };
+
+  await assert.rejects(
+    withTransactionApi(binding, (transaction) =>
+      transaction.submitSignedTransaction(client, Buffer.from([0xce]), {
+        scope: null,
+      }),
+    ),
+    /scope is unsupported/u,
+  );
+});
+
+test("submitSignedTransaction times out without state-resolved Applied finality", async () => {
   const txBytes = Buffer.from([0x99]);
   const binding = {
-    hashSignedTransaction: () => Buffer.alloc(32, 0x42),
-    signTransaction: () => txBytes,
+    hashSignedTransaction: () => Buffer.alloc(32, 0x43),
+    signTransaction: () => Buffer.concat([Buffer.from([0x01]), txBytes]),
   };
   const fetchImpl = async (url) => {
     if (url.endsWith("/v1/node/capabilities")) {
@@ -169,31 +403,39 @@ test("submitSignedTransaction times out when no terminal status", async () => {
         headers: { "content-type": "application/json" },
       });
     }
+    if (url.endsWith("/v1/pipeline/transactions")) {
+      return createResponse({
+        status: 202,
+        jsonData: { status: "Accepted" },
+        headers: { "content-type": "application/json" },
+      });
+    }
     return createResponse({
-      status: 202,
-      jsonData: { status: "Accepted" },
+      status: 200,
+      jsonData: pipelineTransactionStatus(Buffer.alloc(32, 0x43), "Queued"),
       headers: { "content-type": "application/json" },
     });
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl });
 
-  await withNativeBinding(binding, async () => {
+  await withTransactionApi(binding, async (transaction) => {
     await assert.rejects(
       () =>
-        submitSignedTransaction(client, txBytes, {
+        transaction.submitSignedTransaction(client, txBytes, {
           waitForCommit: true,
           timeoutMs: 1,
           pollIntervalMs: 0,
+          networkId: NETWORK_ID,
           privateKey: Buffer.alloc(32, 0x02),
         }),
-      /timed out/i,
+      /did not reach state-resolved Applied finality within/i,
     );
   });
 });
 
-test("submitSignedTransaction ignores state-only terminal fields", async () => {
+test("submitSignedTransaction rejects a deceptive non-canonical status envelope", async () => {
   const txBytes = Buffer.from([0x44]);
-  const signedBytes = Buffer.from([0x55]);
+  const signedBytes = Buffer.from([0x01, 0x55]);
   const binding = {
     hashSignedTransaction: () => Buffer.alloc(32, 0x33),
     signTransaction: () => signedBytes,
@@ -203,20 +445,11 @@ test("submitSignedTransaction ignores state-only terminal fields", async () => {
     jsonData: { status: "Accepted" },
     headers: { "content-type": "application/json" },
   });
-  const statusResponse = createResponse({
-    status: 200,
-    jsonData: {
-      kind: "TransactionStatus",
-      content: {
-        hash: "00".repeat(32),
-        status: {
-          kind: "Committed",
-          content: { state: "Committed" },
-        },
-      },
-    },
-    headers: { "content-type": "application/json" },
-  });
+  const statusPayload = pipelineTransactionStatus(
+    Buffer.alloc(32, 0x33),
+    "not_rejected_yet",
+    { state: "Committed" },
+  );
   const fetchImpl = async (url) => {
     if (url.endsWith("/v1/node/capabilities")) {
       return createResponse({
@@ -228,46 +461,106 @@ test("submitSignedTransaction ignores state-only terminal fields", async () => {
     if (url.endsWith("/v1/pipeline/transactions")) {
       return submissionResponse;
     }
-    return statusResponse;
+    return createResponse({
+      status: 200,
+      jsonData: statusPayload,
+      headers: { "content-type": "application/json" },
+    });
   };
   const client = new ToriiClient(BASE_URL, { fetchImpl });
 
-  await withNativeBinding(binding, async () => {
+  await withTransactionApi(binding, async (transaction) => {
     await assert.rejects(
       () =>
-        submitSignedTransaction(client, txBytes, {
+        transaction.submitSignedTransaction(client, txBytes, {
           waitForCommit: true,
           timeoutMs: 5,
           pollIntervalMs: 0,
+          networkId: NETWORK_ID,
           privateKey: Buffer.alloc(32, 0x03),
         }),
-      /timed out/i,
+      /unsupported fields: content/i,
     );
   });
 });
 
-test("resignSignedTransaction delegates to native binding", () => {
+test("resignSignedTransaction forwards an expanded ML-DSA-65 private key", () => {
   const input = Buffer.from([0xde]);
-  const key = Buffer.alloc(32, 0x11);
+  const key = Buffer.alloc(4032, 0x11);
   const output = Buffer.from([0xef]);
-  withNativeBinding(
+  withTransactionApi(
     {
-      signTransaction: (tx, pk) => {
+      signTransaction: (networkId, tx, pk) => {
+        assert.deepEqual(Buffer.from(networkId), Buffer.from(NETWORK_ID.toBytes()));
         assert.deepEqual([...tx.values()], [...input.values()]);
         assert.deepEqual([...pk.values()], [...key.values()]);
         return output;
       },
     },
-    () => {
-      const result = resignSignedTransaction(input, key);
+    (transaction) => {
+      const result = transaction.resignSignedTransaction(NETWORK_ID, input, key);
       assert.deepEqual(result, output);
     },
   );
 });
 
+baseTest("resignSignedTransaction rejects non-nominal NetworkId before native dispatch", () => {
+  let nativeCalls = 0;
+  withTransactionApi(
+    {
+      signTransaction: () => {
+        nativeCalls += 1;
+        return Buffer.from([0xef]);
+      },
+    },
+    (transaction) => {
+      assert.throws(
+        () =>
+          transaction.resignSignedTransaction(
+            NETWORK_ID.literal,
+            Buffer.from([0xde]),
+            Buffer.alloc(32, 0x11),
+          ),
+        /networkId must be a NetworkId/u,
+      );
+    },
+  );
+  assert.equal(nativeCalls, 0);
+});
+
+baseTest("submitSignedTransaction rejects retired identity aliases before re-signing", async () => {
+  const client = new ToriiClient(BASE_URL, {
+    fetchImpl: async () => {
+      throw new Error("retired identity must fail before fetch");
+    },
+  });
+  let nativeCalls = 0;
+  await withTransactionApi(
+    {
+      signTransaction: () => {
+        nativeCalls += 1;
+        return Buffer.from([0xef]);
+      },
+    },
+    async (transaction) => {
+      for (const retired of ["chain", "chainId", "chain_id"]) {
+        await assert.rejects(
+          () =>
+            transaction.submitSignedTransaction(client, Buffer.from([0xde]), {
+              networkId: NETWORK_ID,
+              privateKey: Buffer.alloc(32, 0x11),
+              [retired]: "retired",
+            }),
+          /is unsupported; provide networkId when re-signing/u,
+        );
+      }
+    },
+  );
+  assert.equal(nativeCalls, 0);
+});
 test("buildMintAndTransferTransaction yields multi-instruction payload", () => {
   const captures = [];
-  const result = withNativeBinding(
+  const result = withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
         captures.push({ authority, instructions: instructions.map((j) => JSON.parse(j)) });
@@ -277,10 +570,11 @@ test("buildMintAndTransferTransaction yields multi-instruction payload", () => {
         };
       },
     },
-    () =>
-      buildMintAndTransferTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildMintAndTransferTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         mint: { assetId: ASSET_ID_INPUT, quantity: "7" },
         transfer: {
           quantity: "3",
@@ -312,7 +606,7 @@ test("buildMintAndTransferTransaction yields multi-instruction payload", () => {
 
 test("buildBurnAssetTransaction yields single burn instruction", () => {
   const captures = [];
-  withNativeBinding(
+  withTransactionApi(
     {
       encodeAssetId: encodeAssetIdForKnownAccount,
       buildTransaction: (_chain, authority, instructions) => {
@@ -323,10 +617,11 @@ test("buildBurnAssetTransaction yields single burn instruction", () => {
         };
       },
     },
-    () =>
-      buildBurnAssetTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildBurnAssetTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         assetId: ASSET_ID_INPUT,
         quantity: "4",
         privateKey: PRIVATE_KEY,
@@ -343,7 +638,7 @@ test("buildBurnAssetTransaction yields single burn instruction", () => {
 
 test("buildBurnTriggerTransaction yields single trigger burn instruction", () => {
   const captures = [];
-  withNativeBinding(
+  withTransactionApi(
     {
       encodeAssetId: encodeAssetIdForKnownAccount,
       buildTransaction: (_chain, authority, instructions) => {
@@ -354,10 +649,11 @@ test("buildBurnTriggerTransaction yields single trigger burn instruction", () =>
         };
       },
     },
-    () =>
-      buildBurnTriggerTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildBurnTriggerTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         triggerId: "cleanup-trigger",
         repetitions: 1,
         privateKey: PRIVATE_KEY,
@@ -374,7 +670,7 @@ test("buildBurnTriggerTransaction yields single trigger burn instruction", () =>
 
 test("buildMintAndTransferTransaction supports transfer arrays", () => {
   const captures = [];
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
         captures.push({ authority, instructions: instructions.map((j) => JSON.parse(j)) });
@@ -384,10 +680,11 @@ test("buildMintAndTransferTransaction supports transfer arrays", () => {
         };
       },
     },
-    () =>
-      buildMintAndTransferTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildMintAndTransferTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         mint: { assetId: ASSET_ID_INPUT, quantity: "9" },
         transfers: [
           { quantity: "5", destinationAccountId: AUTHORITY_ID_INPUT },
@@ -430,8 +727,9 @@ test("buildMintAndTransferTransaction rejects both transfer and transfers", () =
   assert.throws(
     () =>
       buildMintAndTransferTransaction({
-        chainId: "test-chain",
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         mint: { assetId: ASSET_ID_INPUT, quantity: "4" },
         transfer: { quantity: "2", destinationAccountId: AUTHORITY_ID_INPUT },
         transfers: [],
@@ -445,8 +743,9 @@ test("buildMintAndTransferTransaction requires at least one transfer", () => {
   assert.throws(
     () =>
       buildMintAndTransferTransaction({
-        chainId: "test-chain",
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         mint: { assetId: ASSET_ID_INPUT, quantity: "4" },
         privateKey: PRIVATE_KEY,
       }),
@@ -456,7 +755,7 @@ test("buildMintAndTransferTransaction requires at least one transfer", () => {
 
 test("buildRegisterDomainAndMintTransaction expands registration and mint", () => {
   const captures = [];
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
         captures.push({ authority, instructions: instructions.map((j) => JSON.parse(j)) });
@@ -466,10 +765,11 @@ test("buildRegisterDomainAndMintTransaction expands registration and mint", () =
         };
       },
     },
-    () =>
-      buildRegisterDomainAndMintTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildRegisterDomainAndMintTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         domain: { domainId: "garden_of_live_flowers.sora", metadata: { key: "value" } },
         mint: { assetId: ASSET_ID_INPUT, quantity: "10" },
         privateKey: PRIVATE_KEY,
@@ -494,7 +794,7 @@ test("buildRegisterDomainAndMintTransaction expands registration and mint", () =
 
 test("buildRegisterDomainAndMintTransaction supports mint arrays", () => {
   const captures = [];
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
         captures.push({ authority, instructions: instructions.map((j) => JSON.parse(j)) });
@@ -504,10 +804,11 @@ test("buildRegisterDomainAndMintTransaction supports mint arrays", () => {
         };
       },
     },
-    () =>
-      buildRegisterDomainAndMintTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildRegisterDomainAndMintTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         domain: { domainId: "garden_of_live_flowers.sora" },
         mints: [
           { assetId: ASSET_ID_INPUT, quantity: "3" },
@@ -537,8 +838,9 @@ test("buildRegisterDomainAndMintTransaction rejects both mint and mints", () => 
   assert.throws(
     () =>
       buildRegisterDomainAndMintTransaction({
-        chainId: "test-chain",
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         domain: { domainId: "garden_of_live_flowers.sora" },
         mint: { assetId: ASSET_ID_INPUT, quantity: "2" },
         mints: [],
@@ -552,8 +854,9 @@ test("buildRegisterDomainAndMintTransaction enforces assetId in mints", () => {
   assert.throws(
     () =>
       buildRegisterDomainAndMintTransaction({
-        chainId: "test-chain",
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         domain: { domainId: "garden_of_live_flowers.sora" },
         mints: [{ quantity: "2" }],
         privateKey: PRIVATE_KEY,
@@ -564,7 +867,7 @@ test("buildRegisterDomainAndMintTransaction enforces assetId in mints", () => {
 
 test("buildRegisterAccountAndTransferTransaction expands registration and transfer", () => {
   const captures = [];
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
         captures.push({ authority, instructions: instructions.map((j) => JSON.parse(j)) });
@@ -574,10 +877,11 @@ test("buildRegisterAccountAndTransferTransaction expands registration and transf
         };
       },
     },
-    () =>
-      buildRegisterAccountAndTransferTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildRegisterAccountAndTransferTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         account: {
           accountId: NEW_ACCOUNT_ID_INPUT,
           metadata: { nickname: "alice" },
@@ -617,10 +921,11 @@ test("buildRegisterAccountAndTransferTransaction expands registration and transf
 
 test("buildRegisterAccountAndTransferTransaction supports transfer arrays", () => {
   const captures = [];
-  const secondAccountIdRaw =
-    "sorauﾛ1PgﾉﾀXﾖnWｱﾊｷﾕﾈjｷZﾖrﾅxｲWﾔﾀﾘYヰﾍxｺﾀﾃﾛｽfﾖ2Gｲ8P3LSM";
+  const secondAccountIdRaw = AccountAddress.fromAccount({
+    algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, 0x33))),
+  }).toI105();
   const secondAccountId = i105FromEd25519AccountId(secondAccountIdRaw);
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
         captures.push({ authority, instructions: instructions.map((j) => JSON.parse(j)) });
@@ -630,10 +935,11 @@ test("buildRegisterAccountAndTransferTransaction supports transfer arrays", () =
         };
       },
     },
-    () =>
-      buildRegisterAccountAndTransferTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildRegisterAccountAndTransferTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         account: {
           accountId: NEW_ACCOUNT_ID_INPUT,
         },
@@ -673,8 +979,9 @@ test("buildRegisterAccountAndTransferTransaction rejects both transfer and trans
   assert.throws(
     () =>
       buildRegisterAccountAndTransferTransaction({
-        chainId: "test-chain",
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         account: {
           accountId: NEW_ACCOUNT_ID_INPUT,
         },
@@ -690,8 +997,9 @@ test("buildRegisterAccountAndTransferTransaction enforces sourceAssetId in trans
   assert.throws(
     () =>
       buildRegisterAccountAndTransferTransaction({
-        chainId: "test-chain",
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         account: {
           accountId: NEW_ACCOUNT_ID_INPUT,
         },
@@ -704,7 +1012,7 @@ test("buildRegisterAccountAndTransferTransaction enforces sourceAssetId in trans
 
 test("buildRegisterAssetDefinitionAndMintTransaction expands definition and mint", () => {
   const captures = [];
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
         captures.push({ authority, instructions: instructions.map((j) => JSON.parse(j)) });
@@ -714,19 +1022,18 @@ test("buildRegisterAssetDefinitionAndMintTransaction expands definition and mint
         };
       },
     },
-    () =>
-      buildRegisterAssetDefinitionAndMintTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildRegisterAssetDefinitionAndMintTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
         assetDefinition: {
           assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          owningDomain: null, balanceScopePolicy: "Global",
           metadata: { description: "Rose asset" },
           mintable: "Not",
           spec: { scale: 4 },
-          confidentialPolicy: {
-            vk_set_hash: "deadbeef",
-            pending_transition: { stage: "Queued" },
-          },
         },
         mint: {
           accountId: NEW_ACCOUNT_ID_INPUT,
@@ -743,17 +1050,13 @@ test("buildRegisterAssetDefinitionAndMintTransaction expands definition and mint
     Register: {
       AssetDefinition: {
         id: ASSET_DEFINITION_ID,
+        name: "Rose",
         logo: null,
         metadata: { description: "Rose asset" },
         mintable: "Not",
         spec: { scale: 4 },
-        confidential_policy: {
-          mode: "TransparentOnly",
-          vk_set_hash: "deadbeef",
-          poseidon_params_id: null,
-          pedersen_params_id: null,
-          pending_transition: { stage: "Queued" },
-        },
+        balance_scope_policy: "Global",
+        owning_domain: null,
       },
     },
   });
@@ -767,9 +1070,33 @@ test("buildRegisterAssetDefinitionAndMintTransaction expands definition and mint
   });
 });
 
+test("buildRegisterAssetDefinitionAndMintTransaction rejects confidential policy bypass", () => {
+  assert.throws(
+    () =>
+      buildRegisterAssetDefinitionAndMintTransaction({
+        networkId: NETWORK_ID,
+        authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
+          confidentialPolicy: { mode: "Convertible" },
+        },
+        mint: {
+          accountId: NEW_ACCOUNT_ID_INPUT,
+          quantity: "1",
+        },
+        privateKey: PRIVATE_KEY,
+      }),
+    /cannot carry confidential policy/u,
+  );
+});
+
 test("buildRegisterAssetDefinitionAndMintTransaction supports mint arrays", () => {
   const captures = [];
-  withNativeBinding(
+  withTransactionApi(
     {
       buildTransaction: (_chain, authority, instructions) => {
         captures.push({ authority, instructions: instructions.map((j) => JSON.parse(j)) });
@@ -779,11 +1106,17 @@ test("buildRegisterAssetDefinitionAndMintTransaction supports mint arrays", () =
         };
       },
     },
-    () =>
-      buildRegisterAssetDefinitionAndMintTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildRegisterAssetDefinitionAndMintTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        assetDefinition: { assetDefinitionId: ASSET_DEFINITION_ID },
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
+        },
         mints: [
           { accountId: NEW_ACCOUNT_ID_INPUT, quantity: "4" },
           { assetId: CANONICAL_ASSET_ID_INPUT, quantity: "2" },
@@ -812,13 +1145,100 @@ test("buildRegisterAssetDefinitionAndMintTransaction supports mint arrays", () =
   });
 });
 
+test("buildRegisterAssetDefinitionAndMintTransaction requires ownership intent", () => {
+  assert.throws(
+    () =>
+      buildRegisterAssetDefinitionAndMintTransaction({
+        networkId: NETWORK_ID,
+        authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          balanceScopePolicy: "Global",
+        },
+        privateKey: PRIVATE_KEY,
+      }),
+    /owningDomain is required/u,
+  );
+});
+
+test("buildRegisterAssetDefinitionAndMintTransaction requires balance policy intent", () => {
+  assert.throws(
+    () =>
+      buildRegisterAssetDefinitionAndMintTransaction({
+        networkId: NETWORK_ID,
+        authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          owningDomain: null,
+        },
+        privateKey: PRIVATE_KEY,
+      }),
+    /balanceScopePolicy is required/u,
+  );
+});
+
+test("buildRegisterAssetDefinitionAndMintTransaction requires an exact asset name", () => {
+  for (const name of [
+    undefined,
+    "",
+    " Rose ",
+    "rose#retail",
+    "rose@retail",
+    "rose\nretail",
+    "é".repeat(65),
+  ]) {
+    assert.throws(
+      () =>
+        buildRegisterAssetDefinitionAndMintTransaction({
+          networkId: NETWORK_ID,
+          authority: AUTHORITY_ID_INPUT,
+          feePayment: AUTHORITY_FEE_PAYMENT,
+          assetDefinition: {
+            assetDefinitionId: ASSET_DEFINITION_ID,
+            name,
+            owningDomain: null,
+            balanceScopePolicy: "Global",
+          },
+          privateKey: PRIVATE_KEY,
+        }),
+      /assetDefinition\.name must /u,
+    );
+  }
+  assert.throws(
+    () =>
+      buildRegisterAssetDefinitionAndMintTransaction({
+        networkId: NETWORK_ID,
+        authority: AUTHORITY_ID_INPUT,
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "\uD800",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
+        },
+        privateKey: PRIVATE_KEY,
+      }),
+    /unpaired UTF-16 surrogates/u,
+  );
+});
+
 test("buildRegisterAssetDefinitionAndMintTransaction rejects both mint and mints", () => {
   assert.throws(
     () =>
       buildRegisterAssetDefinitionAndMintTransaction({
-        chainId: "test-chain",
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        assetDefinition: { assetDefinitionId: ASSET_DEFINITION_ID },
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
+        },
         mint: { accountId: NEW_ACCOUNT_ID_INPUT, quantity: "1" },
         mints: [],
         privateKey: PRIVATE_KEY,
@@ -831,9 +1251,15 @@ test("buildRegisterAssetDefinitionAndMintTransaction enforces mint destination f
   assert.throws(
     () =>
       buildRegisterAssetDefinitionAndMintTransaction({
-        chainId: "test-chain",
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        assetDefinition: { assetDefinitionId: ASSET_DEFINITION_ID },
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
+        },
         mints: [{ quantity: "1" }],
         privateKey: PRIVATE_KEY,
       }),
@@ -845,9 +1271,15 @@ test("buildRegisterAssetDefinitionAndMintTransaction rejects mismatched assetId/
   assert.throws(
     () =>
       buildRegisterAssetDefinitionAndMintTransaction({
-        chainId: "test-chain",
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        assetDefinition: { assetDefinitionId: ASSET_DEFINITION_ID },
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
+        },
         mints: [
           {
             accountId: NEW_ACCOUNT_ID_INPUT,
@@ -863,7 +1295,7 @@ test("buildRegisterAssetDefinitionAndMintTransaction rejects mismatched assetId/
 
 test("buildRegisterAssetDefinitionMintAndTransferTransaction expands definition, mint, and transfer", () => {
   const captures = [];
-  withNativeBinding(
+  withTransactionApi(
     {
       encodeAssetId: encodeAssetIdForKnownAccount,
       buildTransaction: (_chain, authority, instructions) => {
@@ -874,11 +1306,17 @@ test("buildRegisterAssetDefinitionMintAndTransferTransaction expands definition,
         };
       },
     },
-    () =>
-      buildRegisterAssetDefinitionMintAndTransferTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildRegisterAssetDefinitionMintAndTransferTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        assetDefinition: { assetDefinitionId: ASSET_DEFINITION_ID },
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
+        },
         mint: { accountId: NEW_ACCOUNT_ID_INPUT, quantity: "5" },
         transfer: { destinationAccountId: AUTHORITY_ID_INPUT, quantity: "2" },
         privateKey: PRIVATE_KEY,
@@ -909,11 +1347,12 @@ test("buildRegisterAssetDefinitionMintAndTransferTransaction expands definition,
 
 test("buildRegisterAssetDefinitionMintAndTransferTransaction supports transfer arrays", () => {
   const captures = [];
-  const secondAccountIdRaw =
-    "sorauﾛ1PuaｼﾙK2ｿｱﾓｻﾋﾉｹﾆｵﾍPcﾋ7ﾌﾇﾃｶｶvLﾓｽﾑﾏ8wﾑｵｷｦﾆCB8CNW";
+  const secondAccountIdRaw = AccountAddress.fromAccount({
+    algorithm: "ed25519", publicKey: Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, 0x44))),
+  }).toI105();
   const secondAccountId = i105FromEd25519AccountId(secondAccountIdRaw);
   const secondAccountIdInput = i105FromEd25519AccountId(secondAccountIdRaw);
-  withNativeBinding(
+  withTransactionApi(
     {
       encodeAssetId: encodeAssetIdForKnownAccount,
       buildTransaction: (_chain, authority, instructions) => {
@@ -924,11 +1363,17 @@ test("buildRegisterAssetDefinitionMintAndTransferTransaction supports transfer a
         };
       },
     },
-    () =>
-      buildRegisterAssetDefinitionMintAndTransferTransaction({
-        chainId: "test-chain",
+    (transaction) =>
+      transaction.buildRegisterAssetDefinitionMintAndTransferTransaction({
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        assetDefinition: { assetDefinitionId: ASSET_DEFINITION_ID },
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
+        },
         mints: [
           { accountId: NEW_ACCOUNT_ID_INPUT, quantity: "6" },
           { assetId: CANONICAL_ASSET_ID_INPUT, quantity: "1" },
@@ -971,9 +1416,15 @@ test("buildRegisterAssetDefinitionMintAndTransferTransaction rejects both transf
   assert.throws(
     () =>
       buildRegisterAssetDefinitionMintAndTransferTransaction({
-        chainId: "test-chain",
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        assetDefinition: { assetDefinitionId: ASSET_DEFINITION_ID },
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
+        },
         mint: { accountId: NEW_ACCOUNT_ID_INPUT, quantity: "3" },
         transfer: { destinationAccountId: AUTHORITY_ID_INPUT, quantity: "2" },
         transfers: [],
@@ -987,9 +1438,15 @@ test("buildRegisterAssetDefinitionMintAndTransferTransaction rejects both mint a
   assert.throws(
     () =>
       buildRegisterAssetDefinitionMintAndTransferTransaction({
-        chainId: "test-chain",
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        assetDefinition: { assetDefinitionId: ASSET_DEFINITION_ID },
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
+        },
         mint: { accountId: NEW_ACCOUNT_ID_INPUT, quantity: "2" },
         mints: [],
         transfers: [{ quantity: "1", destinationAccountId: AUTHORITY_ID_INPUT }],
@@ -1003,9 +1460,15 @@ test("buildRegisterAssetDefinitionMintAndTransferTransaction requires mint spec"
   assert.throws(
     () =>
       buildRegisterAssetDefinitionMintAndTransferTransaction({
-        chainId: "test-chain",
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        assetDefinition: { assetDefinitionId: ASSET_DEFINITION_ID },
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
+        },
         transfers: [{ quantity: "1", destinationAccountId: AUTHORITY_ID_INPUT }],
         privateKey: PRIVATE_KEY,
       }),
@@ -1017,9 +1480,15 @@ test("buildRegisterAssetDefinitionMintAndTransferTransaction validates mint dest
   assert.throws(
     () =>
       buildRegisterAssetDefinitionMintAndTransferTransaction({
-        chainId: "test-chain",
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        assetDefinition: { assetDefinitionId: ASSET_DEFINITION_ID },
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
+        },
         mints: [{ quantity: "1" }],
         transfers: [{ quantity: "1", destinationAccountId: AUTHORITY_ID_INPUT }],
         privateKey: PRIVATE_KEY,
@@ -1032,9 +1501,15 @@ test("buildRegisterAssetDefinitionMintAndTransferTransaction rejects mismatched 
   assert.throws(
     () =>
       buildRegisterAssetDefinitionMintAndTransferTransaction({
-        chainId: "test-chain",
+        networkId: NETWORK_ID,
         authority: AUTHORITY_ID_INPUT,
-        assetDefinition: { assetDefinitionId: ASSET_DEFINITION_ID },
+        feePayment: AUTHORITY_FEE_PAYMENT,
+        assetDefinition: {
+          assetDefinitionId: ASSET_DEFINITION_ID,
+          name: "Rose",
+          owningDomain: null,
+          balanceScopePolicy: "Global",
+        },
         mints: [
           {
             accountId: NEW_ACCOUNT_ID_INPUT,
@@ -1049,47 +1524,23 @@ test("buildRegisterAssetDefinitionMintAndTransferTransaction rejects mismatched 
   );
 });
 
-function withNativeBinding(binding, fn) {
-  const previous = globalThis.__IROHA_NATIVE_BINDING__;
-  globalThis.__IROHA_NATIVE_BINDING__ = binding;
-  try {
-    return fn();
-  } finally {
-    globalThis.__IROHA_NATIVE_BINDING__ = previous;
-  }
+function withTransactionApi(binding, fn) {
+  return fn(_createTransactionApi(createNativeRuntime(binding)));
 }
 
 function createResponse({ status, jsonData = {}, arrayData, textBody, headers }) {
-  return {
-    status,
-    json: async () => jsonData,
-    arrayBuffer: async () => {
-      if (arrayData instanceof ArrayBuffer) {
-        return arrayData;
-      }
-      if (ArrayBuffer.isView(arrayData)) {
-        return arrayData.buffer.slice(
-          arrayData.byteOffset,
-          arrayData.byteOffset + arrayData.byteLength,
-        );
-      }
-      return new TextEncoder().encode(textBody ?? JSON.stringify(jsonData ?? {})).buffer;
-    },
-    text: async () =>
-      typeof textBody === "string" ? textBody : JSON.stringify(jsonData ?? {}),
-    headers: {
-      get(name) {
-        if (!headers) {
-          return null;
-        }
-        const normalized = name.toLowerCase();
-        for (const [key, value] of Object.entries(headers)) {
-          if (key.toLowerCase() === normalized) {
-            return value;
-          }
-        }
-        return null;
-      },
-    },
-  };
+  let body;
+  if (arrayData instanceof ArrayBuffer) {
+    body = arrayData;
+  } else if (ArrayBuffer.isView(arrayData)) {
+    body = new Uint8Array(
+      arrayData.buffer,
+      arrayData.byteOffset,
+      arrayData.byteLength,
+    );
+  } else {
+    body =
+      typeof textBody === "string" ? textBody : JSON.stringify(jsonData ?? {});
+  }
+  return new Response(body, { status, headers });
 }

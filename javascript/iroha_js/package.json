@@ -1,77 +1,287 @@
 {
   "name": "@iroha/iroha-js",
-  "version": "0.0.2",
-  "description": "Preview Node.js SDK for interacting with Hyperledger Iroha via Norito payloads and Torii APIs.",
+  "version": "0.0.3",
+  "description": "Node.js SDK for interacting with Hyperledger Iroha via Norito payloads and Torii APIs.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./index.d.ts",
   "exports": {
+    "./anonymous-ballot": {
+      "types": "./anonymous-ballot.d.ts",
+      "browser": "./dist/anonymousBallot.js",
+      "import": "./dist/anonymousBallot.js"
+    },
     ".": {
       "import": "./dist/index.js",
       "types": "./index.d.ts"
     },
-    "./torii": "./dist/toriiClient.js",
-    "./norito": "./dist/norito.js",
-    "./canonical-request": {
-      "import": "./dist/canonicalRequest.js",
-      "types": "./index.d.ts"
+    "./nft": {
+      "types": "./nft.d.ts",
+      "browser": "./dist/nft.js",
+      "import": "./dist/nft.js"
     },
-    "./sccp": {
-      "import": "./dist/sccp.js",
-      "types": "./index.d.ts"
+    "./address": {
+      "browser": "./dist/public/address.js",
+      "import": "./dist/public/address.js",
+      "types": "./address.d.ts"
+    },
+    "./browser": {
+      "browser": "./dist/browser.js",
+      "import": "./dist/browser.js",
+      "types": "./browser.d.ts"
+    },
+    "./privacy-capabilities": {
+      "browser": "./dist/privacyCapabilities.js",
+      "import": "./dist/privacyCapabilities.js",
+      "types": "./privacy-capabilities.d.ts"
+    },
+    "./bootle-lantern-issuance": {
+      "browser": "./dist/bootleLanternIssuance.js",
+      "import": "./dist/bootleLanternIssuance.js",
+      "types": "./bootle-lantern-issuance.d.ts"
+    },
+    "./atomic-private-settlement": {
+      "browser": "./dist/atomicPrivateSettlement.js",
+      "import": "./dist/atomicPrivateSettlement.js",
+      "types": "./atomic-private-settlement.d.ts"
+    },
+    "./transaction-codec": {
+      "browser": "./dist/public/transactionCodec.js",
+      "import": "./dist/public/transactionCodec.js",
+      "types": "./transaction-codec.d.ts"
+    },
+    "./contract-payload": {
+      "browser": "./dist/contractPayload.js",
+      "import": "./dist/contractPayload.js",
+      "types": "./contract-payload.d.ts"
+    },
+    "./smart-contract-deployment": {
+      "browser": "./dist/smartContractDeployment.js",
+      "import": "./dist/smartContractDeployment.js",
+      "types": "./smart-contract-deployment.d.ts"
+    },
+    "./normalizers": {
+      "browser": "./dist/public/normalizers.js",
+      "import": "./dist/public/normalizers.js",
+      "types": "./normalizers.d.ts"
+    },
+    "./blake2b": {
+      "browser": "./dist/blake2b.js",
+      "import": "./dist/blake2b.js",
+      "types": "./blake2b.d.ts"
+    },
+    "./ivm-artifact": {
+      "browser": "./dist/ivmArtifact.js",
+      "import": "./dist/ivmArtifact.js",
+      "types": "./ivm-artifact.d.ts"
+    },
+    "./instruction-builders": {
+      "import": "./dist/instructionBuilders.js",
+      "types": "./instruction-builders.d.ts"
+    },
+    "./torii": {
+      "import": "./dist/toriiClient.js",
+      "types": "./torii.d.ts"
+    },
+    "./torii-browser": {
+      "import": "./dist/toriiBrowserClient.js",
+      "browser": "./dist/toriiBrowserClient.js",
+      "types": "./torii-browser.d.ts"
+    },
+    "./sumeragi-typed": {
+      "browser": "./dist/sumeragiTyped.js",
+      "import": "./dist/sumeragiTyped.js",
+      "types": "./sumeragi-typed.d.ts"
+    },
+    "./norito": {
+      "import": "./dist/public/norito.js",
+      "types": "./norito.d.ts"
+    },
+    "./canonical-request": {
+      "browser": "./dist/canonicalRequest.js",
+      "import": "./dist/canonicalRequest.js",
+      "types": "./canonical-request.d.ts"
+    },
+    "./sorafs": {
+      "import": "./dist/public/sorafs.js",
+      "types": "./sorafs.d.ts"
     },
     "./crypto": {
-      "browser": "./dist/crypto.browser.js",
-      "import": "./dist/crypto.js",
-      "types": "./index.d.ts"
+      "browser": "./dist/public/crypto.browser.js",
+      "import": "./dist/public/crypto.js",
+      "types": "./crypto.d.ts"
     },
     "./connect-browser": {
       "import": "./dist/connect.browser.js",
       "types": "./connect.browser.d.ts"
+    },
+    "./nexus-app": {
+      "browser": "./dist/nexusApp.js",
+      "import": "./dist/nexusApp.js",
+      "types": "./nexus-app.d.ts"
+    },
+    "./kotodama-compiler": {
+      "types": "./kotodama-compiler.d.ts",
+      "browser": "./dist/kotodamaCompiler/browser.js",
+      "import": "./dist/kotodamaCompiler/index.js"
+    },
+    "./race": {
+      "browser": "./dist/race.js",
+      "import": "./dist/race.js",
+      "types": "./race.d.ts"
+    },
+    "./classed-race": {
+      "types": "./classed-race.d.ts",
+      "browser": "./dist/classedRace.js",
+      "import": "./dist/classedRace.js"
+    },
+    "./game-proof-worker": {
+      "types": "./game-proof-worker.d.ts",
+      "browser": "./dist/gameProofWorker.js",
+      "import": "./dist/gameProofWorker.js"
+    },
+    "./game": {
+      "types": "./game.d.ts",
+      "browser": "./dist/game.js",
+      "import": "./dist/game.js"
+    },
+    "./petal": {
+      "browser": "./dist/petal.js",
+      "import": "./dist/petal.js",
+      "types": "./petal.d.ts"
+    },
+    "./privacy-x509": {
+      "types": "./privacy-x509.d.ts",
+      "import": "./dist/privacyX509Transaction.js"
+    },
+    "./private-settlement": {
+      "types": "./private-settlement.d.ts",
+      "import": "./dist/privateSettlement.js"
     }
   },
   "typesVersions": {
     "*": {
+      "anonymous-ballot": [
+        "./anonymous-ballot.d.ts"
+      ],
+      "nft": [
+        "./nft.d.ts"
+      ],
+      "address": [
+        "./address.d.ts"
+      ],
+      "browser": [
+        "./browser.d.ts"
+      ],
+      "privacy-capabilities": [
+        "./privacy-capabilities.d.ts"
+      ],
+      "bootle-lantern-issuance": [
+        "./bootle-lantern-issuance.d.ts"
+      ],
+      "atomic-private-settlement": [
+        "./atomic-private-settlement.d.ts"
+      ],
+      "transaction-codec": [
+        "./transaction-codec.d.ts"
+      ],
+      "contract-payload": [
+        "./contract-payload.d.ts"
+      ],
+      "smart-contract-deployment": [
+        "./smart-contract-deployment.d.ts"
+      ],
+      "normalizers": [
+        "./normalizers.d.ts"
+      ],
+      "blake2b": [
+        "./blake2b.d.ts"
+      ],
+      "ivm-artifact": [
+        "./ivm-artifact.d.ts"
+      ],
+      "instruction-builders": [
+        "./instruction-builders.d.ts"
+      ],
       "torii": [
-        "./index.d.ts"
+        "./torii.d.ts"
+      ],
+      "torii-browser": [
+        "./torii-browser.d.ts"
+      ],
+      "sumeragi-typed": [
+        "./sumeragi-typed.d.ts"
       ],
       "norito": [
-        "./index.d.ts"
+        "./norito.d.ts"
       ],
       "canonical-request": [
-        "./index.d.ts"
+        "./canonical-request.d.ts"
       ],
-      "sccp": [
-        "./index.d.ts"
+      "sorafs": [
+        "./sorafs.d.ts"
       ],
       "crypto": [
-        "./index.d.ts"
+        "./crypto.d.ts"
       ],
       "connect-browser": [
         "./connect.browser.d.ts"
+      ],
+      "nexus-app": [
+        "./nexus-app.d.ts"
+      ],
+      "kotodama-compiler": [
+        "./kotodama-compiler.d.ts"
+      ],
+      "race": [
+        "./race.d.ts"
+      ],
+      "classed-race": [
+        "./classed-race.d.ts"
+      ],
+      "game-proof-worker": [
+        "./game-proof-worker.d.ts"
+      ],
+      "game": [
+        "./game.d.ts"
+      ],
+      "petal": [
+        "./petal.d.ts"
+      ],
+      "privacy-x509": [
+        "./privacy-x509.d.ts"
+      ],
+      "private-settlement": [
+        "./private-settlement.d.ts"
       ]
     }
   },
   "scripts": {
-    "prepare": "npm run build:dist",
-    "lint": "eslint --max-warnings=0 src scripts recipes test --ext .js,.mjs",
-    "lint:test": "npm run lint && npm run build:native && npm test",
+    "lint": "eslint --max-warnings=0 src scripts recipes test",
+    "lint:test": "npm run lint && npm test",
     "build:native": "node ./scripts/build-native.mjs && node ./scripts/copy-native.mjs",
     "build:dist": "node ./scripts/build-dist.mjs",
     "bundle:check": "node ./scripts/bundle-size-check.mjs",
-    "test": "npm run build:native && node --test",
-    "test:dist": "npm run build:dist && node --test",
+    "test": "npm run build:native && node ./scripts/run-test-profile.mjs unit",
+    "test:local": "python3.12 -E -s -B ../../scripts/test_js_local.py",
+    "test:dist": "npm run build:dist && node ./scripts/run-test-profile.mjs unit",
+    "test:native-provenance": "node ./scripts/run-test-profile.mjs native-provenance",
+    "test:sorafs-native": "node ./scripts/run-test-profile.mjs sorafs-native",
+    "test:heavy": "node ./scripts/run-test-profile.mjs heavy",
+    "test:pack-install": "node ./scripts/package-install-smoke.mjs",
+    "check:node-engine": "node ./scripts/check-node-engine.mjs",
     "check:changelog": "node ./scripts/check-changelog.mjs",
     "release:update-docs": "node ./scripts/update-release-docs.mjs",
     "release:provenance": "node ./scripts/record-release-provenance.mjs",
     "release:verify": "node ./scripts/verify-release-tarball.mjs",
     "fixtures:axt": "node ./scripts/refresh-axt-fixtures.mjs",
     "release:matrix": "node ./scripts/release-matrix.mjs",
-    "release:publish": "npm run check:changelog && npm run lint:test && npm run release:provenance && npm publish --access public --provenance",
-    "prepublishOnly": "npm run check:changelog && npm run lint:test && npm run build:dist && npm run bundle:check",
+    "release:publish": "npm publish --access public --provenance",
+    "prepublishOnly": "npm run check:node-engine && npm run check:changelog && npm run build:dist && npm run lint:test && npm run bundle:check && npm run test:pack-install && npm run release:provenance",
     "test:integration": "node ./scripts/run_integration.mjs",
-    "telemetry:capture": "node ./scripts/capture_sumeragi_telemetry.mjs",
-    "report:bundle-size": "node ./scripts/report-bundle-size.mjs"
+    "test:integration:qualification": "node ./scripts/run_integration.mjs --qualification",
+    "report:bundle-size": "node ./scripts/report-bundle-size.mjs",
+    "prepack": "npm run check:node-engine && npm run build:dist"
   },
   "keywords": [
     "iroha",
@@ -89,21 +299,60 @@
   },
   "homepage": "https://github.com/hyperledger-iroha/iroha/tree/master/javascript/iroha_js",
   "engines": {
-    "node": ">=18"
+    "node": ">=22.23.4"
   },
   "files": [
     "README.md",
+    "LICENSE",
+    "browser.d.ts",
+    "address.d.ts",
+    "normalizers.d.ts",
+    "blake2b.d.ts",
+    "instruction-builders.d.ts",
+    "torii.d.ts",
+    "torii-browser.d.ts",
+    "norito.d.ts",
+    "sorafs.d.ts",
+    "crypto.d.ts",
     "index.d.ts",
+    "sccp-read.d.ts",
+    "anonymous-ballot.d.ts",
+    "kagemusha-wallet-read.d.ts",
+    "repo-agreement.d.ts",
+    "privacy-capabilities.d.ts",
+    "bootle-lantern-issuance.d.ts",
+    "atomic-private-settlement.d.ts",
+    "private-settlement.d.ts",
+    "canonical-request.d.ts",
+    "ivm-artifact.d.ts",
+    "transaction-codec.d.ts",
+    "contract-payload.d.ts",
+    "smart-contract-deployment.d.ts",
+    "sumeragi-typed.d.ts",
     "connect.browser.d.ts",
+    "nexus-app.d.ts",
+    "kotodama-compiler.d.ts",
+    "operator-request.d.ts",
     "package.json",
     "native/iroha_js_host.checksums.json",
     "dist",
-    "recipes",
-    "scripts",
-    "src"
+    "recipes/iso_bridge_builder.mjs",
+    "recipes/iso_bridge_context.mjs",
+    "recipes/nexus_app_transfer.mjs",
+    "race.d.ts",
+    "classed-race.d.ts",
+    "game.d.ts",
+    "game-proof-worker.d.ts",
+    "game-resources.d.ts",
+    "nft.d.ts",
+    "petal.d.ts",
+    "privacy-x509.d.ts"
   ],
   "browser": {
-    "./dist/crypto.js": "./dist/crypto.browser.js"
+    "./dist/authenticatedBlockProofs.js": "./dist/authenticatedBlockProofs.browser.js",
+    "./dist/crypto.js": "./dist/cryptoInternal.browser.js",
+    "./dist/cryptoHash.js": "./dist/cryptoHash.browser.js",
+    "./dist/native.js": "./dist/native.browser.js"
   },
   "publishConfig": {
     "access": "public",
@@ -113,12 +362,23 @@
   "license": "Apache-2.0",
   "private": false,
   "dependencies": {
-    "@noble/ciphers": "^1.2.0",
-    "@noble/curves": "^1.4.0",
-    "@noble/hashes": "^1.5.0",
-    "buffer": "^6.0.3"
+    "@li0ard/gost": "0.3.4",
+    "@noble/ciphers": "^2.4.0",
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.4.0",
+    "@noble/post-quantum": "0.7.1",
+    "@scure/bip39": "^2.4.0",
+    "buffer": "^6.0.3",
+    "sm-crypto-v2": "2.0.2"
   },
   "devDependencies": {
-    "eslint": "^8.57.0"
+    "@types/node": "^22.20.5",
+    "esbuild": "0.28.2",
+    "eslint": "^10.13.0",
+    "globals": "^17.13.0",
+    "typescript": "^7.0.2"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
   }
 }

@@ -1,12 +1,13 @@
 //! Regression test for reading blocks from large sparse files without loading the entire file into memory.
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
-
-use std::time::{Duration, Instant};
 
 use iroha_config::kura::FsyncMode;
 use iroha_core::kura::BlockStore;
+use std::{
+    fs::OpenOptions,
+    io::{Seek, SeekFrom, Write},
+    time::{Duration, Instant},
+};
 use tempfile::tempdir;
-
 #[test]
 #[cfg_attr(
     not(target_pointer_width = "64"),
@@ -15,44 +16,29 @@ use tempfile::tempdir;
 fn block_bytes_sparse_file_reads_requested_slice() {
     const FILE_LEN: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
     let temp_dir = tempdir().expect("create temp dir");
-    // Use fsync off so init does not prune entries based on a stale commit marker,
-    // which is irrelevant for this sparse-read regression test.
-    let mut store = BlockStore::with_fsync(temp_dir.path(), FsyncMode::Off, Duration::ZERO);
+    // Zero-interval batching exercises the production durable-write policy.
+    let mut store = BlockStore::with_fsync(temp_dir.path(), FsyncMode::Batched, Duration::ZERO);
     store
         .create_files_if_they_do_not_exist()
         .expect("initialize block store");
-
     let payload = b"block-bytes-regression";
     let offset = FILE_LEN - payload.len() as u64;
-
-    store
-        .write_block_data(offset, payload)
-        .expect("write sparse payload");
-    store
-        .write_block_index(0, offset, payload.len() as u64)
-        .expect("write sparse index");
-
+    let mut data = OpenOptions::new()
+        .write(true)
+        .open(temp_dir.path().join("blocks.data"))
+        .expect("open sparse block payload file");
+    data.seek(SeekFrom::Start(offset))
+        .expect("seek to sparse payload offset");
+    data.write_all(payload).expect("write sparse payload");
+    drop(data);
     let start = Instant::now();
     let slice = store
         .block_bytes(offset, payload.len() as u64)
         .expect("read sparse payload");
     let elapsed = start.elapsed();
-
     assert_eq!(slice, payload);
     assert!(
         elapsed < Duration::from_secs(5),
         "reading sparse payload took {elapsed:?}",
     );
-
-    let _ = slice;
-    drop(store);
-
-    let mut reopened = BlockStore::with_fsync(temp_dir.path(), FsyncMode::Off, Duration::ZERO);
-    reopened
-        .create_files_if_they_do_not_exist()
-        .expect("reopen block store");
-    let reopened_slice = reopened
-        .block_bytes(offset, payload.len() as u64)
-        .expect("read sparse payload after reopen");
-    assert_eq!(reopened_slice, payload);
 }

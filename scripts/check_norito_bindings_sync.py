@@ -4,9 +4,9 @@
 """
 Cross-platform Norito bindings parity check.
 
-This script replaces the previous Bash helper and ensures that changes to the
-Rust Norito implementation are mirrored in the Python, Java, and Kotlin
-bindings. It is intended to be run from the repository root.
+Checks the Python implementation and the Kotlin-owned JVM implementation,
+including Java-source runtime consumers. Run from the repository root with
+Python 3 and JDK 21; the Gradle build restricts consumer APIs to JDK 8.
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -54,6 +53,17 @@ def run_command(
     return process
 
 
+def configured_base_ref() -> tuple[str, ...]:
+    """Return the integration branch recorded in ci/default_base_ref, when there is one."""
+
+    try:
+        lines = (REPO_ROOT / "ci" / "default_base_ref").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ()
+    values = [value for value in (line.split("#", 1)[0].strip() for line in lines) if value]
+    return tuple(values[:1])
+
+
 def determine_base_ref() -> str:
     """Determine the Git base reference used for comparisons."""
 
@@ -65,7 +75,7 @@ def determine_base_ref() -> str:
     if github_base_ref:
         return f"origin/{github_base_ref}"
 
-    for candidate in ("origin/master", "origin/main"):
+    for candidate in (*configured_base_ref(), "origin/master", "origin/main"):
         try:
             run_command(
                 ["git", "rev-parse", "--verify", candidate],
@@ -103,7 +113,7 @@ def compute_merge_base(base_ref: str) -> str:
 class PathFlags:
     needs_reference_update: bool = False
     python_updated: bool = False
-    java_updated: bool = False
+    java_affected: bool = False
     kotlin_updated: bool = False
 
 
@@ -133,8 +143,8 @@ def update_flags(flags: PathFlags, raw_path: str) -> None:
         path.startswith("crates/norito/")
         or path.startswith("crates/norito_derive/")
         or path == "norito.md"
-        or path == "docs/source/norito.md"
-        or path.startswith("docs/source/norito/")
+        or path == "specs/norito.md"
+        or path.startswith("specs/norito/")
     ):
         flags.needs_reference_update = True
         return
@@ -142,7 +152,7 @@ def update_flags(flags: PathFlags, raw_path: str) -> None:
         flags.python_updated = True
         return
     if path.startswith("java/norito_java/"):
-        flags.java_updated = True
+        flags.java_affected = True
         return
     if path.startswith("kotlin/core-jvm/"):
         flags.kotlin_updated = True
@@ -160,7 +170,6 @@ def gather_flags(merge_base: str) -> PathFlags:
         if (
             flags.needs_reference_update
             and flags.python_updated
-            and flags.java_updated
             and flags.kotlin_updated
         ):
             return flags
@@ -176,7 +185,6 @@ def gather_flags(merge_base: str) -> PathFlags:
         if (
             flags.needs_reference_update
             and flags.python_updated
-            and flags.java_updated
             and flags.kotlin_updated
         ):
             break
@@ -298,7 +306,7 @@ def run_python_parity_checks() -> None:
         "bool": "bool",
         "u64": {"Int": "FixedWidth"},
     }
-    expected_hash = bytes.fromhex("0107fec5fc24ac0d0107fec5fc24ac0d")
+    expected_hash = bytes.fromhex("3ae1591741f666462fb7665720ddde6c")
     actual_hash = SchemaDescriptor.structural(structural).hash_bytes()
     if actual_hash != expected_hash:
         raise CheckError("Python structural schema hash mismatch")
@@ -431,108 +439,40 @@ def run_python_parity_checks() -> None:
         raise CheckError("Python streaming control frame parity mismatch")
 
 
-def run_java_parity_checks() -> None:
-    """Execute Norito Java binding parity checks."""
+def run_jvm_parity_checks() -> None:
+    """Execute Kotlin-owned JVM parity checks, including Java consumers."""
 
-    if os.environ.get("NORITO_JAVA_SKIP_TESTS") == "1":
-        print(
-            "[norito-java] Skipping JVM parity tests (NORITO_JAVA_SKIP_TESTS=1).",
-            file=sys.stderr,
-        )
-        return
-
-    print("[norito] Running Java binding parity checks...", file=sys.stderr)
-
-    javac_path = ensure_java_tool("javac")
-    if not javac_path:
-        if java_checks_are_strict():
-            raise CheckError("javac not found; install JDK 21+ to run tests")
-        print(
-            "[norito-java] javac not found; skipping JVM parity checks outside strict mode.",
-            file=sys.stderr,
-        )
-        return
-
-    java_path = ensure_java_tool("java")
-    if not java_path:
-        if java_checks_are_strict():
-            raise CheckError("java runtime not found; install JDK 21+ or set JAVA_HOME")
-        print(
-            "[norito-java] java runtime not found; skipping JVM parity checks outside strict mode.",
-            file=sys.stderr,
-        )
-        return
-
-    root = REPO_ROOT / "java" / "norito_java"
-    build_root = REPO_ROOT / "target" / "norito_java"
-    build_root.mkdir(parents=True, exist_ok=True)
-    keep_build = os.environ.get("NORITO_JAVA_KEEP_BUILD") == "1"
-
-    temp_dir = Path(tempfile.mkdtemp(prefix="classes_", dir=build_root))
-    classes_dir = temp_dir / "classes"
-    classes_dir.mkdir(parents=True, exist_ok=True)
-
-    main_sources = [str(path) for path in (root / "src" / "main" / "java").rglob("*.java")]
-    test_sources = [str(path) for path in (root / "src" / "test" / "java").rglob("*.java")]
-
-    javac_flags = ["-d", str(classes_dir)]
-    try:
-        run_command(
-            [javac_path, "--release", "21", "-version"],
-            check=True,
-            capture_output=True,
-        )
-    except subprocess.CalledProcessError:
-        pass
-    else:
-        javac_flags = ["--release", "21", "-d", str(classes_dir)]
-
-    try:
-        run_command([javac_path, *javac_flags, *main_sources, *test_sources], cwd=root)
-        run_command(
-            [java_path, "-ea", "-cp", str(classes_dir), "org.hyperledger.iroha.norito.NoritoTests"],
-            cwd=root,
-        )
-    finally:
-        if keep_build:
-            print(
-                f"[norito-java] Preserving compiled classes under {classes_dir}",
-                file=sys.stderr,
-            )
-        else:
-            shutil.rmtree(temp_dir, ignore_errors=True)
-
-
-def run_kotlin_parity_checks() -> None:
-    """Execute Norito Kotlin binding parity checks."""
-
-    if os.environ.get("NORITO_KOTLIN_SKIP_TESTS") == "1":
-        print(
-            "[norito-kotlin] Skipping Kotlin parity tests (NORITO_KOTLIN_SKIP_TESTS=1).",
-            file=sys.stderr,
-        )
-        return
-
-    print("[norito] Running Kotlin binding parity checks...", file=sys.stderr)
-
-    javac_path = ensure_java_tool("javac")
-    if not javac_path:
-        if kotlin_checks_are_strict():
-            raise CheckError("javac not found; install JDK 21+ to run Kotlin parity tests")
-        print(
-            "[norito-kotlin] javac not found; skipping Kotlin parity checks outside strict mode.",
-            file=sys.stderr,
-        )
-        return
-
-    java_path = ensure_java_tool("java")
-    if not java_path:
-        if kotlin_checks_are_strict():
+    if os.environ.get("NORITO_JVM_SKIP_TESTS") == "1":
+        if jvm_checks_are_strict():
             raise CheckError(
-                "java runtime not found; install JDK 21+ or set JAVA_HOME for Kotlin parity tests"
+                "NORITO_JVM_SKIP_TESTS=1 is forbidden in strict JVM parity mode"
             )
         print(
-            "[norito-kotlin] java runtime not found; skipping Kotlin parity checks outside strict mode.",
+            "[norito-jvm] Skipping JVM parity tests (NORITO_JVM_SKIP_TESTS=1).",
+            file=sys.stderr,
+        )
+        return
+
+    print("[norito] Running JVM binding and Java-consumer parity checks...", file=sys.stderr)
+
+    javac_path = ensure_java_tool("javac")
+    if not javac_path:
+        if jvm_checks_are_strict():
+            raise CheckError("javac not found; install JDK 21+ to run JVM parity tests")
+        print(
+            "[norito-jvm] javac not found; skipping JVM parity checks outside strict mode.",
+            file=sys.stderr,
+        )
+        return
+
+    java_path = ensure_java_tool("java")
+    if not java_path:
+        if jvm_checks_are_strict():
+            raise CheckError(
+                "java runtime not found; install JDK 21+ or set JAVA_HOME for JVM parity tests"
+            )
+        print(
+            "[norito-jvm] java runtime not found; skipping JVM parity checks outside strict mode.",
             file=sys.stderr,
         )
         return
@@ -549,6 +489,8 @@ def run_kotlin_parity_checks() -> None:
             ":core-jvm:test",
             "--console=plain",
             "--tests",
+            "org.hyperledger.iroha.sdk.norito.*",
+            "--tests",
             "org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapterParityTest",
             "--tests",
             "org.hyperledger.iroha.sdk.tx.norito.TransactionFixtureParityTest",
@@ -557,24 +499,21 @@ def run_kotlin_parity_checks() -> None:
     )
 
 
-def java_checks_are_strict() -> bool:
-    """Return whether missing Java tooling should fail parity checks."""
-
-    if os.environ.get("NORITO_JAVA_STRICT") == "1":
-        return True
-
-    ci_value = os.environ.get("CI", "").strip().lower()
-    return ci_value in {"1", "true", "yes", "on"}
-
-
-def kotlin_checks_are_strict() -> bool:
+def jvm_checks_are_strict() -> bool:
     """Return whether missing Kotlin/JVM tooling should fail parity checks."""
 
-    if os.environ.get("NORITO_KOTLIN_STRICT") == "1":
+    if os.environ.get("NORITO_JVM_STRICT") == "1":
         return True
 
     ci_value = os.environ.get("CI", "").strip().lower()
     return ci_value in {"1", "true", "yes", "on"}
+
+
+def all_checks_are_required() -> bool:
+    """Return whether every SDK parity lane must run regardless of changed paths."""
+
+    value = os.environ.get("NORITO_BINDINGS_CHECK_ALL", "").strip().lower()
+    return value in {"1", "true", "yes", "on"}
 
 
 def main() -> int:
@@ -584,16 +523,11 @@ def main() -> int:
     flags = gather_flags(merge_base)
 
     if flags.needs_reference_update and (
-        not flags.python_updated or not flags.java_updated or not flags.kotlin_updated
+        not flags.python_updated or not flags.kotlin_updated
     ):
         if not flags.python_updated:
             print(
                 "Detected changes to Norito sources without updates under python/norito_py.",
-                file=sys.stderr,
-            )
-        if not flags.java_updated:
-            print(
-                "Detected changes to Norito sources without updates under java/norito_java.",
                 file=sys.stderr,
             )
         if not flags.kotlin_updated:
@@ -608,12 +542,11 @@ def main() -> int:
         return 1
 
     try:
-        if flags.python_updated or flags.needs_reference_update:
+        run_all = all_checks_are_required()
+        if run_all or flags.python_updated or flags.needs_reference_update:
             run_python_parity_checks()
-        if flags.java_updated or flags.needs_reference_update:
-            run_java_parity_checks()
-        if flags.kotlin_updated or flags.needs_reference_update:
-            run_kotlin_parity_checks()
+        if run_all or flags.java_affected or flags.kotlin_updated or flags.needs_reference_update:
+            run_jvm_parity_checks()
     except CheckError as error:
         print(error, file=sys.stderr)
         message_lower = str(error).lower()
@@ -623,36 +556,20 @@ def main() -> int:
                 "'python3 -m unittest discover -s python/norito_py/tests' to investigate.",
                 file=sys.stderr,
             )
-        elif "java" in message_lower:
+        else:
             print(
-                "Java Norito parity checks failed. Ensure a JDK is installed and rerun "
-                "java/norito_java/run_tests.sh to investigate.",
-                file=sys.stderr,
-            )
-        elif "kotlin" in message_lower:
-            print(
-                "Kotlin Norito parity checks failed. Run "
-                "'cd kotlin && ./gradlew :core-jvm:test --console=plain --tests "
-                "org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapterParityTest --tests "
-                "org.hyperledger.iroha.sdk.tx.norito.TransactionFixtureParityTest' to investigate.",
+                "JVM Norito checks failed. Run 'cd kotlin && ./gradlew :core-jvm:test "
+                "--console=plain' to investigate.",
                 file=sys.stderr,
             )
         return 1
     except subprocess.CalledProcessError as error:
         print(error.stderr or error.stdout, file=sys.stderr)
         command = Path(str(error.cmd[0])).name.lower()
-        if "javac" in command:
+        if "javac" in command or "gradlew" in command:
             print(
-                "Java Norito parity checks failed. Ensure a JDK is installed and rerun "
-                "java/norito_java/run_tests.sh to investigate.",
-                file=sys.stderr,
-            )
-        elif "gradlew" in command:
-            print(
-                "Kotlin Norito parity checks failed. Run "
-                "'cd kotlin && ./gradlew :core-jvm:test --console=plain --tests "
-                "org.hyperledger.iroha.sdk.tx.norito.NoritoJavaCodecAdapterParityTest --tests "
-                "org.hyperledger.iroha.sdk.tx.norito.TransactionFixtureParityTest' to investigate.",
+                "JVM Norito checks failed. Run 'cd kotlin && ./gradlew :core-jvm:test "
+                "--console=plain' to investigate.",
                 file=sys.stderr,
             )
         else:

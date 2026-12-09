@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from typing import ClassVar
 
 from .errors import (
@@ -19,23 +20,19 @@ from .errors import (
 )
 
 MAGIC = b"NRT0"
-# Norito major version is the ABI/protocol revision. Minor versions encode the
-# compile-time default layout flags so that consumers can quickly detect which
-# static features were enabled (packed sequences/structs, compact lengths).
 MAJOR_VERSION = 0
-
-# Header flag constants (mirroring `norito.md`)
-PACKED_SEQ = 0x01
-COMPACT_LEN = 0x02
-PACKED_STRUCT = 0x04
-# Reserved in v1; packed sequence offsets are fixed-width u64.
-VARINT_OFFSETS = 0x08
-# Reserved in v1; sequence length headers are fixed-width u64.
-COMPACT_SEQ_LEN = 0x10
-FIELD_BITSET = 0x20
-
-# V1 minor version is fixed; layout flags are declared in the header flags byte.
 MINOR_VERSION = 0
+MINOR_VERSION_DENSE = 1
+
+
+class WireLayout(Enum):
+    """Payload layout selected explicitly, or by a frame's minor version."""
+
+    CURRENT = MINOR_VERSION
+    DENSE = MINOR_VERSION_DENSE
+
+# Header flag constants (mirroring `norito.md`). Every other bit is reserved.
+COMPACT_LEN = 0x02
 
 # Maximum allowed alignment padding between the header and payload.
 MAX_HEADER_PADDING = 64
@@ -43,18 +40,16 @@ MAX_HEADER_PADDING = 64
 COMPRESSION_NONE = 0
 COMPRESSION_ZSTD = 1
 
-SUPPORTED_FLAGS = {
-    PACKED_SEQ,
-    COMPACT_LEN,
-    PACKED_STRUCT,
-    VARINT_OFFSETS,
-    COMPACT_SEQ_LEN,
-    FIELD_BITSET,
-}
+_SUPPORTED_FLAGS_MASK = COMPACT_LEN
 
-_SUPPORTED_FLAGS_MASK = 0
-for _flag in SUPPORTED_FLAGS:
-    _SUPPORTED_FLAGS_MASK |= _flag
+
+def validate_flags(flags: int, *, layout: WireLayout = WireLayout.CURRENT) -> None:
+    """Validate Norito v1 layout flags."""
+
+    supported = 0 if layout is WireLayout.DENSE else _SUPPORTED_FLAGS_MASK
+    unsupported = flags & ~supported
+    if unsupported:
+        raise UnsupportedFeatureError(unsupported)
 
 
 @dataclass
@@ -71,13 +66,23 @@ class NoritoHeader:
 
     _HEADER_LEN: ClassVar[int] = 4 + 1 + 1 + 16 + 1 + 8 + 8 + 1
 
+    @property
+    def layout(self) -> WireLayout:
+        """Resolve the advertised layout, rejecting unknown versions."""
+        if self.major != MAJOR_VERSION or self.minor not in (MINOR_VERSION, MINOR_VERSION_DENSE):
+            raise UnsupportedVersionError(self.major, self.minor)
+        return WireLayout(self.minor)
+
     def encode(self) -> bytes:
         """Serialize the header to bytes."""
 
         if len(self.schema_hash) != 16:
             raise ValueError("schema_hash must be 16 bytes long")
+        if self.payload_length < 0:
+            raise ValueError("payload_length must be non-negative")
         if self.compression not in (COMPRESSION_NONE, COMPRESSION_ZSTD):
             raise UnsupportedCompressionError(self.compression)
+        validate_flags(self.flags, layout=self.layout)
         header = bytearray(self._HEADER_LEN)
         header[0:4] = MAGIC
         header[4] = self.major
@@ -96,6 +101,7 @@ class NoritoHeader:
         *,
         expected_schema_hash: bytes | None = None,
         expected_flags: int | None = None,
+        expected_layout: WireLayout | None = None,
     ) -> tuple["NoritoHeader", bytes]:
         """Parse a Norito header from the front of *data*.
 
@@ -118,7 +124,10 @@ class NoritoHeader:
         checksum = int.from_bytes(data[31:39], "little")
         flags = data[39]
 
-        if minor != MINOR_VERSION:
+        if minor not in (MINOR_VERSION, MINOR_VERSION_DENSE):
+            raise UnsupportedVersionError(major, minor)
+        layout = WireLayout(minor)
+        if expected_layout is not None and layout is not WireLayout(expected_layout):
             raise UnsupportedVersionError(major, minor)
 
         if expected_schema_hash is not None and expected_schema_hash != schema_hash:
@@ -129,15 +138,15 @@ class NoritoHeader:
                 flags.to_bytes(1, "little"),
             )
 
-        unsupported = flags & ~_SUPPORTED_FLAGS_MASK
-        if unsupported:
-            raise UnsupportedFeatureError(unsupported)
+        validate_flags(flags, layout=layout)
 
         if compression == COMPRESSION_NONE:
             min_end = cls._HEADER_LEN + payload_length
             if len(data) < min_end:
                 raise LengthMismatchError(min_end, len(data))
             padding_len = len(data) - min_end
+            if layout is WireLayout.DENSE and padding_len:
+                raise LengthMismatchError(min_end, len(data))
             if padding_len > MAX_HEADER_PADDING:
                 raise LengthMismatchError(min_end + MAX_HEADER_PADDING, len(data))
             if padding_len:
@@ -178,13 +187,11 @@ __all__ = [
     "MAGIC",
     "MAJOR_VERSION",
     "MINOR_VERSION",
+    "MINOR_VERSION_DENSE",
+    "WireLayout",
     "MAX_HEADER_PADDING",
-    "PACKED_SEQ",
     "COMPACT_LEN",
-    "PACKED_STRUCT",
-    "VARINT_OFFSETS",
-    "COMPACT_SEQ_LEN",
-    "FIELD_BITSET",
     "COMPRESSION_NONE",
     "COMPRESSION_ZSTD",
+    "validate_flags",
 ]

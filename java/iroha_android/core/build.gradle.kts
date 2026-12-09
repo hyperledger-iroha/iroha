@@ -1,12 +1,17 @@
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 import java.net.URLClassLoader
+import org.gradle.api.provider.Provider
 
 plugins {
     `java-library`
+    `maven-publish`
 }
 
-val sdkVersion = providers.gradleProperty("irohaAndroidVersion").orElse("0.1.0-SNAPSHOT")
+val sdkVersion = providers.gradleProperty("irohaAndroidVersion").orElse("0.1.0")
+@Suppress("UNCHECKED_CAST")
+val irohaKotlinSdkVersion =
+    rootProject.extra["irohaKotlinSdkVersionProvider"] as Provider<String>
 val noritoJavaVersion = providers.gradleProperty("noritoJavaVersion").orElse(sdkVersion)
 val noritoSchemaManifest =
     rootProject.layout.projectDirectory.file("schemas/norito_schema_manifest.json")
@@ -30,6 +35,66 @@ java {
 tasks.withType<Test>().configureEach {
     useJUnit()
     enableAssertions = true
+    inputs.file(
+        rootProject.layout.projectDirectory
+            .dir("..")
+            .dir("..")
+            .file("fixtures/norito_rpc/atomic_private_settlement_sdk_v1.json"),
+    )
+    inputs.file(
+        rootProject.layout.projectDirectory
+            .dir("..")
+            .dir("..")
+            .file("fixtures/musubi/sdk_v1.json"),
+    )
+    inputs.file(
+        rootProject.layout.projectDirectory
+            .dir("..")
+            .dir("..")
+            .file("fixtures/musubi/instructions_v1.json"),
+    )
+    inputs.file(
+        rootProject.layout.projectDirectory
+            .dir("..")
+            .dir("..")
+            .file("fixtures/crypto/ed25519_public_key_admission_v1.json"),
+    )
+    inputs.file(
+        rootProject.layout.projectDirectory
+            .dir("..")
+            .dir("..")
+            .file("fixtures/numeric_v1_golden.json"),
+    )
+    inputs.file(
+        rootProject.layout.projectDirectory
+            .dir("..")
+            .dir("..")
+            .file("fixtures/kotodama/entrypoint_argument_record_v1.json"),
+    )
+    inputs.file(
+        rootProject.layout.projectDirectory
+            .dir("..")
+            .dir("..")
+            .file("fixtures/zk/verifying_key_record_v1.json"),
+    )
+    inputs.file(
+        rootProject.layout.projectDirectory
+            .dir("..")
+            .dir("..")
+            .file("fixtures/privacy/exact12_typed_fixture_bundle_v1.norito.b64"),
+    )
+    inputs.dir(
+        rootProject.layout.projectDirectory
+            .dir("..")
+            .dir("..")
+            .dir("fixtures/sorafs_manifest/appeal_finance"),
+    )
+    inputs.dir(
+        rootProject.layout.projectDirectory
+            .dir("..")
+            .dir("..")
+            .dir("fixtures/sorafs_manifest/reference_sdk"),
+    )
     val harnessFilter = System.getenv("ANDROID_HARNESS_MAINS")
     if (!harnessFilter.isNullOrBlank()) {
         systemProperty("android.test.mains", harnessFilter)
@@ -222,24 +287,66 @@ tasks.register("checkAndroidFixtures") {
     }
 }
 
-tasks.register<JavaExec>("exportTransactionFixtures") {
-    description = "Regenerates shared Android/Swift/Python transaction fixtures from the canonical signing seed."
-    group = "verification"
-    dependsOn("testClasses")
-    classpath = sourceSets["main"].runtimeClasspath + sourceSets["test"].runtimeClasspath
-    mainClass.set("org.hyperledger.iroha.android.tx.TransactionFixtureResourceExporter")
-    workingDir = rootProject.layout.projectDirectory.dir("..").asFile
-}
-
 tasks.named("check") {
     dependsOn("verifyNoritoSchemas", "checkAndroidFixtures")
 }
 
 dependencies {
-    api(noritoJarDependency)
-    implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
-    testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
-    testImplementation("com.squareup.okhttp3:okhttp:4.12.0")
-    testImplementation("com.squareup.okio:okio:3.6.0")
+    api("org.hyperledger.iroha:norito-java:${noritoJavaVersion.get()}")
+    api("org.hyperledger.iroha.sdk:core-jvm:${irohaKotlinSdkVersion.get()}")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.86")
+    testImplementation("com.squareup.okhttp3:mockwebserver:5.5.1")
+    testImplementation("com.squareup.okhttp3:okhttp:5.5.1")
+    testImplementation("com.squareup.okio:okio:3.18.2")
     testImplementation("junit:junit:4.13.2")
+}
+
+publishing {
+    publications {
+        create<MavenPublication>("androidSdkCore") {
+            from(components["java"])
+            artifactId = "core"
+            pom {
+                name.set("Iroha Android SDK (shared Java core)")
+                description.set(
+                    "Shared Java implementation used by the Iroha Android AAR and JVM SDK.",
+                )
+                url.set("https://github.com/hyperledger/iroha")
+                licenses {
+                    license {
+                        name.set("Apache License 2.0")
+                        url.set("https://www.apache.org/licenses/LICENSE-2.0")
+                        distribution.set("repo")
+                    }
+                }
+                scm {
+                    connection.set("scm:git:https://github.com/hyperledger/iroha.git")
+                    developerConnection.set("scm:git:ssh://git@github.com/hyperledger/iroha.git")
+                    url.set("https://github.com/hyperledger/iroha")
+                }
+            }
+        }
+    }
+    repositories {
+        val repoDirProp = providers.gradleProperty("irohaAndroidRepoDir").orNull
+        val repoUrlProp = providers.gradleProperty("irohaAndroidRepoUrl").orNull
+        val targetUri = when {
+            !repoUrlProp.isNullOrBlank() -> uri(repoUrlProp)
+            !repoDirProp.isNullOrBlank() -> file(repoDirProp).toURI()
+            else -> layout.buildDirectory.dir("maven").get().asFile.toURI()
+        }
+        maven {
+            name = "target"
+            url = targetUri
+            val repoUser = providers.gradleProperty("irohaAndroidRepoUsername").orNull
+            val repoPass = providers.gradleProperty("irohaAndroidRepoPassword").orNull
+            if (!repoUser.isNullOrBlank() && !repoPass.isNullOrBlank()) {
+                credentials {
+                    username = repoUser
+                    password = repoPass
+                }
+            }
+            isAllowInsecureProtocol = targetUri.scheme.equals("http", ignoreCase = true)
+        }
+    }
 }

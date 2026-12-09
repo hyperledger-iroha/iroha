@@ -1,6 +1,7 @@
 [package]
 name = "iroha_core"
-build = "build.rs"
+autotests = false
+autobins = false
 
 edition.workspace = true
 version.workspace = true
@@ -15,35 +16,90 @@ license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[[bin]]
+name = "trigger_lifecycle_preflight"
+path = "src/bin/trigger_lifecycle_preflight.rs"
+required-features = ["json", "dev-tools"]
+
+[[bin]]
+name = "fastpq_fixture_capture"
+path = "src/bin/fastpq_fixture_capture.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
+name = "validation_fee_rewards_evidence_verify"
+path = "src/bin/validation_fee_rewards_evidence_verify.rs"
+required-features = ["dev-tools"]
+
+[[bin]]
+name = "privacy_exact12_action_driver"
+path = "src/bin/privacy_exact12_action_driver.rs"
+required-features = ["privacy-release-evidence"]
+
+[[bin]]
+name = "ironwood_activation_preflight"
+path = "src/bin/ironwood_activation_preflight.rs"
+required-features = ["node", "dev-tools"]
+
+[[bin]]
+name = "kagemusha_enrollment_journal_init"
+path = "src/bin/kagemusha_enrollment_journal_init.rs"
+required-features = ["node"]
+
 [lints]
 workspace = true
 
 [features]
-# Default to transparent Halo2 (IPA over Pasta)
-default = [
-    "json",
-    "bls",
-    "sumeragi-permissioned",
-    "fast_dsl",
-    "zk-halo2",
-    "zk-halo2-ipa",
-    "zk-ipa-native",
-    "circuit-params",
+# The node surface is selected explicitly by shipping leaves. `runtime` keeps
+# the mandatory first-release native proof policy intact. Native STARK/FRI
+# verification is compiled into every build and has no feature.
+# Portable node semantics are usable independently by integration and recovery
+# corridors; ordinary Core builds additionally select the optional accelerator.
+default = ["node", "simd"]
+dev-tools = []
+# Non-shipping named mutation hooks for production State/evidence regression gates.
+mutation-testing = []
+# Non-shipping, read-only private-settlement state commitments used only by
+# adversarial real-process release tests. Shipping/default feature graphs must
+# never expose the diagnostic surface that consumes this evidence.
+test-network-private-settlement-evidence = []
+# Non-shipping Parliament integration-test provider. The isolated test daemon
+# uses this to derive proof-valid beacon and TLE shares for its exact validator seat;
+# default/node/release feature sets never include it.
+test-network-parliament-signers = []
+runtime = ["json", "bls", "zk-ipa-native"]
+node = [
+    "runtime",
+    "app_api",
+    "gost",
+    "sm",
+    "telemetry",
+    "zk-preverify",
 ]
 # Enable QUIC transport helpers for Norito Streaming.
 quic = ["iroha_p2p/quic"]
 # Enable Norito-backed JSON helpers throughout the core crate.
 json = [
-    "iroha_data_model/json",
     "iroha_crypto/json",
     "iroha_primitives/json",
 ]
 # Enable Chinese SM algorithm family plumbing in dependent crates.
 sm = [
-    "ivm/sm",
     "iroha_config/sm",
     "iroha_crypto/sm",
     "iroha_data_model/sm",
+]
+# Enable TC26 GOST algorithm family plumbing in dependent crates.
+gost = [
+    "iroha_config/gost",
+    "iroha_crypto/gost",
+    "iroha_data_model/gost",
+]
+# Optional OpenSSL/Tongsuo SM provider remains a separately qualified preview.
+sm-ffi-openssl = [
+    "sm",
+    "iroha_config/sm-ffi-openssl",
+    "iroha_crypto/sm-ffi-openssl",
 ]
 # Enable app-facing convenience helpers (testing utilities shared with Torii).
 app_api = []
@@ -51,37 +107,37 @@ app_api = []
 telemetry = []
 # Support Prometheus metrics. See https://prometheus.io/.
 expensive-telemetry = ["telemetry", "iroha_telemetry/metric-instrumentation"]
-# Enable portable SIMD acceleration for small-set helpers.
-simd = []
+# Enable stable fixed-width Core kernels and primitives SIMD backends.
+simd = ["iroha_primitives/simd-accel", "iroha_core_privacy/simd"]
 profiling = []
-# Compatibility marker for older benchmark commands; Criterion is a dev-dependency.
+# Enable FASTPQ GPU helper paths used by the daemon feature of the same name.
+fastpq-gpu = ["fastpq_prover/fastpq-gpu"]
+# Non-shipping: compile the State commitment candidate adapters of ZK delivery
+# plan task G.2 into this crate's unit tests so the keyed-commitment conformance
+# suite runs on the prototypes of `fastpq_prover::state_commitment_prototypes`.
+# TODO(G.3): remove with the prototypes.
+state-commitment-prototypes = ["fastpq_prover/dev-tools"]
+# Enable benchmark-only helpers used by this crate's Criterion targets.
 bench = []
-# Enable IDs-only query projections
-ids_projection = ["iroha_data_model/ids_projection"]
-# Enable fast DSL payload support when encoding iterable queries.
-fast_dsl = ["iroha_data_model/fast_dsl"]
-# Enable deterministic mock verifier for Kaigi privacy-mode tests.
-kaigi_privacy_mocks = []
-# ZK verifier feature flags ship enabled by default.
-zk-halo2 = ["dep:kaigi_zk"]
-zk-groth16 = []
-zk-stark = []
-# Transparent Halo2 (IPA over Pasta). Default-on.
-zk-halo2-ipa = ["zk-ipa-native"]
+# Non-shipping native privacy release evidence. This is deliberately not a
+# default feature and is forwarded only by explicit release runners and
+# integration gates; it enables only the exact-12 conformance generator and
+# sealed canonical-action builders, never the data model's general fixture
+# constructors or block-tampering helpers.
+privacy-release-evidence = [
+    "dep:orchard",
+    "dep:incrementalmerkletree",
+    "iroha_core_privacy/privacy-release-evidence",
+    "json",
+    "iroha_data_model/privacy-exact12-conformance",
+]
 # Native IPA polynomial-opening verifier (no external halo2 libs). Default-on.
 zk-ipa-native = []
-# Note: feature gating for Poseidon path is no longer used; runtime backend
-# selection is supported via backend tags. Kept as a no-op to avoid breaking
-# dependent tooling.
-zk-halo2-ipa-poseidon = ["zk-halo2-ipa", "dep:halo2_gadgets"]
-# Temporary helper to match halo2's default circuit-params toggle.
-circuit-params = ["halo2_proofs/circuit-params"]
-# Enable stateless pre-verify + dedup wiring (mock via metadata)
-zk-preverify = []
+# Enable stateless advisory pre-verification, deduplication, and trace diagnostics.
+# Ledger execution still runs the authoritative guarded cryptographic verifier.
+zk-preverify = ["iroha_core_zk/zk-preverify"]
 # Gate zk-heavy tests; enable with `--features zk-tests` when needed
-zk-tests = ["iroha-core-tests"]
-# Enable developer Halo2 test vectors (heavy tooling, opt-in only).
-halo2-dev-tests = []
+zk-tests = ["iroha-core-tests", "iroha_core_zk/zk-tests"]
 cuda = ["ivm/cuda"]
 
 # Prototype: index ZK1 TLV tags per ProofId in WSV for future proof list/count filters.
@@ -90,24 +146,22 @@ zk-proof-tags = []
 # Test/developer helper: scale Sumeragi timers inside tests to accelerate timeouts
 dev-tests = []
 
-# Enable internal test helpers (e.g., Topology fixtures) when building core tests.
-iroha-core-tests = []
+# Enable internal test helpers (e.g., Topology and synthetic executor fixtures)
+# when building core tests. Production node builds must leave this disabled so
+# every user-provided executor path runs the admitted guest bytecode.
+iroha-core-tests = ["iroha_sccp/test-fixtures", "iroha_core_zk/test-utils", "iroha_core_privacy/test-utils", "iroha_core_timed_ovn/test-utils"]
+
+# Ignored genuine-proof merchant acceptance (100 payers, one merchant) through iroha_core_zk's
+# software-key wallet simulator. Non-shipping; enable explicitly.
+kagemusha-simulator = ["iroha_core_zk/kagemusha-simulator"]
 
 # Allow offline balance proof verification bypass + dummy backend in dev builds.
 
 # Enable BLS admission-time micro-batching (deterministic grouping + bisection path in block validation).
-# This forwards to `iroha_crypto/bls` and compiles the BLS path in `block.rs` guarded by `#[cfg(feature = "bls")]`.
+# This forwards to `iroha_crypto/bls` and compiles the non-SCCP BLS paths in
+# `block.rs` guarded by `#[cfg(feature = "bls")]`. SCCP verification itself is
+# mandatory in every `iroha_sccp` build and is deliberately not feature-gated.
 bls = ["iroha_crypto/bls", "iroha_data_model/bls"]
-bls-multi-pairing = ["iroha_crypto/bls-multi-pairing"]
-# Compatibility flag kept for downstream feature sets. `halo2-ecc` is no
-# longer linked by `iroha_core`.
-zk-halo2-jemallocator = []
-goldilocks_backend = ["iroha_zkp_halo2/goldilocks_backend", "ivm/goldilocks_backend"]
-
-# Consensus mode (compile-time). Exactly one should be enabled in a given build.
-# Permissioned is the default if none is specified explicitly.
-sumeragi-permissioned = []
-sumeragi-npos = []
 
 [badges]
 is-it-maintained-issue-resolution = { repository = "https://github.com/hyperledger-iroha/iroha" }
@@ -115,127 +169,185 @@ is-it-maintained-open-issues = { repository = "https://github.com/hyperledger-ir
 maintenance = { status = "actively-developed" }
 
 [dependencies]
-norito = {workspace = true}
-iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api", "tx_predicates", "json", "bridge"] }
+arrayvec = "0.7.6"
+iroha_core_privacy = { workspace = true, default-features = false }
+iroha_core_timed_ovn = { workspace = true }
+# Private E2 registration preparation; no executable ballot selection is enabled.
+iroha_parliament_ballot = { workspace = true }
+iroha_allocation = { workspace = true }
+iroha_model_base = { workspace = true }
+norito = { workspace = true, default-features = false, features = ["node-codec"] }
+iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api", "http"] }
 iroha_macro = { workspace = true }
 iroha_p2p = { workspace = true }
 iroha_logger = { workspace = true }
-iroha_crypto = { workspace = true }
+iroha_crypto = { workspace = true, default-features = false, features = ["consensus", "pqc"] }
 iroha_version = { workspace = true }
 iroha_config = { workspace = true }
 iroha_futures = { workspace = true }
+iroha_fs = { workspace = true }
+iroha_panic_hook = { workspace = true }
+iroha_core_zk = { workspace = true, default-features = false }
 iroha_telemetry = { workspace = true }
 time = { workspace = true }
 iroha_primitives = { workspace = true }
 iroha_genesis = { workspace = true }
 iroha_torii_shared = { workspace = true }
 iroha_executor_data_model = { workspace = true }
-ivm = { workspace = true, features = ["halo2-params"] }
+ivm = { workspace = true }
+ivm_abi = { workspace = true }
 fastpq_prover = { path = "../fastpq_prover" }
+fastpq_isi = { path = "../fastpq_isi" }
 mv = { workspace = true }
+concread = { workspace = true, features = ["ebr", "maps"] }
 iroha_schema = { workspace = true }
-sorafs_manifest = { path = "../sorafs_manifest", default-features = false }
+sorafs_manifest = { path = "../sorafs_manifest", features = ["pqc"] }
 settlement_router = { path = "../settlement_router" }
 iroha_sccp = { path = "../iroha_sccp" }
+iroha_sumeragi = { workspace = true }
 tracing = { workspace = true }
-sha2 = { version = "0.10.9", default-features = false }
-sha3 = { version = "0.10.8", default-features = false, features = ["std"] }
-serde = { version = "1.0.228", features = ["derive"] }
+sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
+soranet_pq = { workspace = true }
 rayon = { workspace = true }
 base64 = { workspace = true }
-rust_decimal = { workspace = true }
-regex = "1.11.0"
 http = "1.3.1"
-halo2_proofs = { version = "0.5.1", package = "halo2-axiom", features = ["batch", "multicore"] }
-halo2_gadgets = { version = "0.3.1", optional = true }
-ff = "0.13.1"
+ff = "0.14.0"
 iroha_zkp_halo2 = { path = "../iroha_zkp_halo2" }
-kaigi_zk = { path = "../kaigi_zk", optional = true }
+kaigi_zk = { path = "../kaigi_zk" }
+orchard = { version = "=0.16.0", default-features = false, features = ["circuit", "multicore", "std", "zeroize"], optional = true }
+incrementalmerkletree = { version = "=0.9.0", optional = true }
 
 dashmap = { workspace = true }
 eyre = { workspace = true }
-futures = { workspace = true, features = ["std", "async-await"] }
 rand = { workspace = true }
-rand_core_06 = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "io-util", "rt-multi-thread", "macros", "fs"] }
 crossbeam-queue = { workspace = true }
 thiserror = { workspace = true }
 displaydoc = { workspace = true }
 parking_lot = { workspace = true, features = ["deadlock_detection"] }
-derive_more = { workspace = true }
-nonzero_ext = { workspace = true }
 hex = { workspace = true }
 tempfile = { workspace = true }
 blake3 = "1.8.2"
 zstd = { workspace = true }
-curve25519-dalek = "4.1.3"
 blake2 = { workspace = true }
 iroha_file_mmap = { path = "../iroha_file_mmap" }
-ciborium = { version = "0.2.2", default-features = false, features = ["std"] }
-x509-parser = { version = "0.18.0", default-features = false, features = ["verify"] }
-p256 = { version = "0.13.2", default-features = false, features = ["std", "ecdsa", "pkcs8"] }
-der-parser = "10.0.0"
-signature = { version = "2.2.0", default-features = false, features = ["std"] }
-once_cell = { workspace = true }
-yasna = "0.5.2"
-
+p256 = { version = "0.14.0", default-features = false, features = ["std", "ecdsa", "pkcs8", "hash2curve"] }
+zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "std"] }
 indexmap = "2.12.0"
-arc-swap = "1.7.1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["fs", "process"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+# APFS can allocate zero-filled extensions. F_PUNCHHOLE releases their full pages.
+libc = "0.2.177"
 
 [dev-dependencies]
+# Actual native verification cancellation and scratch-budget ownership controls.
+iroha_plonk = { workspace = true }
+iroha_pasta = { workspace = true }
+mv = { workspace = true, features = ["test"] }
+iroha_core_privacy = { workspace = true, default-features = false, features = ["test-utils"] }
+iroha_core_timed_ovn = { workspace = true, features = ["test-utils"] }
+# Fixed-tape ballots with pinned stamps for the signerless-execution tests.
+iroha_parliament_ballot = { workspace = true, features = ["test-fixtures"] }
+kotodama_lang = { workspace = true }
+iroha_core_zk = { workspace = true, default-features = false, features = ["test-utils"] }
+iroha_crypto = { workspace = true, default-features = false, features = ["bfv-test-fixtures"] }
+iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api", "test-fixtures", "privacy-exact12-conformance"] }
+crossbeam-epoch = "=0.9.21"
+futures = { workspace = true, features = ["std", "async-await"] }
+tokio = { workspace = true, features = ["test-util"] }
 criterion = { workspace = true }
+iroha_p2p = { workspace = true, features = ["test-fixtures"] }
 iroha_test_samples = { workspace = true }
 iroha_config_base = { workspace = true }
-
+iroha_sccp = { path = "../iroha_sccp", features = ["test-fixtures"] }
 hex = { workspace = true }
 expect-test = { workspace = true }
-rcgen = "0.14.5"
+# The simulator hosts the Sumeragi driver for its §13.5 conformance tests.
+iroha_sumeragi = { workspace = true, features = ["sim"] }
 
 [[bench]]
 name = "validation"
 harness = false
+required-features = ["bench", "iroha-core-tests"]
 
 [[bench]]
 name = "kura"
+harness = false
+required-features = ["bench", "iroha-core-tests"]
+
+[[bench]]
+name = "state"
 harness = false
 
 [[bench]]
 name = "apply_blocks"
 harness = false
 path = "benches/blocks/apply_blocks_benchmark.rs"
+required-features = ["iroha-core-tests"]
 
 [[bench]]
 name = "validate_blocks"
 harness = false
 path = "benches/blocks/validate_blocks_benchmark.rs"
+required-features = ["iroha-core-tests"]
 
 [[bench]]
-name = "zk_poseidon"
+name = "crypto_hotpaths"
 harness = false
-required-features = ["zk-halo2", "zk-halo2-ipa", "zk-halo2-ipa-poseidon"]
+required-features = ["zk-ipa-native"]
 
 [[bench]]
 name = "isi_gas_calibration"
 path = "benches/isi_gas_calibration.rs"
 harness = false
+required-features = ["bench", "iroha-core-tests"]
+
+[[bench]]
+name = "kaigi"
+path = "benches/kaigi.rs"
+harness = false
+required-features = ["bench"]
 
 [[bench]]
 name = "queries"
 harness = false
+required-features = ["bench", "iroha-core-tests"]
 
 [[bench]]
 name = "queries_client"
 harness = false
 
+[[bench]]
+name = "kotodama_runtime_cache"
+harness = false
+
+[[bench]]
+name = "read_path_hotpaths"
+harness = false
+required-features = ["bench", "iroha-core-tests"]
+
 [[example]]
 name = "apply_blocks"
 harness = false
 path = "benches/blocks/apply_blocks_oneshot.rs"
+required-features = ["iroha-core-tests"]
 
 [[example]]
 name = "validate_blocks"
 harness = false
 path = "benches/blocks/validate_blocks_oneshot.rs"
+required-features = ["iroha-core-tests"]
+
+[[example]]
+name = "generate_parity_fixtures"
+required-features = ["iroha-core-tests"]
+
+[[example]]
+name = "gen_pin_snapshot"
+required-features = ["iroha-core-tests"]
 
 [package.metadata.cargo-all-features]
 denylist = [
@@ -244,7 +356,80 @@ denylist = [
 ]
 skip_optional_dependencies = true
 
+# Real native Kaigi proofs remain an explicit focused target under the ZK test feature.
 [[test]]
 name = "kaigi_privacy"
 path = "tests/kaigi_privacy.rs"
 required-features = ["zk-tests"]
+
+# Grouped integration-test harnesses keep `cargo test` from linking one binary per tests/*.rs file.
+
+# SCCP v1 core public-boundary tests (`specs/sccp.md` §4).
+[[test]]
+name = "sccp_public_boundary"
+path = "tests/sccp_public_boundary.rs"
+
+# Certified dynamic private-dataspace registration and native execution through public APIs.
+[[test]]
+name = "private_dataspace_runtime"
+path = "tests/private_dataspace_runtime.rs"
+required-features = ["iroha-core-tests"]
+
+[[test]]
+name = "iroha_core_group_01"
+path = "tests/grouped/group_01.rs"
+required-features = ["iroha-core-tests"]
+
+[[test]]
+name = "iroha_core_group_02"
+path = "tests/grouped/group_02.rs"
+required-features = ["iroha-core-tests"]
+
+[[test]]
+name = "iroha_core_group_03"
+path = "tests/grouped/group_03.rs"
+required-features = ["iroha-core-tests"]
+
+[[test]]
+name = "iroha_core_group_04"
+path = "tests/grouped/group_04.rs"
+required-features = ["iroha-core-tests"]
+
+[[test]]
+name = "iroha_core_group_05"
+path = "tests/grouped/group_05.rs"
+required-features = ["iroha-core-tests"]
+
+# The instruction handlers against the Lean models' conformance vectors (formal/lean/vectors).
+[[test]]
+name = "isi_conformance"
+path = "tests/isi_conformance.rs"
+required-features = ["iroha-core-tests"]
+
+[[test]]
+name = "makoto_peer_relay"
+path = "tests/makoto_peer_relay.rs"
+required-features = ["node"]
+
+[[test]]
+name = "sumeragi_driver_replay"
+path = "tests/sumeragi_driver_replay.rs"
+required-features = ["node"]
+
+# Isolated allocator injection must not affect the grouped integration harnesses.
+[[test]]
+name = "world_original_shell"
+path = "tests/world_original_shell.rs"
+
+[[test]]
+name = "scalar_snapshot_allocation"
+path = "tests/scalar_snapshot_allocation.rs"
+
+[[test]]
+name = "musubi_projection_rejection_allocation"
+path = "tests/musubi_projection_rejection_allocation.rs"
+
+[[test]]
+name = "isi_findings"
+path = "tests/isi_findings.rs"
+required-features = ["iroha-core-tests"]

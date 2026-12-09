@@ -1,3 +1,6 @@
+using System.Net;
+using Hyperledger.Iroha.Address;
+using Hyperledger.Iroha.Query;
 using Hyperledger.Iroha.Torii;
 using Hyperledger.Iroha.Http;
 
@@ -6,6 +9,19 @@ namespace Hyperledger.Iroha.Sdk.IntegrationTests;
 public sealed class ToriiIntegrationSmokeTests
 {
     private const string SmokeUaidLiteral = "uaid:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    [Fact]
+    public async Task OptionalReadTreatsNotFoundAsUnavailable()
+    {
+        var result = await TryGetOptionalReadAsync<ToriiSoraFsCidLookupResponse>(
+            () => throw new ToriiApiException(
+                HttpStatusCode.NotFound,
+                new Uri("https://torii.example/v1/optional"),
+                responseBody: null,
+                reasonPhrase: "Not Found"));
+
+        Assert.Null(result);
+    }
 
     [Fact]
     public async Task LiveToriiSmoke()
@@ -17,166 +33,179 @@ public sealed class ToriiIntegrationSmokeTests
 
         var baseUrl = Environment.GetEnvironmentVariable("IROHA_CSHARP_TORII_BASE_URL")
             ?? "https://taira.sora.org";
+        var canonicalCredentials = RequireCanonicalRequestCredentials();
+        var networkId = Environment.GetEnvironmentVariable("IROHA_CSHARP_NETWORK_ID");
+        if (string.IsNullOrWhiteSpace(networkId))
+        {
+            throw new InvalidOperationException(
+                "IROHA_CSHARP_NETWORK_ID is required for authenticated runtime reads.");
+        }
 
-        using var client = new ToriiClient(new Uri(baseUrl, UriKind.Absolute));
+        using var client = new ToriiClient(
+            new Uri(baseUrl, UriKind.Absolute),
+            options: new ToriiClientOptions
+            {
+                NetworkId = NetworkId.Parse(networkId),
+                CanonicalRequestCredentials = canonicalCredentials,
+            });
 
-        var capabilities = await client.GetNodeCapabilitiesAsync();
+        var capabilities = await client.GetNodeCapabilitiesAsync(cancellationToken: TestContext.Current.CancellationToken);
         Assert.Equal(1, capabilities.AbiVersion);
         Assert.Equal(1, capabilities.DataModelVersion);
         Assert.NotEmpty(capabilities.Crypto.Curves.AllowedCurveIds);
 
-        var activeAbi = await client.GetRuntimeAbiActiveAsync();
+        var activeAbi = await client.GetRuntimeAbiActiveAsync(cancellationToken: TestContext.Current.CancellationToken);
         Assert.Equal(1, activeAbi.AbiVersion);
 
-        var accounts = await client.GetAccountsAsync(limit: 5);
+        var accounts = await client.Accounts.GetPageAsync(
+            new ListQuery { Limit = 5, IncludeTotal = true },
+            TestContext.Current.CancellationToken);
         Assert.NotEmpty(accounts.Items);
-        Assert.True(accounts.Total >= accounts.Items.Count);
+        Assert.True(accounts.Total >= (ulong)accounts.Items.Length);
 
-        var qrSnapshot = await client.GetExplorerAccountQrAsync(accounts.Items[0].Id);
+        var qrSnapshot = await client.GetExplorerAccountQrAsync(accounts.Items[0].Id, cancellationToken: TestContext.Current.CancellationToken);
         Assert.Equal(accounts.Items[0].Id, qrSnapshot.CanonicalId);
         Assert.Contains("<svg", qrSnapshot.Svg, StringComparison.Ordinal);
 
-        var explorerAccounts = await client.GetExplorerAccountsAsync(new ToriiExplorerAccountsQuery
+        var explorerAccounts = await client.ExplorerAccounts.GetPageAsync(new ListQuery
         {
-            Page = 1,
-            PerPage = 1,
-        });
-        Assert.True(explorerAccounts.Pagination.TotalItems >= (ulong)explorerAccounts.Items.Count);
-        if (explorerAccounts.Items.Count > 0)
+            Limit = 1,
+        }, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(explorerAccounts.Items.Length <= 1);
+        Assert.Null(explorerAccounts.Total);
+        if (explorerAccounts.Items.Length > 0)
         {
-            var explorerAccount = await client.GetExplorerAccountAsync(explorerAccounts.Items[0].Id);
+            var explorerAccount = await client.GetExplorerAccountAsync(explorerAccounts.Items[0].Id, cancellationToken: TestContext.Current.CancellationToken);
             Assert.Equal(explorerAccounts.Items[0].Id, explorerAccount.Id);
         }
 
-        var explorerDomains = await client.GetExplorerDomainsAsync(new ToriiExplorerDomainsQuery
+        var explorerDomains = await client.ExplorerDomains.GetPageAsync(new ListQuery
         {
-            Page = 1,
-            PerPage = 1,
-        });
-        Assert.True(explorerDomains.Pagination.TotalItems >= (ulong)explorerDomains.Items.Count);
-        if (explorerDomains.Items.Count > 0)
+            Limit = 1,
+        }, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(explorerDomains.Items.Length <= 1);
+        Assert.Null(explorerDomains.Total);
+        if (explorerDomains.Items.Length > 0)
         {
-            var explorerDomain = await client.GetExplorerDomainAsync(explorerDomains.Items[0].Id);
+            var explorerDomain = await client.GetExplorerDomainAsync(explorerDomains.Items[0].Id, cancellationToken: TestContext.Current.CancellationToken);
             Assert.Equal(explorerDomains.Items[0].Id, explorerDomain.Id);
         }
 
-        var explorerAssetDefinitions = await client.GetExplorerAssetDefinitionsAsync(new ToriiExplorerAssetDefinitionsQuery
+        var explorerAssetDefinitions = await client.ExplorerAssetDefinitions.GetPageAsync(new ListQuery
         {
-            Page = 1,
-            PerPage = 1,
-        });
-        Assert.True(explorerAssetDefinitions.Pagination.TotalItems >= (ulong)explorerAssetDefinitions.Items.Count);
-        if (explorerAssetDefinitions.Items.Count > 0)
+            Limit = 1,
+        }, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(explorerAssetDefinitions.Items.Length <= 1);
+        Assert.Null(explorerAssetDefinitions.Total);
+        if (explorerAssetDefinitions.Items.Length > 0)
         {
-            var explorerAssetDefinition = await client.GetExplorerAssetDefinitionAsync(explorerAssetDefinitions.Items[0].Id);
+            var explorerAssetDefinition = await client.GetExplorerAssetDefinitionAsync(explorerAssetDefinitions.Items[0].Id, cancellationToken: TestContext.Current.CancellationToken);
             Assert.Equal(explorerAssetDefinitions.Items[0].Id, explorerAssetDefinition.Id);
         }
 
-        var explorerAssets = await client.GetExplorerAssetsAsync(new ToriiExplorerAssetsQuery
+        var explorerAssets = await client.ExplorerAssets.GetPageAsync(new ListQuery
         {
-            Page = 1,
-            PerPage = 1,
-        });
-        Assert.True(explorerAssets.Pagination.TotalItems >= (ulong)explorerAssets.Items.Count);
-        if (explorerAssets.Items.Count > 0)
+            Limit = 1,
+        }, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(explorerAssets.Items.Length <= 1);
+        Assert.Null(explorerAssets.Total);
+        if (explorerAssets.Items.Length > 0)
         {
-            var explorerAsset = await client.GetExplorerAssetAsync(explorerAssets.Items[0].Id);
+            var explorerAsset = await client.GetExplorerAssetAsync(explorerAssets.Items[0].Id, cancellationToken: TestContext.Current.CancellationToken);
             Assert.Equal(explorerAssets.Items[0].Id, explorerAsset.Id);
         }
 
-        var explorerNfts = await client.GetExplorerNftsAsync(new ToriiExplorerNftsQuery
+        var explorerNfts = await client.ExplorerNfts.GetPageAsync(new ListQuery
         {
-            Page = 1,
-            PerPage = 1,
-        });
-        Assert.True(explorerNfts.Pagination.TotalItems >= (ulong)explorerNfts.Items.Count);
-        if (explorerNfts.Items.Count > 0)
+            Limit = 1,
+        }, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(explorerNfts.Items.Length <= 1);
+        Assert.Null(explorerNfts.Total);
+        if (explorerNfts.Items.Length > 0)
         {
-            var explorerNft = await client.GetExplorerNftAsync(explorerNfts.Items[0].Id);
+            var explorerNft = await client.GetExplorerNftAsync(explorerNfts.Items[0].Id, cancellationToken: TestContext.Current.CancellationToken);
             Assert.Equal(explorerNfts.Items[0].Id, explorerNft.Id);
         }
 
-        var explorerRwas = await client.GetExplorerRwasAsync(new ToriiExplorerRwasQuery
+        var explorerRwas = await client.ExplorerRwas.GetPageAsync(new ListQuery
         {
-            Page = 1,
-            PerPage = 1,
-        });
-        Assert.True(explorerRwas.Pagination.TotalItems >= (ulong)explorerRwas.Items.Count);
-        if (explorerRwas.Items.Count > 0)
+            Limit = 1,
+        }, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.True(explorerRwas.Items.Length <= 1);
+        Assert.Null(explorerRwas.Total);
+        if (explorerRwas.Items.Length > 0)
         {
-            var explorerRwa = await client.GetExplorerRwaAsync(explorerRwas.Items[0].Id);
+            var explorerRwa = await client.GetExplorerRwaAsync(explorerRwas.Items[0].Id, cancellationToken: TestContext.Current.CancellationToken);
             Assert.Equal(explorerRwas.Items[0].Id, explorerRwa.Id);
         }
 
-        var faucetPuzzle = await client.GetAccountFaucetPuzzleAsync();
+        var faucetPuzzle = await client.GetAccountFaucetPuzzleAsync(cancellationToken: TestContext.Current.CancellationToken);
         Assert.Equal("scrypt-leading-zero-bits-v1", faucetPuzzle.Algorithm);
+        Assert.NotNull(faucetPuzzle.NetworkId);
+        Assert.True(faucetPuzzle.DifficultyBits > 0);
         Assert.True(faucetPuzzle.AnchorHeight > 0);
         Assert.True(faucetPuzzle.MaxAnchorAgeBlocks > 0);
 
-        var identifierPolicies = await client.GetIdentifierPoliciesAsync();
+        var identifierPolicies = await client.GetIdentifierPoliciesAsync(cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(identifierPolicies.Total >= identifierPolicies.Items.Count);
 
-        var vpnProfile = await client.GetVpnProfileAsync();
-        Assert.True(vpnProfile.SupportedExitClasses.Count >= 0);
+        var vpnProfile = await client.GetVpnProfileAsync(cancellationToken: TestContext.Current.CancellationToken);
+        var supportedExitClasses = Assert.IsAssignableFrom<IReadOnlyList<string>>(vpnProfile.SupportedExitClasses);
+        Assert.True(supportedExitClasses.Count >= 0);
         Assert.True(vpnProfile.LeaseSeconds > 0 || !vpnProfile.Available);
 
-        var denylistCatalog = await client.GetSoraFsDenylistCatalogAsync();
-        Assert.True(denylistCatalog.Version >= 1);
-        Assert.True(denylistCatalog.Packs.Count >= 0);
-
-        if (denylistCatalog.Packs.Count > 0)
-        {
-            var denylistPack = await client.GetSoraFsDenylistPackAsync(denylistCatalog.Packs[0].PackId);
-            Assert.Equal(denylistCatalog.Packs[0].PackId, denylistPack.PackId);
-        }
-
-        var bindings = await client.GetUaidBindingsAsync(SmokeUaidLiteral);
+        var bindings = await client.GetUaidBindingsAsync(SmokeUaidLiteral, cancellationToken: TestContext.Current.CancellationToken);
         Assert.Equal(SmokeUaidLiteral, bindings.Uaid);
         Assert.True(bindings.Dataspaces.Count >= 0);
 
-        var manifests = await client.GetUaidManifestsAsync(SmokeUaidLiteral);
-        Assert.Equal(SmokeUaidLiteral, manifests.Uaid);
-        Assert.True(manifests.Total >= manifests.Manifests.Count);
+        var manifests = await client.UaidManifests(SmokeUaidLiteral).GetPageAsync(new Hyperledger.Iroha.Query.ListQuery { IncludeTotal = true }, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.All(manifests.Items, row => Assert.Equal(SmokeUaidLiteral, row.Manifest["uaid"]!.GetValue<string>()));
+        Assert.True(manifests.Total >= (ulong)manifests.Items.Length);
 
-        var aliases = await client.LookupAliasesByAccountAsync(accounts.Items[0].Id);
+        var aliases = await client.LookupAliasesByAccountAsync(accounts.Items[0].Id, cancellationToken: TestContext.Current.CancellationToken);
         Assert.NotNull(aliases);
         Assert.Equal(accounts.Items[0].Id, aliases!.AccountId);
         Assert.True(aliases.Total >= aliases.Items.Count);
 
         if (aliases.Items.Count > 0)
         {
-            var resolvedAlias = await client.ResolveAccountAliasAsync(aliases.Items[0].Alias);
+            var resolvedAlias = await client.ResolveAccountAliasAsync(aliases.Items[0].Alias, cancellationToken: TestContext.Current.CancellationToken);
             Assert.NotNull(resolvedAlias);
             Assert.Equal(accounts.Items[0].Id, resolvedAlias!.AccountId);
         }
 
-        var smokeContractNamespace = Environment.GetEnvironmentVariable("IROHA_CSHARP_SMOKE_CONTRACT_NAMESPACE");
-        var contractNamespace = string.IsNullOrWhiteSpace(smokeContractNamespace)
-            ? "universal"
-            : smokeContractNamespace.Trim();
-        var contractInstances = await client.GetContractInstancesAsync(
-            contractNamespace,
-            new ToriiContractInstancesQuery
+        var smokeContractAddress = Environment.GetEnvironmentVariable(
+            "IROHA_CSHARP_SMOKE_CONTRACT_ADDRESS")?.Trim();
+        ToriiGovernedContractResponse? governedContract = null;
+        if (!string.IsNullOrWhiteSpace(smokeContractAddress))
+        {
+            governedContract = await TryGetOptionalReadAsync<ToriiGovernedContractResponse>(
+                () => client.GetGovernedContractAsync(smokeContractAddress));
+            if (governedContract is not null)
             {
-                Limit = 1,
-            });
-        Assert.True(contractInstances.Total >= (ulong)contractInstances.Instances.Count);
+                Assert.Equal(smokeContractAddress, governedContract.ContractAddress);
+            }
+        }
 
         var contractCodeHash = Environment.GetEnvironmentVariable("IROHA_CSHARP_SMOKE_CONTRACT_CODE_HASH")?.Trim();
-        if (string.IsNullOrWhiteSpace(contractCodeHash) && contractInstances.Instances.Count > 0)
+        if (string.IsNullOrWhiteSpace(contractCodeHash)
+            && governedContract is { Found: true, Active: true })
         {
-            contractCodeHash = contractInstances.Instances[0].CodeHashHex;
+            contractCodeHash = governedContract.CodeHashHex;
         }
 
         if (!string.IsNullOrWhiteSpace(contractCodeHash))
         {
-            var contractCode = await client.GetContractCodeAsync(contractCodeHash);
+            var dataspace = Environment.GetEnvironmentVariable("IROHA_CSHARP_SMOKE_CONTRACT_DATASPACE_ID")
+                ?? throw new InvalidOperationException("Contract smoke reads require explicit IROHA_CSHARP_SMOKE_CONTRACT_DATASPACE_ID.");
+            var artifactId = new ContractArtifactId(ulong.Parse(dataspace, System.Globalization.CultureInfo.InvariantCulture), contractCodeHash);
+            var contractCode = await client.GetContractCodeAsync(artifactId, cancellationToken: TestContext.Current.CancellationToken);
             Assert.Equal(contractCodeHash, contractCode.Manifest.CodeHash);
 
-            var contractBytes = await client.GetContractCodeBytesAsync(contractCodeHash);
+            var contractBytes = await client.GetContractCodeBytesAsync(artifactId, cancellationToken: TestContext.Current.CancellationToken);
             Assert.NotEmpty(contractBytes);
 
-            var contractView = await client.GetContractCodeViewAsync(contractCodeHash);
+            var contractView = await client.GetContractCodeViewAsync(artifactId, cancellationToken: TestContext.Current.CancellationToken);
             Assert.False(string.IsNullOrWhiteSpace(contractView.CodeHash));
             Assert.False(string.IsNullOrWhiteSpace(contractView.RenderedSourceKind));
         }
@@ -185,30 +214,22 @@ public sealed class ToriiIntegrationSmokeTests
         if (!string.IsNullOrWhiteSpace(smokeCid))
         {
             var normalizedCid = smokeCid.Trim();
-            var cidLookup = await client.GetSoraFsCidLookupAsync(normalizedCid);
+            var cidLookup = await client.GetSoraFsCidLookupAsync(normalizedCid, cancellationToken: TestContext.Current.CancellationToken);
             Assert.Equal(normalizedCid, cidLookup.ContentCid);
 
             var smokePath = Environment.GetEnvironmentVariable("IROHA_CSHARP_SMOKE_SORAFS_PATH");
-            var content = await client.GetSoraFsCidContentAsync(normalizedCid, smokePath);
+            var content = await client.GetSoraFsCidContentAsync(normalizedCid, smokePath, cancellationToken: TestContext.Current.CancellationToken);
             Assert.NotEmpty(content.Bytes);
         }
 
-        var canonicalCredentials = TryGetCanonicalRequestCredentials();
-        if (canonicalCredentials is not null)
+        var meteringPublicKeyHex = Convert.ToHexString(
+            AccountAddress.Parse(canonicalCredentials.AccountId).PublicKey).ToLowerInvariant();
+        var quote = await client.CreateVpnQuoteAsync(new ToriiVpnQuoteCreateRequest
         {
-            using var signedClient = new ToriiClient(
-                new Uri(baseUrl, UriKind.Absolute),
-                options: new ToriiClientOptions
-                {
-                    CanonicalRequestCredentials = canonicalCredentials,
-                });
-
-            var session = await signedClient.CreateVpnSessionAsync();
-            Assert.False(string.IsNullOrWhiteSpace(session.SessionId));
-
-            var deleted = await signedClient.DeleteVpnSessionAsync(session.SessionId);
-            Assert.Equal(session.SessionId, deleted.SessionId);
-        }
+            MeteringPublicKeyHex = meteringPublicKeyHex,
+        }, cancellationToken: TestContext.Current.CancellationToken);
+        Assert.False(string.IsNullOrWhiteSpace(quote.QuoteId));
+        Assert.Equal("OpenVpnLeaseEscrow", quote.OpenLeaseInstruction.WireId);
     }
 
     private static bool ShouldRunLiveTests()
@@ -224,15 +245,30 @@ public sealed class ToriiIntegrationSmokeTests
             || raw.Equals("yes", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static CanonicalRequestCredentials? TryGetCanonicalRequestCredentials()
+    private static async Task<T?> TryGetOptionalReadAsync<T>(Func<Task<T>> read)
+        where T : class
+    {
+        try
+        {
+            return await read();
+        }
+        catch (ToriiApiException exception) when (exception.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+    }
+
+    private static CanonicalRequestCredentials RequireCanonicalRequestCredentials()
     {
         var accountId = Environment.GetEnvironmentVariable("IROHA_CSHARP_CANONICAL_ACCOUNT_ID");
         var seedHex = Environment.GetEnvironmentVariable("IROHA_CSHARP_PRIVATE_KEY_SEED_HEX");
         if (string.IsNullOrWhiteSpace(accountId) || string.IsNullOrWhiteSpace(seedHex))
         {
-            return null;
+            throw new InvalidOperationException(
+                "IROHA_CSHARP_CANONICAL_ACCOUNT_ID and IROHA_CSHARP_PRIVATE_KEY_SEED_HEX "
+                + "are required for authenticated runtime reads.");
         }
 
-        return new CanonicalRequestCredentials(accountId.Trim(), Convert.FromHexString(seedHex.Trim()));
+        return new CanonicalRequestCredentials(accountId, Convert.FromHexString(seedHex));
     }
 }

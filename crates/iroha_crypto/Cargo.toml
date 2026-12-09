@@ -1,5 +1,7 @@
 [package]
 name = "iroha_crypto"
+autobins = false
+autotests = false
 
 edition.workspace = true
 version.workspace = true
@@ -11,148 +13,153 @@ license.workspace = true
 workspace = true
 
 [features]
-default = ["std", "rand", "json", "ecc-batch", "bfv-accel"]
-std = []
-json = ["norito/json", "mv"]
-bfv-accel = []
-# Enable support for TC26 GOST (Streebog + GOST R 34.10-2012) algorithms.
-# Implementation lives in `signature::gost` (Streebog hashing + TC26 curves).
-gost = ["dep:once_cell", "dep:num-bigint", "dep:num-traits", "dep:streebog", "dep:crypto-bigint", "dep:subtle"]
+default = ["node-crypto"]
+dev-tools = []
+# Diagnostic arithmetic fixtures; request only from development dependencies.
+bfv-test-fixtures = []
+# General application surface. Consensus-only consumers should use
+# `consensus` so they do not pull batch-verification and BFV acceleration helpers.
+application = ["rand", "json", "ecc-batch", "bfv-accel", "pqc"]
+# Select the native Ed25519 kernels on supported CPUs.
+consensus = ["rand", "bls", "ed25519-native", "ed25519-dalek/fast"]
+ed25519-native = ["dep:graviola"]
+# Complete portable shipping node surface.
+node-crypto = ["application", "consensus", "gost", "sm", "rayon"]
+json = ["norito/json"]
+# Exact CRT-NTT ring products for BFV and the NEON/AVX2 kernels of the shared
+# FHE arithmetic. Both return the words of the scalar reference.
+bfv-accel = ["iroha_fhe/simd"]
+# Enable GOST R 34.10-2012 with Streebog, CryptoPro 256-bit A/B/C and RFC 7836 512-bit A/B.
+# Implementation and parameter ownership live in `signature::gost`.
+gost = ["dep:num-bigint", "dep:num-traits", "dep:streebog", "dep:crypto-bigint"]
 # Enable Chinese national (SM2/SM3/SM4) algorithms.
 sm-ccm = []
-sm = ["sm-ccm", "dep:sm2", "dep:sm3", "dep:sm4", "dep:rfc6979", "dep:sm4_gcm", "sm-neon"]
+sm = ["sm-ccm", "dep:sm2", "dep:sm3", "dep:sm4", "dep:ctr", "dep:ghash", "sm-neon"]
 sm-ffi-openssl = ["dep:openssl"]
 sm-neon = ["dep:sm4-neon", "dep:sm3-neon"]
 sm-neon-force = ["sm", "sm-neon", "sm4-neon/force-neon", "sm3-neon/force-neon"]
 crypto-parity-tests = ["dep:amcl", "dep:openssl", "dep:secp256k1"]
-bench = []
-# Enable support for BLS signatures. Disabled by default due to long compile times.
-# Backend selection:
-# - bls-backend-blstrs: pure Rust blstrs backend (no arkworks)
-# - default (no bls-backend-blstrs): w3f-bls backend
-bls = ["bls-backend-w3f", "dep:blstrs", "dep:group", "dep:pairing"]
-bls-backend-blstrs = ["bls", "dep:blstrs", "dep:group", "dep:subtle", "dep:pairing", "dep:w3f-bls"]
-# Baseline backend (enabled when bls is set and bls-backend-blstrs is NOT set)
-bls-backend-w3f = ["bls", "dep:w3f-bls"]
-# Optional: enable single pairing-product for multi-message aggregates via blstrs
-bls-multi-pairing = ["dep:blstrs", "dep:group", "dep:subtle", "dep:pairing"]
-# Replace structures and methods with FFI equivalents to facilitate dynamic linkage (mainly used in smartcontracts)
-#ffi_import = ["iroha_ffi", "iroha_primitives/ffi_import"]
-
-# Expose FFI API for dynamic linking (Internal use only)
-ffi_export = ["iroha_ffi", "iroha_primitives/ffi_export"]
+# Enable support for BLS signatures. The shipping `node-crypto` aggregate includes it.
+bls = ["dep:arrayvec", "dep:ark-serialize", "dep:blst", "dep:blstrs", "dep:group", "dep:pairing", "dep:w3f-bls", "dep:rand_chacha_03"]
 
 # Allow creating key using random number generator which is tricky in some environments like Smart Contracts
-rand = []
+# Random key generation includes the backend for the default ML-DSA-65 signer.
+rand = ["pqc"]
 # Enable parallel helpers for Merkle tree construction
 rayon = ["dep:rayon"]
-# Prepare ECDSA MSM-based batch under this feature (currently delegates to per-sig)
-secp256k1-msm-batch = []
 # Enable elliptic-curve batch verification (deterministic) where available.
 # - Ed25519 uses ed25519-dalek's MSM-based batch verify with a deterministic transcript
 # - Secp256k1 remains per-signature (no secure MSM batch included); kept for symmetry
-ecc-batch = ["dep:subtle", "ed25519-dalek/batch"]
+ecc-batch = ["ed25519-dalek/batch", "dep:strobe-rs"]
+pqc = ["soranet_pq/pqc", "soranet_pq/simd", "iroha_aigis/crypto", "iroha_aigis/simd"]
 
 [dependencies]
+iroha_aigis = { path = "../iroha_aigis", default-features = false }
+shake = { version = "0.1.0", default-features = false, features = ["zeroize"] }
+iroha_allocation = { workspace = true }
+fastpq_isi = { path = "../fastpq_isi" }
+iroha_fhe = { path = "../iroha_fhe", default-features = false }
 iroha_primitives = { workspace = true }
-iroha_macro = { workspace = true }
-iroha_ffi = { workspace = true, optional = true }
 iroha_schema = { workspace = true }
 
-derive_more = { workspace = true, features = ["deref", "deref_mut", "display", "debug"] }
-norito = {workspace = true}
+norito = { workspace = true, default-features = false, features = ["base-codec"] }
 hex = { workspace = true, features = ["alloc", "std"] }
 hex-literal = { workspace = true }
-getset = { workspace = true }
-mv = { path = "../mv", optional = true }
 thiserror = { version = "2.0.17" }
-displaydoc = { workspace = true, features = ["std"] }
-blake3 = { workspace = true }
+blake3 = { workspace = true, features = ["zeroize"] }
 base64 = { workspace = true }
-soranet_pq = { workspace = true }
+# The suite and wire widths are available even when the verifier is disabled.
+soranet_pq = { path = "../soranet_pq", default-features = false }
 
-digest = { version = "0.10.7", default-features = false, features = ["alloc", "std"] }
-blake2 = { version = "0.10.6", default-features = false, features = ["std"] }
-sha2 = { version = "0.10.9", default-features = false, features = ["std"] }
-sha3 = { version = "0.10.8", default-features = false, features = ["std"] }
-hkdf = { version = "0.12.4", default-features = false, features = ["std"] }
-w3f-bls = { version = "0.1.9", default-features = false, optional = true, features = ["std"] }
+digest = { version = "0.11.3", default-features = false, features = ["alloc"] }
+blake2 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
+sha3 = { version = "0.12.0", default-features = false, features = ["alloc"] }
+hkdf = { version = "0.13.0", default-features = false, features = [] }
+arrayvec = { version = "0.7.6", optional = true }
+# Preserve the actual typed point-decoder diagnostic without formatting in the fixed core.
+ark-serialize = { version = "0.5.0", default-features = false, optional = true, features = ["std"] }
+# The signing API uses ark-serialize 0.5. Later w3f-bls 0.3 releases expose
+# incompatible arkworks types when consumers resolve outside the workspace lock.
+w3f-bls = { version = "=0.3.0", default-features = false, optional = true, features = ["std"] }
 rayon = { version = "1.11.0", optional = true }
+blst = { version = "=0.3.17", default-features = false, optional = true }
 blstrs = { version = "0.7.1", default-features = false, optional = true }
 group = { version = "0.13", default-features = false, optional = true }
-subtle = { version = "2.6.1", default-features = false, optional = true }
+subtle = { version = "2.6.1", default-features = false }
 pairing = { version = "0.23", default-features = false, optional = true }
 parking_lot = { workspace = true }
 
-signature = { version = "2.2.0", default-features = false, features = ["alloc", "std"] }
-ed25519-dalek = { version = "2.2.0", default-features = false, features = ["alloc", "rand_core", "zeroize", "std"] }
-curve25519-dalek = { version = "4.1.3", default-features = false }
-x25519-dalek = { version = "2.0.1", default-features = false, features = ["static_secrets"] }
+signature = { version = "3.0.0", default-features = false, features = ["alloc"] }
+# The singleton transcript is pinned to this implementation (see ed25519.rs).
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+strobe-rs = { version = "0.13.0", optional = true }
+fiat-crypto = { version = "0.3.0", default-features = false }
+curve25519-dalek = { version = "5.0.0", default-features = false }
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["static_secrets", "zeroize"] }
 
 rand = { workspace = true, default-features = false, features = ["std_rng", "alloc", "std"] }
-rand_core_06 = { workspace = true }
-rand_core = { version = "0.9.3", default-features = false, features = ["os_rng", "std"] }
-rand_chacha = { version = "0.9.0", default-features = false, features = ["std"] }
-once_cell = { version = "1.21.3", default-features = false, features = ["std"], optional = true }
+rand_core = { version = "0.10.1", default-features = false, features = [] }
+rand_chacha = { version = "0.10.0", default-features = false, features = ["std"] }
+# w3f-bls 0.3 uses this upstream RNG trait family for its canonical field sampler.
+rand_chacha_03 = { package = "rand_chacha", version = "0.3.1", optional = true, default-features = false, features = ["std"] }
 tempfile = { workspace = true }
-num-bigint = { version = "0.4.6", default-features = false, features = ["std"], optional = true }
+num-bigint = { version = "0.5.1", default-features = false, features = ["std"], optional = true }
 num-traits = { version = "0.2.19", default-features = false, features = ["std"], optional = true }
-streebog = { version = "0.11.0-rc.3", default-features = false, optional = true }
-crypto-bigint = { version = "0.6.1", default-features = false, features = ["alloc", "rand"], optional = true }
-sm2 = { version = "0.13.3", optional = true, default-features = false, features = ["std", "dsa", "pkcs8", "pem"] }
-sm3 = { version = "0.5.0-rc.3", optional = true }
-sm4 = { version = "0.5.1", optional = true }
-rfc6979 = { version = "0.4", optional = true, default-features = false }
-sm4_gcm = { package = "sm4-gcm", version = "0.1.2", optional = true, default-features = false }
+streebog = { version = "0.11.0", default-features = false, optional = true }
+crypto-bigint = { version = "0.7.10", default-features = false, features = ["alloc", "rand_core", "subtle"], optional = true }
+sm2 = { version = "0.14.0", optional = true, default-features = false, features = ["std", "dsa", "pkcs8", "pem", "precomputed-tables"] }
+sm3 = { version = "0.5.0", optional = true }
+sm4 = { version = "0.6.0", optional = true, features = ["zeroize"] }
+ctr = { version = "0.10.1", optional = true, features = ["zeroize"] }
+ghash = { version = "0.6.0", optional = true, features = ["zeroize"] }
 sm4-neon = { path = "../sm4_neon", optional = true }
 sm3-neon = { path = "../sm3_neon", optional = true }
 openssl = { version = "0.10.75", optional = true, default-features = false, features = ["vendored"] }
 amcl = { version = "0.2.0", optional = true, default-features = false, features = ["secp256k1"] }
-secp256k1 = { version = "0.31.1", optional = true, features = ["rand"] }
+secp256k1 = { version = "0.33.1", optional = true, features = ["rand"] }
 
 
 zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "std"] }
-arrayref = { version = "0.3.9", default-features = false }
 
-aead = { version = "0.6.0-rc.3", default-features = false, features = ["alloc"] }
-chacha20poly1305 = { version = "0.11.0-rc.2", default-features = false, features = ["alloc", "getrandom", "rand_core"] }
+aead = { version = "0.6.1", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "getrandom", "rand_core", "zeroize"] }
+elliptic-curve = { version = "0.14.1", default-features = false, features = ["std"] }
+k256 = { version = "0.14.0", default-features = false, features = ["alloc", "ecdsa", "sha256", "std"] }
 
-elliptic-curve = { version = "0.13.8", default-features = false, features = ["std"] }
-k256 = { version = "0.13.4", default-features = false, features = ["alloc", "ecdsa", "sha256", "std"] }
-
-argon2 = { version = "0.5.3", default-features = false, features = ["std"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 
 # PQC (ML-DSA available by default, ML-KEM available through `soranet_pq`)
-pqcrypto-mldsa = { version = "0.1.2" }
-pqcrypto-traits = { version = "0.3.5" }
 time = { workspace = true, features = ["formatting", "parsing"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1.1.4", features = ["fs"] }
+
+[target.'cfg(any(target_arch = "aarch64", target_arch = "x86_64"))'.dependencies]
+graviola = { version = "0.4.5", default-features = false, optional = true }
+
 [dev-dependencies]
+ml-dsa = { workspace = true }
+# Offline R.11 equation-oracle composition tests only; no production fixture edge.
+iroha_fhe = { path = "../iroha_fhe", default-features = false, features = ["bgv-test-fixtures"] }
 criterion = { workspace = true }
-num-bigint = "0.4.6"
-lazy_static = "1.5.0"
-tempfile = "3.23.0"
-
-# Utility binary used to detect the available BLS backend at build time.
-[[bin]]
-name = "bls-variant-detect"
-path = "src/bin/bls_variant_detect.rs"
-required-features = ["bls", "bls-backend-blstrs"]
-
-[[bin]]
-name = "bls_check"
-path = "src/bin/bls_check.rs"
-required-features = ["bls"]
+norito = { workspace = true, default-features = false, features = ["compression"] }
+num-bigint = "0.5.1"
 
 [[bin]]
 name = "gost_perf_check"
 path = "src/bin/gost_perf_check.rs"
-required-features = ["gost"]
+required-features = ["dev-tools", "gost"]
 
 [[bin]]
 name = "sm_perf_check"
 path = "src/bin/sm_perf_check.rs"
-required-features = ["sm"]
+required-features = ["dev-tools", "sm"]
+
+[[bin]]
+name = "soranet_handshake_check"
+path = "src/bin/soranet_handshake_check.rs"
+required-features = ["dev-tools"]
 [[bench]]
 name = "gost_sign"
 harness = false
@@ -166,3 +173,52 @@ required-features = ["sm"]
 [[bench]]
 name = "soranet_handshake"
 harness = false
+
+[[bench]]
+name = "ed25519_hotpaths"
+harness = false
+
+[[bench]]
+name = "ram_lfe_preparation"
+harness = false
+
+[[bench]]
+name = "parliament_crypto"
+harness = false
+required-features = ["bls"]
+
+# Grouped integration-test harnesses keep `cargo test` from linking one binary per tests/*.rs file.
+
+[[test]]
+name = "iroha_crypto_group_01"
+path = "tests/grouped/group_01.rs"
+
+# Scalar identity fixtures qualify minimal and optional crypto features independently.
+[[test]]
+name = "manual_scalar_identity"
+path = "tests/manual_scalar_identity.rs"
+
+# Observe the real private tree allocation, including concurrent final owners.
+[[test]]
+name = "ordered_digest_allocation_custody"
+path = "tests/ordered_digest_allocation_custody.rs"
+
+# Exact resident lookup-node allocation and final-refund controls.
+[[test]]
+name = "merkle_map_allocation_custody"
+path = "tests/merkle_map_allocation_custody.rs"
+
+# Exact original-pool allocation/refusal and final-release order for public keys.
+[[test]]
+name = "public_key_allocation_custody"
+path = "tests/public_key_allocation_custody.rs"
+
+# Observe borrowed ML-DSA verification separately from caller-owned envelopes.
+[[test]]
+name = "mldsa_borrowed_verification"
+path = "tests/mldsa_borrowed_verification.rs"
+
+# Observe fixed semantic rejections independently of decode-budget counters.
+[[test]]
+name = "public_key_decode_failure_custody"
+path = "tests/public_key_decode_failure_custody.rs"

@@ -1,39 +1,127 @@
 {
-  "code_hash": "hash:ADAA4B424806CE38B03B49652273645FB6AABC74F8BAE60A03DBC87006CF144F#3495",
-  "abi_hash": "hash:BA1786031C3D0CDBD607DEBDAE1CC611A0807BF9CF49ED349A0632855724969F#FBDF",
-  "compiler_fingerprint": null,
-  "features_bitmap": null,
+  "seiyaku_name": "AuthorityProbe",
+  "code_hash": "hash:8CC065DD9BA87C6E723C7BE2B39A02957D7D1A9CAFCF52DAD0A48E55FBADCCCF#F7A1",
+  "abi_hash": "hash:7531B45DD9D79AABC3A0F64AB30A053AF847DFE248078CFF839AB2E14E3261A7#6024",
+  "compiler_fingerprint": "kotodama_lang/2.0.0-rc.2.0",
+  "features_bitmap": 0,
   "access_set_hints": {
     "read_keys": [
-      "*"
+      "account.detail:$authority:authority_probe",
+      "account:$authority"
     ],
     "write_keys": [
-      "*"
-    ]
+      "account.detail:$authority:authority_probe"
+    ],
+    "dynamic_reads": [],
+    "dynamic_writes": []
   },
+  "permissions": [
+    {
+      "name": "Admin",
+      "scope": {
+        "kind": "Instance",
+        "value": null
+      }
+    }
+  ],
+  "events": [],
   "entrypoints": [
     {
       "name": "main",
       "kind": {
-        "kind": "Public",
+        "kind": "Kotoage",
         "value": null
       },
-      "permission": "Admin",
+      "params": [],
+      "argument_schema": null,
+      "return_type": "()",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Unit",
+            "value": null
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Permission",
+        "value": "Admin"
+      },
       "read_keys": [
-        "*"
+        "account:$authority",
+        "account.detail:$authority:authority_probe"
       ],
       "write_keys": [
-        "*"
+        "account.detail:$authority:authority_probe"
       ],
       "access_hints_complete": true,
-      "access_hints_skipped": [
-        
-      ],
-      "triggers": [
-        
+      "access_hints_skipped": [],
+      "triggers": []
+    }
+  ],
+  "states": [],
+  "error_types": [
+    {
+      "identity": "kotodama::ListError",
+      "variants": [
+        {
+          "name": "IndexOutOfBounds",
+          "code": 1
+        },
+        {
+          "name": "CapacityExceeded",
+          "code": 2
+        }
+      ]
+    },
+    {
+      "identity": "kotodama::NumericError",
+      "variants": [
+        {
+          "name": "MantissaOverflow",
+          "code": 1
+        },
+        {
+          "name": "ScaleOverflow",
+          "code": 2
+        },
+        {
+          "name": "DivisionByZero",
+          "code": 3
+        },
+        {
+          "name": "RepeatingDecimal",
+          "code": 4
+        },
+        {
+          "name": "ExactDivisionScaleOverflow",
+          "code": 5
+        },
+        {
+          "name": "InvalidScale",
+          "code": 6
+        },
+        {
+          "name": "InexactConversion",
+          "code": 7
+        },
+        {
+          "name": "NegativeQuantity",
+          "code": 8
+        },
+        {
+          "name": "QuantityUnderflow",
+          "code": 9
+        },
+        {
+          "name": "NegativeSquareRoot",
+          "code": 13
+        }
       ]
     }
   ],
+  "enum_types": [],
+  "error_messages": null,
   "kotoba": null,
   "provenance": null
 }

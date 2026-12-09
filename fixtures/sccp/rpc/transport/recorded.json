@@ -1,0 +1,329 @@
+{
+  "captured": "2026-09-26",
+  "exchanges": {
+    "beacon/headers_finalized": {
+      "body": "beacon/headers_finalized.json",
+      "content_type": "application/json; charset=utf-8",
+      "request": {
+        "accept": "application/json",
+        "method": "GET",
+        "path": "/eth/v1/beacon/headers/finalized"
+      },
+      "source": "https://lodestar-mainnet.chainsafe.io",
+      "status": 200
+    },
+    "bsc/eth_chainId": {
+      "body": "bsc/eth_chainId.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_chainId",
+          "params": []
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://bsc-dataseed.bnbchain.org",
+      "status": 200
+    },
+    "bsc/eth_getBlockByNumber_finalized": {
+      "body": "bsc/eth_getBlockByNumber_finalized.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_getBlockByNumber",
+          "params": [
+            "finalized",
+            false
+          ]
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://bsc-dataseed.bnbchain.org",
+      "status": 200
+    },
+    "evm/batch_blockNumber_getProof": {
+      "body": "evm/batch_blockNumber_getProof.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc_batch": [
+          {
+            "method": "eth_blockNumber",
+            "params": []
+          },
+          {
+            "method": "eth_getProof",
+            "params": [
+              "0x0000F90827F1C53a10cb7A02335B175320002935",
+              [
+                "0x0000000000000000000000000000000000000000000000000000000000001b75"
+              ],
+              "latest"
+            ]
+          }
+        ],
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://ethereum-rpc.publicnode.com",
+      "status": 200
+    },
+    "evm/eth_blockNumber": {
+      "body": "evm/eth_blockNumber.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_blockNumber",
+          "params": []
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://ethereum-rpc.publicnode.com",
+      "status": 200
+    },
+    "evm/eth_call": {
+      "body": "evm/eth_call.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_call",
+          "params": [
+            {
+              "data": "0x95d89b41",
+              "to": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+            },
+            "0x18daf08"
+          ]
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://ethereum-rpc.publicnode.com",
+      "status": 200
+    },
+    "evm/eth_chainId": {
+      "body": "evm/eth_chainId.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_chainId",
+          "params": []
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://ethereum-rpc.publicnode.com",
+      "status": 200
+    },
+    "evm/eth_estimateGas": {
+      "body": "evm/eth_estimateGas.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_estimateGas",
+          "params": [
+            {
+              "data": "0x95d89b41",
+              "to": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
+            }
+          ]
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://ethereum-rpc.publicnode.com",
+      "status": 200
+    },
+    "evm/eth_getBlockByNumber_hashes": {
+      "body": "evm/eth_getBlockByNumber_hashes.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_getBlockByNumber",
+          "params": [
+            "0x18daf08",
+            false
+          ]
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://ethereum-rpc.publicnode.com",
+      "status": 200
+    },
+    "evm/eth_getBlockByNumber_null": {
+      "body": "evm/eth_getBlockByNumber_null.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_getBlockByNumber",
+          "params": [
+            "0xffffffff",
+            false
+          ]
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://ethereum-rpc.publicnode.com",
+      "status": 200
+    },
+    "evm/eth_getBlockReceipts": {
+      "body": "evm/eth_getBlockReceipts.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_getBlockReceipts",
+          "params": [
+            "0x18daf08"
+          ]
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://ethereum-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "receipts reduced to the originals at indexes 32, 110, 186 and 317"
+    },
+    "evm/eth_getCode": {
+      "body": "evm/eth_getCode.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_getCode",
+          "params": [
+            "0x0000F90827F1C53a10cb7A02335B175320002935",
+            "0x18daf08"
+          ]
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://ethereum-rpc.publicnode.com",
+      "status": 200
+    },
+    "evm/eth_getProof": {
+      "body": "evm/eth_getProof.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_getProof",
+          "params": [
+            "0x0000F90827F1C53a10cb7A02335B175320002935",
+            [
+              "0x0000000000000000000000000000000000000000000000000000000000001b75"
+            ],
+            "latest"
+          ]
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://ethereum-rpc.publicnode.com",
+      "status": 200,
+      "trimmed": "element with id 7 of the recorded batch evm/batch_blockNumber_getProof (latest = 0x18daf58)"
+    },
+    "evm/eth_getProof_window_error": {
+      "body": "evm/eth_getProof_window_error.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_getProof",
+          "params": [
+            "0x0000F90827F1C53a10cb7A02335B175320002935",
+            [
+              "0x0000000000000000000000000000000000000000000000000000000000001b75"
+            ],
+            "0x18daf08"
+          ]
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://ethereum-rpc.publicnode.com",
+      "status": 200
+    },
+    "evm/eth_getTransactionCount": {
+      "body": "evm/eth_getTransactionCount.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_getTransactionCount",
+          "params": [
+            "0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97",
+            "0x18daf08"
+          ]
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://ethereum-rpc.publicnode.com",
+      "status": 200
+    },
+    "evm/eth_getTransactionReceipt": {
+      "body": "evm/eth_getTransactionReceipt.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_getTransactionReceipt",
+          "params": [
+            "0xe5bb91ca521805fde8fb1165b49fd18eb741779b34fe53b18614ee0e63605dc6"
+          ]
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://ethereum-rpc.publicnode.com",
+      "status": 200
+    },
+    "evm/eth_getTransactionReceipt_null": {
+      "body": "evm/eth_getTransactionReceipt_null.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_getTransactionReceipt",
+          "params": [
+            "0x0000000000000000000000000000000000000000000000000000000000000001"
+          ]
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://ethereum-rpc.publicnode.com",
+      "status": 200
+    },
+    "evm/eth_maxPriorityFeePerGas": {
+      "body": "evm/eth_maxPriorityFeePerGas.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_maxPriorityFeePerGas",
+          "params": []
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://ethereum-rpc.publicnode.com",
+      "status": 200
+    },
+    "evm/eth_sendRawTransaction_error": {
+      "body": "evm/eth_sendRawTransaction_error.json",
+      "content_type": "application/json",
+      "request": {
+        "json_rpc": {
+          "method": "eth_sendRawTransaction",
+          "params": [
+            "0x02c0"
+          ]
+        },
+        "method": "POST",
+        "path": ""
+      },
+      "source": "https://ethereum-rpc.publicnode.com",
+      "status": 200
+    }
+  },
+  "note": "Recorded from public mainnet endpoints; replayed offline by crates/iroha_sccp_rpc/tests/transport.rs. See README.md."
+}

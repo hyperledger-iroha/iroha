@@ -12,23 +12,196 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Any, Dict, List
+
+import blake3
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from sorafs_checker_preflight import fsync_checker_output_parent
+from sorafs_evidence_json import (
+    json_object_without_duplicate_keys,
+    reject_non_standard_json_constant,
+)
+from sorafs_path_identity import error_diagnostic_label, path_diagnostic_label
+from sorafs_runner_preflight import plan_rendered_path_is_safe
 
 FIXTURE_NAME = "multi_peer_parity_v1"
 FIXTURE_NOW_UNIX_SECS = 1_725_000_000
 PROFILE_HANDLE = "sorafs.sf1@1.0.0"
 PROVIDER_COUNT = 4
+FIXTURE_PATH_DIAGNOSTIC = (
+    "SoraFS orchestrator fixture paths must not contain secret-looking, "
+    "control-character, parent, current, drive-prefix, or platform-specific "
+    "components"
+)
 
 
 def repo_root() -> Path:
     return Path(__file__).resolve().parents[1]
 
 
+def read_open_flags() -> int:
+    """Return descriptor flags for reading fixture inputs fail-closed."""
+
+    flags = os.O_RDONLY
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if nofollow:
+        flags |= nofollow
+    return flags
+
+
+def write_open_flags() -> int:
+    """Return descriptor flags for writing generated fixture files fail-closed."""
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if nofollow:
+        flags |= nofollow
+    return flags
+
+
+def write_all(fd: int, chunk: bytes) -> None:
+    """Write every byte to a fixture descriptor, including after short writes."""
+
+    view = memoryview(chunk)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("failed to write orchestrator fixture output")
+        view = view[written:]
+
+
+def validate_fixture_path(path: Path, label: str) -> None:
+    """Reject symlinked fixture paths and parent chains before I/O."""
+
+    if not isinstance(path, Path):
+        raise ValueError(f"{label} `{path_diagnostic_label(path)}` must be a path")
+    if not plan_rendered_path_is_safe(path):
+        raise ValueError(FIXTURE_PATH_DIAGNOSTIC)
+    try:
+        if path.is_symlink():
+            raise ValueError(
+                f"{label} `{path_diagnostic_label(path)}` must not be a symlink"
+            )
+        for parent in (path.parent, *path.parent.parents):
+            if parent.is_symlink():
+                raise ValueError(
+                    f"{label} parent `{path_diagnostic_label(parent)}` "
+                    "must not be a symlink"
+                )
+            if parent.exists() and not parent.is_dir():
+                raise ValueError(
+                    f"{label} parent `{path_diagnostic_label(parent)}` "
+                    "must be a directory when it exists"
+                )
+    except ValueError:
+        raise
+    except OSError as error:
+        path_label = path_diagnostic_label(path)
+        error_label = error_diagnostic_label(error, path_label=path_label)
+        raise ValueError(
+            f"failed to inspect {label} `{path_label}`: {error_label}"
+        ) from error
+
+
+def ensure_fixture_directory(path: Path, label: str) -> None:
+    """Create a generated fixture directory without following symlink parents."""
+
+    validate_fixture_path(path, label)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        path_label = path_diagnostic_label(path)
+        error_label = error_diagnostic_label(error, path_label=path_label)
+        raise ValueError(
+            f"failed to create {label} `{path_label}`: {error_label}"
+        ) from error
+    if not path.is_dir():
+        raise ValueError(f"{label} `{path_diagnostic_label(path)}` must be a directory")
+
+
+def fixture_file_size(path: Path, label: str) -> int:
+    """Return a regular fixture file size through a no-follow descriptor."""
+
+    validate_fixture_path(path, label)
+    if not path.is_file():
+        raise ValueError(
+            f"{label} `{path_diagnostic_label(path)}` must exist and be a file"
+        )
+    fd = -1
+    try:
+        fd = os.open(path, read_open_flags())
+        return os.fstat(fd).st_size
+    except OSError as error:
+        path_label = path_diagnostic_label(path)
+        error_label = error_diagnostic_label(error, path_label=path_label)
+        raise ValueError(
+            f"failed to inspect {label} `{path_label}`: {error_label}"
+        ) from error
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def fixture_file_bytes(path: Path, label: str) -> bytes:
+    """Read a regular fixture file through a no-follow descriptor."""
+
+    validate_fixture_path(path, label)
+    if not path.is_file():
+        raise ValueError(
+            f"{label} `{path_diagnostic_label(path)}` must exist and be a file"
+        )
+    fd = -1
+    try:
+        fd = os.open(path, read_open_flags())
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read()
+    except OSError as error:
+        path_label = path_diagnostic_label(path)
+        error_label = error_diagnostic_label(error, path_label=path_label)
+        raise ValueError(
+            f"failed to read {label} `{path_label}`: {error_label}"
+        ) from error
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def load_chunker_fixture(root: Path) -> Dict[str, Any]:
     plan_path = root / "fixtures" / "sorafs_chunker" / "sf1_profile_v1.json"
-    with plan_path.open("r", encoding="utf-8") as handle:
-        return json.load(handle)
+    validate_fixture_path(plan_path, "chunker fixture")
+    if not plan_path.is_file():
+        raise ValueError(
+            "chunker fixture "
+            f"`{path_diagnostic_label(plan_path)}` must exist and be a file"
+        )
+    fd = -1
+    try:
+        fd = os.open(plan_path, read_open_flags())
+        handle = os.fdopen(fd, "r", encoding="utf-8")
+        fd = -1
+        with handle:
+            return json.load(
+                handle,
+                parse_constant=reject_non_standard_json_constant,
+                object_pairs_hook=json_object_without_duplicate_keys,
+            )
+    except OSError as error:
+        path_label = path_diagnostic_label(plan_path)
+        error_label = error_diagnostic_label(error, path_label=path_label)
+        raise ValueError(
+            f"failed to read chunker fixture `{path_label}`: {error_label}"
+        ) from error
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def build_plan_specs(plan_fixture: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -100,6 +273,7 @@ def build_telemetry(providers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "failure_rate_ewma": 0.02 * float(idx),
                 "token_health": 0.9,
                 "staking_weight": 1.0,
+                "reputation_score_bps": 10_000,
                 "penalty": False,
                 "last_updated_unix": FIXTURE_NOW_UNIX_SECS - 120,
             }
@@ -134,9 +308,28 @@ def build_options() -> Dict[str, Any]:
 
 
 def write_json(path: Path, payload: Any) -> None:
-    with path.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2)
-        handle.write("\n")
+    validate_fixture_path(path, "orchestrator fixture output")
+    rendered = (json.dumps(payload, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    fd = -1
+    try:
+        fd = os.open(path, write_open_flags(), 0o666)
+        write_all(fd, rendered)
+        os.fsync(fd)
+    except OSError as error:
+        path_label = path_diagnostic_label(path)
+        error_label = error_diagnostic_label(error, path_label=path_label)
+        raise ValueError(
+            "failed to write orchestrator fixture output "
+            f"`{path_label}`: {error_label}"
+        ) from error
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    parent_sync_errors = fsync_checker_output_parent(
+        path, label="orchestrator fixture output"
+    )
+    if parent_sync_errors:
+        raise ValueError(parent_sync_errors[0])
 
 
 def main() -> None:
@@ -154,6 +347,13 @@ def main() -> None:
     root = repo_root()
     chunker_fixture = load_chunker_fixture(root)
     plan_specs = build_plan_specs(chunker_fixture)
+    payload_path = Path("fuzz") / "sorafs_chunker" / "sf1_profile_v1_input.bin"
+    payload = fixture_file_bytes(root / payload_path, "chunker payload")
+    plan = {
+        "schema": "sorafs.chunk_fetch_plan.v1",
+        "payload_digest_blake3_hex": blake3.blake3(payload).hexdigest(),
+        "chunk_fetch_specs": plan_specs,
+    }
     max_chunk_length = max(int(length) for length in chunker_fixture["chunk_lengths"])
     providers = build_providers(max_chunk_length)
     telemetry = build_telemetry(providers)
@@ -164,15 +364,14 @@ def main() -> None:
         if args.output is not None
         else root / "fixtures" / "sorafs_orchestrator" / FIXTURE_NAME
     )
-    output_dir.mkdir(parents=True, exist_ok=True)
+    ensure_fixture_directory(output_dir, "orchestrator fixture output directory")
 
-    write_json(output_dir / "plan.json", plan_specs)
+    write_json(output_dir / "plan.json", plan)
     write_json(output_dir / "providers.json", providers)
     write_json(output_dir / "telemetry.json", telemetry)
     write_json(output_dir / "options.json", options)
 
-    payload_path = Path("fuzz") / "sorafs_chunker" / "sf1_profile_v1_input.bin"
-    payload_bytes = (root / payload_path).stat().st_size
+    payload_bytes = len(payload)
 
     metadata = {
         "version": 1,

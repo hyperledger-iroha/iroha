@@ -1,27 +1,31 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Integration test for /v1/zk/verify-batch JSON handler (base64 of Norito envelopes).
 #![cfg(all(feature = "app_api", feature = "zk-verify-batch"))]
-
 use axum::{Router, routing::post};
 use base64::Engine;
 use http_body_util::BodyExt as _;
 use tower::ServiceExt as _;
-
 #[tokio::test]
 async fn zk_verify_batch_endpoint_accepts_json_b64_vec() {
     use h2::norito_helpers as nh;
     use iroha_zkp_halo2 as h2;
     use iroha_zkp_halo2::backend::pallas::PallasBackend;
-
     let app = Router::new().route(
         "/v1/zk/verify-batch",
         post(
             |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
-                iroha_torii::handle_v1_zk_verify_batch(headers, body).await
+                iroha_torii::handle_v1_zk_verify_batch_with_limits(
+                    headers,
+                    body,
+                    iroha_zkp_halo2::OpenVerifyLimits::default(),
+                    4 * 1024 * 1024,
+                    16,
+                    1024 * 1024,
+                    false,
+                )
+                .await
             },
         ),
     );
-
     // Build two envelopes: ok and bad (flip t)
     let params = h2::Params::new(8).unwrap();
     let coeffs: Vec<h2::PrimeField64> = (0u64..8).map(|i| h2::PrimeField64::from(i + 1)).collect();
@@ -52,7 +56,6 @@ async fn zk_verify_batch_endpoint_accepts_json_b64_vec() {
         base64::engine::general_purpose::STANDARD.encode(bad_bytes),
     ]);
     let body_json = norito::json::to_vec(&arr).unwrap();
-
     let req = http::Request::builder()
         .method("POST")
         .uri("/v1/zk/verify-batch")
@@ -63,13 +66,28 @@ async fn zk_verify_batch_endpoint_accepts_json_b64_vec() {
     assert_eq!(resp.status(), http::StatusCode::OK);
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let v: norito::json::Value = norito::json::from_slice(&bytes).unwrap();
-    assert_eq!(v.get("ok").and_then(|x| x.as_bool()), Some(true));
+    assert_eq!(
+        v.get("ok").and_then(norito::json::native::Value::as_bool),
+        Some(true)
+    );
     let statuses = v
         .get("statuses")
         .and_then(|x| x.as_array())
         .cloned()
         .unwrap_or_default();
     assert_eq!(statuses.len(), 2);
-    assert_eq!(statuses[0].as_bool(), Some(true));
-    assert_eq!(statuses[1].as_bool(), Some(false));
+    assert_eq!(
+        statuses[0]
+            .get("status")
+            .and_then(norito::json::Value::as_str),
+        Some("verified")
+    );
+    assert_eq!(
+        statuses[1]
+            .get("status")
+            .and_then(norito::json::Value::as_str),
+        Some("invalid")
+    );
+    assert!(statuses[0].get("code").is_none());
+    assert!(statuses[1].get("code").is_none());
 }

@@ -1,0 +1,1725 @@
+//! Supervised native AMX delivery from authenticated local history through durable workflows.
+//!
+//! Source files never supply authority. Core's opaque intent binds the original certified
+//! carrier, record and destination; explicit route configuration owns signing and fee custody.
+//! Restart selects that source again and resumes the existing exact-byte workflow journal.
+//!
+//! Each route sweeps its source root's history again and again. A sweep first offers the
+//! epoch-boundary handoffs it has not seen applied, found by walking the authenticated epoch
+//! chain back from the tip, and then scans every height from H2. A destination follows the
+//! source only through those handoffs, so a restarted relay must not make a new one wait
+//! behind the whole ordinary history. The order of heights is the only difference: both
+//! passes use the same discovery, admission, handoff order and authentication.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::Read as _,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use eyre::{Result, eyre};
+use iroha::{
+    client::{AccountClient, AccountTransactionDraft, AccountWorkflowContext, Client},
+    workflow::{
+        BuiltStepPayload, CommittedOutcome, DriverIdentityV1, FileWorkflowStorage, StepContext,
+        StepDescriptorV1, StepFailure, SystemWorkflowClock, WorkflowClock, WorkflowDriver,
+        WorkflowEngine, WorkflowErrorCode, WorkflowFuture, WorkflowKindV1, WorkflowLedger,
+        WorkflowPlanV1, WorkflowRunOptions, WorkflowStorage, domain_digest,
+    },
+};
+use iroha_config::parameters::actual::{AmxRelay, AmxRelayRoute};
+use iroha_core::{
+    query::native_receipts::{
+        NativeAmxRelayDescriptorV1, NativeAmxRelayIntentV1, NativeAmxRelaySourceV1, amx_relays_to,
+    },
+    state::{State, WorldReadOnly as _},
+};
+use iroha_data_model::{
+    NetworkId,
+    isi::InstructionBox,
+    sumeragi_finality::{
+        MAX_SIGNED_GENESIS_BYTES_V1, ScheduledSlot, SignedGenesisPinsV1, SumeragiFinalityVerifier,
+        authenticate_signed_genesis_v1, authenticated_genesis,
+    },
+    transaction::FeePaymentIntent,
+};
+use iroha_futures::supervisor::{Child, OnShutdown, ShutdownSignal};
+use iroha_model_base::metadata::Metadata;
+use sha2::{Digest as _, Sha256};
+
+mod admission;
+mod expiry;
+mod ledger;
+mod pending_custody;
+use admission::{AdmissionPosition, FreshAdmissions};
+use expiry::{ExpiryProgress, ExpiryRecovery};
+use ledger::{RelayAccount, RelayLedger};
+use pending_custody::{CustodyError, PendingCustody, PendingObservationLease};
+
+const ID_DOMAIN: &[u8] = b"iroha:native-amx-relay:v1\0";
+// Service policy: authenticated rejections permit bounded fee-funded replacement.
+const MAX_CARRIER_IDENTITIES: u8 = 3;
+
+// At most one cursor per configured route, scoped to the immutable source and
+// destination roots. This is in-memory scheduling, never durable delivery evidence.
+#[derive(Clone, Copy)]
+struct ScanPosition {
+    target: NetworkId,
+    context: [u8; 32],
+    identity: [u8; 32],
+    height: u64,
+    boundary: bool,
+}
+impl ScanPosition {
+    fn from_descriptor(
+        value: &NativeAmxRelayDescriptorV1,
+        instruction: iroha_crypto::Hash,
+    ) -> Result<Self> {
+        let context = norito::encode_canonical(&(
+            value.source_network(),
+            value.source_scope(),
+            value.target_network(),
+            value.target_scope(),
+            value.target_instance(),
+        ))?;
+        Ok(Self {
+            target: value.target_network(),
+            context: domain_digest(ID_DOMAIN, &[b"scan-context", &context]),
+            identity: plan(value, instruction)?.request_context_digest,
+            height: value.source_height(),
+            boundary: matches!(value.source(), NativeAmxRelaySourceV1::EpochBoundary { .. }),
+        })
+    }
+}
+#[derive(Default)]
+struct HandoffOrder {
+    pending: BTreeMap<NetworkId, ScanPosition>,
+    completed: BTreeMap<NetworkId, ScanPosition>,
+    blocked: BTreeSet<NetworkId>,
+}
+impl HandoffOrder {
+    fn permits(&mut self, position: ScanPosition) -> bool {
+        if [
+            self.pending.get(&position.target),
+            self.completed.get(&position.target),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|saved| {
+            saved.context != position.context
+                || (saved.height == position.height
+                    && position.boundary
+                    && saved.identity != position.identity)
+        }) {
+            // A changed original history or root binding cannot inherit a cursor.
+            self.pending.remove(&position.target);
+            self.completed.remove(&position.target);
+            self.blocked.remove(&position.target);
+        }
+        if self.blocked.contains(&position.target) {
+            return false;
+        }
+        // A successful later adjacent handoff already required the original earlier authority
+        // chain. Skip old business work in this process, never its unresolved exact carriers.
+        // Restart discards these scheduling hints and reauthenticates from H2.
+        !position.boundary
+            || (self
+                .completed
+                .get(&position.target)
+                .is_none_or(|completed| position.height > completed.height)
+                && self
+                    .pending
+                    .get(&position.target)
+                    .is_none_or(|pending| position.height >= pending.height))
+    }
+    fn observed(&mut self, position: ScanPosition, applied: bool) {
+        if !position.boundary {
+            return;
+        }
+        if applied {
+            if self
+                .completed
+                .get(&position.target)
+                .is_none_or(|completed| {
+                    completed.context == position.context && position.height >= completed.height
+                })
+            {
+                self.completed.insert(position.target, position);
+            }
+            if self.pending.get(&position.target).is_some_and(|pending| {
+                pending.context == position.context && pending.identity == position.identity
+            }) {
+                self.pending.remove(&position.target);
+                self.blocked.remove(&position.target);
+            }
+        } else {
+            if self
+                .completed
+                .get(&position.target)
+                .is_some_and(|completed| {
+                    completed.context == position.context && position.height <= completed.height
+                })
+            {
+                return;
+            }
+            self.pending.insert(position.target, position);
+            self.blocked.insert(position.target);
+        }
+    }
+    fn restart_scan(&mut self) {
+        self.blocked.clear();
+    }
+    // The source height of the latest handoff this process has seen applied for `target`.
+    fn completed_height(&self, target: NetworkId) -> Option<u64> {
+        self.completed
+            .get(&target)
+            .map(|completed| completed.height)
+    }
+}
+
+struct Route {
+    config: AmxRelayRoute,
+    account: AccountClient,
+    ledger: Arc<RelayLedger>,
+    engine: WorkflowEngine,
+    instance: [u8; 32],
+}
+
+fn driver_identity() -> DriverIdentityV1 {
+    DriverIdentityV1 {
+        id: "native_amx_relay".into(),
+        schema_version: 1,
+    }
+}
+
+fn plan(
+    descriptor: &NativeAmxRelayDescriptorV1,
+    instruction: iroha_crypto::Hash,
+) -> Result<WorkflowPlanV1> {
+    // Local cadence, fee caps and endpoint addresses do not mint a replacement journal.
+    // Both source scopes and original destination instance are authenticated coordinates.
+    let bytes = norito::encode_canonical(&(
+        descriptor.source_network(),
+        descriptor.source_scope(),
+        descriptor.source_height(),
+        descriptor.source_carrier(),
+        descriptor.source(),
+        descriptor.target_network(),
+        descriptor.target_scope(),
+        descriptor.target_instance(),
+        descriptor.ready_at_ms(),
+        instruction,
+    ))?;
+    let digest = domain_digest(ID_DOMAIN, &[&bytes]);
+    Ok(WorkflowPlanV1 {
+        kind: WorkflowKindV1::AmxRelay,
+        instance: hex::encode(digest),
+        driver: driver_identity(),
+        request_context_digest: digest,
+        steps: vec![
+            StepDescriptorV1::transaction("relay", digest)
+                .with_max_transaction_identities(MAX_CARRIER_IDENTITIES),
+        ],
+    })
+}
+
+struct RelayDriver {
+    account: AccountClient,
+    instruction: Mutex<Option<InstructionBox>>,
+    fee_payment: FeePaymentIntent,
+    digest: [u8; 32],
+}
+impl WorkflowDriver for RelayDriver {
+    fn identity(&self) -> DriverIdentityV1 {
+        driver_identity()
+    }
+    fn build_transaction<'a>(
+        &'a self,
+        context: StepContext<'a>,
+    ) -> WorkflowFuture<'a, Result<BuiltStepPayload, StepFailure>> {
+        Box::pin(async move {
+            if context.descriptor.intent_digest != self.digest
+                || !(1..=MAX_CARRIER_IDENTITIES).contains(&context.identity_ordinal)
+            {
+                return Err(StepFailure::new(
+                    WorkflowErrorCode::BindingMismatch,
+                    "AMX original source or identity ordinal changed",
+                ));
+            }
+            let instruction = self
+                .instruction
+                .lock()
+                .map_err(|_| {
+                    StepFailure::new(
+                        WorkflowErrorCode::LocalResourceUnavailable,
+                        "AMX original instruction owner poisoned",
+                    )
+                })?
+                .take()
+                .ok_or_else(|| {
+                    StepFailure::new(
+                        WorkflowErrorCode::LocalResourceUnavailable,
+                        "AMX original instruction already moved into its payload",
+                    )
+                })?;
+            let payload = self
+                .account
+                .prepare_transaction(AccountTransactionDraft::new(
+                    vec![instruction],
+                    self.fee_payment.clone(),
+                    Metadata::default(),
+                ))
+                .map_err(|error| {
+                    StepFailure::new(WorkflowErrorCode::InvalidInput, error.to_string())
+                })?;
+            let unsigned_payload = norito::encode_canonical(&payload).map_err(|error| {
+                StepFailure::new(
+                    WorkflowErrorCode::LocalResourceUnavailable,
+                    error.to_string(),
+                )
+            })?;
+            Ok(BuiltStepPayload {
+                intent_digest: self.digest,
+                unsigned_payload,
+            })
+        })
+    }
+}
+
+fn trust(config: &AmxRelayRoute) -> Result<SumeragiFinalityVerifier> {
+    let file = File::open(&config.signed_genesis)?;
+    if !file.metadata()?.is_file() || file.metadata()?.len() > MAX_SIGNED_GENESIS_BYTES_V1 as u64 {
+        return Err(eyre!(
+            "AMX trust file is not a bounded regular signed genesis"
+        ));
+    }
+    let mut wire = Vec::new();
+    file.take(MAX_SIGNED_GENESIS_BYTES_V1 as u64 + 1)
+        .read_to_end(&mut wire)?;
+    if wire.len() > MAX_SIGNED_GENESIS_BYTES_V1
+        || <[u8; 32]>::from(Sha256::digest(&wire)) != config.signed_genesis_sha256
+    {
+        return Err(eyre!(
+            "AMX signed genesis differs from its independently configured digest"
+        ));
+    }
+    let block = iroha_data_model::block::decode_framed_signed_block(&wire)?;
+    // Roster and mode are obtained only after the independently pinned exact file digest.
+    let (epoch, scope) = authenticated_genesis(&block)?.into_parts();
+    if scope != config.scope {
+        return Err(eyre!(
+            "AMX destination root scope differs from configured trust"
+        ));
+    }
+    let pins = SignedGenesisPinsV1 {
+        chain_id: config.chain_id.to_string(),
+        network_id: config.network_id,
+        genesis_hash: block.hash(),
+        signed_genesis_sha256: config.signed_genesis_sha256,
+        genesis_public_key: config.genesis_public_key.clone(),
+        mode: epoch.mode,
+        roster: epoch
+            .committee
+            .iter()
+            .map(|member| member.validator.clone())
+            .collect(),
+    };
+    let authenticated = authenticate_signed_genesis_v1(&wire, &pins)?;
+    Ok(SumeragiFinalityVerifier::new(
+        authenticated.block(),
+        &pins.chain_id,
+        authenticated.validators().to_vec(),
+    )?)
+}
+
+fn build_route(
+    config: AmxRelayRoute,
+    storage: Arc<dyn WorkflowStorage>,
+    reads: usize,
+    journal_dir: &Path,
+    pending_walks: usize,
+) -> Result<Route> {
+    let verifier = trust(&config)?;
+    let account_config = iroha::config::Config::load_file(&config.account_config)?;
+    let authority_matches = account_config.account == config.authority;
+    if !authority_matches
+        || account_config.network_id != config.network_id
+        || account_config.chain != config.chain_id
+    {
+        return Err(eyre!(
+            "AMX account file differs from explicit authority, network or chain pins"
+        ));
+    }
+    let custody = Arc::new(PendingCustody::open(
+        finality_directory(journal_dir, config.network_id)?,
+        account_config.key_pair.clone(),
+        config.authority.clone(),
+        verifier.clone(),
+        pending_walks,
+    )?);
+    let client = Arc::new(Client::builder(account_config).build()?);
+    let account = client.account_client()?;
+    let context = Arc::new(AccountWorkflowContext::new(account.clone())?);
+    let instance = verifier.instance().0;
+    let ledger = Arc::new(RelayLedger::new(
+        client,
+        &account,
+        context.clone(),
+        verifier,
+        config.scope,
+        config.fee_payment.clone(),
+        reads,
+        custody,
+    ));
+    let engine = WorkflowEngine::new(
+        storage,
+        Arc::new(RelayAccount {
+            account: context,
+            ledger: ledger.clone(),
+        }),
+        ledger.clone(),
+        Arc::new(SystemWorkflowClock::new()),
+    );
+    Ok(Route {
+        config,
+        account,
+        ledger,
+        engine,
+        instance,
+    })
+}
+
+// Keep authenticated progress outside the workflow directory's closed file inventory.
+// Appending to the complete basename preserves distinct custom journal names and extensions.
+fn finality_directory(journal_dir: &Path, network: NetworkId) -> Result<PathBuf> {
+    let mut name = journal_dir
+        .file_name()
+        .ok_or_else(|| eyre!("AMX journal directory must have a final path component"))?
+        .to_os_string();
+    name.push(".finality");
+    Ok(journal_dir
+        .with_file_name(name)
+        .join(hex::encode(network.as_bytes())))
+}
+
+// The opaque source authenticates the original X; its registered target and exact local
+// leg select the independently owner-issued permission. Source proof is never that permission.
+fn debit_approval(
+    descriptor: &NativeAmxRelayDescriptorV1,
+    instruction: &InstructionBox,
+) -> Result<Option<iroha_data_model::sumeragi_amx::AmxDebitApprovalV1>> {
+    use iroha_data_model::{
+        block::consensus::SumeragiRootScope,
+        isi::sumeragi_amx::PrepareAmxV1,
+        sumeragi_amx::{AmxDebitApprovalV1, AmxTransferLegV1},
+    };
+    let Some(prepare) = instruction.as_any().downcast_ref::<PrepareAmxV1>() else {
+        return Ok(None);
+    };
+    let SumeragiRootScope::Dataspace {
+        parent_network_id,
+        dataspace_id,
+    } = descriptor.target_scope()
+    else {
+        return Err(eyre!("AMX Prepare cannot target a Global root"));
+    };
+    if parent_network_id != descriptor.source_network()
+        || descriptor.source_scope() != SumeragiRootScope::Global
+        || dataspace_id != prepare.dataspace
+    {
+        return Err(eyre!(
+            "AMX Prepare approval differs from its original registered roots"
+        ));
+    }
+    let leg = prepare
+        .transaction
+        .leg(dataspace_id)
+        .ok_or_else(|| eyre!("AMX Prepare lacks exact local terms"))?;
+    let transfer: AmxTransferLegV1 = norito::decode_canonical_with_limits(
+        &leg.payload,
+        norito::canonical_decode_limits(leg.payload.len()),
+    )?;
+    let approval = AmxDebitApprovalV1 {
+        global_network: parent_network_id,
+        participant_network: descriptor.target_network(),
+        participant_instance: descriptor.target_instance(),
+        dataspace: dataspace_id,
+        transaction_id: prepare.transaction.id()?,
+        debited_asset: transfer.source,
+    };
+    approval.validate_root(
+        descriptor.target_network(),
+        descriptor.target_scope(),
+        descriptor.target_instance(),
+    )?;
+    Ok(Some(approval))
+}
+
+impl Route {
+    fn original_plan(
+        &self,
+        intent: &NativeAmxRelayIntentV1,
+    ) -> Result<(
+        WorkflowPlanV1,
+        iroha_crypto::Hash,
+        Option<iroha_crypto::Hash>,
+    )> {
+        let descriptor = intent.descriptor();
+        if descriptor.target_network() != self.config.network_id
+            || descriptor.target_scope() != self.config.scope
+            || descriptor.target_instance() != self.instance
+        {
+            return Err(eyre!(
+                "AMX source differs from the independently pinned destination"
+            ));
+        }
+        let instruction = ledger::instruction_digest(intent.instruction())?;
+        let handoff = if matches!(
+            descriptor.source(),
+            NativeAmxRelaySourceV1::EpochBoundary { .. }
+        ) {
+            Some(
+                ledger::handoff_effect(intent.instruction())?.ok_or_else(|| {
+                    eyre!("original epoch boundary does not contain a handoff effect")
+                })?,
+            )
+        } else {
+            None
+        };
+        Ok((plan(descriptor, instruction)?, instruction, handoff))
+    }
+
+    fn has_pending(&self, intent: &NativeAmxRelayIntentV1) -> Result<bool> {
+        let (plan, instruction, handoff) = self.original_plan(intent)?;
+        self.ledger
+            .has_pending(plan.request_context_digest, instruction, handoff)
+    }
+
+    // Reserve before expiry observation, retaining this exact lease through the attempt.
+    fn admit(&self, intent: &NativeAmxRelayIntentV1) -> Result<PendingObservationLease> {
+        let (plan, instruction, handoff) = self.original_plan(intent)?;
+        let approval = debit_approval(intent.descriptor(), intent.instruction())?;
+        self.ledger
+            .begin_observation(plan.request_context_digest, instruction, approval, handoff)
+    }
+
+    fn admitted_plan(
+        &self,
+        intent: &NativeAmxRelayIntentV1,
+        lease: &PendingObservationLease,
+    ) -> Result<(WorkflowPlanV1, bool)> {
+        let (plan, instruction, handoff) = self.original_plan(intent)?;
+        self.ledger
+            .check_observation(lease, plan.request_context_digest, instruction, handoff)?;
+        Ok((plan, handoff.is_some()))
+    }
+
+    // A verified business Decision ends new expiry work but cannot close unknown carrier fees.
+    async fn recover_decided_expiry(
+        &self,
+        intent: &NativeAmxRelayIntentV1,
+        cadence: Duration,
+        lease: &PendingObservationLease,
+    ) -> Result<()> {
+        let (plan, _) = self.admitted_plan(intent, lease)?;
+        expiry::recover_carrier(&self.engine, self.ledger.as_ref(), plan, cadence).await?;
+        self.ledger.finish_observation(lease).await
+    }
+
+    // An authority barrier blocks signing and dispatch, never original carrier observation.
+    // This path does not convert a later authenticated handoff into an older carrier outcome.
+    async fn recover_pending(
+        &self,
+        intent: &NativeAmxRelayIntentV1,
+        cadence: Duration,
+        lease: &PendingObservationLease,
+    ) -> Result<()> {
+        let (plan, boundary) = self.admitted_plan(intent, lease)?;
+        if boundary && self.ledger.recover_handoff(intent.instruction()).await? {
+            expiry::recover_carrier(&self.engine, self.ledger.as_ref(), plan, cadence).await?;
+            return self.ledger.finish_observation(lease).await;
+        }
+        let handle = self.engine.workflow(plan)?;
+        if handle.progress()?.is_none() {
+            return Err(eyre!(
+                "AMX original pending admission has no signed carrier yet"
+            ));
+        }
+        let progress = handle
+            .recover(
+                None,
+                &WorkflowRunOptions {
+                    observation_timeout: cadence,
+                    poll_interval: cadence,
+                    retransmit_identical_bytes: false,
+                    retry_rejected_step: false,
+                },
+            )
+            .await?;
+        let identity = progress
+            .steps
+            .first()
+            .and_then(|step| step.identities.last())
+            .and_then(|attempt| attempt.identity.as_ref())
+            .ok_or_else(|| eyre!("AMX pending admission still needs an original carrier"))?;
+        if matches!(
+            self.ledger.committed_outcome(identity).await,
+            CommittedOutcome::Applied { .. }
+        ) {
+            self.ledger.finish_observation(lease).await
+        } else {
+            Err(eyre!(
+                "AMX pending carrier awaits successful execution before authority permits new work"
+            ))
+        }
+    }
+
+    async fn deliver(
+        &self,
+        intent: NativeAmxRelayIntentV1,
+        cadence: Duration,
+        lease: &PendingObservationLease,
+    ) -> Result<()> {
+        let (plan, boundary) = self.admitted_plan(&intent, lease)?;
+        if boundary && self.ledger.recover_handoff(intent.instruction()).await? {
+            // Independently authenticated effect, possibly another relayer's carrier.
+            // Its success cannot close an unknown local signed carrier or its fees.
+            expiry::recover_carrier(&self.engine, self.ledger.as_ref(), plan, cadence).await?;
+            return self.ledger.finish_observation(lease).await;
+        }
+        let digest = plan.request_context_digest;
+        let handle = self.engine.workflow(plan)?;
+        let (_, instruction) = intent.into_parts();
+        let driver = RelayDriver {
+            account: self.account.clone(),
+            instruction: Mutex::new(Some(instruction)),
+            fee_payment: self.config.fee_payment.clone(),
+            digest,
+        };
+        let progress = handle
+            .run(
+                &driver,
+                &WorkflowRunOptions {
+                    observation_timeout: cadence,
+                    poll_interval: cadence,
+                    retransmit_identical_bytes: true,
+                    retry_rejected_step: true,
+                },
+            )
+            .await?;
+        // A decoded completed journal never substitutes for fresh destination authentication.
+        let identity = progress
+            .steps
+            .first()
+            .and_then(|step| step.identities.last())
+            .and_then(|attempt| attempt.identity.as_ref())
+            .ok_or_else(|| eyre!("completed AMX workflow has no exact carrier identity"))?;
+        match self.ledger.committed_outcome(identity).await {
+            CommittedOutcome::Applied { .. } => self.ledger.finish_observation(lease).await,
+            _ => Err(eyre!(
+                "AMX delivery awaits freshly authenticated successful execution"
+            )),
+        }
+    }
+}
+
+/// Validate all explicit routes, then start one supervised original-source worker per route.
+/// No routes means no signing, journal creation or background worker.
+pub fn start(
+    state: &Arc<State>,
+    config: AmxRelay,
+    shutdown: &ShutdownSignal,
+) -> Result<Vec<Child>> {
+    if config.routes.is_empty() {
+        return Ok(Vec::new());
+    }
+    validate_route_set(&config.routes)?;
+    let storage: Arc<dyn WorkflowStorage> =
+        Arc::new(FileWorkflowStorage::open_or_create(&config.journal_dir)?);
+    let routes = config
+        .routes
+        .into_iter()
+        .map(|route| {
+            let key = route.network_id;
+            build_route(
+                route,
+                storage.clone(),
+                config.max_finality_proof_reads,
+                &config.journal_dir,
+                config.max_pending_finality_walks,
+            )
+            .map(|route| (key, route))
+        })
+        .collect::<Result<BTreeMap<NetworkId, Route>>>()?;
+    let runtime = tokio::runtime::Handle::current();
+    Ok(routes
+        .into_values()
+        .map(|route| {
+            start_route(
+                Arc::clone(state),
+                route,
+                config.max_source_heights_per_pass,
+                config.max_finality_proof_reads,
+                config.poll_interval,
+                runtime.clone(),
+                shutdown.clone(),
+            )
+        })
+        .collect())
+}
+
+fn validate_route_set(routes: &[AmxRelayRoute]) -> Result<()> {
+    if routes.len() > iroha_config::parameters::defaults::amx_relay::MAX_ROUTES {
+        return Err(eyre!("AMX route count exceeds the supervised worker bound"));
+    }
+    let mut networks = BTreeSet::new();
+    if routes
+        .iter()
+        .any(|route| !networks.insert(route.network_id))
+    {
+        return Err(eyre!(
+            "AMX destinations must have one original-source worker each"
+        ));
+    }
+    Ok(())
+}
+
+fn start_route(
+    state: Arc<State>,
+    route: Route,
+    max_source_heights_per_pass: usize,
+    max_finality_proof_reads: usize,
+    cadence: Duration,
+    runtime: tokio::runtime::Handle,
+    shutdown: ShutdownSignal,
+) -> Child {
+    let task = tokio::task::spawn_blocking(move || {
+        RouteWorker {
+            state,
+            route,
+            admissions: FreshAdmissions::default(),
+            handoff_order: HandoffOrder::default(),
+            expiry_recovery: ExpiryRecovery::default(),
+            clock: SystemWorkflowClock::new(),
+            max_finality_proof_reads,
+            cadence,
+            runtime,
+            shutdown,
+        }
+        .run(max_source_heights_per_pass);
+    });
+    Child::new(task, OnShutdown::Drain)
+}
+
+/// Which original intents of a source height a visit offers to the route.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    /// Every intent, in source order: the ordinary scan.
+    All,
+    /// Epoch-boundary handoffs only: the pass that precedes each ordinary scan.
+    Boundaries,
+}
+
+/// How the visit of one source height ended.
+#[derive(Debug, PartialEq, Eq)]
+enum HeightVisit {
+    /// Every selected intent of the height was offered to the route.
+    Visited,
+    /// The original source is unavailable at this height; a later pass retries it.
+    Unavailable,
+    /// Shutdown was signalled.
+    Shutdown,
+}
+
+// One route's scheduling state. All of it is in memory: a restart discards it and the
+// source is authenticated again from canonical history.
+struct RouteWorker {
+    state: Arc<State>,
+    route: Route,
+    admissions: FreshAdmissions,
+    handoff_order: HandoffOrder,
+    expiry_recovery: ExpiryRecovery,
+    clock: SystemWorkflowClock,
+    max_finality_proof_reads: usize,
+    cadence: Duration,
+    runtime: tokio::runtime::Handle,
+    shutdown: ShutdownSignal,
+}
+
+impl RouteWorker {
+    // Every sweep of the source, and so every restart, first offers the epoch-boundary
+    // handoffs this process has not seen applied and then scans the heights from H2. A
+    // destination follows the source only through those handoffs, and the ordinary scan
+    // authenticates every height on its way to one.
+    fn run(mut self, max_source_heights_per_pass: usize) {
+        let mut height = 2u64;
+        let mut boundaries_first = true;
+        while !self.shutdown.is_sent() {
+            if boundaries_first {
+                if self.visit_pending_boundaries() == HeightVisit::Shutdown {
+                    return;
+                }
+                boundaries_first = false;
+            }
+            // A State view is held only for a local read. Deliveries wait on the destination
+            // root for up to a cadence each; holding one view across a whole pass of them
+            // pinned the source root's snapshot for minutes under load.
+            let tip = self
+                .admissions
+                .frontier(self.state.view().block_hashes().len() as u64);
+            for _ in 0..max_source_heights_per_pass {
+                if self.shutdown.is_sent() || height > tip {
+                    break;
+                }
+                match self.visit_height(height, Selection::All) {
+                    HeightVisit::Visited => {}
+                    HeightVisit::Unavailable => break,
+                    HeightVisit::Shutdown => return,
+                }
+                height += 1;
+            }
+            if height > tip {
+                height = 2;
+                self.admissions.finish_sweep();
+                self.handoff_order.restart_scan();
+                boundaries_first = true;
+            }
+            if wait(&self.runtime, &self.shutdown, self.cadence) {
+                break;
+            }
+        }
+    }
+
+    // Offer the pending epoch-boundary handoffs in ascending source order, under the same
+    // admission, order and authentication rules as the scan that follows. The walk supplies
+    // heights only: a refused or interrupted walk leaves every boundary to that scan.
+    fn visit_pending_boundaries(&mut self) -> HeightVisit {
+        let target = self.route.config.network_id;
+        let Some(tip) = tip_epoch(&self.state) else {
+            return HeightVisit::Visited;
+        };
+        let heights = pending_boundary_heights(
+            tip,
+            self.handoff_order.completed_height(target),
+            |boundary| {
+                (!self.shutdown.is_sent())
+                    .then(|| epoch_first_height(&self.state, boundary, target))
+                    .flatten()
+            },
+        );
+        let mut visit = HeightVisit::Visited;
+        for height in heights.unwrap_or_default() {
+            visit = self.visit_height(height, Selection::Boundaries);
+            if visit != HeightVisit::Visited {
+                break;
+            }
+        }
+        // The scan from H2 reaches an unresolved handoff again, in source order, before any
+        // later work of the route: it is the authenticated rescan a deferral waits for.
+        self.handoff_order.restart_scan();
+        if visit == HeightVisit::Shutdown || self.shutdown.is_sent() {
+            HeightVisit::Shutdown
+        } else {
+            HeightVisit::Visited
+        }
+    }
+
+    // Discover one height and offer its selected intents to the route in source order.
+    fn visit_height(&mut self, height: u64, selection: Selection) -> HeightVisit {
+        let intents = match discover_height(
+            &self.state,
+            height,
+            self.route.config.network_id,
+            &self.runtime,
+            &self.shutdown,
+            self.cadence,
+        ) {
+            HeightDiscovery::Intents(intents) => intents,
+            HeightDiscovery::Unavailable => return HeightVisit::Unavailable,
+            HeightDiscovery::Shutdown => return HeightVisit::Shutdown,
+        };
+        // Count every original yielded source, including filtered intents.
+        for (source_ordinal, intent) in (0u64..).zip(intents) {
+            if self.shutdown.is_sent() {
+                return HeightVisit::Shutdown;
+            }
+            if selection == Selection::Boundaries
+                && !matches!(
+                    intent.descriptor().source(),
+                    NativeAmxRelaySourceV1::EpochBoundary { .. }
+                )
+            {
+                continue;
+            }
+            if self.visit_intent(height, source_ordinal, intent) {
+                return HeightVisit::Shutdown;
+            }
+        }
+        HeightVisit::Visited
+    }
+
+    // Offer one original intent to the route. Returns whether shutdown interrupted it.
+    fn visit_intent(
+        &mut self,
+        height: u64,
+        source_ordinal: u64,
+        intent: NativeAmxRelayIntentV1,
+    ) -> bool {
+        let position = loop {
+            match ledger::instruction_digest(intent.instruction())
+                .and_then(|digest| ScanPosition::from_descriptor(intent.descriptor(), digest))
+            {
+                Ok(position) => break position,
+                Err(error) => {
+                    iroha_logger::warn!(height, %error, "AMX source scan identity unavailable");
+                    // Keep this same opaque source through local identity refusal.
+                    if wait(&self.runtime, &self.shutdown, self.cadence) {
+                        return true;
+                    }
+                }
+            }
+        };
+        let admission = AdmissionPosition {
+            height: position.height,
+            ordinal: source_ordinal,
+            plan: position.identity,
+        };
+        // Authenticated existing custody is classified before scheduling hints.
+        // Neither absence here nor a cursor grants a new signature or an outcome.
+        let pending = match self.route.has_pending(&intent) {
+            Ok(pending) => pending,
+            Err(error) => {
+                admission_refused(&mut self.admissions, admission, &error);
+                self.handoff_order.permits(position);
+                self.handoff_order.observed(position, false);
+                iroha_logger::warn!(height, %error, "AMX pending custody cannot be classified");
+                return false;
+            }
+        };
+        let permitted = self.handoff_order.permits(position);
+        if !permitted && !pending {
+            self.admissions.skip(admission);
+            return false;
+        }
+        let now = self.clock.now_unix_ms();
+        let ready = intent
+            .descriptor()
+            .ready_at_ms()
+            .is_none_or(|wake| now >= wake);
+        if !pending && !position.boundary && !self.admissions.consider(admission, ready) {
+            return false;
+        }
+        let lease = match self.route.admit(&intent) {
+            Ok(lease) => lease,
+            Err(error) => {
+                admission_refused(&mut self.admissions, admission, &error);
+                if permitted {
+                    self.handoff_order.observed(position, false);
+                }
+                iroha_logger::warn!(height, %error, "AMX original admission remains resumable");
+                return false;
+            }
+        };
+        self.admissions.admitted(admission);
+        // Read-only original-carrier recovery can bypass the authority barrier.
+        // It does not update HandoffOrder, even when an older carrier finishes.
+        let decided = if permitted {
+            // A fresh view reads the local Decision prefix; it is released before
+            // the delivery below. A later Decision is resolved by native Expire.
+            let observed = {
+                let view = self.state.view();
+                self.expiry_recovery.observe(
+                    &view,
+                    &intent,
+                    now,
+                    self.max_finality_proof_reads,
+                    &self.runtime,
+                    &self.shutdown,
+                    self.cadence,
+                )
+            };
+            match observed {
+                Ok(ExpiryProgress::Ordinary | ExpiryProgress::Ready) => false,
+                Ok(ExpiryProgress::Decided) => true,
+                Ok(ExpiryProgress::Waiting) => return false,
+                Err(error) => {
+                    iroha_logger::warn!(height, %error, "AMX expiry recovery remains resumable");
+                    return false;
+                }
+            }
+        } else {
+            false
+        };
+        // The opaque source and observation lease survive the delivery; no State
+        // view does. Shutdown never reports a successful observation.
+        let (route, shutdown, cadence) = (&self.route, &self.shutdown, self.cadence);
+        let result = self.runtime.block_on(async {
+            tokio::select! {
+                () = shutdown.receive() => None,
+                result = async {
+                    if !permitted {
+                        route.recover_pending(&intent, cadence, &lease).await
+                    } else if decided {
+                        route.recover_decided_expiry(&intent, cadence, &lease).await
+                    } else {
+                        route.deliver(intent, cadence, &lease).await
+                    }
+                } => Some(result),
+            }
+        });
+        let Some(result) = result else {
+            return true;
+        };
+        if permitted {
+            self.handoff_order.observed(position, result.is_ok());
+        }
+        if let Err(error) = result {
+            iroha_logger::warn!(height, %error, "AMX workflow remains resumable");
+        }
+        false
+    }
+}
+
+/// The applied tip of the source root and the epoch that certified it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TipEpoch {
+    height: u64,
+    first_height: u64,
+    last_height: u64,
+}
+
+// The committed schedule's first slot is the applied tip under its authenticated epoch.
+fn tip_epoch(state: &State) -> Option<TipEpoch> {
+    let view = state.view();
+    let ScheduledSlot::Ready(config) = view.world().consensus_schedule().entries().first()? else {
+        return None;
+    };
+    let authorization = &config.epoch.authorization;
+    Some(TipEpoch {
+        height: config.height,
+        first_height: authorization.first_height,
+        last_height: authorization.last_height,
+    })
+}
+
+// The authenticated first height of the epoch that certified `height`. The view lasts for
+// this one read; a refusal ends the walk and leaves the boundary to the ordinary scan.
+fn epoch_first_height(state: &State, height: u64, target: NetworkId) -> Option<u64> {
+    let view = state.view();
+    match amx_relays_to(&view, height, target)
+        .and_then(|mut original| original.complete_epoch_first_height())
+    {
+        Ok(first_height) => Some(first_height),
+        Err(error) => {
+            iroha_logger::warn!(height, %error, "AMX epoch boundary walk refused");
+            None
+        }
+    }
+}
+
+/// The source heights of the epoch boundaries above `completed`, ascending.
+///
+/// The boundary that installed an epoch is the height before the epoch's first height, so
+/// the walk steps backwards from the tip's epoch through `epoch_first_height`, the
+/// authenticated first height of the epoch that certified a boundary. It stops at the
+/// handoff this process has seen applied, or at the first epoch: genesis installs that one
+/// and relay discovery needs non-genesis history. A tip that ends its own epoch is a
+/// boundary with no successor. These heights only order discovery; each handoff is
+/// authenticated by the discovery of its own height. `None` when the walk was refused or
+/// its history is not an epoch chain.
+fn pending_boundary_heights(
+    tip: TipEpoch,
+    completed: Option<u64>,
+    mut epoch_first_height: impl FnMut(u64) -> Option<u64>,
+) -> Option<Vec<u64>> {
+    if cfg!(all(test, sumeragi_daemon_mutation = "HC811")) {
+        return Some(Vec::new());
+    }
+    let pending =
+        |boundary: &u64| *boundary >= 2 && completed.is_none_or(|completed| *boundary > completed);
+    let mut heights = Vec::new();
+    if tip.height == tip.last_height && pending(&tip.height) {
+        heights.push(tip.height);
+    }
+    let mut first_height = tip.first_height;
+    while let Some(boundary) = first_height.checked_sub(1).filter(pending) {
+        heights.push(boundary);
+        first_height = epoch_first_height(boundary)?;
+        // An epoch contains the boundary that ends it.
+        if first_height > boundary {
+            return None;
+        }
+    }
+    heights.reverse();
+    Some(heights)
+}
+
+/// One source height's original relay intents, or why the pass stops at that height.
+#[derive(Debug, PartialEq, Eq)]
+enum HeightDiscovery<T> {
+    /// Every original intent for the route's destination, in source order. A relay intent is
+    /// an owned descriptor and instruction; none borrows the State view that discovered it.
+    Intents(Vec<T>),
+    /// The original source is unavailable at this height; a later pass retries it.
+    Unavailable,
+    /// Shutdown was signalled before the height's discovery completed.
+    Shutdown,
+}
+
+// Discovery borrows one State view for the whole height and keeps it, with the funded
+// discovery job, through a local refusal instead of re-certifying with new credit. The view
+// is released when this returns, before any intent is delivered.
+fn discover_height(
+    state: &State,
+    height: u64,
+    target: NetworkId,
+    runtime: &tokio::runtime::Handle,
+    shutdown: &ShutdownSignal,
+    cadence: Duration,
+) -> HeightDiscovery<NativeAmxRelayIntentV1> {
+    let view = state.view();
+    collect_intents(
+        amx_relays_to(&view, height, target).map_err(eyre::Report::from),
+        |original| original.complete_next().map_err(eyre::Report::from),
+        height,
+        || wait(runtime, shutdown, cadence),
+        || shutdown.is_sent(),
+    )
+}
+
+// Collect a height's intents from one discovery job. Separated from the State view and the
+// runtime so its refusal, retry and shutdown order is testable without a chain.
+fn collect_intents<J, T>(
+    job: Result<J>,
+    mut next: impl FnMut(&mut J) -> Result<Option<T>>,
+    height: u64,
+    mut wait_refusal: impl FnMut() -> bool,
+    shutdown_sent: impl Fn() -> bool,
+) -> HeightDiscovery<T> {
+    let mut job = match job {
+        Ok(job) => job,
+        Err(error) => {
+            iroha_logger::warn!(height, %error, "AMX original source unavailable");
+            return HeightDiscovery::Unavailable;
+        }
+    };
+    let mut intents = Vec::new();
+    loop {
+        if shutdown_sent() {
+            return HeightDiscovery::Shutdown;
+        }
+        match next(&mut job) {
+            Ok(Some(intent)) => intents.push(intent),
+            Ok(None) => return HeightDiscovery::Intents(intents),
+            Err(error) => {
+                iroha_logger::warn!(height, %error, "AMX original proof retained for retry");
+                if wait_refusal() {
+                    return HeightDiscovery::Shutdown;
+                }
+            }
+        }
+    }
+}
+
+// Physical/local refusal retains the next fresh source's place. A malformed original may be
+// skipped for this admission round, but that never produces a ledger outcome or retry permit.
+fn retains_fresh_admission(error: &eyre::Report) -> bool {
+    matches!(
+        error.downcast_ref::<CustodyError>(),
+        Some(
+            CustodyError::Capacity
+                | CustodyError::Busy
+                | CustodyError::Conflict
+                | CustodyError::Io(_)
+                | CustodyError::Signing(_)
+        )
+    )
+}
+
+fn admission_refused(
+    admissions: &mut FreshAdmissions,
+    position: AdmissionPosition,
+    error: &eyre::Report,
+) {
+    if !retains_fresh_admission(error) {
+        admissions.skip(position);
+    }
+}
+
+fn wait(runtime: &tokio::runtime::Handle, shutdown: &ShutdownSignal, duration: Duration) -> bool {
+    runtime.block_on(async { tokio::select! { () = shutdown.receive() => true, () = tokio::time::sleep(duration) => false } })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroha_crypto::{Algorithm, KeyPair};
+    use iroha_data_model::{
+        account::AccountId, block::consensus::SumeragiRootScope,
+        sumeragi_finality::test_fixtures::NativeFinalityFixture,
+    };
+
+    // Stand-in discovery job: yields scripted results and records when it is dropped.
+    struct ScriptedJob<'a> {
+        results: std::collections::VecDeque<Result<Option<u32>>>,
+        calls: &'a std::cell::Cell<usize>,
+        dropped: &'a std::cell::Cell<bool>,
+    }
+    impl Drop for ScriptedJob<'_> {
+        fn drop(&mut self) {
+            self.dropped.set(true);
+        }
+    }
+    fn scripted<'a>(
+        results: Vec<Result<Option<u32>>>,
+        calls: &'a std::cell::Cell<usize>,
+        dropped: &'a std::cell::Cell<bool>,
+    ) -> ScriptedJob<'a> {
+        ScriptedJob {
+            results: results.into(),
+            calls,
+            dropped,
+        }
+    }
+    fn next_scripted(job: &mut ScriptedJob<'_>) -> Result<Option<u32>> {
+        job.calls.set(job.calls.get() + 1);
+        job.results.pop_front().expect("script covers every call")
+    }
+
+    #[test]
+    fn height_discovery_owns_its_intents_so_no_view_survives_into_delivery() {
+        // A delivery may wait on the destination root for a cadence. The discovered intents
+        // must not borrow the State view, or the route would pin it across every delivery.
+        fn owns_no_borrow<T: 'static>() {}
+        owns_no_borrow::<HeightDiscovery<NativeAmxRelayIntentV1>>();
+        let (calls, dropped) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+        let job = scripted(vec![Ok(Some(7)), Ok(Some(8)), Ok(None)], &calls, &dropped);
+        let discovered = collect_intents(Ok(job), next_scripted, 9, || false, || false);
+        assert_eq!(discovered, HeightDiscovery::Intents(vec![7, 8]));
+        assert!(
+            dropped.get(),
+            "the discovery job is released before its intents are relayed"
+        );
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn height_discovery_retains_its_job_through_refusal_and_stops_on_shutdown() {
+        let (calls, dropped) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+        let job = scripted(
+            vec![Ok(Some(1)), Err(eyre!("capacity")), Ok(Some(2)), Ok(None)],
+            &calls,
+            &dropped,
+        );
+        let waits = std::cell::Cell::new(0);
+        let discovered = collect_intents(
+            Ok(job),
+            next_scripted,
+            3,
+            || {
+                waits.set(waits.get() + 1);
+                false
+            },
+            || false,
+        );
+        // The same job resumes after one refusal wait; nothing yielded before it is lost.
+        assert_eq!(discovered, HeightDiscovery::Intents(vec![1, 2]));
+        assert_eq!((waits.get(), calls.get()), (1, 4));
+
+        let (calls, dropped) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+        let job = scripted(vec![Ok(Some(1)), Err(eyre!("capacity"))], &calls, &dropped);
+        let discovered = collect_intents(Ok(job), next_scripted, 3, || true, || false);
+        assert_eq!(discovered, HeightDiscovery::Shutdown);
+        assert!(dropped.get());
+
+        let (calls, dropped) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+        let job = scripted(Vec::new(), &calls, &dropped);
+        let discovered = collect_intents(Ok(job), next_scripted, 3, || false, || true);
+        assert_eq!(discovered, HeightDiscovery::Shutdown);
+        assert_eq!(calls.get(), 0, "a sent shutdown polls no further source");
+    }
+
+    #[test]
+    fn unavailable_height_source_stops_the_pass_without_waiting() {
+        let waits = std::cell::Cell::new(0);
+        let discovered = collect_intents::<ScriptedJob<'_>, u32>(
+            Err(eyre!("relay discovery height is outside captured history")),
+            next_scripted,
+            5,
+            || {
+                waits.set(waits.get() + 1);
+                false
+            },
+            || false,
+        );
+        assert_eq!(discovered, HeightDiscovery::Unavailable);
+        assert_eq!(waits.get(), 0);
+    }
+
+    #[test]
+    fn pending_finality_directory_preserves_the_complete_journal_name_and_route() {
+        let network = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+            iroha_crypto::Hash::new(b"pending-path"),
+        ));
+        let other = NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+            iroha_crypto::Hash::new(b"another-pending-path"),
+        ));
+        let first = finality_directory(Path::new("storage/original.journal"), network).unwrap();
+        assert_eq!(
+            first,
+            Path::new("storage/original.journal.finality").join(hex::encode(network.as_bytes()))
+        );
+        assert!(!first.starts_with("storage/original.journal"));
+        assert_ne!(
+            first,
+            finality_directory(Path::new("storage/original.other"), network).unwrap()
+        );
+        assert_ne!(
+            first,
+            finality_directory(Path::new("storage/original.journal"), other).unwrap()
+        );
+        assert!(finality_directory(Path::new(""), network).is_err());
+        assert!(finality_directory(Path::new(std::path::MAIN_SEPARATOR_STR), network).is_err());
+    }
+
+    #[test]
+    fn relay_source_schema_roundtrips_and_binds_both_source_variants() {
+        use iroha_data_model::sumeragi_amx::{AmxRecordKind, amx_record_witness_key};
+        use norito::core::{DecodeFlagsGuard, default_encode_flags};
+
+        assert_eq!(
+            <NativeAmxRelaySourceV1 as norito::NoritoSchema>::nominal_name(),
+            "iroha_core::query::native_receipts::NativeAmxRelaySourceV1"
+        );
+        let sources = [
+            NativeAmxRelaySourceV1::Record {
+                key: amx_record_witness_key(AmxRecordKind::Begin, [7; 32]),
+            },
+            NativeAmxRelaySourceV1::Record {
+                key: amx_record_witness_key(AmxRecordKind::Prepared, [7; 32]),
+            },
+            NativeAmxRelaySourceV1::Record {
+                key: amx_record_witness_key(AmxRecordKind::Begin, [8; 32]),
+            },
+            NativeAmxRelaySourceV1::EpochBoundary {
+                epoch: 7,
+                next_epoch: 8,
+            },
+            NativeAmxRelaySourceV1::EpochBoundary {
+                epoch: 6,
+                next_epoch: 8,
+            },
+            NativeAmxRelaySourceV1::EpochBoundary {
+                epoch: 7,
+                next_epoch: 9,
+            },
+        ];
+        let mut identities = BTreeSet::new();
+        for source in sources {
+            let canonical = norito::encode_canonical(&source).unwrap();
+            assert!(identities.insert(domain_digest(ID_DOMAIN, &[&canonical])));
+            for flags in [
+                0,
+                default_encode_flags(),
+                default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN,
+            ] {
+                let _ambient = DecodeFlagsGuard::enter(flags);
+                assert_eq!(norito::encode_canonical(&source).unwrap(), canonical);
+                assert_eq!(
+                    norito::decode_canonical::<NativeAmxRelaySourceV1>(&canonical).unwrap(),
+                    source
+                );
+                assert_eq!(norito::core::get_decode_flags(), flags);
+            }
+        }
+        // These public identity coordinates, including a successful decode, grant no
+        // authority to construct the opaque relay intent, sign, fund or deliver work.
+    }
+
+    #[test]
+    fn growing_source_tip_cannot_starve_pending_original_handoff_retry() {
+        let mut admissions = FreshAdmissions::default();
+        let mut height = 2;
+        let mut retries = Vec::new();
+        let mut independent_heights = Vec::new();
+        // One selected source height per pass and one additional certified height
+        // per observation reproduce the starvation of an ever-moving frontier.
+        for pass in 0..8 {
+            let tip = admissions.frontier(3 + pass);
+            if height <= tip {
+                if height == 2 {
+                    retries.push(pass);
+                } else {
+                    independent_heights.push(height);
+                }
+                height += 1;
+            }
+            if height > tip {
+                height = 2;
+                admissions.finish_sweep();
+            }
+        }
+        assert_eq!(
+            retries,
+            [0, 2, 6],
+            "continuous source growth must not starve bounded retry of the original handoff"
+        );
+        assert!(
+            independent_heights.contains(&5),
+            "independent source work also progresses"
+        );
+    }
+
+    #[test]
+    fn restarted_route_visits_pending_epoch_boundaries_before_ordinary_heights() {
+        // Three completed epochs of 64 heights; the applied tip opens the fourth.
+        let epochs = [(1u64, 64u64), (65, 128), (129, 192), (193, 256)];
+        let first_height_of = |boundary: u64| {
+            epochs
+                .iter()
+                .find(|(first, last)| (*first..=*last).contains(&boundary))
+                .map(|(first, _)| *first)
+        };
+        let tip = TipEpoch {
+            height: 193,
+            first_height: 193,
+            last_height: 256,
+        };
+        let walked = std::cell::RefCell::new(Vec::new());
+        let walk = |boundary: u64| {
+            walked.borrow_mut().push(boundary);
+            first_height_of(boundary)
+        };
+        // A restart has no cursor: every boundary is offered, oldest first, after one
+        // authenticated read per boundary instead of one per ordinary height.
+        assert_eq!(
+            pending_boundary_heights(tip, None, walk),
+            Some(vec![64, 128, 192]),
+            "a restarted route must visit pending epoch boundaries before ordinary heights"
+        );
+        assert_eq!(*walked.borrow(), [192, 128, 64]);
+        // A handoff this process has seen applied ends the walk before it is read again.
+        walked.borrow_mut().clear();
+        assert_eq!(
+            pending_boundary_heights(tip, Some(128), walk),
+            Some(vec![192])
+        );
+        assert_eq!(*walked.borrow(), [192]);
+        walked.borrow_mut().clear();
+        assert_eq!(pending_boundary_heights(tip, Some(192), walk), Some(vec![]));
+        assert!(walked.borrow().is_empty());
+        // A tip that ends its epoch is a boundary with no successor, offered last.
+        let final_tip = TipEpoch {
+            height: 192,
+            first_height: 129,
+            last_height: 192,
+        };
+        assert_eq!(
+            pending_boundary_heights(final_tip, Some(64), first_height_of),
+            Some(vec![128, 192])
+        );
+        assert_eq!(
+            pending_boundary_heights(final_tip, Some(192), first_height_of),
+            Some(vec![])
+        );
+        // Genesis installs the first epoch: no handoff precedes it.
+        let first_epoch = TipEpoch {
+            height: 40,
+            first_height: 1,
+            last_height: 64,
+        };
+        assert_eq!(
+            pending_boundary_heights(first_epoch, None, |_| unreachable!("no boundary to read")),
+            Some(vec![])
+        );
+        // A refused read or a history that is not an epoch chain offers nothing: the
+        // ordinary scan still reaches every boundary in source order.
+        assert_eq!(
+            pending_boundary_heights(tip, None, |boundary| {
+                (boundary != 128)
+                    .then(|| first_height_of(boundary))
+                    .flatten()
+            }),
+            None
+        );
+        assert_eq!(
+            pending_boundary_heights(tip, None, |boundary| Some(boundary + 1)),
+            None
+        );
+    }
+
+    #[test]
+    fn completed_handoff_height_is_scoped_to_its_destination() {
+        let first = NativeFinalityFixture::start("amx-completed-height-first").network_id();
+        let second =
+            NativeFinalityFixture::start_with_explicit_parameters("amx-completed-height-second")
+                .network_id();
+        let position = |target, height, boundary| ScanPosition {
+            target,
+            context: [1; 32],
+            identity: [2; 32],
+            height,
+            boundary,
+        };
+        let mut order = HandoffOrder::default();
+        assert_eq!(order.completed_height(first), None);
+        // Ordinary work and an unresolved handoff are not an applied handoff.
+        order.observed(position(first, 30, false), true);
+        order.observed(position(first, 64, true), false);
+        assert_eq!(order.completed_height(first), None);
+        order.observed(position(first, 64, true), true);
+        order.observed(position(first, 128, true), true);
+        assert_eq!(order.completed_height(first), Some(128));
+        assert_eq!(order.completed_height(second), None);
+    }
+
+    #[test]
+    fn unresolved_handoff_defers_later_route_work_until_an_authenticated_rescan() {
+        let first = NativeFinalityFixture::start("amx-handoff-order-first").network_id();
+        let second =
+            NativeFinalityFixture::start_with_explicit_parameters("amx-handoff-order-second")
+                .network_id();
+        assert_ne!(
+            first, second,
+            "independent routes require distinct signed genesis, not just chain labels"
+        );
+        let early = ScanPosition {
+            target: first,
+            context: [1; 32],
+            identity: [10; 32],
+            height: 10,
+            boundary: true,
+        };
+        let pending = ScanPosition {
+            identity: [20; 32],
+            height: 20,
+            ..early
+        };
+        let record = ScanPosition {
+            boundary: false,
+            ..pending
+        };
+        let mut order = HandoffOrder::default();
+        order.observed(record, false);
+        assert!(
+            order.permits(record),
+            "ordinary pending work does not serialize independent obligations"
+        );
+        order.observed(early, true);
+        order.observed(pending, false);
+        assert!(
+            !order.permits(record),
+            "unresolved authority handoff must defer all later work for its route"
+        );
+        assert!(
+            order.permits(ScanPosition {
+                target: second,
+                ..pending
+            }),
+            "a different independent root keeps progressing"
+        );
+        order.restart_scan();
+        assert!(
+            !order.permits(early),
+            "an earlier authenticated handoff must not reset the pending recovery cursor"
+        );
+        assert!(
+            order.permits(pending),
+            "a new original-history pass must retry its earliest unresolved handoff"
+        );
+        order.observed(pending, true);
+        assert!(
+            order.permits(record),
+            "authenticated delivery permits later sequential authority work"
+        );
+        let later = ScanPosition {
+            height: 30,
+            identity: [30; 32],
+            ..pending
+        };
+        assert!(
+            !order.permits(pending),
+            "completed handoff is only an in-process scheduling skip"
+        );
+        assert!(
+            !order.permits(ScanPosition {
+                height: 15,
+                identity: [15; 32],
+                ..early
+            }),
+            "successful adjacent later handoff already required earlier original authority"
+        );
+        assert!(order.permits(later));
+        order.observed(later, false);
+        order.observed(early, true);
+        assert_eq!(
+            order.completed.get(&first).unwrap().height,
+            20,
+            "older recovered carrier cannot regress latest successful handoff"
+        );
+        assert_eq!(
+            order.pending.get(&first).unwrap().height,
+            30,
+            "older recovered carrier cannot close a later pending handoff"
+        );
+        assert!(!order.permits(record));
+        order.restart_scan();
+        assert!(!order.permits(pending));
+        assert!(order.permits(later));
+        order.observed(later, true);
+        assert_eq!(order.completed.len(), 1);
+        assert_eq!(order.completed.get(&first).unwrap().height, 30);
+        assert!(order.pending.is_empty());
+        assert!(order.blocked.is_empty());
+        assert!(
+            order.permits(ScanPosition {
+                identity: [31; 32],
+                ..later
+            }),
+            "same-height substituted boundary invalidates the completed scheduling hint"
+        );
+        assert!(order.completed.is_empty());
+        order.observed(later, true);
+        order.restart_scan();
+        assert!(
+            order.permits(ScanPosition {
+                context: [2; 32],
+                ..early
+            }),
+            "changed source or destination roots discard the old scheduling cursor"
+        );
+        order.observed(pending, false);
+        order.restart_scan();
+        assert!(
+            order.permits(ScanPosition {
+                identity: [21; 32],
+                ..pending
+            }),
+            "changed original carrier discards the old scheduling cursor"
+        );
+        assert!(order.pending.is_empty());
+        assert!(order.completed.is_empty());
+        assert!(
+            HandoffOrder::default().permits(early),
+            "restart authenticates original history again"
+        );
+    }
+
+    #[test]
+    fn physical_admission_refusal_retains_place_without_granting_an_outcome() {
+        let first = AdmissionPosition {
+            height: 70,
+            ordinal: 0,
+            plan: [1; 32],
+        };
+        let next = AdmissionPosition {
+            height: 80,
+            ordinal: 0,
+            plan: [2; 32],
+        };
+        for refusal in [
+            CustodyError::Capacity,
+            CustodyError::Busy,
+            CustodyError::Conflict,
+            CustodyError::Io(std::io::Error::other("original publication unavailable")),
+        ] {
+            let refusal = eyre::Report::new(refusal);
+            assert!(retains_fresh_admission(&refusal));
+            let mut admissions = FreshAdmissions::default();
+            admissions.frontier(80);
+            assert!(admissions.consider(first, true));
+            admission_refused(&mut admissions, first, &refusal);
+            assert!(
+                !admissions.finish_sweep(),
+                "transient inventory or reservation failure retains exact fair place"
+            );
+            assert!(!admissions.consider(next, true));
+            assert!(admissions.consider(first, true));
+            admission_refused(
+                &mut admissions,
+                first,
+                &eyre::Report::new(CustodyError::Binding),
+            );
+            assert!(
+                admissions.consider(next, true),
+                "malformed selected original does not strand unrelated work"
+            );
+        }
+        assert!(!retains_fresh_admission(&eyre::Report::new(
+            CustodyError::Binding
+        )));
+        assert!(!retains_fresh_admission(&eyre!(
+            "malformed original business terms"
+        )));
+    }
+
+    #[test]
+    fn relay_trust_requires_exact_original_and_independent_signer() {
+        let fixture = NativeFinalityFixture::start("amx-route-trust");
+        let root = tempfile::tempdir().unwrap();
+        let genesis = root.path().join("genesis.nrt");
+        let wire = fixture.genesis().encode_wire().unwrap();
+        std::fs::write(&genesis, &wire).unwrap();
+        let key = KeyPair::from_seed(vec![41; 32], Algorithm::Ed25519);
+        let route = AmxRelayRoute {
+            network_id: fixture.network_id(),
+            chain_id: fixture.chain_id().parse().unwrap(),
+            scope: SumeragiRootScope::Global,
+            authority: AccountId::new(key.public_key().clone()),
+            account_config: root.path().join("account.toml"),
+            signed_genesis: genesis,
+            signed_genesis_sha256: Sha256::digest(&wire).into(),
+            genesis_public_key: key.public_key().clone(),
+            fee_payment: FeePaymentIntent::authority(Vec::new(), None),
+        };
+        assert!(validate_route_set(&[]).is_ok());
+        assert!(validate_route_set(std::slice::from_ref(&route)).is_ok());
+        assert!(
+            validate_route_set(&[route.clone(), route.clone()])
+                .unwrap_err()
+                .to_string()
+                .contains("one original-source worker")
+        );
+        let mut bounded = (0..iroha_config::parameters::defaults::amx_relay::MAX_ROUTES)
+            .map(|index| {
+                let mut selected = route.clone();
+                selected.network_id =
+                    NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+                        iroha_crypto::Hash::new(index.to_le_bytes()),
+                    ));
+                selected
+            })
+            .collect::<Vec<_>>();
+        assert!(validate_route_set(&bounded).is_ok());
+        bounded.push(route.clone());
+        assert!(
+            validate_route_set(&bounded)
+                .unwrap_err()
+                .to_string()
+                .contains("worker bound")
+        );
+        assert_eq!(
+            trust(&route).unwrap().instance(),
+            fixture.verifier().instance()
+        );
+        let mut wrong = route.clone();
+        wrong.signed_genesis_sha256[0] ^= 1;
+        assert!(trust(&wrong).is_err());
+        wrong = route.clone();
+        wrong.genesis_public_key = KeyPair::from_seed(vec![42; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone();
+        assert!(trust(&wrong).is_err());
+        wrong = route.clone();
+        wrong.network_id =
+            NetworkId::from_genesis_hash(iroha_crypto::HashOf::from_untyped_unchecked(
+                iroha_crypto::Hash::new(b"foreign genesis identity"),
+            ));
+        assert!(trust(&wrong).is_err());
+        std::fs::write(&route.signed_genesis, &wire[..wire.len() - 1]).unwrap();
+        assert!(trust(&route).is_err());
+    }
+}

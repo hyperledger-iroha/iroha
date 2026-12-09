@@ -1,6 +1,8 @@
 package org.hyperledger.iroha.android.crypto.keystore;
 
+import java.io.ByteArrayInputStream;
 import java.security.KeyPair;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
@@ -15,6 +17,8 @@ import org.hyperledger.iroha.android.crypto.KeyProviderMetadata;
 import org.hyperledger.iroha.android.crypto.SoftwareKeyProvider;
 import org.hyperledger.iroha.android.crypto.keystore.AndroidKeystoreStubBackend;
 import org.hyperledger.iroha.android.crypto.keystore.KeyGenerationResult;
+import org.hyperledger.iroha.android.crypto.keystore.attestation.AndroidAttestationRevocationPolicyV1;
+import org.hyperledger.iroha.android.crypto.keystore.attestation.AndroidAttestationRevocationTestFixtures;
 import org.hyperledger.iroha.android.crypto.keystore.attestation.AttestationResult;
 import org.hyperledger.iroha.android.crypto.keystore.attestation.AttestationVerificationException;
 import org.hyperledger.iroha.android.crypto.keystore.attestation.AttestationVerifier;
@@ -61,6 +65,7 @@ public final class KeystoreKeyProviderTests {
           + "FxdGTgtauVtYo24deQ==");
 
   private static final byte[] STRONGBOX_CHALLENGE = hex("4145454245");
+  private static final long EVALUATION_TIME_EPOCH_MILLIS = 1761408000000L;
 
   private KeystoreKeyProviderTests() {}
 
@@ -68,9 +73,13 @@ public final class KeystoreKeyProviderTests {
     hardwareProviderSatisfiesRequirement();
     metadataReflectsBackendCapabilities();
     stubBackendSurfacesUnsupported();
+    challengeIsMandatoryAtProviderAndManagerBoundaries();
     verifyAttestationRoundTrip();
     verifyAttestationReturnsEmptyWhenMissing();
-    verifyAttestationGeneratesOnDemand();
+    verifyAttestationRereadsRecordedEvidence();
+    verifyAttestationPropagatesBackendReadFailures();
+    verifyAttestationRejectsMismatchedAliasKey();
+    keyAttestationDefensivelyCopiesCertificateBytes();
     attestationChallengeMismatchFails();
     attestationChallengeMismatchEvictsCache();
     generateAttestationStoresBundle();
@@ -80,6 +89,17 @@ public final class KeystoreKeyProviderTests {
     attestationFailureTelemetryEmitsSignal();
     challengeUnsupportedBackendFails();
     strongBoxRequiredRejectsNonStrongBoxBackend();
+    requiredPoliciesRejectWeakerExistingAlias();
+    generatedRouteUsesPerKeyMetadata();
+    strongBoxPreferredRetriesKeystoreWithoutStrongBox();
+    directAndroidBackendPolicyRetriesPreferredGenerationWithoutStrongBox();
+    directAndroidBackendPolicyRejectsWeakerRequiredResult();
+    preferredStrongBoxParametersRetryPlainGenerationWithoutStrongBox();
+    strongBoxPreferredDoesNotDowngradeUnrelatedGenerationFailure();
+    strongBoxRequiredRejectsGenerationFailureWithoutFallback();
+    verifiedStrongBoxExistingAliasRemainsAccepted();
+    genericProviderCapabilityIsNotPerKeyProof();
+    withPreferenceRetainsHardwareRequired();
     strongBoxPreferredChoosesStrongBoxWhenAvailable();
     strongBoxPreferredDowngradeEmitsTelemetry();
     System.out.println("[IrohaAndroid] Keystore provider scaffolding tests passed.");
@@ -158,9 +178,10 @@ public final class KeystoreKeyProviderTests {
             .addCertificate(STRONGBOX_CERT)
             .addCertificate(ROOT_CERT)
             .build());
+    backend.setAttestedKey("alias", STRONGBOX_CERT);
 
     final AttestationVerifier verifier =
-        AttestationVerifier.builder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
+        verifierBuilder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
     final Optional<AttestationResult> result =
         provider.verifyAttestation("alias", verifier, STRONGBOX_CHALLENGE);
     assert result.isPresent() : "Attestation must verify when present";
@@ -169,19 +190,49 @@ public final class KeystoreKeyProviderTests {
         : "Challenge should match expected value";
   }
 
+  private static void challengeIsMandatoryAtProviderAndManagerBoundaries() throws Exception {
+    final FakeBackend backend =
+        new FakeBackend(
+            KeyProviderMetadata.builder("challenge-boundary-backend")
+                .setStrongBoxBacked(true)
+                .setSupportsAttestationCertificates(true)
+                .build());
+    final KeystoreKeyProvider provider =
+        new KeystoreKeyProvider(backend, KeyGenParameters.builder().build());
+    final IrohaKeyManager manager = IrohaKeyManager.fromProviders(List.of(provider));
+    final AttestationVerifier verifier =
+        verifierBuilder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
+
+    assertAttestationFails(() -> provider.verifyAttestation("alias", verifier));
+    assertAttestationFails(() -> provider.verifyAttestation("alias", verifier, null));
+    assertAttestationFails(() -> provider.verifyAttestation("alias", verifier, new byte[0]));
+    assertAttestationFails(() -> manager.verifyAttestation("alias", verifier));
+    assertAttestationFails(() -> manager.verifyAttestation("alias", verifier, null));
+    assertAttestationFails(() -> manager.verifyAttestation("alias", verifier, new byte[0]));
+
+    assert backend.attestationReads() == 0
+        : "Missing challenges must fail before an attestation lookup";
+    assert backend.attestationGenerations() == 0
+        : "Missing challenges must fail before attestation generation";
+  }
+
   private static void verifyAttestationReturnsEmptyWhenMissing() throws Exception {
     final FakeBackend backend =
         new FakeBackend(KeyProviderMetadata.builder("fake-strongbox-backend").build());
     final KeystoreKeyProvider provider =
         new KeystoreKeyProvider(backend, KeyGenParameters.builder().build());
     final AttestationVerifier verifier =
-        AttestationVerifier.builder().addTrustedRoot(ROOT_CERT).build();
+        verifierBuilder().addTrustedRoot(ROOT_CERT).build();
     final Optional<AttestationResult> result =
         provider.verifyAttestation("alias", verifier, STRONGBOX_CHALLENGE);
     assert result.isEmpty() : "Absent attestation should return empty optional";
+    assert backend.attestationGenerations() == 0
+        : "Verification must not claim to regenerate an existing Android alias";
+    assert backend.attestationReads() == 1
+        : "Challenge verification must reread recorded attestation material";
   }
 
-  private static void verifyAttestationGeneratesOnDemand() throws Exception {
+  private static void verifyAttestationRereadsRecordedEvidence() throws Exception {
     final FakeBackend backend =
         new FakeBackend(
             KeyProviderMetadata.builder("fake-strongbox-backend")
@@ -190,23 +241,92 @@ public final class KeystoreKeyProviderTests {
                 .build());
     final KeystoreKeyProvider provider =
         new KeystoreKeyProvider(backend, KeyGenParameters.builder().build());
-    provider.generate("generated-alias");
+    backend.setAttestation(
+        "generated-alias",
+        KeyAttestation.builder()
+            .setAlias("generated-alias")
+            .addCertificate(STRONGBOX_CERT)
+            .addCertificate(ROOT_CERT)
+            .build());
+    backend.setAttestedKey("generated-alias", STRONGBOX_CERT);
 
     final AttestationVerifier verifier =
-        AttestationVerifier.builder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
+        verifierBuilder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
     final Optional<AttestationResult> result =
         provider.verifyAttestation("generated-alias", verifier, STRONGBOX_CHALLENGE);
-    assert result.isPresent() : "Attestation should be generated when missing";
-    assert backend.attestationGenerations() == 1
-        : "Challenge verification should generate a fresh attestation";
-    assert backend.attestationReads() == 0
-        : "Generation path should not require a separate attestation read";
+    assert result.isPresent() : "Recorded challenge-bound attestation should verify";
+    assert backend.attestationGenerations() == 0
+        : "Verification must not claim to regenerate an existing Android alias";
+    assert backend.attestationReads() == 1
+        : "Verification should reread recorded attestation evidence";
 
-    final Optional<AttestationResult> cached =
+    final Optional<AttestationResult> refreshed =
         provider.verifyAttestation("generated-alias", verifier, STRONGBOX_CHALLENGE);
-    assert cached.isPresent() : "Cached attestation should verify";
-    assert backend.attestationGenerations() == 1
-        : "Cached challenge-specific attestation should prevent regeneration";
+    assert refreshed.isPresent() : "Recorded attestation should verify again";
+    assert backend.attestationReads() == 2
+        : "Challenge verification must bypass cached attestation material";
+  }
+
+  private static void verifyAttestationPropagatesBackendReadFailures() throws Exception {
+    final FakeBackend backend =
+        new FakeBackend(
+            KeyProviderMetadata.builder("failing-attestation-backend")
+                .setSupportsAttestationCertificates(true)
+                .build());
+    backend.failAttestationReads();
+    final KeystoreKeyProvider provider =
+        new KeystoreKeyProvider(backend, KeyGenParameters.builder().build());
+    final AttestationVerifier verifier = verifierBuilder().addTrustedRoot(ROOT_CERT).build();
+
+    assertAttestationFails(
+        () -> provider.verifyAttestation("alias", verifier, STRONGBOX_CHALLENGE));
+  }
+
+  private static void keyAttestationDefensivelyCopiesCertificateBytes() {
+    final byte[] certificate = new byte[] {0x01, 0x02, 0x03};
+    final KeyAttestation attestation =
+        KeyAttestation.builder().setAlias("immutable-alias").addCertificate(certificate).build();
+
+    certificate[0] = 0x7f;
+    final List<byte[]> firstRead = attestation.certificateChain();
+    assert firstRead.get(0)[0] == 0x01
+        : "Builder input mutation must not alter stored certificate bytes";
+
+    firstRead.get(0)[1] = 0x7f;
+    final List<byte[]> secondRead = attestation.certificateChain();
+    assert secondRead.get(0)[1] == 0x02
+        : "Getter output mutation must not alter stored certificate bytes";
+
+    final KeyAttestation rebuilt = attestation.toBuilder().build();
+    secondRead.get(0)[2] = 0x7f;
+    assert rebuilt.certificateChain().get(0)[2] == 0x03
+        : "Builder round-trips must retain independent certificate bytes";
+  }
+
+  private static void verifyAttestationRejectsMismatchedAliasKey() throws Exception {
+    final FakeBackend backend =
+        new FakeBackend(
+            KeyProviderMetadata.builder("alias-binding-backend")
+                .setStrongBoxBacked(true)
+                .setSupportsAttestationCertificates(true)
+                .build());
+    backend.setAttestation(
+        "alias",
+        KeyAttestation.builder()
+            .setAlias("alias")
+            .addCertificate(STRONGBOX_CERT)
+            .addCertificate(ROOT_CERT)
+            .build());
+    backend.setAttestedKey("alias", ROOT_CERT);
+    final KeystoreKeyProvider provider =
+        new KeystoreKeyProvider(backend, KeyGenParameters.builder().build());
+
+    assertAttestationFails(
+        () ->
+            provider.verifyAttestation(
+                "alias",
+                verifierBuilder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build(),
+                STRONGBOX_CHALLENGE));
   }
 
   private static void attestationChallengeMismatchFails() throws Exception {
@@ -223,11 +343,12 @@ public final class KeystoreKeyProviderTests {
             .addCertificate(STRONGBOX_CERT)
             .addCertificate(ROOT_CERT)
             .build());
+    backend.setAttestedKey("alias", STRONGBOX_CERT);
 
     final KeystoreKeyProvider provider =
         new KeystoreKeyProvider(backend, KeyGenParameters.builder().build());
     final AttestationVerifier verifier =
-        AttestationVerifier.builder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
+        verifierBuilder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
     boolean threw = false;
     try {
       provider.verifyAttestation("alias", verifier, hex("DEADBEEF"));
@@ -251,11 +372,12 @@ public final class KeystoreKeyProviderTests {
             .addCertificate(STRONGBOX_CERT)
             .addCertificate(ROOT_CERT)
             .build());
+    backend.setAttestedKey("alias", STRONGBOX_CERT);
 
     final KeystoreKeyProvider provider =
         new KeystoreKeyProvider(backend, KeyGenParameters.builder().build());
     final AttestationVerifier verifier =
-        AttestationVerifier.builder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
+        verifierBuilder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
 
     boolean threw = false;
     try {
@@ -264,9 +386,10 @@ public final class KeystoreKeyProviderTests {
       threw = true;
     }
     assert threw : "Verification must fail when cached attestation does not match the challenge";
-    assert backend.attestationGenerations() == 1
-        : "Verification should generate fresh attestation for the supplied challenge";
-    assert backend.attestationReads() == 1 : "Cached attestation should be fetched when present";
+    assert backend.attestationGenerations() == 0
+        : "Verification must not claim to regenerate an existing Android alias";
+    assert backend.attestationReads() == 1
+        : "Challenge verification must reread recorded attestation material";
 
     backend.setAttestation(
         "alias",
@@ -279,10 +402,8 @@ public final class KeystoreKeyProviderTests {
     final Optional<AttestationResult> refreshed =
         provider.verifyAttestation("alias", verifier, STRONGBOX_CHALLENGE);
     assert refreshed.isPresent() : "Verification should succeed after cache eviction";
-    assert backend.attestationGenerations() == 2
-        : "Fresh attestation should be generated after mismatch eviction";
     assert backend.attestationReads() == 2
-        : "Cache should be cleared after mismatch so verification rereads attestation";
+        : "Verification must reread evidence after a challenge mismatch";
   }
 
   private static void generateAttestationStoresBundle() throws Exception {
@@ -387,6 +508,7 @@ public final class KeystoreKeyProviderTests {
             .addCertificate(STRONGBOX_CERT)
             .addCertificate(ROOT_CERT)
             .build());
+    backend.setAttestedKey("failure-alias", STRONGBOX_CERT);
 
     final RecordingTelemetrySink sink = new RecordingTelemetrySink();
     final TelemetryOptions options =
@@ -408,7 +530,7 @@ public final class KeystoreKeyProviderTests {
         IrohaKeyManager.fromProviders(java.util.List.of(provider), emitter);
 
     final AttestationVerifier verifier =
-        AttestationVerifier.builder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
+        verifierBuilder().addTrustedRoot(ROOT_CERT).requireStrongBox(true).build();
     boolean threw = false;
     try {
       manager.verifyAttestation("failure-alias", verifier, hex("BADC0DE0"));
@@ -483,6 +605,255 @@ public final class KeystoreKeyProviderTests {
         : "Key generation should not proceed on non-StrongBox backend";
   }
 
+  private static void requiredPoliciesRejectWeakerExistingAlias() throws Exception {
+    final KeyProviderMetadata capability =
+        KeyProviderMetadata.strongBox("mixed-keystore", false);
+    final FakeBackend backend =
+        new FakeBackend(capability, KeyProviderMetadata.software("mixed-keystore"));
+    backend.generate("weak-existing", KeyGenParameters.builder().build());
+    final IrohaKeyManager manager =
+        IrohaKeyManager.fromProviders(
+            List.of(new KeystoreKeyProvider(backend, KeyGenParameters.builder().build())));
+
+    boolean hardwareThrew = false;
+    try {
+      manager.generateOrLoad(
+          "weak-existing", IrohaKeyManager.KeySecurityPreference.HARDWARE_REQUIRED);
+    } catch (final KeyManagementException expected) {
+      hardwareThrew = true;
+    }
+    assert hardwareThrew : "Hardware-required must reject a software existing alias";
+
+    boolean strongBoxThrew = false;
+    try {
+      manager.generateOrLoad(
+          "weak-existing", IrohaKeyManager.KeySecurityPreference.STRONGBOX_REQUIRED);
+    } catch (final KeyManagementException expected) {
+      strongBoxThrew = true;
+    }
+    assert strongBoxThrew : "StrongBox-required must reject a software existing alias";
+  }
+
+  private static void generatedRouteUsesPerKeyMetadata() throws Exception {
+    final KeyProviderMetadata capability =
+        KeyProviderMetadata.strongBox("mixed-keystore", false);
+    final FakeBackend backend =
+        new FakeBackend(capability, KeyProviderMetadata.software("mixed-keystore"));
+    final KeystoreKeyProvider provider =
+        new KeystoreKeyProvider(backend, KeyGenParameters.builder().build());
+
+    boolean threw = false;
+    try {
+      provider.generateWithOutcome(
+          "strict-generated", IrohaKeyManager.KeySecurityPreference.STRONGBOX_REQUIRED);
+    } catch (final KeyManagementException expected) {
+      threw = true;
+    }
+    assert threw : "Requested StrongBox must not substitute for measured per-key provenance";
+
+    final org.hyperledger.iroha.android.crypto.KeyGenerationOutcome preferred =
+        provider.generateWithOutcome(
+            "preferred-generated", IrohaKeyManager.KeySecurityPreference.STRONGBOX_PREFERRED);
+    assert preferred.route()
+            == org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.SOFTWARE
+        : "Preferred generation must report the measured software route";
+  }
+
+  private static void strongBoxPreferredRetriesKeystoreWithoutStrongBox() throws Exception {
+    final StrongBoxRequestFailingBackend backend =
+        new StrongBoxRequestFailingBackend(/* strongBoxUnavailable= */ true);
+    final KeystoreKeyProvider provider =
+        new KeystoreKeyProvider(backend, KeyGenParameters.builder().build());
+
+    final org.hyperledger.iroha.android.crypto.KeyGenerationOutcome outcome =
+        provider.generateWithOutcome(
+            "preferred-keystore-fallback",
+            IrohaKeyManager.KeySecurityPreference.STRONGBOX_PREFERRED);
+
+    assert outcome.route()
+            == org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.SOFTWARE
+        : "Preferred generation should accept the software-capable Android Keystore route";
+    assert backend.requests().size() == 2 : "Preferred generation should make two attempts";
+    assert backend.requests().get(0).preferStrongBox()
+        : "The first attempt should request StrongBox";
+    assert !backend.requests().get(0).requireStrongBox()
+        : "Preferred must not turn the first attempt into a requirement";
+    assert !backend.requests().get(1).preferStrongBox()
+        : "The fallback attempt must not request StrongBox";
+    assert !backend.requests().get(1).requireStrongBox()
+        : "The fallback attempt must not require StrongBox";
+  }
+
+  private static void directAndroidBackendPolicyRetriesPreferredGenerationWithoutStrongBox()
+      throws Exception {
+    final List<KeyGenParameters> requests = new ArrayList<>();
+    final KeyPair expected = new SoftwareKeyProvider().generateEphemeral();
+    final KeyGenParameters parameters =
+        KeyGenParameters.builder().setPreferStrongBox(true).build();
+
+    final KeyGenerationResult result =
+        SystemAndroidKeystoreBackend.generateWithPreferredStrongBoxFallback(
+            parameters,
+            request -> {
+              requests.add(request);
+              if (request.preferStrongBox()) {
+                throw new KeyManagementException(
+                    "fixture key generation failure",
+                    new StrongBoxUnavailableFailure("fixture StrongBox unavailable"));
+              }
+              return new KeyGenerationResult(expected, false);
+            });
+
+    assert result.keyPair() == expected : "The direct fallback must return the weaker key";
+    assert requests.size() == 2 : "Preferred direct generation should make two attempts";
+    assert requests.get(0).preferStrongBox() : "The first direct attempt should prefer StrongBox";
+    assert !requests.get(1).preferStrongBox()
+        : "The direct fallback must not request StrongBox";
+    assert !requests.get(1).requireStrongBox()
+        : "The direct fallback must not require StrongBox";
+  }
+
+  private static void directAndroidBackendPolicyRejectsWeakerRequiredResult() throws Exception {
+    final int[] attempts = {0};
+    final KeyGenParameters parameters =
+        KeyGenParameters.builder().setRequireStrongBox(true).setPreferStrongBox(true).build();
+
+    boolean threw = false;
+    try {
+      SystemAndroidKeystoreBackend.generateWithPreferredStrongBoxFallback(
+          parameters,
+          request -> {
+            attempts[0] += 1;
+            return new KeyGenerationResult(new SoftwareKeyProvider().generateEphemeral(), false);
+          });
+    } catch (final KeyManagementException expected) {
+      threw = true;
+    }
+
+    assert threw : "Direct StrongBox-required generation must reject a weaker result";
+    assert attempts[0] == 1 : "Direct StrongBox-required generation must not retry";
+  }
+
+  private static void strongBoxPreferredDoesNotDowngradeUnrelatedGenerationFailure()
+      throws Exception {
+    final StrongBoxRequestFailingBackend backend =
+        new StrongBoxRequestFailingBackend(/* strongBoxUnavailable= */ false);
+    final KeystoreKeyProvider provider =
+        new KeystoreKeyProvider(backend, KeyGenParameters.builder().build());
+
+    boolean threw = false;
+    try {
+      provider.generateWithOutcome(
+          "preferred-unrelated-failure",
+          IrohaKeyManager.KeySecurityPreference.STRONGBOX_PREFERRED);
+    } catch (final KeyManagementException expected) {
+      threw = true;
+    }
+
+    assert threw : "Unrelated generation failures must remain fail-closed";
+    assert backend.requests().size() == 1
+        : "Unrelated generation failures must not trigger a weaker retry";
+  }
+
+  private static void preferredStrongBoxParametersRetryPlainGenerationWithoutStrongBox()
+      throws Exception {
+    final StrongBoxRequestFailingBackend backend =
+        new StrongBoxRequestFailingBackend(/* strongBoxUnavailable= */ true);
+    final KeyGenParameters parameters =
+        KeyGenParameters.builder().setPreferStrongBox(true).build();
+
+    new KeystoreKeyProvider(backend, parameters).generate("preferred-parameters-fallback");
+
+    assert backend.requests().size() == 2 : "Preferred generation should make two attempts";
+    assert backend.requests().get(0).preferStrongBox()
+        : "The first attempt should request StrongBox";
+    assert !backend.requests().get(1).preferStrongBox()
+        : "The fallback attempt must not request StrongBox";
+    assert !backend.requests().get(1).requireStrongBox()
+        : "The fallback attempt must not require StrongBox";
+  }
+
+  private static void strongBoxRequiredRejectsGenerationFailureWithoutFallback()
+      throws Exception {
+    final StrongBoxRequestFailingBackend backend =
+        new StrongBoxRequestFailingBackend(/* strongBoxUnavailable= */ true);
+    final IrohaKeyManager manager =
+        IrohaKeyManager.fromProviders(
+            List.of(
+                new KeystoreKeyProvider(backend, KeyGenParameters.builder().build()),
+                new SoftwareKeyProvider()));
+
+    boolean threw = false;
+    try {
+      manager.generateOrLoad(
+          "required-no-fallback", IrohaKeyManager.KeySecurityPreference.STRONGBOX_REQUIRED);
+    } catch (final KeyManagementException expected) {
+      threw = true;
+    }
+
+    assert threw : "StrongBox-required generation must remain fail-closed";
+    assert backend.requests().size() == 1 : "StrongBox-required generation must not retry";
+    assert backend.requests().get(0).requireStrongBox()
+        : "The required attempt must require StrongBox";
+    assert backend.requests().get(0).preferStrongBox()
+        : "The required attempt should select StrongBox without permitting fallback";
+  }
+
+  private static void verifiedStrongBoxExistingAliasRemainsAccepted() throws Exception {
+    final KeyProviderMetadata strongBox =
+        KeyProviderMetadata.strongBox("mixed-keystore", false);
+    final FakeBackend backend = new FakeBackend(strongBox, strongBox);
+    final KeyPair existing =
+        backend.generate("strongbox-existing", KeyGenParameters.builder().build()).keyPair();
+    final IrohaKeyManager manager =
+        IrohaKeyManager.fromProviders(
+            List.of(new KeystoreKeyProvider(backend, KeyGenParameters.builder().build())));
+
+    final KeyPair loaded =
+        manager.generateOrLoad(
+            "strongbox-existing", IrohaKeyManager.KeySecurityPreference.STRONGBOX_REQUIRED);
+
+    assert loaded == existing : "Verified per-key StrongBox provenance must remain accepted";
+  }
+
+  private static void genericProviderCapabilityIsNotPerKeyProof() throws Exception {
+    final KeyPair existing = new SoftwareKeyProvider().generateEphemeral();
+    final KeyProviderMetadata capability =
+        KeyProviderMetadata.strongBox("capability-only", false);
+
+    for (final boolean loadExisting : new boolean[] {true, false}) {
+      final IrohaKeyManager manager =
+          IrohaKeyManager.fromProviders(
+              List.of(new CapabilityOnlyProvider(capability, loadExisting ? existing : null)));
+      boolean threw = false;
+      try {
+        manager.generateOrLoad(
+            "capability-only", IrohaKeyManager.KeySecurityPreference.STRONGBOX_REQUIRED);
+      } catch (final KeyManagementException expected) {
+        threw = true;
+      }
+      assert threw : "Provider capability must not prove a loaded or generated key's route";
+    }
+  }
+
+  private static void withPreferenceRetainsHardwareRequired() throws Exception {
+    final FakeBackend backend =
+        new FakeBackend(
+            KeyProviderMetadata.strongBox("mixed-keystore", false),
+            KeyProviderMetadata.software("mixed-keystore"));
+    final KeystoreKeyProvider provider =
+        new KeystoreKeyProvider(backend, KeyGenParameters.builder().build())
+            .withPreference(IrohaKeyManager.KeySecurityPreference.HARDWARE_REQUIRED);
+
+    boolean threw = false;
+    try {
+      provider.generate("strict-default");
+    } catch (final KeyManagementException expected) {
+      threw = true;
+    }
+    assert threw : "withPreference(HARDWARE_REQUIRED) must govern plain generate calls";
+  }
+
   private static void strongBoxPreferredChoosesStrongBoxWhenAvailable() throws Exception {
     final FakeBackend teeBackend =
         new FakeBackend(KeyProviderMetadata.trustedEnvironment("fake-tee-backend"));
@@ -546,13 +917,21 @@ public final class KeystoreKeyProviderTests {
     private final ConcurrentMap<String, KeyPair> keys = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, KeyAttestation> attestations = new ConcurrentHashMap<>();
     private final KeyProviderMetadata metadata;
+    private final KeyProviderMetadata keyMetadata;
     private final SoftwareKeyProvider delegate = new SoftwareKeyProvider();
     private final AtomicInteger attestationReads = new AtomicInteger();
     private final AtomicInteger attestationGenerations = new AtomicInteger();
     private volatile KeyGenParameters lastParameters;
+    private volatile boolean failAttestationReads;
 
     private FakeBackend(final KeyProviderMetadata metadata) {
+      this(metadata, metadata);
+    }
+
+    private FakeBackend(
+        final KeyProviderMetadata metadata, final KeyProviderMetadata keyMetadata) {
       this.metadata = metadata;
+      this.keyMetadata = keyMetadata;
     }
 
     @Override
@@ -582,13 +961,22 @@ public final class KeystoreKeyProviderTests {
     }
 
     @Override
+    public KeyProviderMetadata keyMetadata(final String alias, final KeyPair keyPair) {
+      return keyMetadata;
+    }
+
+    @Override
     public String name() {
       return metadata.name();
     }
 
     @Override
-    public Optional<KeyAttestation> attestation(final String alias) {
+    public Optional<KeyAttestation> attestation(final String alias)
+        throws KeyManagementException {
       attestationReads.incrementAndGet();
+      if (failAttestationReads) {
+        throw new KeyManagementException("fixture attestation read failure");
+      }
       return Optional.ofNullable(attestations.get(alias));
     }
 
@@ -616,6 +1004,18 @@ public final class KeystoreKeyProviderTests {
       attestations.put(alias, attestation);
     }
 
+    void failAttestationReads() {
+      failAttestationReads = true;
+    }
+
+    void setAttestedKey(final String alias, final byte[] certificateDer) throws Exception {
+      final java.security.cert.X509Certificate certificate =
+          (java.security.cert.X509Certificate)
+              java.security.cert.CertificateFactory.getInstance("X.509")
+                  .generateCertificate(new ByteArrayInputStream(certificateDer));
+      keys.put(alias, new KeyPair(certificate.getPublicKey(), null));
+    }
+
     int attestationReads() {
       return attestationReads.get();
     }
@@ -626,6 +1026,102 @@ public final class KeystoreKeyProviderTests {
 
     KeyGenParameters lastParameters() {
       return lastParameters;
+    }
+  }
+
+  private static final class StrongBoxRequestFailingBackend implements KeystoreBackend {
+    private final boolean strongBoxUnavailable;
+    private final List<KeyGenParameters> requests = new ArrayList<>();
+    private final SoftwareKeyProvider software = new SoftwareKeyProvider();
+
+    private StrongBoxRequestFailingBackend(final boolean strongBoxUnavailable) {
+      this.strongBoxUnavailable = strongBoxUnavailable;
+    }
+
+    @Override
+    public Optional<KeyPair> load(final String alias) {
+      return Optional.empty();
+    }
+
+    @Override
+    public KeyGenerationResult generate(
+        final String alias, final KeyGenParameters parameters) throws KeyManagementException {
+      requests.add(parameters);
+      if (parameters.requireStrongBox() || parameters.preferStrongBox()) {
+        final Throwable cause =
+            strongBoxUnavailable
+                ? new StrongBoxUnavailableFailure("fixture StrongBox unavailable")
+                : new IllegalStateException("fixture unrelated keystore failure");
+        throw new KeyManagementException("fixture key generation failure", cause);
+      }
+      return new KeyGenerationResult(software.generateEphemeral(), false);
+    }
+
+    @Override
+    public KeyPair generateEphemeral(final KeyGenParameters parameters)
+        throws KeyManagementException {
+      return software.generateEphemeral();
+    }
+
+    @Override
+    public KeyProviderMetadata metadata() {
+      return KeyProviderMetadata.strongBox("failing-strongbox-keystore", false);
+    }
+
+    @Override
+    public KeyProviderMetadata keyMetadata(final String alias, final KeyPair keyPair) {
+      return KeyProviderMetadata.software("failing-strongbox-keystore");
+    }
+
+    @Override
+    public String name() {
+      return "failing-strongbox-keystore";
+    }
+
+    private List<KeyGenParameters> requests() {
+      return requests;
+    }
+  }
+
+  private static final class CapabilityOnlyProvider implements IrohaKeyManager.KeyProvider {
+    private final KeyProviderMetadata capability;
+    private final KeyPair existing;
+    private final SoftwareKeyProvider software = new SoftwareKeyProvider();
+
+    private CapabilityOnlyProvider(
+        final KeyProviderMetadata capability, final KeyPair existing) {
+      this.capability = capability;
+      this.existing = existing;
+    }
+
+    @Override
+    public Optional<KeyPair> load(final String alias) {
+      return Optional.ofNullable(existing);
+    }
+
+    @Override
+    public KeyPair generate(final String alias) throws KeyManagementException {
+      return software.generateEphemeral();
+    }
+
+    @Override
+    public KeyPair generateEphemeral() throws KeyManagementException {
+      return software.generateEphemeral();
+    }
+
+    @Override
+    public boolean isHardwareBacked() {
+      return capability.hardwareBacked();
+    }
+
+    @Override
+    public KeyProviderMetadata metadata() {
+      return capability;
+    }
+
+    @Override
+    public String name() {
+      return capability.name();
     }
   }
 
@@ -716,6 +1212,31 @@ public final class KeystoreKeyProviderTests {
 
   private static byte[] decodeBase64(final String value) {
     return Base64.getDecoder().decode(value);
+  }
+
+  private static AttestationVerifier.Builder verifierBuilder() {
+    final AndroidAttestationRevocationPolicyV1 policy =
+        AndroidAttestationRevocationTestFixtures.policy(
+            EVALUATION_TIME_EPOCH_MILLIS,
+            86_400L,
+            java.util.Collections.emptyList(),
+            java.util.Collections.emptyList());
+    return AttestationVerifier.builder(policy, EVALUATION_TIME_EPOCH_MILLIS);
+  }
+
+  private static void assertAttestationFails(final AttestationCall call) throws Exception {
+    boolean threw = false;
+    try {
+      call.run();
+    } catch (final AttestationVerificationException expected) {
+      threw = true;
+    }
+    assert threw : "Attestation verification must fail closed";
+  }
+
+  @FunctionalInterface
+  private interface AttestationCall {
+    void run() throws Exception;
   }
 
   private static byte[] hex(final String value) {

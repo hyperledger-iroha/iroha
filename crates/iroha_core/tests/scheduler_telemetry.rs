@@ -1,20 +1,9 @@
 //! Scheduler telemetry smoke tests (telemetry feature only).
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
-//! Ensures layer metrics and utilization are populated after block application.
+
+//! Checks canonical execution and explicit lane telemetry projections.
 #![allow(unused_imports)]
-
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-    num::NonZeroU32,
-    path::PathBuf,
-    str::FromStr,
-    sync::Arc,
-};
-
 use iroha_config::parameters::actual::{
-    LaneCompliance, LaneConfig as RuntimeLaneConfig, LaneRelayEmergency, NexusAxt,
-    NexusEndorsement, NexusFees, NexusStaking, NexusStorage,
+    LaneCompliance, LaneConfig as RuntimeLaneConfig, NexusEndorsement, NexusStaking, NexusStorage,
 };
 use iroha_core::{
     block::{BlockBuilder, ValidBlock},
@@ -22,35 +11,47 @@ use iroha_core::{
         GovernanceHooks, GovernanceRules, LaneManifestRegistry, LaneManifestStatus,
         ManifestValidatorBinding, RuntimeUpgradeHook,
     },
-    state::StateReadOnly,
     telemetry::LaneTeuGaugeUpdate,
 };
 use iroha_data_model::{
     nexus::{
-        DataSpaceCatalog, DataSpaceId, DataSpaceMetadata, LaneCatalog,
-        LaneConfig as ModelLaneConfig, LaneId, LaneStorageProfile, LaneVisibility,
+        DataSpaceCatalog, DataSpaceMetadata, LaneCatalog, LaneConfig as ModelLaneConfig,
+        LaneSchedulerPolicy, LaneStorageProfile, LaneVisibility,
     },
     prelude::*,
 };
-
+use iroha_model_base::domain::DomainId;
+#[cfg(feature = "telemetry")]
+use iroha_model_base::name::Name;
+use iroha_model_base::peer::PeerId;
+use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    num::{NonZeroU32, NonZeroU64},
+    path::PathBuf,
+    str::FromStr,
+    sync::Arc,
+};
 #[test]
 #[cfg(feature = "telemetry")]
 #[allow(clippy::too_many_lines)]
-fn scheduler_layer_metrics_and_utilization_populated() {
-    let chain_id = ChainId::from("chain");
-    let (alice_id, _) = iroha_test_samples::gen_account_in("wonderland");
+fn canonical_execution_does_not_populate_retired_dag_metrics() {
+    let (alice_id, alice_keypair) = iroha_test_samples::gen_account_in("wonderland");
     let (bob_id, _) = iroha_test_samples::gen_account_in("wonderland");
-    let (carol_id, _) = iroha_test_samples::gen_account_in("wonderland");
-
+    let (carol_id, carol_keypair) = iroha_test_samples::gen_account_in("wonderland");
     // World: two accounts + one asset def
     let domain_id: DomainId = DomainId::try_new("wonderland", "universal").unwrap();
     let domain: Domain = Domain::new(domain_id.clone()).build(&alice_id);
     let ad: AssetDefinition = AssetDefinition::new(
-        iroha_data_model::asset::AssetDefinitionId::new(
+        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
             DomainId::try_new("wonderland", "universal").unwrap(),
             "coin".parse().unwrap(),
         ),
+        "coin".to_owned(),
         NumericSpec::default(),
+        iroha_data_model::asset::AssetBalancePolicy::Global,
+        None,
     )
     .build(&alice_id);
     let acc_a = Account::new(alice_id.clone()).build(&alice_id);
@@ -62,146 +63,76 @@ fn scheduler_layer_metrics_and_utilization_populated() {
     let metrics = Arc::new(iroha_telemetry::metrics::Metrics::default());
     let telemetry = iroha_core::telemetry::StateTelemetry::new(metrics.clone(), true);
     let state = iroha_core::state::State::with_telemetry(world, kura, query, telemetry);
-
+    let nexus = state.nexus_snapshot();
+    state.install_lane_manifests_for_testing(&Arc::new(
+        LaneManifestRegistry::empty().rebind(&nexus.lane_catalog, &nexus.governance),
+    ));
+    let mut chain = crate::block::tests::component_chain(state);
+    let state = Arc::clone(chain.state());
+    let network_id = chain.network_id();
     // Build 3 txs with trivial conflicts to force at least two layers:
     // 1) Mint to Alice (independent)
     // 2) Transfer from Alice to Bob (depends on 1)
     // 3) Set metadata on Carol (independent)
-    let rose: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal").unwrap(),
-        "coin".parse().unwrap(),
-    );
+    let rose: AssetDefinitionId =
+        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal").unwrap(),
+            "coin".parse().unwrap(),
+        );
     let a_coin = AssetId::of(rose.clone(), alice_id.clone());
-    let tx1 = TransactionBuilder::new(chain_id.clone(), alice_id.clone())
-        .with_instructions([Mint::asset_numeric(10_u32, a_coin.clone())])
-        .sign(iroha_test_samples::ALICE_KEYPAIR.private_key());
-    let tx2 = TransactionBuilder::new(chain_id.clone(), alice_id.clone())
-        .with_instructions([Transfer::asset_numeric(
-            a_coin.clone(),
-            5_u32,
-            bob_id.clone(),
-        )])
-        .sign(iroha_test_samples::ALICE_KEYPAIR.private_key());
-    let tx3 = TransactionBuilder::new(chain_id.clone(), carol_id.clone())
-        .with_instructions([SetKeyValue::account(
-            carol_id.clone(),
-            "k".parse().unwrap(),
-            iroha_primitives::json::Json::new("v"),
-        )])
-        .sign(iroha_test_samples::ALICE_KEYPAIR.private_key());
-
-    let acc: Vec<_> = vec![tx1, tx2, tx3]
-        .into_iter()
-        .map(|t| iroha_core::tx::AcceptedTransaction::new_unchecked(Cow::Owned(t)))
-        .collect();
-    let new_block = BlockBuilder::new(acc)
-        .chain(0, None)
-        .sign(iroha_test_samples::ALICE_KEYPAIR.private_key())
-        .unpack(|_| {});
-    let mut sb = state.block(new_block.header());
-    let vb = ValidBlock::validate_unchecked(new_block.into(), &mut sb).unpack(|_| {});
-    let cb = vb.commit_unchecked().unpack(|_| {});
-    let _events = sb.apply_without_execution(&cb, Vec::new());
-
-    // Assert telemetry populated
-    let m = Arc::clone(&metrics);
+    let tx1 = TransactionBuilder::new(
+        network_id,
+        alice_id.clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Mint::asset_quantity(10_u32, a_coin.clone())])
+    .sign(alice_keypair.private_key());
+    let tx2 = TransactionBuilder::new(
+        network_id,
+        alice_id.clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Transfer::asset_quantity(
+        a_coin.clone(),
+        5_u32,
+        bob_id.clone(),
+    )])
+    .sign(alice_keypair.private_key());
+    let tx3 = TransactionBuilder::new(
+        network_id,
+        carol_id.clone(),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([SetKeyValue::account(
+        carol_id.clone(),
+        "k".parse().unwrap(),
+        iroha_primitives::json::Json::new("v"),
+    )])
+    .sign(carol_keypair.private_key());
+    chain.commit(vec![tx1, tx2, tx3]);
+    let cb = chain.committed(chain.height());
     assert!(
-        m.pipeline_layer_count.get() >= 1,
-        "layer count should be set"
+        cb.block()
+            .output_results()
+            .all(|result| result.as_ref().is_ok())
     );
-    // Utilization pct is 0..100
-    let util = m.pipeline_scheduler_utilization_pct.get();
-    assert!(util <= 100, "utilization pct must be <= 100");
-    // Peak width >= 1, and average width <= peak
-    let peak = m.pipeline_peak_layer_width.get();
-    let avg = m.pipeline_layer_avg_width.get();
-    if peak > 0 {
-        assert!(avg <= peak, "avg width must be <= peak width");
-    }
-    let lane_label = LaneId::SINGLE.as_u32().to_string();
-    let gauge_capacity = m
-        .nexus_scheduler_lane_teu_capacity
-        .with_label_values(&[lane_label.as_str()])
-        .get();
-    let gauge_starvation = m
-        .nexus_scheduler_starvation_bound_slots
-        .with_label_values(&[lane_label.as_str()])
-        .get();
-    let lane_snapshots = m
-        .nexus_scheduler_lane_teu_status
-        .read()
-        .expect("lane TEU cache poisoned");
-    let lane_snapshot = lane_snapshots
-        .get(&LaneId::SINGLE.as_u32())
-        .expect("lane snapshot missing");
-    assert_eq!(lane_snapshot.capacity, gauge_capacity);
-    assert_eq!(lane_snapshot.starvation_bound_slots, gauge_starvation);
-    assert!(
-        !lane_snapshot.manifest_required,
-        "default lane should not require a manifest"
-    );
-    assert!(
-        lane_snapshot.manifest_ready,
-        "default lane should report manifest ready"
-    );
-    assert!(lane_snapshot.manifest_path.is_none());
-    assert!(lane_snapshot.manifest_validators.is_empty());
-    assert!(lane_snapshot.manifest_quorum.is_none());
-    assert!(lane_snapshot.manifest_protected_namespaces.is_empty());
-    assert!(lane_snapshot.manifest_runtime_upgrade.is_none());
-    assert!(
-        lane_snapshot.layer_count >= 1,
-        "lane layer count should be populated"
-    );
-    assert!(
-        lane_snapshot.peak_layer_width >= lane_snapshot.avg_layer_width,
-        "peak width must be >= avg width"
-    );
-    assert!(
-        lane_snapshot.scheduler_utilization_pct <= 100,
-        "lane utilization pct must be <= 100"
-    );
-    assert_eq!(
-        lane_snapshot.layer_width_buckets.as_slice()[7],
-        lane_snapshot.layer_count,
-        "histogram upper bucket should equal layer count"
-    );
-    let dataspace_label = lane_snapshot.dataspace_id.to_string();
-    let block_height_metric = m
-        .nexus_lane_block_height
-        .with_label_values(&[lane_label.as_str(), dataspace_label.as_str()])
-        .get();
-    assert_eq!(
-        block_height_metric, lane_snapshot.block_height,
-        "block height gauge should reflect lane snapshot height"
-    );
-    let finality_lag_metric = m
-        .nexus_lane_finality_lag_slots
-        .with_label_values(&[lane_label.as_str(), dataspace_label.as_str()])
-        .get();
-    assert_eq!(
-        finality_lag_metric, lane_snapshot.finality_lag_slots,
-        "finality lag gauge should mirror lane snapshot lag"
-    );
-    assert_eq!(
-        m.nexus_scheduler_dataspace_teu_backlog
-            .with_label_values(&[lane_label.as_str(), "0"])
-            .get(),
-        0
-    );
+    assert_eq!(state.view().height(), 2);
+    // The sole execution owner serializes canonical outputs. DAG scheduling
+    // counters must not pretend that detached scheduling ran on this path.
+    assert_eq!(metrics.pipeline_layer_count.get(), 0);
+    assert_eq!(metrics.pipeline_peak_layer_width.get(), 0);
+    assert_eq!(metrics.pipeline_layer_avg_width.get(), 0);
+    assert_eq!(metrics.pipeline_scheduler_utilization_pct.get(), 0);
 }
-
 #[test]
 #[cfg(feature = "telemetry")]
 #[allow(clippy::too_many_lines)]
 fn nexus_lane_and_dataspace_metadata_exposed() {
+    use iroha_primitives::nonzero;
     use iroha_telemetry::metrics::Metrics;
-    use nonzero_ext::nonzero;
-
     let metrics = Arc::new(Metrics::default());
     let telemetry = iroha_core::telemetry::StateTelemetry::new(metrics.clone(), true);
-
-    let mut lane_core = ModelLaneConfig {
+    let lane_core = ModelLaneConfig {
         id: LaneId::new(0),
         dataspace_id: DataSpaceId::new(7),
         alias: "core".to_string(),
@@ -210,15 +141,12 @@ fn nexus_lane_and_dataspace_metadata_exposed() {
         governance: Some("parliament".to_string()),
         settlement: Some("xor".to_string()),
         storage: LaneStorageProfile::FullReplica,
+        scheduler: Some(LaneSchedulerPolicy::new(
+            Some(NonZeroU64::new(4096).expect("positive capacity")),
+            Some(NonZeroU64::new(33).expect("positive starvation bound")),
+        )),
         ..ModelLaneConfig::default()
     };
-    lane_core
-        .metadata
-        .insert("scheduler.teu_capacity".to_string(), "4096".to_string());
-    lane_core.metadata.insert(
-        "scheduler.starvation_bound_slots".to_string(),
-        "33".to_string(),
-    );
     let lane_ops = ModelLaneConfig {
         id: LaneId::new(1),
         dataspace_id: DataSpaceId::new(11),
@@ -244,15 +172,13 @@ fn nexus_lane_and_dataspace_metadata_exposed() {
     let dataspace_catalog =
         DataSpaceCatalog::new(vec![primary_dataspace.clone(), secondary_dataspace.clone()])
             .expect("dataspace catalog");
-
     telemetry.set_nexus_catalogs(&lane_catalog, &dataspace_catalog);
-
     telemetry.record_nexus_scheduler_lane_teu(
         LaneId::new(0),
         iroha_core::telemetry::LaneTeuGaugeUpdate {
             capacity: 4_096,
             committed: 512,
-            buckets: iroha_telemetry::metrics::NexusLaneTeuBuckets {
+            buckets: iroha_torii_shared::status::NexusLaneTeuBuckets {
                 floor: 256,
                 headroom: 512,
                 must_serve: 0,
@@ -262,7 +188,6 @@ fn nexus_lane_and_dataspace_metadata_exposed() {
             starvation_bound_slots: 10,
         },
     );
-
     telemetry.record_nexus_scheduler_dataspace_teu(
         LaneId::new(0),
         DataSpaceId::new(7),
@@ -272,7 +197,6 @@ fn nexus_lane_and_dataspace_metadata_exposed() {
             virtual_finish: 11,
         },
     );
-
     let lane_snapshot = metrics
         .nexus_scheduler_lane_teu_status
         .read()
@@ -290,7 +214,6 @@ fn nexus_lane_and_dataspace_metadata_exposed() {
     assert_eq!(lane_snapshot.settlement.as_deref(), Some("xor"));
     assert_eq!(lane_snapshot.scheduler_teu_capacity_override, Some(4_096));
     assert_eq!(lane_snapshot.scheduler_starvation_bound_override, Some(33));
-
     let dataspace_snapshot = metrics
         .nexus_scheduler_dataspace_teu_status
         .read()
@@ -303,15 +226,12 @@ fn nexus_lane_and_dataspace_metadata_exposed() {
         dataspace_snapshot.description.as_deref(),
         Some("Primary execution dataspace")
     );
-
     telemetry.inc_nexus_scheduler_lane_teu_deferral(LaneId::new(0), "cap_exceeded", 5);
-
     let deferral_metric = metrics
         .nexus_scheduler_lane_teu_deferral_total
         .with_label_values(&["0", "cap_exceeded"])
         .get();
     assert_eq!(deferral_metric, 5);
-
     let lane_snapshot_updated = metrics
         .nexus_scheduler_lane_teu_status
         .read()
@@ -320,14 +240,12 @@ fn nexus_lane_and_dataspace_metadata_exposed() {
         .cloned()
         .expect("lane snapshot missing after deferral update");
     assert_eq!(lane_snapshot_updated.deferrals.cap_exceeded, 5);
-
     // Trim catalogs so the secondary lane/dataspace disappear and caches drop stale entries.
     let trimmed_lane_catalog =
         LaneCatalog::new(nonzero!(2_u32), vec![lane_core.clone()]).expect("trimmed lane catalog");
     let trimmed_dataspace_catalog =
         DataSpaceCatalog::new(vec![primary_dataspace.clone()]).expect("trimmed dataspace catalog");
     telemetry.set_nexus_catalogs(&trimmed_lane_catalog, &trimmed_dataspace_catalog);
-
     let stale_lane_snapshot = metrics
         .nexus_scheduler_lane_teu_status
         .read()
@@ -338,7 +256,6 @@ fn nexus_lane_and_dataspace_metadata_exposed() {
         stale_lane_snapshot.is_none(),
         "secondary lane entry should be purged when catalog shrinks"
     );
-
     let stale_dataspace_snapshot = metrics
         .nexus_scheduler_dataspace_teu_status
         .read()
@@ -350,19 +267,16 @@ fn nexus_lane_and_dataspace_metadata_exposed() {
         "stale dataspace pair should be removed"
     );
 }
-
 #[test]
 #[cfg(feature = "telemetry")]
 fn lane_manifest_details_exposed_via_telemetry() {
     let (metrics, telemetry, validators, allowed_ids) = governance_lane_setup();
     install_governance_manifest(&telemetry, &validators, &allowed_ids);
-
     let governance_sealed = metrics
         .nexus_lane_governance_sealed
         .with_label_values(&["governance"])
         .get();
     assert_eq!(governance_sealed, 0);
-
     telemetry.record_nexus_scheduler_lane_teu(
         LaneId::new(1),
         LaneTeuGaugeUpdate {
@@ -371,22 +285,18 @@ fn lane_manifest_details_exposed_via_telemetry() {
             ..LaneTeuGaugeUpdate::default()
         },
     );
-
     assert_governance_manifest_snapshot(metrics.as_ref(), &validators, &allowed_ids);
     clear_governance_manifest(&telemetry);
-
     let governance_sealed_after_loss = metrics
         .nexus_lane_governance_sealed
         .with_label_values(&["governance"])
         .get();
     assert_eq!(governance_sealed_after_loss, 1);
 }
-
 #[test]
 #[cfg(feature = "telemetry")]
 fn sealed_lane_gauges_reset_when_lane_removed() {
     let (metrics, telemetry, _validators, _allowed_ids) = governance_lane_setup();
-
     // Simulate a governance lane that is still sealed (manifest missing).
     clear_governance_manifest(&telemetry);
     let sealed_before = metrics
@@ -394,7 +304,6 @@ fn sealed_lane_gauges_reset_when_lane_removed() {
         .with_label_values(&["governance"])
         .get();
     assert_eq!(sealed_before, 1);
-
     // Lane disappears from the registry; the gauges should be reset.
     telemetry.record_lane_governance_statuses(&[]);
     let sealed_after = metrics
@@ -412,15 +321,12 @@ fn sealed_lane_gauges_reset_when_lane_removed() {
         "cached sealed alias list should be cleared"
     );
 }
-
 #[test]
 #[cfg(feature = "telemetry")]
 fn lane_catalog_size_reflected_in_metric() {
     use iroha_telemetry::metrics::Metrics;
-
     let metrics = Arc::new(Metrics::default());
     let telemetry = iroha_core::telemetry::StateTelemetry::new(metrics.clone(), true);
-
     let initial_catalog = LaneCatalog::new(
         NonZeroU32::new(3).expect("non-zero"),
         vec![
@@ -443,13 +349,11 @@ fn lane_catalog_size_reflected_in_metric() {
     )
     .expect("lane catalog");
     telemetry.set_nexus_catalogs(&initial_catalog, &DataSpaceCatalog::default());
-
     assert_eq!(
         metrics.nexus_lane_configured_total.get(),
         3,
         "gauge should reflect initial lane count"
     );
-
     let trimmed_catalog = LaneCatalog::new(
         NonZeroU32::new(2).expect("non-zero"),
         vec![
@@ -467,14 +371,12 @@ fn lane_catalog_size_reflected_in_metric() {
     )
     .expect("lane catalog");
     telemetry.set_nexus_catalogs(&trimmed_catalog, &DataSpaceCatalog::default());
-
     assert_eq!(
         metrics.nexus_lane_configured_total.get(),
         2,
         "gauge should update when the lane catalog shrinks"
     );
 }
-
 #[cfg(feature = "telemetry")]
 fn governance_lane_setup() -> (
     Arc<iroha_telemetry::metrics::Metrics>,
@@ -483,7 +385,6 @@ fn governance_lane_setup() -> (
     BTreeSet<String>,
 ) {
     use iroha_telemetry::metrics::Metrics;
-
     let metrics = Arc::new(Metrics::default());
     let telemetry = iroha_core::telemetry::StateTelemetry::new(metrics.clone(), true);
     let lane_catalog = LaneCatalog::new(
@@ -493,6 +394,7 @@ fn governance_lane_setup() -> (
             ModelLaneConfig {
                 id: LaneId::new(1),
                 alias: "governance".to_string(),
+                dataspace_id: DataSpaceId::new(1),
                 visibility: LaneVisibility::Restricted,
                 lane_type: Some("governance".to_string()),
                 governance: Some("parliament".to_string()),
@@ -501,8 +403,17 @@ fn governance_lane_setup() -> (
         ],
     )
     .expect("lane catalog");
-    telemetry.set_nexus_catalogs(&lane_catalog, &DataSpaceCatalog::default());
-
+    let dataspace_catalog = DataSpaceCatalog::new(vec![
+        DataSpaceMetadata::default(),
+        DataSpaceMetadata {
+            id: DataSpaceId::new(1),
+            alias: "gov".to_string(),
+            description: Some("Governance dataspace".to_string()),
+            fault_tolerance: 1,
+        },
+    ])
+    .expect("dataspace catalog");
+    telemetry.set_nexus_catalogs(&lane_catalog, &dataspace_catalog);
     let validators = vec![
         iroha_test_samples::ALICE_ID.clone(),
         iroha_test_samples::BOB_ID.clone(),
@@ -510,24 +421,24 @@ fn governance_lane_setup() -> (
     let allowed_ids = ["upgrade-1".to_string(), "upgrade-2".to_string()]
         .into_iter()
         .collect::<BTreeSet<_>>();
-
     (metrics, telemetry, validators, allowed_ids)
 }
-
 #[cfg(feature = "telemetry")]
 fn governance_rules(validators: &[AccountId], allowed_ids: &BTreeSet<String>) -> GovernanceRules {
     let protected_namespaces = ["governance", "treasury"]
         .into_iter()
         .map(|ns| Name::from_str(ns).expect("namespace"))
         .collect::<BTreeSet<_>>();
-    let validator_bindings = validators
+    let mut validator_bindings = validators
         .iter()
-        .map(|validator| ManifestValidatorBinding {
+        .enumerate()
+        .map(|(index, validator)| ManifestValidatorBinding {
             validator: validator.clone(),
-            peer_id: PeerId::from(validator.signatory().clone()),
-            torii_url: None,
+            peer_id: PeerId::from(validator.expect_single_signatory().clone()),
+            torii_url: Some(format!("https://validator-{}.test", index + 1)),
         })
-        .collect();
+        .collect::<Vec<_>>();
+    validator_bindings.reverse();
     GovernanceRules {
         version: 1,
         validators: validators.to_vec(),
@@ -541,11 +452,9 @@ fn governance_rules(validators: &[AccountId], allowed_ids: &BTreeSet<String>) ->
                 metadata_key: Some(Name::from_str("upgrade_id").expect("metadata key")),
                 allowed_ids: Some(allowed_ids.clone()),
             }),
-            unknown: BTreeMap::new(),
         },
     }
 }
-
 #[cfg(feature = "telemetry")]
 fn install_governance_manifest(
     telemetry: &iroha_core::telemetry::StateTelemetry,
@@ -557,7 +466,7 @@ fn install_governance_manifest(
         LaneManifestStatus {
             lane: LaneId::new(1),
             alias: "governance".to_string(),
-            dataspace: DataSpaceId::UNIVERSAL,
+            dataspace: DataSpaceId::new(1),
             visibility: LaneVisibility::Restricted,
             storage: LaneStorageProfile::FullReplica,
             governance: Some("parliament".to_string()),
@@ -568,7 +477,6 @@ fn install_governance_manifest(
     )]));
     telemetry.set_lane_manifest_registry(Arc::new(registry));
 }
-
 #[cfg(feature = "telemetry")]
 fn clear_governance_manifest(telemetry: &iroha_core::telemetry::StateTelemetry) {
     let registry = LaneManifestRegistry::from_statuses(BTreeMap::from([(
@@ -576,7 +484,7 @@ fn clear_governance_manifest(telemetry: &iroha_core::telemetry::StateTelemetry) 
         LaneManifestStatus {
             lane: LaneId::new(1),
             alias: "governance".to_string(),
-            dataspace: DataSpaceId::UNIVERSAL,
+            dataspace: DataSpaceId::new(1),
             visibility: LaneVisibility::Restricted,
             storage: LaneStorageProfile::FullReplica,
             governance: Some("parliament".to_string()),
@@ -587,7 +495,6 @@ fn clear_governance_manifest(telemetry: &iroha_core::telemetry::StateTelemetry) 
     )]));
     telemetry.set_lane_manifest_registry(Arc::new(registry));
 }
-
 #[cfg(feature = "telemetry")]
 fn assert_governance_manifest_snapshot(
     metrics: &iroha_telemetry::metrics::Metrics,
@@ -613,6 +520,30 @@ fn assert_governance_manifest_snapshot(
         .map(std::string::ToString::to_string)
         .collect::<Vec<_>>();
     assert_eq!(lane_snapshot.manifest_validators, expected_validators);
+    let mut expected_bindings = validators
+        .iter()
+        .enumerate()
+        .map(|(index, validator)| {
+            (
+                validator.to_string(),
+                PeerId::from(validator.expect_single_signatory().clone()).to_string(),
+                Some(format!("https://validator-{}.test", index + 1)),
+            )
+        })
+        .collect::<Vec<_>>();
+    expected_bindings.sort();
+    let observed_bindings = lane_snapshot
+        .manifest_validator_bindings
+        .iter()
+        .map(|binding| {
+            (
+                binding.validator.clone(),
+                binding.peer_id.clone(),
+                binding.torii_url.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(observed_bindings, expected_bindings);
     assert_eq!(lane_snapshot.manifest_quorum, Some(2));
     assert_eq!(
         lane_snapshot.manifest_protected_namespaces,
@@ -627,20 +558,18 @@ fn assert_governance_manifest_snapshot(
     let expected_ids = allowed_ids.iter().cloned().collect::<Vec<_>>();
     assert_eq!(hook.allowed_ids, expected_ids);
 }
-
 #[test]
 #[cfg(feature = "telemetry")]
 fn nexus_config_diff_counter_and_event_emitted() {
     use iroha_config::parameters::actual::{
         Autoscale, Commit, Da, Fusion, GovernanceCatalog, LaneRegistry, LaneRoutingMatcher,
-        LaneRoutingPolicy, LaneRoutingRule, Nexus, NexusAxt,
+        LaneRoutingPolicy, LaneRoutingRule, Nexus, NexusAtomicPrivateSettlement, NexusAxt,
+        NexusHfSharedLeases,
     };
-    use nonzero_ext::nonzero;
+    use iroha_primitives::nonzero;
     use norito::json::to_string as to_json_string;
-
     let metrics = Arc::new(iroha_telemetry::metrics::Metrics::default());
     let telemetry = iroha_core::telemetry::StateTelemetry::new(metrics.clone(), true);
-
     let lane_catalog = LaneCatalog::new(
         nonzero!(2_u32),
         vec![
@@ -648,6 +577,7 @@ fn nexus_config_diff_counter_and_event_emitted() {
             ModelLaneConfig {
                 id: LaneId::new(1),
                 alias: "governance".to_string(),
+                dataspace_id: DataSpaceId::new(1),
                 visibility: LaneVisibility::Restricted,
                 lane_type: Some("governance".to_string()),
                 ..ModelLaneConfig::default()
@@ -672,45 +602,41 @@ fn nexus_config_diff_counter_and_event_emitted() {
             lane: LaneId::new(1),
             dataspace: Some(DataSpaceId::new(1)),
             matcher: LaneRoutingMatcher {
-                account: Some("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB".to_string()),
+                account: Some("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV".to_string()),
                 ..LaneRoutingMatcher::default()
             },
         }],
     };
-
     let registry = LaneRegistry {
         poll_interval: std::time::Duration::from_secs(120),
         ..LaneRegistry::default()
     };
-
     let governance = GovernanceCatalog {
         default_module: Some("parliament".to_string()),
         ..GovernanceCatalog::default()
     };
-
     let fusion = Fusion {
         floor_teu: 5_000,
         ..Fusion::default()
     };
-
     let da = Da {
         sample_size_base: nonzero!(80_u16),
         ..Da::default()
     };
-
     let nexus = Nexus {
-        enabled: true,
         storage: NexusStorage::default(),
         staking: NexusStaking::default(),
-        fees: NexusFees::default(),
-        hf_shared_leases: Default::default(),
-        uploaded_models: Default::default(),
+        fees: iroha_config::parameters::defaults::nexus::fees::genesis_policy(),
+        hf_shared_leases: NexusHfSharedLeases::default(),
         endorsement: NexusEndorsement::default(),
         axt: NexusAxt::default(),
-        lane_relay_emergency: LaneRelayEmergency::default(),
+        atomic_private_settlement: NexusAtomicPrivateSettlement::default(),
         lane_config: RuntimeLaneConfig::from_catalog(&lane_catalog),
+        configured_lane_catalog: lane_catalog.clone(),
         lane_catalog,
+        configured_dataspace_catalog: dataspace_catalog.clone(),
         dataspace_catalog,
+        dataspace_fee_sponsor_program_ids: BTreeMap::new(),
         routing_policy,
         registry,
         governance,
@@ -719,8 +645,8 @@ fn nexus_config_diff_counter_and_event_emitted() {
         autoscale: Autoscale::default(),
         commit: Commit::default(),
         da,
+        legacy_genesis: None,
     };
-
     let event = telemetry
         .record_nexus_config_diff(&nexus)
         .expect("diff event expected");
@@ -729,7 +655,6 @@ fn nexus_config_diff_counter_and_event_emitted() {
         event_json.contains("nexus.lane_catalog.count"),
         "diff event should mention lane catalog count"
     );
-
     let counter = metrics
         .nexus_config_diff_total
         .with_label_values(&["nexus.lane_catalog.count", "active"])

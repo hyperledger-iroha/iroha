@@ -9,6 +9,8 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+import { verifyNativeBinding } from "../src/native.js";
+import { probeNativeBindingExports } from "./copy-native.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const JS_DIR = path.resolve(SCRIPT_DIR, "..");
@@ -79,7 +81,8 @@ export async function recordReleaseProvenance(options = {}) {
     packEntries: entries.length,
   };
 
-  const nativeInfo = await collectNativeInfo(JS_DIR);
+  const nativeInfoProvider = options.nativeInfoProvider ?? collectNativeInfo;
+  const nativeInfo = await nativeInfoProvider(JS_DIR, gitDescribe);
   if (nativeInfo) {
     metadata.native = nativeInfo;
   }
@@ -123,7 +126,7 @@ export async function recordReleaseProvenance(options = {}) {
 async function defaultPackRunner({ packDir }) {
   const { stdout } = await runCommand(
     "npm",
-    ["pack", "--json", "--pack-destination", packDir],
+    ["pack", "--ignore-scripts", "--json", "--pack-destination", packDir],
     { cwd: JS_DIR },
   );
   const trimmed = stdout.trim();
@@ -222,37 +225,41 @@ function isMainModule() {
   return invoked === self;
 }
 
-async function collectNativeInfo(jsDir) {
+async function collectNativeInfo(jsDir, expectedSourceRevision) {
   const nativePath = path.join(jsDir, "native", "iroha_js_host.node");
   const manifestPath = path.join(jsDir, "native", "iroha_js_host.checksums.json");
   if (!(await exists(nativePath))) {
     return null;
   }
   const stat = await fs.stat(nativePath);
-  const sha256 = await hashFile(nativePath, "sha256");
+  const verification = verifyNativeBinding(nativePath, { manifestPath });
+  if (!verification.ok) {
+    throw new Error(
+      `Native release evidence failed checksum verification (${verification.status})`,
+    );
+  }
+  if (
+    verification.sourceTreeClean !== true ||
+    verification.sourceGitRevision !== expectedSourceRevision
+  ) {
+    throw new Error(
+      "Native release evidence must come from the exact clean release source revision",
+    );
+  }
+  const bridgeAbiVersion = probeNativeBindingExports(nativePath);
+  const sha256 = verification.sha256;
   const sha512 = await hashFile(nativePath, "sha512");
   const platformKey = `${process.platform}-${process.arch}`;
-  let expectedSha256 = null;
-  let manifestEntries = null;
-  if (await exists(manifestPath)) {
-    try {
-      const raw = JSON.parse(await fs.readFile(manifestPath, "utf8"));
-      manifestEntries = raw?.entries ?? raw;
-      expectedSha256 =
-        manifestEntries?.[platformKey]?.sha256 ??
-        manifestEntries?.[platformKey.toLowerCase()]?.sha256 ??
-        null;
-    } catch {
-      expectedSha256 = null;
-    }
-  }
   return {
     filename: path.basename(nativePath),
     relativePath: path.relative(REPO_ROOT, nativePath),
     size: stat.size,
     sha256,
     sha512,
-    expectedSha256,
+    expectedSha256: verification.expectedSha256,
+    bridgeAbiVersion,
+    sourceGitRevision: verification.sourceGitRevision,
+    sourceTreeClean: verification.sourceTreeClean,
     platform: platformKey,
     manifestFilename: (await exists(manifestPath)) ? path.basename(manifestPath) : null,
   };

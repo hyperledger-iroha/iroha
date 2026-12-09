@@ -10,15 +10,21 @@ kagami docker [OPTIONS] --peers <COUNT> --config-dir <DIR> --image <NAME> --out-
 
 ### Options
 
-- `-p, --peers <COUNT>`: Specifies the number of peer services in the configuration.
+- `-p, --peers <COUNT>`: Specifies an exact Sumeragi `3f + 1` validator
+  committee in the supported range 4 through 31.
 
-- `-s, --seed <SEED>`: Sets the UTF-8 seed for deterministic key-generation.
+- `-s, --seed <SEED>`: Enables deterministic development mode.
+  - This mode generates validator identities from the public seed and requires the three
+    `IROHA_GENESIS_*_FILE` source paths when Compose is evaluated.
+  - Omit this option for the normal prepared-bundle workflow. There is no implicit random
+    identity generation.
 
 - `-H, --healthcheck`: Includes a healthcheck for every service in the configuration. 
   - Healthchecks use predefined settings. 
   - For more details on healthcheck configuration in Docker Compose files, see: [Docker Compose Healthchecks](https://docs.docker.com/compose/compose-file/compose-file-v3/#healthcheck).
 
 - `    --peer-config <FILE>`: Loads peer overrides from a TOML file.
+  - This option is development-only and requires `--seed`.
   - The file provides the human-readable service names and external port mappings for each peer.
   - Example:
     ```toml
@@ -34,15 +40,138 @@ kagami docker [OPTIONS] --peers <COUNT> --config-dir <DIR> --image <NAME> --out-
     ```
   - The number of entries must match `--peers`.
 
-- `-c, --config-dir <DIR>`: Sets the directory with Iroha configuration. 
-  - It will be mapped to a volume for each container. 
-  - The directory should contain `genesis.json`. If you plan to upgrade the executor at genesis,
-    include the executor bytecode file and reference it from `genesis.json`.
+- `-c, --config-dir <DIR>`: Selects the authoritative prepared bundle.
+  - Normal mode requires `genesis.json`, exactly `peer0.toml` through `peerN.toml`,
+    `genesis.signed.nrt`, `genesis.public_key`, and `genesis.expected_hash`.
+  - Kagami reads each source config without ambient environment overrides and
+    rejects `extends`. It verifies the canonical signed body and signer, checks
+    that every instruction batch exactly realizes the bound `genesis.json`
+    manifest (including the staging-derived consensus commitment), then
+    requires every peer config's chain, verifier key, exact hash, trusted
+    roster, validator identity, and PoP map to agree exactly with the signed
+    `RegisterPeerWithPop` roster.
+  - With `--seed`, only `genesis.json` is used for policy validation.
+  - Kagami derives a content-addressed, container-safe projection from each
+    validated `peerN.toml` and mounts it as the `/config/peer.toml` Compose
+    secret. Before publication it reparses the projection without ambient
+    overrides or inheritance and proves that the Sumeragi fingerprint,
+    deterministic execution policy, and Nexus/AMX consensus context are
+    unchanged. The launcher passes the projection's BLAKE3 digest to `irohad`,
+    which reads, hashes, and parses the same bytes at startup.
+  - Projection of a flat peer config (Sora network bundles) rewrites durable
+    paths to `/storage` and public auxiliary paths to `/config/runtime`. Private
+    Torii account-onboarding and faucet key files are mounted as dedicated
+    Compose secrets; their bytes never appear in Compose YAML or environment
+    variables. Byte-exact public policy assets, including binary Norito inputs,
+    are interned by digest, stored as base64 Compose configs, and decoded into
+    `/config/runtime` before `iroha3d` starts.
+  - A peer config that sets `data_dir` (as `kagami localnet generate` writes
+    it) is rendered in container form instead. See
+    [Node data directories](#node-data-directories).
+  - The source peer configs, source manifest, genesis private signing key, and
+    client credentials are never mounted, and the bundle directory itself never
+    is: a `data_dir` validator mounts only its own node data directory. Prepared
+    mode also fails closed when a requested transport, CIDR filter, or
+    helper-service mode cannot be represented without changing the validated
+    runtime semantics.
+
+The generated Compose manifest is validator-only and contains no genesis
+signing key or signing service. In normal mode it reuses the exact validator
+identities from the prepared bundle and mounts read-only secrets for the
+validated content-addressed config projection, verifier key, independently
+approved exact hash, and signed body. Validator private keys are never
+serialized into Compose YAML or environment variables: a flat config keeps
+them inside the file-backed config secret, and a `data_dir` config keeps them
+in the mounted node data directory. A validator with a flat config receives a
+named `/storage` volume. That form accepts fresh state only: it neither imports
+nor migrates an existing live validator state tree into those volumes.
+Fresh-state admission checks every effective path that the projection
+replaces; relative paths, including omitted defaults, are resolved against the
+prepared bundle directory instead of Kagami's ambient working directory. The
+generator cannot silently produce a roster different from the one signed into
+genesis:
+
+```bash
+kagami localnet generate --peers 4 --out-dir ./localnet
+kagami docker \
+    --peers 4 \
+    --config-dir ./localnet \
+    --image hyperledger/iroha:dev \
+    --out-file ./my-configs/docker-compose.yml
+docker compose -f ./my-configs/docker-compose.yml up
+```
+
+`kagami localnet generate` emits and cross-checks the complete prepared bundle. An
+equivalent manually prepared bundle may use
+`kagami genesis sign --expected-hash-out`; that command emits one canonical
+LF-terminated `hash:<64 uppercase hex>#<CRC16>` NetworkId file selected through
+client `network_id_file` and validator `genesis.expected_hash_file`. Its
+`peerN.toml` identities and PoPs must match the signed roster exactly. Generated
+launchers reject an empty
+body or anything other than the canonical identity plus one LF before invoking `iroha3d`;
+`iroha3d` parses the checked NetworkId and repeats body, signature, verifier-key,
+checksum, marker-bit, and exact-hash validation.
+
+### Node data directories
+
+`kagami localnet generate` gives every validator one node data directory,
+`nodes/peerN`, and names it as `data_dir` in `peerN.toml`. The validator,
+SoraNet transport and streaming keys are the owner-only files of
+`nodes/peerN/secrets/`; the node derives every state path, including its
+consensus safety records, under `nodes/peerN/state/`. Such a peer config holds
+no private key and no state path, and `kagami docker` renders it in container
+form:
+
+- The projected config sets `data_dir = "/var/lib/iroha"`, binds on `0.0.0.0`
+  and advertises the Compose service names. It names no key and no state path:
+  the node derives both from the mounted directory. Durable paths outside the
+  `data_dir` layout are placed under `/var/lib/iroha/state`.
+- Each service bind-mounts its validator's `nodes/peerN` at `/var/lib/iroha`
+  (read-write, for `state/`) and `nodes/peerN/secrets` again read-only at
+  `/var/lib/iroha/secrets`. Compose never creates a missing source. Keys are
+  the mounted files themselves: they are not copied into the projection and
+  never appear in the config, the Compose YAML or the environment.
+- The mounted files keep their host ownership and mode, and `iroha3d` applies
+  its key custody checks to them (owner-only, single link, owned by the daemon
+  user). The image daemon UID must therefore own the node data directory, as it
+  must own the projected `/config/peer.toml`.
+- State stays in `nodes/peerN/state/` beside the keys. There is no storage
+  volume and no fresh-state requirement: a validator that already has state
+  and safety records keeps them, and is never restarted on an empty volume.
+  Do not run the containers and the bundle's `start.sh` against one bundle at
+  the same time.
+- The launcher runs `iroha3d` from `/var/lib/iroha` with `umask 077` and passes
+  `--sumeragi-assert-fresh-key` exactly while
+  `/var/lib/iroha/state/kura-sumeragi-records` does not exist, the same rule
+  as the generated `start.sh`. Deriving that assertion from a missing
+  directory is for disposable developer networks only, so Kagami refuses a
+  `data_dir` bundle whose chain is a public chain identity.
+- Kagami refuses a `data_dir` config that sets an inline private key, an
+  explicit key file, or a state path the layout derives (such as
+  `kura.store_dir` or `sumeragi.records_dir`): keys and consensus state outside
+  the node data directory would not follow the validator into its container.
+  A config that selects a compiled `profile` is refused as well.
+
+The explicit `--seed` development mode is for relocatable samples such as the
+checked-in Compose fixtures. It requires source paths at evaluation time:
+
+```bash
+export IROHA_GENESIS_PUBLIC_KEY_FILE="$PWD/dev-bundle/genesis.public_key"
+export IROHA_GENESIS_SIGNED_FILE="$PWD/dev-bundle/genesis.signed.nrt"
+export IROHA_GENESIS_EXPECTED_HASH_FILE="$PWD/dev-bundle/genesis.expected_hash"
+docker compose -f ./my-configs/docker-compose.dev.yml up
+```
+
+Those files must have been prepared by the same Kagami revision for the exact
+same seed, peer count, and consensus/profile policy. Port and service-name
+overrides affect launcher endpoints but do not enter the index-based validator
+key derivation. This mode is deterministic and intentionally not a production
+custody path.
 
 - `-i, --image <NAME>`: Specifies the Docker image used by the peer services. 
   - By default, the image is pulled from Docker Hub if not cached. 
   - Pass the `--build` option to build the image from a Dockerfile instead. 
-  - **Note:** Kagami only guarantees that the Docker Compose configuration it generates is compatible with the same Git revision it is built from itself. Therefore, if the specified image is not compatible with the version of Kagami you are running, the generated configuration might not work.
+  - The image must be built from the same Git revision as Kagami.
 
 - `-b, --build <DIR>`: Builds the image from the Dockerfile in the specified directory. 
   - Do not rebuild if the image has been cached. 
@@ -50,9 +179,11 @@ kagami docker [OPTIONS] --peers <COUNT> --config-dir <DIR> --image <NAME> --out-
 
 - `    --no-cache`: Always pull or rebuild the image even if it is cached locally.
 
-- `-o, --out-file <FILE>`: Sets the path to the target Compose configuration file. 
-  - If the file exists, the app will prompt its overwriting. 
-  - If the TTY is not interactive, the app will stop execution with a non-zero exit code. 
+- `-o, --out-file <FILE>`: Sets the path to the target Compose configuration file.
+  - The output must be outside `--config-dir`, is rendered beside its destination,
+    and is published atomically only after serialization succeeds.
+  - If the file exists, the app will prompt its overwriting.
+  - If the TTY is not interactive, the app will stop execution with a non-zero exit code.
   - To overwrite the file anyway, pass the `--force` flag.
 
 - `-P, --print`: Print the generated configuration to stdout instead of writing it to the target file.
@@ -60,110 +191,74 @@ kagami docker [OPTIONS] --peers <COUNT> --config-dir <DIR> --image <NAME> --out-
 - `-F, --force`: Overwrites the target file if it already exists.
 
 - `    --no-banner`: Do not include the banner with the generation notice in the file.
-  - The banner includes the passed arguments in order to help with reproducibility.
-
-- `    --consensus-mode <MODE>`: Stamp the target consensus mode (`permissioned` or `npos`) into the generated Compose env so the signing sidecar passes it to `kagami genesis sign`.
-
-- `    --next-consensus-mode <MODE>`: Stage a future consensus mode behind `--mode-activation-height` (Iroha2 only; Iroha3 disallows staged cutovers).
-
-- `    --mode-activation-height <HEIGHT>`: Activation height for `--next-consensus-mode`; requires `--next-consensus-mode` and forwards the height to the signing sidecar.
 
 ## Examples
 
-Generate a configuration with 4 peers, using `Iroha` as the cryptographic seed, using `./peer_config` as a directory with configuration, and using `.` as a directory with the Iroha `Dockerfile` to build a `myiroha:local` image, saving the Compose config to `./my-configs/docker-compose.build.yml` in the current directory: 
+Generate a normal configuration from an authoritative prepared bundle and build
+the image locally:
 
 ```bash
 kagami docker \
     --peers 4 \
-    --seed Iroha \
-    --peer-config ./peer_overrides.toml \
-    --config-dir ./peer_config \
+    --config-dir ./localnet \
     --image myiroha:local \
     --build . \
     --out-file ./my-configs/docker-compose.build.yml
 ```
 
-Generate the same configuration, but use an existing image pulled from Docker Hub instead. The output is printed to stdout (notice how the target path still has to be provided, as it is used to resolve the config and build directories):
+Generate an explicit deterministic development manifest using an existing image.
+The output is printed to stdout; the target path is still required for relative
+path resolution:
 
 ```bash
 kagami docker \
     --peers 4 \
     --seed Iroha \
     --healthcheck \
-    --config-dir ./peer_config \
+    --config-dir ./defaults \
     --image hyperledger/iroha:dev \
     --out-file ./my-configs/docker-compose.pull.yml \
     --print
 ```
 
-### NPoS devnet (Docker)
-
-1. Build or reuse an NPoS genesis manifest. For Iroha3, omit staged cutover flags (for example `kagami genesis generate --consensus-mode npos --ivm-dir <ivm> --genesis-public-key <pk>` or `kagami localnet --consensus-mode npos ...`). For Iroha2 cutovers, add `--consensus-mode permissioned --next-consensus-mode npos --mode-activation-height 5`.
-2. Place `genesis.json` and peer configs in `--config-dir` (PoPs/topology can be injected at sign time with `--topology`/`--peer-pop` as described in the README).
-3. Run:
-
-```bash
-kagami docker \
-    --peers 4 \
-    --seed Iroha \
-    --config-dir ./peer_config \
-    --image hyperledger/iroha:dev \
-    --consensus-mode permissioned \
-    --next-consensus-mode npos \
-    --mode-activation-height 5 \
-    --out-file ./my-configs/docker-compose.npos.yml
-```
-
-The generated Compose file forwards the consensus mode, next mode, and activation height to the signing sidecar so the final signed genesis carries both `next_mode` and `mode_activation_height`. Use a fixed `--seed` and set `sumeragi_npos_parameters.epoch_seed` in `genesis.json` if you need deterministic VRF schedules for testing.
-For Iroha3, drop `--next-consensus-mode`/`--mode-activation-height` and keep `--consensus-mode npos`.
-
 ## NPoS devnet workflow
 
-1. Iroha2-only staged cutover: produce an NPoS-ready genesis manifest (includes `sumeragi_npos_parameters`) with a staged cutover height. For Iroha3, omit the cutover flags and use `--consensus-mode npos`.
+1. Produce one random-custody NPoS bundle. The generator records `npos`, includes
+   `sumeragi_npos_parameters`, signs the exact validator/PoP roster, and writes
+   every peer config against the same exact hash.
 
    ```bash
-   kagami genesis generate \
-       --consensus-mode permissioned \
-       --next-consensus-mode npos \
-       --mode-activation-height 5 \
-       --ivm-dir ./ivm_libs \
-       --genesis-public-key <GENESIS_PK> \
-       > ./cfg/genesis.json
-   # Optional: set a reproducible VRF seed for testing
-   jq '.transactions[0].parameters.custom.sumeragi_npos_parameters.epoch_seed = [1,2,3,4]' ./cfg/genesis.json > /tmp/genesis.npos && mv /tmp/genesis.npos ./cfg/genesis.json
+   kagami localnet generate \
+       --peers 4 \
+       --consensus-mode npos \
+       --out-dir ./cfg
    ```
 
-2. Sign with your BLS roster and PoPs so validators carry Proofs-of-Possession in the final block:
-
-   ```bash
-   TOPOLOGY='["bls_normal:pk1","bls_normal:pk2","bls_normal:pk3"]'
-   kagami genesis sign ./cfg/genesis.json \
-       --consensus-mode permissioned \
-       --next-consensus-mode npos \
-       --mode-activation-height 5 \
-       --topology "$TOPOLOGY" \
-       --peer-pop "bls_normal:pk1=pop_hex1" \
-       --peer-pop "bls_normal:pk2=pop_hex2" \
-       --peer-pop "bls_normal:pk3=pop_hex3" \
-       --private-key <GENESIS_SK_HEX> \
-       --out-file ./cfg/genesis.signed.nrt
-   ```
-
-3. Render the Docker Compose file; Kagami refuses to proceed if `genesis.json` is missing `sumeragi_npos_parameters`, so the compose workflow always carries the NPoS parameters:
+2. Render Compose from that bundle. Do not pass `--seed`: prepared mode refuses
+   missing, extra, or mismatched validator files and cryptographic artifacts.
 
    ```bash
    kagami docker \
        --peers 4 \
-       --consensus-mode permissioned \
-       --next-consensus-mode npos \
-       --mode-activation-height 5 \
        --config-dir ./cfg \
        --image hyperledger/iroha:dev \
        --out-file ./my-configs/docker-compose.npos.yml
+   docker compose -f ./my-configs/docker-compose.npos.yml up
    ```
 
-Use the same roster/PoPs when starting the containers to avoid mismatches between the signed genesis and node configs.
+Kagami derives the runtime identities from the validated configs, so there is no
+separate “use the same roster” operator step to get wrong. The source localnet
+configs retain account-onboarding and faucet services for bare-metal operation.
+Generated Compose retains configured services only after replacing their
+private-key paths with dedicated Compose secrets.
+
+The exact `3f + 1` committee and projection checks do not remove the standard
+BFT assumptions: liveness remains conditional on at most `f` Byzantine
+validators, eventual synchrony, and terminating local validation and storage.
 
 ## Note on configuration structure
 
-When using the `--build` option, the first peer in the generated configuration builds the image, while the rest of the peers depend on it. This is needed to avoid redundant building of the same image by every peer.
+When using the `--build` option, the first validator declares the image build
+and the remaining validators reuse that image. Compose completes project image
+builds before starting the validator-only service set, avoiding redundant
+builds without introducing a runtime bootstrap service.

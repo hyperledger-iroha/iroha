@@ -1,11 +1,13 @@
 import Foundation
+import CryptoKit
 
 public enum ConfidentialEncryptedPayloadError: Error, Sendable, Equatable {
     case unsupportedVersion(UInt8)
     case invalidEphemeralKeyLength(Int)
+    case invalidEphemeralPublicKey
     case invalidNonceLength(Int)
+    case emptyCiphertext
     case ciphertextTooLarge
-    case bridgeUnavailable
     case truncatedPayload
     case varintOverflow
     case trailingBytes(Int)
@@ -18,14 +20,14 @@ extension ConfidentialEncryptedPayloadError: LocalizedError {
             return "Unsupported encrypted payload version: \(version)."
         case let .invalidEphemeralKeyLength(length):
             return "Ephemeral public key must be 32 bytes; got \(length)."
+        case .invalidEphemeralPublicKey:
+            return "Ephemeral public key must be a valid non-low-order X25519 public key."
         case let .invalidNonceLength(length):
             return "Nonce must be 24 bytes; got \(length)."
+        case .emptyCiphertext:
+            return "Ciphertext must not be empty."
         case .ciphertextTooLarge:
             return "Ciphertext length exceeds supported range."
-        case .bridgeUnavailable:
-            return NoritoNativeBridge.bridgeUnavailableMessage(
-                "NoritoBridge confidential payload encoder is unavailable."
-            )
         case .truncatedPayload:
             return "Encrypted payload bytes ended unexpectedly."
         case .varintOverflow:
@@ -39,6 +41,7 @@ extension ConfidentialEncryptedPayloadError: LocalizedError {
 public struct ConfidentialEncryptedPayload: Equatable, Sendable {
     public static let v1: UInt8 = 1
     private static let typeName = "iroha_data_model::confidential::ConfidentialEncryptedPayload"
+    private static let lowOrderProbePrivateKey = Data(repeating: 0x01, count: 32)
 
     public let version: UInt8
     public let ephemeralPublicKey: Data
@@ -58,6 +61,12 @@ public struct ConfidentialEncryptedPayload: Equatable, Sendable {
         guard version == ConfidentialEncryptedPayload.v1 else {
             throw ConfidentialEncryptedPayloadError.unsupportedVersion(version)
         }
+        guard !ciphertext.isEmpty else {
+            throw ConfidentialEncryptedPayloadError.emptyCiphertext
+        }
+        guard !Self.isLowOrderX25519PublicKey(ephemeralPublicKey) else {
+            throw ConfidentialEncryptedPayloadError.invalidEphemeralPublicKey
+        }
         self.version = version
         self.ephemeralPublicKey = ephemeralPublicKey
         self.nonce = nonce
@@ -68,15 +77,17 @@ public struct ConfidentialEncryptedPayload: Equatable, Sendable {
         guard ciphertext.count <= Int(UInt32.max) else {
             throw ConfidentialEncryptedPayloadError.ciphertextTooLarge
         }
-        if let native = NoritoNativeBridge.shared.encodeConfidentialPayload(ephemeralPublicKey: ephemeralPublicKey,
-                                                                             nonce: nonce,
-                                                                             ciphertext: ciphertext) {
-            return native
-        }
-        throw ConfidentialEncryptedPayloadError.bridgeUnavailable
+        var payload = Data()
+        payload.reserveCapacity(1 + ephemeralPublicKey.count + nonce.count + 5 + ciphertext.count)
+        payload.append(version)
+        payload.append(ephemeralPublicKey)
+        payload.append(nonce)
+        Self.appendVarint(UInt64(ciphertext.count), into: &payload)
+        payload.append(ciphertext)
+        return payload
     }
 
-    public func noritoEnvelope(flags: UInt8 = 0x04) throws -> Data {
+    public func noritoEnvelope(flags: UInt8 = NoritoHeader.compactLen) throws -> Data {
         let payload = try serializedPayload()
         return noritoEncode(typeName: Self.typeName, payload: payload, flags: flags)
     }
@@ -108,6 +119,28 @@ public struct ConfidentialEncryptedPayload: Equatable, Sendable {
                                                 ephemeralPublicKey: ephemeral,
                                                 nonce: nonce,
                                                 ciphertext: ciphertext)
+    }
+
+    private static func appendVarint(_ value: UInt64, into buffer: inout Data) {
+        var remaining = value
+        while remaining >= 0x80 {
+            buffer.append(UInt8(remaining & 0x7F) | 0x80)
+            remaining >>= 7
+        }
+        buffer.append(UInt8(remaining))
+    }
+
+    private static func isLowOrderX25519PublicKey(_ publicKey: Data) -> Bool {
+        do {
+            let probe = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: lowOrderProbePrivateKey)
+            let peer = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: publicKey)
+            let sharedSecret = try probe.sharedSecretFromKeyAgreement(with: peer)
+            return sharedSecret.withUnsafeBytes { bytes in
+                bytes.allSatisfy { $0 == 0 }
+            }
+        } catch {
+            return true
+        }
     }
 }
 

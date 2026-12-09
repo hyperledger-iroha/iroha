@@ -1,0 +1,316 @@
+//! Keep local custody failures distinct from unavailable heights and malformed peer references.
+
+use super::*;
+use iroha_data_model::{
+    parameter::system::SumeragiParameters,
+    sumeragi_lanes::{SumeragiLaneFrontier, SumeragiLaneRecord},
+};
+use iroha_model_base::topology::DataSpaceId;
+use std::io;
+
+#[derive(Debug, thiserror::Error)]
+#[error("exact original lane I/O failure")]
+struct OriginalFailure;
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent storage fault axes are combined by these test fixtures."
+)]
+struct Source {
+    tip: u64,
+    wait_error: bool,
+    read_error: bool,
+    available: bool,
+    block: bool,
+    kind: io::ErrorKind,
+}
+impl LaneBlockSource for Source {
+    fn tip(
+        &self,
+        _: LaneId,
+        _: &[u8; 32],
+    ) -> Result<Option<u64>, crate::execution_attempt::ExecutionAttemptError<io::Error>> {
+        Ok(Some(self.tip))
+    }
+    fn block(
+        &self,
+        _: LaneId,
+        _: &[u8; 32],
+        _: u64,
+    ) -> Result<
+        Option<CommittedLaneBlock>,
+        crate::execution_attempt::ExecutionAttemptError<io::Error>,
+    > {
+        if self.read_error {
+            return Err(io::Error::new(self.kind, OriginalFailure).into());
+        }
+        Ok(self.block.then_some(CommittedLaneBlock {
+            block_hash: Hash32([1; 32]),
+            result: Hash32([2; 32]),
+            batch: None,
+        }))
+    }
+    fn proposal_block(
+        &self,
+        lane: LaneId,
+        incarnation: &[u8; 32],
+        height: u64,
+        _: &crate::sumeragi::lanes::ProposalReadScope,
+    ) -> Result<
+        Option<CommittedLaneBlock>,
+        crate::execution_attempt::ExecutionAttemptError<std::io::Error>,
+    > {
+        self.block(lane, incarnation, height)
+    }
+    fn execution_block(
+        &self,
+        lane: LaneId,
+        incarnation: &[u8; 32],
+        height: u64,
+        _request: &crate::sumeragi::lanes::ProposalReadScope,
+    ) -> Result<
+        Option<CommittedLaneBlock>,
+        crate::execution_attempt::ExecutionAttemptError<std::io::Error>,
+    > {
+        self.block(lane, incarnation, height)
+    }
+    fn execution_wait_for(
+        &self,
+        lane: LaneId,
+        incarnation: &[u8; 32],
+        height: u64,
+        timeout: Duration,
+        _request: &crate::sumeragi::lanes::ProposalReadScope,
+    ) -> Result<bool, crate::execution_attempt::ExecutionAttemptError<std::io::Error>> {
+        self.wait_for(lane, incarnation, height, timeout)
+    }
+    fn release_cancelled_proposal_reads(&self) {}
+    fn wait_for(
+        &self,
+        _: LaneId,
+        _: &[u8; 32],
+        _: u64,
+        _: Duration,
+    ) -> Result<bool, crate::execution_attempt::ExecutionAttemptError<io::Error>> {
+        if self.wait_error {
+            return Err(io::Error::new(self.kind, OriginalFailure).into());
+        }
+        Ok(self.available)
+    }
+}
+fn inputs() -> (SumeragiLaneMerge, SumeragiLaneState, SumeragiLanePolicy) {
+    let lane = LaneId::new(2);
+    let incarnation = [9; 32];
+    let merge = SumeragiLaneMerge {
+        lane,
+        incarnation,
+        from: 1,
+        to: 1,
+        tip_hash: [1; 32],
+        tip_result: [2; 32],
+    };
+    let record = SumeragiLaneRecord {
+        lane,
+        dataspace: DataSpaceId::new(0),
+        incarnation,
+        params: SumeragiParameters::default(),
+        da_layout: iroha_sumeragi::availability::recommended_data_availability_layout(),
+        committee: Vec::new(),
+        created_at: 0,
+        active_from: 2,
+        closing: None,
+        anchor_freshness: 16,
+        merged: SumeragiLaneFrontier {
+            height: 0,
+            block_hash: [0; 32],
+            result: [0; 32],
+        },
+        merged_at: 2,
+        rescued: 0,
+    };
+    (
+        merge,
+        SumeragiLaneState {
+            lanes: vec![record],
+            ..Default::default()
+        },
+        SumeragiLanePolicy::for_chain(
+            SumeragiParameters::default(),
+            iroha_sumeragi::availability::recommended_data_availability_layout(),
+        ),
+    )
+}
+#[test]
+fn wait_and_read_errors_preserve_original_io_source_including_would_block() {
+    let (merge, lanes, policy) = inputs();
+    for kind in [
+        io::ErrorKind::InvalidData,
+        io::ErrorKind::PermissionDenied,
+        io::ErrorKind::WouldBlock,
+    ] {
+        for wait_error in [true, false] {
+            let source = Source {
+                tip: 1,
+                wait_error,
+                read_error: !wait_error,
+                available: true,
+                block: true,
+                kind,
+            };
+            let MergeError::Storage(Attempt::Rejected(error)) = load(
+                &[merge],
+                &lanes,
+                &policy,
+                3,
+                &source,
+                Duration::ZERO,
+                &crate::sumeragi::lanes::ProposalReadScope::new(),
+            )
+            .unwrap_err() else {
+                panic!("storage is neither malformed consensus nor absent")
+            };
+            assert_eq!(error.kind(), kind);
+            assert!(
+                error
+                    .get_ref()
+                    .unwrap()
+                    .downcast_ref::<OriginalFailure>()
+                    .is_some()
+            );
+        }
+    }
+}
+#[test]
+fn absence_invalid_reference_and_byzantine_certified_batch_remain_distinct() {
+    let (merge, lanes, policy) = inputs();
+    let source = Source {
+        tip: 1,
+        wait_error: false,
+        read_error: false,
+        available: false,
+        block: false,
+        kind: io::ErrorKind::Other,
+    };
+    assert!(matches!(
+        load(
+            &[merge],
+            &lanes,
+            &policy,
+            3,
+            &source,
+            Duration::ZERO,
+            &crate::sumeragi::lanes::ProposalReadScope::new()
+        ),
+        Err(MergeError::Pending(_))
+    ));
+    let source = Source {
+        available: true,
+        ..source
+    };
+    assert!(matches!(
+        load(
+            &[merge],
+            &lanes,
+            &policy,
+            3,
+            &source,
+            Duration::ZERO,
+            &crate::sumeragi::lanes::ProposalReadScope::new()
+        ),
+        Err(MergeError::Pending(_))
+    ));
+    let source = Source {
+        block: true,
+        ..source
+    };
+    let blocks = load(
+        &[merge],
+        &lanes,
+        &policy,
+        3,
+        &source,
+        Duration::ZERO,
+        &crate::sumeragi::lanes::ProposalReadScope::new(),
+    )
+    .unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert!(blocks[0].1);
+    assert!(blocks[0].2.batch.is_none());
+    assert!(matches!(
+        load(
+            &[SumeragiLaneMerge {
+                tip_hash: [7; 32],
+                ..merge
+            }],
+            &lanes,
+            &policy,
+            3,
+            &source,
+            Duration::ZERO,
+            &crate::sumeragi::lanes::ProposalReadScope::new()
+        ),
+        Err(MergeError::Invalid(_))
+    ));
+    assert_eq!(NoLanes.tip(merge.lane, &merge.incarnation).unwrap(), None);
+    assert!(
+        NoLanes
+            .block(merge.lane, &merge.incarnation, 1)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !NoLanes
+            .wait_for(merge.lane, &merge.incarnation, 1, Duration::ZERO)
+            .unwrap()
+    );
+}
+
+#[test]
+fn final_representable_lane_height_can_be_merged_only_once() {
+    let (mut merge, mut lanes, policy) = inputs();
+    merge.from = u64::MAX;
+    merge.to = u64::MAX;
+    let source = Source {
+        tip: u64::MAX,
+        wait_error: false,
+        read_error: false,
+        available: true,
+        block: true,
+        kind: io::ErrorKind::Other,
+    };
+    let mut world = crate::state::World::new();
+    world
+        .set_parameter_for_testing(iroha_data_model::parameter::Parameter::Custom(
+            policy.clone().into_custom_parameter(),
+        ))
+        .unwrap();
+    let state = State::new_for_testing(
+        world,
+        crate::kura::Kura::blank_kura_for_testing(),
+        crate::query::store::LiveQueryStore::start_test(),
+    );
+    for frontier in [u64::MAX - 1, u64::MAX] {
+        let mut next = state.world.block();
+        lanes.lanes[0].merged.height = frontier;
+        *next.sumeragi_lanes.get_mut() = lanes.clone();
+        next.commit();
+        let view = state.view();
+        let mut request = ProposalReadScope::new();
+        let selected = propose(&view, &source, 3, &mut request).unwrap();
+        let loaded = load(
+            &[merge],
+            view.world().sumeragi_lanes(),
+            &policy,
+            3,
+            &source,
+            Duration::ZERO,
+            &request,
+        );
+        if frontier == u64::MAX {
+            assert!(selected.merges.is_empty());
+            assert!(matches!(loaded, Err(MergeError::Invalid(_))));
+        } else {
+            assert_eq!(selected.merges, [merge]);
+            assert_eq!(loaded.unwrap().len(), 1);
+        }
+    }
+}

@@ -10,7 +10,7 @@ class VerifyingKeyRecordDescriptionTest {
 
     private val validSchemaHash = "a".repeat(64)
     private val validCommitment = "b".repeat(64)
-    private val backend = "test-backend"
+    private val backend = "pipa-r/pasta"
     private val inlineBytes = byteArrayOf(1, 2, 3, 4)
 
     private fun createWithInlineBytes(
@@ -25,6 +25,7 @@ class VerifyingKeyRecordDescriptionTest {
         circuitId = circuitId,
         schemaHashHex = schemaHashHex,
         gasScheduleId = gasScheduleId,
+        backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
         inlineKeyBytes = inlineKeyBytes,
     )
 
@@ -41,6 +42,7 @@ class VerifyingKeyRecordDescriptionTest {
         circuitId = circuitId,
         schemaHashHex = schemaHashHex,
         gasScheduleId = gasScheduleId,
+        backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
         commitmentHex = commitmentHex,
         vkLength = vkLength,
     )
@@ -62,9 +64,12 @@ class VerifyingKeyRecordDescriptionTest {
     }
 
     @Test
-    fun `create trims circuitId`() {
-        val desc = createWithInlineBytes(circuitId = "  circuit-1  ")
-        assertEquals("circuit-1", desc.circuitId)
+    fun `create throws on padded circuitId`() {
+        for (circuitId in listOf(" circuit-1", "circuit-1 ")) {
+            assertFailsWith<IllegalArgumentException> {
+                createWithInlineBytes(circuitId = circuitId)
+            }
+        }
     }
 
     @Test
@@ -82,9 +87,64 @@ class VerifyingKeyRecordDescriptionTest {
     }
 
     @Test
+    fun `create throws on padded schemaHashHex`() {
+        for (schemaHashHex in listOf(" $validSchemaHash", "$validSchemaHash ")) {
+            assertFailsWith<IllegalArgumentException> {
+                createWithInlineBytes(schemaHashHex = schemaHashHex)
+            }
+        }
+    }
+
+    @Test
+    fun `create throws on padded commitmentHex`() {
+        for (commitmentHex in listOf(" $validCommitment", "$validCommitment ")) {
+            assertFailsWith<IllegalArgumentException> {
+                createWithCommitment(commitmentHex = commitmentHex)
+            }
+        }
+    }
+
+    @Test
     fun `create throws on blank gasScheduleId`() {
         assertFailsWith<IllegalArgumentException> {
             createWithInlineBytes(gasScheduleId = "  ")
+        }
+    }
+
+    @Test
+    fun `create throws on padded gasScheduleId`() {
+        for (gasScheduleId in listOf(" gas-1", "gas-1 ")) {
+            assertFailsWith<IllegalArgumentException> {
+                createWithInlineBytes(gasScheduleId = gasScheduleId)
+            }
+        }
+    }
+
+    @Test
+    fun `create rejects unsupported backend and engine mismatch`() {
+        for (invalidBackend in listOf("", " halo2/ipa", "halo2/ipa ", "halo2/bn254", "groth16")) {
+            assertFailsWith<IllegalArgumentException>(invalidBackend) {
+                VerifyingKeyRecordDescription.create(
+                    backend = invalidBackend,
+                    version = 1,
+                    circuitId = "c",
+                    schemaHashHex = validSchemaHash,
+                    gasScheduleId = "g",
+                    backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
+                    inlineKeyBytes = inlineBytes,
+                )
+            }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            VerifyingKeyRecordDescription.create(
+                backend = "stark/fri",
+                version = 1,
+                circuitId = "c",
+                schemaHashHex = validSchemaHash,
+                gasScheduleId = "g",
+                backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
+                inlineKeyBytes = inlineBytes,
+            )
         }
     }
 
@@ -97,6 +157,7 @@ class VerifyingKeyRecordDescriptionTest {
                 circuitId = "c",
                 schemaHashHex = validSchemaHash,
                 gasScheduleId = "g",
+                backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
                 commitmentHex = validCommitment,
                 vkLength = 0,
             )
@@ -112,6 +173,7 @@ class VerifyingKeyRecordDescriptionTest {
                 circuitId = "c",
                 schemaHashHex = validSchemaHash,
                 gasScheduleId = "g",
+                backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
                 commitmentHex = validCommitment,
                 vkLength = -1,
             )
@@ -127,6 +189,7 @@ class VerifyingKeyRecordDescriptionTest {
                 circuitId = "c",
                 schemaHashHex = validSchemaHash,
                 gasScheduleId = "g",
+                backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
                 inlineKeyBytes = inlineBytes,
                 maxProofBytes = -1,
             )
@@ -142,6 +205,7 @@ class VerifyingKeyRecordDescriptionTest {
                 circuitId = "c",
                 schemaHashHex = validSchemaHash,
                 gasScheduleId = "g",
+                backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
                 inlineKeyBytes = inlineBytes,
                 activationHeight = -1,
             )
@@ -157,6 +221,7 @@ class VerifyingKeyRecordDescriptionTest {
                 circuitId = "c",
                 schemaHashHex = validSchemaHash,
                 gasScheduleId = "g",
+                backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
                 inlineKeyBytes = inlineBytes,
                 withdrawHeight = -1,
             )
@@ -172,10 +237,95 @@ class VerifyingKeyRecordDescriptionTest {
                 circuitId = "c",
                 schemaHashHex = validSchemaHash,
                 gasScheduleId = "g",
+                backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
                 inlineKeyBytes = inlineBytes,
                 activationHeight = 100,
                 withdrawHeight = 50,
             )
+        }
+    }
+
+    @Test
+    fun `create throws on padded optional string fields`() {
+        val cases: List<() -> VerifyingKeyRecordDescription> = listOf(
+            {
+                VerifyingKeyRecordDescription.create(
+                    backend = backend,
+                    version = 1,
+                    circuitId = "c",
+                    schemaHashHex = validSchemaHash,
+                    gasScheduleId = "g",
+                    backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
+                    inlineKeyBytes = inlineBytes,
+                    curve = " pallas",
+                )
+            },
+            {
+                VerifyingKeyRecordDescription.create(
+                    backend = backend,
+                    version = 1,
+                    circuitId = "c",
+                    schemaHashHex = validSchemaHash,
+                    gasScheduleId = "g",
+                    backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
+                    inlineKeyBytes = inlineBytes,
+                    curve = "pallas ",
+                )
+            },
+            {
+                VerifyingKeyRecordDescription.create(
+                    backend = backend,
+                    version = 1,
+                    circuitId = "c",
+                    schemaHashHex = validSchemaHash,
+                    gasScheduleId = "g",
+                    backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
+                    inlineKeyBytes = inlineBytes,
+                    metadataUriCid = " bafy-metadata",
+                )
+            },
+            {
+                VerifyingKeyRecordDescription.create(
+                    backend = backend,
+                    version = 1,
+                    circuitId = "c",
+                    schemaHashHex = validSchemaHash,
+                    gasScheduleId = "g",
+                    backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
+                    inlineKeyBytes = inlineBytes,
+                    metadataUriCid = "bafy-metadata ",
+                )
+            },
+            {
+                VerifyingKeyRecordDescription.create(
+                    backend = backend,
+                    version = 1,
+                    circuitId = "c",
+                    schemaHashHex = validSchemaHash,
+                    gasScheduleId = "g",
+                    backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
+                    inlineKeyBytes = inlineBytes,
+                    vkBytesCid = " bafy-vk",
+                )
+            },
+            {
+                VerifyingKeyRecordDescription.create(
+                    backend = backend,
+                    version = 1,
+                    circuitId = "c",
+                    schemaHashHex = validSchemaHash,
+                    gasScheduleId = "g",
+                    backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
+                    inlineKeyBytes = inlineBytes,
+                    vkBytesCid = "bafy-vk ",
+                )
+            },
+        )
+
+        for (create in cases) {
+            assertFailsWith<IllegalArgumentException> {
+                create()
+            }
         }
     }
 
@@ -190,6 +340,7 @@ class VerifyingKeyRecordDescriptionTest {
                 circuitId = "c",
                 schemaHashHex = validSchemaHash,
                 gasScheduleId = "g",
+                backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
                 vkLength = 128,
             )
         }
@@ -204,6 +355,7 @@ class VerifyingKeyRecordDescriptionTest {
                 circuitId = "c",
                 schemaHashHex = validSchemaHash,
                 gasScheduleId = "g",
+                backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
                 commitmentHex = validCommitment,
             )
         }
@@ -218,6 +370,7 @@ class VerifyingKeyRecordDescriptionTest {
                 circuitId = "c",
                 schemaHashHex = validSchemaHash,
                 gasScheduleId = "g",
+                backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
                 inlineKeyBytes = inlineBytes,
                 vkLength = 999,
             )
@@ -276,12 +429,12 @@ class VerifyingKeyRecordDescriptionTest {
         assertNotEquals<Any?>(desc, null)
     }
 
-    // --- Factory with defaults ---
+    // --- Required engine and factory defaults ---
 
     @Test
-    fun `default backendTag is UNSUPPORTED`() {
+    fun `explicit backendTag is retained`() {
         val desc = createWithInlineBytes()
-        assertEquals(VerifyingKeyBackendTag.UNSUPPORTED, desc.backendTag)
+        assertEquals(VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA, desc.backendTag)
     }
 
     @Test
@@ -304,9 +457,18 @@ class VerifyingKeyRecordDescriptionTest {
         val args = desc.toArguments(backend)
         assertEquals("1", args["record.version"])
         assertEquals("circuit-1", args["record.circuit_id"])
-        assertEquals(VerifyingKeyBackendTag.UNSUPPORTED.noritoValue, args["record.backend_tag"])
+        assertEquals(VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA.noritoValue, args["record.backend_tag"])
         assertEquals("gas-1", args["record.gas_schedule_id"])
         assertEquals(VerifyingKeyStatus.ACTIVE.wireName, args["record.status"])
+    }
+
+    @Test
+    fun `toArguments throws when inline key commitment was computed with different backend`() {
+        val desc = createWithInlineBytes()
+
+        assertFailsWith<IllegalArgumentException> {
+            desc.toArguments("other-backend")
+        }
     }
 
     @Test
@@ -327,6 +489,7 @@ class VerifyingKeyRecordDescriptionTest {
             circuitId = "c",
             schemaHashHex = validSchemaHash,
             gasScheduleId = "g",
+            backendTag = VerifyingKeyBackendTag.NATIVE_PIPA_R_PASTA,
             commitmentHex = validCommitment,
             vkLength = 128,
             metadataUriCid = "meta-cid",

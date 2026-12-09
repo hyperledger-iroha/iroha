@@ -1,27 +1,30 @@
 //! Iroha Connect protocol wire types (scaffold).
 #![allow(clippy::size_of_ref)]
 //!
-//! Minimal, versioned Norito types for a WalletConnect‑style pairing and
-//! message exchange between a dApp and a wallet over Torii WebSockets and the
-//! Iroha P2P network. This module defines data only; transport/handlers live
-//! in server/client crates.
-
+//! Minimal, versioned Norito types for a WalletConnect‑style pairing and message exchange between a
+//! dApp and a wallet over Torii WebSockets and the Iroha P2P network. This module defines data
+//! only; transport/handlers live in server/client crates.
 use iroha_crypto::{Algorithm, Signature};
+use iroha_data_model::NetworkId;
 use norito::{
     codec::{Decode, Encode},
     core::{DecodeFlagsGuard, Error, Header},
 };
-
+/// ML-KEM-768 encapsulation key sent by the application.
+pub type AppPublicKey = [u8; soranet_pq::MlKemSuite::MlKem768.public_key_len()];
+/// ML-KEM-768 ciphertext returned by the wallet.
+pub type WalletCiphertext = [u8; soranet_pq::MlKemSuite::MlKem768.ciphertext_len()];
 /// Wallet signature used across Connect control and payload messages.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::WalletSignatureV1")]
 pub struct WalletSignatureV1 {
     /// Signature scheme used to produce the signature bytes.
     pub algorithm: Algorithm,
     /// Raw signature payload.
     pub signature: Signature,
 }
-
 impl WalletSignatureV1 {
     /// Construct a new wallet signature from the given parts.
     #[must_use]
@@ -31,26 +34,24 @@ impl WalletSignatureV1 {
             signature,
         }
     }
-
     /// Borrow the raw signature bytes.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
         self.signature.payload()
     }
-
     /// Decompose the signature into its parts.
     #[must_use]
     pub fn into_parts(self) -> (Algorithm, Signature) {
         (self.algorithm, self.signature)
     }
-
-    /// Construct an Ed25519 signature from raw bytes.
+    /// Admit raw signature bytes of the account’s declared algorithm.
+    /// Verification of the signed transcript requires the account public key.
     #[must_use]
-    pub fn from_ed25519_bytes(bytes: &[u8]) -> Option<Self> {
-        (bytes.len() == 64).then(|| Self::new(Algorithm::Ed25519, Signature::from_bytes(bytes)))
+    pub fn from_algorithm_bytes(algorithm: Algorithm, bytes: &[u8]) -> Option<Self> {
+        let signature = iroha_crypto::parse_account_signature(algorithm, bytes).ok()?;
+        Some(Self::new(algorithm, signature))
     }
 }
-
 fn ensure_connect_layout(flags: u8) -> Result<(), Error> {
     if flags == CONNECT_LAYOUT_FLAGS {
         Ok(())
@@ -60,14 +61,12 @@ fn ensure_connect_layout(flags: u8) -> Result<(), Error> {
         )))
     }
 }
-
 fn encode_field<T: Encode>(value: &T) -> Result<Vec<u8>, Error> {
     let _flags = DecodeFlagsGuard::enter(CONNECT_LAYOUT_FLAGS);
     let (payload, flags) = norito::codec::encode_with_header_flags(value);
     ensure_connect_layout(flags)?;
     Ok(payload)
 }
-
 #[allow(clippy::too_many_lines)]
 fn encode_connect_control_payload(control: &ConnectControlV1) -> Result<Vec<u8>, Error> {
     let (tag, body) = match control {
@@ -78,7 +77,9 @@ fn encode_connect_control_payload(control: &ConnectControlV1) -> Result<Vec<u8>,
             permissions,
         } => {
             let mut body = Vec::new();
-            let app_pk = encode_field(app_pk)?;
+            soranet_pq::MlKemSuite::MlKem768
+                .validate_public_key(app_pk)
+                .map_err(|error| Error::Message(error.to_string()))?;
             body.extend(&(app_pk.len() as u64).to_le_bytes());
             body.extend(app_pk);
             let app_meta = encode_field(app_meta)?;
@@ -93,16 +94,18 @@ fn encode_connect_control_payload(control: &ConnectControlV1) -> Result<Vec<u8>,
             (0u32, body)
         }
         ConnectControlV1::Approve {
-            wallet_pk,
+            wallet_ct,
             account_id,
             permissions,
             proof,
             sig_wallet,
         } => {
             let mut body = Vec::new();
-            let wallet_pk = encode_field(wallet_pk)?;
-            body.extend(&(wallet_pk.len() as u64).to_le_bytes());
-            body.extend(wallet_pk);
+            soranet_pq::MlKemSuite::MlKem768
+                .validate_ciphertext(wallet_ct)
+                .map_err(|error| Error::Message(error.to_string()))?;
+            body.extend(&(wallet_ct.len() as u64).to_le_bytes());
+            body.extend(wallet_ct);
             let account_id = encode_field(account_id)?;
             body.extend(&(account_id.len() as u64).to_le_bytes());
             body.extend(account_id);
@@ -177,14 +180,12 @@ fn encode_connect_control_payload(control: &ConnectControlV1) -> Result<Vec<u8>,
             (6u32, body)
         }
     };
-
     let mut out = Vec::with_capacity(4 + 8 + body.len());
     out.extend(&tag.to_le_bytes());
     out.extend(&(body.len() as u64).to_le_bytes());
     out.extend(body);
     Ok(out)
 }
-
 fn encode_frame_kind_payload(kind: &FrameKind) -> Result<Vec<u8>, Error> {
     match kind {
         FrameKind::Control(ctrl) => {
@@ -205,7 +206,6 @@ fn encode_frame_kind_payload(kind: &FrameKind) -> Result<Vec<u8>, Error> {
         }
     }
 }
-
 fn encode_raw_bytes_field(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     let len = u64::try_from(bytes.len()).map_err(|_| Error::LengthMismatch)?;
     let _flags = DecodeFlagsGuard::enter(CONNECT_LAYOUT_FLAGS);
@@ -214,7 +214,6 @@ fn encode_raw_bytes_field(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     out.extend_from_slice(bytes);
     Ok(out)
 }
-
 fn encode_connect_ciphertext_payload(ciphertext: &ConnectCiphertextV1) -> Result<Vec<u8>, Error> {
     let mut body = Vec::new();
     let dir = encode_field(&ciphertext.dir)
@@ -227,7 +226,6 @@ fn encode_connect_ciphertext_payload(ciphertext: &ConnectCiphertextV1) -> Result
     body.extend(aead);
     Ok(body)
 }
-
 fn encode_connect_frame_payload(frame: &ConnectFrameV1) -> Result<Vec<u8>, Error> {
     let mut payload = Vec::new();
     let sid = encode_field(&frame.sid).map_err(|err| Error::Message(format!("sid: {err}")))?;
@@ -245,84 +243,62 @@ fn encode_connect_frame_payload(frame: &ConnectFrameV1) -> Result<Vec<u8>, Error
     payload.extend(kind);
     Ok(payload)
 }
-
-#[inline]
-fn disable_packed_struct_layout_for_connect() {
-    #[cfg(debug_assertions)]
-    {
-        norito::disable_packed_struct_layout();
-    }
-}
-
 /// Encode a Connect frame without a Norito header using the canonical layout flags.
 ///
 /// # Errors
 /// Returns [`Error`] if serialization fails or the layout flags are invalid.
 pub fn encode_connect_frame_bare(frame: &ConnectFrameV1) -> Result<Vec<u8>, Error> {
-    disable_packed_struct_layout_for_connect();
     encode_connect_frame_payload(frame)
 }
-
 /// Encode a Connect frame with a Norito header using the canonical layout flags.
 ///
 /// # Errors
 /// Returns [`Error`] if serialization fails or header framing cannot be generated.
 pub fn encode_connect_frame_framed(frame: &ConnectFrameV1) -> Result<Vec<u8>, Error> {
-    disable_packed_struct_layout_for_connect();
     let payload = encode_connect_frame_payload(frame)?;
     norito::core::frame_bare_with_header_flags::<ConnectFrameV1>(&payload, CONNECT_LAYOUT_FLAGS)
 }
-
 /// Decode a bare (headerless) Connect frame using the canonical layout flags.
 ///
 /// # Errors
 /// Returns [`Error`] if decoding fails or the flags do not match the canonical layout.
 pub fn decode_connect_frame_bare(bytes: &[u8]) -> Result<ConnectFrameV1, Error> {
-    disable_packed_struct_layout_for_connect();
-    let _flags = DecodeFlagsGuard::enter_with_hint(CONNECT_LAYOUT_FLAGS, CONNECT_LAYOUT_FLAGS);
+    let _flags = DecodeFlagsGuard::enter(CONNECT_LAYOUT_FLAGS);
     decode_connect_frame_payload(bytes)
 }
-
 /// Decode a header-framed Connect frame using the canonical layout flags.
 ///
 /// # Errors
 /// Returns [`Error`] if decoding fails or the length prefix is inconsistent.
 pub fn decode_connect_frame_framed(bytes: &[u8]) -> Result<ConnectFrameV1, Error> {
-    disable_packed_struct_layout_for_connect();
     let header_flags = *bytes.get(Header::SIZE - 1).ok_or(Error::LengthMismatch)?;
     ensure_connect_layout(header_flags)?;
     let view = norito::core::from_bytes_view(bytes)?;
-    let payload = view.as_bytes();
-    let _flags = DecodeFlagsGuard::enter_with_hint(CONNECT_LAYOUT_FLAGS, CONNECT_LAYOUT_FLAGS);
-    decode_connect_frame_payload(payload)
+    view.decode_exact_with::<ConnectFrameV1, _, _>(|payload| {
+        let frame = decode_connect_frame_payload(payload)?;
+        Ok((frame, payload.len()))
+    })
 }
-
 /// Encode an encrypted Connect envelope with the canonical v1 Norito header.
 ///
 /// # Errors
 /// Returns [`Error`] if serialization fails or produces non-Connect layout flags.
 pub fn encode_connect_envelope_framed(envelope: &EnvelopeV1) -> Result<Vec<u8>, Error> {
-    disable_packed_struct_layout_for_connect();
     let _flags = DecodeFlagsGuard::enter(CONNECT_LAYOUT_FLAGS);
     let (payload, flags) = norito::codec::encode_with_header_flags(envelope);
     ensure_connect_layout(flags)?;
     norito::core::frame_bare_with_header_flags::<EnvelopeV1>(&payload, CONNECT_LAYOUT_FLAGS)
 }
-
 /// Decode an encrypted Connect envelope with the canonical v1 Norito header.
 ///
 /// # Errors
 /// Returns [`Error`] if the header is missing, advertises non-Connect layout
 /// flags, or the payload does not decode as [`EnvelopeV1`].
 pub fn decode_connect_envelope_framed(bytes: &[u8]) -> Result<EnvelopeV1, Error> {
-    disable_packed_struct_layout_for_connect();
     let header_flags = *bytes.get(Header::SIZE - 1).ok_or(Error::LengthMismatch)?;
     ensure_connect_layout(header_flags)?;
-    let view = norito::core::from_bytes_view(bytes)?;
-    let _flags = DecodeFlagsGuard::enter_with_hint(CONNECT_LAYOUT_FLAGS, CONNECT_LAYOUT_FLAGS);
-    view.decode::<EnvelopeV1>()
+    norito::core::decode_from_bytes::<EnvelopeV1>(bytes)
 }
-
 /// Authenticated P2P relay envelope for Connect frames.
 ///
 /// The inner frame remains the canonical Connect frame; `ttl` bounds P2P
@@ -331,6 +307,8 @@ pub fn decode_connect_envelope_framed(bytes: &[u8]) -> Result<EnvelopeV1, Error>
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
 #[allow(clippy::size_of_ref)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::ConnectRelayEnvelopeV1")]
 pub struct ConnectRelayEnvelopeV1 {
     /// Connect frame being relayed.
     pub frame: ConnectFrameV1,
@@ -339,7 +317,6 @@ pub struct ConnectRelayEnvelopeV1 {
     /// HMAC-SHA256 tag over the canonical relay transcript.
     pub mac: [u8; 32],
 }
-
 /// Session metadata gossiped between Torii peers for Connect rendezvous.
 ///
 /// The claim intentionally carries token authentication hashes, not raw role
@@ -348,9 +325,17 @@ pub struct ConnectRelayEnvelopeV1 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
 #[allow(clippy::size_of_ref)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::ConnectSessionClaimV1")]
 pub struct ConnectSessionClaimV1 {
     /// Connect session identifier.
     pub sid: [u8; 32],
+    /// Exact deployment identity for this session.
+    pub network_id: NetworkId,
+    /// ML-KEM-768 application encapsulation key committed by the canonical session id.
+    pub app_pk: [u8; soranet_pq::MlKemSuite::MlKem768.public_key_len()],
+    /// Fresh nonce committed by the canonical session id.
+    pub nonce: [u8; 16],
     /// Hash authorizing the application role's one-time token.
     pub token_app_hash: [u8; 32],
     /// Hash authorizing the wallet role's one-time token.
@@ -359,36 +344,41 @@ pub struct ConnectSessionClaimV1 {
     pub token_management_hash: [u8; 32],
     /// Relay MAC key used to authenticate P2P relay envelopes.
     pub relay_mac_key: [u8; 32],
+    /// Canonical approval-preimage binding for the session relay token.
+    pub relay_auth_hash: [u8; 32],
     /// Wall-clock expiry timestamp in Unix milliseconds.
     pub expires_at_ms: u64,
 }
-
 /// Notification that a one-time Connect role token was consumed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
 #[allow(clippy::size_of_ref)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::ConnectSessionRoleConsumedV1")]
 pub struct ConnectSessionRoleConsumedV1 {
     /// Connect session identifier.
     pub sid: [u8; 32],
     /// Role whose one-time token was consumed.
     pub role: Role,
 }
-
 /// Notification that a Connect session was terminated on a Torii peer.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
 #[allow(clippy::size_of_ref)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::ConnectSessionTerminatedV1")]
 pub struct ConnectSessionTerminatedV1 {
     /// Connect session identifier.
     pub sid: [u8; 32],
     /// Stable machine-readable termination reason.
     pub reason: String,
 }
-
 /// Versioned Connect control-plane message carried over Iroha P2P.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
 #[allow(clippy::size_of_ref, clippy::large_enum_variant)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::ConnectP2pMessageV1")]
 pub enum ConnectP2pMessageV1 {
     /// Authenticated frame relay envelope.
     RelayEnvelope(ConnectRelayEnvelopeV1),
@@ -399,48 +389,79 @@ pub enum ConnectP2pMessageV1 {
     /// Session termination notification.
     SessionTerminated(ConnectSessionTerminatedV1),
 }
-
 #[cfg(test)]
 mod signature_tests {
     use super::*;
-
+    use iroha_crypto::KeyPair;
+    const SMALL_ORDER_R: [u8; 32] = [
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ];
+    const NONCANONICAL_R: [u8; 32] = [
+        0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ];
     #[test]
     fn ed25519_helper_maps_bytes() {
-        let raw = [0xAAu8; 64];
-        let sig = WalletSignatureV1::from_ed25519_bytes(&raw).expect("ed25519 helper");
+        let key_pair = KeyPair::try_from_seed(vec![0x44; 32], Algorithm::Ed25519)
+            .expect("Connect signature fixture keypair");
+        let signature =
+            Signature::try_new(key_pair.private_key(), b"iroha-connect-wallet-signature")
+                .expect("Connect signature fixture signs");
+        let sig = WalletSignatureV1::from_algorithm_bytes(Algorithm::Ed25519, signature.payload())
+            .expect("ed25519 helper");
         assert_eq!(sig.algorithm, Algorithm::Ed25519);
-        assert_eq!(sig.bytes(), raw.as_slice());
+        assert_eq!(sig.bytes(), signature.payload());
+    }
+    #[test]
+    fn ed25519_helper_rejects_malformed_signature_r() {
+        let key_pair = KeyPair::try_from_seed(vec![0x45; 32], Algorithm::Ed25519)
+            .expect("Connect malformed signature fixture keypair");
+        let signature =
+            Signature::try_new(key_pair.private_key(), b"iroha-connect-wallet-signature")
+                .expect("Connect malformed signature fixture signs");
+        for (label, replacement_r) in [
+            ("small-order", SMALL_ORDER_R),
+            ("noncanonical", NONCANONICAL_R),
+        ] {
+            let mut malformed = signature.payload().to_vec();
+            malformed[..32].copy_from_slice(&replacement_r);
+            assert!(
+                WalletSignatureV1::from_algorithm_bytes(Algorithm::Ed25519, &malformed).is_none(),
+                "{label} Ed25519 signature R must fail at the Connect boundary"
+            );
+        }
     }
 }
-
 /// Message direction between roles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, Hash)]
 #[norito(decode_from_slice)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::Dir")]
 pub enum Dir {
     /// From application to wallet.
     AppToWallet,
     /// From wallet to application.
     WalletToApp,
 }
-
 /// Role of a WebSocket endpoint in a session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::Role")]
 pub enum Role {
     /// Decentralized application (dApp) role.
     App,
     /// Wallet role.
     Wallet,
 }
-
 /// Canonical layout flags for Connect Norito payloads.
 ///
-/// Connect sticks to the AoS/default Norito layout (no packed structs, packed
-/// sequences, or compact lengths). Enum tags stay on the default 32‑bit
-/// little‑endian discriminant emitted by `norito::derive` (see `Dir`/`Role`
-/// optimisations in the derive helper).
+/// Connect sticks to the AoS/default Norito layout (no packed structs, packed sequences, or compact
+/// lengths). Enum tags stay on the default 32‑bit little‑endian discriminant emitted by
+/// `norito::derive` (see `Dir`/`Role` optimisations in the derive helper).
 pub const CONNECT_LAYOUT_FLAGS: u8 = 0;
-
 fn read_len(body: &[u8], offset: &mut usize) -> Result<usize, Error> {
     let start = *offset;
     let end = start.checked_add(8).ok_or(Error::LengthMismatch)?;
@@ -452,7 +473,6 @@ fn read_len(body: &[u8], offset: &mut usize) -> Result<usize, Error> {
     *offset = end;
     Ok(len)
 }
-
 fn read_slice(body: &[u8], offset: usize, len: usize) -> Result<&[u8], Error> {
     let end = offset.checked_add(len).ok_or(Error::LengthMismatch)?;
     if end > body.len() {
@@ -460,7 +480,6 @@ fn read_slice(body: &[u8], offset: usize, len: usize) -> Result<&[u8], Error> {
     }
     Ok(&body[offset..end])
 }
-
 fn decode_field_with_len<T: Decode + Encode>(
     body: &[u8],
     offset: &mut usize,
@@ -468,7 +487,7 @@ fn decode_field_with_len<T: Decode + Encode>(
     label: &'static str,
 ) -> Result<T, Error> {
     let slice = read_slice(body, *offset, len)?;
-    let _flags = DecodeFlagsGuard::enter_with_hint(CONNECT_LAYOUT_FLAGS, CONNECT_LAYOUT_FLAGS);
+    let _flags = DecodeFlagsGuard::enter(CONNECT_LAYOUT_FLAGS);
     let (value, used) = norito::core::decode_field_canonical::<T>(slice)
         .map_err(|err| Error::Message(format!("{label} decode failed: {err}")))?;
     if used != len {
@@ -479,7 +498,6 @@ fn decode_field_with_len<T: Decode + Encode>(
     *offset = offset.checked_add(used).ok_or(Error::LengthMismatch)?;
     Ok(value)
 }
-
 #[allow(clippy::too_many_lines)]
 fn decode_connect_control_payload(bytes: &[u8]) -> Result<(ConnectControlV1, usize), Error> {
     if bytes.len() < 12 {
@@ -500,8 +518,13 @@ fn decode_connect_control_payload(bytes: &[u8]) -> Result<(ConnectControlV1, usi
     let control = match tag {
         0 => {
             let app_pk_len = read_len(body, &mut offset)?;
-            let app_pk =
-                decode_field_with_len::<[u8; 32]>(body, &mut offset, app_pk_len, "app_pk")?;
+            let app_pk: AppPublicKey = read_slice(body, offset, app_pk_len)?
+                .try_into()
+                .map_err(|_| Error::LengthMismatch)?;
+            offset += app_pk_len;
+            soranet_pq::MlKemSuite::MlKem768
+                .validate_public_key(&app_pk)
+                .map_err(|error| Error::Message(error.to_string()))?;
             let app_meta_len = read_len(body, &mut offset)?;
             let app_meta = decode_field_with_len::<Option<AppMeta>>(
                 body,
@@ -531,9 +554,14 @@ fn decode_connect_control_payload(bytes: &[u8]) -> Result<(ConnectControlV1, usi
             }
         }
         1 => {
-            let wallet_pk_len = read_len(body, &mut offset)?;
-            let wallet_pk =
-                decode_field_with_len::<[u8; 32]>(body, &mut offset, wallet_pk_len, "wallet_pk")?;
+            let wallet_ct_len = read_len(body, &mut offset)?;
+            let wallet_ct: WalletCiphertext = read_slice(body, offset, wallet_ct_len)?
+                .try_into()
+                .map_err(|_| Error::LengthMismatch)?;
+            offset += wallet_ct_len;
+            soranet_pq::MlKemSuite::MlKem768
+                .validate_ciphertext(&wallet_ct)
+                .map_err(|error| Error::Message(error.to_string()))?;
             let account_id_len = read_len(body, &mut offset)?;
             let account_id =
                 decode_field_with_len::<String>(body, &mut offset, account_id_len, "account_id")?;
@@ -559,7 +587,7 @@ fn decode_connect_control_payload(bytes: &[u8]) -> Result<(ConnectControlV1, usi
                 "sig_wallet",
             )?;
             ConnectControlV1::Approve {
-                wallet_pk,
+                wallet_ct,
                 account_id,
                 permissions,
                 proof,
@@ -625,7 +653,6 @@ fn decode_connect_control_payload(bytes: &[u8]) -> Result<(ConnectControlV1, usi
     }
     Ok((control, body_end))
 }
-
 fn decode_frame_kind_payload(bytes: &[u8]) -> Result<(FrameKind, usize), Error> {
     if bytes.len() < 4 {
         return Err(Error::LengthMismatch);
@@ -671,9 +698,8 @@ fn decode_frame_kind_payload(bytes: &[u8]) -> Result<(FrameKind, usize), Error> 
     let tag_u8 = u8::try_from(tag).unwrap_or(u8::MAX);
     Err(Error::invalid_tag("FrameKind", tag_u8))
 }
-
 fn decode_raw_bytes_field(bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    let _flags = DecodeFlagsGuard::enter_with_hint(CONNECT_LAYOUT_FLAGS, CONNECT_LAYOUT_FLAGS);
+    let _flags = DecodeFlagsGuard::enter(CONNECT_LAYOUT_FLAGS);
     let (len, used) = norito::core::read_len_from_slice(bytes)?;
     let end = used.checked_add(len).ok_or(Error::LengthMismatch)?;
     if end != bytes.len() {
@@ -684,7 +710,6 @@ fn decode_raw_bytes_field(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     }
     Ok(bytes[used..end].to_vec())
 }
-
 fn decode_connect_ciphertext_payload(bytes: &[u8]) -> Result<(ConnectCiphertextV1, usize), Error> {
     let mut offset = 0usize;
     let dir_len = read_len(bytes, &mut offset)?;
@@ -701,7 +726,6 @@ fn decode_connect_ciphertext_payload(bytes: &[u8]) -> Result<(ConnectCiphertextV
     }
     Ok((ConnectCiphertextV1 { dir, aead }, offset))
 }
-
 fn decode_connect_frame_payload(bytes: &[u8]) -> Result<ConnectFrameV1, Error> {
     let mut offset = 0usize;
     let sid_len = read_len(bytes, &mut offset)?;
@@ -732,53 +756,54 @@ fn decode_connect_frame_payload(bytes: &[u8]) -> Result<ConnectFrameV1, Error> {
         kind,
     })
 }
-
 /// Top‑level frame routed over P2P and delivered over WS.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::ConnectFrameV1")]
 pub struct ConnectFrameV1 {
     /// 32‑byte session identifier.
     pub sid: [u8; 32],
     /// Logical direction of the message.
     pub dir: Dir,
-    /// Monotonic per‑direction sequence number starting from 1 for each sender.
-    /// Server events use a separate server-side sequence and do not advance
-    /// app/wallet ciphertext sequencing.
+    /// Monotonic per‑direction sequence number starting from 1 for each sender. Server events use a
+    /// separate server-side sequence and do not advance app/wallet ciphertext sequencing.
     pub seq: u64,
     /// Frame payload: control or encrypted content.
     pub kind: FrameKind,
 }
-
 /// Payload of a [`ConnectFrameV1`].
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
 #[allow(clippy::large_enum_variant)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::FrameKind")]
 pub enum FrameKind {
     /// Unencrypted control messages needed to establish a secure channel.
     Control(ConnectControlV1),
     /// Encrypted application payload.
     Ciphertext(ConnectCiphertextV1),
 }
-
 /// Unencrypted control messages exchanged during session setup and lifecycle.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
 #[allow(clippy::size_of_ref)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::ConnectControlV1")]
 pub enum ConnectControlV1 {
     /// Open a session from the application side (minimal plaintext).
     Open {
-        /// Application ephemeral X25519 public key (32 bytes).
-        app_pk: [u8; 32],
+        /// Application ephemeral ML-KEM-768 encapsulation key.
+        app_pk: [u8; soranet_pq::MlKemSuite::MlKem768.public_key_len()],
         /// Optional application metadata for display.
         app_meta: Option<AppMeta>,
-        /// Constraints such as chain id.
+        /// Exact deployment constraints enforced before approval.
         constraints: Constraints,
         /// Requested permissions/namespaces. Wallet may narrow in Approve.
         permissions: Option<PermissionsV1>,
     },
     /// Approve the session from the wallet side.
     Approve {
-        /// Wallet ephemeral X25519 public key (32 bytes).
-        wallet_pk: [u8; 32],
+        /// Wallet ML-KEM-768 encapsulation ciphertext.
+        wallet_ct: [u8; soranet_pq::MlKemSuite::MlKem768.ciphertext_len()],
         /// Wallet account identifier (canonical I105 string).
         account_id: String,
         /// Accepted (possibly narrowed) permissions/namespaces.
@@ -825,48 +850,55 @@ pub enum ConnectControlV1 {
         event: ServerEventV1,
     },
 }
-
 /// AEAD ciphertext envelope (end‑to‑end encrypted between app and wallet).
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
 #[allow(clippy::size_of_ref)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::ConnectCiphertextV1")]
 pub struct ConnectCiphertextV1 {
     /// Direction this ciphertext is intended for (binds to per‑direction key/nonce).
     pub dir: Dir,
     /// AEAD payload (ciphertext + tag), format defined by the chosen cipher.
     ///
-    /// Note: v0 enforces `Envelope.seq == frame.seq`; nonces are derived from
-    /// the same monotonic sequence (dir‑specific). Implementations must bind the
-    /// outer header (version, sid, dir, seq, kind) via AEAD AAD.
+    /// The current format enforces `Envelope.seq == frame.seq`; nonces are derived
+    /// from the same contiguous sequence (direction-specific). Implementations must
+    /// require this direction to equal the outer frame direction and bind the outer
+    /// header (version, sid, dir, seq, kind) via AEAD AAD.
     pub aead: Vec<u8>,
 }
-
 /// Plaintext envelope carried inside the AEAD for replay protection and routing.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
 #[allow(clippy::size_of_ref)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::EnvelopeV1")]
 pub struct EnvelopeV1 {
     /// Monotonic sequence matching the outer frame `seq`.
     pub seq: u64,
     /// Application payload.
     pub payload: ConnectPayloadV1,
 }
-
 // Strict bare decode is provided by norito_derive when annotated with
 // `#[norito(decode_from_slice)]` on the container types above.
-
 /// Minimal encrypted payload set for v1.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
 #[allow(clippy::size_of_ref)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::ConnectPayloadV1")]
 pub enum ConnectPayloadV1 {
     /// Encrypted control messages post-approval (e.g., Close/Reject).
     Control(ControlAfterKeyV1),
     /// Request the wallet to sign opaque bytes under a domain separation tag.
+    ///
+    /// The wallet signs the off-chain envelope of `domain_tag` and `bytes`
+    /// (`iroha_data_model::account::signing_key`) with the account's off-chain signing key,
+    /// never the bare bytes with its transaction key (`connect_sdk::sign_raw_request`).
     SignRequestRaw {
-        /// Domain separation tag for the signature prompt.
+        /// Domain separation tag, shown in the prompt and bound into the signed envelope.
         domain_tag: String,
-        /// Opaque bytes to sign.
+        /// Opaque bytes to sign inside the envelope.
         bytes: Vec<u8>,
     },
     /// Request the wallet to sign a canonical Iroha transaction payload.
@@ -894,11 +926,12 @@ pub enum ConnectPayloadV1 {
         body: String,
     },
 }
-
 /// Control messages that must be encrypted after key establishment.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
 #[allow(clippy::size_of_ref)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::ControlAfterKeyV1")]
 pub enum ControlAfterKeyV1 {
     /// Close the established session (encrypted control).
     ///
@@ -927,11 +960,12 @@ pub enum ControlAfterKeyV1 {
         reason: String,
     },
 }
-
 /// Optional application metadata for display.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
 #[allow(clippy::size_of_ref)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::AppMeta")]
 pub struct AppMeta {
     /// Application display name.
     pub name: String,
@@ -940,24 +974,12 @@ pub struct AppMeta {
     /// Optional icon hash (algorithm‑qualified, e.g., blake2b:... ).
     pub icon_hash: Option<String>,
 }
-
-/// Optional wallet metadata for display.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[norito(decode_from_slice)]
-#[allow(clippy::size_of_ref)]
-pub struct WalletMeta {
-    /// Wallet display name.
-    pub name: String,
-    /// Optional homepage URL.
-    pub url: Option<String>,
-    /// Optional icon hash (algorithm‑qualified, e.g., blake2b:... ).
-    pub icon_hash: Option<String>,
-}
-
 /// Server-to-client events that do not require encryption.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
 #[allow(clippy::size_of_ref)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::ServerEventV1")]
 pub enum ServerEventV1 {
     /// Deterministic block proof payload for light clients.
     BlockProofs {
@@ -969,20 +991,22 @@ pub enum ServerEventV1 {
         proofs_json: String,
     },
 }
-
 /// Session constraints advertised by the application.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
 #[allow(clippy::size_of_ref)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::Constraints")]
 pub struct Constraints {
-    /// Target chain identifier.
-    pub chain_id: String,
+    /// Exact target deployment identity derived from its genesis block.
+    pub network_id: NetworkId,
 }
-
 /// Requested/accepted permissions (WalletConnect‑style namespaces).
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
 #[allow(clippy::size_of_ref)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::PermissionsV1")]
 pub struct PermissionsV1 {
     /// Allowed methods/payload kinds (upper‑snake or dotted paths).
     /// Examples: `SIGN_REQUEST_RAW`, `SIGN_REQUEST_TX`, `DISPLAY_REQUEST`.
@@ -992,11 +1016,12 @@ pub struct PermissionsV1 {
     /// Optional resource identifiers for scoping (e.g., accounts, domains).
     pub resources: Option<Vec<String>>,
 }
-
 /// Optional sign‑in proof (akin to SIWE), carried in Approve.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 #[norito(decode_from_slice)]
 #[allow(clippy::size_of_ref)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_torii_shared::connect::SignInProofV1")]
 pub struct SignInProofV1 {
     /// App domain (host) expected by the wallet.
     pub domain: String,
@@ -1009,42 +1034,21 @@ pub struct SignInProofV1 {
     /// Unique nonce provided by the dApp to prevent replay.
     pub nonce: String,
 }
-
-/// Canonical aliases for the current Connect wire format.
-/// Wallet signature used in control and payload messages.
-pub type WalletSignature = WalletSignatureV1;
-/// Top-level Connect frame routed over transport channels.
-pub type ConnectFrame = ConnectFrameV1;
-/// Top-level authenticated Connect P2P relay envelope.
-pub type ConnectRelayEnvelope = ConnectRelayEnvelopeV1;
 /// Top-level Connect P2P control-plane message.
 pub type ConnectP2pMessage = ConnectP2pMessageV1;
-/// Plaintext control channel payload used during session lifecycle.
-pub type ConnectControl = ConnectControlV1;
-/// Ciphertext envelope metadata carried in a frame.
-pub type ConnectCiphertext = ConnectCiphertextV1;
-/// Decrypted envelope containing sequence and payload.
-pub type Envelope = EnvelopeV1;
-/// Encrypted payload variants carried inside an envelope.
-pub type ConnectPayload = ConnectPayloadV1;
-/// Encrypted control variants permitted after key establishment.
-pub type ControlAfterKey = ControlAfterKeyV1;
-/// Server-generated event payload delivered on the control channel.
-pub type ServerEvent = ServerEventV1;
-/// Permission request/approval surface.
-pub type Permissions = PermissionsV1;
-/// Optional sign-in proof payload.
-pub type SignInProof = SignInProofV1;
-
 #[cfg(test)]
 mod tests {
-    use norito::core::{Error, header_flags};
-    use rand::{Rng, SeedableRng};
-
     use super::*;
-    use iroha_crypto::PublicKey;
-    use iroha_data_model::{account::AccountId, domain::DomainId};
-
+    use iroha_crypto::{Hash, HashOf, PublicKey};
+    use iroha_data_model::{account::AccountId, block::BlockHeader};
+    use iroha_model_base::domain::DomainId;
+    use norito::core::Error;
+    use rand::{RngExt, SeedableRng};
+    fn test_network_id(label: &[u8]) -> NetworkId {
+        NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(Hash::new(
+            label,
+        )))
+    }
     fn sample_open_frame() -> ConnectFrameV1 {
         let sid = [0xAB; 32];
         ConnectFrameV1 {
@@ -1052,14 +1056,14 @@ mod tests {
             dir: Dir::AppToWallet,
             seq: 1,
             kind: FrameKind::Control(ConnectControlV1::Open {
-                app_pk: [1u8; 32],
+                app_pk: [1; 1184],
                 app_meta: Some(AppMeta {
                     name: "DemoApp".into(),
                     url: Some("https://example.org".into()),
                     icon_hash: None,
                 }),
                 constraints: Constraints {
-                    chain_id: "testnet".into(),
+                    network_id: test_network_id(b"connect-testnet-genesis"),
                 },
                 permissions: Some(PermissionsV1 {
                     methods: vec!["SIGN_REQUEST_RAW".into(), "SIGN_REQUEST_TX".into()],
@@ -1069,7 +1073,6 @@ mod tests {
             }),
         }
     }
-
     fn sample_approve_frame() -> ConnectFrameV1 {
         let sid = [0xCD; 32];
         ConnectFrameV1 {
@@ -1079,7 +1082,6 @@ mod tests {
             kind: FrameKind::Control(sample_approve_control()),
         }
     }
-
     #[test]
     fn read_slice_bounds_check() {
         let body = [10u8, 20, 30, 40];
@@ -1090,7 +1092,6 @@ mod tests {
             Err(Error::LengthMismatch)
         ));
     }
-
     fn sample_reject_frame() -> ConnectFrameV1 {
         let sid = [0xEF; 32];
         ConnectFrameV1 {
@@ -1104,7 +1105,6 @@ mod tests {
             }),
         }
     }
-
     fn sample_approve_control() -> ConnectControlV1 {
         let domain: DomainId = DomainId::try_new("wonderland", "universal").expect("domain parses");
         let public_key: PublicKey =
@@ -1114,7 +1114,7 @@ mod tests {
         let _ = domain;
         let account_id = AccountId::new(public_key).to_string();
         ConnectControlV1::Approve {
-            wallet_pk: [0x42; 32],
+            wallet_ct: [0x42; 1088],
             account_id,
             permissions: None,
             proof: Some(SignInProofV1 {
@@ -1126,36 +1126,43 @@ mod tests {
             }),
             sig_wallet: WalletSignatureV1::new(
                 Algorithm::Ed25519,
-                Signature::from_bytes(&[9u8; 64]),
+                Signature::try_from_bytes(&[9u8; 64])
+                    .expect("Connect approve fixture signature is non-empty and nonzero"),
             ),
         }
     }
-
+    #[test]
+    fn wallet_signature_from_ed25519_bytes_rejects_inert_payload() {
+        assert!(
+            WalletSignatureV1::from_algorithm_bytes(Algorithm::Ed25519, &[0u8; 64]).is_none(),
+            "all-zero wallet signatures must fail at the Connect boundary"
+        );
+        assert!(
+            WalletSignatureV1::from_algorithm_bytes(Algorithm::Ed25519, &[]).is_none(),
+            "empty wallet signatures must fail at the Connect boundary"
+        );
+    }
     #[test]
     fn archived_alignments_are_natural() {
-        assert!(std::mem::align_of::<norito::core::Archived<ConnectFrameV1>>() >= 8);
-        assert!(std::mem::align_of::<norito::core::Archived<FrameKind>>() >= 4);
-        assert!(std::mem::align_of::<norito::core::Archived<ConnectControlV1>>() >= 4);
+        assert!(norito::core::archived_payload_align::<ConnectFrameV1>() >= 8);
+        assert!(norito::core::archived_payload_align::<FrameKind>() >= 4);
+        assert!(norito::core::archived_payload_align::<ConnectControlV1>() >= 4);
     }
-
     #[test]
     fn frame_kind_roundtrip_header_framed() -> Result<(), Error> {
-        norito::disable_packed_struct_layout();
         let fk = FrameKind::Control(sample_approve_control());
         let payload = encode_frame_kind_payload(&fk)?;
         let framed = norito::core::frame_bare_with_header_flags::<FrameKind>(
             &payload,
             CONNECT_LAYOUT_FLAGS,
         )?;
-        let decoded_payload = norito::core::from_bytes_view(&framed)?;
-        let decoded = decode_frame_kind_payload(decoded_payload.as_bytes())?.0;
+        let view = norito::core::from_bytes_view(&framed)?;
+        let decoded = view.decode_exact_with::<FrameKind, _, _>(decode_frame_kind_payload)?;
         assert_eq!(decoded, fk);
         Ok(())
     }
-
     #[test]
     fn frame_kind_roundtrip_payload_decode() {
-        norito::disable_packed_struct_layout();
         let fk = FrameKind::Control(ConnectControlV1::Ping { nonce: 7 });
         let payload = encode_frame_kind_payload(&fk).expect("encode");
         let framed =
@@ -1166,10 +1173,8 @@ mod tests {
         assert_eq!(used, payload.len());
         assert_eq!(decoded, fk);
     }
-
     #[test]
     fn connect_control_roundtrip_header() {
-        norito::disable_packed_struct_layout();
         let ctrl = sample_approve_control();
         let payload = encode_connect_control_payload(&ctrl).expect("encode control");
         let framed = norito::core::frame_bare_with_header_flags::<ConnectControlV1>(
@@ -1178,29 +1183,23 @@ mod tests {
         )
         .expect("frame control");
         let view = norito::core::from_bytes_view(&framed).expect("view");
-        let decoded = decode_connect_control_payload(view.as_bytes())
-            .expect("decode control")
-            .0;
+        let decoded = view
+            .decode_exact_with::<ConnectControlV1, _, _>(decode_connect_control_payload)
+            .expect("decode control");
         assert_eq!(decoded, ctrl);
     }
-
     #[test]
     fn array_encoding_layout() {
-        norito::disable_packed_struct_layout();
         let arr = [0xABu8; 32];
         let framed = norito::to_bytes(&arr).expect("encode array");
-        let payload = norito::core::from_bytes_view(&framed)
-            .expect("view")
-            .as_bytes()
-            .to_vec();
-        let decoded_field = norito::core::decode_field_canonical::<[u8; 32]>(&payload);
-        let (decoded_field, used) = decoded_field.expect("field decode");
-        assert_eq!(used, payload.len());
+        let view = norito::core::from_bytes_view(&framed).expect("view");
+        let decoded_field = view
+            .decode_exact_with::<[u8; 32], _, _>(norito::core::decode_field_canonical::<[u8; 32]>)
+            .expect("field decode");
         assert_eq!(decoded_field, arr);
         let decoded: [u8; 32] = norito::decode_from_bytes(&framed).expect("decode");
         assert_eq!(decoded, arr);
     }
-
     #[test]
     fn open_frame_roundtrip_framed() {
         let frame = sample_open_frame();
@@ -1209,7 +1208,6 @@ mod tests {
         let decoded = decode_connect_frame_framed(&bytes).expect("decode framed");
         assert_eq!(decoded, frame);
     }
-
     #[test]
     fn ciphertext_envelope_roundtrip() {
         let env = EnvelopeV1 {
@@ -1224,7 +1222,38 @@ mod tests {
         let back = decode_connect_envelope_framed(&buf).expect("decode framed");
         assert_eq!(env, back);
     }
-
+    #[test]
+    fn framed_decoders_restore_the_callers_layout_context() {
+        let frame = sample_open_frame();
+        let frame_bytes = encode_connect_frame_framed(&frame).expect("encode framed");
+        let envelope = EnvelopeV1 {
+            seq: 42,
+            payload: ConnectPayloadV1::SignRequestRaw {
+                domain_tag: "iroha-connect|state-restoration".into(),
+                bytes: vec![1, 2, 3, 4],
+            },
+        };
+        let envelope_bytes = encode_connect_envelope_framed(&envelope).expect("encode envelope");
+        // Any supported ambient layout other than Connect's own exposes a leaked guard.
+        let ambient_flags = norito::core::header_flags::COMPACT_LEN;
+        let _ambient = DecodeFlagsGuard::enter(ambient_flags);
+        let before = norito::core::effective_decode_flags();
+        assert_eq!(before, Some(ambient_flags));
+        assert_eq!(
+            decode_connect_frame_framed(&frame_bytes).expect("decode framed"),
+            frame
+        );
+        assert_eq!(norito::core::effective_decode_flags(), before);
+        assert_eq!(
+            decode_connect_envelope_framed(&envelope_bytes).expect("decode envelope"),
+            envelope
+        );
+        assert_eq!(
+            norito::core::effective_decode_flags(),
+            before,
+            "Connect decoders must not leak their layout into the next protocol decode"
+        );
+    }
     #[test]
     fn ciphertext_envelope_rejects_non_connect_flags() {
         let env = EnvelopeV1 {
@@ -1238,7 +1267,6 @@ mod tests {
         buf[Header::SIZE - 1] = norito::core::header_flags::COMPACT_LEN;
         assert!(decode_connect_envelope_framed(&buf).is_err());
     }
-
     #[test]
     fn approve_frame_roundtrip_bare() {
         let frame = sample_approve_frame();
@@ -1246,7 +1274,6 @@ mod tests {
         let decoded = decode_connect_frame_bare(&bytes).expect("decode bare");
         assert_eq!(decoded, frame);
     }
-
     #[test]
     fn reject_frame_roundtrip_bare() {
         let frame = sample_reject_frame();
@@ -1254,7 +1281,6 @@ mod tests {
         let decoded = decode_connect_frame_bare(&bytes).expect("decode bare");
         assert_eq!(decoded, frame);
     }
-
     #[test]
     fn ping_frame_roundtrip_bare() {
         let frame = ConnectFrameV1 {
@@ -1267,7 +1293,6 @@ mod tests {
         let decoded = decode_connect_frame_bare(&bytes).expect("decode bare");
         assert_eq!(decoded, frame);
     }
-
     #[test]
     fn ciphertext_frame_roundtrip_bare() {
         let frame = ConnectFrameV1 {
@@ -1283,7 +1308,6 @@ mod tests {
         let decoded = decode_connect_frame_bare(&bytes).expect("decode bare");
         assert_eq!(decoded, frame);
     }
-
     #[test]
     fn ciphertext_payload_uses_raw_aead_bytes() {
         let ciphertext = ConnectCiphertextV1 {
@@ -1296,7 +1320,6 @@ mod tests {
         assert_eq!(used, payload.len());
         assert_eq!(decoded, ciphertext);
     }
-
     #[test]
     fn server_event_block_proof_roundtrip() {
         let frame = ConnectFrameV1 {
@@ -1315,7 +1338,6 @@ mod tests {
         let decoded = decode_connect_frame_framed(&bytes).expect("decode framed");
         assert_eq!(decoded, frame);
     }
-
     #[test]
     fn server_event_block_proof_roundtrip_bare() {
         let frame = ConnectFrameV1 {
@@ -1334,7 +1356,6 @@ mod tests {
         let decoded = decode_connect_frame_bare(&bytes).expect("decode bare");
         assert_eq!(decoded, frame);
     }
-
     #[test]
     fn connect_frame_truncated_payload_returns_err() {
         let frame = sample_open_frame();
@@ -1343,7 +1364,6 @@ mod tests {
         let result = decode_connect_frame_framed(&payload);
         assert!(matches!(result, Err(Error::LengthMismatch)));
     }
-
     #[test]
     fn connect_frame_bare_invalid_field_length_returns_err() {
         let mut payload = Vec::new();
@@ -1351,7 +1371,6 @@ mod tests {
         let result = decode_connect_frame_bare(&payload);
         assert!(matches!(result, Err(Error::LengthMismatch)));
     }
-
     #[test]
     fn frame_kind_invalid_tag_returns_err() {
         let mut payload = encode_frame_kind_payload(&FrameKind::Control(ConnectControlV1::Close {
@@ -1367,7 +1386,6 @@ mod tests {
         let result = decode_frame_kind_payload(&payload);
         assert!(matches!(result, Err(Error::InvalidTag { .. })));
     }
-
     #[test]
     fn connect_control_invalid_tag_returns_err() {
         let mut payload =
@@ -1378,7 +1396,6 @@ mod tests {
         let result = decode_connect_control_payload(&payload);
         assert!(matches!(result, Err(Error::InvalidTag { .. })));
     }
-
     #[test]
     fn framed_checksum_mismatch_returns_err() {
         let frame = ConnectFrameV1 {
@@ -1394,17 +1411,15 @@ mod tests {
         let result = decode_connect_frame_framed(&bytes);
         assert!(result.is_err());
     }
-
     #[test]
     fn framed_invalid_flags_rejected() {
         let frame = sample_open_frame();
         let mut bytes = encode_connect_frame_framed(&frame).expect("encode framed");
         let idx = Header::SIZE - 1;
-        bytes[idx] = header_flags::PACKED_SEQ;
+        bytes[idx] = 0x01; // retired PACKED_SEQ bit
         let result = decode_connect_frame_framed(&bytes);
         assert!(matches!(result, Err(Error::Message(_))));
     }
-
     #[test]
     fn truncated_headers_and_noise_fail_cleanly() {
         let frame = sample_open_frame();
@@ -1420,7 +1435,6 @@ mod tests {
             let _ = decode_connect_frame_framed(&buf);
         }
     }
-
     #[test]
     fn framed_oversized_length_rejected() {
         const LENGTH_OFFSET: usize = 4 + 1 + 1 + 16 + 1;
@@ -1432,5 +1446,72 @@ mod tests {
             err,
             Error::ArchiveLengthExceeded { .. } | Error::LengthMismatch
         ));
+    }
+}
+
+#[cfg(test)]
+mod captured_frame_identity_tests {
+    #[test]
+    fn observed_declared_identities() {
+        crate::captured_identity_tests::assert_bidirectional::<super::AppMeta>(
+            "iroha_torii_shared::connect::AppMeta",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::ConnectCiphertextV1>(
+            "iroha_torii_shared::connect::ConnectCiphertextV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::ConnectControlV1>(
+            "iroha_torii_shared::connect::ConnectControlV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::ConnectFrameV1>(
+            "iroha_torii_shared::connect::ConnectFrameV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::ConnectP2pMessageV1>(
+            "iroha_torii_shared::connect::ConnectP2pMessageV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::ConnectPayloadV1>(
+            "iroha_torii_shared::connect::ConnectPayloadV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::ConnectRelayEnvelopeV1>(
+            "iroha_torii_shared::connect::ConnectRelayEnvelopeV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::ConnectSessionClaimV1>(
+            "iroha_torii_shared::connect::ConnectSessionClaimV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::ConnectSessionRoleConsumedV1>(
+            "iroha_torii_shared::connect::ConnectSessionRoleConsumedV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::ConnectSessionTerminatedV1>(
+            "iroha_torii_shared::connect::ConnectSessionTerminatedV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::Constraints>(
+            "iroha_torii_shared::connect::Constraints",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::ControlAfterKeyV1>(
+            "iroha_torii_shared::connect::ControlAfterKeyV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::Dir>(
+            "iroha_torii_shared::connect::Dir",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::EnvelopeV1>(
+            "iroha_torii_shared::connect::EnvelopeV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::FrameKind>(
+            "iroha_torii_shared::connect::FrameKind",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::PermissionsV1>(
+            "iroha_torii_shared::connect::PermissionsV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::Role>(
+            "iroha_torii_shared::connect::Role",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::ServerEventV1>(
+            "iroha_torii_shared::connect::ServerEventV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::SignInProofV1>(
+            "iroha_torii_shared::connect::SignInProofV1",
+        );
+        crate::captured_identity_tests::assert_bidirectional::<super::WalletSignatureV1>(
+            "iroha_torii_shared::connect::WalletSignatureV1",
+        );
     }
 }

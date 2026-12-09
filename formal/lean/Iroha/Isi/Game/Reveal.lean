@@ -1,0 +1,209 @@
+import Iroha.Isi.Game.Forced
+
+/-! `RevealGameInputsV1`, `advance_batch` and `AdvanceGameDeadlineV1`. -/
+
+namespace Iroha.Isi.Game
+variable {A : Type}
+
+/-- Active slots whose controls were not revealed. -/
+def missing (s : Session) : List Nat :=
+  s.active.filter fun i => ((s.reveals[i]?).getD none).isNone
+
+def markDnf (s : Session) : List Participant :=
+  s.players.mapIdx fun i p => if (missing s).contains i then { p with dnf := some s.nextTick } else p
+
+/-- The authority-shrink anchor list after a batch that removed somebody. -/
+def anchored (s : Session) : Option (List Anchor) :=
+  if (missing s).isEmpty then some s.anchors
+  else match s.checkpoint with
+    | none => some s.anchors
+    | some c =>
+      let a : Anchor := ⟨c.body.tick, c.body.transcript⟩
+      if s.anchors.getLast? = some a then some s.anchors
+      else if s.anchors.length < maxPlayers then some (s.anchors ++ [a]) else none
+
+def batchOf (s : Session) : Batch :=
+  ⟨s.epoch, s.nextTick, s.reveals.map (·.getD []), missing s⟩
+
+/-- The successor of one resolved forced batch. -/
+def batchDone (s : Session) (anchors : List Anchor) (d : Nat) : Session :=
+  let t : Session := { s with
+    players := markDnf s
+    anchors := anchors
+    batches := s.batches ++ [batchOf s]
+    nextTick := s.nextTick + s.manifest.batchTicks
+    epoch := s.epoch + 1
+    pending := none
+    commitments := s.commitments.map fun _ => none
+    reveals := s.reveals.map fun _ => none
+    deadline := d }
+  { t with phase := if t.manifest.maxTicks ≤ t.nextTick ∨ t.active.length < t.manifest.minPlayers
+      then .proof else .commit }
+
+/-- `advance_batch`; `none` is a rejection. -/
+def advanceBatch (ctx : Ctx A) (s : Session) (expired : Bool) : Option Session :=
+  if (missing s).isEmpty ∨ expired = true then
+    if (missing s).all (fun i => decide (i ≤ 255)) = true ∧
+        s.nextTick + s.manifest.batchTicks ≤ u32Max ∧ s.epoch + 1 ≤ u64Max then
+      (anchored s).bind fun an => (ctx.deadline 15).map fun d => batchDone s an d
+    else none
+  else none
+
+/-! ## Reveal -/
+
+structure InputReveal where
+  session : Nat
+  epoch : Nat
+  start : Nat
+  slot : Nat
+  payload : Bytes
+  salt : Nat
+  deriving DecidableEq
+
+def revealGuards (ctx : Ctx A) (s : Session) (a : InputReveal) : Guards :=
+  [ (s.phase == .reveal && decide (ctx.height ≤ s.deadline) && a.epoch == s.epoch &&
+      a.start == s.nextTick && decide (a.payload.length ≤ s.manifest.maxInput), .policy),
+    (ctx.crypto.validInput s.manifest a.payload, .malformed),
+    ((s.players[a.slot]?).any (fun p => p.dnf.isNone) &&
+      (s.commitments[a.slot]?).getD none == some (ctx.crypto.commitment s.network a.session a.epoch
+        a.start a.slot a.payload a.salt), .verification),
+    (((s.reveals[a.slot]?).getD none).all (· == a.payload), .policy) ]
+
+def withReveal (s : Session) (a : InputReveal) : Session :=
+  { s with reveals := s.reveals.set a.slot (some a.payload) }
+
+def revealed (ctx : Ctx A) (s : Session) (a : InputReveal) : Option Session :=
+  let t := withReveal s a
+  if (missing t).isEmpty then advanceBatch ctx t false else some t
+
+def reveal (ctx : Ctx A) (a : InputReveal) : Prog (State A) Unit := do
+  let s ← load a.session
+  checkAll (revealGuards ctx s a)
+  let t ← expect (revealed ctx s a) .policy
+  save ctx t
+
+/-- Handlers that check, compute an optional successor and save it. -/
+theorem step_ok {ctx : Ctx A} {id : Nat} {gs : Session → Guards} {next : Session → Option Session}
+    {e : Err} {w w' : World (State A)} {u : Unit} :
+    (do let s ← load id
+        checkAll (gs s)
+        let t ← expect (next s) e
+        save ctx t : Prog (State A) Unit).run w = .ok (u, w') ↔
+      ∃ s t, w.fam.sessions id = some s ∧ Passed (gs s) ∧ next s = some t ∧
+        Savable ctx w.fam t ∧ w' = { w with fam := stored w.fam (sealed ctx t) } := by
+  simp only [bind_ok_iff, load_ok, checkAll_ok, expect_ok_iff, save_ok]
+  constructor
+  · rintro ⟨s, _, ⟨hs, rfl⟩, _, _, ⟨hg, rfl⟩, d, _, ⟨hd, rfl⟩, hv, rfl⟩
+    exact ⟨s, d, hs, hg, hd, hv, rfl⟩
+  · rintro ⟨s, d, hs, hg, hd, hv, rfl⟩
+    exact ⟨s, w, ⟨hs, rfl⟩, (), w, ⟨hg, rfl⟩, d, w, ⟨hd, rfl⟩, hv, rfl⟩
+
+theorem step_within {ctx : Ctx A} {id : Nat} {gs : Session → Guards}
+    {next : Session → Option Session} {e : Err} :
+    (do let s ← load id
+        checkAll (gs s)
+        let t ← expect (next s) e
+        save ctx t : Prog (State A) Unit).Within Effects.tables :=
+  .bind (load_within id) fun _ => .bind (checkAll_within _) fun _ =>
+    .bind (.expect _ _) fun _ => save_within rfl ctx _
+
+theorem reveal_ok {ctx : Ctx A} {a : InputReveal} {w w' : World (State A)} {u : Unit} :
+    (reveal ctx a).run w = .ok (u, w') ↔
+      ∃ s t, w.fam.sessions a.session = some s ∧ Passed (revealGuards ctx s a) ∧
+        revealed ctx s a = some t ∧ Savable ctx w.fam t ∧
+        w' = { w with fam := stored w.fam (sealed ctx t) } :=
+  step_ok (gs := fun s => revealGuards ctx s a) (next := fun s => revealed ctx s a)
+
+theorem reveal_within (ctx : Ctx A) (a : InputReveal) : (reveal ctx a).Within Effects.tables :=
+  step_within (gs := fun s => revealGuards ctx s a) (next := fun s => revealed ctx s a)
+
+/-- Commit/reveal binding: an accepted reveal opens the retained commitment of an active slot,
+before the deadline, and an earlier accepted reveal cannot be changed. -/
+theorem reveal_binding {ctx : Ctx A} {a : InputReveal} {w w' : World (State A)}
+    (h : (reveal ctx a).run w = .ok ((), w')) :
+    ∃ s, w.fam.sessions a.session = some s ∧ s.phase = .reveal ∧ ctx.height ≤ s.deadline ∧
+      a.epoch = s.epoch ∧ a.start = s.nextTick ∧
+      (s.commitments[a.slot]?).getD none = some (ctx.crypto.commitment s.network a.session a.epoch
+        a.start a.slot a.payload a.salt) ∧
+      ∀ p, (s.reveals[a.slot]?).getD none = some p → p = a.payload := by
+  obtain ⟨s, t, hs, hg, _⟩ := reveal_ok.1 h
+  simp only [revealGuards, passed_cons, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hg
+  obtain ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, _⟩, _, ⟨_, h5⟩, h6, _⟩ := hg
+  refine ⟨s, hs, h1, h2, h3, h4, h5, fun p hp => ?_⟩
+  rw [hp] at h6
+  simpa using h6
+
+/-- Whoever knows an opening may relay it. -/
+theorem reveal_permissionless (ctx : Ctx A) (a : InputReveal) (w : World (State A)) {s t : Session}
+    (hs : w.fam.sessions a.session = some s) (hg : Passed (revealGuards ctx s a))
+    (ht : revealed ctx s a = some t) (hv : Savable ctx w.fam t) :
+    ∃ w', (reveal ctx a).run w = .ok ((), w') :=
+  ⟨_, reveal_ok.2 ⟨s, t, hs, hg, ht, hv, rfl⟩⟩
+
+isi "iroha.instruction.v1::game::RevealGameInputsV1" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for RevealGameInputsV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn advance_batch"]
+  model := reveal
+  characterization := [reveal_ok]
+  effects := [reveal_within]
+  authority := [reveal_permissionless]
+  invariant := [reveal_binding]
+
+/-! ## Deadlines -/
+
+def deadlineGuards (ctx : Ctx A) (s : Session) : Guards :=
+  [(decide (s.deadline < ctx.height), .policy)]
+
+def afterDeadline (ctx : Ctx A) (s : Session) : Option Session :=
+  match s.phase with
+  | .playing => (ctx.deadline 30).map fun d => { s with phase := .selecting, deadline := d }
+  | .selecting =>
+    if s.checkpoint.any (·.body.terminal) then some { s with phase := .proof }
+    else match s.pending with
+      | some x => (ctx.deadline 15).map fun d =>
+        { s with commitments := x.commitments.map some, phase := .reveal, deadline := d }
+      | none => (ctx.deadline 15).map fun d => { s with phase := .commit, deadline := d }
+  | .commit => (ctx.deadline 15).map fun d => { s with phase := .reveal, deadline := d }
+  | .reveal => advanceBatch ctx s true
+  | _ => none
+
+def advanceDeadline (ctx : Ctx A) (id : Nat) : Prog (State A) Unit := do
+  let s ← load id
+  checkAll (deadlineGuards ctx s)
+  let t ← expect (afterDeadline ctx s) .policy
+  save ctx t
+
+theorem advanceDeadline_ok {ctx : Ctx A} {id : Nat} {w w' : World (State A)} {u : Unit} :
+    (advanceDeadline ctx id).run w = .ok (u, w') ↔
+      ∃ s t, w.fam.sessions id = some s ∧ Passed (deadlineGuards ctx s) ∧
+        afterDeadline ctx s = some t ∧ Savable ctx w.fam t ∧
+        w' = { w with fam := stored w.fam (sealed ctx t) } :=
+  step_ok (gs := fun s => deadlineGuards ctx s) (next := fun s => afterDeadline ctx s)
+
+theorem advanceDeadline_within (ctx : Ctx A) (id : Nat) :
+    (advanceDeadline ctx id).Within Effects.tables :=
+  step_within (gs := fun s => deadlineGuards ctx s) (next := fun s => afterDeadline ctx s)
+
+/-- No phase is cut short: the retained deadline has strictly passed. -/
+theorem advanceDeadline_expired {ctx : Ctx A} {id : Nat} {w w' : World (State A)}
+    (h : (advanceDeadline ctx id).run w = .ok ((), w')) :
+    ∃ s, w.fam.sessions id = some s ∧ s.deadline < ctx.height := by
+  obtain ⟨s, t, hs, hg, _⟩ := advanceDeadline_ok.1 h
+  exact ⟨s, hs, by simpa [deadlineGuards, passed_cons, Passed] using hg⟩
+
+theorem advanceDeadline_permissionless (ctx : Ctx A) (id : Nat) (w : World (State A))
+    {s t : Session} (hs : w.fam.sessions id = some s) (hg : Passed (deadlineGuards ctx s))
+    (ht : afterDeadline ctx s = some t) (hv : Savable ctx w.fam t) :
+    ∃ w', (advanceDeadline ctx id).run w = .ok ((), w') :=
+  ⟨_, advanceDeadline_ok.2 ⟨s, t, hs, hg, ht, hv, rfl⟩⟩
+
+isi "iroha.instruction.v1::game::AdvanceGameDeadlineV1" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for AdvanceGameDeadlineV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn advance_batch"]
+  model := advanceDeadline
+  characterization := [advanceDeadline_ok]
+  effects := [advanceDeadline_within]
+  authority := [advanceDeadline_permissionless]
+  invariant := [advanceDeadline_expired]
+
+end Iroha.Isi.Game

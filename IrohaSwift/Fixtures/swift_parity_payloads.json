@@ -2,8 +2,8 @@
   {
     "name": "swift_transfer_asset_basic",
     "payload": {
-      "chain": "00000042",
-      "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+      "network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
+      "authority": "testuﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
       "creation_time_ms": 1736000000000,
       "executable": {
         "Instructions": [
@@ -12,22 +12,29 @@
             "arguments": {
               "action": "TransferAsset",
               "asset_definition_id": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
-              "quantity": "15.7500",
-              "destination": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
+              "quantity": "15.75",
+              "destination": "testuﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
             }
           }
         ]
       },
       "time_to_live_ms": 3500,
       "nonce": 17,
+      "fee_payment": {
+        "payer": "authority",
+        "value": {
+          "charge_limits": [],
+          "gas_limit": null
+        }
+      },
       "metadata": {}
     }
   },
   {
     "name": "swift_mint_asset_basic",
     "payload": {
-      "chain": "00000043",
-      "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+      "network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
+      "authority": "testuﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
       "creation_time_ms": 1736001000000,
       "executable": {
         "Instructions": [
@@ -36,22 +43,29 @@
             "arguments": {
               "action": "MintAsset",
               "asset_definition_id": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
-              "quantity": "42.0100",
-              "destination": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
+              "quantity": "42.01",
+              "destination": "testuﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
             }
           }
         ]
       },
       "time_to_live_ms": 2000,
       "nonce": 19,
+      "fee_payment": {
+        "payer": "authority",
+        "value": {
+          "charge_limits": [],
+          "gas_limit": null
+        }
+      },
       "metadata": {}
     }
   },
   {
     "name": "swift_burn_asset_basic",
     "payload": {
-      "chain": "00000044",
-      "authority": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
+      "network_id": "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0",
+      "authority": "testuﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53",
       "creation_time_ms": 1736002000000,
       "executable": {
         "Instructions": [
@@ -60,14 +74,21 @@
             "arguments": {
               "action": "BurnAsset",
               "asset_definition_id": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
-              "quantity": "5.2500",
-              "destination": "sorauﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
+              "quantity": "5.25",
+              "destination": "testuﾛ1NｲﾘｳdPBeｼRoｸQ2ﾔgｼQqeｶﾍｽﾁhRW2ｺｿZ9ﾕｦUﾅRX5NJYH53"
             }
           }
         ]
       },
       "time_to_live_ms": 1800,
       "nonce": 23,
+      "fee_payment": {
+        "payer": "authority",
+        "value": {
+          "charge_limits": [],
+          "gas_limit": null
+        }
+      },
       "metadata": {}
     }
   }

@@ -1,68 +1,108 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Tests for transferring assets between accounts.
-
-use integration_tests::sandbox;
-use iroha::data_model::{
-    Registered,
-    account::{Account, AccountId},
-    asset::{Asset, AssetDefinition},
-    isi::{Instruction, InstructionBox},
-    prelude::*,
+use integration_tests::{sandbox, sync::sync_after_submission};
+use iroha::{
+    blocking::Client,
+    data_model::{
+        Registered,
+        account::{Account, AccountId},
+        asset::{Asset, AssetDefinition},
+        isi::InstructionBox,
+        prelude::*,
+    },
 };
+use iroha_model_base::domain::DomainId;
 use iroha_test_network::*;
 use iroha_test_samples::{ALICE_ID, gen_account_in};
-
+use std::time::{Duration, Instant};
 fn start_default(
     context: &'static str,
 ) -> Option<(sandbox::SerializedNetwork, tokio::runtime::Runtime)> {
     sandbox::start_network_blocking_or_skip(NetworkBuilder::new(), context).unwrap()
 }
-
 #[test]
 // This test suite is also covered at the UI level in the iroha_cli tests
 // in test_tranfer_assets.py
-fn simulate_transfer_numeric() {
+fn simulate_transfer_quantity() {
+    let starting_amount = Quantity::from(200_u32);
+    let amount_to_transfer = Quantity::from(20_u32);
     simulate_transfer(
-        "simulate_transfer_numeric",
-        numeric!(200),
-        &numeric!(20),
-        |id| {
-            let name = id.name().to_string();
-            AssetDefinition::numeric(id).with_name(name)
+        "simulate_transfer_quantity",
+        starting_amount,
+        &amount_to_transfer,
+        |id, name| {
+            AssetDefinition::numeric(
+                id,
+                name,
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                Some(DomainId::try_new("wonderland", "universal").expect("fixture domain")),
+            )
         },
-        Mint::asset_numeric,
-        Transfer::asset_numeric,
+        Mint::asset_quantity,
+        Transfer::asset_quantity,
     )
 }
-
-fn simulate_transfer<T>(
+fn wait_for_asset_value(
+    client: &Client,
+    asset_definition_id: &AssetDefinitionId,
+    account_id: &AccountId,
+    expected_value: &Quantity,
+    context: &str,
+) {
+    const POLL_INTERVAL: Duration = Duration::from_millis(100);
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    let deadline = Instant::now() + TIMEOUT;
+    let asset_id = AssetId::new(asset_definition_id.clone(), account_id.clone());
+    let mut last_observed = "asset was not queried".to_owned();
+    while Instant::now() < deadline {
+        match client
+            .client()
+            .query_single(FindAssetById::new(asset_id.clone()))
+        {
+            Ok(asset) => {
+                assert_eq!(asset.id(), &asset_id);
+                last_observed = format!("value={:?}", asset.value());
+                if asset.value() == expected_value {
+                    return;
+                }
+            }
+            Err(err) => {
+                last_observed = format!("query failed: {err}");
+            }
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    panic!(
+        "timed out waiting for transferred asset after {context}; expected_value={expected_value:?}; last_observed={last_observed}"
+    );
+}
+fn simulate_transfer(
     context: &'static str,
-    starting_amount: T,
-    amount_to_transfer: &T,
-    asset_definition_ctr: impl FnOnce(AssetDefinitionId) -> <AssetDefinition as Registered>::With,
-    mint_ctr: impl FnOnce(T, AssetId) -> Mint<Numeric, Asset>,
-    transfer_ctr: impl FnOnce(AssetId, T, AccountId) -> Transfer<Asset, T, Account>,
-) where
-    T: std::fmt::Debug + Clone + Into<Numeric>,
-    Mint<T, Asset>: Instruction,
-    Transfer<Asset, T, Account>: Instruction,
-    InstructionBox: From<Transfer<Asset, T, Account>>,
-{
-    let Some((network, _rt)) = start_default(context) else {
+    starting_amount: Quantity,
+    amount_to_transfer: &Quantity,
+    asset_definition_ctr: impl FnOnce(
+        AssetDefinitionId,
+        String,
+    ) -> <AssetDefinition as Registered>::With,
+    mint_ctr: impl FnOnce(Quantity, AssetId) -> Mint<Quantity, Asset>,
+    transfer_ctr: impl FnOnce(AssetId, Quantity, AccountId) -> Transfer<Asset, Quantity, Account>,
+) {
+    let Some((network, rt)) = start_default(context) else {
         return;
     };
     let iroha = network.client();
-
+    let mut status = iroha.status().get().expect("failed to read initial status");
+    let mut last_non_empty_height = status.blocks_non_empty;
     let (alice_id, mouse_id) = generate_two_ids();
     let create_mouse = create_mouse(mouse_id.clone());
-    let asset_definition_id = asset_definition_id_for(context);
-    let create_asset =
-        Register::asset_definition(asset_definition_ctr(asset_definition_id.clone()));
+    let (asset_definition_id, asset_definition_name) = asset_definition_id_for(context);
+    let create_asset = Register::asset_definition(asset_definition_ctr(
+        asset_definition_id.clone(),
+        asset_definition_name,
+    ));
     let mint_asset = mint_ctr(
         starting_amount,
         AssetId::new(asset_definition_id.clone(), alice_id.clone()),
     );
-
     let instructions: [InstructionBox; 3] = [
         // create_alice.into(), We don't need to register Alice, because she is created in genesis
         create_mouse.into(),
@@ -70,9 +110,20 @@ fn simulate_transfer<T>(
         mint_asset.into(),
     ];
     iroha
-        .submit_all_blocking(instructions)
+        .submit_all(
+            instructions,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
         .expect("Failed to prepare state.");
-
+    status = sync_after_submission(
+        &network,
+        &rt,
+        &iroha,
+        last_non_empty_height,
+        "prepare transfer asset state",
+    )
+    .expect("failed to synchronize after transfer asset state preparation");
+    last_non_empty_height = status.blocks_non_empty;
     //When
     let transfer_asset = transfer_ctr(
         AssetId::new(asset_definition_id.clone(), alice_id),
@@ -80,40 +131,44 @@ fn simulate_transfer<T>(
         mouse_id.clone(),
     );
     iroha
-        .submit_blocking(transfer_asset)
+        .submit(
+            transfer_asset,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
         .expect("Failed to transfer asset.");
-    assert!(
-        iroha
-            .query(FindAssets::new())
-            .execute_all()
-            .unwrap()
-            .into_iter()
-            .any(|asset| {
-                *asset.id().definition() == asset_definition_id
-                    && *asset.value() == amount_to_transfer.clone().into()
-                    && *asset.id().account() == mouse_id
-            })
+    let _status = sync_after_submission(
+        &network,
+        &rt,
+        &iroha,
+        last_non_empty_height,
+        "transfer asset",
+    )
+    .expect("failed to synchronize after asset transfer");
+    let expected_value = amount_to_transfer.clone();
+    wait_for_asset_value(
+        &iroha,
+        &asset_definition_id,
+        &mouse_id,
+        &expected_value,
+        "asset transfer",
     );
 }
-
 fn generate_two_ids() -> (AccountId, AccountId) {
     let alice_id = ALICE_ID.clone();
     let (mouse_id, _mouse_keypair) = gen_account_in("wonderland");
     (alice_id, mouse_id)
 }
-
 fn create_mouse(mouse_id: AccountId) -> Register<Account> {
-    Register::account(Account::new(mouse_id.clone()))
+    Register::account(Account::new(mouse_id))
 }
-
-fn asset_definition_id_for(context: &str) -> AssetDefinitionId {
+fn asset_definition_id_for(context: &str) -> (AssetDefinitionId, String) {
     let name = format!("camomile_{context}");
-    AssetDefinitionId::new(
+    let id = AssetDefinitionId::derive_from_components(
         DomainId::try_new("wonderland", "universal").expect("domain id should be valid"),
         name.parse().expect("asset name should be valid"),
-    )
+    );
+    (id, name)
 }
-
 #[test]
 fn should_fail_if_asset_not_found() {
     let context = "should_fail_if_asset_not_found";
@@ -121,19 +176,21 @@ fn should_fail_if_asset_not_found() {
         return;
     };
     let iroha = network.client();
-
     let (alice_id, mouse_id) = generate_two_ids();
-    let asset_definition_id = asset_definition_id_for(context);
-    let create_asset_definition = Register::asset_definition(
-        AssetDefinition::numeric(asset_definition_id.clone())
-            .with_name(asset_definition_id.name().to_string()),
-    );
+    let (asset_definition_id, asset_definition_name) = asset_definition_id_for(context);
+    let create_asset_definition = Register::asset_definition(AssetDefinition::numeric(
+        asset_definition_id.clone(),
+        asset_definition_name,
+        iroha_data_model::asset::AssetBalancePolicy::Global,
+        Some(DomainId::try_new("wonderland", "universal").expect("fixture domain")),
+    ));
     let asset_id = AssetId::new(asset_definition_id.clone(), alice_id);
-    let transfer_asset = Transfer::asset_numeric(asset_id.clone(), numeric!(20), mouse_id.clone());
-
+    let transfer_asset = Transfer::asset_quantity(asset_id.clone(), 20_u32, mouse_id.clone());
     let instructions: [InstructionBox; 2] = [create_asset_definition.into(), transfer_asset.into()];
-    let result = iroha.submit_all_blocking(instructions);
-
+    let result = iroha.submit_all(
+        instructions,
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    );
     assert!(result.is_err());
     assert!(
         result

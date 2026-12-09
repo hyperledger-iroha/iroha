@@ -1,31 +1,26 @@
 //! Privacy-preserving telemetry aggregation for the `SoraNet` anonymity layer.
 //!
-//! The SNNet-8 roadmap item introduces a secure aggregation pipeline that
-//! collects relay handshake telemetry while preserving end-user anonymity.
-//! Runtime components feed circuit successes/failures, throttling decisions,
-//! RTT samples, verified byte counters, and GAR abuse reports into this
-//! aggregator. Statistics are only emitted when enough contributors populate a
-//! bucket; otherwise the bucket is surfaced as suppressed so downstream
-//! dashboards can reason about withheld windows without leaking per-relay
-//! details.
-
-use std::{
-    collections::{BTreeMap, VecDeque, btree_map::Entry},
-    sync::Mutex,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
-
+//! The SNNet-8 roadmap item introduces a secure aggregation pipeline that collects relay handshake
+//! telemetry while preserving end-user anonymity. Runtime components feed circuit
+//! successes/failures, throttling decisions, RTT samples, verified byte counters, and GAR abuse
+//! reports into this aggregator. Statistics are only emitted when enough contributors populate a
+//! bucket; otherwise the bucket is surfaced as suppressed so downstream dashboards can reason about
+//! withheld windows without leaking per-relay details.
 use blake3::Hasher as Blake3Hasher;
 use iroha_data_model::soranet::privacy_metrics::{
     SoranetGarAbuseCountV1, SoranetGarAbuseShareV1, SoranetLatencyPercentileV1,
     SoranetPowFailureCountV1, SoranetPowFailureReasonV1, SoranetPrivacyBucketMetricsV1,
-    SoranetPrivacyEventKindV1, SoranetPrivacyEventV1, SoranetPrivacyHandshakeFailureV1,
-    SoranetPrivacyModeV1, SoranetPrivacyPrioShareV1, SoranetPrivacySuppressionReasonV1,
-    SoranetPrivacyThrottleScopeV1,
+    SoranetPrivacyCollectorIdV1, SoranetPrivacyEventKindV1, SoranetPrivacyEventV1,
+    SoranetPrivacyHandshakeFailureV1, SoranetPrivacyModeV1, SoranetPrivacyPrioShareV1,
+    SoranetPrivacySuppressionReasonV1, SoranetPrivacyThrottleScopeV1,
 };
 use norito::json;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use thiserror::Error;
-
 /// Percentiles exposed for RTT measurements.
 /// Percentile configuration expressed as a rational ratio.
 #[derive(Clone, Copy)]
@@ -34,7 +29,6 @@ struct PercentileSpec {
     numerator: u64,
     denominator: u64,
 }
-
 const RTT_PERCENTILES: &[PercentileSpec] = &[
     PercentileSpec {
         label: "p50",
@@ -52,78 +46,22 @@ const RTT_PERCENTILES: &[PercentileSpec] = &[
         denominator: 100,
     },
 ];
-
 /// Histogram bucket bounds (inclusive) for RTT observations, measured in milliseconds.
 const RTT_BUCKET_BOUNDS_MS: &[u64] = &[
     10, 25, 50, 75, 100, 150, 200, 300, 500, 750, 1000, 1500, 2000, 2500, 3000,
 ];
-
 /// Number of histogram buckets derived from [`RTT_BUCKET_BOUNDS_MS`].
 const RTT_BUCKET_COUNT: usize = RTT_BUCKET_BOUNDS_MS.len() + 1;
-
-fn pow_reason_from_detail(detail: Option<&str>) -> SoranetPowFailureReasonV1 {
-    let Some(raw) = detail else {
-        return SoranetPowFailureReasonV1::InvalidSolution;
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return SoranetPowFailureReasonV1::InvalidSolution;
-    }
-    match trimmed {
-        label
-            if label
-                .eq_ignore_ascii_case(SoranetPowFailureReasonV1::DifficultyMismatch.as_label()) =>
-        {
-            SoranetPowFailureReasonV1::DifficultyMismatch
-        }
-        label if label.eq_ignore_ascii_case(SoranetPowFailureReasonV1::Expired.as_label()) => {
-            SoranetPowFailureReasonV1::Expired
-        }
-        label
-            if label
-                .eq_ignore_ascii_case(SoranetPowFailureReasonV1::FutureSkewExceeded.as_label()) =>
-        {
-            SoranetPowFailureReasonV1::FutureSkewExceeded
-        }
-        label if label.eq_ignore_ascii_case(SoranetPowFailureReasonV1::TtlTooShort.as_label()) => {
-            SoranetPowFailureReasonV1::TtlTooShort
-        }
-        label
-            if label
-                .eq_ignore_ascii_case(SoranetPowFailureReasonV1::UnsupportedVersion.as_label()) =>
-        {
-            SoranetPowFailureReasonV1::UnsupportedVersion
-        }
-        label
-            if label
-                .eq_ignore_ascii_case(SoranetPowFailureReasonV1::SignatureInvalid.as_label()) =>
-        {
-            SoranetPowFailureReasonV1::SignatureInvalid
-        }
-        label
-            if label
-                .eq_ignore_ascii_case(SoranetPowFailureReasonV1::PostQuantumError.as_label()) =>
-        {
-            SoranetPowFailureReasonV1::PostQuantumError
-        }
-        label if label.eq_ignore_ascii_case(SoranetPowFailureReasonV1::ClockError.as_label()) => {
-            SoranetPowFailureReasonV1::ClockError
-        }
-        label
-            if label.eq_ignore_ascii_case(SoranetPowFailureReasonV1::RelayMismatch.as_label()) =>
-        {
-            SoranetPowFailureReasonV1::RelayMismatch
-        }
-        label if label.eq_ignore_ascii_case(SoranetPowFailureReasonV1::Replay.as_label()) => {
-            SoranetPowFailureReasonV1::Replay
-        }
-        label if label.eq_ignore_ascii_case(SoranetPowFailureReasonV1::StoreError.as_label()) => {
-            SoranetPowFailureReasonV1::StoreError
-        }
-        _ => SoranetPowFailureReasonV1::InvalidSolution,
-    }
-}
-
+/// Maximum GAR categories retained in one collector share.
+const MAX_GAR_CATEGORIES_PER_SHARE: usize = 256;
+/// Maximum distinct GAR categories retained in one event bucket.
+const MAX_GAR_CATEGORIES_PER_BUCKET: usize = 256;
+/// First-release upper bound for any time-based bucket window.
+pub const MAX_PRIVACY_BUCKET_WINDOW_V1: u64 = 256;
+/// First-release upper bound for each in-memory bucket queue.
+pub const MAX_PRIVACY_BUCKET_BACKLOG_V1: usize = 256;
+/// First-release upper bound for collectors contributing to one aggregate.
+pub const MAX_PRIVACY_COLLECTOR_SHARES_V1: u16 = 16;
 /// Configuration for the privacy-preserving aggregation pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrivacyBucketConfig {
@@ -135,14 +73,13 @@ pub struct PrivacyBucketConfig {
     pub flush_delay_buckets: u64,
     /// Hard limit after which a bucket is emitted as suppressed even if it did not meet the threshold.
     pub force_flush_buckets: u64,
-    /// Maximum number of completed buckets retained before draining.
+    /// Per-queue cap for completed, open-event, and incomplete-share buckets.
     pub max_completed_buckets: usize,
     /// Number of Prio collector shares required before emitting a combined bucket.
     pub expected_shares: u16,
     /// Maximum bucket lag allowed for collector shares before the bucket is suppressed.
     pub max_share_lag_buckets: u64,
 }
-
 impl Default for PrivacyBucketConfig {
     fn default() -> Self {
         Self {
@@ -156,15 +93,13 @@ impl Default for PrivacyBucketConfig {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, time::Duration};
-
-    use iroha_data_model::soranet::privacy_metrics::SoranetPrivacyModeV1;
-
     use super::*;
-
+    use iroha_data_model::soranet::privacy_metrics::{
+        SoranetPrivacyEventHandshakeSuccessV1, SoranetPrivacyModeV1,
+    };
+    use std::{collections::BTreeMap, time::Duration};
     fn base_config() -> PrivacyBucketConfig {
         PrivacyBucketConfig {
             bucket_secs: 1,
@@ -176,14 +111,12 @@ mod tests {
             max_share_lag_buckets: 3,
         }
     }
-
     #[test]
     fn snapshot_reports_open_buckets() {
         let aggregator =
             SoranetSecureAggregator::new(base_config()).expect("config should be valid");
         let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
         aggregator.record_handshake_success(SoranetPrivacyModeV1::Entry, start, None, None);
-
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(2);
         let (drained, snapshot) = aggregator.drain_ready_with_snapshot(now);
         assert!(
@@ -206,7 +139,6 @@ mod tests {
             "entry mode open bucket count should be tracked"
         );
     }
-
     #[test]
     fn snapshot_tracks_evicted_completed_buckets() {
         let mut config = base_config();
@@ -214,14 +146,12 @@ mod tests {
         config.max_completed_buckets = 1;
         config.force_flush_buckets = 2;
         let aggregator = SoranetSecureAggregator::new(config).expect("config should be valid");
-
         let first = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
         let second = SystemTime::UNIX_EPOCH + Duration::from_secs(2);
         let third = SystemTime::UNIX_EPOCH + Duration::from_secs(3);
         for when in [first, second, third] {
             aggregator.record_handshake_success(SoranetPrivacyModeV1::Entry, when, None, None);
         }
-
         let (drained, snapshot) = aggregator.drain_ready_with_snapshot(third);
         assert_eq!(
             drained.len(),
@@ -246,7 +176,6 @@ mod tests {
             "the newest bucket still collecting contributors should stay open"
         );
     }
-
     #[test]
     fn snapshot_reports_suppressed_counts() {
         let mut config = base_config();
@@ -254,10 +183,8 @@ mod tests {
         config.flush_delay_buckets = 1;
         config.force_flush_buckets = 2;
         let aggregator = SoranetSecureAggregator::new(config).expect("config should be valid");
-
         let bucket_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
         aggregator.record_handshake_success(SoranetPrivacyModeV1::Exit, bucket_time, None, None);
-
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(4);
         let (drained, snapshot) = aggregator.drain_ready_with_snapshot(now);
         assert_eq!(drained.len(), 1, "forced flush should drain the bucket");
@@ -285,7 +212,6 @@ mod tests {
             "per-mode suppressed map tracks forced flushes"
         );
     }
-
     #[test]
     fn verified_bytes_accumulate_in_bucket_metrics() {
         let aggregator =
@@ -298,7 +224,6 @@ mod tests {
         aggregator.record_verified_bytes(SoranetPrivacyModeV1::Entry, bucket_time, 2_048);
         aggregator.record_verified_bytes(SoranetPrivacyModeV1::Entry, bucket_time, 512);
         aggregator.record_verified_bytes(SoranetPrivacyModeV1::Entry, bucket_time, 0);
-
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(3);
         let (drained, snapshot) = aggregator.drain_ready_with_snapshot(now);
         assert_eq!(drained.len(), 1, "bucket should drain once delay elapses");
@@ -307,7 +232,6 @@ mod tests {
             snapshot.suppressed_counts.is_empty(),
             "bucket met the contributor threshold"
         );
-
         let metrics = &drained[0];
         assert_eq!(metrics.mode, SoranetPrivacyModeV1::Entry);
         assert!(!metrics.suppressed, "bucket was emitted, not suppressed");
@@ -316,7 +240,6 @@ mod tests {
             "verified byte totals should saturate within the bucket"
         );
     }
-
     #[test]
     fn drain_ready_flushes_across_modes() {
         let mut config = base_config();
@@ -324,12 +247,10 @@ mod tests {
         config.flush_delay_buckets = 1;
         config.force_flush_buckets = 2;
         let aggregator = SoranetSecureAggregator::new(config).expect("config should be valid");
-
         let ready_time = SystemTime::UNIX_EPOCH + Duration::from_secs(8);
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
         aggregator.record_handshake_success(SoranetPrivacyModeV1::Entry, now, None, None);
         aggregator.record_handshake_success(SoranetPrivacyModeV1::Exit, ready_time, None, None);
-
         let (drained, snapshot) = aggregator.drain_ready_with_snapshot(now);
         assert_eq!(
             drained.len(),
@@ -347,7 +268,6 @@ mod tests {
             1
         );
     }
-
     #[test]
     fn gar_categories_are_hashed_and_counted() {
         let aggregator =
@@ -360,15 +280,12 @@ mod tests {
         aggregator.record_gar_category(SoranetPrivacyModeV1::Exit, bucket_time, "spam");
         aggregator.record_gar_category(SoranetPrivacyModeV1::Exit, bucket_time, "");
         aggregator.record_gar_category(SoranetPrivacyModeV1::Exit, bucket_time, "   ");
-
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(15);
         let (drained, _) = aggregator.drain_ready_with_snapshot(now);
         assert_eq!(drained.len(), 1, "bucket should drain once delay elapses");
-
         let metrics = &drained[0];
         assert_eq!(metrics.mode, SoranetPrivacyModeV1::Exit);
         assert!(!metrics.suppressed);
-
         let fraud_hash = gar_category_hash("fraud");
         let spam_hash = gar_category_hash("spam");
         let mut counts = BTreeMap::new();
@@ -390,8 +307,192 @@ mod tests {
             "empty labels must be ignored"
         );
     }
-}
+    #[test]
+    fn historical_collector_finalization_history_is_bounded() {
+        let mut config = base_config();
+        config.bucket_secs = 1;
+        config.min_contributors = 1;
+        config.expected_shares = 1;
+        config.max_share_lag_buckets = 2;
+        let aggregator = SoranetSecureAggregator::new(config).expect("config should be valid");
 
+        for mode in [
+            SoranetPrivacyModeV1::Entry,
+            SoranetPrivacyModeV1::Middle,
+            SoranetPrivacyModeV1::Exit,
+        ] {
+            for bucket_start in 1..=20 {
+                let mut share = SoranetPrivacyPrioShareV1::new([1; 32], bucket_start, 1);
+                share.mode = mode;
+                share.handshake_accept_share = 1;
+                aggregator
+                    .ingest_historical_prio_share(share)
+                    .expect("historical share should finalize");
+            }
+        }
+
+        let state = aggregator.lock_state();
+        assert_eq!(state.finalized_collector_buckets.len(), 6);
+        for mode in [
+            SoranetPrivacyModeV1::Entry,
+            SoranetPrivacyModeV1::Middle,
+            SoranetPrivacyModeV1::Exit,
+        ] {
+            assert_eq!(
+                state
+                    .finalized_collector_buckets
+                    .iter()
+                    .filter(|(candidate, _)| *candidate == mode)
+                    .count(),
+                2
+            );
+            assert_eq!(state.finalized_bucket_high_water.get(&mode), Some(&20));
+        }
+        drop(state);
+
+        let mut replay = SoranetPrivacyPrioShareV1::new([2; 32], 1, 1);
+        replay.mode = SoranetPrivacyModeV1::Entry;
+        replay.handshake_accept_share = 1;
+        assert!(matches!(
+            aggregator.ingest_historical_prio_share(replay),
+            Err(PrivacyShareError::HistoricalBucketBehindFinalizedHorizon {
+                mode: SoranetPrivacyModeV1::Entry,
+                bucket_start: 1,
+                highest_finalized_bucket_start: 20,
+            })
+        ));
+    }
+    #[test]
+    fn historical_collector_pending_bucket_can_finish_behind_high_water() {
+        let mut config = base_config();
+        config.bucket_secs = 1;
+        config.min_contributors = 1;
+        config.expected_shares = 2;
+        config.max_share_lag_buckets = 2;
+        let aggregator = SoranetSecureAggregator::new(config).expect("config should be valid");
+
+        let mut first_old_share = SoranetPrivacyPrioShareV1::new([1; 32], 1, 1);
+        first_old_share.handshake_accept_share = 1;
+        aggregator
+            .ingest_historical_prio_share(first_old_share)
+            .expect("first old share should remain pending");
+
+        for collector_id in [[2; 32], [3; 32]] {
+            let mut newer_share = SoranetPrivacyPrioShareV1::new(collector_id, 20, 1);
+            newer_share.handshake_accept_share = 1;
+            aggregator
+                .ingest_historical_prio_share(newer_share)
+                .expect("newer bucket should finalize");
+        }
+
+        let mut second_old_share = SoranetPrivacyPrioShareV1::new([4; 32], 1, 1);
+        second_old_share.handshake_accept_share = 1;
+        aggregator
+            .ingest_historical_prio_share(second_old_share)
+            .expect("already-pending old bucket should be allowed to finalize");
+
+        let mut replay = SoranetPrivacyPrioShareV1::new([5; 32], 1, 1);
+        replay.handshake_accept_share = 1;
+        assert!(matches!(
+            aggregator.ingest_historical_prio_share(replay),
+            Err(PrivacyShareError::BucketAlreadyFinalized { .. })
+        ));
+    }
+    #[test]
+    fn historical_event_finalization_history_is_bounded_and_prevents_replay() {
+        let mut config = base_config();
+        config.bucket_secs = 1;
+        config.min_contributors = 1;
+        config.flush_delay_buckets = 1;
+        config.force_flush_buckets = 2;
+        let aggregator = SoranetSecureAggregator::new(config).expect("config should be valid");
+
+        for bucket_start in 1..=20 {
+            let event = SoranetPrivacyEventV1 {
+                timestamp_unix: bucket_start,
+                mode: SoranetPrivacyModeV1::Entry,
+                kind: SoranetPrivacyEventKindV1::HandshakeSuccess(
+                    SoranetPrivacyEventHandshakeSuccessV1 {
+                        rtt_ms: None,
+                        active_circuits_after: None,
+                    },
+                ),
+            };
+            aggregator
+                .record_historical_event(&event)
+                .expect("ordered historical event should be accepted");
+            let _ = aggregator
+                .drain_ready(SystemTime::UNIX_EPOCH + Duration::from_secs(bucket_start + 1));
+        }
+
+        let state = aggregator.lock_state();
+        assert!(state.finalized_event_buckets.len() <= 2);
+        assert_eq!(
+            state
+                .finalized_bucket_high_water
+                .get(&SoranetPrivacyModeV1::Entry),
+            Some(&20)
+        );
+        drop(state);
+
+        let replay = SoranetPrivacyEventV1 {
+            timestamp_unix: 1,
+            mode: SoranetPrivacyModeV1::Entry,
+            kind: SoranetPrivacyEventKindV1::HandshakeSuccess(
+                SoranetPrivacyEventHandshakeSuccessV1 {
+                    rtt_ms: None,
+                    active_circuits_after: None,
+                },
+            ),
+        };
+        assert!(matches!(
+            aggregator.record_historical_event(&replay),
+            Err(PrivacyEventError::HistoricalBucketBehindFinalizedHorizon {
+                mode: SoranetPrivacyModeV1::Entry,
+                bucket_start: 1,
+                highest_finalized_bucket_start: 20,
+            })
+        ));
+    }
+    #[test]
+    fn historical_event_open_bucket_can_finish_behind_high_water() {
+        let mut config = base_config();
+        config.bucket_secs = 1;
+        config.min_contributors = 2;
+        config.expected_shares = 1;
+        let aggregator = SoranetSecureAggregator::new(config).expect("config should be valid");
+        let event = SoranetPrivacyEventV1 {
+            timestamp_unix: 1,
+            mode: SoranetPrivacyModeV1::Entry,
+            kind: SoranetPrivacyEventKindV1::HandshakeSuccess(
+                SoranetPrivacyEventHandshakeSuccessV1 {
+                    rtt_ms: None,
+                    active_circuits_after: None,
+                },
+            ),
+        };
+        aggregator
+            .record_historical_event(&event)
+            .expect("old event bucket should open");
+
+        let mut newer_share = SoranetPrivacyPrioShareV1::new([1; 32], 20, 1);
+        newer_share.handshake_accept_share = 2;
+        aggregator
+            .ingest_historical_prio_share(newer_share)
+            .expect("newer collector bucket should establish the high-water mark");
+
+        aggregator
+            .record_historical_event(&event)
+            .expect("already-open old event bucket should continue accepting events");
+        let drained = aggregator.drain_ready(SystemTime::UNIX_EPOCH + Duration::from_secs(21));
+        let old_bucket = drained
+            .iter()
+            .find(|bucket| bucket.bucket_start_unix == 1)
+            .expect("old event bucket should finalize");
+        assert_eq!(old_bucket.handshake_accept_total, 2);
+        assert!(!old_bucket.suppressed);
+    }
+}
 impl PrivacyBucketConfig {
     /// Validate the supplied configuration.
     ///
@@ -408,25 +509,57 @@ impl PrivacyBucketConfig {
         if self.min_contributors == 0 {
             return Err(PrivacyConfigError::ZeroContributors);
         }
+        if self.force_flush_buckets == 0 {
+            return Err(PrivacyConfigError::ZeroForceFlushWindow);
+        }
         if self.force_flush_buckets < self.flush_delay_buckets {
             return Err(PrivacyConfigError::ForceFlushLessThanDelay {
                 flush_delay: self.flush_delay_buckets,
                 force_flush: self.force_flush_buckets,
             });
         }
+        if self.flush_delay_buckets > MAX_PRIVACY_BUCKET_WINDOW_V1 {
+            return Err(PrivacyConfigError::FlushDelayExceedsLimit {
+                received: self.flush_delay_buckets,
+                maximum: MAX_PRIVACY_BUCKET_WINDOW_V1,
+            });
+        }
+        if self.force_flush_buckets > MAX_PRIVACY_BUCKET_WINDOW_V1 {
+            return Err(PrivacyConfigError::ForceFlushExceedsLimit {
+                received: self.force_flush_buckets,
+                maximum: MAX_PRIVACY_BUCKET_WINDOW_V1,
+            });
+        }
         if self.max_completed_buckets == 0 {
             return Err(PrivacyConfigError::ZeroCompletedCapacity);
+        }
+        if self.max_completed_buckets > MAX_PRIVACY_BUCKET_BACKLOG_V1 {
+            return Err(PrivacyConfigError::CompletedCapacityExceedsLimit {
+                received: self.max_completed_buckets,
+                maximum: MAX_PRIVACY_BUCKET_BACKLOG_V1,
+            });
         }
         if self.expected_shares == 0 {
             return Err(PrivacyConfigError::ZeroExpectedShares);
         }
+        if self.expected_shares > MAX_PRIVACY_COLLECTOR_SHARES_V1 {
+            return Err(PrivacyConfigError::ExpectedSharesExceedsLimit {
+                received: self.expected_shares,
+                maximum: MAX_PRIVACY_COLLECTOR_SHARES_V1,
+            });
+        }
         if self.max_share_lag_buckets == 0 {
             return Err(PrivacyConfigError::ZeroShareLagWindow);
+        }
+        if self.max_share_lag_buckets > MAX_PRIVACY_BUCKET_WINDOW_V1 {
+            return Err(PrivacyConfigError::ShareLagExceedsLimit {
+                received: self.max_share_lag_buckets,
+                maximum: MAX_PRIVACY_BUCKET_WINDOW_V1,
+            });
         }
         Ok(())
     }
 }
-
 /// Errors surfaced when the privacy bucket configuration is invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum PrivacyConfigError {
@@ -449,17 +582,59 @@ pub enum PrivacyConfigError {
         /// Number of buckets after which a force-flush is triggered.
         force_flush: u64,
     },
+    /// Forced flush must retain a bucket for at least one complete interval.
+    #[error("force_flush_buckets must be non-zero")]
+    ZeroForceFlushWindow,
+    /// Standard flush delay exceeds the first-release retention bound.
+    #[error("flush delay is {received} buckets; maximum is {maximum}")]
+    FlushDelayExceedsLimit {
+        /// Configured delay.
+        received: u64,
+        /// First-release maximum.
+        maximum: u64,
+    },
+    /// Forced-flush delay exceeds the first-release retention bound.
+    #[error("force-flush delay is {received} buckets; maximum is {maximum}")]
+    ForceFlushExceedsLimit {
+        /// Configured delay.
+        received: u64,
+        /// First-release maximum.
+        maximum: u64,
+    },
     /// Completed bucket retention must be non-zero.
     #[error("max_completed_buckets must be non-zero")]
     ZeroCompletedCapacity,
+    /// Per-queue bucket capacity exceeds the first-release memory bound.
+    #[error("bucket queue capacity is {received}; maximum is {maximum}")]
+    CompletedCapacityExceedsLimit {
+        /// Configured capacity.
+        received: usize,
+        /// First-release maximum.
+        maximum: usize,
+    },
     /// Expected share count must be non-zero.
     #[error("expected_shares must be non-zero")]
     ZeroExpectedShares,
+    /// Collector threshold exceeds the first-release per-bucket bound.
+    #[error("expected collector shares is {received}; maximum is {maximum}")]
+    ExpectedSharesExceedsLimit {
+        /// Configured threshold.
+        received: u16,
+        /// First-release maximum.
+        maximum: u16,
+    },
     /// Retention window for collector shares must be non-zero.
     #[error("max_share_lag_buckets must be non-zero")]
     ZeroShareLagWindow,
+    /// Collector share lag exceeds the first-release retention bound.
+    #[error("collector share lag is {received} buckets; maximum is {maximum}")]
+    ShareLagExceedsLimit {
+        /// Configured lag.
+        received: u64,
+        /// First-release maximum.
+        maximum: u64,
+    },
 }
-
 /// Errors surfaced when Prio collector shares are invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum PrivacyShareError {
@@ -479,12 +654,80 @@ pub enum PrivacyShareError {
         /// Configured bucket width (seconds).
         bucket_secs: u64,
     },
+    /// Share references a bucket later than the server's current bucket.
+    #[error(
+        "bucket start {bucket_start} is in the future; current bucket starts at {current_bucket_start}"
+    )]
+    FutureBucket {
+        /// Bucket start timestamp from the share.
+        bucket_start: u64,
+        /// Start timestamp of the server's current bucket.
+        current_bucket_start: u64,
+    },
+    /// Share references a bucket outside the configured retention window.
+    #[error(
+        "bucket start {bucket_start} is older than the oldest accepted bucket {oldest_bucket_start}"
+    )]
+    StaleBucket {
+        /// Bucket start timestamp from the share.
+        bucket_start: u64,
+        /// Oldest bucket start accepted by the live-ingest window.
+        oldest_bucket_start: u64,
+    },
+    /// A collector bucket has already emitted its final aggregate.
+    #[error("collector bucket starting at {bucket_start} for mode {mode} is already finalized")]
+    BucketAlreadyFinalized {
+        /// Relay mode of the finalized bucket.
+        mode: SoranetPrivacyModeV1,
+        /// Start timestamp of the finalized bucket.
+        bucket_start: u64,
+    },
+    /// Historical replay attempted to open a bucket at or behind the finalized high-water mark.
+    #[error(
+        "historical collector bucket {bucket_start} for mode {mode} is not newer than finalized horizon {highest_finalized_bucket_start}"
+    )]
+    HistoricalBucketBehindFinalizedHorizon {
+        /// Relay mode of the rejected historical bucket.
+        mode: SoranetPrivacyModeV1,
+        /// Start timestamp supplied by the historical share.
+        bucket_start: u64,
+        /// Highest bucket start already finalized for this mode.
+        highest_finalized_bucket_start: u64,
+    },
+    /// The same bucket is already being aggregated from direct events.
+    #[error("bucket starting at {bucket_start} for mode {mode} already uses direct-event input")]
+    EventInputConflict {
+        /// Relay mode of the conflicting bucket.
+        mode: SoranetPrivacyModeV1,
+        /// Start timestamp of the conflicting bucket.
+        bucket_start: u64,
+    },
+    /// The configured pending-bucket capacity has been reached.
+    #[error("collector backlog reached its {capacity}-bucket capacity")]
+    CollectorBacklogFull {
+        /// Maximum number of incomplete collector buckets retained at once.
+        capacity: usize,
+    },
+    /// A collector attempted to replace an already admitted share.
+    #[error("collector {collector_id:?} submitted conflicting shares for the same bucket")]
+    ConflictingCollectorShare {
+        /// Stable collector identifier carried by both shares.
+        collector_id: SoranetPrivacyCollectorIdV1,
+    },
     /// Share provided an RTT histogram with an unexpected number of buckets.
     #[error("RTT histogram length mismatch: expected {expected}, received {received}")]
     HistogramLengthMismatch {
         /// Expected number of histogram buckets.
         expected: usize,
         /// Histogram buckets provided by the share.
+        received: usize,
+    },
+    /// Share carried more GAR categories than the bounded accumulator permits.
+    #[error("GAR category count exceeds limit: maximum {maximum}, received {received}")]
+    TooManyGarCategories {
+        /// Maximum categories accepted in one share.
+        maximum: usize,
+        /// Categories supplied by the share.
         received: usize,
     },
     /// Share aggregation yielded a negative result where only unsigned totals are allowed.
@@ -510,7 +753,6 @@ pub enum PrivacyShareError {
         received: SoranetPrivacyModeV1,
     },
 }
-
 /// Errors encountered while ingesting relay privacy events.
 #[derive(Debug, Error)]
 pub enum PrivacyEventError {
@@ -523,8 +765,70 @@ pub enum PrivacyEventError {
         #[source]
         source: json::Error,
     },
+    /// A handshake event paired a proof-of-work reason with the wrong failure class.
+    #[error("handshake failure reason and pow_reason are not canonical")]
+    InvalidHandshakeFailureReason,
+    /// Event references a bucket later than the server's current bucket.
+    #[error(
+        "event timestamp {timestamp} is in a future bucket; current bucket starts at {current_bucket_start}"
+    )]
+    FutureBucket {
+        /// Event timestamp supplied by the relay.
+        timestamp: u64,
+        /// Start timestamp of the server's current bucket.
+        current_bucket_start: u64,
+    },
+    /// Event references a bucket that has already passed its force-flush window.
+    #[error(
+        "event timestamp {timestamp} is older than the oldest accepted bucket {oldest_bucket_start}"
+    )]
+    StaleBucket {
+        /// Event timestamp supplied by the relay.
+        timestamp: u64,
+        /// Oldest bucket start accepted by the live-ingest window.
+        oldest_bucket_start: u64,
+    },
+    /// Too many distinct event buckets are already open.
+    #[error("event backlog reached its {capacity}-bucket capacity")]
+    EventBacklogFull {
+        /// Maximum number of open event buckets retained at once.
+        capacity: usize,
+    },
+    /// An event bucket has already emitted and cannot be reopened by a late event.
+    #[error("event bucket starting at {bucket_start} for mode {mode} is already finalized")]
+    BucketAlreadyFinalized {
+        /// Relay mode of the finalized bucket.
+        mode: SoranetPrivacyModeV1,
+        /// Start timestamp of the finalized bucket.
+        bucket_start: u64,
+    },
+    /// Historical replay attempted to open a bucket at or behind the finalized high-water mark.
+    #[error(
+        "historical event bucket {bucket_start} for mode {mode} is not newer than finalized horizon {highest_finalized_bucket_start}"
+    )]
+    HistoricalBucketBehindFinalizedHorizon {
+        /// Relay mode of the rejected historical bucket.
+        mode: SoranetPrivacyModeV1,
+        /// Start timestamp supplied by the historical event.
+        bucket_start: u64,
+        /// Highest bucket start already finalized for this mode.
+        highest_finalized_bucket_start: u64,
+    },
+    /// The same bucket is already being aggregated from collector shares.
+    #[error("bucket starting at {bucket_start} for mode {mode} already uses collector-share input")]
+    CollectorInputConflict {
+        /// Relay mode of the conflicting bucket.
+        mode: SoranetPrivacyModeV1,
+        /// Start timestamp of the conflicting bucket.
+        bucket_start: u64,
+    },
+    /// An event would exceed the bounded set of GAR categories for its bucket.
+    #[error("GAR category bucket capacity reached its {maximum}-category limit")]
+    TooManyGarCategories {
+        /// Maximum distinct categories retained for one bucket.
+        maximum: usize,
+    },
 }
-
 /// Observed handshake failure reasons surfaced by the aggregator inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::exhaustive_enums)]
@@ -541,7 +845,6 @@ pub enum HandshakeFailure {
     /// Any other failure reason.
     Other,
 }
-
 /// Scope for throttling decisions surfaced to the aggregator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::exhaustive_enums)]
@@ -552,21 +855,15 @@ pub enum PrivacyThrottleScope {
     Cooldown,
     /// Adaptive limits throttled a remote origin.
     RemoteQuota,
-    /// Descriptor-level quota triggered the throttle.
-    DescriptorQuota,
-    /// Descriptor replay protection rejected the circuit.
-    DescriptorReplay,
     /// Operator emergency stop throttled the circuit.
     Emergency,
 }
-
 /// Privacy-preserving aggregation pipeline that produces SNNet-8 metrics buckets.
 #[derive(Debug)]
 pub struct SoranetSecureAggregator {
     config: PrivacyBucketConfig,
     state: Mutex<PrivacyState>,
 }
-
 /// Snapshot of queue state returned alongside drained privacy buckets.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PrivacyDrainSnapshot {
@@ -584,7 +881,6 @@ pub struct PrivacyDrainSnapshot {
     pub suppressed_by_mode:
         BTreeMap<SoranetPrivacyModeV1, BTreeMap<SoranetPrivacySuppressionReasonV1, u64>>,
 }
-
 impl SoranetSecureAggregator {
     /// Construct a new aggregator using the provided configuration.
     ///
@@ -598,13 +894,11 @@ impl SoranetSecureAggregator {
             state: Mutex::new(PrivacyState::default()),
         })
     }
-
     /// Access the current configuration.
     #[must_use]
     pub fn config(&self) -> PrivacyBucketConfig {
         self.config
     }
-
     /// Record a successful anonymous circuit establishment.
     pub fn record_handshake_success(
         &self,
@@ -617,7 +911,6 @@ impl SoranetSecureAggregator {
             bucket.record_success(rtt_millis, active_circuits)
         });
     }
-
     /// Record a failed handshake and its failure reason.
     pub fn record_handshake_failure(
         &self,
@@ -630,7 +923,6 @@ impl SoranetSecureAggregator {
             bucket.record_failure(reason, rtt_millis)
         });
     }
-
     /// Record a throttling decision.
     pub fn record_throttle(
         &self,
@@ -640,7 +932,6 @@ impl SoranetSecureAggregator {
     ) {
         self.with_bucket(mode, when, |bucket| bucket.record_throttle(scope));
     }
-
     /// Record an instantaneous sample of active circuits outside handshake events.
     pub fn record_active_sample(
         &self,
@@ -652,7 +943,6 @@ impl SoranetSecureAggregator {
             bucket.record_active_sample(active_circuits)
         });
     }
-
     /// Record verified bytes relayed within the anonymised circuit.
     pub fn record_verified_bytes(&self, mode: SoranetPrivacyModeV1, when: SystemTime, bytes: u128) {
         if bytes == 0 {
@@ -660,7 +950,6 @@ impl SoranetSecureAggregator {
         }
         self.with_bucket(mode, when, |bucket| bucket.record_verified_bytes(bytes));
     }
-
     /// Record an anonymised GAR abuse report category.
     pub fn record_gar_category(
         &self,
@@ -673,52 +962,160 @@ impl SoranetSecureAggregator {
             return;
         }
         let hash = gar_category_hash(trimmed);
-        self.with_bucket(mode, when, |bucket| bucket.record_gar_category(hash));
+        self.with_bucket(mode, when, |bucket| {
+            let _ = bucket.record_gar_category(hash);
+        });
     }
-
-    /// Record a telemetry event expressed via the `SoranetPrivacyEventV1` payload.
-    pub fn record_event(&self, event: &SoranetPrivacyEventV1) {
-        let when = unix_seconds_to_system_time(event.timestamp_unix);
+    /// Record a live telemetry event after validating its bucket against the wall clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PrivacyEventError`] when the event is future-dated, stale, or would exceed the
+    /// bounded open-bucket backlog.
+    pub fn record_event(&self, event: &SoranetPrivacyEventV1) -> Result<(), PrivacyEventError> {
+        self.record_event_at(event, SystemTime::now())
+    }
+    /// Record a live telemetry event using an explicit wall clock for validation.
+    ///
+    /// This variant is intended for deterministic callers and tests. Production ingress should
+    /// normally use [`Self::record_event`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PrivacyEventError`] when the event is outside the live admission window or the
+    /// open-bucket backlog is full.
+    pub fn record_event_at(
+        &self,
+        event: &SoranetPrivacyEventV1,
+        now: SystemTime,
+    ) -> Result<(), PrivacyEventError> {
+        let current_idx = bucket_index(now, self.config.bucket_secs);
+        let event_idx = event.timestamp_unix / self.config.bucket_secs;
+        if event_idx > current_idx {
+            return Err(PrivacyEventError::FutureBucket {
+                timestamp: event.timestamp_unix,
+                current_bucket_start: current_idx.saturating_mul(self.config.bucket_secs),
+            });
+        }
+        let retention = self.config.force_flush_buckets.max(1);
+        let oldest_idx = current_idx.saturating_sub(retention.saturating_sub(1));
+        if event_idx < oldest_idx {
+            return Err(PrivacyEventError::StaleBucket {
+                timestamp: event.timestamp_unix,
+                oldest_bucket_start: oldest_idx.saturating_mul(self.config.bucket_secs),
+            });
+        }
+        self.record_event_in_bucket(event, event_idx, Some(current_idx))
+    }
+    /// Record an event without wall-clock freshness checks for bounded offline replay tooling.
+    ///
+    /// New historical buckets must advance beyond the highest bucket finalized for their mode.
+    /// An older bucket that is already open may still finish. This ordered admission policy and a
+    /// bounded window of exact tombstones prevent replay without unbounded history. The open-bucket
+    /// capacity remains enforced. Network-facing callers must use [`Self::record_event`] instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PrivacyEventError::EventBacklogFull`] when too many historical buckets are open.
+    pub fn record_historical_event(
+        &self,
+        event: &SoranetPrivacyEventV1,
+    ) -> Result<(), PrivacyEventError> {
+        let event_idx = event.timestamp_unix / self.config.bucket_secs;
+        self.record_event_in_bucket(event, event_idx, None)
+    }
+    fn record_event_in_bucket(
+        &self,
+        event: &SoranetPrivacyEventV1,
+        event_idx: u64,
+        current_idx: Option<u64>,
+    ) -> Result<(), PrivacyEventError> {
+        if let SoranetPrivacyEventKindV1::HandshakeFailure(payload) = &event.kind
+            && !payload.has_canonical_reason()
+        {
+            return Err(PrivacyEventError::InvalidHandshakeFailureReason);
+        }
+        let mut state = self.lock_state();
+        if let Some(current_idx) = current_idx {
+            state.flush_ready(current_idx, &self.config);
+        }
+        let bucket_key = (event.mode, event_idx);
+        if state.finalized_event_buckets.contains(&bucket_key) {
+            return Err(PrivacyEventError::BucketAlreadyFinalized {
+                mode: event.mode,
+                bucket_start: event_idx.saturating_mul(self.config.bucket_secs),
+            });
+        }
+        if state.collector_shares.contains_key(&bucket_key)
+            || state.finalized_collector_buckets.contains(&bucket_key)
+        {
+            return Err(PrivacyEventError::CollectorInputConflict {
+                mode: event.mode,
+                bucket_start: event_idx.saturating_mul(self.config.bucket_secs),
+            });
+        }
+        if current_idx.is_none()
+            && !state.open.contains_key(&bucket_key)
+            && let Some(&highest_idx) = state.finalized_bucket_high_water.get(&event.mode)
+            && event_idx <= highest_idx
+        {
+            return Err(PrivacyEventError::HistoricalBucketBehindFinalizedHorizon {
+                mode: event.mode,
+                bucket_start: event_idx.saturating_mul(self.config.bucket_secs),
+                highest_finalized_bucket_start: highest_idx.saturating_mul(self.config.bucket_secs),
+            });
+        }
+        if !state.open.contains_key(&bucket_key)
+            && state.open.len() >= self.config.max_completed_buckets
+        {
+            return Err(PrivacyEventError::EventBacklogFull {
+                capacity: self.config.max_completed_buckets,
+            });
+        }
+        let bucket = state.open.entry(bucket_key).or_default();
         match &event.kind {
             SoranetPrivacyEventKindV1::HandshakeSuccess(payload) => {
-                self.record_handshake_success(
-                    event.mode,
-                    when,
-                    payload.rtt_ms,
-                    payload.active_circuits_after,
-                );
+                bucket.record_success(payload.rtt_ms, payload.active_circuits_after);
             }
             SoranetPrivacyEventKindV1::HandshakeFailure(payload) => {
                 let reason = match payload.reason {
                     SoranetPrivacyHandshakeFailureV1::Pow => HandshakeFailure::Pow {
-                        reason: pow_reason_from_detail(payload.detail.as_deref()),
+                        reason: payload
+                            .pow_reason
+                            .expect("canonical PoW event has a typed failure reason"),
                     },
                     SoranetPrivacyHandshakeFailureV1::Timeout => HandshakeFailure::Timeout,
                     SoranetPrivacyHandshakeFailureV1::Downgrade => HandshakeFailure::Downgrade,
                     SoranetPrivacyHandshakeFailureV1::Other => HandshakeFailure::Other,
                 };
-                self.record_handshake_failure(event.mode, when, reason, payload.rtt_ms);
+                bucket.record_failure(reason, payload.rtt_ms);
             }
             SoranetPrivacyEventKindV1::Throttle(payload) => {
-                self.record_throttle(event.mode, when, payload.scope.into());
+                bucket.record_throttle(payload.scope.into());
             }
             SoranetPrivacyEventKindV1::ActiveSample(payload) => {
-                self.record_active_sample(event.mode, when, payload.active_circuits);
+                bucket.record_active_sample(payload.active_circuits);
             }
             SoranetPrivacyEventKindV1::VerifiedBytes(payload) => {
-                self.record_verified_bytes(event.mode, when, payload.bytes);
+                if payload.bytes > 0 {
+                    bucket.record_verified_bytes(payload.bytes);
+                }
             }
             SoranetPrivacyEventKindV1::GarAbuseCategory(payload) => {
-                self.record_gar_category(event.mode, when, &payload.label);
+                if !bucket.record_gar_category(payload.category_hash) {
+                    return Err(PrivacyEventError::TooManyGarCategories {
+                        maximum: MAX_GAR_CATEGORIES_PER_BUCKET,
+                    });
+                }
             }
         }
+        Ok(())
     }
-
-    /// Ingest a newline-delimited JSON payload emitted by relay admin endpoints.
+    /// Ingest newline-delimited historical events without wall-clock freshness checks.
     ///
     /// # Errors
-    /// Returns an error when any line fails to parse as a `SoranetPrivacyEventV1`.
-    pub fn ingest_ndjson(&self, payload: &str) -> Result<usize, PrivacyEventError> {
+    /// Returns an error when a line fails to parse or the bounded historical backlog is full.
+    pub fn ingest_historical_ndjson(&self, payload: &str) -> Result<usize, PrivacyEventError> {
         let mut count = 0usize;
         for (idx, line) in payload.lines().enumerate() {
             let trimmed = line.trim();
@@ -730,12 +1127,11 @@ impl SoranetSecureAggregator {
                     line: idx + 1,
                     source,
                 })?;
-            self.record_event(&event);
+            self.record_historical_event(&event)?;
             count = count.saturating_add(1);
         }
         Ok(count)
     }
-
     /// Ingest a Prio share emitted by a distributed privacy collector.
     ///
     /// Shares are accumulated per-bucket until [`PrivacyBucketConfig::expected_shares`]
@@ -744,33 +1140,85 @@ impl SoranetSecureAggregator {
     ///
     /// # Errors
     ///
-    /// Returns [`PrivacyShareError`] when share metadata is inconsistent with the
-    /// current configuration (e.g., bucket width mismatch) or when combining shares
-    /// yields invalid aggregates (negative totals or values exceeding supported
-    /// ranges).
+    /// Returns [`PrivacyShareError`] when share metadata is inconsistent with the current
+    /// configuration (e.g., bucket width mismatch) or when combining shares yields invalid
+    /// aggregates (negative totals or values exceeding supported ranges).
     pub fn ingest_prio_share(
         &self,
         share: SoranetPrivacyPrioShareV1,
     ) -> Result<(), PrivacyShareError> {
-        let mut state = self
-            .state
-            .lock()
-            .expect("soranet secure aggregator mutex poisoned");
-        if let Some(metrics) = state.ingest_prio_share(share, &self.config)? {
+        self.ingest_prio_share_at(share, SystemTime::now())
+    }
+    /// Ingest a live Prio share using an explicit wall clock for admission checks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PrivacyShareError`] when the share is future-dated, stale, replayed after bucket
+    /// finalization, exceeds a structural bound, or cannot be combined safely.
+    pub fn ingest_prio_share_at(
+        &self,
+        share: SoranetPrivacyPrioShareV1,
+        now: SystemTime,
+    ) -> Result<(), PrivacyShareError> {
+        let current_idx = bucket_index(now, self.config.bucket_secs);
+        let bucket_idx = share.bucket_start_unix / self.config.bucket_secs;
+        if bucket_idx > current_idx {
+            return Err(PrivacyShareError::FutureBucket {
+                bucket_start: share.bucket_start_unix,
+                current_bucket_start: current_idx.saturating_mul(self.config.bucket_secs),
+            });
+        }
+        let oldest_idx =
+            current_idx.saturating_sub(self.config.max_share_lag_buckets.saturating_sub(1));
+        if bucket_idx < oldest_idx {
+            return Err(PrivacyShareError::StaleBucket {
+                bucket_start: share.bucket_start_unix,
+                oldest_bucket_start: oldest_idx.saturating_mul(self.config.bucket_secs),
+            });
+        }
+        self.ingest_prio_share_inner(share, Some(current_idx))
+    }
+    /// Ingest a historical Prio share without wall-clock freshness checks.
+    ///
+    /// This is reserved for bounded offline replay tooling. New historical buckets must advance
+    /// beyond the highest bucket finalized for their mode, while an older accumulator that is
+    /// already pending may still receive its remaining shares. A bounded exact-tombstone window
+    /// distinguishes recent retries; the high-water mark protects older finalized buckets without
+    /// unbounded state. Network-facing callers must use [`Self::ingest_prio_share`] so hostile
+    /// timestamps cannot retain accumulator state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PrivacyShareError`] when metadata, replay, capacity, or aggregation validation
+    /// fails.
+    pub fn ingest_historical_prio_share(
+        &self,
+        share: SoranetPrivacyPrioShareV1,
+    ) -> Result<(), PrivacyShareError> {
+        self.ingest_prio_share_inner(share, None)
+    }
+    fn ingest_prio_share_inner(
+        &self,
+        share: SoranetPrivacyPrioShareV1,
+        current_idx: Option<u64>,
+    ) -> Result<(), PrivacyShareError> {
+        let mut state = self.lock_state();
+        if let Some(current_idx) = current_idx {
+            state.flush_ready(current_idx, &self.config);
+        }
+        if let Some(metrics) =
+            state.ingest_prio_share(share, &self.config, current_idx.is_none())?
+        {
             state.push_completed(metrics, &self.config);
         }
         Ok(())
     }
-
     /// Drain ready buckets using the supplied timestamp to evaluate flush delays.
     pub fn drain_ready_with_snapshot(
         &self,
         now: SystemTime,
     ) -> (Vec<SoranetPrivacyBucketMetricsV1>, PrivacyDrainSnapshot) {
-        let mut state = self
-            .state
-            .lock()
-            .expect("soranet secure aggregator mutex poisoned");
+        let mut state = self.lock_state();
         let current_idx = bucket_index(now, self.config.bucket_secs);
         state.flush_ready(current_idx, &self.config);
         let updated_open = state.open_bucket_counts();
@@ -803,51 +1251,152 @@ impl SoranetSecureAggregator {
         };
         (drained, snapshot)
     }
-
     /// Drain ready buckets using the supplied timestamp and discard the snapshot metadata.
     pub fn drain_ready(&self, now: SystemTime) -> Vec<SoranetPrivacyBucketMetricsV1> {
         let (drained, _) = self.drain_ready_with_snapshot(now);
         drained
     }
-
     /// Drain ready buckets as of the current wall clock.
     pub fn drain_ready_now(&self) -> Vec<SoranetPrivacyBucketMetricsV1> {
         self.drain_ready(SystemTime::now())
     }
-
     /// Drain ready buckets and return the accompanying queue snapshot using the current wall clock.
     pub fn drain_ready_now_with_snapshot(
         &self,
     ) -> (Vec<SoranetPrivacyBucketMetricsV1>, PrivacyDrainSnapshot) {
         self.drain_ready_with_snapshot(SystemTime::now())
     }
-
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, PrivacyState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
     fn with_bucket<F>(&self, mode: SoranetPrivacyModeV1, when: SystemTime, mut update: F)
     where
         F: FnMut(&mut BucketStats),
     {
-        let mut state = self
-            .state
-            .lock()
-            .expect("soranet secure aggregator mutex poisoned");
+        let mut state = self.lock_state();
         let bucket_idx = bucket_index(when, self.config.bucket_secs);
-        let bucket = state.open.entry((mode, bucket_idx)).or_default();
-        update(bucket);
         state.flush_ready(bucket_idx, &self.config);
+        let bucket_key = (mode, bucket_idx);
+        if state.finalized_event_buckets.contains(&bucket_key)
+            || state.collector_shares.contains_key(&bucket_key)
+            || state.finalized_collector_buckets.contains(&bucket_key)
+        {
+            return;
+        }
+        if !state.open.contains_key(&bucket_key)
+            && state.open.len() >= self.config.max_completed_buckets
+        {
+            return;
+        }
+        let bucket = state.open.entry(bucket_key).or_default();
+        update(bucket);
     }
 }
-
 #[derive(Debug, Default)]
 struct PrivacyState {
     open: BTreeMap<(SoranetPrivacyModeV1, u64), BucketStats>,
     completed: VecDeque<SoranetPrivacyBucketMetricsV1>,
     collector_shares: BTreeMap<(SoranetPrivacyModeV1, u64), CollectorShareAccumulator>,
+    finalized_event_buckets: BTreeSet<(SoranetPrivacyModeV1, u64)>,
+    finalized_collector_buckets: BTreeSet<(SoranetPrivacyModeV1, u64)>,
+    finalized_bucket_high_water: BTreeMap<SoranetPrivacyModeV1, u64>,
     evicted_completed: u64,
 }
-
 impl PrivacyState {
+    fn trim_finalized_event_history(&mut self, config: &PrivacyBucketConfig) {
+        let capacity_per_mode = usize::try_from(config.force_flush_buckets)
+            .expect("validated privacy force-flush window fits into usize");
+        for mode in [
+            SoranetPrivacyModeV1::Entry,
+            SoranetPrivacyModeV1::Middle,
+            SoranetPrivacyModeV1::Exit,
+        ] {
+            while self
+                .finalized_event_buckets
+                .iter()
+                .filter(|(candidate, _)| *candidate == mode)
+                .count()
+                > capacity_per_mode
+            {
+                let Some(oldest) = self
+                    .finalized_event_buckets
+                    .iter()
+                    .filter(|(candidate, _)| *candidate == mode)
+                    .min_by_key(|(_, bucket_idx)| *bucket_idx)
+                    .copied()
+                else {
+                    break;
+                };
+                self.finalized_event_buckets.remove(&oldest);
+            }
+        }
+    }
+    fn trim_finalized_collector_history(&mut self, config: &PrivacyBucketConfig) {
+        let capacity_per_mode = usize::try_from(config.max_share_lag_buckets)
+            .expect("validated privacy share lag fits into usize");
+        for mode in [
+            SoranetPrivacyModeV1::Entry,
+            SoranetPrivacyModeV1::Middle,
+            SoranetPrivacyModeV1::Exit,
+        ] {
+            while self
+                .finalized_collector_buckets
+                .iter()
+                .filter(|(candidate, _)| *candidate == mode)
+                .count()
+                > capacity_per_mode
+            {
+                let Some(oldest) = self
+                    .finalized_collector_buckets
+                    .iter()
+                    .filter(|(candidate, _)| *candidate == mode)
+                    .min_by_key(|(_, bucket_idx)| *bucket_idx)
+                    .copied()
+                else {
+                    break;
+                };
+                self.finalized_collector_buckets.remove(&oldest);
+            }
+        }
+    }
+    fn note_finalized_event(
+        &mut self,
+        mode: SoranetPrivacyModeV1,
+        bucket_idx: u64,
+        config: &PrivacyBucketConfig,
+    ) {
+        self.note_finalized_bucket(mode, bucket_idx);
+        self.finalized_event_buckets.insert((mode, bucket_idx));
+        self.trim_finalized_event_history(config);
+    }
+    fn note_finalized_collector(
+        &mut self,
+        mode: SoranetPrivacyModeV1,
+        bucket_idx: u64,
+        config: &PrivacyBucketConfig,
+    ) {
+        self.note_finalized_bucket(mode, bucket_idx);
+        self.finalized_collector_buckets.insert((mode, bucket_idx));
+        self.trim_finalized_collector_history(config);
+    }
+    fn note_finalized_bucket(&mut self, mode: SoranetPrivacyModeV1, bucket_idx: u64) {
+        self.finalized_bucket_high_water
+            .entry(mode)
+            .and_modify(|highest_idx| *highest_idx = (*highest_idx).max(bucket_idx))
+            .or_insert(bucket_idx);
+    }
     fn flush_ready(&mut self, current_idx: u64, config: &PrivacyBucketConfig) {
         self.evict_stale_collectors(current_idx, config);
+        self.finalized_collector_buckets.retain(|&(_, bucket_idx)| {
+            bucket_idx <= current_idx
+                && current_idx.saturating_sub(bucket_idx) < config.max_share_lag_buckets
+        });
+        self.finalized_event_buckets.retain(|&(_, bucket_idx)| {
+            bucket_idx <= current_idx
+                && current_idx.saturating_sub(bucket_idx) < config.force_flush_buckets.max(1)
+        });
         let mut ready = Vec::new();
         for (&(mode, bucket_idx), stats) in &self.open {
             let age = current_idx.saturating_sub(bucket_idx);
@@ -866,15 +1415,14 @@ impl PrivacyState {
                 ));
             }
         }
-
         for ((mode, bucket_idx), suppression_reason) in ready {
             if let Some(stats) = self.open.remove(&(mode, bucket_idx)) {
                 let metrics = stats.into_metrics(mode, bucket_idx, suppression_reason, config);
+                self.note_finalized_event(mode, bucket_idx, config);
                 self.push_completed(metrics, config);
             }
         }
     }
-
     fn push_completed(
         &mut self,
         metrics: SoranetPrivacyBucketMetricsV1,
@@ -886,7 +1434,6 @@ impl PrivacyState {
             self.evicted_completed = self.evicted_completed.saturating_add(1);
         }
     }
-
     fn open_bucket_counts(&self) -> BTreeMap<SoranetPrivacyModeV1, usize> {
         let mut counts = BTreeMap::new();
         for (mode, _) in self.open.keys() {
@@ -894,7 +1441,6 @@ impl PrivacyState {
         }
         counts
     }
-
     fn collector_backlog_by_mode(&self) -> BTreeMap<SoranetPrivacyModeV1, usize> {
         let mut counts = BTreeMap::new();
         for (mode, _) in self.collector_shares.keys() {
@@ -902,10 +1448,14 @@ impl PrivacyState {
         }
         counts
     }
-
     fn evict_stale_collectors(&mut self, current_idx: u64, config: &PrivacyBucketConfig) {
         let mut stale = Vec::new();
+        let mut future = Vec::new();
         for (&(mode, bucket_idx), accumulator) in &self.collector_shares {
+            if bucket_idx > current_idx {
+                future.push((mode, bucket_idx));
+                continue;
+            }
             let age = current_idx.saturating_sub(bucket_idx);
             if age >= config.max_share_lag_buckets {
                 stale.push((
@@ -916,8 +1466,12 @@ impl PrivacyState {
                 ));
             }
         }
+        for bucket_key in future {
+            let _ = self.collector_shares.remove(&bucket_key);
+        }
         for (mode, bucket_idx, bucket_start_unix, bucket_duration_secs) in stale {
             let _ = self.collector_shares.remove(&(mode, bucket_idx));
+            self.note_finalized_collector(mode, bucket_idx, config);
             let suppressed = SoranetPrivacyBucketMetricsV1::suppressed_with_reason(
                 mode,
                 bucket_start_unix,
@@ -927,17 +1481,16 @@ impl PrivacyState {
             self.push_completed(suppressed, config);
         }
     }
-
     fn take_evicted_completed(&mut self) -> u64 {
         let evicted = self.evicted_completed;
         self.evicted_completed = 0;
         evicted
     }
-
     fn ingest_prio_share(
         &mut self,
         share: SoranetPrivacyPrioShareV1,
         config: &PrivacyBucketConfig,
+        historical: bool,
     ) -> Result<Option<SoranetPrivacyBucketMetricsV1>, PrivacyShareError> {
         let expected_duration = u32::try_from(config.bucket_secs)
             .expect("config validation ensures bucket_secs <= u32::MAX");
@@ -955,36 +1508,71 @@ impl PrivacyState {
         }
         let bucket_idx = share.bucket_start_unix / config.bucket_secs;
         let bucket_key = (share.mode, bucket_idx);
-        match self.collector_shares.entry(bucket_key) {
-            Entry::Occupied(mut occ) => {
-                occ.get_mut().insert(share)?;
-                if occ.get().ready(config.expected_shares) {
-                    let metrics = occ.get().combine(config)?;
-                    occ.remove();
-                    Ok(Some(metrics))
-                } else {
-                    Ok(None)
-                }
+        let collector_id = share.collector_id;
+        if self.open.contains_key(&bucket_key) || self.finalized_event_buckets.contains(&bucket_key)
+        {
+            return Err(PrivacyShareError::EventInputConflict {
+                mode: share.mode,
+                bucket_start: share.bucket_start_unix,
+            });
+        }
+        if self.finalized_collector_buckets.contains(&bucket_key) {
+            return Err(PrivacyShareError::BucketAlreadyFinalized {
+                mode: share.mode,
+                bucket_start: share.bucket_start_unix,
+            });
+        }
+        if historical
+            && !self.collector_shares.contains_key(&bucket_key)
+            && let Some(&highest_idx) = self.finalized_bucket_high_water.get(&share.mode)
+            && bucket_idx <= highest_idx
+        {
+            return Err(PrivacyShareError::HistoricalBucketBehindFinalizedHorizon {
+                mode: share.mode,
+                bucket_start: share.bucket_start_unix,
+                highest_finalized_bucket_start: highest_idx.saturating_mul(config.bucket_secs),
+            });
+        }
+        if !self.collector_shares.contains_key(&bucket_key)
+            && self.collector_shares.len() >= config.max_completed_buckets
+        {
+            return Err(PrivacyShareError::CollectorBacklogFull {
+                capacity: config.max_completed_buckets,
+            });
+        }
+        if let Some(accumulator) = self.collector_shares.get_mut(&bucket_key) {
+            accumulator.insert(share)?;
+            if !accumulator.ready(config.expected_shares) {
+                return Ok(None);
             }
-            Entry::Vacant(vac) => {
-                let mut accumulator = CollectorShareAccumulator::new(
-                    share.bucket_start_unix,
-                    share.bucket_duration_secs,
-                    share.mode,
-                );
-                accumulator.insert(share)?;
-                if accumulator.ready(config.expected_shares) {
-                    let metrics = accumulator.combine(config)?;
-                    Ok(Some(metrics))
-                } else {
-                    vac.insert(accumulator);
-                    Ok(None)
+            let metrics = match accumulator.combine(config) {
+                Ok(metrics) => metrics,
+                Err(error) => {
+                    accumulator.shares.remove(&collector_id);
+                    return Err(error);
                 }
-            }
+            };
+            self.collector_shares.remove(&bucket_key);
+            self.note_finalized_collector(bucket_key.0, bucket_key.1, config);
+            return Ok(Some(metrics));
+        }
+
+        let mut accumulator = CollectorShareAccumulator::new(
+            share.bucket_start_unix,
+            share.bucket_duration_secs,
+            share.mode,
+        );
+        accumulator.insert(share)?;
+        if accumulator.ready(config.expected_shares) {
+            let metrics = accumulator.combine(config)?;
+            self.note_finalized_collector(bucket_key.0, bucket_key.1, config);
+            Ok(Some(metrics))
+        } else {
+            self.collector_shares.insert(bucket_key, accumulator);
+            Ok(None)
         }
     }
 }
-
 #[derive(Debug, Clone, Default)]
 struct BucketStats {
     handshake_success: u64,
@@ -997,14 +1585,11 @@ struct BucketStats {
     throttle_cooldown: u64,
     throttle_emergency: u64,
     throttle_remote: u64,
-    throttle_descriptor: u64,
-    throttle_descriptor_replay: u64,
     active: ActiveAccumulator,
     rtt: LatencyHistogram,
     bytes_verified: u128,
     gar_counts: BTreeMap<[u8; 8], u64>,
 }
-
 impl BucketStats {
     fn record_success(&mut self, rtt_millis: Option<u64>, active_circuits: Option<u64>) {
         self.handshake_success = self.handshake_success.saturating_add(1);
@@ -1015,7 +1600,6 @@ impl BucketStats {
             self.active.record(active);
         }
     }
-
     fn record_failure(&mut self, reason: HandshakeFailure, rtt_millis: Option<u64>) {
         if let Some(latency) = rtt_millis {
             self.rtt.observe(latency);
@@ -1037,7 +1621,6 @@ impl BucketStats {
             }
         }
     }
-
     fn record_throttle(&mut self, scope: PrivacyThrottleScope) {
         match scope {
             PrivacyThrottleScope::Congestion => {
@@ -1052,28 +1635,25 @@ impl BucketStats {
             PrivacyThrottleScope::RemoteQuota => {
                 self.throttle_remote = self.throttle_remote.saturating_add(1);
             }
-            PrivacyThrottleScope::DescriptorQuota => {
-                self.throttle_descriptor = self.throttle_descriptor.saturating_add(1);
-            }
-            PrivacyThrottleScope::DescriptorReplay => {
-                self.throttle_descriptor_replay = self.throttle_descriptor_replay.saturating_add(1);
-            }
         }
     }
-
     fn record_active_sample(&mut self, count: u64) {
         self.active.record(count);
     }
-
     fn record_verified_bytes(&mut self, bytes: u128) {
         self.bytes_verified = self.bytes_verified.saturating_add(bytes);
     }
-
-    fn record_gar_category(&mut self, hash: [u8; 8]) {
-        let counter = self.gar_counts.entry(hash).or_insert(0);
-        *counter = counter.saturating_add(1);
+    fn record_gar_category(&mut self, hash: [u8; 8]) -> bool {
+        if let Some(counter) = self.gar_counts.get_mut(&hash) {
+            *counter = counter.saturating_add(1);
+            return true;
+        }
+        if self.gar_counts.len() >= MAX_GAR_CATEGORIES_PER_BUCKET {
+            return false;
+        }
+        self.gar_counts.insert(hash, 1);
+        true
     }
-
     fn handshake_events(&self) -> u64 {
         self.handshake_success
             .saturating_add(self.handshake_pow_rejects)
@@ -1081,7 +1661,6 @@ impl BucketStats {
             .saturating_add(self.handshake_timeouts)
             .saturating_add(self.handshake_other_failures)
     }
-
     fn into_metrics(
         self,
         mode: SoranetPrivacyModeV1,
@@ -1099,9 +1678,7 @@ impl BucketStats {
                 reason,
             );
         }
-
         let contributor_count = u32::try_from(self.handshake_events()).unwrap_or(u32::MAX);
-
         let Self {
             handshake_success,
             handshake_pow_rejects,
@@ -1113,14 +1690,11 @@ impl BucketStats {
             throttle_cooldown,
             throttle_emergency,
             throttle_remote,
-            throttle_descriptor,
-            throttle_descriptor_replay,
             active,
             rtt,
             bytes_verified,
             gar_counts,
         } = self;
-
         let (active_mean, active_max) = active.into_summary();
         let percentiles = rtt
             .into_percentiles()
@@ -1135,7 +1709,6 @@ impl BucketStats {
             .into_iter()
             .map(|(reason, count)| SoranetPowFailureCountV1 { reason, count })
             .collect();
-
         SoranetPrivacyBucketMetricsV1 {
             mode,
             bucket_start_unix,
@@ -1151,8 +1724,6 @@ impl BucketStats {
             throttle_cooldown_total: throttle_cooldown,
             throttle_emergency_total: throttle_emergency,
             throttle_remote_total: throttle_remote,
-            throttle_descriptor_total: throttle_descriptor,
-            throttle_descriptor_replay_total: throttle_descriptor_replay,
             active_circuits_mean: active_mean,
             active_circuits_max: active_max,
             verified_bytes_total: bytes_verified,
@@ -1163,15 +1734,13 @@ impl BucketStats {
         }
     }
 }
-
 #[derive(Debug)]
 struct CollectorShareAccumulator {
     bucket_start_unix: u64,
     bucket_duration_secs: u32,
     mode: SoranetPrivacyModeV1,
-    shares: BTreeMap<u16, SoranetPrivacyPrioShareV1>,
+    shares: BTreeMap<SoranetPrivacyCollectorIdV1, SoranetPrivacyPrioShareV1>,
 }
-
 impl CollectorShareAccumulator {
     fn new(bucket_start_unix: u64, bucket_duration_secs: u32, mode: SoranetPrivacyModeV1) -> Self {
         Self {
@@ -1181,7 +1750,6 @@ impl CollectorShareAccumulator {
             shares: BTreeMap::new(),
         }
     }
-
     fn insert(&mut self, share: SoranetPrivacyPrioShareV1) -> Result<(), PrivacyShareError> {
         if share.bucket_start_unix != self.bucket_start_unix {
             return Err(PrivacyShareError::BucketAlignmentMismatch {
@@ -1208,14 +1776,26 @@ impl CollectorShareAccumulator {
                 received: share.rtt_bucket_shares.len(),
             });
         }
+        if share.gar_abuse_shares.len() > MAX_GAR_CATEGORIES_PER_SHARE {
+            return Err(PrivacyShareError::TooManyGarCategories {
+                maximum: MAX_GAR_CATEGORIES_PER_SHARE,
+                received: share.gar_abuse_shares.len(),
+            });
+        }
+        if let Some(existing) = self.shares.get(&share.collector_id) {
+            if existing == &share {
+                return Ok(());
+            }
+            return Err(PrivacyShareError::ConflictingCollectorShare {
+                collector_id: share.collector_id,
+            });
+        }
         self.shares.insert(share.collector_id, share);
         Ok(())
     }
-
     fn ready(&self, expected_shares: u16) -> bool {
         u16::try_from(self.shares.len()).unwrap_or(u16::MAX) >= expected_shares.max(1)
     }
-
     fn combine(
         &self,
         config: &PrivacyBucketConfig,
@@ -1232,7 +1812,6 @@ impl CollectorShareAccumulator {
         )
     }
 }
-
 #[derive(Debug)]
 struct CombinedShareTotals {
     handshake_success: i128,
@@ -1244,8 +1823,6 @@ struct CombinedShareTotals {
     throttle_cooldown: i128,
     throttle_emergency: i128,
     throttle_remote: i128,
-    throttle_descriptor: i128,
-    throttle_descriptor_replay: i128,
     active_sum: i128,
     active_samples: i128,
     active_max: Option<u64>,
@@ -1254,7 +1831,6 @@ struct CombinedShareTotals {
     gar_counts: BTreeMap<[u8; 8], i128>,
     suppressed_all: bool,
 }
-
 impl Default for CombinedShareTotals {
     fn default() -> Self {
         Self {
@@ -1266,8 +1842,6 @@ impl Default for CombinedShareTotals {
             throttle_congestion: 0,
             throttle_cooldown: 0,
             throttle_remote: 0,
-            throttle_descriptor: 0,
-            throttle_descriptor_replay: 0,
             throttle_emergency: 0,
             active_sum: 0,
             active_samples: 0,
@@ -1279,7 +1853,6 @@ impl Default for CombinedShareTotals {
         }
     }
 }
-
 impl CombinedShareTotals {
     fn add_share(&mut self, share: &SoranetPrivacyPrioShareV1) -> Result<(), PrivacyShareError> {
         self.handshake_success = checked_add_i128(
@@ -1327,16 +1900,6 @@ impl CombinedShareTotals {
             share.throttle_remote_share.into(),
             "throttle_remote",
         )?;
-        self.throttle_descriptor = checked_add_i128(
-            self.throttle_descriptor,
-            share.throttle_descriptor_share.into(),
-            "throttle_descriptor",
-        )?;
-        self.throttle_descriptor_replay = checked_add_i128(
-            self.throttle_descriptor_replay,
-            share.throttle_descriptor_replay_share.into(),
-            "throttle_descriptor_replay",
-        )?;
         self.active_sum = checked_add_i128(
             self.active_sum,
             share.active_circuits_sum_share.into(),
@@ -1377,7 +1940,6 @@ impl CombinedShareTotals {
         self.suppressed_all &= share.suppressed;
         Ok(())
     }
-
     fn finalize(
         self,
         mode: SoranetPrivacyModeV1,
@@ -1400,12 +1962,6 @@ impl CombinedShareTotals {
         let throttle_cooldown =
             ensure_non_negative_u64(self.throttle_cooldown, "throttle_cooldown")?;
         let throttle_remote = ensure_non_negative_u64(self.throttle_remote, "throttle_remote")?;
-        let throttle_descriptor =
-            ensure_non_negative_u64(self.throttle_descriptor, "throttle_descriptor")?;
-        let throttle_descriptor_replay = ensure_non_negative_u64(
-            self.throttle_descriptor_replay,
-            "throttle_descriptor_replay",
-        )?;
         let throttle_emergency =
             ensure_non_negative_u64(self.throttle_emergency, "throttle_emergency")?;
         let active_sum = ensure_non_negative_u128(self.active_sum, "active_circuits_sum")?;
@@ -1413,7 +1969,6 @@ impl CombinedShareTotals {
             ensure_non_negative_u64(self.active_samples, "active_circuits_samples")?;
         let verified_bytes = ensure_non_negative_u128(self.verified_bytes, "verified_bytes")?;
         let rtt_counts = ensure_non_negative_histogram(&self.rtt_counts)?;
-
         let mut gar_counts = BTreeMap::new();
         for (hash, count) in self.gar_counts {
             let value = ensure_non_negative_u64(count, "gar_abuse_counts")?;
@@ -1421,7 +1976,6 @@ impl CombinedShareTotals {
                 gar_counts.insert(hash, value);
             }
         }
-
         let handshake_total = self.handshake_success
             + self.handshake_pow_rejects
             + self.handshake_downgrades
@@ -1442,7 +1996,6 @@ impl CombinedShareTotals {
         } else {
             None
         };
-
         if let Some(reason) = suppression_reason {
             return Ok(SoranetPrivacyBucketMetricsV1::suppressed_with_reason(
                 mode,
@@ -1462,8 +2015,6 @@ impl CombinedShareTotals {
             throttle_cooldown,
             throttle_emergency,
             throttle_remote,
-            throttle_descriptor,
-            throttle_descriptor_replay,
             active: ActiveAccumulator {
                 total: active_sum,
                 count: active_samples,
@@ -1473,31 +2024,26 @@ impl CombinedShareTotals {
             bytes_verified: verified_bytes,
             gar_counts,
         };
-
         let bucket_idx = bucket_start_unix / config.bucket_secs;
         Ok(stats.into_metrics(mode, bucket_idx, None, config))
     }
 }
-
 fn checked_add_i128(lhs: i128, rhs: i128, field: &'static str) -> Result<i128, PrivacyShareError> {
     lhs.checked_add(rhs)
         .ok_or(PrivacyShareError::AggregateOverflow { field })
 }
-
 fn ensure_non_negative_u64(value: i128, field: &'static str) -> Result<u64, PrivacyShareError> {
     if value < 0 {
         return Err(PrivacyShareError::NegativeAggregate { field, value });
     }
     u64::try_from(value).map_err(|_| PrivacyShareError::AggregateOverflow { field })
 }
-
 fn ensure_non_negative_u128(value: i128, field: &'static str) -> Result<u128, PrivacyShareError> {
     if value < 0 {
         return Err(PrivacyShareError::NegativeAggregate { field, value });
     }
     u128::try_from(value).map_err(|_| PrivacyShareError::AggregateOverflow { field })
 }
-
 fn ensure_non_negative_histogram(counts: &[i128]) -> Result<Vec<u64>, PrivacyShareError> {
     let mut result = Vec::with_capacity(counts.len());
     for value in counts {
@@ -1505,14 +2051,12 @@ fn ensure_non_negative_histogram(counts: &[i128]) -> Result<Vec<u64>, PrivacySha
     }
     Ok(result)
 }
-
 #[derive(Debug, Clone, Copy, Default)]
 struct ActiveAccumulator {
     total: u128,
     count: u64,
     max: u64,
 }
-
 impl ActiveAccumulator {
     fn record(&mut self, sample: u64) {
         self.total = self.total.saturating_add(u128::from(sample));
@@ -1521,7 +2065,6 @@ impl ActiveAccumulator {
             self.max = sample;
         }
     }
-
     fn into_summary(self) -> (Option<u64>, Option<u64>) {
         if self.count == 0 {
             return (None, None);
@@ -1531,13 +2074,11 @@ impl ActiveAccumulator {
         (Some(avg), Some(self.max))
     }
 }
-
 #[derive(Debug, Clone)]
 struct LatencyHistogram {
     buckets: [u64; RTT_BUCKET_BOUNDS_MS.len() + 1],
     total: u64,
 }
-
 impl Default for LatencyHistogram {
     fn default() -> Self {
         Self {
@@ -1546,7 +2087,6 @@ impl Default for LatencyHistogram {
         }
     }
 }
-
 impl LatencyHistogram {
     fn observe(&mut self, millis: u64) {
         let idx = RTT_BUCKET_BOUNDS_MS
@@ -1556,7 +2096,6 @@ impl LatencyHistogram {
         self.buckets[idx] = self.buckets[idx].saturating_add(1);
         self.total = self.total.saturating_add(1);
     }
-
     fn merge_counts(&mut self, counts: &[u64]) {
         debug_assert_eq!(counts.len(), RTT_BUCKET_COUNT);
         let added: u64 = counts.iter().sum();
@@ -1565,7 +2104,6 @@ impl LatencyHistogram {
             *slot = slot.saturating_add(*addition);
         }
     }
-
     fn from_counts(counts: &[u64]) -> Self {
         let mut histogram = Self::default();
         if !counts.is_empty() {
@@ -1573,12 +2111,10 @@ impl LatencyHistogram {
         }
         histogram
     }
-
     fn into_percentiles(self) -> Vec<(String, u64)> {
         if self.total == 0 {
             return Vec::new();
         }
-
         let mut result = Vec::with_capacity(RTT_PERCENTILES.len());
         for spec in RTT_PERCENTILES {
             let numerator = u128::from(spec.numerator);
@@ -1595,7 +2131,6 @@ impl LatencyHistogram {
                 .copied()
                 .unwrap_or_default()
                 .max(1);
-
             for (idx, count) in self.buckets.iter().copied().enumerate() {
                 cumulative = cumulative.saturating_add(count);
                 if cumulative >= rank {
@@ -1609,25 +2144,19 @@ impl LatencyHistogram {
                     break;
                 }
             }
-
             result.push((spec.label.to_string(), value));
         }
-
         result
     }
 }
-
 fn bucket_index(timestamp: SystemTime, bucket_secs: u64) -> u64 {
     if bucket_secs == 0 {
         return 0;
     }
-
     timestamp
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() / bucket_secs)
-        .unwrap_or(0)
+        .map_or(0, |duration| duration.as_secs() / bucket_secs)
 }
-
 fn gar_category_hash(category: &str) -> [u8; 8] {
     let mut hasher = Blake3Hasher::new();
     hasher.update(category.trim().as_bytes());
@@ -1636,11 +2165,6 @@ fn gar_category_hash(category: &str) -> [u8; 8] {
     truncated.copy_from_slice(&digest.as_bytes()[..8]);
     truncated
 }
-
-fn unix_seconds_to_system_time(seconds: u64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(seconds)
-}
-
 impl From<SoranetPrivacyHandshakeFailureV1> for HandshakeFailure {
     fn from(value: SoranetPrivacyHandshakeFailureV1) -> Self {
         match value {
@@ -1653,7 +2177,6 @@ impl From<SoranetPrivacyHandshakeFailureV1> for HandshakeFailure {
         }
     }
 }
-
 impl From<SoranetPrivacyThrottleScopeV1> for PrivacyThrottleScope {
     fn from(value: SoranetPrivacyThrottleScopeV1) -> Self {
         match value {
@@ -1661,10 +2184,6 @@ impl From<SoranetPrivacyThrottleScopeV1> for PrivacyThrottleScope {
             SoranetPrivacyThrottleScopeV1::Cooldown => PrivacyThrottleScope::Cooldown,
             SoranetPrivacyThrottleScopeV1::Emergency => PrivacyThrottleScope::Emergency,
             SoranetPrivacyThrottleScopeV1::RemoteQuota => PrivacyThrottleScope::RemoteQuota,
-            SoranetPrivacyThrottleScopeV1::DescriptorQuota => PrivacyThrottleScope::DescriptorQuota,
-            SoranetPrivacyThrottleScopeV1::DescriptorReplay => {
-                PrivacyThrottleScope::DescriptorReplay
-            }
         }
     }
 }

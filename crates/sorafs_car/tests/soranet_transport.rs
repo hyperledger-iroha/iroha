@@ -1,7 +1,7 @@
-use std::sync::Arc;
-
+use iroha_service_model::soranet::AnonymityPolicy;
 use sorafs_car::{
-    CarBuildPlan, CarWriteStats, CarWriter, chunker_registry,
+    CarBuildPlan, CarWriteStats, CarWriter, chunker_registry, compute_chunk_plan_digest_sha3,
+    compute_por_root,
     gateway::GatewayFetchedManifest,
     multi_fetch::{ChunkReceipt, FetchOutcome, FetchProvider, ProviderId, ProviderReport},
 };
@@ -10,10 +10,10 @@ use sorafs_manifest::{
     ChunkingProfileV1, CouncilSignature, GovernanceProofs, ManifestBuilder, PinPolicy,
 };
 use sorafs_orchestrator::{
-    AnonymityPolicy, FetchSession, ManifestVerificationContext, ManifestVerificationError,
-    PolicyReport, PolicyStatus,
+    FetchSession, ManifestVerificationContext, ManifestVerificationError, PolicyReport,
+    PolicyStatus,
 };
-
+use std::sync::Arc;
 struct FetchFixture {
     payload: Vec<u8>,
     plan: CarBuildPlan,
@@ -23,23 +23,19 @@ struct FetchFixture {
     manifest_digest: blake3::Hash,
     car_stats: CarWriteStats,
 }
-
 impl FetchFixture {
     fn manifest_id_hex(&self) -> String {
         hex::encode(self.manifest_digest.as_bytes())
     }
 }
-
 fn build_fixture() -> FetchFixture {
     let payload_len = 32 * 1024;
     let mut payload = vec![0u8; payload_len];
     for (idx, byte) in payload.iter_mut().enumerate() {
         *byte = idx as u8;
     }
-
     let plan =
         CarBuildPlan::single_file_with_profile(&payload, ChunkProfile::DEFAULT).expect("car plan");
-
     let descriptor = chunker_registry::lookup_by_profile(
         ChunkProfile::DEFAULT,
         chunker_registry::DEFAULT_MULTIHASH_CODE,
@@ -49,19 +45,16 @@ fn build_fixture() -> FetchFixture {
         "{}.{}@{}",
         descriptor.namespace, descriptor.name, descriptor.semver
     );
-
     let writer = CarWriter::new(&plan, &payload).expect("writer");
     let car_stats = writer.write_to(std::io::sink()).expect("write car bytes");
-
-    let governance = GovernanceProofs {
-        council_signatures: vec![CouncilSignature {
-            signer: [0x42; 32],
-            signature: vec![0x24; 64],
-        }],
-    };
-    let (manifest, manifest_bytes, manifest_digest) =
-        build_manifest(&plan, &chunker_handle, &car_stats, governance);
-
+    let (unsigned, _, _) = build_manifest(
+        &payload,
+        &plan,
+        &chunker_handle,
+        &car_stats,
+        GovernanceProofs::default(),
+    );
+    let (manifest, manifest_bytes, manifest_digest) = council_signed(unsigned);
     FetchFixture {
         payload,
         plan,
@@ -72,8 +65,28 @@ fn build_fixture() -> FetchFixture {
         car_stats,
     }
 }
-
+/// Add one genuine council signature: Ed25519 over the BLAKE3 digest of the unsigned encoding,
+/// which manifest validation verifies.
+fn council_signed(
+    mut manifest: sorafs_manifest::ManifestV1,
+) -> (sorafs_manifest::ManifestV1, Vec<u8>, blake3::Hash) {
+    let council = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+    let digest = blake3::hash(&manifest.encode().expect("encode unsigned manifest"));
+    manifest
+        .governance
+        .council_signatures
+        .push(CouncilSignature {
+            signer: council.verifying_key().to_bytes(),
+            signature: ed25519_dalek::Signer::sign(&council, digest.as_bytes())
+                .to_bytes()
+                .to_vec(),
+        });
+    let manifest_bytes = manifest.encode().expect("encode manifest");
+    let manifest_digest = manifest.digest().expect("manifest digest");
+    (manifest, manifest_bytes, manifest_digest)
+}
 fn build_manifest(
+    payload: &[u8],
     plan: &CarBuildPlan,
     _chunker_handle: &str,
     car_stats: &CarWriteStats,
@@ -86,13 +99,15 @@ fn build_manifest(
             plan.chunk_profile,
             chunker_registry::DEFAULT_MULTIHASH_CODE,
         ))
+        .chunk_digest_sha3_256(compute_chunk_plan_digest_sha3(&plan.chunks))
+        .por_root(compute_por_root(payload, plan).expect("derive canonical fixture PoR root"))
         .content_length(plan.content_length)
         .car_digest(car_stats.car_archive_digest.into())
         .car_size(car_stats.car_size)
         .pin_policy(PinPolicy {
             min_replicas: 1,
             storage_class: sorafs_manifest::StorageClass::Hot,
-            retention_epoch: 0,
+            retention_epoch: 1,
         })
         .governance(governance)
         .build()
@@ -101,13 +116,11 @@ fn build_manifest(
     let manifest_digest = manifest.digest().expect("manifest digest");
     (manifest, manifest_bytes, manifest_digest)
 }
-
 fn build_fetch_session(fixture: &FetchFixture) -> FetchSession {
     let provider_label = "provider-alpha";
     let base_provider = FetchProvider::new(provider_label);
     let provider_id: ProviderId = base_provider.id().clone();
     let provider_arc = Arc::new(base_provider);
-
     let mut chunks = Vec::with_capacity(fixture.plan.chunks.len());
     let mut receipts = Vec::with_capacity(fixture.plan.chunks.len());
     for (index, chunk) in fixture.plan.chunks.iter().enumerate() {
@@ -123,20 +136,17 @@ fn build_fetch_session(fixture: &FetchFixture) -> FetchSession {
         });
         chunks.push(bytes);
     }
-
     let provider_report = ProviderReport {
         provider: provider_arc,
         successes: chunks.len(),
         failures: 0,
         disabled: false,
     };
-
     let outcome = FetchOutcome {
         chunks,
         chunk_receipts: receipts,
         provider_reports: vec![provider_report],
     };
-
     let policy_report = PolicyReport {
         policy: AnonymityPolicy::GuardPq,
         effective_policy: AnonymityPolicy::GuardPq,
@@ -147,38 +157,43 @@ fn build_fetch_session(fixture: &FetchFixture) -> FetchSession {
         status: PolicyStatus::Met,
         fallback_reason: None,
     };
-
     FetchSession {
         outcome,
         policy_report,
         local_proxy_manifest: None,
         car_verification: None,
-        taikai_cache_stats: None,
-        taikai_cache_queue: None,
     }
 }
-
 #[test]
 fn manifest_verification_produces_expected_snapshot() {
     let fixture = build_fixture();
     let mut session = build_fetch_session(&fixture);
-
     let gateway_manifest = GatewayFetchedManifest {
         manifest_bytes: fixture.manifest_bytes.clone(),
         manifest: fixture.manifest.clone(),
         manifest_digest: fixture.manifest_digest,
-        payload_digest: fixture.car_stats.car_payload_digest,
+        payload_digest: fixture.plan.payload_digest,
         content_length: fixture.plan.content_length,
         chunk_count: fixture.plan.chunks.len() as u64,
         chunk_profile_handle: fixture.chunker_handle.clone(),
         cache_version: None,
     };
-
     let context = ManifestVerificationContext::from(&gateway_manifest);
     let verification = session
         .verify_against_manifest(&fixture.plan, context)
         .expect("verification succeeds");
-
+    assert_ne!(
+        fixture.plan.payload_digest,
+        fixture.car_stats.car_payload_digest
+    );
+    assert_ne!(
+        fixture.plan.payload_digest,
+        fixture.car_stats.car_archive_digest
+    );
+    assert_ne!(
+        fixture.car_stats.car_payload_digest,
+        fixture.car_stats.car_archive_digest
+    );
     assert_eq!(
         hex::encode(verification.manifest_digest.as_bytes()),
         fixture.manifest_id_hex()
@@ -205,30 +220,27 @@ fn manifest_verification_produces_expected_snapshot() {
         "expected governance proofs to remain intact"
     );
 }
-
 #[test]
 fn manifest_without_governance_rejects_verification() {
     let fixture = build_fixture();
     let mut session = build_fetch_session(&fixture);
-
     let (manifest_without_governance, manifest_bytes, manifest_digest) = build_manifest(
+        &fixture.payload,
         &fixture.plan,
         &fixture.chunker_handle,
         &fixture.car_stats,
         GovernanceProofs::default(),
     );
-
     let gateway_manifest = GatewayFetchedManifest {
         manifest_bytes,
         manifest: manifest_without_governance,
         manifest_digest,
-        payload_digest: fixture.car_stats.car_payload_digest,
+        payload_digest: fixture.plan.payload_digest,
         content_length: fixture.plan.content_length,
         chunk_count: fixture.plan.chunks.len() as u64,
         chunk_profile_handle: fixture.chunker_handle.clone(),
         cache_version: None,
     };
-
     let context = ManifestVerificationContext::from(&gateway_manifest);
     let err = session
         .verify_against_manifest(&fixture.plan, context)

@@ -24,18 +24,21 @@ final class BridgeAvailabilityTests: XCTestCase {
     }
 
     func testTransactionEncoderUnavailableWhenBridgeDisabled() throws {
-        NoritoNativeBridge.shared.overrideBridgeAvailabilityForTests(false)
         let privateKey = Data(repeating: 1, count: 32)
         let keypair = try Keypair(privateKeyBytes: privateKey)
-        let authority = AccountId.make(publicKey: keypair.publicKey)
-        let request = TransferRequest(chainId: "chain",
+        let authority = try AccountId.make(publicKey: keypair.publicKey, algorithm: "ed25519")
+        let signingKey = try SigningKey.ed25519(privateKey: privateKey)
+        NoritoNativeBridge.shared.overrideBridgeAvailabilityForTests(false)
+        let request = TransferRequest(networkId: TestNetworkIds.canonical,
                                       authority: authority,
                                       assetDefinitionId: canonicalAssetDefinitionId,
                                       quantity: "1",
                                       destination: authority,
                                       description: nil,
+                                      feePayment: .authority(chargeLimits: [], gasLimit: nil),
                                       ttlMs: nil)
-        let signingKey = try SigningKey.ed25519(privateKey: privateKey)
+
+        NoritoNativeBridge.shared.overrideBridgeAvailabilityForTests(false)
 
         XCTAssertThrowsError(
             try SwiftTransactionEncoder.encodeTransfer(

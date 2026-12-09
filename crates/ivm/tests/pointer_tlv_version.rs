@@ -1,7 +1,6 @@
+use crate::common;
 use ivm::{self, Memory, PointerType};
-
-mod common;
-
+use ivm_abi::error::VmTrap;
 fn build_tlv_with_version(ty: PointerType, ver: u8, payload: &[u8]) -> Vec<u8> {
     let payload = common::payload_for_type(ty, payload);
     let mut tlv = Vec::with_capacity(7 + payload.len() + 32);
@@ -13,15 +12,17 @@ fn build_tlv_with_version(ty: PointerType, ver: u8, payload: &[u8]) -> Vec<u8> {
     tlv.extend_from_slice(&h);
     tlv
 }
-
 #[test]
 fn validate_tlv_rejects_wrong_version() {
     // Prepare memory and preload a TLV with version != 1
-    let mut mem = Memory::new(0);
+    let mut mem = Memory::new();
     let payload = br#"{"k":"v"}"#;
     let tlv = build_tlv_with_version(PointerType::Json, 2, payload);
     mem.preload_input(0, &tlv).expect("preload input");
     let ptr = Memory::INPUT_START;
     let res = mem.validate_tlv(ptr);
-    assert!(matches!(res, Err(ivm::VMError::NoritoInvalid)));
+    assert!(matches!(
+        res,
+        Err(ivm::VMError::Trap(VmTrap::NoritoInvalid))
+    ));
 }

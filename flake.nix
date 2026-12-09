@@ -5,7 +5,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     alejandra = {
-      url = "github:kamadorueda/alejandra/3.0.0";
+      url = "github:kamadorueda/alejandra/4.1.0";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     flake-utils.url = "github:numtide/flake-utils";
@@ -39,10 +39,21 @@
       ];
 
       allBinaries = [
-        "irohad"
-        "iroha"
-        "kagami"
+        {
+          package = "irohad";
+          binary = "iroha3d";
+        }
+        {
+          package = "iroha_cli";
+          binary = "iroha";
+        }
+        {
+          package = "iroha_kagami";
+          binary = "kagami";
+        }
       ];
+
+      allExecutables = map (target: target.binary) allBinaries;
 
       # HACK: A hook to filter out darwin-specific flags when cross-compiling.
       # Those flags being there in the first place is either a bug in nixpkgs or me
@@ -66,14 +77,17 @@
       # Build an Iroha derivation
       mkIroha = {
         target ? system, # target arch to build for
-        binaries ? allBinaries, # which binary to build
+        binaries ? allBinaries, # package/binary targets to build
         name ? "iroha", # resulting derivation name
-        features ? [], # feature list forwarded to cargo
+        features ? [], # additional feature list forwarded to cargo
         ...
       } @ args: let
         systemTriple = (lib.systems.elaborate system).config;
         targetTriple = (lib.systems.elaborate target).config;
         isCross = systemTriple != targetTriple;
+        includesDaemon = builtins.any (binary: binary.package == "irohad") binaries;
+        needsCuda = includesDaemon && (lib.hasInfix "-linux-" targetTriple || lib.hasInfix "-windows-" targetTriple);
+        releaseFeatures = lib.unique features;
         toolchainHost = fenix'.stable;
         toolchainTarget =
           fenix'.targets.${targetTriple}.stable;
@@ -104,7 +118,7 @@
 
           src = ./.;
 
-          # FIXME: Fails due to https://github.com/rust-lang/cargo/issues/10368
+          # Tracked upstream issue: fails due to https://github.com/rust-lang/cargo/issues/10368
           # Either try a workaround, or wait for resolution
           # doDoc = true;
           # doDocFail = true;
@@ -125,17 +139,21 @@
               openssl.dev
               libiconvReal
               zlib
-            ]
-            # If building FOR darwin, need Apple frameworks
-            ++ lib.optional pkgsCross.stdenv.isDarwin
-            [darwin.apple_sdk.frameworks.Security];
+            ];
+          # The Darwin stdenv supplies its current Apple SDK, including Security.
 
           cargoBuildOptions = default:
             default
             ++ ["--target" targetTriple]
-            ++ builtins.concatMap (binary: ["-p" binary]) binaries
-            ++ (if features == [] then [] else ["--features" (builtins.concatStringsSep "," features)]);
+            ++ builtins.concatMap (target: ["-p" target.package "--bin" target.binary]) binaries
+            ++ (if releaseFeatures == [] then [] else ["--features" (builtins.concatStringsSep "," releaseFeatures)]);
 
+          # Inventory only: Rust owns source approval and signed bundle admission.
+          preBuild = lib.optionalString needsCuda ''
+            for input in aes.ptx bitonic_sort.ptx bn254.ptx poseidon.ptx sha256.ptx sha256_leaves.ptx sha256_pairs_reduce.ptx sha3.ptx signature.ptx vector.ptx provenance.v1 provenance.v1.pub provenance.v1.sig; do
+              test -f "crates/ivm/cuda/''${input}" && test ! -L "crates/ivm/cuda/''${input}" || exit 1
+            done
+          '';
           CARGO_BUILD_TARGET = targetTriple;
 
           CC =
@@ -155,7 +173,12 @@
           name = target;
           value = mkIroha {
             inherit target;
-            binaries = ["irohad"];
+            binaries = [
+              {
+                package = "irohad";
+                binary = "iroha3d";
+              }
+            ];
             name = "iroha${suffix}-${target}";
             features = features;
           };
@@ -163,35 +186,20 @@
       in rec {
         inherit mkIroha;
 
-      packages.iroha2 = mkIroha {
-        name = "iroha2";
-      };
-
       packages.iroha3 = mkIroha {
         name = "iroha3";
         features = [];
       };
 
-      packages.default = packages.iroha2;
+      packages.default = packages.iroha3;
 
-      packages.appimage_iroha2 = nix-appimage.mkappimage.${system} {
-        drv = packages.iroha2;
-        name = "iroha2";
-      };
-
-      packages.appimage_iroha3 = nix-appimage.mkappimage.${system} {
+      packages.appimage = nix-appimage.mkappimage.${system} {
         drv = packages.iroha3;
         name = "iroha3";
+        executable = "iroha3d";
       };
-
-      packages.appimage = packages.appimage_iroha2;
 
       packages.targets = mkTargets {
-        features = [];
-        suffix = "2";
-      };
-
-      packages.targets_iroha3 = mkTargets {
         features = [];
         suffix = "3";
       };
@@ -200,11 +208,11 @@
         {
           default = {
             type = "app";
-            program = "${self.packages.${system}.default}/bin/irohad";
+            program = "${self.packages.${system}.default}/bin/iroha3d";
           };
           iroha3 = {
             type = "app";
-            program = "${self.packages.${system}.iroha3}/bin/irohad";
+            program = "${self.packages.${system}.iroha3}/bin/iroha3d";
           };
         }
         // builtins.listToAttrs (map (bin: {
@@ -214,33 +222,8 @@
               program = "${self.packages.${system}.default}/bin/${bin}";
             };
           })
-          allBinaries);
+          allExecutables);
 
-      formatter = alejandra.packages.${system}.default;
-
-      devShells.default = let
-        toolchainPkgs = fenix'.stable;
-        toolchain = fenix'.combine [
-          toolchainPkgs.rustc
-          toolchainPkgs.cargo
-          toolchainPkgs.clippy
-          toolchainPkgs.rustfmt
-          toolchainPkgs.rust-std
-        ];
-      in
-        pkgs.mkShell {
-          nativeBuildInputs = with pkgs; [
-            pkg-config
-            openssl.dev
-            libiconvReal
-            zlib
-            toolchain
-            fenix'.rust-analyzer
-          ];
-
-        };
-    });
-}
       checks = {
         # Shielded Merkle golden vectors check: runs the golden test for iroha_crypto
         shielded-merkle = pkgs.stdenv.mkDerivation {
@@ -268,3 +251,29 @@
           '';
         };
       };
+
+      formatter = alejandra.packages.${system}.default;
+
+      devShells.default = let
+        toolchainPkgs = fenix'.stable;
+        toolchain = fenix'.combine [
+          toolchainPkgs.rustc
+          toolchainPkgs.cargo
+          toolchainPkgs.clippy
+          toolchainPkgs.rustfmt
+          toolchainPkgs.rust-std
+        ];
+      in
+        pkgs.mkShell {
+          nativeBuildInputs = with pkgs; [
+            pkg-config
+            openssl.dev
+            libiconvReal
+            zlib
+            toolchain
+            fenix'.rust-analyzer
+          ];
+
+        };
+    });
+}

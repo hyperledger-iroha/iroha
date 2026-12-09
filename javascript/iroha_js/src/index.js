@@ -1,9 +1,26 @@
+export { AnonymousBallotClientV1, AnonymousBallotRefusal } from "./anonymousBallot.js";
 /**
- * Entry point for the experimental Iroha JS SDK.
+ * Entry point for the Iroha JavaScript SDK.
  *
  * Native bindings (Norito + crypto) are provided via the required `iroha_js_host`
  * module.
  */
+export {
+  createPrivateSettlementHost,
+  PrivateSettlementHost,
+  PrivateSettlementOperation,
+  PrivateSettlementTicket,
+  PrivateSettlementOutcome,
+} from "./privateSettlement.js";
+export {
+  KotodamaCompilerClient,
+  compileKotodamaProgram,
+} from "./kotodamaCompiler/index.js";
+export {
+  KOTODAMA_V1_DYNAMIC_ACCESS_BOUND_KINDS,
+  KOTODAMA_V1_DYNAMIC_ACCESS_MAX_KEYS,
+  KOTODAMA_V1_STATE_MAP_KEY_TYPES,
+} from "./kotodamaIdentifiers.js";
 export {
   AccountAddress,
   AccountAddressError,
@@ -11,32 +28,178 @@ export {
   decodeI105AccountAddress,
   encodeI105AccountAddress,
   inspectAccountId,
-  configureCurveSupport,
 } from "./address.js";
 export { normalizeIdentifierInput } from "./normalizers.js";
+export { NetworkId } from "./networkId.js";
+export {
+  TAIRA_TESTNET_PROFILE,
+  createTairaLocalSigningContext,
+} from "./tairaTestnetProfile.js";
+export {
+  AUTHENTICATED_BLOCK_PROOFS_VERSION_V1,
+  AUTHENTICATED_BLOCK_PROOFS_MAX_BLOCK_WIRE_BYTES_V1,
+  AUTHENTICATED_BLOCK_PROOFS_MAX_FINALITY_PROOF_BYTES_V1,
+  AUTHENTICATED_BLOCK_PROOFS_MAX_PROOF_BYTES_V1,
+  verifyAuthenticatedBlockProofsV1,
+} from "./authenticatedBlockProofs.js";
+export {
+  KotodamaDecimal,
+  KotodamaInt,
+  KotodamaQuantity,
+  NumericV1,
+  NumericV1Error,
+} from "./numericV1.js";
+export { blake2b256 } from "./blake2b.js";
+export {
+  verifyContractStateValueInclusionV1,
+  verifyContractStateValueInclusionJsonV1,
+} from "./contractStateProof.js";
+export {
+  computeIvmArtifactHashes,
+  IVM_ARTIFACT_MAX_BYTES,
+  IVM_PROGRAM_HEADER_LENGTH,
+} from "./ivmArtifact.js";
+export {
+  assetReferencesMatch,
+  composeAssetHoldingId,
+  ensureCanonicalAccountId,
+  extractAssetDefinitionId,
+  normalizeAccountAliasFqn,
+  normalizeAssetAliasFqn,
+  normalizeAssetDefinitionId,
+  normalizeI105AccountId,
+  normalizeToriiAccountReference,
+  tryExtractAssetDefinitionId,
+  tryNormalizeAccountAliasFqn,
+  tryNormalizeAssetAliasFqn,
+  tryNormalizeAssetDefinitionId,
+  tryNormalizeI105AccountId,
+} from "./normalizers.js";
 export { MultisigSpecBuilder, MultisigSpec } from "./multisig.js";
+export {
+  VALIDATION_FEE_CURRENT_POLICY_PROOF_PATH,
+  VALIDATION_FEE_LEDGER_BINDING_SCHEMA,
+  VALIDATION_FEE_POLICY_PROOF_MAX_RESPONSE_BYTES,
+  VALIDATION_FEE_REQUIRED_BRIDGE_ABI_VERSION,
+  VALIDATION_FEE_VERIFIED_POLICY_PROJECTION_SCHEMA,
+  encodeValidationFeeCurrentPolicyProofRequestV1,
+  normalizeValidationFeeCheckpointV1,
+  normalizeValidationFeeLedgerBindingV1,
+  verifyValidationFeeCurrentPolicyProofV1,
+} from "./validationFeeConsensus.js";
+export {
+  computeValidationFeePayoutLifecycleProposalFingerprintV1,
+  computeValidationFeePolicyProposalFingerprintV1,
+} from "./validationFeeProposal.js";
 export { ValidationError, ValidationErrorCode } from "./validationError.js";
 export {
+  LocalSigningContext,
+  OperatorSigningContext,
   ToriiClient,
   TransactionStatusError,
   TransactionTimeoutError,
+  TransactionBatchAdmissionAmbiguousError,
+  SorafsOrderbookSubmissionAmbiguousError,
   IsoMessageTimeoutError,
   ToriiDataModelMismatchError,
-  ToriiHttpError,
   extractPipelineStatusKind,
   decodePdpCommitmentHeader,
   buildConnectWebSocketUrl,
   encryptIdentifierInputForPolicy,
+  RamLfeEncryptionUnavailableError,
+  hashIdentifierEncryptedInput,
+  encodeIdentifierResolutionReceiptAttestation,
+  encodeIdentifierResolutionReceiptPayload,
   buildIdentifierRequestForPolicy,
-  buildRbcSampleRequest,
+  buildSorafsOrderbookEventsWebSocketUrl,
   getIdentifierBfvPublicParameters,
+  isStatusQueueStalled,
   openConnectWebSocket,
+  openSorafsOrderbookEventsWebSocket,
+  statusLivenessElapsedMs,
   verifyIdentifierResolutionReceipt,
 } from "./toriiClient.js";
+export {
+  PARLIAMENT_API_VERSION_V1,
+  PARLIAMENT_ATTEMPT_DRAFT_PATH_V1,
+  PARLIAMENT_ATTEMPT_READ_PATH_V1,
+  PARLIAMENT_TRANSITION_DRAFT_PATH_V1,
+  PARLIAMENT_ATTEMPT_CREATE_WIRE_ID_V1,
+  PARLIAMENT_TRANSITION_SUBMIT_WIRE_ID_V1,
+  PARLIAMENT_ATTEMPT_STATE_MAX_BYTES_V1,
+  PARLIAMENT_GOVERNANCE_ATTEMPT_SEQUENCE_MAX_V1,
+  PARLIAMENT_PROPOSAL_KINDS_V1,
+  PARLIAMENT_CONTRACT_LIFECYCLE_ACTIONS_V1,
+  PARLIAMENT_PUBLIC_TRANSITIONS_V1,
+  PARLIAMENT_AUTOMATIC_EXECUTION_OUTCOMES_V1,
+  PARLIAMENT_NO_RESULT_KINDS_V1,
+  PARLIAMENT_CANONICAL_BODY_ORDER_V1,
+  PARLIAMENT_BODY_STATE_FIELDS_V1,
+  PARLIAMENT_CERTIFICATE_BODY_BINDING_FIELDS_V1,
+  PARLIAMENT_PUBLIC_FINDING_CERTIFICATE_FIELDS_V1,
+  buildParliamentAttemptDraftRequestV1,
+  buildParliamentTransitionDraftRequestV1,
+  normalizeParliamentAttemptDraftResponseV1,
+  normalizeParliamentAttemptReadResponseV1,
+  normalizeParliamentTransitionDraftResponseV1,
+  parliamentAttemptReadPathV1,
+} from "./parliamentApiV1.js";
+export { ToriiBrowserClient } from "./toriiBrowserClient.js";
+export {
+  ToriiError,
+  ToriiHttpError,
+  ToriiStreamGapError,
+  ListQueryError,
+  FilterSyntaxError,
+} from "./toriiErrors.js";
+export {
+  ACCOUNT_ALIAS_FIELDS,
+  ACCOUNT_ALIAS_ROW_FIELDS,
+  ASSET_MOVEMENT_KINDS,
+  ASSET_MOVEMENT_ROW_FIELDS,
+  AGGREGATE_FUNCTIONS,
+  CURSOR_MAX_BYTES,
+  FIELD_PATH_MAX_BYTES,
+  FILTER_MAX_DEPTH,
+  FILTER_MAX_MEMBERSHIP_VALUES,
+  FILTER_MAX_NODES,
+  FILTER_MAX_TOTAL_MEMBERSHIP_VALUES,
+  FILTER_TEXT_MAX_BYTES,
+  LIST_QUERY_MEMBERS,
+  LIST_QUERY_PARAMETERS,
+  SELECT_MAX_FIELDS,
+  SORT_MAX_KEYS,
+  TORII_COLLECTION_PATHS,
+  FieldRef,
+  Filter,
+  ListQuery,
+  SortKey,
+  ToriiCollection,
+  accountAliasScope,
+  accountsInAliasScope,
+  decodeAccountAliasRows,
+  decodeAccountAliases,
+  decodeAssetMovementRow,
+  decodeAssetMovementRows,
+  decodePage,
+  field,
+  isDecimalText,
+  parseSort,
+  renderFieldPath,
+  sortToString,
+} from "./query/index.js";
+export {
+  AtomicPrivateSettlementAuthV1,
+  AtomicPrivateSettlementIdentifierV1,
+  AtomicPrivateSettlementJsonResponseV1,
+  AtomicPrivateSettlementOperationV1,
+  AtomicPrivateSettlementPreparedRequestV1,
+  AtomicPrivateSettlementToriiErrorV1,
+  AtomicPrivateSettlementToriiClientV1,
+} from "./atomicPrivateSettlement.js";
 export { NoritoRpcClient, NoritoRpcError } from "./noritoRpcClient.js";
 export {
   CRYPTO_ALGORITHMS,
-  SUPPORTED_CRYPTO_ALGORITHMS,
   supportedCryptoAlgorithms,
   normalizeCryptoAlgorithm,
   generateKeyPair,
@@ -46,6 +209,13 @@ export {
   verify,
   signEd25519,
   verifyEd25519,
+  normalizeRecoveryPhrase,
+  validateRecoveryPhrase,
+  generateRecoveryPhrase,
+  entropyToRecoveryPhrase,
+  recoveryPhraseToEntropy,
+  deriveEd25519SeedFromRecoveryPhrase,
+  ed25519SeedToRecoveryPhrase,
   publicKeyMultihash,
   privateKeyMultihash,
   deriveConfidentialKeyset,
@@ -61,7 +231,15 @@ export {
   signSm2,
   verifySm2,
   sm2PublicKeyMultihash,
-  buildKaigiRosterJoinProof,
+  buildKaigiAuthorizationProofV1,
+  buildKaigiUsageProofV1,
+  generateKaigiBlindingV1,
+  KAIGI_EMPTY_ROSTER_ROOT_HEX_V1,
+  PRIVACY_COMPILED_PROFILE_CATALOG_ARCHIVE_MAX_BYTES,
+  PRIVACY_COMPILED_PROFILE_CATALOG_VALIDATION_STATUS_V1,
+  PRIVACY_REQUIRED_BRIDGE_ABI_VERSION,
+  isPrivacyNativeAvailable,
+  privacyCompiledProfileCatalogV1,
   SM2_PRIVATE_KEY_LENGTH,
   SM2_PUBLIC_KEY_LENGTH,
   SM2_SIGNATURE_LENGTH,
@@ -69,13 +247,43 @@ export {
   sm2FixtureFromSeed,
 } from "./crypto.js";
 export {
+  CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1,
+  CANONICAL_REQUEST_MAX_METHOD_BYTES_V1,
+  CANONICAL_REQUEST_MAX_PATH_BYTES_V1,
+  CANONICAL_REQUEST_MAX_QUERY_PAIRS_V1,
+  CANONICAL_REQUEST_MAX_RAW_QUERY_BYTES_V1,
+  CANONICAL_REQUEST_MAX_SIGNATURE_BYTES_V1,
+  CANONICAL_REQUEST_MAX_WITNESS_BYTES_V1,
   canonicalQueryString,
   canonicalRequestMessage,
   canonicalRequestSignatureMessage,
   buildCanonicalRequestHeaders,
   buildCanonicalJsonRequest,
+  withCanonicalReadRetry,
+  CANONICAL_READ_ATTEMPT_TIMEOUT_MS,
+  CANONICAL_READ_TOTAL_TIMEOUT_MS,
 } from "./canonicalRequest.js";
-export { buildSoraCloudHfDeployRequest } from "./soracloud.js";
+export {
+  BOOTLE_LANTERN_ISSUANCE_AUTHORIZE_PATH_V1,
+  BOOTLE_LANTERN_ISSUANCE_ISSUE_PATH_V1,
+  BOOTLE_LANTERN_ISSUANCE_MEDIA_TYPE_V1,
+  BOOTLE_LANTERN_AUTHORIZATION_BYTES_V1,
+  BOOTLE_LANTERN_ISSUE_REQUEST_BYTES_V1,
+  BOOTLE_LANTERN_ISSUE_RESPONSE_BYTES_V1,
+  BOOTLE_LANTERN_ISSUANCE_CREDENTIAL_MAX_BYTES_V1,
+  BOOTLE_LANTERN_ISSUANCE_ERROR_RESPONSE_MAX_BYTES_V1,
+  BootleLanternIssuanceCredentialV1,
+  BootleLanternIssuanceClientErrorV1,
+  BootleLanternIssuanceClientV1,
+} from "./bootleLanternIssuance.js";
+export {
+  assembleSoracloudAppInfraRequest,
+  assembleSoracloudHfSharedLeaseJoinRequest,
+  buildSoracloudAppInfraDraft,
+  buildSoracloudHfSharedLeaseJoinDraft,
+  deploySoracloudAppInfraInstruction,
+  upgradeSoracloudAppInfraInstruction,
+} from "./soracloud.js";
 export {
   buildTouchManifest,
   buildAxtDescriptor,
@@ -83,27 +291,87 @@ export {
   buildHandleRefreshRequest,
   computeAxtBinding,
 } from "./axt.js";
-export { noritoEncodeInstruction, noritoDecodeInstruction } from "./norito.js";
 export {
-  buildGatewayRequest,
-  computePayloadHashLiteral,
-  loadComputeFixtures,
-  simulateCompute,
-  validatePayloadHash,
-} from "./compute.js";
+  encodeValidatorStakingPreparationFrameV1,
+  decodeValidatorStakingPreparationFrameV1,
+  validateValidatorStakingPreparationV1,
+  encodeValidatorStakingValueV1,
+  decodeValidatorStakingValueV1,
+  encodeAccountIdNoritoValue,
+  decodeAccountIdNoritoValue,
+  encodeAssetDefinitionIdNoritoValue,
+  encodeCancelAssetLockV1,
+  encodeQuantityNoritoValue,
+  decodeCancelAssetLockV1,
+  noritoDecodeBlockProofs,
+  noritoDecodeInstructionBoxArchive,
+  noritoEncodeInstructionBoxArchive,
+  noritoEncodeInstruction,
+  noritoDecodeInstruction,
+  inspectSubscriptionTriggerAction,
+  noritoEncodeOpenVerifyEnvelope,
+  noritoDecodeOpenVerifyEnvelope,
+  noritoDecodePrivacyExact12FixtureBundleBase64V1,
+  noritoDecodePrivacyExact12FixtureBundleV1,
+  noritoEncodePrivacyExact12FixtureBundleV1,
+  noritoDecodeConfidentialMemoEnvelopeV1,
+  noritoEncodeConfidentialMemoEnvelopeV1,
+  noritoEncodeContractManifestSignaturePayload,
+  noritoEncodeFeePaymentIntentArchive,
+  noritoEncodeTransactionPayloadBatch,
+  noritoEncodeSorafsBillingAcknowledgementProofV1,
+  encodeRetailFeeQuoteRequestV1,
+  retailFeePaymentIntentHash,
+  encodeRetailFeeAssessmentV1,
+  retailFeeAssessmentMarkerMessage,
+  decodeRetailFeeAssessmentMarkerMessage,
+  SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_MAX_BYTES_V1,
+  SORAFS_BILLING_ACKNOWLEDGEMENT_PROOF_SCHEMA_NAME_V1,
+  PRIVACY_EXACT12_FIXTURE_BUNDLE_MAX_BYTES_V1,
+  PRIVACY_EXACT12_FIXTURE_BUNDLE_SCHEMA_NAME_V1,
+  PRIVACY_EXACT12_PROTOCOL_IDS_V1,
+  CONFIDENTIAL_MEMO_WIRE_MAGIC_V1,
+  CONFIDENTIAL_MEMO_RECIPIENT_SLOTS_V1,
+  CONFIDENTIAL_MEMO_MAX_CIPHERTEXT_BYTES_V1,
+  verifyBlockMerkleProof,
+  verifyBlockProofs,
+  validateNoritoFrame,
+  validateSorafsReplicationOrderPayloadV1,
+} from "./norito.js";
 export {
-  laneRelayEnvelopeSample,
-  verifyLaneRelayEnvelope,
-  verifyLaneRelayEnvelopeJson,
-  verifyLaneRelayEnvelopes,
-  decodeLaneRelayEnvelope,
-  laneSettlementHash,
-} from "./nexus.js";
+  NexusAppClient,
+  NexusAppError,
+  NexusSignatureAlgorithmEd25519,
+  nexusPayloadHashHex,
+} from "./nexusApp.js";
 export {
   hashSignedTransaction,
+  hashSignedTransactionPayload,
+  decodeSignedTransaction,
+  decodeTransactionPayloadJson,
+  encodeTransactionPayloadJson,
+  encodeSignedTransaction,
+  signTransactionPayload,
+  encodeContractArgumentRecord,
+  hashInstructionBatch,
   resignSignedTransaction,
+  feePaymentIntentToNoritoJson,
   buildRegisterDomainTransaction,
+  buildExecutableBatchTransaction,
+  buildExecutableBatchTransactionPayload,
   buildTransaction,
+  buildTransactionPayload,
+  signQuotedTransactionPayload,
+  quoteAndSignTransaction,
+  transactionPayloadSigningHash,
+  finalizeSignedTransaction,
+  prepareExternalSignerTransactionPayload,
+  feePaymentFromQuote,
+  buildRegisterPinManifestInstruction,
+  buildRegisterPinManifestTransaction,
+  buildIvmProvedTransactionPayload,
+  signQuotedIvmProvedTransactionPayload,
+  buildIvmProvedTransaction,
   buildMintAssetTransaction,
   buildBurnAssetTransaction,
   buildBurnTriggerTransaction,
@@ -131,73 +399,67 @@ export {
   buildSetRwaKeyValueTransaction,
   buildRemoveRwaKeyValueTransaction,
   buildCreateKaigiTransaction,
-  buildPrivateKaigiFeeSpend,
-  buildConfidentialTransferProofV2,
-  buildConfidentialUnshieldProofV2,
-  buildConfidentialUnshieldProofV3,
-  buildPrivateCreateKaigiTransaction,
   buildJoinKaigiTransaction,
-  buildPrivateJoinKaigiTransaction,
   buildLeaveKaigiTransaction,
   buildEndKaigiTransaction,
-  buildPrivateEndKaigiTransaction,
   buildRecordKaigiUsageTransaction,
   buildSetKaigiRelayManifestTransaction,
   buildRegisterKaigiRelayTransaction,
+  buildUnregisterKaigiRelayTransaction,
+  buildReportKaigiRelayHealthTransaction,
   buildRegisterSmartContractCodeTransaction,
   buildRegisterSmartContractBytesTransaction,
   buildRemoveSmartContractBytesTransaction,
   buildProposeDeployContractTransaction,
   buildCastZkBallotTransaction,
   buildCastPlainBallotTransaction,
-  buildEnactReferendumTransaction,
-  buildFinalizeReferendumTransaction,
-  buildPersistCouncilForEpochTransaction,
+  buildUpdatePlainConvictionTransaction,
   buildRegisterZkAssetTransaction,
   buildScheduleConfidentialPolicyTransitionTransaction,
   buildCancelConfidentialPolicyTransitionTransaction,
-  buildShieldTransaction,
-  buildZkTransferTransaction,
-  buildUnshieldTransaction,
   buildCreateElectionTransaction,
   buildSubmitBallotTransaction,
   buildFinalizeElectionTransaction,
   buildTimeTriggerAction,
   buildPrecommitTriggerAction,
   submitSignedTransaction,
-  submitTransactionEntrypoint,
 } from "./transaction.js";
+export * from "./public/transactionCodec.js";
 export {
-  OfflineQrPayloadKind,
-  OfflineQrStreamDecoder,
-  OfflineQrStreamEncoder,
-  OfflineQrStreamFrame,
-  OfflineQrStreamFrameEncoding,
-  OfflineQrStreamFrameKind,
-  OfflineQrStreamScanSession,
-  OfflineQrStreamPlaybackSkin,
-  OfflineQrStreamOptions,
-  OfflineQrStreamEnvelope,
-  OfflineQrStreamTheme,
-  encodeQrFrameText,
-  decodeQrFrameText,
-  scanQrStreamFrames,
-  sakuraQrStreamTheme,
-  sakuraStormQrStreamTheme,
-  sakuraQrStreamSkin,
-  sakuraStormQrStreamSkin,
-  sakuraQrStreamReducedMotionSkin,
-  sakuraQrStreamLowPowerSkin,
-} from "./offlineQrStream.js";
+  SMART_CONTRACT_CODE_CHUNK_BYTES,
+  deploySmartContractBrowser,
+  deriveContractAddress,
+  prepareBrowserContractArtifact,
+} from "./smartContractDeployment.js";
 export {
   buildBurnAssetInstruction,
+  buildCancelAssetLockInstruction,
+  buildSetAssetTransferAvailabilityInstruction,
+  buildSetAssetTransferBlacklistInstruction,
+  buildSetAssetTransferControlInstruction,
+  ASSET_TRANSFER_AVAILABILITY_MAX_REASON_BYTES_V1,
+  CANCEL_ASSET_LOCK_MAX_LOCK_ID_UTF8_BYTES_V1,
+  KAIGI_MAX_PARTICIPANTS_V1,
+  KAIGI_RELAY_HPKE_PUBLIC_KEY_MAX_BYTES_V1,
+  KAIGI_RELAY_HPKE_SUITES_V1,
+  buildKaigiRelayHpkeKeyV1,
+  KAIGI_RELAY_MANIFEST_MAX_HOPS_V1,
   buildMintAssetInstruction,
   buildMintTriggerRepetitionsInstruction,
   buildBurnTriggerRepetitionsInstruction,
+  SORAFS_REPLICATION_ORDER_MAX_PAYLOAD_BYTES_V1,
+  buildIssueReplicationOrderInstruction,
+  buildCompleteReplicationOrderInstruction,
+  buildExpireReplicationOrderInstruction,
   buildRegisterDomainInstruction,
   buildRegisterAccountInstruction,
   buildRegisterAssetDefinitionInstruction,
+  buildRegisterDataspaceAssetDefinitionInstruction,
+  buildActivateRetailDailyLimitV1InstructionJson,
+  buildBindRetailIdentityV1InstructionJson,
+  buildRetailMonetaryMovementV1InstructionJson,
   buildGrantAccountPermissionInstruction,
+  buildSetAccountKeyValueInstruction,
   buildSetAssetDefinitionAliasInstruction,
   buildExecuteTriggerInstruction,
   buildExecuteTriggerNorito,
@@ -209,6 +471,7 @@ export {
   buildProposeMultisigInstruction,
   buildProposeMultisigExecuteTriggerInstruction,
   buildProposeMultisigExecuteTriggerNorito,
+  buildMultisigProposeRequest,
   buildMultisigContractCallProposeRequest,
   buildMultisigContractCallApproveRequest,
   buildTransferAssetInstruction,
@@ -234,15 +497,19 @@ export {
   buildRecordKaigiUsageInstruction,
   buildSetKaigiRelayManifestInstruction,
   buildRegisterKaigiRelayInstruction,
+  buildUnregisterKaigiRelayInstruction,
+  buildReportKaigiRelayHealthInstruction,
   buildRegisterSmartContractCodeInstruction,
   buildRegisterSmartContractBytesInstruction,
+  buildUploadSmartContractCodeChunkInstruction,
+  buildFinalizeSmartContractCodeUploadInstruction,
+  buildCancelSmartContractCodeUploadInstruction,
+  buildCommitContractDeploymentInstruction,
   buildRemoveSmartContractBytesInstruction,
   buildProposeDeployContractInstruction,
   buildCastZkBallotInstruction,
   buildCastPlainBallotInstruction,
-  buildEnactReferendumInstruction,
-  buildFinalizeReferendumInstruction,
-  buildPersistCouncilForEpochInstruction,
+  buildUpdatePlainConvictionInstruction,
   buildSubmitAgendaProposalInstruction,
   buildClaimTwitterFollowRewardInstruction,
   buildSendToTwitterInstruction,
@@ -250,18 +517,72 @@ export {
   buildRegisterZkAssetInstruction,
   buildScheduleConfidentialPolicyTransitionInstruction,
   buildCancelConfidentialPolicyTransitionInstruction,
-  buildShieldInstruction,
-  buildZkTransferInstruction,
-  buildUnshieldInstruction,
   buildCreateElectionInstruction,
   buildSubmitBallotInstruction,
   buildFinalizeElectionInstruction,
-  encodeInstruction,
+  buildGrantSettlementConsentInstruction,
+  buildGrantAssetDefinitionAliasScopeInstruction,
+  buildSetAssetDefinitionKeyValueInstruction,
+  buildOpenConditionalEscrowInstruction,
+  buildAttestEscrowConditionInstruction,
+  buildExpireConditionalEscrowInstruction,
+  buildRepoInitiateInstruction,
+  buildRepoReverseInstruction,
   normalizeAccountId,
   normalizeAssetId,
   normalizeAssetHoldingId,
   normalizeRwaId,
 } from "./instructionBuilders.js";
+export {
+  generateAssetDefinitionId,
+  assetDefinitionIdFromSeed,
+  newEscrowId,
+  newSettlementId,
+  newRepoAgreementId,
+} from "./settlementIdentifiers.js";
+export {
+  buildSettleAtomicInstruction,
+  canonicalSettleAtomicInstruction,
+  settleAtomicIntentHash,
+  repoIntentHashes,
+} from "./settlementIntents.js";
+export { planDomainLease, SNS_DOMAIN_SUFFIX_ID } from "./domainLease.js";
+export { claimFaucet, faucetPowChallenge, faucetPowDigest } from "./accountFaucet.js";
+export {
+  BOND_CASHFLOW_KINDS,
+  BOND_COUPON_FREQUENCIES,
+  BOND_DAY_COUNTS,
+  BOND_MAX_CASHFLOWS,
+  BOND_MAX_PAYMENT_GRACE_MS,
+  BOND_RECORDING_PAGE_ENTRIES,
+  bondHolderPayment,
+  bondVaultAccountId,
+  buildBondSchedule,
+  buildCallBondInstruction,
+  buildClaimBondCashflowInstruction,
+  buildCloseBondCashflowInstruction,
+  buildDeclareBondDefaultInstruction,
+  buildFundBondCashflowInstruction,
+  buildRecordBondCashflowInstruction,
+  buildRegisterBondInstruction,
+  buildReplaceBondPayingAgentInstruction,
+  buildRetireBondTreasuryUnitsInstruction,
+  validateBondTerms,
+} from "./bond.js";
+export {
+  BOND_ENTITLEMENT_PAGE_MAX_ITEMS,
+  BOND_RECORD_PAGE_MAX_ITEMS,
+} from "./bondRecords.js";
+export {
+  reviewTransactionPayload,
+  sanitizeReviewText,
+  TRANSACTION_REVIEW_MAX_INSTRUCTIONS,
+  TRANSACTION_REVIEW_SCHEMA,
+} from "./transactionReview.js";
+export {
+  discoverNetworkIdentity,
+  NetworkIdentityMismatchError,
+} from "./networkIdentityDiscovery.js";
 export {
   resolveToriiClientConfig,
   extractToriiFeatureConfig,
@@ -272,6 +593,7 @@ export {
 } from "./config.js";
 export {
   buildDaIngestRequest,
+  computeDaIngestSigningDigest,
   deriveDaChunkerHandle,
   generateDaProofSummary,
   buildDaProofSummaryArtifact,
@@ -288,53 +610,58 @@ export {
   buildSampleCamt056Message,
 } from "./isoBridge.js";
 export {
-  SCCP_DOMAIN_SORA,
-  SCCP_DOMAIN_ETH,
-  SCCP_DOMAIN_BSC,
-  SCCP_DOMAIN_SOL,
-  SCCP_DOMAIN_TON,
-  SCCP_DOMAIN_TRON,
-  SCCP_DOMAIN_SORA_KUSAMA,
-  SCCP_DOMAIN_SORA_POLKADOT,
-  SCCP_CORE_REMOTE_DOMAINS,
-  isSupportedSccpDomain,
-  canonicalSccpBurnPayloadBytes,
-  canonicalSccpTokenAddPayloadBytes,
-  canonicalSccpTokenControlPayloadBytes,
-  canonicalSccpGovernancePayloadBytes,
-  canonicalSccpCommitmentBytes,
-  sccpBurnMessageId,
-  sccpTokenAddMessageId,
-  sccpTokenPauseMessageId,
-  sccpTokenResumeMessageId,
-  sccpGovernanceMessageId,
-  sccpGovernanceTargetDomain,
-  sccpPayloadHash,
-  sccpParliamentCertificateHash,
-  sccpCommitmentLeafHash,
-  sccpMerkleRootFromCommitment,
-  validateSccpBurnBundleSurface,
-  validateSccpGovernanceBundleSurface,
-} from "./sccp.js";
-export { decodeReplicationOrder, SorafsGatewayFetchError, sorafsGatewayFetch } from "./sorafs.js";
+  decodeReplicationOrder,
+  SORAFS_FIXTURE_BUNDLE_MAX_PAYLOADS_V1,
+  SORAFS_FIXTURE_BUNDLE_PAYLOAD_KINDS,
+  SORAFS_GOVERNANCE_DAG_CID_BYTES_V1,
+  ORDERBOOK_OWNER_ACCOUNT_MAX_BYTES_V1,
+  SORAFS_GOVERNANCE_DAG_MAX_BLOCKS_V1,
+  SORAFS_ORDERBOOK_PAYLOAD_KINDS,
+  SORAFS_PDP_PAYLOAD_KINDS,
+  SORAFS_REFERENCE_MAX_INPUT_BYTES_V1,
+  SORAFS_REFERENCE_MAX_LABEL_BYTES_V1,
+  SorafsGatewayFetchError,
+  validateFixtureBundle,
+  validateGovernanceLogNode,
+  validateGovernanceDagBlock,
+  validateGovernanceDagHeadChain,
+  validatePdpBundle,
+  validatePdpChallengeProof,
+  validatePdpCommitmentChallenge,
+  validatePdpPayload,
+  validateAppealFinanceCancelAssetLock,
+  validateOrderbookPayload,
+  signOrderbookPayload,
+  deriveOrderbookOrderId,
+  buildSignedOrderbookOrderRequest,
+  buildSignedOrderbookOrderCancel,
+  buildSignedOrderbookSettlementReceipt,
+  sorafsGatewayFetch,
+} from "./sorafs.js";
+export {
+  queryOracleFeeds,
+  queryOracleFeedHistory,
+  getLatestDefiOracleAttestation,
+} from "./soracles.js";
 export { ConnectRetryPolicy } from "./connectRetryPolicy.js";
 
 import * as toriiNamespace from "./toriiClient.js";
-import * as noritoNamespace from "./norito.js";
-import * as cryptoNamespace from "./crypto.js";
-import * as offlineQrStreamNamespace from "./offlineQrStream.js";
+import * as noritoNamespace from "./public/norito.js";
+import * as cryptoNamespace from "./public/crypto.js";
 
 export const Torii = toriiNamespace;
-export const Norito = noritoNamespace;
-export const Crypto = cryptoNamespace;
-export const OfflineQrStream = offlineQrStreamNamespace;
+export const Norito = Object.freeze({ ...noritoNamespace });
+export const Crypto = Object.freeze({ ...cryptoNamespace });
 export {
   ConnectError,
   ConnectErrorCategory,
   connectErrorFrom,
   ConnectQueueError,
 } from "./connectError.js";
-export { generateConnectSid, createConnectSessionPreview } from "./connectSession.js";
+export {
+  generateConnectSid,
+  createConnectSessionPreview,
+} from "./connectSession.js";
 export { bootstrapConnectPreviewSession } from "./connectPreviewFlow.js";
 export {
   appendConnectQueueMetric,
@@ -351,7 +678,10 @@ export {
   ConnectJournalRecord,
   ConnectJournalError,
 } from "./connectJournalRecord.js";
-export { SoranetPuzzleClient, SoranetPuzzleError } from "./soranetPuzzleClient.js";
+export {
+  SoranetPuzzleClient,
+  SoranetPuzzleError,
+} from "./soranetPuzzleClient.js";
 export {
   deriveGatewayHosts as deriveSoradnsGatewayHosts,
   hostPatternsCoverDerivedHosts,
@@ -360,7 +690,14 @@ export {
   tairaMonPrettyGatewaySuffix,
   canonicalGatewayWildcard,
 } from "./soradns.js";
-export {
-  captureSumeragiTelemetrySnapshot,
-  appendSumeragiTelemetrySnapshot,
-} from "./telemetryReplay.js";
+
+export { buildCanonicalMultisigContractCall } from "./multisigContractCall.js";
+
+export { ConfidentialProver, ConfidentialProverError, computeConfidentialRoot, defaultConfidentialDiversifier, confidentialChangeToInput } from "./confidentialProofBuilders.js";
+
+export { inspectAccountViaNativeTransport, inspectToriiAccountIdentityViaNativeTransport } from "./nativeAccountInspection.js";
+export { requestNativeMultisigViaTransport, inspectNativeMultisigPrepareViaTransport, inspectNativeMultisigSignedViaTransport, queryNativeMultisigFinalityViaTransport, queryNativeMultisigProposalFinalityViaTransport } from "./nativeMultisigTransport.js";
+
+export { deriveMultisigProposalId } from "./multisigOccurrence.js";
+
+export { PrivacyX509DirectTransactionV1, preparePrivacyX509DirectTransactionV1, buildPrivacyX509DirectTransactionV1 } from "./privacyX509Transaction.js";

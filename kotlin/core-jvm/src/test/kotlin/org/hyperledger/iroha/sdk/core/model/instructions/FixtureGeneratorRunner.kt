@@ -1,53 +1,101 @@
 package org.hyperledger.iroha.sdk.core.model.instructions
 
+import java.util.concurrent.Executors
+
 /**
- * Runs the Rust `kotlin-fixture-gen` binary and returns its stdout lines.
+ * Runs an explicitly supplied Rust `kotlin-fixture-gen` executable.
  *
- * The binary lives at `tools/kotlin-fixture-gen/` in the Iroha repo root.
- * If the binary is not built yet, this helper builds it automatically.
+ * Set `IROHA_KOTLIN_FIXTURE_GEN_BIN` to an existing executable file. Relative
+ * paths are resolved from the Iroha repository root. The parity tests never
+ * invoke Cargo or build the generator themselves.
  */
 internal object FixtureGeneratorRunner {
-    @Volatile
-    private var built = false
-    private val buildLock = Any()
+    internal const val BINARY_ENVIRONMENT_VARIABLE = "IROHA_KOTLIN_FIXTURE_GEN_BIN"
 
     fun run(subcommand: String): List<String> {
         val repoRoot = locateRepoRoot()
-        val targetDir = java.io.File(repoRoot, "target/kotlin-fixture-gen-test")
-        val binary = java.io.File(targetDir, "debug/kotlin-fixture-gen")
-        if (!built || !binary.exists()) {
-            synchronized(buildLock) {
-                if (!built || !binary.exists()) {
-                    val build = ProcessBuilder("cargo", "build", "-p", "kotlin-fixture-gen")
-                        .directory(repoRoot)
-                        .apply {
-                            environment()["CARGO_TARGET_DIR"] = targetDir.absolutePath
-                        }
-                        .redirectErrorStream(true)
-                        .start()
-                    val buildOutput = build.inputStream.bufferedReader().readText()
-                    val buildExit = build.waitFor()
-                    require(buildExit == 0) {
-                        "cargo build failed (exit $buildExit): $buildOutput"
-                    }
-                    built = true
-                }
-            }
-        }
-        val process = ProcessBuilder(binary.absolutePath, subcommand)
+        val binary = executableFor(repoRoot, System.getenv())
+        val process = ProcessBuilder(commandFor(binary, subcommand))
             .directory(repoRoot)
             .redirectErrorStream(false)
             .start()
-        val stdout = process.inputStream.bufferedReader().readText().trim()
-        val exitCode = process.waitFor()
-        require(exitCode == 0) { "kotlin-fixture-gen $subcommand failed (exit $exitCode)" }
-        require(stdout.isNotBlank()) { "kotlin-fixture-gen $subcommand produced empty output" }
-        return stdout.lines()
+
+        val readers = Executors.newFixedThreadPool(2)
+        val stdout = readers.submit<String> {
+            process.inputStream.bufferedReader().use { it.readText() }
+        }
+        val stderr = readers.submit<String> {
+            process.errorStream.bufferedReader().use { it.readText() }
+        }
+        return try {
+            val exitCode = process.waitFor()
+            outputLines(subcommand, exitCode, stdout.get(), stderr.get())
+        } catch (error: InterruptedException) {
+            process.destroyForcibly()
+            Thread.currentThread().interrupt()
+            throw error
+        } finally {
+            readers.shutdownNow()
+        }
+    }
+
+    /** Resolves and validates the sole fixture-generator configuration. */
+    internal fun executableFor(
+        repoRoot: java.io.File,
+        environment: Map<String, String>,
+    ): java.io.File {
+        val configuredPath = environment[BINARY_ENVIRONMENT_VARIABLE]
+            ?: throw IllegalArgumentException(
+                "$BINARY_ENVIRONMENT_VARIABLE must be set to the kotlin-fixture-gen executable",
+            )
+        require(configuredPath.isNotBlank()) {
+            "$BINARY_ENVIRONMENT_VARIABLE must not be blank"
+        }
+
+        val binary = resolvePathAgainstRepoRoot(repoRoot, configuredPath)
+        require(binary.isFile) {
+            "$BINARY_ENVIRONMENT_VARIABLE must name an existing regular file: ${binary.absolutePath}"
+        }
+        require(binary.canExecute()) {
+            "$BINARY_ENVIRONMENT_VARIABLE is not executable: ${binary.absolutePath}"
+        }
+        return binary
+    }
+
+    /** Returns the complete process command; no build command is synthesized. */
+    internal fun commandFor(binary: java.io.File, subcommand: String): List<String> {
+        require(subcommand.isNotBlank()) { "fixture-generator subcommand must not be blank" }
+        return listOf(binary.absolutePath, subcommand)
+    }
+
+    /** Keeps diagnostics out of fixture rows and exposes them only on failure. */
+    internal fun outputLines(
+        subcommand: String,
+        exitCode: Int,
+        stdout: String,
+        stderr: String,
+    ): List<String> {
+        val output = stdout.trim()
+        val diagnostic = stderr.trim()
+        require(exitCode == 0) {
+            val suffix = diagnostic.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
+            "kotlin-fixture-gen $subcommand failed (exit $exitCode)$suffix"
+        }
+        require(output.isNotBlank()) { "kotlin-fixture-gen $subcommand produced empty output" }
+        return output.lines()
+    }
+
+    private fun resolvePathAgainstRepoRoot(
+        repoRoot: java.io.File,
+        configuredPath: String,
+    ): java.io.File {
+        val path = java.io.File(configuredPath)
+        return (if (path.isAbsolute) path else java.io.File(repoRoot, configuredPath)).absoluteFile
     }
 
     private fun locateRepoRoot(): java.io.File {
         var dir = java.io.File("").absoluteFile
-        while (!java.io.File(dir, "Cargo.toml").exists()) {
+        while (!java.io.File(dir, "Cargo.toml").isFile) {
             dir = dir.parentFile
                 ?: error("Could not locate Iroha repo root (Cargo.toml) from CWD")
         }
