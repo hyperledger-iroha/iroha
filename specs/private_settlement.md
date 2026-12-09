@@ -69,6 +69,8 @@ The public record deliberately reveals:
 - opaque pool identifiers, epochs, roots, nullifiers, commitments, and fixed
   ciphertext slots;
 - availability, statement, proof, capsule, policy, authority, and QC digests;
+- each pool's governed audit-policy revisions, current and superseded:
+  governed audit-policy digest, key epoch and activation and retirement heights;
 - committee authorities and exact 3-of-4 QCs through a deduplicated catalog;
 - sponsor, public fee intent, reimbursement commitment, and terminal status.
 
@@ -76,6 +78,16 @@ It does not carry literal account identifiers, literal asset identifiers,
 amounts, memos, or business results outside encrypted audit material. V1 does
 not hide timing, participant count, dataspace identity, stable-pool activity,
 or possible asset inference when one dataspace hosts only one CBDC.
+
+Each leg's governed audit-policy revision fixes one of four plaintext padding
+classes. The wallet zero-pads the capsule frame to that class, and openers
+reject nonzero padding. The public governance record names the policy digest. A
+participant that sees the capsule also sees its padding class. For admitted
+legs under a fixed revision, private inputs do not change that class. Inputs too
+large for it can still cause an observable refusal. The class is not published
+on chain separately from the policy digest. Which policy a route uses, a
+rotation, the auditor roster size, traffic and timing can still convey
+information, and whole messages are not promised to be of equal size.
 
 ## Canonical Norito objects
 
@@ -94,7 +106,9 @@ V1 explicitly and are encoded with canonical Norito.
   roots and epochs, exactly two nullifiers, exactly three output commitments
   with aligned ciphertexts, and statement/proof/capsule/policy bindings.
 - `PrivateSettlementAuditPolicyV1` carries distinct auditor signing and hybrid
-  encryption keys, key epoch and height validity, and `min_approvals`.
+  encryption keys, key epoch and height validity, `min_approvals`, and the
+  mandatory capsule padding class `capsule_padding` of every capsule sealed
+  under that revision. Its self-digest covers the whole body, class included.
 - `PrivateSettlementAuditApprovalV1` is a purpose-separated signature over the
   exact network, bundle, leg, full route (data space, lane and lane
   incarnation), auditor, policy digest and key epoch, statement/proof/capsule/
@@ -413,12 +427,52 @@ Global timeout certificates are delivered to the immutable union of the global r
 
 `crates/iroha_core_privacy/src/privacy_engines/atomic_private_settlement/audit.rs` frames the canonical plaintext
 as `APC1` magic, a little-endian `u32` length and the plaintext, zero-fills the
-rest of one configured class, and encrypts the whole class under a random
+rest of the padding class that the leg's audit-policy revision fixes, and
+encrypts the whole class under a random
 256-bit DEK with XChaCha20-Poly1305. The ciphertext length is therefore the
 class size plus the 16-byte tag, independent of the plaintext length. Opening
 rejects a frame whose magic, length or plaintext commitment is wrong, and also
 any nonzero byte after the declared plaintext, so each plaintext and class has
-exactly one valid padded frame. The same DEK is independently wrapped to every auditor in
+exactly one valid padded frame.
+
+The four classes of `PrivateSettlementCapsulePaddingV1` are `KiB4`, `KiB16`,
+`KiB64` and `KiB256`; after the 8-byte frame header they hold at most 4,088,
+16,376, 65,528 and 262,136 canonical plaintext bytes. The class is the
+mandatory `capsule_padding` field of `PrivateSettlementAuditPolicyBodyV1`: every
+policy names one, there is no default, and the policy digest covers it, so one
+authenticated policy revision fixes one class. Different policies, and so
+different legs of one bundle, can have different classes. The sealer takes the
+class from the authenticated policy; no caller argument, request field, node
+setting or default selects it. Shared capsule validation,
+`PrivateSettlementAuditCapsuleV1::validate_against(policy)`, checks in this
+order: the policy itself (its recomputed body digest), the version, the AAD
+binding (`AuditCapsuleBindingMismatch`), the class, which must equal
+`policy.body.capsule_padding`
+(`PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch`), the
+nonce and ciphertext length (`InvalidAuditCapsuleCiphertext`), and the
+wrapped-DEK rows. Every site that accepts a new or retained capsule reaches the
+class check through that function against the authenticated policy: the sealer,
+which validates its own output, provisional share material, the certified
+upload, committee leg validation before a Prepare vote, every sidecar record
+read (restart recovery included), opening, the auditor view before it unwraps a
+DEK, and the Rust client and SDK before upload. Share reads, certificate
+handoff, Register, Finalize and block replay do not reopen a capsule; they
+inherit its binding from verified evidence.
+
+`KiB256` is the largest class. A leg whose canonical plaintext exceeds the
+class of its policy, and in particular any leg above 262,136 bytes, cannot be
+sealed, even where the governed complete-capsule byte limit is higher; the
+wallet refuses it with a typed local error before any new reservation, proof
+or publication (see
+the prepared Rust SDK operation). A larger class needs its own resource and
+governance decision. For operators choosing a policy's class,
+`smallest_capsule_padding_v1(len)` returns the smallest class whose frame holds
+`len` plaintext bytes, or none above `KiB256`. The sealer, the opener and this
+helper share one frame-capacity calculation (the class size minus the 8-byte
+`APC1` header). The helper reports only a mathematical fit, consults neither the
+governed mask nor a byte ceiling, and settlement never selects a class with it.
+
+The same DEK is independently wrapped to every auditor in
 the exact policy order using the existing X25519/ML-KEM-768 hybrid KEM and an
 independent authenticated nonce. Capsule and wrap AAD bind the network,
 dataspace route and incarnation, bundle, leg, policy, key epoch, and canonical
@@ -521,6 +575,11 @@ The response attestation binds both the historical `audit_policy` and the
 current `access_audit_policy`. Approval submission additionally requires those
 policies to be identical, so a successor-policy auditor may read retained
 evidence but cannot add an approval to an old-policy in-flight leg.
+The retained capsule is validated against its original policy revision: its
+class must equal the class of that historical policy body, whose digest the
+governance revision committed. Access authorization is checked separately against
+the current revision. A successor revision's class, or a later mask, is never
+applied to bytes sealed earlier.
 
 The Rust production transport accepts a separately governed
 `PrivateSettlementCommitteeAuthorityV1` and contacts exactly four distinct
@@ -612,6 +671,32 @@ The predecessor must still be active at the preceding height. A rotation is
 rejected if a receipt touching the same exact route/pool is finalized at that
 activation height; policy activation and pool finalization cannot share that
 height.
+
+Each governance revision commits the audit-policy digest together with the key
+epoch and lifecycle. The capsule padding class is fixed inside the restricted
+policy body that this digest authenticates. It is not separately published on
+chain: activation, rotation, the restricted governance record and the public
+projection carry no class field, and consensus never receives the restricted
+policy body. Every site that authenticates a policy body against the governance
+revision recomputes the body's digest and compares it with the committed one,
+so the class it reads is the one that governance committed through the digest.
+A rotation may keep the class or change it; a changed class changes the policy
+body and therefore its digest.
+
+In this release activation and rotation do not check a class against the mask
+of permitted classes (`capsule_padding_classes`, see committed validity policy),
+and they keep their existing guards, planner refusals, exact-retry outcomes and
+lineage. Governance may therefore install a revision whose class the mask in
+force excludes. Fresh material in that class is refused by admission and by the
+pre-write recheck (see the share route and committed validity policy) until the
+mask permits the class or governance rotates the pool to a revision whose class
+it permits. When a successor mask takes effect at its height `E`, a revision
+whose class it excludes stays recorded and active, admits no fresh material from
+`E`, and can be rotated out under the ordinary rotation guards.
+Original-policy recovery, historical access and close-out are unchanged.
+
+No pool activation or rotation can run in the genesis block: block `h` resolves
+the route at anchor `h - 1`, and anchor zero authorizes no route.
 
 The globally replicated projection retains a gap-free public lineage of every
 superseded policy digest, key epoch, lifecycle, and governance digest. Snapshot
@@ -747,8 +832,11 @@ The share route runs these steps in order:
      `private_settlement_invalid_request`);
    - the manifest's network, the governed admission window and the sponsor
      account (400 `private_settlement_phase_rejected`);
-   - the governed participant, expiry-span, proof, capsule, padding and
-     auditor-threshold limits; the signed `retention_until_height`, which must
+   - the governed participant, expiry-span, proof, capsule and
+     auditor-threshold limits; the padding mask in force at this view, which
+     must permit the capsule's class (shape validation has already required
+     that class to equal the class of the leg's audit policy); the signed
+     `retention_until_height`, which must
      equal `expiry_height` plus the committed `sidecar_retention_blocks`; and
      last the committee authority, whose roster proofs of possession are
      cryptographic (400 `private_settlement_invalid_request`).
@@ -763,7 +851,7 @@ The share route runs these steps in order:
    exact retry of material already durable here reuses the existing record
    instead of writing a new one. It accepts no other input. Its last step before the write takes a fresh
    committed view and repeats the network check and committed-state
-   entitlement of step 2 below
+   entitlement, padding mask included, of step 2 below
    (`recheck_private_settlement_provisional_upload_v1`), so a receipt or
    abort committed since step 3 released its view refuses the write and the
    share with 403 `private_settlement_upload_not_admissible`. The write
@@ -802,8 +890,13 @@ The share route runs these steps in order:
      pruning keeps a record until its signed retention passes;
    - the statement's pool has committed state and governance, and both validate;
    - the governance validates against the leg's audit policy at the
-     authority-context height;
+     authority-context height: the policy's recomputed digest, which covers its
+     capsule padding class, equals the digest of the revision effective there;
    - its digest is non-zero and equals the pool's restricted policy digest;
+   - the padding mask in force at this committed view permits the class that
+     the authenticated policy body fixes, so from a mask change's effective
+     height no fresh material is admitted in a class it excludes, even under a
+     revision that remains active;
    - route, pool and asset binding match;
    - the pool does not retire at or before the leg's expiry;
    - the statement spends the current committed head (`old_epoch`, `old_root`);
@@ -1200,6 +1293,57 @@ eligible carrier. An Abort creates no private reimbursement.
 Native preparation requires the signed retention height to equal the bundle expiry
 height plus the authenticated sidecar retention window. A mismatch or arithmetic
 overflow fails before preparation requests a wallet opening or reserves an input.
+
+The one-call request names no capsule class, and its digest preimage contains none;
+the native request file refuses a class field like any other unknown field. Each
+leg's class is the one its governed audit-policy revision fixes, so the legs of one
+bundle may carry different classes; there is no default and no automatic upgrade.
+Before any wallet call, preparation authenticates for every leg the original
+selected cut with its governance digest and epoch, policy digest, limits,
+deadlines and public intent. It then takes each leg's restricted policy from a
+read-only authorized opening, or from a validated original artifact, binds its
+recomputed digest to that leg's proven governance at the selected height,
+validates route, epoch and lifecycle, and checks the policy's class against the
+governed mask of that cut, for every leg before the private fit of any leg is
+inspected. An excluded class is refused with the generic `Binding`, also when only
+a later leg is excluded; a policy read may precede that refusal. Checking the
+padding class reads the authorized policy; exact sizing may also read the staged
+wallet authorization.
+
+Before the first reservation of any leg, one-call preparation sizes every leg. On
+the original round lease it verifies each leg's selected context. It reopens a
+durable prepared leg against its original verified selected cut, never a successor:
+the leg's capsule class must equal the class of its original policy, whose digest
+that cut commits, and that cut's mask must permit it, before any proof is reused or
+verified. It validates the leg and charges it once, as it is retained, against
+the per-artifact and cumulative byte budgets. For every other leg it opens the
+governed policy, checks the openings against the selected cut, and asks the wallet
+for `preflight_authorized`: the non-witness inspection of the exact original
+authorization that reservation would return. Sizing reads the wallet. The file
+wallet decrypts, decodes and validates the staged authorization under its custody
+lock, with the same terms, opening, original-digest, input-exclusion, signature and
+bound-round checks as reservation, and returns that inspection, which includes the
+exact canonical Norito length of the audit plaintext. It reserves nothing, binds no round and publishes nothing; taking the custody lock
+may complete or remove an interrupted earlier staging write, which recovers a prior
+write rather than creating an effect. Preparation rewrites only fixed-width memo
+digests and commitments, so that length is the one sealed. If any leg does not fit
+the class its policy fixes, the call stops before any new reservation, proof or
+prepared-leg publication on any leg. Earlier staged exclusions, reservations and
+prepared legs survive, and the selected context may already be durable. Reservation reacquires the custody
+lock and repeats its round, terminal and selection checks, so a conflict still
+stops that leg. The reserved authorization's inspection must then equal the sized
+one, length included, before that leg is proved. Leg preparation checks the fit
+again at entry, seals in the class of the authenticated policy and requires the
+same canonical length at seal.
+
+A fit refusal is a local typed error that carries the leg ordinal, the governed
+class and the exact count. Only the count's accessor reveals it: Display names the
+leg and class, Debug redacts the count, and the error has no codec. The journal
+records only `ResourceLimitExceeded`; transient local capacity stays
+`LocalResourceUnavailable`. Settlement never retries a leg in another class. The
+exact plaintext byte count stays local to the authorized wallet caller, although an
+observer may infer a refusal from timing or the absence of subsequent requests.
+
 The native one-call command `Abort(reason)` uses the same prepared operation.
 For either form of successful Abort, the native wallet validates every original
 reservation, then releases all input exclusions and records immutable completion
@@ -1708,9 +1852,17 @@ baseline. Local codec refusal preserves retry custody. Bootstrap and replay do
 not create a missing parameter.
 
 `PrivateSettlementValidityLimitsV1` binds participant count, original
-context-to-expiry span, three phase durations, selected fixed padding classes,
-proof and complete canonical capsule bytes, canonical signed carrier bytes,
-the sidecar retention window and minimum auditor threshold. The selected-context
+context-to-expiry span, three phase durations, the mask of permitted capsule
+padding classes (`capsule_padding_classes`: bit 0 `KiB4`, bit 1 `KiB16`, bit 2
+`KiB64`, bit 3 `KiB256`; at least one bit, no other bit), proof and complete
+canonical capsule bytes, canonical signed carrier bytes,
+the sidecar retention window and minimum auditor threshold. The mask does not
+choose a class: each audit-policy revision fixes its own. The mask restricts in
+which classes fresh material is admitted. Share and upload admission and the
+pre-write recheck compare the class that the authenticated policy body fixes with
+the current limits at their committed view, and wallet preparation compares it
+with the mask of the original selected cut; none consults a pending successor.
+Pool activation and rotation do not consult the mask in this release. The selected-context
 proof authenticates the complete Parameters cell before extracting the extension,
 and the native protocol's exact optional policy row or its absence in the same
 World cut. Neither node configuration nor a caller-supplied policy grants native
@@ -1732,6 +1884,17 @@ present extensions, applies due limits and clears completed captures in the same
 overlay. Snapshot restoration checks both current and predecessor policy state.
 No policy-history archive is introduced.
 
+A successor mask that excludes a class drains like any other limit change. Up
+to `E - 1` fresh material in that class is admitted under the current mask only
+with original expiry strictly below `E`, so no admitted obligation in that class
+outlives the boundary. From `E` an audit-policy revision in that class stays
+recorded and active but admits no fresh material, and governance may rotate the
+pool to a permitted class. Registered recovery, exact replay, terminal and
+expired cleanup, and retained access continue under their existing rules, and
+retained capsules keep their original class: no mask or class is applied
+retroactively to bytes sealed earlier. Committee Prepare checks the capsule's
+class against the leg's authenticated policy only, never against the mask.
+
 The original general privacy-policy layouts remain unchanged, and moving the
 protocol-policy key into Model preserves its sole nominal wire identity,
 `iroha_core::privacy_state::PrivacyProtocolPolicyKeyV1`. The genesis-signed SORA
@@ -1745,11 +1908,27 @@ unchanged-fixture replay qualification contract.
 Signed genesis may initialize this policy with a strictly future activation,
 including `E = 2`. No prior monetary obligation exists at genesis: the canonical
 Core carrier boundary rejects Register, Finalize and Abort at height one. This
-exception does not waive any height-two-or-later drain. Pool setup retains its
-existing independent authorization rules.
+exception does not waive any height-two-or-later drain. No pool activation or
+rotation can run in the genesis block either (see governed pool activation).
+Pool setup otherwise retains its existing independent authorization rules.
 
-Admission validates all enabled capsule padding classes against a conservative
-complete-capsule envelope for `min_auditor_approvals` auditors. Actual capsule
+Audit-policy bodies and digests produced before the mandatory `capsule_padding`
+field carry no class. Rolling this format onto an existing network is not
+covered by this specification's checks: durable certified and provisional
+records embed the old policy or material, signed retention can outlast expiry,
+and an old policy digest cannot authenticate a newly filled body. Before such a
+rollout, establish that no private-settlement material
+or pending work exists under the old policy format, or complete or drain it with
+the original software while honoring retention, historical audit and wallet
+recovery, and rotate the affected policies under governance before fresh use. A
+historical class is never inferred and no obligation is discarded. If continuity
+cannot be established, the rollout is withheld; a governed successor that commits
+the class on chain is open roadmap work.
+
+Policy validation checks every permitted capsule padding class against a
+conservative complete-capsule envelope for `min_auditor_approvals` auditors.
+The sealer wraps the DEK for the policy's whole roster, which can be larger, so
+every site that has the roster checks the actual capsule. Actual capsule
 bounds count canonical `PrivateSettlementAuditCapsuleV1` bytes, including AAD,
 nonce, ciphertext, vector framing, auditor identifiers and every wrapped-DEK row.
 The selected context refuses an audit opening below the governed threshold; SDK
