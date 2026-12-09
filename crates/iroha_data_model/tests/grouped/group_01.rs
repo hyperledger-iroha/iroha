@@ -2,6 +2,8 @@
 
 #[path = "../account_address_vectors.rs"]
 mod account_address_vectors;
+#[path = "../account_id_commitment_vectors.rs"]
+mod account_id_commitment_vectors;
 #[path = "../account_id_roundtrip.rs"]
 mod account_id_roundtrip;
 #[path = "../address_curve_registry.rs"]

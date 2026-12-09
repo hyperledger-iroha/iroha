@@ -14,7 +14,7 @@ pub use admission::{
     AccountAdmissionMode, AccountAdmissionPolicy, DEFAULT_MAX_IMPLICIT_ACCOUNT_CREATIONS_PER_TX,
 };
 use core::fmt;
-use iroha_crypto::{Hash, PublicKey};
+use iroha_crypto::{Algorithm, Hash, PublicKey};
 use iroha_data_model_derive::{IdEqOrdHash, model};
 use iroha_primitives::json::Json;
 use iroha_schema::IntoSchema;
@@ -23,24 +23,36 @@ use std::{format, str::FromStr, string::String, vec::Vec};
 pub mod address;
 pub mod admission;
 pub(crate) mod borrowed_decode;
+pub mod commitment;
 pub mod controller;
 pub mod curve;
 pub(crate) mod prepared_decode;
+pub mod protocol_domains;
 pub use prepared_decode::{AccountLiteralAdmissionError, ChargedAccount};
 
 mod i105_json;
 pub mod recovery;
 pub mod rekey;
 pub mod signing_key;
+pub mod witness;
 use crate::{
     HasMetadata, Identifiable, IntoKeyValue, Registered, Registrable,
     common::{Owned, Ref},
     nexus::UniversalAccountId,
 };
 pub use address::{AccountAddress, AccountAddressError, AccountAddressErrorCode};
+pub use commitment::{
+    AccountAlgorithmError, AccountClass, AccountIdBytes, AccountIdBytesError, CommitmentInputError,
+    CommitmentMember,
+};
 pub use controller::{AccountController, MultisigMember, MultisigPolicy, MultisigPolicyError};
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::{error::ParseError, name::Name};
+pub use protocol_domains::ProtocolDomain;
+pub use witness::{
+    AuthorityWitness, AuthorityWitnessMember, AuthorityWitnessPolicy, AuthorityWitnessPolicyRef,
+    AuthorityWitnessRef, WitnessKeyError,
+};
 #[model]
 mod model {
     use super::*;
@@ -570,6 +582,79 @@ impl AccountId {
     pub fn of(signatory: PublicKey) -> Self {
         Self::new(signatory)
     }
+    /// The protocol account derived from the registered `domain` and `fields`
+    /// (`specs/account_id_commitment.md` section 2.2).
+    ///
+    /// A protocol account has no controller and never signs. Only
+    /// [`protocol_domains`] can name a domain, so no account is derived from
+    /// an unregistered one.
+    ///
+    /// TODO(account-id cutover): until then the ID is today's
+    /// `AccountId::new(derive_non_signing_ed25519_public_key(domain, fields))`
+    /// byte for byte, a single-key ID whose [`Self::class`] is
+    /// [`AccountClass::SingleKey`]; from the cutover it is
+    /// `AccountIdBytes::protocol(domain, fields)`.
+    #[must_use]
+    pub fn protocol(domain: ProtocolDomain, fields: &[&[u8]]) -> Self {
+        Self::new(iroha_crypto::derive_non_signing_ed25519_public_key(
+            domain.as_bytes(),
+            fields,
+        ))
+    }
+    /// The class of this account (section 2.2).
+    ///
+    /// TODO(account-id cutover): read from the header byte. Until then it is
+    /// derived from the embedded controller, so a protocol account reports
+    /// [`AccountClass::SingleKey`].
+    #[must_use]
+    pub fn class(&self) -> AccountClass {
+        match &self.controller {
+            AccountController::Single(_) => AccountClass::SingleKey,
+            AccountController::Multisig(_) => AccountClass::Multisig,
+        }
+    }
+    /// The clear curve byte of a single-key ID; `None` for other classes.
+    ///
+    /// TODO(account-id cutover): read from the ID bytes. Until then it is the
+    /// curve of the embedded key's algorithm, and `0` (no curve) for a key
+    /// wiped by [`Self::zeroize_for_confidential_discard`].
+    #[must_use]
+    pub fn curve_id(&self) -> Option<u8> {
+        match &self.controller {
+            AccountController::Single(key) => {
+                Some(key.borrowed_algorithm().map_or(0, |algorithm| {
+                    curve::CurveId::from_algorithm(algorithm).as_u8()
+                }))
+            }
+            AccountController::Multisig(_) => None,
+        }
+    }
+    /// The algorithm named by a single-key ID's curve byte (section 2.3).
+    ///
+    /// # Errors
+    ///
+    /// [`AccountAlgorithmError::NotSingleKey`] for other classes, and
+    /// [`AccountAlgorithmError::UnassignedCurve`] for a curve byte no
+    /// algorithm has. Until the cutover the embedded key names its algorithm,
+    /// so only a wiped key gives `UnassignedCurve(0)`.
+    pub fn single_key_algorithm(&self) -> Result<Algorithm, AccountAlgorithmError> {
+        match &self.controller {
+            AccountController::Single(key) => key
+                .borrowed_algorithm()
+                .map_err(|_| AccountAlgorithmError::UnassignedCurve(0)),
+            AccountController::Multisig(_) => Err(AccountAlgorithmError::NotSingleKey),
+        }
+    }
+    /// Whether `controller` controls this account: whether its commitment is
+    /// this ID (section 5.1).
+    ///
+    /// TODO(account-id cutover): compares `controller.commitment_id_bytes()`
+    /// with the ID bytes. Until then the ID embeds its controller, and the two
+    /// are compared.
+    #[must_use]
+    pub fn is_bound_to(&self, controller: &AccountController) -> bool {
+        self.controller == *controller
+    }
     /// Borrow the controller governing this account.
     #[inline]
     #[must_use]
@@ -706,6 +791,15 @@ impl AccountId {
     ///
     /// Preserves original decoder resource refusals; invalid formats retain their diagnostic code.
     pub fn parse_encoded(input: &str) -> Result<Self, AccountIdParseError> {
+        // TODO(account-id cutover): this becomes
+        // `AccountIdBytes::from_i105_for_discriminant`. That decoder reports a
+        // numeric sentinel with a leading zero (`n0753…`) as
+        // `AccountIdBytesError::MissingI105Sentinel`; this entry point must keep
+        // today's result for it, which the address decoder gives as
+        // `UnsupportedAddressFormat` (`address/decode.rs`
+        // `Ordinary::encoded_error`) and which reaches callers as
+        // `AccountIdParseError::InvalidFormat`. The vector test
+        // `numeric_sentinel_with_a_leading_zero_keeps_its_public_result` pins it.
         let controller = address::parse_account_literal(input).map_err(|error| match error {
             AccountAddressError::MissingI105Sentinel
             | AccountAddressError::I105TooShort

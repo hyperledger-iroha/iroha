@@ -23,7 +23,7 @@ pub use atomic::{
 };
 use derive_more::{Constructor, Display};
 use getset::{CopyGetters, Getters};
-use iroha_crypto::{Hash, HashOf, derive_non_signing_ed25519_public_key};
+use iroha_crypto::{Hash, HashOf};
 use iroha_data_model_derive::model;
 use iroha_model_base::metadata::Metadata;
 use iroha_model_base::name::Name;
@@ -34,7 +34,6 @@ use norito::codec::{Decode, Encode};
 
 use norito::derive::{JsonDeserialize, JsonSerialize};
 use std::collections::{BTreeMap, BTreeSet};
-const FX_CORRIDOR_ESCROW_ACCOUNT_DOMAIN_V1: &[u8] = b"iroha:fx-corridor:escrow-account:v1";
 #[model]
 mod model {
     use super::*;
@@ -358,14 +357,14 @@ pub fn fx_corridor_escrow_account_id_v1(
 ) -> AccountId {
     let corridor_id = corridor_id.encode();
     let asset_definition_id = asset_definition_id.encode();
-    AccountId::new(derive_non_signing_ed25519_public_key(
-        FX_CORRIDOR_ESCROW_ACCOUNT_DOMAIN_V1,
+    AccountId::protocol(
+        crate::account::protocol_domains::FX_CORRIDOR_ESCROW,
         &[
             network_id.as_bytes(),
             corridor_id.as_slice(),
             asset_definition_id.as_slice(),
         ],
-    ))
+    )
 }
 /// Complete governed set of native FX corridor policies.
 #[derive(
@@ -1455,6 +1454,28 @@ mod tests {
         assert_ne!(first, other_network);
         assert_ne!(first, other_asset);
         assert_ne!(first, other_corridor);
+    }
+
+    #[test]
+    fn fx_protocol_escrow_keeps_its_derivation_through_the_registry() {
+        let policy = fx_policy();
+        let network = NetworkId::from_genesis_hash(HashOf::<BlockHeader>::from_untyped_unchecked(
+            Hash::new(b"fx-network-one"),
+        ));
+        let corridor = policy.corridor_id();
+        let asset = &policy.destination_asset_definition_id;
+        let previous = AccountId::new(iroha_crypto::derive_non_signing_ed25519_public_key(
+            b"iroha:fx-corridor:escrow-account:v1",
+            &[
+                network.as_bytes(),
+                corridor.encode().as_slice(),
+                asset.encode().as_slice(),
+            ],
+        ));
+        assert_eq!(
+            fx_corridor_escrow_account_id_v1(&network, &corridor, asset),
+            previous
+        );
     }
 
     #[test]

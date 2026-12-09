@@ -6,11 +6,13 @@
 //! `InitializeSccpV1` creates the route escrows in genesis.
 
 use super::registry::route_id_for;
-use crate::{NetworkId, account::AccountId, asset::AssetDefinitionId, bridge::SccpNetworkV1};
-use iroha_crypto::derive_non_signing_ed25519_public_key;
+use crate::{
+    NetworkId,
+    account::{AccountId, protocol_domains},
+    asset::AssetDefinitionId,
+    bridge::SccpNetworkV1,
+};
 
-/// Domain tag of the route escrow derivation.
-pub const SCCP_ROUTE_ESCROW_DOMAIN_V1: &[u8] = b"iroha:sccp:v1:route-escrow";
 /// SCCP `asset_id` text of Taira XOR (§3.2).
 pub const SCCP_XOR_ASSET_ID_TEXT: &str = "xor";
 /// Canonical address literal of the Taira XOR asset definition.
@@ -18,23 +20,24 @@ pub const SCCP_TAIRA_XOR_ASSET_DEFINITION_ID_V1: &str = "6TEAJqbb8oEPmLncoNiMRbL
 
 /// Derive the non-signable escrow account of one route (§4.15).
 ///
-/// The derivation is revision-free: every revision of a route shares the escrow. Each input is
-/// length-framed by [`derive_non_signing_ed25519_public_key`], so distinct `(network_id,
-/// route_id, asset_id)` triples never collide by concatenation.
+/// The escrow is the protocol account of [`protocol_domains::SCCP_ROUTE_ESCROW`]
+/// (`iroha:sccp:v1:route-escrow`). The derivation is revision-free: every revision of a route
+/// shares the escrow. Each input is length-framed by [`AccountId::protocol`], so distinct
+/// `(network_id, route_id, asset_id)` triples never collide by concatenation.
 #[must_use]
 pub fn sccp_route_escrow_account_id_v1(
     network_id: &NetworkId,
     route_id: &str,
     asset_id: &str,
 ) -> AccountId {
-    AccountId::new(derive_non_signing_ed25519_public_key(
-        SCCP_ROUTE_ESCROW_DOMAIN_V1,
+    AccountId::protocol(
+        protocol_domains::SCCP_ROUTE_ESCROW,
         &[
             network_id.as_bytes(),
             route_id.as_bytes(),
             asset_id.as_bytes(),
         ],
-    ))
+    )
 }
 
 /// Return the XOR escrow of `network`'s route, or `None` for `sora-taira`.
@@ -83,7 +86,10 @@ mod tests {
 
     #[test]
     fn constants_match_the_spec() {
-        assert_eq!(SCCP_ROUTE_ESCROW_DOMAIN_V1, b"iroha:sccp:v1:route-escrow");
+        assert_eq!(
+            protocol_domains::SCCP_ROUTE_ESCROW.as_bytes(),
+            b"iroha:sccp:v1:route-escrow"
+        );
         assert_eq!(SCCP_XOR_ASSET_ID_TEXT, "xor");
     }
 

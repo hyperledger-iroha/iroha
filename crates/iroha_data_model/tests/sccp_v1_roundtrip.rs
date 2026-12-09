@@ -33,9 +33,9 @@ use iroha_data_model::{
         },
         deployment::{SccpCommitteePinV1, SccpDeploymentV1, SccpEvmDeploymentV1},
         escrow::{
-            SCCP_ROUTE_ESCROW_DOMAIN_V1, SCCP_TAIRA_XOR_ASSET_DEFINITION_ID_V1,
-            SCCP_XOR_ASSET_ID_TEXT, sccp_route_escrow_account_id_v1,
-            sccp_taira_xor_asset_definition_id, sccp_xor_route_escrow_account_id_v1,
+            SCCP_TAIRA_XOR_ASSET_DEFINITION_ID_V1, SCCP_XOR_ASSET_ID_TEXT,
+            sccp_route_escrow_account_id_v1, sccp_taira_xor_asset_definition_id,
+            sccp_xor_route_escrow_account_id_v1,
         },
         events::{
             SccpBlockCommittedV1, SccpBounceReasonV1, SccpCommitteeGenerationCreatedV1,
@@ -930,7 +930,10 @@ fn constants_match_the_spec() {
     assert_eq!(SCCP_SOURCE_PROOF_MAX_BYTES_V1, 8 * 1024 * 1024);
     assert_eq!(SCCP_LC_ADVANCE_MAX_BYTES_V1, 1024 * 1024);
     assert_eq!(SCCP_LC_EVIDENCE_MAX_BYTES_V1, 1024 * 1024);
-    assert_eq!(SCCP_ROUTE_ESCROW_DOMAIN_V1, b"iroha:sccp:v1:route-escrow");
+    assert_eq!(
+        iroha_data_model::account::protocol_domains::SCCP_ROUTE_ESCROW.as_bytes(),
+        b"iroha:sccp:v1:route-escrow"
+    );
     assert_eq!(SCCP_XOR_ASSET_ID_TEXT, "xor");
     assert_eq!(
         SCCP_TAIRA_XOR_ASSET_DEFINITION_ID_V1,
