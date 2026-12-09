@@ -18,8 +18,12 @@ verification requirements.
 
 The caller retains exact private business terms, original wallet reservations,
 genesis/schema pins and the encrypted artifact key. The selected context authenticates
-private-payment limits at the same World cut. Before requesting a wallet opening or reservation, preparation checks the intent,
-padding and exact signed retention height (expiry plus the governed retention window).
+private-payment limits at the same World cut. The request names no audit capsule class:
+each leg's governed audit policy revision fixes it, and the selected cut commits that
+policy's digest. Before requesting a wallet opening or reservation for any leg, preparation
+checks every leg's intent and the exact signed retention height (expiry plus the governed
+retention window). Checking the padding class reads the authorized policy; exact sizing may
+also read the staged wallet authorization.
 It checks the actual proof, complete capsule and auditor threshold before publishing an artifact. Its carrier ceiling is
 the smaller of the caller's allowance and the authenticated policy limit. Selected context is durable
 before wallet work. One caller-key authenticated finality checkpoint retains only
@@ -28,12 +32,17 @@ advance is durable before another read, so cold retries with the original genesi
 pins progress beyond the per-call read budget. The same exclusive preparation
 lease covers reads, checkpoint publication and wallet work; corrupt or foreign
 custody fails without restarting from genesis. Checkpoint bytes count toward the
-existing artifact limits. Before any leg is reserved, the worker sizes every leg
-in leg order on that one worker and lease. It reopens and validates each durable
-prepared leg and charges it once to the artifact budgets. For each other leg it
-opens the governed policy, checks it against the selected cut, and asks the wallet
-for `preflight_authorized`, which reports the exact canonical plaintext length of
-the original authorization without reserving it. A leg whose length does not fit
+existing artifact limits. Before any leg is reserved, the worker checks every leg in
+leg order on that one worker and lease, in two passes. The first pass reopens and
+validates each durable prepared leg against its original selected cut, never a
+successor: its policy must recompute to the digest that cut commits, its capsule class
+must equal that policy's class and the cut's governed mask must permit it, before any
+proof reuse; it is charged once to the artifact budgets. For each other leg the first
+pass opens the governed policy read-only, authenticates it against the digest the
+selected cut commits, and checks its class against that cut's governed mask; an excluded
+class is a generic `Binding` refusal before any leg's private sizing. The second pass asks
+the wallet for `preflight_authorized` on each opened leg, which reports the exact canonical
+plaintext length of the original authorization without reserving it. A leg whose length does not fit
 the capsule class its audit policy revision fixes stops the call before any
 reservation, proof or publication on any leg, with a local typed error whose
 journal code is `ResourceLimitExceeded`.
@@ -76,10 +85,18 @@ codec and restricted openings, reserves active inputs across rounds, and never
 generates keys or chooses replacement notes. The same wallet supplies every
 original leg. Its `preflight_authorized` reads the staged authorization under
 the custody lock with the same checks as a reservation and returns only the
-non-witness inspection; it reserves nothing, binds no round and publishes
-nothing, although taking the lock may recover an interrupted earlier staging
-write. The `run`, `abort` and `recover` methods invoke `reconcile_verified`
-only after independently verified successful Finalize or Abort execution, on the
+non-witness inspection. Preflight creates no new wallet reservation, binds no
+wallet reservation to a round, generates no proof and publishes no prepared
+leg. Taking the wallet lock may recover an interrupted earlier write. On a
+first-pass mask or fit refusal before any round binding, the journal retains
+the round identity with no participant, transcript, custody handle or verdict.
+The selected context is durable and a preparation finality checkpoint may also
+exist. The workflow remains in progress. With the same staged authorization,
+resuming the same request records the round as waiting and repeats the refusal
+against the original cut. Requesting cancellation can leave this workflow in
+the cancelling state indefinitely. The `run`, `abort` and `recover` methods
+invoke `reconcile_verified` only after independently verified successful
+Finalize or Abort execution, on the
 original bounded worker and round lease. `VerifiedPrivateSettlementOutcome`
 distinguishes settlement from abortion. One atomic publication consumes all
 original live witnesses after settlement or releases their pending reservations
@@ -189,10 +206,11 @@ bytes. Source files belong to the current native owner; they are never logged or
 copied into the repository or workflow journal.
 
 The restricted request file uses layout `iroha.private-settlement.request.v1` with
-`intent`, `terms`, `schema`, `minimum_context_time_ms`, `endpoints`, `padding`,
+`intent`, `terms`, `schema`, `minimum_context_time_ms`, `endpoints`,
 `retention_height`, `max_carrier_bytes`, `max_artifact_bytes` and
-`max_total_artifact_bytes`. Each closed terms row has `asset`, `payer`, `recipient`,
-`amount`, `reimbursement` and byte-array `memo`. Model values retain their existing
+`max_total_artifact_bytes`; any other field, including a capsule class, is refused. Each
+closed terms row has `asset`, `payer`, `recipient`, `amount`, `reimbursement` and
+byte-array `memo`. Model values retain their existing
 Norito-JSON representation; this file contains business data and no witness.
 The independently selected pins file uses layout `iroha.private-settlement.pins.v1`
 with `chain_id`, `network_id`, `genesis_hash`, `signed_genesis_sha256` (32 bytes),

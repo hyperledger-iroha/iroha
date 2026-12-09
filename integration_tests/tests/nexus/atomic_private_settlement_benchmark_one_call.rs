@@ -201,7 +201,6 @@ impl Case {
                 .map_err(|error| eyre!(error))?,
             genesis.header().creation_time().as_millis().try_into()?,
             committees.iter().map(|c| c.endpoints.clone()).collect(),
-            PrivateSettlementCapsulePaddingV1::KiB16,
             intent.expiry_height + SIDECAR_RETENTION_BLOCKS,
             PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
             32 * 1024 * 1024,

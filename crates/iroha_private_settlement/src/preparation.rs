@@ -772,13 +772,16 @@ impl<'a> LegOriginals<'a> {
         Ok(artifacts.map(|artifacts| (artifacts, bytes)))
     }
 
-    // On the original worker, in leg order, before any leg is reserved or proved: each leg's
-    // selected context, then either its durable original, validated and charged once as it
-    // is retained, or, when this call may prepare, its governed openings and the exact size
-    // of its original authorization against the class its audit policy fixes. Sizing reads
-    // the wallet but reserves nothing, binds no round and publishes nothing, so any refusal
-    // here stops the call before the first reservation of any leg. Planning stops at the
-    // first absent leg, which admission then reports exactly as before.
+    // On the original worker, before any leg is reserved or proved, in two passes over the
+    // legs in leg order. Pass A: each leg's selected context, then either its durable original,
+    // validated and charged once as it is retained, or, when this call may prepare, its
+    // governed policy through a read-only opening, authenticated against the digest the
+    // original selected cut commits, and that policy's capsule class against the same cut's
+    // governed mask (an excluded class is the generic `Binding`). Pass B, only after every leg
+    // passed A: the exact size of each opened leg's original authorization against that class.
+    // Neither pass reserves, binds a round or publishes, so any refusal here stops the call
+    // before the first reservation of any leg. Planning stops at the first absent leg, which
+    // admission then reports exactly as before.
     fn preflight(
         &self,
         retained: usize,
@@ -786,6 +789,7 @@ impl<'a> LegOriginals<'a> {
         let request = self.request;
         let legs = request.intent().legs.len();
         let mut planned = Vec::with_capacity(legs);
+        let mut opened = Vec::with_capacity(legs);
         let mut bytes = retained;
         for index in 0..legs {
             let leg = &request.intent().legs[index];
@@ -831,18 +835,20 @@ impl<'a> LegOriginals<'a> {
                 opening.governance.body.asset_binding_salt,
                 request.intent().expiry_height,
             )?;
-            let class = opening.policy.body.capsule_padding;
-            // TODO: the request's class is a retired caller input that the next part of this
-            // series removes, together with this equality; the committed class of the selected
-            // cut, checked against the governed mask before any wallet call, replaces it.
-            if class != request.0.padding {
-                return Err(OneCallPrivateSettlementError::Binding);
-            }
+            // `verify_openings` recomputed the policy digest and bound it to this cut's
+            // committed governance, so the class below is the authenticated one.
+            let class = check_policy_class(&context, &opening.policy)?;
+            planned.push(None);
+            opened.push((index, context, opening, class));
+        }
+        planned.resize_with(legs, || None);
+        for (index, context, opening, class) in opened {
+            let leg = &request.intent().legs[index];
             let inspection = self.wallet.preflight_authorized(
                 self.round,
                 request.intent(),
                 leg.ordinal,
-                terms,
+                &request.0.terms[index],
             )?;
             check_atomic_private_settlement_capsule_fit_v1(
                 leg.ordinal,
@@ -850,13 +856,12 @@ impl<'a> LegOriginals<'a> {
                 inspection.plaintext_bytes,
             )
             .map_err(AtomicPrivateSettlementPreparationErrorV1::from)?;
-            planned.push(Some(Planned::Sized {
+            planned[index] = Some(Planned::Sized {
                 context,
                 opening,
                 inspection,
-            }));
+            });
         }
-        planned.resize_with(legs, || None);
         Ok((planned, bytes))
     }
 
@@ -930,6 +935,8 @@ impl<'a> LegOriginals<'a> {
         leg: AdmittedLeg<'a>,
     ) -> std::result::Result<ProvedLeg<'a>, OneCallPrivateSettlementError> {
         let request = self.request;
+        #[cfg(test)]
+        record_proof_start(request.0.digest);
         let terms = &request.0.terms[index];
         let AdmittedLeg {
             context,
@@ -1025,6 +1032,59 @@ fn within_total(
         .ok_or(OneCallPrivateSettlementError::Capacity)
 }
 
+// Request digest of every leg proof this test process has started, so a test can show that a
+// refusal proved nothing for its own request while other tests prove concurrently.
+#[cfg(test)]
+static PROOF_STARTS: Mutex<Vec<Digest32>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_proof_start(request: Digest32) {
+    PROOF_STARTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(request);
+}
+
+/// Number of leg proofs this test process has started for the one-call request `request`.
+#[cfg(test)]
+pub(crate) fn proof_starts(request: Digest32) -> usize {
+    PROOF_STARTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|started| **started == request)
+        .count()
+}
+
+#[cfg(test)]
+#[test]
+fn proof_starts_count_only_the_named_request() {
+    let (mine, other) = ([0xA7; 32], [0xA8; 32]);
+    let before = proof_starts(mine);
+    record_proof_start(mine);
+    record_proof_start(other);
+    record_proof_start(mine);
+    assert_eq!(proof_starts(mine), before + 2);
+}
+
+// A leg's capsule class is not a caller input: the governed audit policy revision fixes it, and
+// only a policy whose recomputed digest the selected cut commits supplies it. A class the
+// original cut's governed mask excludes is refused with the generic `Binding`.
+fn check_policy_class(
+    context: &iroha_data_model::nexus::VerifiedPrivateSettlementContextV1<'_>,
+    policy: &PrivateSettlementAuditPolicyV1,
+) -> std::result::Result<
+    iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1,
+    OneCallPrivateSettlementError,
+> {
+    let class = policy.body.capsule_padding;
+    if context.admission_limits().permits_padding(class) {
+        Ok(class)
+    } else {
+        Err(OneCallPrivateSettlementError::Binding)
+    }
+}
+
 // Only the authenticated selected cut supplies semantic bounds. The request may choose
 // smaller local carrier custody, but it cannot expand the committed transaction contract.
 fn validate_selected_request(
@@ -1032,9 +1092,6 @@ fn validate_selected_request(
     context: &iroha_data_model::nexus::VerifiedPrivateSettlementContextV1<'_>,
 ) -> std::result::Result<u64, OneCallPrivateSettlementError> {
     let limits = context.admission_limits();
-    if !limits.permits_padding(request.0.padding) {
-        return Err(OneCallPrivateSettlementError::Binding);
-    }
     if request
         .intent()
         .expiry_height
@@ -1061,7 +1118,10 @@ fn validate_material_limits(
 }
 
 // Bind `artifact` to the request and selected context, then verify its proof unless this
-// driver already verified these exact artifact bytes.
+// driver already verified these exact artifact bytes. `context` is the original verified
+// selected cut, never a successor: a reopened leg's policy must recompute to the digest that
+// cut commits, its capsule class must equal that policy's class, and the cut's mask must permit
+// it, all before any proof-cache shortcut.
 fn validate_artifact(
     request: &OneCallPrivateSettlementRequest,
     context: &iroha_data_model::nexus::VerifiedPrivateSettlementContextV1<'_>,
@@ -1072,14 +1132,20 @@ fn validate_artifact(
     validate_selected_request(request, context)?;
     validate_material_limits(context.admission_limits(), artifact)?;
     let statement = &artifact.statement;
-    if artifact.capsule.padding != request.0.padding
+    let committed = context.pool_cut().governance();
+    let recomputed = artifact
+        .policy
+        .computed_policy_digest()
+        .map_err(|_| OneCallPrivateSettlementError::Binding)?;
+    if recomputed != committed.audit_policy_digest
+        || artifact.capsule.padding != check_policy_class(context, &artifact.policy)?
         || artifact.context_digest != context_digest
         || artifact.context_id != context.pool_cut().context_id()
         || artifact.authority != *context.authority()
         || artifact.retention_height != request.0.retention_height
         || statement.old_root != context.pool_cut().pool().root
         || statement.old_epoch != context.pool_cut().pool().epoch
-        || artifact.policy.policy_digest != context.pool_cut().governance().audit_policy_digest
+        || artifact.policy.policy_digest != committed.audit_policy_digest
     {
         return Err(OneCallPrivateSettlementError::Binding);
     }

@@ -683,7 +683,6 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
         input.schema,
         input.minimum_context_time_ms,
         endpoints,
-        PrivateSettlementCapsulePaddingV1::KiB16,
         input.intent.expiry_height + SIDECAR_RETENTION_BLOCKS,
         PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
         32 * 1024 * 1024,

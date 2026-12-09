@@ -32,10 +32,9 @@ use iroha_data_model::{
     block::consensus::SumeragiRootScope,
     nexus::{
         PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1, PrivateSettlementAbortReasonV1,
-        PrivateSettlementAuditPolicyV1, PrivateSettlementCapsulePaddingV1,
-        PrivateSettlementContextRequestV1, PrivateSettlementContextsProofV1,
-        PrivateSettlementPoolGovernanceV1, PrivateSettlementPoolKeyV1,
-        PrivateSettlementProofIntentV1,
+        PrivateSettlementAuditPolicyV1, PrivateSettlementContextRequestV1,
+        PrivateSettlementContextsProofV1, PrivateSettlementPoolGovernanceV1,
+        PrivateSettlementPoolKeyV1, PrivateSettlementProofIntentV1,
     },
     sumeragi_finality::{
         FinalityError, FinalityReadError, SumeragiFinalityVerifier, VerifiedSumeragiBlock,
@@ -162,8 +161,9 @@ pub trait PrivateSettlementWallet: Send + Sync {
     /// selection for this round, intent leg and business terms; its `plaintext_bytes` is the
     /// exact canonical length the leg seals. Reserve nothing, bind no round, publish nothing and
     /// prove nothing. Prepare and Run call this for every leg that still needs preparation
-    /// before the first reservation, and refuse the whole call if any leg does not fit its
-    /// governed capsule class. Under the same round lease they recompute the inspection from the
+    /// before the first reservation, once every leg's authenticated policy class has passed the
+    /// governed mask, and refuse the whole call if any leg does not fit its governed capsule
+    /// class. Under the same round lease they recompute the inspection from the
     /// authorization actually reserved and refuse any difference before proving.
     /// # Errors
     /// Missing authorization, an original bound to another round or already completed,
@@ -219,7 +219,6 @@ struct Request {
     schemas: Vec<Hash>,
     minimum_context_time_ms: u64,
     endpoints: Vec<Vec<Url>>,
-    padding: PrivateSettlementCapsulePaddingV1,
     retention_height: u64,
     max_carrier_bytes: u64,
     max_artifact_bytes: usize,
@@ -235,8 +234,11 @@ impl OneCallPrivateSettlementRequest {
     /// The original context height is part of `intent`; Prepare and Run fetch and authenticate it.
     /// `minimum_context_time_ms` is an explicit caller freshness floor, not a latest-status
     /// assertion. Local byte limits do not replace the protocol's fixed proof/carrier limits.
-    /// Preparation checks the signed retention height against expiry plus the authenticated
-    /// sidecar retention window before opening the wallet.
+    /// The request names no audit capsule class: each leg's governed audit policy revision fixes
+    /// it, and the selected cut commits that policy's digest. Before opening the wallet for any
+    /// leg, preparation checks the signed retention height against expiry plus the authenticated
+    /// sidecar retention window. Checking the padding class reads the authorized policy; exact
+    /// sizing may also read the staged wallet authorization.
     /// # Errors
     /// Invalid intent, shape, zero/oversized local budgets or mismatched reimbursement scope.
     #[allow(clippy::too_many_arguments)]
@@ -246,7 +248,6 @@ impl OneCallPrivateSettlementRequest {
         schema: Hash,
         minimum_context_time_ms: u64,
         endpoints: Vec<Vec<Url>>,
-        padding: PrivateSettlementCapsulePaddingV1,
         retention_height: u64,
         max_carrier_bytes: u64,
         max_artifact_bytes: usize,
@@ -299,7 +300,6 @@ impl OneCallPrivateSettlementRequest {
             business,
             schema,
             minimum_context_time_ms,
-            padding,
             retention_height,
         ))?);
         let digest = domain_digest(
@@ -313,7 +313,6 @@ impl OneCallPrivateSettlementRequest {
             schemas: vec![schema],
             minimum_context_time_ms,
             endpoints,
-            padding,
             retention_height,
             max_carrier_bytes,
             max_artifact_bytes,

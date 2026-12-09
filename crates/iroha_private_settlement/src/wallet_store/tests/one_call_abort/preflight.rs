@@ -10,9 +10,12 @@
 use super::*;
 use crate::{
     OneCallPrivateSettlementError, PrivateSettlementWallet, PrivateSettlementWalletStorageError,
+    preparation::proof_starts,
 };
 use iroha::client::{PrivateSettlementRequest, VerifiedPrivateSettlementOutcome};
-use iroha::workflow::{Digest32, WorkflowErrorCode};
+use iroha::workflow::{
+    Digest32, RoundStateV1, WorkflowErrorCode, WorkflowJournalV1, WorkflowStatusV1, round_identity,
+};
 use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
     AtomicPrivateSettlementAuthorizedWalletLegV1, AtomicPrivateSettlementPreparationErrorV1,
     AtomicPrivateSettlementReservationInspectionV1,
@@ -20,7 +23,11 @@ use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
         open_private_settlement_audit_capsule_v1, private_settlement_capsule_plaintext_capacity_v1,
     },
 };
-use iroha_data_model::sumeragi_finality::SumeragiFinalityVerifier;
+use iroha_data_model::{
+    parameter::Parameter,
+    privacy::PrivateSettlementPolicyV1,
+    sumeragi_finality::{SumeragiFinalityVerifier, world_state_value_hash_v1},
+};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// One funded two-leg one-call request over a fresh wallet, journal and artifact store.
@@ -39,7 +46,16 @@ impl Harness {
     fn new(
         label: &str,
         legs: [(ApsSettlementAccountsV1, PrivateSettlementCapsulePaddingV1); 2],
-        padding: PrivateSettlementCapsulePaddingV1,
+    ) -> Self {
+        Self::with_excluded_class(label, legs, None)
+    }
+
+    /// As [`Self::new`], with `excluded` removed from the governed capsule mask that every
+    /// selected context proves.
+    fn with_excluded_class(
+        label: &str,
+        legs: [(ApsSettlementAccountsV1, PrivateSettlementCapsulePaddingV1); 2],
+        excluded: Option<PrivateSettlementCapsulePaddingV1>,
     ) -> Self {
         let path = tempfile::tempdir().unwrap();
         let wallet = open_wallet(path.path());
@@ -52,7 +68,10 @@ impl Harness {
         builder.network_id = chain.network_id();
         builder.chain = chain.chain_id().parse().unwrap();
         let client = builder.build().unwrap();
-        let (contexts, request, originals) = funded_context_with(&client, &wallet, legs, padding);
+        let (mut contexts, request, originals) = funded_context_with(&client, &wallet, legs);
+        if let Some(class) = excluded {
+            exclude_from_mask(&mut contexts, class);
+        }
         let block = chain.block_with_submitted_work(chain.next_header());
         let cut =
             chain.certify_with_world_root(block, contexts.contexts[0].pool.world.root().unwrap());
@@ -149,12 +168,58 @@ impl Harness {
         std::fs::read(self.path.path().join("wallet").join(STATE_NAME)).unwrap()
     }
 
+    // Every wallet custody file by name: the index, which holds every staged authorization,
+    // and its lock.
+    fn wallet_files(&self) -> BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(self.path.path().join("wallet"))
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().into_string().unwrap(),
+                    std::fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
     // Every durable artifact name; prepared legs are `<round>-<ordinal>.prepared`.
     fn artifact_names(&self) -> BTreeSet<String> {
         std::fs::read_dir(self.path.path().join("artifacts"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect()
+    }
+}
+
+/// Remove `class` from the governed capsule mask of every selected context and rebind the World
+/// parameters entry each context proves, as a committed mask change would.
+fn exclude_from_mask(
+    contexts: &mut PrivateSettlementContextsProofV1,
+    class: PrivateSettlementCapsulePaddingV1,
+) {
+    let bit = match class {
+        PrivateSettlementCapsulePaddingV1::KiB4 => 0,
+        PrivateSettlementCapsulePaddingV1::KiB16 => 1,
+        PrivateSettlementCapsulePaddingV1::KiB64 => 2,
+        PrivateSettlementCapsulePaddingV1::KiB256 => 3,
+    };
+    for member in &mut contexts.contexts {
+        let mut policy = PrivateSettlementPolicyV1::from_parameters(&member.parameters).unwrap();
+        policy.current_limits.capsule_padding_classes &= !(1 << bit);
+        assert!(!policy.current_limits.permits_padding(class));
+        member
+            .parameters
+            .set_parameter(Parameter::Custom(policy.to_custom_parameter().unwrap()));
+        let hash = world_state_value_hash_v1(&member.parameters).unwrap();
+        member
+            .pool
+            .world
+            .entries
+            .iter_mut()
+            .find(|entry| entry.field_id == "world.parameters")
+            .unwrap()
+            .value_hash = hash;
     }
 }
 
@@ -200,6 +265,7 @@ struct CountingWallet {
     opens: AtomicUsize,
     preflights: AtomicUsize,
     reserves: AtomicUsize,
+    reconciles: AtomicUsize,
     change: Mutex<Option<Change>>,
     conflict: AtomicBool,
 }
@@ -211,6 +277,7 @@ impl CountingWallet {
             opens: AtomicUsize::new(0),
             preflights: AtomicUsize::new(0),
             reserves: AtomicUsize::new(0),
+            reconciles: AtomicUsize::new(0),
             change: Mutex::new(None),
             conflict: AtomicBool::new(false),
         }
@@ -284,6 +351,7 @@ impl PrivateSettlementWallet for CountingWallet {
         prepared: &PrivateSettlementRequest,
         outcome: &VerifiedPrivateSettlementOutcome,
     ) -> std::result::Result<(), OneCallPrivateSettlementError> {
+        self.reconciles.fetch_add(1, Ordering::SeqCst);
         // The trait method: the file wallet's inherent method of this name takes a receipt.
         PrivateSettlementWallet::reconcile_verified(&self.inner, round, prepared, outcome)
     }
@@ -317,7 +385,6 @@ async fn non_fitting_last_leg_refuses_with_its_class_before_any_reservation_or_p
                 KiB16,
             ),
         ],
-        KiB16,
     );
     let sized = harness.sized();
     let capacity = private_settlement_capsule_plaintext_capacity_v1(KiB16);
@@ -378,62 +445,127 @@ async fn non_fitting_last_leg_refuses_with_its_class_before_any_reservation_or_p
     }
 }
 
-/// CX1an item 6, intermediate form. Until the request loses its class, a leg whose audit
-/// policy fixes a class other than the request's is refused with the generic `Binding` right
-/// after its policy is opened, before the wallet sizes or reserves any leg; nothing is bound
-/// or published.
-// TODO: the next part of this series removes the request's class and replaces this test with
-// the refusal of a committed class outside the governed mask before any wallet call.
+/// CX1aq section 2 and CX1an items 6 and 8. Leg 1's audit policy fixes the 64 KiB class, which
+/// the original selected cut's governed mask excludes; leg 0's 16 KiB class is permitted.
+/// Preparation opens both policies read-only, authenticates each against the digest the cut
+/// commits, and refuses with the generic `Binding` before the wallet sizes, reserves or
+/// reconciles any leg. The refusal follows both read-only openings and their digest
+/// authentication (a refused authentication would be `Finality`; the same two legs prepare in
+/// the fitting test below) and precedes every private fit inspection. The wallet's custody
+/// files are byte-identical, no round is bound, no leg proof starts, the only durable custody
+/// is round-level (the selected context and the preparation finality checkpoint) and no
+/// carrier is sent. The workflow journal holds the round intent that the engine makes durable
+/// before preparation runs, and nothing else for the round. A resumed operation over a
+/// reopened wallet finds no prepared leg, records the round as waiting, repeats only the two
+/// read-only openings and refuses identically; the wallet stays byte-identical.
 #[tokio::test(flavor = "current_thread")]
-async fn request_class_other_than_the_policy_class_refuses_before_sizing() {
+async fn excluded_policy_class_refuses_before_any_private_sizing() {
     use PrivateSettlementCapsulePaddingV1::{KiB16, KiB64};
-    let canonical = || {
-        (
-            ApsSettlementAccountsV1::with_algorithm(Algorithm::Ed25519),
-            KiB16,
-        )
-    };
-    let harness = Harness::new(
-        "preflight-request-class-mismatch",
-        [canonical(), canonical()],
-        KiB64,
+    let ed25519 = || ApsSettlementAccountsV1::with_algorithm(Algorithm::Ed25519);
+    let harness = Harness::with_excluded_class(
+        "preflight-excluded-policy-class",
+        [(ed25519(), KiB16), (ed25519(), KiB64)],
+        Some(KiB64),
     );
-    let index = harness.wallet_index();
+    let files = harness.wallet_files();
     let wallet = harness.wallet();
     let operation = harness.operation(wallet.clone());
     let error = operation
         .prepare(&Harness::options())
         .await
-        .expect_err("the policy fixes another class");
+        .expect_err("leg 1's policy class is excluded");
     assert!(
         matches!(error, OneCallPrivateSettlementError::Binding),
         "{error:?}"
     );
-    assert_eq!(wallet.counts(), [1, 0, 0], "leg 0's policy only");
-    assert_eq!(harness.wallet_index(), index);
+    assert_eq!(error.workflow_code(), WorkflowErrorCode::BindingMismatch);
+    assert_eq!(
+        wallet.counts(),
+        [2, 0, 0],
+        "the two read-only openings only"
+    );
+    assert_eq!(wallet.reconciles.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        proof_starts(harness.request.0.digest),
+        0,
+        "no leg is proved"
+    );
+    assert_eq!(harness.wallet_files(), files);
     assert_eq!(harness.bound_rounds(), [None, None]);
+    let names = harness.artifact_names();
     assert!(
-        harness
-            .artifact_names()
+        names
             .iter()
-            .all(|name| !name.ends_with(".prepared"))
+            .all(|name| name.ends_with(".contexts") || name.ends_with(".preparation-finality")),
+        "{names:?}"
+    );
+    let journal = operation.handle.journal_snapshot().unwrap().unwrap();
+    assert!(journal.steps.iter().all(|step| step.transaction.is_none()));
+    // The round intent names the identity derived from the workflow and its step, and binds
+    // no participant, transcript, custody handle or verdict.
+    let round_id = round_identity(&operation.handle.id(), 0);
+    let expect_round = |journal: &WorkflowJournalV1, state: RoundStateV1| {
+        assert_eq!(journal.status, WorkflowStatusV1::InProgress);
+        let round = journal.steps[0].round.as_ref().unwrap();
+        assert_eq!(
+            (round.state, round.round_id, round.start_ordinal),
+            (state, Some(round_id), 1)
+        );
+        assert!(round.participants.is_empty());
+        assert!(round.transcript.is_none() && round.transcript_digest.is_none());
+        assert!(round.custody_handles.is_empty());
+        assert_eq!(round.failure, None);
+    };
+    expect_round(&journal, RoundStateV1::RoundStarted);
+    let contexts = format!("{}.contexts", hex::encode(round_id));
+    let context_bytes =
+        std::fs::read(harness.path.path().join("artifacts").join(&contexts)).unwrap();
+    drop(operation);
+
+    let reopened = harness.wallet();
+    let resumed = harness.operation(reopened.clone());
+    let error = resumed
+        .prepare(&Harness::options())
+        .await
+        .expect_err("the original cut's mask still excludes leg 1's class");
+    assert!(
+        matches!(error, OneCallPrivateSettlementError::Binding),
+        "{error:?}"
+    );
+    assert_eq!(
+        reopened.counts(),
+        [2, 0, 0],
+        "the resume repeats the two read-only openings only"
+    );
+    assert_eq!(reopened.reconciles.load(Ordering::SeqCst), 0);
+    assert_eq!(proof_starts(harness.request.0.digest), 0);
+    assert_eq!(harness.wallet_files(), files);
+    assert_eq!(harness.bound_rounds(), [None, None]);
+    assert_eq!(harness.artifact_names(), names);
+    assert_eq!(
+        std::fs::read(harness.path.path().join("artifacts").join(&contexts)).unwrap(),
+        context_bytes
+    );
+    expect_round(
+        &resumed.handle.journal_snapshot().unwrap().unwrap(),
+        RoundStateV1::RoundWaiting,
     );
 }
 
-/// CX1an items 1, 2 and 5: two fitting Ed25519 legs pass the real preflight, reservation,
-/// native preparation and seal, and the governed auditor opens exactly as many canonical
-/// plaintext bytes as the wallet sized for each leg. The sizing does not change once
-/// reservation has bound the round.
+/// CX1an items 1, 2, 5 and 6: two fitting Ed25519 legs under different governed classes
+/// (16 KiB for leg 0, 64 KiB for leg 1) pass the real preflight, reservation, native
+/// preparation and seal. Each capsule carries its own policy's class, and the governed auditor
+/// opens exactly as many canonical plaintext bytes as the wallet sized for each leg. The sizing
+/// does not change once reservation has bound the round.
 #[tokio::test(flavor = "current_thread")]
 async fn fitting_legs_seal_exactly_the_sized_plaintext_through_reservation_preparation_and_open() {
-    use PrivateSettlementCapsulePaddingV1::KiB16;
-    let canonical = || {
-        (
-            ApsSettlementAccountsV1::with_algorithm(Algorithm::Ed25519),
-            KiB16,
-        )
-    };
-    let harness = Harness::new("preflight-fitting-legs", [canonical(), canonical()], KiB16);
+    use PrivateSettlementCapsulePaddingV1::{KiB16, KiB64};
+    let ed25519 = || ApsSettlementAccountsV1::with_algorithm(Algorithm::Ed25519);
+    let classes = [KiB16, KiB64];
+    let harness = Harness::new(
+        "preflight-fitting-legs",
+        [(ed25519(), classes[0]), (ed25519(), classes[1])],
+    );
     let sized = harness.sized();
     let wallet = harness.wallet();
     let operation = harness.operation(wallet.clone());
@@ -442,13 +574,15 @@ async fn fitting_legs_seal_exactly_the_sized_plaintext_through_reservation_prepa
         .await
         .expect("both fitting legs prepare");
     assert_eq!(wallet.counts(), [2, 2, 2]);
+    assert_eq!(proof_starts(harness.request.0.digest), 2);
     let round = round_of(&operation);
     assert_eq!(harness.bound_rounds(), [Some(round), Some(round)]);
     assert_eq!(prepared.materials().len(), 2);
     for (ordinal, material) in (0_u8..).zip(prepared.materials()) {
         let leg = usize::from(ordinal);
         let original = &harness.originals[leg];
-        assert_eq!(material.audit_capsule.padding, KiB16);
+        assert_eq!(material.audit_capsule.padding, classes[leg]);
+        assert_eq!(material.audit_policy.body.capsule_padding, classes[leg]);
         let opened = open_private_settlement_audit_capsule_v1(
             &material.audit_capsule,
             &material.audit_policy,
@@ -475,6 +609,124 @@ async fn fitting_legs_seal_exactly_the_sized_plaintext_through_reservation_prepa
     }
 }
 
+/// One change to leg 0's durable prepared artifact that a reopen must refuse.
+#[derive(Clone, Copy, Debug)]
+enum Tamper {
+    /// The capsule claims the 64 KiB class; its ciphertext and every other byte are unchanged,
+    /// and the governed mask still permits that class.
+    RelabelledClass,
+    /// The policy is replaced by a self-consistent revision whose digest differs from the
+    /// digest the original selected cut commits; its class is unchanged.
+    SubstitutedPolicy,
+    /// The policy body is replaced but its stored digest still names the committed one.
+    StaleDigest,
+}
+
+/// CX1an item 7 as revised by CX1aq. A durable prepared leg is bound on every reopen to its
+/// original verified selected cut: its policy must recompute to the digest that cut commits,
+/// its capsule class must equal that policy's class, and the cut's mask must permit it. After
+/// both legs prepare, leg 0's stored artifact is changed in one way at a time. Each reopen
+/// refuses with the generic `Binding` of that binding check, not a later capsule, policy or
+/// proof verification error, and makes no wallet call.
+#[tokio::test(flavor = "current_thread")]
+async fn reopened_leg_must_match_its_authenticated_policy_before_verification() {
+    use PrivateSettlementCapsulePaddingV1::{KiB16, KiB64};
+    let canonical = || {
+        (
+            ApsSettlementAccountsV1::with_algorithm(Algorithm::Ed25519),
+            KiB16,
+        )
+    };
+    let harness = Harness::new("preflight-reopen-tampered", [canonical(), canonical()]);
+    let wallet = harness.wallet();
+    let operation = harness.operation(wallet.clone());
+    operation
+        .prepare(&Harness::options())
+        .await
+        .expect("both legs prepare");
+    assert_eq!(wallet.counts(), [2, 2, 2]);
+    assert_eq!(proof_starts(harness.request.0.digest), 2);
+    let round = round_of(&operation);
+    drop(operation);
+
+    let store =
+        FilePrivateSettlementArtifacts::open(harness.path.path().join("artifacts"), &[47; 32])
+            .unwrap();
+    let key = crate::artifacts::ArtifactKey {
+        request: harness.request.0.digest,
+        round,
+        ordinal: 0,
+    };
+    let (original, _) = store
+        .read(key, harness.request.0.max_artifact_bytes)
+        .unwrap()
+        .expect("leg 0 is durable");
+    assert_eq!(original.capsule.padding, KiB16);
+    assert_eq!(original.policy.body.capsule_padding, KiB16);
+    let committed = harness.contexts.contexts[0]
+        .pool
+        .governance
+        .audit_policy_digest;
+    assert_eq!(original.policy.computed_policy_digest().unwrap(), committed);
+    let path = harness
+        .path
+        .path()
+        .join("artifacts")
+        .join(format!("{}-000.prepared", hex::encode(round)));
+    let original_file = std::fs::read(&path).unwrap();
+    for tamper in [
+        Tamper::RelabelledClass,
+        Tamper::SubstitutedPolicy,
+        Tamper::StaleDigest,
+    ] {
+        // Every case tampers with the original durable leg, not the previous case's.
+        std::fs::write(&path, &original_file).unwrap();
+        let mut artifact = store
+            .read(key, harness.request.0.max_artifact_bytes)
+            .unwrap()
+            .expect("leg 0 stays durable")
+            .0;
+        let mut body = original.policy.body.clone();
+        body.policy_id = Hash::new(b"substituted audit policy revision");
+        match tamper {
+            Tamper::RelabelledClass => artifact.capsule.padding = KiB64,
+            Tamper::SubstitutedPolicy => {
+                artifact.policy = PrivateSettlementAuditPolicyV1::new(body).unwrap();
+                assert_ne!(artifact.policy.policy_digest, committed);
+            }
+            Tamper::StaleDigest => {
+                artifact.policy.body = body;
+                assert_eq!(artifact.policy.policy_digest, committed);
+                assert_ne!(artifact.policy.computed_policy_digest().unwrap(), committed);
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        store
+            .publish(&artifact, harness.request.0.max_artifact_bytes)
+            .unwrap();
+        let error = harness
+            .operation(wallet.clone())
+            .prepare(&Harness::options())
+            .await
+            .expect_err("the tampered leg is refused on reopen");
+        assert!(
+            matches!(error, OneCallPrivateSettlementError::Binding),
+            "{tamper:?}: {error:?}"
+        );
+        assert_eq!(
+            wallet.counts(),
+            [2, 2, 2],
+            "{tamper:?}: no wallet call on reopen"
+        );
+        assert_eq!(wallet.reconciles.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            proof_starts(harness.request.0.digest),
+            2,
+            "{tamper:?}: no new proof"
+        );
+    }
+}
+
 /// CX1al 2.5 and CX1an items 2 and 3: under the round lease, admission compares the whole
 /// sizing, length included, with the inspection of the authorization actually reserved. A
 /// wallet whose leg-0 sizing differs in any one field is refused with `Binding` after that
@@ -489,11 +741,7 @@ async fn changed_selection_between_preflight_and_reservation_refuses_before_any_
             KiB16,
         )
     };
-    let harness = Harness::new(
-        "preflight-changed-selection",
-        [canonical(), canonical()],
-        KiB16,
-    );
+    let harness = Harness::new("preflight-changed-selection", [canonical(), canonical()]);
     let wallet = harness.wallet();
     let changes = [
         Change::InputIds,
@@ -533,8 +781,8 @@ async fn changed_selection_between_preflight_and_reservation_refuses_before_any_
 
 /// CX1an item 2: reservation takes the custody lock again and repeats its round check. When
 /// another round takes leg 0 after a successful preflight, the wallet's conflict propagates
-/// before any proof and leg 1 is never reserved. The next call then refuses already at
-/// preflight, with no reservation at all.
+/// before any proof and leg 1 is never reserved. The next call opens both legs' policies
+/// read-only (pass A) and then refuses already at leg 0's preflight, with no reservation at all.
 #[tokio::test(flavor = "current_thread")]
 async fn reservation_conflict_after_successful_preflight_propagates_before_any_proof() {
     use PrivateSettlementCapsulePaddingV1::KiB16;
@@ -544,11 +792,7 @@ async fn reservation_conflict_after_successful_preflight_propagates_before_any_p
             KiB16,
         )
     };
-    let harness = Harness::new(
-        "preflight-reservation-conflict",
-        [canonical(), canonical()],
-        KiB16,
-    );
+    let harness = Harness::new("preflight-reservation-conflict", [canonical(), canonical()]);
     let wallet = harness.wallet();
     wallet.conflict.store(true, Ordering::SeqCst);
     let operation = harness.operation(wallet.clone());
@@ -581,6 +825,7 @@ async fn reservation_conflict_after_successful_preflight_propagates_before_any_p
         .prepare(&Harness::options())
         .await
         .expect_err("leg 0 stays bound to the other round");
+    // Pass A opens both legs' policies read-only before pass B's first preflight refuses.
     assert!(
         matches!(
             error,
@@ -592,8 +837,8 @@ async fn reservation_conflict_after_successful_preflight_propagates_before_any_p
     );
     assert_eq!(
         wallet.counts(),
-        [3, 3, 1],
-        "the refusal comes from leg 0's preflight"
+        [4, 3, 1],
+        "both read-only openings, then the refusal comes from leg 0's preflight"
     );
     assert_eq!(harness.wallet_index(), index);
 }

@@ -83,24 +83,18 @@ fn funded_context(
             PrivateSettlementCapsulePaddingV1::KiB16,
         )
     };
-    let (contexts, request, _) = funded_context_with(
-        client,
-        wallet,
-        [canonical(), canonical()],
-        PrivateSettlementCapsulePaddingV1::KiB16,
-    );
+    let (contexts, request, _) = funded_context_with(client, wallet, [canonical(), canonical()]);
     (contexts, request)
 }
 
 /// Stage both original legs in `wallet`, leg `i` signed by `legs[i].0` under an audit policy
-/// fixing the class `legs[i].1`, and select their funded contexts; the one-call request names
-/// `padding`. Also returns the two fixture legs, whose governed auditor credentials open the
-/// prepared capsules.
+/// fixing the class `legs[i].1`, and select their funded contexts, whose pool projections
+/// commit that policy's digest. Also returns the two fixture legs, whose governed auditor
+/// credentials open the prepared capsules.
 fn funded_context_with(
     client: &Client,
     wallet: &FilePrivateSettlementWallet,
     legs: [(ApsSettlementAccountsV1, PrivateSettlementCapsulePaddingV1); 2],
-    padding: PrivateSettlementCapsulePaddingV1,
 ) -> (
     PrivateSettlementContextsProofV1,
     OneCallPrivateSettlementRequest,
@@ -190,7 +184,6 @@ fn funded_context_with(
         contexts[0].pool.world.schema_hash,
         0,
         vec![endpoints; 2],
-        padding,
         EXPIRY + window,
         PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
         32 * 1024 * 1024,
