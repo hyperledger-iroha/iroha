@@ -374,8 +374,8 @@ pub enum Error {
         /// Human-readable mismatch reason (mode/proto/fingerprint/config)
         reason: String,
     },
-    /// Peer confidential handshake mismatch (`enabled/assume_valid/backend`)
-    #[error("Peer confidential handshake mismatch (`enabled/assume_valid/backend`)")]
+    /// Peer confidential handshake mismatch (confidential feature digest)
+    #[error("Peer confidential handshake mismatch (confidential feature digest)")]
     HandshakeConfidentialMismatch,
     /// Peer crypto handshake mismatch (`sm_enabled/sm_openssl_preview`)
     #[error("Peer crypto handshake mismatch (`sm_enabled/sm_openssl_preview`)")]
@@ -717,12 +717,12 @@ pub struct ConsensusHandshakeCaps {
 }
 /// Optional confidential-handshake capabilities exchanged during p2p handshake.
 ///
-/// Nodes that advertise confidential capabilities signal whether they enforce
-/// confidential verification locally (`enabled`), whether they accept blocks
-/// without verifying (`assume_valid`), which verifier backend they expect, and
-/// which static confidential policy digest they expect. Runtime registry roots
-/// are validated through block headers instead of handshakes so catching-up peers
-/// can reconnect at different committed heights.
+/// Only `features`, the static confidential policy digest, is compared with the
+/// peer's: peers whose digests agree validate confidential transactions alike.
+/// `enabled`, `assume_valid` and `verifier_backend` describe how this node runs its
+/// own verifier; they are advertised but not compared (ZK delivery F.4 deletes them).
+/// Runtime registry roots are validated through block headers instead of handshakes
+/// so catching-up peers can reconnect at different committed heights.
 #[derive(Clone, Debug)]
 pub struct ConfidentialHandshakeCaps {
     /// Whether the node enforces confidential verification locally.

@@ -789,24 +789,24 @@ message-count overflow discards the whole batch and closes the peer connection;
 decoded prefixes are never delivered from a malformed batch.
 
 After V5 authentication and SoraNet key establishment, hello frames carry
-identity, consensus caps, and confidential caps (enabled/assume_valid/backend
-plus the `ConfidentialFeatureDigest` containing `vk_set_hash`, `poseidon_params_id`,
+identity, consensus caps, and confidential caps (the node-local switches
+enabled/assume_valid/backend, which are not compared, plus the
+`ConfidentialFeatureDigest` containing `vk_set_hash`, `poseidon_params_id`,
 `pedersen_params_id`, and `conf_rules_version`). The encrypted payload is
 length-prefixed with a `u16`, so metadata larger than `65_535` bytes is rejected
 with a deterministic `HandshakeMessageTooLarge` error rather than panicking.
 
 #### Confidential Capability Outcomes
 
-Validator nodes require `confidential.enabled=true`, `assume_valid=false`, the expected verifier backend, and a digest that matches their local registries. Outcomes mirror the matrix in [`confidential_assets.md`](confidential_assets.md#node-capability-negotiation):
+The handshake compares only the confidential feature digest. `confidential.enabled`, `assume_valid` and the verifier backend are node-local switches: a validator checks its own at startup ([`confidential_assets.md`](confidential_assets.md#consensus-commitments--capability-gating)) and never refuses a peer for its switches, since peers whose digests agree validate alike (ZK delivery F.4 deletes the switches). Outcomes:
 
 | Remote advertisement | Result (validator role) | Operator action |
 |----------------------|-------------------------|-----------------|
-| `enabled=true`, `assume_valid=false`, backend matches, digest matches | Accepted | Peer enters rotation; no action needed. |
-| `enabled=true`, `assume_valid=false`, backend matches, digest stale/missing | Rejected (`HandshakeConfidentialMismatch`) | Apply pending registry/parameter activations or wait for the scheduled `activation_height`. |
-| `enabled=true`, `assume_valid=true` | Rejected (`HandshakeConfidentialMismatch`) | Configure the node as an observer or disable `assume_valid`. |
-| `enabled=false`, missing fields, or backend differs | Rejected (`HandshakeConfidentialMismatch`) | Upgrade the peer and align backend + digest before reconnecting. |
+| Digest matches (any `enabled`, `assume_valid` or backend, or none sent) | Accepted | Peer enters rotation; no action needed. |
+| Digest stale or different | Rejected (`HandshakeConfidentialMismatch`) | Run the same release (rules version and confidential policy hash). |
+| Digest missing, or no confidential metadata | Rejected (`HandshakeConfidentialMismatch`) | Upgrade the peer. |
 
-Observers that intentionally skip verification (`assume_valid=true`) must avoid consensus connections; they can still ingest blocks via Torii/Web APIs but validators drop their P2P handshakes until capabilities match.
+An observer that skips verification (`assume_valid=true`) is not refused by the handshake; it cannot affect consensus safety, because a validator's own startup check keeps it out of the validator set.
 
 ### Per-Peer Post Overflow Policy
 
