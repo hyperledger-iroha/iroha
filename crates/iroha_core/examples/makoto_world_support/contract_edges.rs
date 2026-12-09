@@ -14,6 +14,15 @@
 //! - `batch-output`: three writes whose third exceeds the governed output byte
 //!   cap, then the first two alone under the same cap.
 //! - `count` and `scan` run COUNT and SCAN on a declared map.
+//! - `heap-default` calls ALLOC with 65,536, 65,544, 1,048,568, 1,048,576 and
+//!   1,048,577 bytes, then GROW_HEAP with 8, under the default governed memory.
+//! - `heap-small` sets the governed memory to 131,072 at height 3, then calls
+//!   ALLOC with 131,064, 131,072 and 131,080 bytes. The root call's result
+//!   table already owns the first 8 heap bytes.
+//! - `json-account-roundtrip` sets an account field on an empty JSON object and
+//!   reads it back; `json-account-network` reads a field holding the same
+//!   account under discriminant 369; `json-account-checksum` reads a field
+//!   whose literal has one checksum symbol changed.
 //!
 //! N is 1024 or 1025. `edge.txt` records the sizes the kind was built to.
 use super::artifact_kinds::{UNIT_RETURN, callable, entrypoint};
@@ -25,7 +34,13 @@ use ivm::{
     pointer_abi::{PointerType as Ptr, encode_tlv},
     syscalls::*,
 };
-use ivm_abi::baseline::{encoding::wide as enc, instruction::wide::memory::LDLIT};
+use ivm_abi::baseline::{
+    encoding::wide as enc,
+    instruction::wide::{
+        arithmetic::{ADDI, ROTL_IMM},
+        memory::LDLIT,
+    },
+};
 use ivm_abi::state_value::{
     StateValueAtomV1 as Atom, StateValueKindV1 as Kind, StateValueNodeV1 as Node,
     StateValueRecordV1, StateValueSchemaV1, state_value_schema_hash_v1,
@@ -40,6 +55,10 @@ const OUTPUT_CAP: u64 = 2048;
 const LARGE_BLOB: usize = 4096;
 /// Bytes a durable write adds to the output budget besides its path and value.
 const DURABLE_OVERHEAD: usize = 64;
+/// Governed `SmartContractParameters.memory` that `heap-small` sets at height 3.
+const HEAP_SMALL: u64 = 131_072;
+/// The wrong-network discriminant of `json-account-network`.
+const OTHER_DISCRIMINANT: u16 = 369;
 
 pub(super) fn kind() -> Option<String> {
     (env::args().nth(2).as_deref() == Some("--contract-edge"))
@@ -70,10 +89,15 @@ struct Spec {
     /// Durable writes whose output-budget cost `edge.txt` records.
     costs: Vec<(StatePath, usize)>,
     notes: Vec<String>,
+    /// Instructions committed at height 3, before the first call.
+    setup: Vec<InstructionBox>,
 }
 impl Spec {
     fn literal(&mut self, payload: &[u8]) -> Result<u32> {
-        self.literals.push(encode_tlv(Ptr::NoritoBytes, payload)?);
+        self.typed(Ptr::NoritoBytes, payload)
+    }
+    fn typed(&mut self, ty: Ptr, payload: &[u8]) -> Result<u32> {
+        self.literals.push(encode_tlv(ty, payload)?);
         Ok(self.literals.len() as u32 - 1)
     }
     fn path(&mut self, path: &StatePath) -> Result<u32> {
@@ -332,13 +356,126 @@ fn spec() -> Result<Spec> {
             s.entry("run", &["balance", "reserve"], &[], words);
             s.calls = vec![vec!["run"]];
         }
+        "heap-default" | "heap-small" => {
+            let small = kind == "heap-small";
+            // r10 = (1 << shift) + delta, built with ADDI and ROTL_IMM.
+            let sizes: &[(&'static str, i8, i8)] = if small {
+                &[
+                    ("alloc_131064", 17, -8),
+                    ("alloc_131072", 17, 0),
+                    ("alloc_131080", 17, 8),
+                ]
+            } else {
+                &[
+                    ("alloc_65536", 16, 0),
+                    ("alloc_65544", 16, 8),
+                    ("alloc_1048568", 20, -8),
+                    ("alloc_1048576", 20, 0),
+                    ("alloc_1048577", 20, 1),
+                ]
+            };
+            for &(name, shift, delta) in sizes {
+                let mut words = vec![
+                    enc::encode_ri(ADDI, 10, 0, 1),
+                    enc::encode_ri(ROTL_IMM, 10, 10, shift),
+                ];
+                if delta != 0 {
+                    words.push(enc::encode_ri(ADDI, 10, 10, delta));
+                }
+                words.push(sys(SYSCALL_ALLOC));
+                s.entry(name, &[], &[], words);
+                s.calls.push(vec![name]);
+                s.notes.push(format!(
+                    "{name}: ALLOC r10 = {}",
+                    (1_i64 << shift) + i64::from(delta)
+                ));
+            }
+            if small {
+                s.setup = vec![
+                    iroha_data_model::isi::SetParameter(Parameter::SmartContract(
+                        iroha_data_model::parameter::SmartContractParameter::Memory(
+                            NonZeroU64::new(HEAP_SMALL).ok_or("nonzero memory")?,
+                        ),
+                    ))
+                    .into(),
+                ];
+                s.notes
+                    .push(format!("height 3 sets governed memory to {HEAP_SMALL}"));
+            } else {
+                s.entry(
+                    "grow_8",
+                    &[],
+                    &[],
+                    vec![enc::encode_ri(ADDI, 10, 0, 8), sys(SYSCALL_GROW_HEAP)],
+                );
+                s.calls.push(vec!["grow_8"]);
+                s.notes.push("grow_8: GROW_HEAP r10 = 8".into());
+            }
+        }
+        "json-account-roundtrip" | "json-account-network" | "json-account-checksum" => {
+            let owner = AccountId::new(
+                KeyPair::from_seed(vec![42; 32], Algorithm::Ed25519)
+                    .public_key()
+                    .clone(),
+            );
+            let name: iroha_model_base::name::Name = "owner".parse()?;
+            let key = s.typed(Ptr::Name, &norito::encode_canonical(&name)?)?;
+            let words = if kind == "json-account-roundtrip" {
+                let account = s.typed(Ptr::AccountId, &norito::encode_canonical(&owner)?)?;
+                s.notes.push(format!("SET_ACCOUNT_ID owner {owner}"));
+                // r6 keeps the result table base while r12 carries the account.
+                vec![
+                    0x20060c00,
+                    sys(SYSCALL_JSON_OBJECT),
+                    load(11, key),
+                    load(12, account),
+                    sys(SYSCALL_JSON_SET_ACCOUNT_ID),
+                    load(11, key),
+                    sys(SYSCALL_JSON_GET_ACCOUNT_ID),
+                    0x200c0600,
+                ]
+            } else {
+                let text = if kind == "json-account-network" {
+                    owner
+                        .to_i105_for_discriminant(OTHER_DISCRIMINANT)
+                        .map_err(|error| format!("{error:?}"))?
+                } else {
+                    // Replace the last checksum symbol with another I105 symbol.
+                    let canonical = owner.to_string();
+                    let last = canonical.chars().last().ok_or("empty literal")?;
+                    let other = if last == '1' { '2' } else { '1' };
+                    canonical[..canonical.len() - last.len_utf8()].to_owned() + &other.to_string()
+                };
+                let json =
+                    iroha_primitives::json::Json::from(norito::json!({ "owner": (text.clone()) }));
+                let literal = s.typed(Ptr::Json, &norito::encode_canonical(&json)?)?;
+                s.notes.push(format!("JSON field owner {text}"));
+                s.notes.push(format!("canonical owner {owner}"));
+                vec![
+                    load(10, literal),
+                    load(11, key),
+                    sys(SYSCALL_JSON_GET_ACCOUNT_ID),
+                ]
+            };
+            s.entry("run", &[], &[], words);
+            s.calls = vec![vec!["run"]];
+        }
         other => return Err(format!("unknown edge kind {other}").into()),
     }
     Ok(s)
 }
 
-/// The governed output cap of `batch-output`.
-pub(super) fn genesis(cfg: &mut TestChainConfig) {
+/// The governed output cap of `batch-output`, and the parameter grant of `heap-small`.
+pub(super) fn genesis(cfg: &mut TestChainConfig, account: &AccountId) {
+    if kind().as_deref() == Some("heap-small") {
+        cfg.genesis_instructions.push(
+            Grant::account_permission(
+                iroha_executor_data_model::permission::parameter::CanSetParameters,
+                account.clone(),
+            )
+            .into(),
+        );
+    }
     if kind().as_deref() == Some("batch-output") {
         cfg.genesis_parameters.push(Parameter::SmartContract(
             iroha_data_model::parameter::SmartContractParameter::MaxOutputBytes(
@@ -474,8 +611,24 @@ pub(super) fn execute(
         ));
     }
     fs::write(output.join("edge.txt"), spec.notes.join("\n") + "\n")?;
+    let first = 3 + usize::from(!spec.setup.is_empty());
+    if !spec.setup.is_empty() {
+        let dir = output.join("fresh-height-3");
+        capture_height(
+            chain,
+            keys,
+            id,
+            std::slice::from_ref(&spec.setup),
+            &[1],
+            &dir,
+            Round::Fresh,
+            100_000,
+        )?;
+        fs::write(dir.join("setup.txt"), format!("{:?}\n", spec.setup))?;
+    }
+    let heap = kind().is_some_and(|kind| kind.starts_with("heap-"));
     for (index, names) in spec.calls.iter().enumerate() {
-        let dir = output.join(format!("fresh-height-{}", index + 3));
+        let dir = output.join(format!("fresh-height-{}", index + first));
         let item = |name: &str| ContractInvocation {
             entrypoint: name.into(),
             ..template.clone()
@@ -503,6 +656,15 @@ pub(super) fn execute(
             250_000,
         )?;
         fs::write(dir.join("call-limit.txt"), GAS.to_string())?;
+        if heap {
+            let memory = chain
+                .state()
+                .world_view()
+                .parameters()
+                .smart_contract()
+                .memory();
+            fs::write(dir.join("governed-memory.txt"), format!("{memory}\n"))?;
+        }
         fs::write(dir.join("calls.txt"), names.join("\n") + "\n")?;
         let view = chain.state().world_view();
         let mut closing = vec![];

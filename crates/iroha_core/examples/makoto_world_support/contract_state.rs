@@ -70,7 +70,7 @@ pub(super) fn selected() -> bool {
 }
 pub(super) fn permission(cfg: &mut TestChainConfig, account: &AccountId) {
     artifact_kinds::genesis(cfg).expect("artifact genesis parameters");
-    edges::genesis(cfg);
+    edges::genesis(cfg, account);
     if let Some(bytes) = writes::output_bytes() {
         use iroha_data_model::parameter::SmartContractParameter;
         cfg.genesis_parameters.push(Parameter::SmartContract(
