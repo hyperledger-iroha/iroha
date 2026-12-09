@@ -8,6 +8,14 @@
 //! `NetworkId` and the complete committed algorithm set, and never read or written by a caller
 //! with active Norito accounting. A miss prepares and verifies in full; no verdict depends on a
 //! record being present.
+//!
+//! Two ingress owners issue records, each only for an input whose own strict equation holds and
+//! from the chunk issuer of `gossiper::verify_ingress_ed25519_batches`: Torii for canonical
+//! decoded submissions (`DecodedVersionedSignedTransaction::record_verified_ed25519`) and
+//! transaction gossip for the inputs it checks in Ed25519 chunks
+//! (`AcceptedTransaction::record_verified_gossip_ed25519`). Block preparation reads them
+//! (`Ed25519EvidenceContext::get_single`): a block holding an envelope this node received by
+//! either route takes its metadata and equation from the record instead of preparing it again.
 
 use super::{
     AcceptedTransaction, DecodedVersionedSignedTransaction, PreparedTransactionMetadata,
@@ -76,10 +84,57 @@ static CACHE: LazyLock<[Mutex<Shard>; SHARDS]> =
     LazyLock::new(|| std::array::from_fn(|_| Mutex::default()));
 
 /// Serialize tests that need guaranteed retention of freshly populated node-local evidence.
+///
+/// While the returned guard lives, only its own thread inserts records. Every other test that
+/// admits gossip issues evidence for its own `State`, and an insert from another `State` resets
+/// the shard it lands in; such a concurrent test simply records nothing, which no verdict
+/// depends on.
 #[cfg(test)]
-pub(crate) fn isolate_ed25519_evidence() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn isolate_ed25519_evidence() -> isolation::EvidenceIsolation {
+    isolation::EvidenceIsolation::acquire()
+}
+
+#[cfg(test)]
+mod isolation {
+    use std::{
+        cell::Cell,
+        sync::{
+            Mutex, MutexGuard,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
     static SERIAL: Mutex<()> = Mutex::new(());
-    SERIAL.lock().unwrap_or_else(|err| err.into_inner())
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static HOLDER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Exclusive use of the process-wide evidence cache by one test thread.
+    pub(crate) struct EvidenceIsolation {
+        _serial: MutexGuard<'static, ()>,
+    }
+
+    impl EvidenceIsolation {
+        pub(super) fn acquire() -> Self {
+            let serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+            HOLDER.set(true);
+            ACTIVE.store(true, Ordering::SeqCst);
+            Self { _serial: serial }
+        }
+    }
+
+    impl Drop for EvidenceIsolation {
+        fn drop(&mut self) {
+            ACTIVE.store(false, Ordering::SeqCst);
+            HOLDER.set(false);
+        }
+    }
+
+    /// Whether an isolation is held by another thread.
+    pub(super) fn excludes_this_thread() -> bool {
+        ACTIVE.load(Ordering::SeqCst) && !HOLDER.get()
+    }
 }
 
 fn accounting_active() -> bool {
@@ -142,6 +197,12 @@ impl<'state> Ed25519EvidenceContext<'state> {
 
     fn insert(&self, state: &Arc<State>, signature: [u8; 64], record: Arc<Record>) {
         if let Ok(mut shard) = CACHE[usize::from(signature[0]) % SHARDS].lock() {
+            // Under the shard lock, so no insert that passed this check can follow an
+            // isolated test's own insert into the same shard.
+            #[cfg(test)]
+            if isolation::excludes_this_thread() {
+                return;
+            }
             if !std::ptr::eq(shard.owner.as_ptr(), state.as_ref()) {
                 shard.reset(Arc::downgrade(state));
             }
@@ -538,6 +599,88 @@ mod tests {
         assert_same_metadata(
             &retained,
             &AcceptedTransaction::prepare_signed_metadata(&signed),
+        );
+    }
+
+    #[test]
+    fn gossip_issuance_beyond_capacity_keeps_every_shard_bounded() {
+        let state = make_state();
+        let _cache = isolate_ed25519_evidence();
+        let policy = CryptoAdmissionPolicyV1::new(vec![Algorithm::Ed25519]).unwrap();
+        let signer = KeyPair::try_from_seed(vec![0x69; 32], Algorithm::Ed25519).unwrap();
+        let authority = AccountId::new(signer.public_key().clone());
+        let capacity = SHARDS * 2 * ENTRIES_PER_GENERATION;
+        // More distinct gossip inputs than every shard's two generations hold together.
+        let inputs = capacity + SHARDS * ENTRIES_PER_GENERATION / 4;
+        // Each input exactly as gossip ingress prepares it from its canonical frame.
+        let gossip_input = |index: usize| {
+            let signed = TransactionBuilder::new(
+                *state.network_id_ref(),
+                authority.clone(),
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([Log::new(Level::INFO, format!("bound {index}"))])
+            .sign(signer.private_key());
+            let entrypoint = TransactionEntrypoint::External(signed.clone());
+            let bytes = Arc::new(norito::encode_canonical(&entrypoint).unwrap());
+            let prepared = AcceptedTransaction::prepare_gossip_signed_metadata(
+                &signed,
+                entrypoint.hash(),
+                bytes,
+            );
+            (signed, prepared)
+        };
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        let ctx = Ed25519EvidenceContext::new(&state, &policy);
+        let mut last = None;
+        // Inputs are built on helper threads in blocks; every record is issued on this thread,
+        // which holds the isolation.
+        for block_start in (0..inputs).step_by(4_096) {
+            let block_end = (block_start + 4_096).min(inputs);
+            let built: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|worker| {
+                        scope.spawn(move || {
+                            (block_start + worker..block_end)
+                                .step_by(workers)
+                                .map(|index| (index, gossip_input(index)))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                let mut built: Vec<_> = handles
+                    .into_iter()
+                    .flat_map(|handle| handle.join().unwrap())
+                    .collect();
+                built.sort_unstable_by_key(|(index, _)| *index);
+                built
+            });
+            for (_, (signed, prepared)) in built {
+                assert!(
+                    AcceptedTransaction::record_verified_gossip_ed25519(
+                        &signed, &prepared, &state, &policy
+                    )
+                    .is_some()
+                );
+                last = Some(signed);
+            }
+        }
+        let mut held = 0;
+        for shard in CACHE.iter() {
+            let shard = shard.lock().unwrap();
+            assert!(shard.len() <= 2 * ENTRIES_PER_GENERATION);
+            held += shard.len();
+        }
+        assert!(
+            held <= capacity && held < inputs,
+            "{held} of {inputs} inputs held"
+        );
+        // The newest record is retained and still names exactly its envelope.
+        let last = last.unwrap();
+        let (retained, _) = ctx.get_single(&last).unwrap();
+        assert_same_metadata(
+            &retained,
+            &AcceptedTransaction::prepare_signed_metadata(&last),
         );
     }
 
