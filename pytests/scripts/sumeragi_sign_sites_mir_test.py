@@ -66,6 +66,7 @@ def test_inventory(gate, reducer_mir):
     assert {c: s[:3] for c, s in facts["sites"].items()} == {
         "intake::answer_probe": ("Echo", "echo_preimage", 5),
         "propose::send_proposal": ("Proposal", "prop_preimage", 1),
+        "timeout::attest_load": ("Load", "load_preimage", 7),
         "timeout::build_timeout": ("Timeout", "tmo_preimage", 4),
         "votes::record_vote": ("Commit", "vote_preimage", 3),
     }

@@ -1270,15 +1270,14 @@ impl World {
                 let key = committee
                     .get(entry.signer)
                     .ok_or("a TC entry outside the committee")?;
-                let msg = preimage::tmo_preimage(
-                    &tc.instance,
-                    &tc.epoch,
-                    tc.height,
-                    tc.view,
-                    entry.hq,
-                    &entry.load,
-                );
-                if !log.was_signed(key, &msg) {
+                let msg =
+                    preimage::tmo_preimage(&tc.instance, &tc.epoch, tc.height, tc.view, entry.hq);
+                let load = entry.loaded_since.map(|since| {
+                    preimage::load_preimage(&tc.instance, &tc.epoch, tc.height, tc.view, since)
+                });
+                if !log.was_signed(key, &msg)
+                    || load.is_some_and(|load| !log.was_signed(key, &load))
+                {
                     return Err(format!(
                         "a TC h {} v {} with a timeout never signed by #{}",
                         tc.height, tc.view, entry.signer
@@ -1431,16 +1430,15 @@ impl World {
         for (key, index) in self.own_index(r, tc.height) {
             if let Some(entry) = tc.entries.iter().find(|e| e.signer == index) {
                 out.push((
-                    key,
-                    preimage::tmo_preimage(
-                        &tc.instance,
-                        &tc.epoch,
-                        tc.height,
-                        tc.view,
-                        entry.hq,
-                        &entry.load,
-                    ),
+                    key.clone(),
+                    preimage::tmo_preimage(&tc.instance, &tc.epoch, tc.height, tc.view, entry.hq),
                 ));
+                if let Some(since) = entry.loaded_since {
+                    out.push((
+                        key,
+                        preimage::load_preimage(&tc.instance, &tc.epoch, tc.height, tc.view, since),
+                    ));
+                }
             }
         }
         if let Some(q) = &tc.high_pqc {

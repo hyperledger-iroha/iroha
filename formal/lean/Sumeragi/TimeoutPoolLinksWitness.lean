@@ -60,12 +60,10 @@ theorem carry0 : timeoutCarry ti (toView 0) = some (candOf (toQC rawQc)) := carr
 
 theorem emitted0' :
     buildTimeoutNormal CompiledTimeoutPool.qcView ctx0 ctx0 0 0 (toView 0)
-      (ownCarried (ownReserved safety0 0) (some rawQc)) (ownLoad (ownReserved safety0 0) [0]) sign0 = some vote0 :=
-  rfl
+      (ownCarried (ownReserved safety0 0) (some rawQc)) sign0 = some vote0 := rfl
 
 theorem inserted0 :
-    ownInserted (built ids0 ctx0 0 0 (ownCarried (ownReserved safety0 0) (some rawQc))
-      (ownLoad (ownReserved safety0 0) [0]) (some 77)) = some tv0 :=
+    ownInserted (built ids0 ctx0 0 0 (ownCarried (ownReserved safety0 0) (some rawQc)) (some (77, none))) = some tv0 :=
   rfl
 
 /-- The trace event of the call is the pooled vote's: the Timeout of view 0 carrying view 0. -/
@@ -78,12 +76,12 @@ theorem lock0_ev : CLock B D rawQc := Ev.lockStored rawQc j0 rfl j0_changed rout
 /-- **`Ev.poolOwn'`**: the own timeout step from the compiled call at its position. -/
 theorem pool_own' : Ev B D (.poolStep 0 (CompiledTimeoutPoolProgram.freshPool 4)
     (CompiledTimeoutPoolProgram.timeoutInsert (CompiledTimeoutPoolProgram.freshPool 4) tv0)) :=
-  poolOwn' 0 _ tv0 0 safety0 (some rawQc) ids0 (some 77) ctx0 0 0 sign0 vote0 emitted0' inserted0 rfl rfl logged0
+  poolOwn' 0 _ tv0 0 safety0 (some rawQc) ids0 (some (77, none)) ctx0 0 0 sign0 vote0 emitted0' inserted0 rfl rfl logged0
     at0 (fun _ h => by cases h; exact lock0_ev) (fun _ h => by cases h)
 
 /-- **`Ev.recordedOwn'`**: the reservation `sign_timeout(0)` writes. -/
 theorem recorded_own' : CRecorded B D (0, some rawQc) :=
-  recordedOwn' 0 safety0 (some rawQc) at0 (fun _ h => by cases h; exact lock0_ev) (fun _ h => by cases h) [0]
+  recordedOwn' 0 safety0 (some rawQc) at0 (fun _ h => by cases h; exact lock0_ev) (fun _ h => by cases h)
 
 /-- The lock's view bound at the position, derived. -/
 theorem lockView0 : ∀ qc, some rawQc = some qc → qc.fields.view ≤ 0 := at0.lockView
@@ -94,26 +92,25 @@ theorem at0V : TimeoutAtV (some rawQc) 0 := at0.toV
 /-- **`poolOwnV`**: the own step from the position without evidence. -/
 theorem pool_ownV : Ev B D (.poolStep 0 (CompiledTimeoutPoolProgram.freshPool 4)
     (CompiledTimeoutPoolProgram.timeoutInsert (CompiledTimeoutPoolProgram.freshPool 4) tv0)) :=
-  poolOwnV 0 _ tv0 0 safety0 (some rawQc) ids0 (some 77) ctx0 0 0 sign0 vote0 emitted0' inserted0 rfl rfl logged0
+  poolOwnV 0 _ tv0 0 safety0 (some rawQc) ids0 (some (77, none)) ctx0 0 0 sign0 vote0 emitted0' inserted0 rfl rfl logged0
     at0V (fun _ h => by cases h; exact lock0_ev) (fun _ h => by cases h)
 
 /-- **`recordedOwnV`**: the reservation from the position without evidence. -/
 theorem recorded_ownV : CRecorded B D (0, some rawQc) :=
-  recordedOwnV 0 safety0 (some rawQc) at0V (fun _ h => by cases h; exact lock0_ev) (fun _ h => by cases h) [0]
+  recordedOwnV 0 safety0 (some rawQc) at0V (fun _ h => by cases h; exact lock0_ev) (fun _ h => by cases h)
 
 /-- **`CompiledTimeoutLink.own_step`**: the soundness case of the own insertion, with the
 lock's soundness from its evidence. -/
 theorem own_step0 : CompiledTimeoutPool.PoolStep (qcSetting B) (tcSetting B) D B.verify B.vreached 0
     (CompiledTimeoutPoolProgram.freshPool 4)
     (CompiledTimeoutPoolProgram.timeoutInsert (CompiledTimeoutPoolProgram.freshPool 4) tv0) :=
-  own_step _ tv0 0 safety0 (some rawQc) ids0 (some 77) ctx0 0 0 sign0 vote0 emitted0' inserted0 rfl rfl logged0
+  own_step _ tv0 0 safety0 (some rawQc) ids0 (some (77, none)) ctx0 0 0 sign0 vote0 emitted0' inserted0 rfl rfl logged0
     at0V (fun _ h => by cases h; exact Ev.sound lock0_ev) (fun _ h => by cases h)
 
 /-- **`CompiledTimeoutLink.own_recorded`**: the reservation `sign_timeout(0)` writes carries a
 sound Prepare QC not above view 0. -/
 theorem own_recorded0 : CompiledTimeoutPool.RecordCarried H (0, some rawQc) :=
   own_recorded 0 safety0 (some rawQc) at0V (fun _ h => by cases h; exact Ev.sound lock0_ev) (fun _ h => by cases h)
-    [0]
 
 /-! ## The restored step -/
 
@@ -146,13 +143,13 @@ theorem restart0 : RestartRead B D ev xR :=
 theorem restart0_run : Run B D ev := restart0.run
 
 theorem inserted_restored :
-    restoreInserted xR.timeout (fun v q l => built ids0 ctx0 0 v q l (some 77)) true = some tv0 := rfl
+    restoreInserted xR.timeout (fun v q => built ids0 ctx0 0 v q (some (77, none))) true = some tv0 := rfl
 
 /-- **`Ev.poolRestored'`**: `restore_round`'s pooled timeout, with `RestoredDurable` derived from
 the restart. -/
 theorem pool_restored' : Ev B D (.poolStep 0 (CompiledTimeoutPoolProgram.freshPool 4)
     (CompiledTimeoutPoolProgram.timeoutInsert (CompiledTimeoutPoolProgram.freshPool 4) tv0)) :=
-  poolRestored' 0 _ tv0 rinR ⟨0, some rawQc, [0]⟩ rfl (fun _ h => by cases h; exact qcBridge) ids0 (some 77) true
+  poolRestored' 0 _ tv0 rinR ⟨0, some rawQc⟩ rfl (fun _ h => by cases h; exact qcBridge) ids0 (some (77, none)) true
     ctx0 ctx0 0 0 sign0 vote0 rfl inserted_restored rfl rfl
     (fun k mem _ => by
       obtain rfl : (0 : Nat) = k := Option.some.inj mem
@@ -164,7 +161,7 @@ theorem durableRead0 : DurableRead ev xR := restart0.toDurable
 /-- **`poolRestoredV`**: the restored step from the durable read without evidence. -/
 theorem pool_restoredV : Ev B D (.poolStep 0 (CompiledTimeoutPoolProgram.freshPool 4)
     (CompiledTimeoutPoolProgram.timeoutInsert (CompiledTimeoutPoolProgram.freshPool 4) tv0)) :=
-  poolRestoredV 0 _ tv0 rinR ⟨0, some rawQc, [0]⟩ rfl (fun _ h => by cases h; exact qcBridge) ids0 (some 77) true
+  poolRestoredV 0 _ tv0 rinR ⟨0, some rawQc⟩ rfl (fun _ h => by cases h; exact qcBridge) ids0 (some (77, none)) true
     ctx0 ctx0 0 0 sign0 vote0 rfl inserted_restored rfl rfl
     (fun k mem _ => by
       obtain rfl : (0 : Nat) = k := Option.some.inj mem
@@ -177,7 +174,7 @@ theorem record_recOf (x : SafetyRecord) : (EntryCases.recOf x).timeout = x.timeo
 
 /-- `durable`, derived for this instance. -/
 theorem durable0 : CompiledTimeoutPool.RestoredDurable C4 H tv0 :=
-  restored_durable (C := C4) (H := H) (me := 0) (x := xR) (rt := ⟨0, some rawQc, [0]⟩)
+  restored_durable (C := C4) (H := H) (me := 0) (x := xR) (rt := ⟨0, some rawQc⟩)
     (fun k mem _ => by
       obtain rfl : (0 : Nat) = k := Option.some.inj mem
       exact durableRead0)

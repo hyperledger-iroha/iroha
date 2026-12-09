@@ -276,9 +276,9 @@ impl Topology {
 
     /// `skipped_leaders` of a fresh block first proposed in `origin_view` and justified by
     /// `justify = TC(origin_view − 1)` (§2.1): `[L(h, x) for x in 0..min(origin_view, a_h)
-    /// if c(L(h, x)) ≥ f + 1]`, where `c(m)` is the number of `justify` entries whose signed
-    /// load has bit `m` ([`TimeoutCert::load_count`]). Without a justification (view 0) it is
-    /// empty.
+    /// if c(x) ≥ f + 1]`, where `c(x)` is the number of `justify` entries whose attested run
+    /// contains a view led by `L(h, x)` ([`TimeoutCert::load_count`]). Without a justification
+    /// (view 0) it is empty.
     pub fn skipped_leaders(
         &self,
         origin_view: u64,
@@ -288,13 +288,11 @@ impl Topology {
         let Some(tc) = justify else {
             return Vec::new();
         };
-        let count = usize::try_from(origin_view)
-            .unwrap_or(usize::MAX)
-            .min(self.nd.len());
-        (0..count)
-            .map(|x| self.leader(u64::try_from(x).unwrap_or(u64::MAX)))
+        let a = u64::try_from(self.nd.len()).unwrap_or(u64::MAX);
+        (0..origin_view.min(a))
             // MLA2: every failed leader is named whatever the TC attests (the former rule).
-            .filter(|&member| cfg!(sumeragi_mutation = "MLA2") || tc.load_count(member) > f)
+            .filter(|&x| cfg!(sumeragi_mutation = "MLA2") || tc.load_count(x, a) > f)
+            .map(|x| self.leader(x))
             .collect()
     }
 
@@ -548,19 +546,19 @@ mod tests {
     }
 
     /// A TC of `view` whose entry `i` (signer `i`) signed load `loads[i]`; unsigned fixture.
-    fn tc_loads(n: usize, view: u64, loads: &[&[u32]]) -> TimeoutCert {
+    fn tc_loads(view: u64, runs: &[Option<u64>]) -> TimeoutCert {
         TimeoutCert {
             epoch: crate::testing::TEST_EPOCH.id,
             instance: I,
             height: 1,
             view,
-            entries: loads
+            entries: runs
                 .iter()
                 .enumerate()
-                .map(|(i, load)| crate::message::TcEntry {
+                .map(|(i, since)| crate::message::TcEntry {
                     signer: index_of(i),
                     hq: None,
-                    load: Bitmap::from_indices(n, load.iter().copied()).unwrap(),
+                    loaded_since: *since,
                 })
                 .collect(),
             agg_sig: AggregateSignature([0; SIGNATURE_LEN]),
@@ -736,29 +734,37 @@ mod tests {
     #[test]
     fn skipped_leaders_list() {
         let c = committee(7); // f = 2, q = 5
+        // nd = [0, 1, 2, 4, 5, 6], a_h = 6, L(3, x) = 4, 5, 6, 0, 1, 2 for x = 0 … 5.
         let t = Topology::from_parts(identity(7), &[3], 3).unwrap();
-        let every: &[u32] = &[0, 1, 2, 3, 4, 5, 6];
-        let loaded = tc_loads(7, 1, &[every; 5]);
+        let loaded = tc_loads(1, &[Some(0); 5]);
         assert!(t.skipped_leaders(0, None, 2).is_empty());
         assert!(t.skipped_leaders(2, None, 2).is_empty());
         assert_eq!(t.skipped_leaders(2, Some(&loaded), 2), vec![4, 5]);
         // Capped at a_h = 6.
+        let long = tc_loads(u64::MAX - 1, &[Some(0); 5]);
         assert_eq!(
-            t.skipped_leaders(u64::MAX, Some(&loaded), 2),
+            t.skipped_leaders(u64::MAX, Some(&long), 2),
             vec![4, 5, 6, 0, 1, 2]
         );
         assert_eq!(
             t.skipped_leader_keys(&c, 2, Some(&loaded)),
             vec![key(5), key(6)]
         );
-        // `c(m) ≥ f + 1`: leader 4 attested by 3 entries, leader 5 by exactly f = 2.
-        let marginal = tc_loads(7, 1, &[&[4, 5], &[4, 5], &[4], &[], &[]]);
-        assert_eq!(t.skipped_leaders(2, Some(&marginal), 2), vec![4]);
-        // An idle TC names nobody, and bits of other members never count.
-        let idle = tc_loads(7, 1, &[&[], &[], &[0, 1], &[6], &[]]);
+        // `c(x) ≥ f + 1`: view 1 (leader 5) attested by 3 entries, view 0 by exactly f = 2.
+        let marginal = tc_loads(1, &[Some(0), Some(0), Some(1), None, None]);
+        assert_eq!(t.skipped_leaders(2, Some(&marginal), 2), vec![5]);
+        assert_eq!(marginal.load_count(0, 6), 2);
+        assert_eq!(marginal.load_count(1, 6), 3);
+        // An idle TC names nobody.
+        let idle = tc_loads(1, &[None; 5]);
         assert!(t.skipped_leaders(2, Some(&idle), 2).is_empty());
-        assert_eq!(marginal.load_count(5), 2);
-        assert_eq!(marginal.load_count(3), 0);
+        // Runs past a_h wrap: views 6 and 7 are led by L(h, 0) and L(h, 1).
+        let wrapped = tc_loads(7, &[Some(6), Some(6), Some(7), Some(7), Some(7)]);
+        assert_eq!(t.skipped_leaders(8, Some(&wrapped), 2), vec![5]);
+        assert_eq!(wrapped.load_count(0, 6), 2);
+        assert_eq!(wrapped.load_count(1, 6), 5);
+        let all = tc_loads(7, &[Some(2); 5]);
+        assert_eq!(t.skipped_leaders(8, Some(&all), 2), vec![4, 5, 6, 0, 1, 2]);
     }
 
     #[test]

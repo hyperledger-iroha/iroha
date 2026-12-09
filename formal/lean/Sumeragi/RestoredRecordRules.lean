@@ -164,7 +164,7 @@ theorem tcAccepted {S : VerifierContracts.QcSetting C H} {T : VerifierContracts.
   obtain ⟨run, seen⟩ := bridge cfg hc ok
   rw [height] at run seen
   have distinct : tc.entries.Pairwise (fun a b => a.signer ≠ b.signer) := by
-    obtain ⟨-, -, -, -, g, sc, -⟩ := CompiledTcVerifier.verifyTcInner_ok run
+    obtain ⟨-, -, -, -, g, l, sc, -⟩ := CompiledTcVerifier.verifyTcInner_ok run
     exact (CompiledTcVerifier.scan_ok sc).2.1.imp (fun h => Nat.ne_of_lt h)
   exact ⟨tc, height, CompiledTcVerifier.denote_denotes C.unique distinct true, run, seen⟩
 

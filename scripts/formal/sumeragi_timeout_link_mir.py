@@ -17,8 +17,8 @@ MIR, the value flow from the reads of one call to the `TimeoutVote` handed to `t
   and the payload of its `Some` moved unchanged into `timeout_insert`;
 * `build_timeout(me, w, carried)`: the `TimeoutVote` aggregate of the normal return (the
   instance, the epoch identity, the height read after `Core::sign`, `view: w`, `high_pqc:
-  carried`, `signer: me.index`, the signature `sign(..)?` returned) and the `None` return when
-  `sign` fails;
+  carried`, `signer: me.index`, the signature and `loaded_since` that `attest_load(me, w, share)`
+  returned for the share `sign(..)?` returned, §2.1) and the `None` return when `sign` fails;
 * `restore_round(record)`: `record.timeout.clone().and_then(|t| self.build_timeout(me, t.view,
   t.high_pqc))`, then `.filter(|_| self.same_height(h0))`, its payload handed to
   `timeout_insert`; the record parameter is never written or mutably borrowed.
@@ -72,9 +72,9 @@ def require(test, detail):
 LAYOUTS = {
     "Core": {"instance": 3, "height": 20, "cfg": 22, "safety": 32, "high_pqc": 56},
     "SafetyRecord": {"timeout": 9},
-    "RecordedTimeout": {"view": 0, "high_pqc": 1, "load": 2},
+    "RecordedTimeout": {"view": 0, "high_pqc": 1},
     "TimeoutVote": {"instance": 0, "epoch": 1, "height": 2, "view": 3, "high_pqc": 4, "signer": 5, "sig": 6,
-                    "load": 7},
+                    "loaded_since": 7},
     "Me": {"slot": 0, "index": 1},
     "HeightConfig": {"epoch": 0},
     "EpochId": {"epoch": 0, "context": 1},
@@ -198,8 +198,7 @@ def _render_closure(params, ret, graph):
 # The reviewed flows
 
 SIGN = ("timeout.rs", "sign_timeout", "_1: &mut Core, _2: u64")
-BUILD = ("timeout.rs", "build_timeout",
-         "_1: &mut Core, _2: Me, _3: u64, _4: std::option::Option<Qc>, _5: types::Bitmap")
+BUILD = ("timeout.rs", "build_timeout", "_1: &mut Core, _2: Me, _3: u64, _4: std::option::Option<Qc>")
 RESTORE = ("restart.rs", "restore_round", "_1: &mut Core, _2: SafetyRecord")
 SIGN_CLOSURE = "{closure sign_timeout::{closure#%d}}"
 RESTORE_CLOSURE = "{closure restore_round::{closure#%d}}"
@@ -220,53 +219,47 @@ def _sign_chain():
         "_12": f"{l1} {{ w: move _13 }}",
         "_8": f"O::<&RecordedTimeout>::filter::<{l1}>(move _9, move _12)",
         "_7": "O::<&RecordedTimeout>::cloned(move _8)",
-        "_35": "move _7",
-        "_37": "&(*_1)",
-        "_36": f"{l4} {{ self: move _37 }}",
-        "_39": "&(*_1)",
-        "_38": f"{l5} {{ self: move _39 }}",
-        "_34": f"O::<RecordedTimeout>::map_or_else::<(O<Qc>, types::Bitmap), {l4}, {l5}>(move _35, move _36, move _38)",
-        "_32": "move (_34.0: O<message::Qc>)",
-        "_33": "move (_34.1: types::Bitmap)",
-        "_41": "move _32",
-        "_40": f"O::<Qc>::filter::<{l6}>(move _41, const ZeroSized: {l6})",
-        "_43": f"&mut ((*_1).{core['safety']}: O<safety::SafetyRecord>)",
-        "_42": "O::<SafetyRecord>::as_mut(move _43)",
-        "_44": "discriminant(_42)",
-        "_45": "move ((_42 as Some).0: &mut safety::SafetyRecord)",
-        "_49": "&_40",
-        "_48": "<O<Qc> as Clone>::clone(move _49)",
-        "_51": "&_33",
-        "_50": "<types::Bitmap as Clone>::clone(move _51)",
-        "_47": "RecordedTimeout { view: copy _2, high_pqc: move _48, load: move _50 }",
-        "_46": "O::<RecordedTimeout>::Some(move _47)",
-        "_55": "move _40",
-        "_56": "move _33",
-        "_54": "timeout::<impl Core>::build_timeout(copy _1, copy _3, copy _2, move _55, move _56)",
-        "_57": "discriminant(_54)",
-        "_53": "move ((_54 as Some).0: message::TimeoutVote)",
-        "_70": "move _53",
-        "_69": "timeout::<impl Core>::timeout_insert(copy _1, move _70)",
+        "_34": "move _7",
+        "_36": f"&((*_1).{core['high_pqc']}: O<message::Qc>)",
+        "_35": f"{l4} {{ self: move _36 }}",
+        "_33": f"O::<RecordedTimeout>::map_or_else::<O<Qc>, {l4}, {l5}>(move _34, move _35, const ZeroSized: {l5})",
+        "_32": f"O::<Qc>::filter::<{l6}>(move _33, const ZeroSized: {l6})",
+        "_38": f"&mut ((*_1).{core['safety']}: O<safety::SafetyRecord>)",
+        "_37": "O::<SafetyRecord>::as_mut(move _38)",
+        "_39": "discriminant(_37)",
+        "_40": "move ((_37 as Some).0: &mut safety::SafetyRecord)",
+        "_44": "&_32",
+        "_43": "<O<Qc> as Clone>::clone(move _44)",
+        "_42": "RecordedTimeout { view: copy _2, high_pqc: move _43 }",
+        "_41": "O::<RecordedTimeout>::Some(move _42)",
+        "_48": "move _32",
+        "_47": "timeout::<impl Core>::build_timeout(copy _1, copy _3, copy _2, move _48)",
+        "_49": "discriminant(_47)",
+        "_46": "move ((_47 as Some).0: message::TimeoutVote)",
+        "_62": "move _46",
+        "_61": "timeout::<impl Core>::timeout_insert(copy _1, move _62)",
     }
 
 
 def _build_chain():
     core, cfg, me = LAYOUTS["Core"], LAYOUTS["HeightConfig"], LAYOUTS["Me"]
     return {
-        "_14": "<O<Signature> as Try>::branch(move _15)",
-        "_21": "discriminant(_14)",
-        "_22": "copy ((_14 as Continue).0: types::Signature)",
-        "_24": f"copy ((*_1).{core['instance']}: types::Hash32)",
+        "_12": "<O<Signature> as Try>::branch(move _13)",
+        "_19": "discriminant(_12)",
+        "_20": "copy ((_12 as Continue).0: types::Signature)",
+        "_23": "timeout::<impl Core>::attest_load(copy _1, copy _2, copy _3, copy _20)",
+        "_21": "copy (_23.0: types::Signature)",
+        "_22": "copy (_23.1: O<u64>)",
+        "_25": f"copy ((*_1).{core['instance']}: types::Hash32)",
         "_31": f"no_retag copy (((*_1).{core['cfg']}: types::HeightConfig).{cfg['epoch']}: "
                "std::boxed::Box<types::EpochConfig>)",
-        "_35": "copy (_31.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute)",
-        "_25": "copy ((*_35).1: types::EpochId)",
-        "_26": f"copy ((*_1).{core['height']}: u64)",
-        "_27": "move _4",
-        "_28": f"copy (_2.{me['index']}: u32)",
-        "_29": "move _5",
-        "_23": "TimeoutVote { instance: move _24, epoch: move _25, height: move _26, view: copy _3, "
-               "high_pqc: move _27, signer: move _28, sig: copy _22, load: move _29 }",
+        "_34": "copy (_31.0: std::ptr::Unique<types::EpochConfig>) as *const types::EpochConfig (BoxDerefTransmute)",
+        "_26": "copy ((*_34).1: types::EpochId)",
+        "_27": f"copy ((*_1).{core['height']}: u64)",
+        "_28": "move _4",
+        "_29": f"copy (_2.{me['index']}: u32)",
+        "_24": "TimeoutVote { instance: move _25, epoch: move _26, height: move _27, view: copy _3, "
+               "high_pqc: move _28, signer: move _29, sig: copy _21, loaded_since: copy _22 }",
     }
 
 
@@ -294,28 +287,21 @@ def _restore_chain():
 def _closures():
     rec_t = LAYOUTS["SafetyRecord"]["timeout"]
     view, high = LAYOUTS["RecordedTimeout"]["view"], LAYOUTS["RecordedTimeout"]["high_pqc"]
-    load = LAYOUTS["RecordedTimeout"]["load"]
-    core_high = LAYOUTS["Core"]["high_pqc"]
     return {
         ("timeout.rs", "sign_timeout::{closure#0}"): f"""(_1: {SIGN_CLOSURE % 0}, _2: &SafetyRecord) -> O<&RecordedTimeout>
 bb0: _3 = &((*_2).{rec_t}: O<safety::RecordedTimeout>); | _0 = O::<RecordedTimeout>::as_ref(move _3) -> [return: bb1, unwind continue];
 bb1: return;""",
         ("timeout.rs", "sign_timeout::{closure#1}"): f"""(_1: {SIGN_CLOSURE % 1}, _2: &&RecordedTimeout) -> bool
 bb0: _5 = no_retag copy (*_2); | _3 = copy ((*_5).{view}: u64); | _6 = no_retag copy (_1.0: &u64); | _4 = copy (*_6); | _0 = @reserved(move _3, move _4); | return;""",
-        ("timeout.rs", "sign_timeout::{closure#4}"): f"""(_1: {SIGN_CLOSURE % 4}) -> (O<Qc>, types::Bitmap)
-bb0: _5 = no_retag copy (_1.0: &machine::Core); | _3 = &((*_5).{core_high}: O<message::Qc>); | _2 = <O<Qc> as Clone>::clone(move _3) -> [return: bb1, unwind continue];
-bb1: _6 = no_retag copy (_1.0: &machine::Core); | _4 = Core::current_load(copy _6) -> [return: bb2, unwind: bb3];
-bb2: _0 = (move _2, move _4); | return;
-bb3: drop(_2) -> [return: bb4, unwind terminate(cleanup)];
-bb4: resume;""",
-        ("timeout.rs", "sign_timeout::{closure#5}"): f"""(_1: {SIGN_CLOSURE % 5}, _2: RecordedTimeout) -> (O<Qc>, types::Bitmap)
-bb0: _5 = const false; | _5 = const true; | _5 = const false; | _3 = move (_2.{load}: types::Bitmap); | _4 = move (_2.{high}: O<message::Qc>); | _0 = (move _4, copy _3); | switchInt(copy _5) -> [0: bb1, otherwise: bb2];
-bb1: return;
-bb2: drop((_2.{load}: types::Bitmap)) -> [return: bb1, unwind continue];""",
+        ("timeout.rs", "sign_timeout::{closure#4}"): f"""(_1: {SIGN_CLOSURE % 4}) -> O<Qc>
+bb0: _2 = no_retag copy (_1.0: &O<message::Qc>); | _0 = <O<Qc> as Clone>::clone(copy _2) -> [return: bb1, unwind continue];
+bb1: return;""",
+        ("timeout.rs", "sign_timeout::{closure#5}"): f"""(_1: {SIGN_CLOSURE % 5}, _2: RecordedTimeout) -> O<Qc>
+bb0: _0 = move (_2.{high}: O<message::Qc>); | return;""",
         ("timeout.rs", "sign_timeout::{closure#6}"): f"""(_1: {SIGN_CLOSURE % 6}, _2: &Qc) -> bool
 bb0: _0 = Not(const @kept); | return;""",
         ("restart.rs", "restore_round::{closure#2}"): f"""(_1: {RESTORE_CLOSURE % 2}, _2: RecordedTimeout) -> O<TimeoutVote>
-bb0: _7 = no_retag copy (_1.0: &mut machine::Core); | _8 = no_retag copy (_1.1: &machine::Me); | _3 = copy (*_8); | _4 = copy (_2.{view}: u64); | _5 = move (_2.{high}: O<message::Qc>); | _6 = move (_2.{load}: types::Bitmap); | _0 = timeout::<impl Core>::build_timeout(copy _7, move _3, move _4, move _5, move _6) -> [return: bb1, unwind continue];
+bb0: _6 = no_retag copy (_1.0: &mut machine::Core); | _7 = no_retag copy (_1.1: &machine::Me); | _3 = copy (*_7); | _4 = copy (_2.{view}: u64); | _5 = move (_2.{high}: O<message::Qc>); | _0 = timeout::<impl Core>::build_timeout(copy _6, move _3, move _4, move _5) -> [return: bb1, unwind continue];
 bb1: return;""",
         ("restart.rs", "restore_round::{closure#7}"): f"""(_1: {RESTORE_CLOSURE % 7}, _2: &TimeoutVote) -> bool
 bb0: _4 = no_retag copy (_1.0: &machine::Core); | _5 = no_retag copy (_1.1: &u64); | _3 = copy (*_5); | _0 = Core::same_height(copy _4, move _3) -> [return: bb1, unwind continue];
@@ -344,27 +330,27 @@ def extracted(mir):
         require(actual == expected, f"unreviewed {name} MIR")
     # `sign_timeout`: reservation, carried QC, record write, build and insertion.
     _, _, graph = _function(mir, *SIGN)
-    where = _flow("sign_timeout", graph, _sign_chain(), through=("_45",))
+    where = _flow("sign_timeout", graph, _sign_chain(), through=("_40",))
     _parameters("sign_timeout", graph, ("_2",))
-    _entered("sign_timeout", graph, where["_53"], "_57", "1")
-    _entered("sign_timeout", graph, where["_45"], "_44", "1")
+    _entered("sign_timeout", graph, where["_46"], "_49", "1")
+    _entered("sign_timeout", graph, where["_40"], "_39", "1")
     _entered("sign_timeout", graph, where["_3"], "_6", "1")
-    record = f"((*_45).{LAYOUTS['SafetyRecord']['timeout']}: O<safety::RecordedTimeout>)"
-    writes = [row for _, rows in graph.values() for row in rows if row.startswith("((*_45)")]
-    require(writes and all(row == f"{record} = move _46;" for row in writes), "sign_timeout: record write")
+    record = f"((*_40).{LAYOUTS['SafetyRecord']['timeout']}: O<safety::RecordedTimeout>)"
+    writes = [row for _, rows in graph.values() for row in rows if row.startswith("((*_40)")]
+    require(writes and all(row == f"{record} = move _41;" for row in writes), "sign_timeout: record write")
     inserts = [row for _, rows in graph.values() for row in rows if "::timeout_insert(" in row]
     require(len(inserts) == 1, "sign_timeout: one timeout_insert")
     # `build_timeout`: the vote of the normal return, `None` when `sign` fails.
     _, _, graph = _function(mir, *BUILD)
     where = _flow("build_timeout", graph, _build_chain())
-    _parameters("build_timeout", graph, ("_2", "_3", "_4", "_5"))
-    _entered("build_timeout", graph, where["_22"], "_21", "0")
+    _parameters("build_timeout", graph, ("_2", "_3", "_4"))
+    _entered("build_timeout", graph, where["_20"], "_19", "0")
     returns = _assignments(graph).get("_0", [])
     require(sorted(rhs for _, rhs in returns) == sorted([
         "<O<TimeoutVote> as FromResidual<O<Infallible>>>::from_residual(const O::<Infallible>::None)",
-        "O::<TimeoutVote>::Some(move _23)"]), "build_timeout: return values")
+        "O::<TimeoutVote>::Some(move _24)"]), "build_timeout: return values")
     residual = next(label for label, rhs in returns if "from_residual" in rhs)
-    _entered("build_timeout", graph, residual, "_21", "1")
+    _entered("build_timeout", graph, residual, "_19", "1")
     # `restore_round`: the record's timeout rebuilt, filtered by `same_height(h0)`, inserted.
     _, _, graph = _function(mir, *RESTORE)
     where = _flow("restore_round", graph, _restore_chain())
@@ -394,15 +380,13 @@ every local on the path is assigned once, by the reviewed right-hand side, and n
 borrowed or written through; a payload is read only on the `Some` arm of its discriminant.
 
 * `sign_timeout(w)`: `ownReserved` from `Core.safety` at entry, `ownCarried` with `Core.high_pqc`
-  and `ownLoad` with `current_load()` where `map_or_else` runs (after `advance_to`),
-  `ownRecorded` written into the safety record when there is one, `build_timeout(me, w,
-  carried, load)` (`buildVote`), and `timeout_insert(t)` exactly when it returned `Some(t)`
-  (`ownInserted`). The recorded and the signed load are the one local the pair's second
-  component is moved into.
-* `build_timeout(me, w, carried, load)`: `None` when `Core::sign(..)?` fails, else the aggregate
-  with `Core.instance`, `cfg.epoch.id` (`EpochId` is `(epoch, epochContext)`) and `Core.height`
-  read after `sign`, `view: w`, `high_pqc: carried`, `signer: me.index`, the signature and
-  `load`.
+  where `map_or_else` runs (after `advance_to`), `ownRecorded` written into the safety record
+  when there is one, `build_timeout(me, w, carried)` (`buildVote`), and `timeout_insert(t)`
+  exactly when it returned `Some(t)` (`ownInserted`).
+* `build_timeout(me, w, carried)`: `None` when `Core::sign(..)?` fails, else the aggregate with
+  `Core.instance`, `cfg.epoch.id` (`EpochId` is `(epoch, epochContext)`) and `Core.height`
+  read after `sign` and `attest_load`, `view: w`, `high_pqc: carried`, `signer: me.index`, and
+  the signature and run start `attest_load(me, w, share)` returned (`attested`, [obs]).
 * `restore_round(record)`: `restoreInserted` over `record.timeout`; `build` is the observed
   `build_timeout(me, ·, ·)` call and `same` the observed `same_height(h0)`.
 
@@ -419,34 +403,28 @@ open CompiledRecordCheck (SafetyRecord RecordedTimeout)
 def ownReserved (safety : Option SafetyRecord) (w : UInt64) : Option RecordedTimeout :=
   (safety.bind (·.timeout)).filter (fun t => decide (t.view {op} w))
 
-/-- `reserved.map_or_else(|| (self.high_pqc.clone(), ..), |t| (t.high_pqc, ..)).0.filter(|_| ..)`:
-the carried QC, with `high` the `Core.high_pqc` that `map_or_else` clones. -/
+/-- `reserved.map_or_else(|| self.high_pqc.clone(), |t| t.high_pqc).filter(|_| ..)`: the carried
+QC, with `high` the `Core.high_pqc` that `map_or_else` clones. -/
 def ownCarried (reserved : Option RecordedTimeout) (high : Option Qc) : Option Qc :=
   (match reserved with
    | none => high
    | some t => t.highPqc).filter (fun _ => !{kept})
 
-/-- The pair's second component: the reserved record's `load`, else `current_load()`. -/
-def ownLoad (reserved : Option RecordedTimeout) (current : List UInt8) : List UInt8 :=
-  match reserved with
-  | none => current
-  | some t => t.load
+/-- `RecordedTimeout {{ view: w, high_pqc: carried.clone() }}`: the reservation `sign_timeout`
+writes through `self.safety.as_mut()`. -/
+def ownRecorded (w : UInt64) (carried : Option Qc) : RecordedTimeout := ⟨w, carried⟩
 
-/-- `RecordedTimeout {{ view: w, high_pqc: carried.clone(), load: load.clone() }}`: the reservation
-`sign_timeout` writes through `self.safety.as_mut()`. -/
-def ownRecorded (w : UInt64) (carried : Option Qc) (load : List UInt8) : RecordedTimeout :=
-  ⟨w, carried, load⟩
-
-/-- `build_timeout(me, w, carried, load)`: `None` when `sign` returned `None`, else `TimeoutVote
-{{ instance, epoch, height, view: w, high_pqc: carried, signer: me.index, sig, load }}`. -/
+/-- `build_timeout(me, w, carried)`: `None` when `sign` returned `None`, else `TimeoutVote
+{{ instance, epoch, height, view: w, high_pqc: carried, signer: me.index, sig, loaded_since }}`
+with `(sig, loaded_since)` what `attest_load(me, w, share)` returned for the share. -/
 def buildVote (instanceId : VotePreimage.Hash32) (epoch : UInt64) (epochContext : VotePreimage.Hash32)
-    (height : UInt64) (index : UInt32) (w : UInt64) (carried : Option Qc) (load : List UInt8)
-    (signature : Option Nat) : Option TimeoutVote :=
-  match signature with
+    (height : UInt64) (index : UInt32) (w : UInt64) (carried : Option Qc)
+    (attested : Option (Nat × Option UInt64)) : Option TimeoutVote :=
+  match attested with
   | none => none
-  | some sig =>
+  | some (sig, since) =>
     some {{ instanceId := instanceId, epoch := epoch, epochContext := epochContext, height := height,
-            view := w, highPqc := carried, signer := index.toNat, sig := sig, load := load }}
+            view := w, highPqc := carried, signer := index.toNat, sig := sig, loadedSince := since }}
 
 /-- `sign_timeout`'s `timeout_insert(t)`: reached exactly when `build_timeout` returned
 `Some(t)`, with that `t` moved unchanged. -/
@@ -456,10 +434,10 @@ def ownInserted (built : Option TimeoutVote) : Option TimeoutVote :=
   | some t => some t
 
 /-- `restore_round`'s `timeout_insert(t)`: `record.timeout.clone().and_then(|t|
-self.build_timeout(me, t.view, t.high_pqc, t.load)).filter(|_| self.same_height(h0))`. -/
-def restoreInserted (timeout : Option RecordedTimeout)
-    (build : UInt64 → Option Qc → List UInt8 → Option TimeoutVote) (same : Bool) : Option TimeoutVote :=
-  (timeout.bind fun t => build t.view t.highPqc t.load).filter (fun _ => same)
+self.build_timeout(me, t.view, t.high_pqc)).filter(|_| self.same_height(h0))`. -/
+def restoreInserted (timeout : Option RecordedTimeout) (build : UInt64 → Option Qc → Option TimeoutVote)
+    (same : Bool) : Option TimeoutVote :=
+  (timeout.bind fun t => build t.view t.highPqc).filter (fun _ => same)
 
 end Sumeragi.CompiledTimeoutLinkProgram
 """

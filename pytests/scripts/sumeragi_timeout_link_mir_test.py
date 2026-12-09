@@ -84,8 +84,8 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, monkeypatch):
     (CARRY_LOCK, "_0 = <std::option::Option<Qc> as Clone>::clone(copy _2)",
      "_0 = <std::option::Option<Qc> as Default>::default()"),
     # The vote carries no QC, or the view as its height.
-    (BUILD, "view: copy _3, high_pqc: move _25", "view: copy _3, high_pqc: const std::option::Option::<Qc>::None"),
-    (BUILD, "_24 = copy ((*_1).20: u64);", "_24 = copy ((*_1).21: u64);"),
+    (BUILD, "view: copy _3, high_pqc: move _28", "view: copy _3, high_pqc: const std::option::Option::<Qc>::None"),
+    (BUILD, "_27 = copy ((*_1).20: u64);", "_27 = copy ((*_1).21: u64);"),
     # The restored insertion bypasses the `same_height(h0)` filter, or rebuilds without the QC.
     (RESTORE, "timeout_insert(copy _1, copy _123)", "timeout_insert(copy _1, copy _40)"),
     (RESTORE_BUILD, "_5 = move (_2.1: std::option::Option<message::Qc>);", "_5 = const std::option::Option::<Qc>::None;"),
@@ -117,8 +117,8 @@ def test_record_write_is_caught_by_the_own_check(gate, reducer_mir):
     (SIGN, "_48 = move _32;", "_48 = move _33;", "sign_timeout: _48 = move _33"),
     (SIGN, "switchInt(move _49) -> [1: bb27, 0: bb28, otherwise: bb50];",
      "switchInt(move _49) -> [0: bb27, 1: bb28, otherwise: bb50];", "sign_timeout: bb27 is not arm 1"),
-    (BUILD, "_24 = copy ((*_1).20: u64);", "_24 = copy ((*_1).21: u64);", "build_timeout: _24"),
-    (BUILD, "_25 = move _4;", "_25 = const std::option::Option::<Qc>::None;", "build_timeout: _25"),
+    (BUILD, "_27 = copy ((*_1).20: u64);", "_27 = copy ((*_1).21: u64);", "build_timeout: _27"),
+    (BUILD, "_28 = move _4;", "_28 = const std::option::Option::<Qc>::None;", "build_timeout: _28"),
     (RESERVED, "_3 = copy ((*_5).0: u64);", "_3 = copy ((*_5).1: u64);", "unreviewed sign_timeout::{closure#1}"),
     (RESTORE, "_118 = move _65;", "_118 = move _66;", "restore_round: _118 = move _66"),
     (RESTORE, "_123 = move ((_117 as Some).0: message::TimeoutVote);",
@@ -148,7 +148,8 @@ def test_own_reading_of_the_filter_constant(gate, reducer_mir, monkeypatch):
     # An unknown statement form on the insertion path.
     (SIGN, "        _62 = move _46;", "        Deinit(_46);\n        _62 = move _46;"),
     # A changed field layout of the pooled vote.
-    (BUILD, "signer: move _26, sig: copy _20 }", "sig: copy _20, signer: move _26 }"),
+    (BUILD, "signer: move _29, sig: copy _21, loaded_since: copy _22 }",
+     "sig: copy _21, signer: move _29, loaded_since: copy _22 }"),
 ])
 def test_unknown_shapes_are_unsupported(gate, reducer_mir, header, old, new):
     mutated = replace_in_item(reducer_mir, header, old, new)

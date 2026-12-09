@@ -47,7 +47,7 @@ theorem base_follows : Signer.Follows base := by
 
 /-- The record `restore_round` reads: the signed Prepare reservation and the Timeout for
 view 0, the lock for `x` at view 0, the TC for view 0. -/
-def r : Rec := ⟨none, some ⟨0, x⟩, some 42, some (0, some ⟨0, x⟩), [0], some ⟨0, x⟩, some 0⟩
+def r : Rec := ⟨none, some ⟨0, x⟩, some 42, some (0, some ⟨0, x⟩), some ⟨0, x⟩, some 0⟩
 
 def R : RecordImage := imageOf r (some 0) 0
 
@@ -154,7 +154,7 @@ theorem fourValidators :
 /-! ## The re-signed Prepare at `restart.rs:352` -/
 
 /-- A record whose signed Prepare reservation is of the resumed view 1. -/
-def r' : Rec := ⟨none, some ⟨1, x⟩, some 42, none, [], some ⟨0, x⟩, some 0⟩
+def r' : Rec := ⟨none, some ⟨1, x⟩, some 42, none, some ⟨0, x⟩, some 0⟩
 
 def R' : RecordImage := imageOf r' (some 0) 0
 

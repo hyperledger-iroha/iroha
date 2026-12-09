@@ -325,22 +325,13 @@ def test_consensus_digest_allowlist():
     assert consensus_digest(commit) == hashlib.sha256(commit).digest()
     assert consensus_digest(commit[:-1]) is None
     assert consensus_digest(b"sumeragi/sig" + b"\x06" + bytes(152)) is None
-    # Timeout: the head (102 bytes without a high QC, 110 with one), then `be32(b) ‖ load`
-    # with 1 ≤ b ≤ 128 and nothing after (load attestation, §3.3).
-    none_head = b"sumeragi/sig" + b"\x04" + bytes(88) + b"\x00"
-    some_head = b"sumeragi/sig" + b"\x04" + bytes(88) + b"\x01" + bytes(8)
-    load = lambda b: b.to_bytes(4, "big") + bytes(b)  # noqa: E731
-    for head in (none_head, some_head):
-        for b in (1, 4, 128):
-            assert consensus_digest(head + load(b)) == hashlib.sha256(head + load(b)).digest()
-        assert consensus_digest(head) is None, "the former preimage without a load"
-        assert consensus_digest(head + load(0)) is None
-        assert consensus_digest(head + load(129)) is None
-        assert consensus_digest(head + load(4)[:-1]) is None
-        assert consensus_digest(head + load(4) + b"\x00") is None
-    assert consensus_digest(none_head[:-1] + b"\x02" + load(4)) is None
-    assert consensus_digest(none_head[:-1] + b"\x01" + load(4)) is None
+    assert consensus_digest(b"sumeragi/sig" + b"\x04" + bytes(88) + b"\x00") is not None
+    assert consensus_digest(b"sumeragi/sig" + b"\x04" + bytes(88) + b"\x01") is None
     assert consensus_digest(b"sumeragi/availability/sign" + b"\x01" + bytes(192)) is not None
+    load = b"sumeragi/sig" + b"\x07" + bytes(96)
+    assert len(load) == 109 and consensus_digest(load) == hashlib.sha256(load).digest()
+    assert consensus_digest(load[:-1]) is None and consensus_digest(load + b"\x00") is None
+    assert consensus_digest(b"sumeragi/sig" + b"\x06" + bytes(96)) is None
 
 
 def test_ethereum_mainnet_sync_committee_aggregate():
@@ -2023,7 +2014,7 @@ def test_allowlist_rows_have_both_off_by_one_neighbours():
     doc = json.loads((FIXTURES / "bls_consensus_v1.json").read_text())
     rows = {row["label"]: row for row in doc["consensus_allowlist"]}
     positives = [label for label, row in rows.items() if row["allowed"]]
-    assert len(positives) == 8
+    assert len(positives) == 9
     for label in positives:
         for suffix, delta in (("_minus_1", -1), ("_plus_1", 1)):
             neighbour = rows[label + suffix]

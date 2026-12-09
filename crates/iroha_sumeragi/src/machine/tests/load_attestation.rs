@@ -1,18 +1,8 @@
-//! Load attestation (§2.1, §3.3, §6.6, §6.7): sampling at the anchor, the header rule on both
-//! sides (an honest proposer and a validator), the band `f + 1 … 2f` of guarantee (b′),
-//! equivocation on `(hq, load)` and the restart rule.
+//! Load attestation (§2.1, §3.3, §6.6, §6.7): sampling at the anchor and the run of loaded
+//! anchors, the header rule on both sides (an honest proposer and a validator), the band
+//! `f + 1 … 2f` of guarantee (b′), attestations that are not equivocation, and restart.
 
 use super::*;
-use crate::types::Bitmap;
-
-fn bits(n: usize, members: &[ValidatorIndex]) -> Bitmap {
-    Bitmap::from_indices(n, members.iter().copied()).unwrap()
-}
-
-/// The canonical wire bytes of a timeout.
-fn wire(t: &TimeoutVote) -> Vec<u8> {
-    WireMessage::Timeout(Box::new(t.clone())).encode().unwrap()
-}
 
 /// The core's own timeout of `view` once its view deadline has fired.
 fn own_timeout(h: &mut H, view: u64) -> TimeoutVote {
@@ -29,12 +19,11 @@ fn own_timeout(h: &mut H, view: u64) -> TimeoutVote {
 #[test]
 fn det_la_load_is_sampled_at_the_anchor() {
     let mut h = H::new(4, pick::set_b(0));
-    let l0 = h.leader(0);
     let anchor = h.core.anchor();
     h.now = anchor - 1;
     h.fire(Event::Work { pending: true });
     let t = own_timeout(&mut h, 0);
-    assert_eq!(t.load, bits(4, &[l0]), "work at the anchor attests L(h, 0)");
+    assert_eq!(t.loaded_since, Some(0), "work at the anchor attests view 0");
 
     let mut h = H::new(4, pick::set_b(0));
     let anchor = h.core.anchor();
@@ -43,8 +32,7 @@ fn det_la_load_is_sampled_at_the_anchor() {
     h.fire(Event::Work { pending: true });
     let t = own_timeout(&mut h, 0);
     assert_eq!(
-        t.load,
-        Bitmap::new(4),
+        t.loaded_since, None,
         "work after the anchor attests nothing"
     );
 }
@@ -60,7 +48,44 @@ fn det_la_accepted_proposal_is_attested() {
     h.deliver(l0, WireMessage::Proposal(Box::new(p)));
     assert!(h.core.t_prop.is_some());
     let t = own_timeout(&mut h, 0);
-    assert_eq!(t.load, bits(4, &[l0]));
+    assert_eq!(t.loaded_since, Some(0));
+}
+
+/// The run covers consecutive loaded anchors only (MLA6): loaded at the anchors of views 0 and 1,
+/// the timeout of view 1 attests `[0, 1]`; a view whose anchor the node missed (it left the view
+/// first) or sampled without load starts a new run.
+#[test]
+fn det_la_run_needs_every_anchor() {
+    // Consecutive: views 0 and 1 loaded.
+    let mut h = H::new(4, pick::set_b(0));
+    h.fire(Event::Work { pending: true });
+    own_timeout(&mut h, 0);
+    h.enter_view(1);
+    assert_eq!(own_timeout(&mut h, 1).loaded_since, Some(0));
+
+    // Missed anchor: the node leaves view 1 before its anchor.
+    let mut h = H::new(4, pick::set_b(0));
+    h.fire(Event::Work { pending: true });
+    own_timeout(&mut h, 0);
+    h.enter_view(1);
+    h.enter_view(2);
+    assert_eq!(h.core.view, 2);
+    assert_eq!(
+        own_timeout(&mut h, 2).loaded_since,
+        Some(2),
+        "the missed anchor of view 1 ends the run"
+    );
+
+    // Unloaded anchor: no work at the anchor of view 1, work again before view 2.
+    let mut h = H::new(4, pick::set_b(0));
+    h.fire(Event::Work { pending: true });
+    own_timeout(&mut h, 0);
+    h.fire(Event::Work { pending: false });
+    h.enter_view(1);
+    assert_eq!(own_timeout(&mut h, 1).loaded_since, None);
+    h.fire(Event::Work { pending: true });
+    h.enter_view(2);
+    assert_eq!(own_timeout(&mut h, 2).loaded_since, Some(2));
 }
 
 /// An honest proposer names exactly the failed leaders `f + 1` entries of its justifying TC
@@ -74,14 +99,7 @@ fn det_la_proposer_names_only_attested_leaders() {
         let entries: Vec<_> = signers
             .iter()
             .enumerate()
-            .map(|(k, s)| {
-                let load = if k < attesting {
-                    bits(4, &[l0])
-                } else {
-                    Bitmap::new(4)
-                };
-                (*s, None, load)
-            })
+            .map(|(k, s)| (*s, None, (k < attesting).then_some(0)))
             .collect();
         let tc = h.tc_with_loads(0, &entries);
         h.deliver(signers[0], WireMessage::Tc(Box::new(tc)));
@@ -112,14 +130,7 @@ fn det_la_validator_recomputes_the_named_leaders() {
         let entries: Vec<_> = signers
             .iter()
             .enumerate()
-            .map(|(k, s)| {
-                let load = if k < attesting {
-                    bits(4, &[l0])
-                } else {
-                    Bitmap::new(4)
-                };
-                (*s, None, load)
-            })
+            .map(|(k, s)| (*s, None, (k < attesting).then_some(0)))
             .collect();
         let tc = h.tc_with_loads(0, &entries);
         h.deliver(signers[0], WireMessage::Tc(Box::new(tc.clone())));
@@ -153,17 +164,9 @@ fn det_la_validator_recomputes_the_named_leaders() {
 fn det_la_band_is_decided_by_the_carried_entries() {
     let named = |carried: &[(ValidatorIndex, bool)]| {
         let mut h = H::new(7, pick::leader(1));
-        let l0 = h.leader(0);
         let entries: Vec<_> = carried
             .iter()
-            .map(|(s, attests)| {
-                let load = if *attests {
-                    bits(7, &[l0])
-                } else {
-                    Bitmap::new(7)
-                };
-                (*s, None, load)
-            })
+            .map(|(s, attests)| (*s, None, attests.then_some(0)))
             .collect();
         let tc = h.tc_with_loads(0, &entries);
         h.deliver(carried[0].0, WireMessage::Tc(Box::new(tc)));
@@ -206,89 +209,79 @@ fn det_la_band_is_decided_by_the_carried_entries() {
     ]));
 }
 
-/// Two timeouts of one signer for one view that differ only in the signed load are equivocation
-/// (§6.7 step 2, MLA5).
+/// Two timeouts of one signer for one view that differ only in the load attestation are not
+/// equivocation (§6.7 step 2, MLA5): each attestation is a standalone statement. The second is
+/// a duplicate of the stored `(view, hq)` and is dropped before verification.
 #[test]
-fn det_la_timeout_equivocation_on_load() {
+fn det_la_attestation_is_not_equivocation() {
     let mut h = H::new(4, pick::set_b(0));
     let s = h.others(1, &[])[0];
-    let first = h.timeout_with_load(s, 0, None, Bitmap::new(4));
+    let first = h.timeout_with_load(s, 0, None, None);
     h.deliver(s, WireMessage::Timeout(Box::new(first.clone())));
-    let out = h.deliver(s, WireMessage::Timeout(Box::new(first.clone())));
-    assert!(evidence(&out).is_empty(), "a duplicate is no evidence");
-    let second = h.timeout_with_load(s, 0, None, bits(4, &[h.leader(0)]));
-    let out = h.deliver(s, WireMessage::Timeout(Box::new(second.clone())));
+    let second = h.timeout_with_load(s, 0, None, Some(0));
+    let out = h.deliver(s, WireMessage::Timeout(Box::new(second)));
+    assert!(evidence(&out).is_empty(), "no evidence");
     assert_eq!(
-        evidence(&out),
-        vec![Evidence::TimeoutEquivocation(
-            Box::new(first),
-            Box::new(second)
-        )]
+        h.core.timeouts[usize::try_from(s).unwrap()],
+        Some(first),
+        "the stored timeout is kept"
     );
-    // Attribution of the pair: `evidence::tests::timeout_evidence_compares_signed_load`.
 }
 
-/// Restart (§2.1, §6.6): the record holds the signed load before the signature, so the timeout
-/// re-sent after a restart is byte-identical although the restarted node's queue report and
-/// load differ (MLA6).
+/// Restart (§2.1, §6.6): the record holds the timeout's `(view, hq)` as before load
+/// attestation; the run is not durable, so the timeout re-sent after a restart signs the same
+/// timeout preimage without an attestation, which peers drop as a duplicate.
 #[test]
-fn det_la_restart_resends_the_identical_timeout() {
+fn det_la_restart_resends_the_recorded_timeout_without_its_attestation() {
     let mut h = H::new(4, pick::set_b(0));
-    let l0 = h.leader(0);
     h.fire(Event::Work { pending: true });
     let signed = own_timeout(&mut h, 0);
-    assert_eq!(signed.load, bits(4, &[l0]));
+    assert_eq!(signed.loaded_since, Some(0));
     let record = h.durable().expect("durable record");
-    assert_eq!(
-        record.timeout.as_ref().map(|t| t.load.clone()),
-        Some(signed.load.clone()),
-        "the load is durable with the timeout"
-    );
-    // The restarted node reports no work; the re-sent timeout still carries the recorded load.
+    assert_eq!(record.timeout.as_ref().map(|t| t.view), Some(0));
     let out = h.restart();
-    h.fire(Event::Work { pending: false });
-    let resent = h.core.mine.timeout.clone().expect("rebuilt timeout");
-    assert_eq!(wire(&resent), wire(&signed), "byte-identical re-send");
+    h.fire(Event::Work { pending: true });
     assert!(halts(&out).is_empty());
-    let rebroadcast = h.run_until(h.now + h.local.rebroadcast_interval);
-    for t in timeouts(&rebroadcast) {
-        assert_eq!(wire(&t), wire(&signed));
-    }
+    let resent = h.core.mine.timeout.clone().expect("rebuilt timeout");
+    assert_eq!(resent.preimage(), signed.preimage(), "the same timeout");
+    assert_eq!(resent.loaded_since, None, "the run did not survive");
+    let epoch = h.config(h.height()).epoch.id;
+    let committee = h.committee();
+    let verifier = crate::crypto::Verifier::new(&h.v.crypto, &I, &epoch, &committee);
+    assert_eq!(verifier.verify_timeout(&resent), Ok(()));
 }
 
-/// Restart (§2.1): a bit set after the last recorded timeout is lost, and the anchor passed
-/// while down sets nothing: the restarted member attests only what it recorded.
+/// Restart (§2.1): the run is lost and the anchor of the restored view is not sampled, so the
+/// restarted member attests only anchors it reaches afterwards.
 #[test]
-fn det_la_bit_after_the_last_timeout_is_lost_on_restart() {
+fn det_la_run_is_lost_on_restart() {
     let mut h = H::new(4, pick::set_b(0));
-    let (l0, l1) = (h.leader(0), h.leader(1));
     h.fire(Event::Work { pending: true });
-    let signed = own_timeout(&mut h, 0);
-    assert_eq!(signed.load, bits(4, &[l0]));
+    assert_eq!(own_timeout(&mut h, 0).loaded_since, Some(0));
     h.enter_view(1);
     let anchor = h.core.anchor();
     h.run_until(anchor);
     h.fire(Event::Tick);
     assert_eq!(
-        h.core.current_load(),
-        bits(4, &[l0, l1]),
-        "the anchor of view 1 attests L(h, 1) in memory"
+        h.core.loaded_since(1),
+        Some(0),
+        "the run covers views 0 and 1"
     );
     h.restart();
-    assert_eq!(
-        h.core.current_load(),
-        bits(4, &[l0]),
-        "only the recorded load survives the restart"
-    );
+    h.fire(Event::Work { pending: true });
+    assert_eq!(h.core.run, None, "the run is not durable");
+    assert_eq!(h.core.loaded_since(1), None);
+    h.enter_view(2);
+    assert_eq!(own_timeout(&mut h, 2).loaded_since, Some(2));
 }
 
-/// A malformed load in a timeout from the wire is dropped before it reaches the pool (§6.7
-/// step 1).
+/// A load attestation starting after its timeout's view is dropped before it reaches the pool
+/// (§6.7 step 1).
 #[test]
 fn det_la_malformed_timeout_load_is_dropped() {
     let mut h = H::new(4, pick::set_b(0));
     let s = h.others(1, &[])[0];
-    let bad = h.timeout_with_load(s, 0, None, Bitmap::from_bytes(vec![0b0001_0000]));
+    let bad = h.timeout_with_load(s, 0, None, Some(1));
     let out = h.deliver(s, WireMessage::Timeout(Box::new(bad)));
     assert!(evidence(&out).is_empty());
     assert!(h.core.timeouts[usize::try_from(s).unwrap()].is_none());

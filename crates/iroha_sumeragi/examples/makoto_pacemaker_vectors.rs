@@ -1,8 +1,15 @@
-//! Emit pacemaker vectors (spec §9, and the §2.1 load sample) from the stock Rust
+//! Emit pacemaker vectors (spec §9, and the §2.1 load sample and run) from the stock Rust
 //! `iroha_sumeragi::pacemaker`.
 //!
 //! Every line is `<op> <args…> = <expected…>`. The Makoto checker replays the arguments
-//! and must print exactly the expected text. The arguments are decimal `u64` values.
+//! and must print exactly the expected text. The arguments are decimal `u64` values; `none`
+//! is an absent value.
+//!
+//! - `load_sample <now> <anchor> <work> <accepted> = <0|1|none>`: `pacemaker::load_sample`.
+//! - `run <run> <height> <view> <loaded> = <run>`: `pacemaker::extend_run`, a run written
+//!   `<height>:<since>:<last>` or `none`.
+//! - `run_since <run> <height> <w> = <since|none>`: `pacemaker::run_since`.
+//!
 //! Usage: `makoto_pacemaker_vectors <seed> <cases> > vectors.txt`.
 
 use std::{env, fmt::Write as _};
@@ -12,9 +19,9 @@ use iroha_sumeragi::{
     availability::recommended_data_availability_layout,
     pacemaker::{
         self, FRAME_OVERHEAD, MAX_VIEW_TIMEOUT, Pacemaker, StartChange, anchor, ceil_log2,
-        effective_t_max, ewma, exec_retry_delay, level_cap, load_sample,
-        minimum_transport_frame_bytes, propose_allowance, retransmit_spacing, t_req_nominal,
-        validate_chain, validate_local, view_timeout,
+        effective_t_max, ewma, exec_retry_delay, extend_run, level_cap, load_sample,
+        minimum_transport_frame_bytes, propose_allowance, retransmit_spacing, run_since,
+        t_req_nominal, validate_chain, validate_local, view_timeout,
     },
     types::{ChainParams, Committee, EpochConfig, EpochId, Hash32, HeightConfig, PublicKey},
 };
@@ -118,6 +125,32 @@ fn chain_words(chain: &ChainParams) -> String {
 
 fn option_words(value: Option<u64>) -> String {
     value.map_or_else(|| "0 0".to_owned(), |v| format!("1 {v}"))
+}
+
+fn run_text(run: Option<(u64, u64, u64)>) -> String {
+    run.map_or_else(
+        || "none".to_owned(),
+        |(h, since, last)| format!("{h}:{since}:{last}"),
+    )
+}
+
+/// A run near `(height, view)`: absent, ending just before, at or after `view`, at another
+/// height, or anywhere. `at` biases the run's last view towards `view` (`run_since`) instead of
+/// `view − 1` (`run`).
+fn random_run(rng: &mut Rng, height: u64, view: u64, at: bool) -> Option<(u64, u64, u64)> {
+    let last = match (rng.below(6), at) {
+        (0, _) => return None,
+        (1 | 2, false) | (1, true) => view.wrapping_sub(1),
+        (3, _) | (2, true) => view,
+        (4, _) => view.wrapping_sub(2 + rng.below(3)),
+        _ => rng.word(),
+    };
+    let h = if rng.below(5) == 0 {
+        height.wrapping_add(1 + rng.below(2))
+    } else {
+        height
+    };
+    Some((h, last - rng.below(last.min(20) + 1), last))
 }
 
 fn option_text(value: Option<u64>) -> String {
@@ -377,6 +410,35 @@ fn free_functions(rng: &mut Rng, out: &mut String, cases: usize) {
             u64::from(work),
             u64::from(accepted),
             option_text(load_sample(now, at, work, accepted).map(u64::from))
+        )
+        .unwrap();
+        // The §2.1 run: extension at the next anchor, and the attested start of a timeout.
+        let height = if rng.below(4) == 0 {
+            rng.word()
+        } else {
+            1 + rng.below(100)
+        };
+        let view = if rng.below(4) == 0 {
+            rng.word()
+        } else {
+            rng.below(40)
+        };
+        let run = random_run(rng, height, view, false);
+        let loaded = rng.below(3) > 0;
+        writeln!(
+            out,
+            "run {} {height} {view} {} = {}",
+            run_text(run),
+            u64::from(loaded),
+            run_text(extend_run(run, height, view, loaded))
+        )
+        .unwrap();
+        let run = random_run(rng, height, view, true);
+        writeln!(
+            out,
+            "run_since {} {height} {view} = {}",
+            run_text(run),
+            option_text(run_since(run, height, view))
         )
         .unwrap();
         let (a, b) = (rng.word(), rng.word());

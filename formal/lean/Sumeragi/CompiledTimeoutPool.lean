@@ -46,10 +46,12 @@ carried }` with the carried QC of its own timeout; `restore_round` accepts a rec
 def RecordCarried (H : History C) (r : UInt64 × Option Qc) : Prop :=
   ∀ qc, r.2 = some qc → CarriedSound H r.1 qc
 
-/-- **[obs]** The `Crypto::verify` call of a `verify_timeout_signature` run is a reached event. -/
-def SigSeen (vreached : Nat → List UInt8 → Nat → Prop) (tmo : TmoArgs → List UInt8) (v : Verifier)
+/-- **[obs]** The signature call of a `verify_timeout_signature` run (`Crypto::verify`, or
+`verify_aggregate_multi` for a timeout carrying a load attestation) is a reached event. -/
+def SigSeen (vreached : Nat → List UInt8 → Nat → Prop)
+    (treached : List (List Nat × List UInt8) → Nat → Prop) (tmo : TmoArgs → List UInt8) (v : Verifier)
     (t : TimeoutVote) : Prop :=
-  ∀ pk, key v t.instanceId t.epoch t.epochContext t.signer = .ok pk → vreached pk (preimage tmo t) t.sig
+  ∀ pk, key v t.instanceId t.epoch t.epochContext t.signer = .ok pk → SigReached vreached treached tmo pk t
 
 /-- **[rust]** The timeout `restore_round` rebuilds (`restart.rs:313`, inserted at :381), in
 `RestartSigning`'s form: for an honest key at the signer's index, the durable record
@@ -64,8 +66,8 @@ def RestoredDurable (C : Committee) (H : History C) (t : TimeoutVote) : Prop :=
 def PoolOk (S : QcSetting C H) (T : TcSetting C H S) (verify : Verify)
     (vreached : Nat → List UInt8 → Nat → Prop) (me : Nat) (t : TimeoutVote) : Prop :=
   t.height = T.height ∧ (∀ qc, t.highPqc = some qc → CarriedSound H t.view qc) ∧
-    ((verifyTimeoutSignature (S.ctx T.height) verify T.tmo t = .ok () ∧
-        SigSeen vreached T.tmo (S.ctx T.height) t) ∨
+    ((verifyTimeoutSignature (S.ctx T.height) verify T.multi T.tmo t = .ok () ∧
+        SigSeen vreached T.treached T.tmo (S.ctx T.height) t) ∨
       (t.signer = me ∧ OwnTimeout C H T.tlog t) ∨
       (t.signer = me ∧ RestoredDurable C H t))
 
@@ -78,9 +80,9 @@ def TimeoutFacts (C : Committee) (H : History C) (t : TimeoutVote) : Prop :=
       HonestPrepareQC H qc.fields.view.toNat (toQC qc).fields.value
 
 /-- `verify_timeout_signature`, in order. -/
-theorem verifyTimeoutSignature_ok {v : Verifier} {verify : Verify} {tmo : TmoArgs → List UInt8}
-    {t : TimeoutVote} (ok : verifyTimeoutSignature v verify tmo t = .ok ()) :
-    ∃ pk, key v t.instanceId t.epoch t.epochContext t.signer = .ok pk ∧ verify pk (preimage tmo t) t.sig = true ∧
+theorem verifyTimeoutSignature_ok {v : Verifier} {verify : Verify} {multi : MultiAggregate}
+    {tmo : TmoArgs → List UInt8} {t : TimeoutVote} (ok : verifyTimeoutSignature v verify multi tmo t = .ok ()) :
+    ∃ pk, key v t.instanceId t.epoch t.epochContext t.signer = .ok pk ∧ sigOk verify multi tmo pk t = true ∧
       ∀ qc, t.highPqc = some qc → qc.fields.kind = .prepare ∧ qc.fields.height = t.height ∧
         qc.fields.view ≤ t.view := by
   unfold verifyTimeoutSignature at ok
@@ -88,16 +90,16 @@ theorem verifyTimeoutSignature_ok {v : Verifier} {verify : Verify} {tmo : TmoArg
   | error e => simp [hk] at ok
   | ok pk =>
     simp only [hk] at ok
-    by_cases wide : (!CompiledSignerKeys.widthOK v.members.length t.load) = true
-    · rw [if_pos wide] at ok
+    by_cases late : t.loadedSince.any (fun s => decide (s > t.view)) = true
+    · rw [if_pos late] at ok
       cases ok
-    rw [if_neg wide] at ok
+    rw [if_neg late] at ok
     cases hc : carriedCheck t with
     | error e => simp [hc] at ok
     | ok u =>
       cases u
       simp only [hc] at ok
-      cases hv : verify pk (preimage tmo t) t.sig with
+      cases hv : sigOk verify multi tmo pk t with
       | false => simp [hv] at ok
       | true =>
         refine ⟨pk, by first | exact hk | rfl, by first | exact hv | rfl, fun qc hq => ?_⟩
@@ -120,11 +122,11 @@ theorem verifyTimeoutSignature_ok {v : Verifier} {verify : Verify} {tmo : TmoArg
         omega
 
 /-- `verify_timeout` runs `verify_timeout_signature` first. -/
-theorem verifyTimeout_signature {v : Verifier} {agg : Aggregate} {verify : Verify}
-    {tmo : TmoArgs → List UInt8} {t : TimeoutVote} (ok : verifyTimeout v agg verify tmo t = .ok ()) :
-    verifyTimeoutSignature v verify tmo t = .ok () := by
+theorem verifyTimeout_signature {v : Verifier} {agg : Aggregate} {verify : Verify} {multi : MultiAggregate}
+    {tmo : TmoArgs → List UInt8} {t : TimeoutVote} (ok : verifyTimeout v agg verify multi tmo t = .ok ()) :
+    verifyTimeoutSignature v verify multi tmo t = .ok () := by
   unfold verifyTimeout at ok
-  cases sig : verifyTimeoutSignature v verify tmo t with
+  cases sig : verifyTimeoutSignature v verify multi tmo t with
   | error e => simp [sig] at ok
   | ok u => cases u; rfl
 
@@ -160,9 +162,21 @@ theorem poolOk_facts (S : QcSetting C H) (T : TcSetting C H S) {verify : Verify}
       rw [S.members] at look
       have e : pk = k := Option.some.inj (look.symm.trans hk)
       subst e
-      obtain ⟨s, logged⟩ := origin pk ⟨t.instanceId, t.epoch, t.epochContext, t.height, t.view, hq t, t.load⟩ t.sig
-        (seen pk hkey) hv inst ep ctx height (List.mem_of_getElem? look) honest
-      exact T.timeoutRecorded pk s _ _ logged honest
+      have reached := seen pk hkey
+      unfold SigReached at reached
+      unfold sigOk at hv
+      cases lp : loadPreimage t with
+      | none =>
+        rw [lp] at reached hv
+        obtain ⟨s, logged⟩ := origin pk ⟨t.instanceId, t.epoch, t.epochContext, t.height, t.view, hq t⟩ t.sig
+          reached hv inst ep ctx height (List.mem_of_getElem? look) honest
+        exact T.timeoutRecorded pk s _ _ logged honest
+      | some load =>
+        rw [lp] at reached hv
+        obtain ⟨s, logged⟩ := T.timeoutOrigin _ _ reached hv [pk]
+          ⟨t.instanceId, t.epoch, t.epochContext, t.height, t.view, hq t⟩ (List.mem_cons_self ..)
+          inst ep ctx height pk (List.mem_singleton_self pk) (List.mem_of_getElem? look) honest
+        exact T.timeoutRecorded pk s _ _ logged honest
     · obtain ⟨s, logged⟩ := own.1 k hk honest
       exact T.timeoutRecorded k s _ _ logged honest
     · obtain ⟨_, _, _, _, sum, res⟩ := restored k hk honest
@@ -174,9 +188,9 @@ theorem poolOk_facts (S : QcSetting C H) (T : TcSetting C H S) {verify : Verify}
 /-! ## The writers -/
 
 /-- The checks `on_timeout(t)` passed when it reaches `timeout_insert(t)`. -/
-theorem inserts_facts {v : Verifier} {verify : Verify} {tmo : TmoArgs → List UInt8} {i : TimeoutCall}
-    {t : TimeoutVote} (h : onTimeoutInserts v verify tmo i t = true) :
-    t.height = i.coreHeight ∧ verifyTimeoutSignature v verify tmo t = .ok () ∧
+theorem inserts_facts {v : Verifier} {verify : Verify} {multi : MultiAggregate} {tmo : TmoArgs → List UInt8}
+    {i : TimeoutCall} {t : TimeoutVote} (h : onTimeoutInserts v verify multi tmo i t = true) :
+    t.height = i.coreHeight ∧ verifyTimeoutSignature v verify multi tmo t = .ok () ∧
       ∀ qc, t.highPqc = some qc → i.lock = some qc ∨ i.verified = true := by
   unfold onTimeoutInserts at h
   by_cases hh : t.height ≠ i.coreHeight
@@ -191,7 +205,7 @@ theorem inserts_facts {v : Verifier} {verify : Verify} {tmo : TmoArgs → List U
     · rw [if_pos st] at h
       cases h
     rw [if_neg st] at h
-    cases hv : verifyTimeoutSignature v verify tmo t with
+    cases hv : verifyTimeoutSignature v verify multi tmo t with
     | error e => rw [hv] at h; simp [isOk] at h
     | ok u =>
       cases u
@@ -206,18 +220,19 @@ theorem inserts_facts {v : Verifier} {verify : Verify} {tmo : TmoArgs → List U
         | false => simp [locked, hver] at h
 
 /-- `CompiledLearn`'s observation record (`TimeoutIn`) of the same `on_timeout(t)` call. -/
-def learnIn (v : Verifier) (verify : Verify) (tmo : TmoArgs → List UInt8) (i : TimeoutCall)
-    (t : TimeoutVote) : CompiledLearnProgram.TimeoutIn :=
+def learnIn (v : Verifier) (verify : Verify) (multi : MultiAggregate) (tmo : TmoArgs → List UInt8)
+    (i : TimeoutCall) (t : TimeoutVote) : CompiledLearnProgram.TimeoutIn :=
   ⟨t.height, i.coreHeight, i.slot.isSome, i.slot.any (fun old => stale old t),
-    isOk (verifyTimeoutSignature v verify tmo t), t.highPqc.map toQC, i.lock.map toQC, i.verified,
+    isOk (verifyTimeoutSignature v verify multi tmo t), t.highPqc.map toQC, i.lock.map toQC, i.verified,
     i.slot.any (fun old => equivocates old t)⟩
 
 /-- **The inserted timeout's QC is the one `on_timeout` passed to `on_qc`**: when `on_timeout(t)`
 reaches `timeout_insert(t)` and `t` carries `qc`, `CompiledLearnProgram.timeoutQc` of the same
 call is `toQC qc`, so `CompiledJustify.Route.timeout` describes that `on_qc` call. -/
-theorem inserts_timeoutQc {v : Verifier} {verify : Verify} {tmo : TmoArgs → List UInt8} {i : TimeoutCall}
-    {t : TimeoutVote} (h : onTimeoutInserts v verify tmo i t = true) {qc : Qc} (hq : t.highPqc = some qc) :
-    CompiledLearnProgram.timeoutQc (learnIn v verify tmo i t) = some (toQC qc) := by
+theorem inserts_timeoutQc {v : Verifier} {verify : Verify} {multi : MultiAggregate} {tmo : TmoArgs → List UInt8}
+    {i : TimeoutCall} {t : TimeoutVote} (h : onTimeoutInserts v verify multi tmo i t = true) {qc : Qc}
+    (hq : t.highPqc = some qc) :
+    CompiledLearnProgram.timeoutQc (learnIn v verify multi tmo i t) = some (toQC qc) := by
   unfold onTimeoutInserts at h
   by_cases hh : t.height ≠ i.coreHeight
   · rw [if_pos hh] at h
@@ -232,7 +247,7 @@ theorem inserts_timeoutQc {v : Verifier} {verify : Verify} {tmo : TmoArgs → Li
     · rw [if_pos st] at h
       cases h
     rw [if_neg st] at h
-    cases hv : verifyTimeoutSignature v verify tmo t with
+    cases hv : verifyTimeoutSignature v verify multi tmo t with
     | error e => rw [hv] at h; simp [isOk] at h
     | ok u =>
       cases u
@@ -271,8 +286,8 @@ inductive PoolStep (S : QcSetting C H) (T : TcSetting C H S) (D : Digests H) (ve
   setting's (the carried QC is of `Core.height` by `on_timeout`'s height checks). -/
   | received (pool : Pool) (t : TimeoutVote) (i : TimeoutCall)
       (core : i.coreHeight = T.height)
-      (inserts : onTimeoutInserts (S.ctx T.height) verify T.tmo i t = true)
-      (seen : SigSeen vreached T.tmo (S.ctx T.height) t)
+      (inserts : onTimeoutInserts (S.ctx T.height) verify T.multi T.tmo i t = true)
+      (seen : SigSeen vreached T.treached T.tmo (S.ctx T.height) t)
       (lockSound : ∀ qc, t.highPqc = some qc → i.lock = some qc → QcSound H (toQC qc))
       (c : CompiledCertCacheProgram.Cache) (covered : CompiledCertCache.Covered (Good D) c)
       (call : CompiledCertCacheProgram.QcCall)
@@ -292,8 +307,8 @@ inductive PoolStep (S : QcSetting C H) (T : TcSetting C H S) (D : Digests H) (ve
   (`timeoutReserved`) and `RecordCarried`. -/
   | own (pool : Pool) (t : TimeoutVote) (ctx : TimeoutBuildContext) (slot : Nat) (member : UInt32)
       (w : View) (lock : Option Qc) (reserved : Option (UInt64 × Option Qc)) (carried : Option Qc)
-      (sign : TimeoutSignerArgs → Option Nat) (vote : BuiltTimeoutVote Qc) {load : List UInt8}
-      (emitted : buildTimeoutNormal qcView ctx ctx slot member w carried load sign = some vote)
+      (sign : TimeoutSignerArgs → Option Nat) (vote : BuiltTimeoutVote Qc)
+      (emitted : buildTimeoutNormal qcView ctx ctx slot member w carried sign = some vote)
       (selected : carried = (reserved.map Prod.snd).getD lock)
       (asPooled : t.height = vote.height ∧ t.view.toNat = vote.view.val ∧ t.highPqc = vote.highPqc ∧
         t.signer = vote.memberIndex.toNat)
@@ -324,9 +339,8 @@ inductive Reach (S : QcSetting C H) (T : TcSetting C H S) (D : Digests H) (verif
 `build_timeout` (`CompiledSigning.buildTimeout_emitted`). -/
 theorem own_timeout {S : QcSetting C H} (T : TcSetting C H S) {me : Nat} {t : TimeoutVote} {ctx : TimeoutBuildContext}
     {slot : Nat} {member : UInt32} {w : View} {lock : Option Qc} {reserved : Option (UInt64 × Option Qc)}
-    {carried : Option Qc} {load : List UInt8} {sign : TimeoutSignerArgs → Option Nat}
-    {vote : BuiltTimeoutVote Qc}
-    (emitted : buildTimeoutNormal qcView ctx ctx slot member w carried load sign = some vote)
+    {carried : Option Qc} {sign : TimeoutSignerArgs → Option Nat} {vote : BuiltTimeoutVote Qc}
+    (emitted : buildTimeoutNormal qcView ctx ctx slot member w carried sign = some vote)
     (selected : carried = (reserved.map Prod.snd).getD lock)
     (asPooled : t.height = vote.height ∧ t.view.toNat = vote.view.val ∧ t.highPqc = vote.highPqc ∧
       t.signer = vote.memberIndex.toNat)
@@ -336,7 +350,7 @@ theorem own_timeout {S : QcSetting C H} (T : TcSetting C H S) {me : Nat} {t : Ti
     (lockOk : ∀ qc, lock = some qc → CarriedSound H t.view qc)
     (reservedOk : ∀ r, reserved = some r → r.1 = t.view ∧ RecordCarried H r) :
     t.signer = me ∧ OwnTimeout C H T.tlog t := by
-  obtain ⟨_, vHigh, vMember, _, _, _, _, vSign⟩ := CompiledSigning.buildTimeout_emitted qcView rfl emitted
+  obtain ⟨_, vHigh, vMember, _, _, _, vSign⟩ := CompiledSigning.buildTimeout_emitted qcView rfl emitted
   obtain ⟨_, tView, tHigh, tSigner⟩ := asPooled
   have isMe : t.signer = me := by rw [tSigner, vMember, signer]
   refine ⟨isMe, fun k hk honest => ?_, fun qc hq => ?_⟩
@@ -471,12 +485,12 @@ theorem formedOf {timeouts : Pool} (facts : ∀ t, some t ∈ timeouts → Timeo
     omega
   -- The entries are the kept timeouts.
   have perm := List.mergeSort_perm (chosen C.members.length ts) (fun a b => decide (a.signer ≤ b.signer))
-  have entryMem : ∀ e ∈ raw.entries, ∃ x ∈ chosen C.members.length ts, e = ⟨x.signer, hq x, x.load⟩ := by
+  have entryMem : ∀ e ∈ raw.entries, ∃ x ∈ chosen C.members.length ts, e = ⟨x.signer, hq x, x.loadedSince⟩ := by
     intro e m
     rw [rEntries] at m
     obtain ⟨x, mx, rfl⟩ := List.mem_map.mp m
     exact ⟨x, perm.mem_iff.mp mx, rfl⟩
-  have memEntry : ∀ x ∈ chosen C.members.length ts, (⟨x.signer, hq x, x.load⟩ : TcEntry) ∈ raw.entries := by
+  have memEntry : ∀ x ∈ chosen C.members.length ts, (⟨x.signer, hq x, x.loadedSince⟩ : TcEntry) ∈ raw.entries := by
     intro x m
     rw [rEntries]
     exact List.mem_map.mpr ⟨x, perm.mem_iff.mpr m, rfl⟩

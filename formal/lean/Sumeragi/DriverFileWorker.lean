@@ -191,7 +191,7 @@ theorem releasedTimeout {c : Config α ε σ} (codec : Codec) (log : List Invoca
     (now : Time) (sent : c.broadcast (chosen before request) ∈ (complete codec.encode d finishing now).2) :
     let r := chosen before request
     ∃ sig w bytes next, w ∈ log ∧
-      c.sign c.slot ⟨c.domain,r.view,r.carried.map c.qcView,r.load⟩ = some sig ∧
+      c.sign c.slot ⟨c.domain,r.view,r.carried.map c.qcView⟩ = some sig ∧
       buildTimeout c.domain c.slot c.index c.qcView r c.sign = some ⟨c.domain,r,c.index,sig⟩ ∧
       origin ≤ w.seq ∧ w.key = c.owner ∧
       lastFile c.owner (complete codec.encode d finishing now).1.receipts = some (owned w) ∧

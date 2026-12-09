@@ -5,37 +5,34 @@ import Sumeragi.CompiledVerifierProgram
 
 The normal-return projection of the reviewed MIR of `Verifier::verify_tc`,
 `Verifier::verify_tc_with_verified_high_qc`, `Verifier::verify_tc_inner` and its
-three closures (`crates/iroha_sumeragi/src/crypto.rs`), and
+four closures (`crates/iroha_sumeragi/src/crypto.rs`), and
 `TimeoutCert::max_hq` with its closure (`message.rs`).
 
-* `BTreeMap<(Option<u64>, &[u8]), Vec<&PublicKey>>` is an association list in
-  ascending key order (`keyLt`: the derived tuple order, `None` first, then the
-  load bytes lexicographically), `entry(k).or_default().push(pk)` is `groupPush`,
-  and `into_iter` visits it in that order. `Bitmap::as_bytes` returns the load's
-  bytes and `Bitmap::from_bytes(bytes.to_vec())` a bitmap of exactly those bytes.
-  `Iterator::max` over `u64` returns the greatest element. These collection
-  semantics are trusted.
-* `Bitmap::is_well_formed(load, Committee::n(c))` is
-  `CompiledSignerKeys.widthOK` over the member count (the reviewed `well_formed`
-  and `n` programs of `sumeragi_signer_keys_mir.py`).
+* `BTreeMap<Option<u64>, Vec<&PublicKey>>` and `BTreeMap<u64, Vec<&PublicKey>>`
+  are association lists in ascending key order (`None` first),
+  `entry(k).or_default().push(pk)` is `groupPush` and `loadPush`, `into_iter`
+  visits them in that order, and `Vec::extend` appends. `Iterator::max` over
+  `u64` returns the greatest element, and `Option<u64>`'s derived `>` is
+  `None` below every `Some`. These semantics are trusted.
 * The verdict of `Crypto::verify_aggregate_multi` is the observation `multi`;
-  the bytes of `tmo_preimage(instance, epoch, height, view, hq, load)` are `tmo`
-  of its arguments (the encoder is `TmoEncoderProgram.tmoBytes`).
+  the bytes of `tmo_preimage(instance, epoch, height, view, hq)` are `tmo` of its
+  arguments, and those of `load_preimage(instance, epoch, height, view, since)`
+  are the opaque `loadBytes` (neither encoder is compiled here).
 
 Read from the MIR: the exact-quorum tests `entries.len() < q` and
 `entries.len() > q`, the order test `entry.signer ≤ previous`
 (`UnorderedEntries`), the range test `hq > tc.view` (`HqAboveView`), the
-load test (`MalformedBitmap`, §2.1), the attached QC's kind `.prepare`, height
-test `≠` and view test `≠`. -/
+load range test `loaded_since > Some(tc.view)` (`HqAboveView`, §2.1, pinned), the
+attached QC's kind `.prepare`, height test `≠` and view test `≠`. -/
 namespace Sumeragi.CompiledTcVerifierProgram
 
 open CompiledVerifierProgram
 
-/-- `TcEntry { signer, hq, load }`; `load` is the bytes of the signed load attestation. -/
+/-- `TcEntry { signer, hq, loaded_since }`. -/
 structure TcEntry where
   signer : Nat
   hq : Option UInt64
-  load : List UInt8
+  loadedSince : Option UInt64
   deriving DecidableEq, Repr
 
 /-- `TimeoutCert { instance, epoch, height, view, entries, agg_sig, high_pqc }`. -/
@@ -58,8 +55,20 @@ structure TmoArgs where
   height : UInt64
   view : UInt64
   hq : Option UInt64
-  load : List UInt8
   deriving DecidableEq
+
+/-- The arguments of `load_preimage`. -/
+structure LoadArgs where
+  instanceId : VotePreimage.Hash32
+  epoch : UInt64
+  epochContext : VotePreimage.Hash32
+  height : UInt64
+  view : UInt64
+  since : UInt64
+  deriving DecidableEq
+
+/-- The bytes of `load_preimage` (§3.3, kind `0x07`): not compiled here. -/
+opaque loadBytes : LoadArgs → List UInt8
 
 /-- `Crypto::verify_aggregate_multi(groups, agg)`. -/
 abbrev MultiAggregate := List (List Nat × List UInt8) → Nat → Bool
@@ -75,40 +84,41 @@ def hqLt : Option UInt64 → Option UInt64 → Bool
   | some a, some b => decide (a < b)
   | _, _ => false
 
-/-- The derived order of `&[u8]`: lexicographic, a proper prefix first. -/
-def bytesLt : List UInt8 → List UInt8 → Bool
-  | [], _ :: _ => true
-  | a :: x, b :: y => decide (a < b) || (a == b && bytesLt x y)
-  | _, _ => false
+/-- The signer groups, by `hq`. -/
+abbrev Groups := List (Option UInt64 × List Nat)
 
-/-- A group key: the signed `(hq, load)`. -/
-abbrev Key := Option UInt64 × List UInt8
-
-/-- The derived order of `(Option<u64>, &[u8])`. -/
-def keyLt (a b : Key) : Bool := hqLt a.1 b.1 || (a.1 == b.1 && bytesLt a.2 b.2)
-
-/-- The signer groups, by signed `(hq, load)`. -/
-abbrev Groups := List (Key × List Nat)
-
-/-- `groups.entry((hq, load)).or_default().push(pk)`. -/
-def groupPush : Groups → Key → Nat → Groups
+/-- `groups.entry(hq).or_default().push(pk)`. -/
+def groupPush : Groups → Option UInt64 → Nat → Groups
   | [], k, pk => [(k, [pk])]
   | (k', pks) :: rest, k, pk =>
     if k' = k then (k', pks ++ [pk]) :: rest
-    else if keyLt k k' then (k, [pk]) :: (k', pks) :: rest
+    else if hqLt k k' then (k, [pk]) :: (k', pks) :: rest
     else (k', pks) :: groupPush rest k pk
 
+/-- The attesting signer groups, by `loaded_since`. -/
+abbrev LoadGroups := List (UInt64 × List Nat)
+
+/-- `if let Some(since) = loaded_since { loads.entry(since).or_default().push(pk) }`. -/
+def loadPush : LoadGroups → Option UInt64 → Nat → LoadGroups
+  | l, none, _ => l
+  | [], some k, pk => [(k, [pk])]
+  | (k', pks) :: rest, some k, pk =>
+    if k' = k then (k', pks ++ [pk]) :: rest
+    else if k < k' then (k, [pk]) :: (k', pks) :: rest
+    else (k', pks) :: loadPush rest (some k) pk
+
 /-- The entry loop of `verify_tc_inner`. -/
-def scan (members : List Nat) (view : UInt64) : Option Nat → Groups → List TcEntry → Except CertError Groups
-  | _, g, [] => .ok g
-  | previous, g, e :: rest =>
+def scan (members : List Nat) (view : UInt64) :
+    Option Nat → Groups → LoadGroups → List TcEntry → Except CertError (Groups × LoadGroups)
+  | _, g, l, [] => .ok (g, l)
+  | previous, g, l, e :: rest =>
     if previous.any (fun p => decide (e.signer ≤ p)) then .error .unorderedEntries
     else match members[e.signer]? with
       | none => .error .signerOutOfRange
       | some pk =>
         if e.hq.any (fun hq => decide (hq > view)) then .error .hqAboveView
-        else if !CompiledSignerKeys.widthOK members.length e.load then .error .malformedBitmap
-        else scan members view (some e.signer) (groupPush g (e.hq, e.load) pk) rest
+        else if e.loadedSince.any (fun s => decide (s > view)) then .error .hqAboveView
+        else scan members view (some e.signer) (groupPush g e.hq pk) (loadPush l e.loadedSince pk) rest
 
 /-- The `match (tc.max_hq(), &tc.high_pqc)` of `verify_tc_inner`. -/
 def highCheck (v : Verifier) (agg : Aggregate) (tc : TimeoutCert) (checkHighQc : Bool) : Except CertError Unit :=
@@ -122,9 +132,13 @@ def highCheck (v : Verifier) (agg : Aggregate) (tc : TimeoutCert) (checkHighQc :
     else .ok ()
   | _, _ => .error .highQcPresence
 
-/-- The groups passed to `verify_aggregate_multi`. -/
+/-- The timeout groups passed to `verify_aggregate_multi`. -/
 def tmoGroups (tmo : TmoArgs → List UInt8) (tc : TimeoutCert) (g : Groups) : List (List Nat × List UInt8) :=
-  g.map fun e => (e.2, tmo ⟨tc.instanceId, tc.epoch, tc.epochContext, tc.height, tc.view, e.1.1, e.1.2⟩)
+  g.map fun e => (e.2, tmo ⟨tc.instanceId, tc.epoch, tc.epochContext, tc.height, tc.view, e.1⟩)
+
+/-- The load attestation groups appended to them. -/
+def loadGroups (tc : TimeoutCert) (l : LoadGroups) : List (List Nat × List UInt8) :=
+  l.map fun e => (e.2, loadBytes ⟨tc.instanceId, tc.epoch, tc.epochContext, tc.height, tc.view, e.1⟩)
 
 /-- `Verifier::verify_tc_inner(tc, check_high_qc)`. -/
 def verifyTcInner (v : Verifier) (agg : Aggregate) (multi : MultiAggregate) (tmo : TmoArgs → List UInt8)
@@ -133,12 +147,14 @@ def verifyTcInner (v : Verifier) (agg : Aggregate) (multi : MultiAggregate) (tmo
   else if !epochEq tc.epoch tc.epochContext v.epoch v.epochContext then .error .wrongEpoch
   else if tc.entries.length < committeeQ v.members.length then .error .tooFewSigners
   else if tc.entries.length > committeeQ v.members.length then .error .tooManySigners
-  else match scan v.members tc.view none [] tc.entries with
+  else match scan v.members tc.view none [] [] tc.entries with
     | .error e => .error e
-    | .ok groups =>
+    | .ok (groups, loads) =>
       match highCheck v agg tc checkHighQc with
       | .error e => .error e
-      | .ok () => if multi (tmoGroups tmo tc groups) tc.aggSig then .ok () else .error .badSignature
+      | .ok () =>
+        if multi (tmoGroups tmo tc groups ++ loadGroups tc loads) tc.aggSig then .ok ()
+        else .error .badSignature
 
 /-- `Verifier::verify_tc`. -/
 def verifyTc (v : Verifier) (agg : Aggregate) (multi : MultiAggregate) (tmo : TmoArgs → List UInt8)

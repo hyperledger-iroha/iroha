@@ -190,14 +190,7 @@ fn dynamic_and_query_owned_timeout_relations_cross_the_pairing_flush() {
         context: Hash32([0x51; 32]),
     };
     let preimage = |high_qc_view: u64| {
-        iroha_sumeragi::preimage::tmo_preimage(
-            &instance,
-            &epoch,
-            7,
-            20,
-            Some(high_qc_view),
-            &iroha_sumeragi::types::Bitmap::new(9),
-        )
+        iroha_sumeragi::preimage::tmo_preimage(&instance, &epoch, 7, 20, Some(high_qc_view))
     };
     let groups: Vec<_> = (0..9_u64)
         .map(|view| (vec![keys[usize::try_from(view).unwrap()]], preimage(view)))

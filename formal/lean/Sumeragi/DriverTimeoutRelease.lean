@@ -222,7 +222,7 @@ theorem publishedTimeout {α ε σ : Type} {stored origin s receipts}
         (withSigner domain slot index qcView sign before i)).1 later)) s)
     (a : DriverBarrier.Action) (kind : a.kind = .Broadcast) (id : a.id = broadcastId domain index original)
     (passed : ToEffect stored s a receipts) :
-    ∃ sig n c next, sign slot ⟨domain, original.view, original.carried.map qcView, original.load⟩ = some sig ∧
+    ∃ sig n c next, sign slot ⟨domain, original.view, original.carried.map qcView⟩ = some sig ∧
       buildTimeout domain slot index qcView (chosen before i) sign = some ⟨domain,original,index,sig⟩ ∧
       origin ≤ n ∧ lastFile (ownerOf domain keyAt slot) receipts = some ⟨n,.record (ownerOf domain keyAt slot) c⟩ ∧
       stored ⟨n,.record (ownerOf domain keyAt slot) c⟩ ∧ decode c = some next ∧ RestartFence original next := by

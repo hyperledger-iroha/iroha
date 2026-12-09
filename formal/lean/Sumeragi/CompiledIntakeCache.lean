@@ -814,7 +814,7 @@ theorem admits_tc (R : Reads) (L : Labels) (c : Cache) (i : TcCall)
   · rw [link.full] at full
     have ok : CompiledTcVerifierProgram.verifyTcInner (R.verifier R.cfg) R.agg multi tmo tc true = .ok () :=
       CompiledTcVerifier.isOk_iff.mp full
-    obtain ⟨_, _, _, _, _, _, hc, _⟩ := CompiledTcVerifier.verifyTcInner_ok ok
+    obtain ⟨_, _, _, _, _, _, _, hc, _⟩ := CompiledTcVerifier.verifyTcInner_ok ok
     rw [link.high] at high
     obtain ⟨qc, hq, dq⟩ := Option.map_eq_some_iff.mp high
     rcases CompiledTcVerifier.highCheck_ok hc with ⟨_, none⟩ | ⟨_, qc', _, some', _, _, _, _, height, _, checked⟩
@@ -889,7 +889,6 @@ theorem restoredParentVerified {σ : Type} {core : CompiledRestore.CoreView σ} 
   unfold CompiledRestore.matchesTip at tip
   obtain ⟨-, tip⟩ := ite_true_false tip
   obtain ⟨-, tip⟩ := ite_true_false tip
-  obtain ⟨-, tip⟩ := RestartSigning.ite_false_true tip
   obtain ⟨-, tip⟩ := RestartSigning.ite_false_true tip
   obtain ⟨parent, -⟩ := RestartSigning.ite_false_true tip
   rw [held] at parent

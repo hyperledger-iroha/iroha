@@ -43,33 +43,22 @@ impl Core {
         self.timeout_view = Some(w);
         // MLA7: the load of the timed-out view is read at signing instead of at its anchor.
         #[cfg(sumeragi_mutation = "MLA7")]
-        if self.work && w == self.view {
-            self.attest_load();
+        if w == self.view && self.load_sampled != Some((self.height, w)) {
+            self.load_sampled = Some((self.height, w));
+            self.extend_run(self.work || self.t_prop.is_some());
         }
-        // A retried timeout re-signs exactly the recorded `(hq, load)` (S4).
-        // MLA6: the retry signs the current load instead of the recorded one.
-        let (carried, load) = reserved.map_or_else(
-            || (self.high_pqc.clone(), self.current_load()),
-            |t| {
-                let load = if cfg!(sumeragi_mutation = "MLA6") {
-                    self.current_load()
-                } else {
-                    t.load
-                };
-                (t.high_pqc, load)
-            },
-        );
-        let carried = carried.filter(|_| !cfg!(sumeragi_mutation = "MS8"));
+        let carried = reserved
+            .map_or_else(|| self.high_pqc.clone(), |t| t.high_pqc)
+            .filter(|_| !cfg!(sumeragi_mutation = "MS8"));
         #[cfg(not(sumeragi_mutation = "MS26"))]
         if let Some(record) = self.safety.as_mut() {
             record.timeout = Some(RecordedTimeout {
                 view: w,
                 high_pqc: carried.clone(),
-                load: load.clone(),
             });
         }
         self.persist();
-        let Some(timeout) = self.build_timeout(me, w, carried, load) else {
+        let Some(timeout) = self.build_timeout(me, w, carried) else {
             return;
         };
         self.mine.timeout = Some(timeout.clone());
@@ -78,23 +67,16 @@ impl Core {
         self.timeout_insert(timeout);
     }
 
-    /// Sign `TimeoutVote(h, w, high_pqc, load)` (also used to rebuild a recorded timeout, R4).
+    /// Sign `TimeoutVote(h, w, high_pqc)` (also used to rebuild a recorded timeout, R4), with
+    /// this node's load attestation of `w` when its run reaches `w` (§2.1).
     pub(super) fn build_timeout(
         &mut self,
         me: super::Me,
         w: u64,
         high_pqc: Option<crate::message::Qc>,
-        load: crate::types::Bitmap,
     ) -> Option<TimeoutVote> {
         let hq = high_pqc.as_ref().map(|qc| qc.view);
-        let msg = preimage::tmo_preimage(
-            &self.instance,
-            &self.cfg.epoch.id,
-            self.height,
-            w,
-            hq,
-            &load,
-        );
+        let msg = preimage::tmo_preimage(&self.instance, &self.cfg.epoch.id, self.height, w, hq);
         let sig = self.sign(
             me.slot,
             crate::api::SigningKind::Timeout,
@@ -102,6 +84,7 @@ impl Core {
             w,
             &msg,
         )?;
+        let (sig, loaded_since) = self.attest_load(me, w, sig);
         Some(TimeoutVote {
             instance: self.instance,
             epoch: self.cfg.epoch.id,
@@ -110,8 +93,35 @@ impl Core {
             high_pqc,
             signer: me.index,
             sig,
-            load,
+            loaded_since,
         })
+    }
+
+    /// Aggregate the load attestation of view `w` into the timeout signature `sig` (§2.1): the
+    /// signature over `load_preimage(h, w, since)` and `sig` become one inseparable aggregate.
+    /// Without a run reaching `w`, or after a refused attestation signature or aggregation, the
+    /// timeout goes out without an attestation. Nothing is recorded: the attestation is a
+    /// standalone statement, and a re-sent timeout may carry another one (or none) without
+    /// equivocating.
+    fn attest_load(
+        &mut self,
+        me: super::Me,
+        w: u64,
+        sig: crate::types::Signature,
+    ) -> (crate::types::Signature, Option<u64>) {
+        let Some(since) = self.loaded_since(w) else {
+            return (sig, None);
+        };
+        let msg =
+            preimage::load_preimage(&self.instance, &self.cfg.epoch.id, self.height, w, since);
+        let Some(share) = self.sign(me.slot, crate::api::SigningKind::Load, self.height, w, &msg)
+        else {
+            return (sig, None);
+        };
+        match self.crypto.aggregate(&[sig, share]) {
+            Ok(aggregate) => (crate::types::Signature(aggregate.0), Some(since)),
+            Err(_) => (sig, None),
+        }
     }
 
     /// §6.7 on a timeout vote from the wire at the current height.
@@ -122,15 +132,22 @@ impl Core {
         let Some(old) = self.timeout_slot(t.signer).cloned() else {
             return;
         };
-        // Step 1: cheap rejects (an older view, or the stored `(view, hq)`), then the signature
-        // and the carried PrepareQC (verified, or found in the cache, as part of the timeout).
-        // MLA5: a timeout differing only in its signed load is dropped as a duplicate.
-        if old.as_ref().is_some_and(|o| {
-            o.view > t.view
-                || (o.view == t.view
-                    && o.hq() == t.hq()
-                    && (o.load == t.load || cfg!(sumeragi_mutation = "MLA5")))
-        }) {
+        // Step 1: cheap rejects (an older view, or the stored `(view, hq)`: a timeout differing
+        // only in its load attestation is a duplicate, §2.1), then the signature and the carried
+        // PrepareQC (verified, or found in the cache, as part of the timeout).
+        if old
+            .as_ref()
+            .is_some_and(|o| o.view > t.view || (o.view == t.view && o.hq() == t.hq()))
+        {
+            // MLA5: a timeout differing only in its load attestation is treated as equivocation.
+            #[cfg(sumeragi_mutation = "MLA5")]
+            if old
+                .as_ref()
+                .is_some_and(|o| o.view > t.view || o.loaded_since == t.loaded_since)
+            {
+                return;
+            }
+            #[cfg(not(sumeragi_mutation = "MLA5"))]
             return;
         }
         if self

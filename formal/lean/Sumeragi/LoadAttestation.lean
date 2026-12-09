@@ -1,22 +1,33 @@
 import Std
 
-/-! # Load attestations in timeout certificates: what a header rule can achieve (§15 Q9)
+/-! # Load attestations in timeout certificates: what a header rule can achieve (§2.1, §15 Q9)
 
-A timeout for view `w` of height `h` would sign, besides `hq`, one bit per member `m`: whether
-the signer held includable work at its check point of some view `x ≤ w` led by `m`. A fresh
-header justified by `TC(v−1)` records `m` exactly when at least `threshold` of the TC's `q`
-entries set that bit. Faulty signers set any bit; honest signers set it exactly when they held
-work. The aggregator of the TC chooses which `q` of the timeouts it holds to carry.
+A timeout for view `w` of height `h` carries, besides `hq`, an optional `loaded_since = s`: the
+signer was loaded (held includable work, or had accepted the view's proposal) at its anchor of
+every view `s ≤ y ≤ w`, signed as `load_preimage(h, w, s)` and aggregated into the timeout's own
+signature. For a failed view slot `x` with leader `m = L(h, x)`, an entry *sets the bit* of `m`
+when its run `[s, w]` contains a view `y ≡ x (mod a_h)` (`run_covers`, `runCovers_iff` below);
+such a view is led by `m`. A fresh header justified by `TC(v−1)` names `m` exactly when at least
+`threshold` of the TC's `q` entries set that bit. Faulty signers attest any run; honest signers
+attest exactly the run they sampled. The aggregator of the TC chooses which `q` of the
+timeouts it holds to carry, but cannot strip or alter an attestation: it is part of the
+signer's one signature.
+
+The scenario below is per slot: `holders` are the honest members whose run reaches the TC's
+view from a view led by `m` (`H_m`), and `bit p` is whether carried signer `p`'s run covers the
+slot. Its bounds therefore hold for the run encoding unchanged.
 
 * `idle_count`: if no honest member held work, at most `|faulty| ≤ f` entries set the bit, so
   the threshold `f + 1` never records an idle member (requirement (a)).
 * `loaded_count`: if `holders` are honest members that held work, the TC carries at least
   `|holders| − (n − q)` of them, so with `q = n − f` the threshold `f + 1` records the member
-  whenever `|holders| ≥ 2f + 1` (requirement (b) for `2f + 1` holders).
+  whenever `|holders| ≥ 2f + 1` (requirement (b′)).
 * `no_rule_for_f_plus_one_holders`: no rule over the carried entries records the member
   whenever `f + 1` honest members held work and never records it when no honest member did:
   at `n = 4, f = 1` two executions produce the same certificate entries. So requirement (b) as
-  stated for `f + 1` holders cannot hold together with (a). -/
+  stated for `f + 1` holders cannot hold together with (a).
+* `runCovers_iff`: the arithmetic of `message::run_covers` (over `Nat`; the Rust `checked_add`
+  overflow case is `> view` as well) is exactly "the run contains a view congruent to `x`". -/
 namespace Sumeragi.LoadAttestation
 
 /-- One failed view's attestations as committed data sees them, and the hidden facts. -/
@@ -173,5 +184,75 @@ theorem no_rule_for_f_plus_one_holders :
   rw [same_entries] at no
   rw [no] at yes
   exact Bool.false_ne_true yes
+
+/-- `message::run_covers(since, view, x, a)` over `Nat`: the smallest `y ≥ since` with
+`y ≡ x (mod a)` is `since + (x mod a + (a − since mod a)) mod a`; the run covers `x` when that
+view is at most `view`. -/
+def runCovers (since view x a : Nat) : Bool :=
+  if view < since ∨ a = 0 then false
+  else decide (since + (x % a + (a - since % a)) % a ≤ view)
+
+/-- The run `[since, view]` covers slot `x` of a rotation of period `a > 0` exactly when it
+contains a view congruent to `x`, that is a view led by `L(h, x)`. -/
+theorem runCovers_iff (since view x a : Nat) (positive : 0 < a) :
+    runCovers since view x a = true ↔
+      ∃ y, since ≤ y ∧ y ≤ view ∧ y % a = x % a := by
+  have hr : since % a < a := Nat.mod_lt _ positive
+  have ht : x % a < a := Nat.mod_lt _ positive
+  generalize hu : (x % a + (a - since % a)) % a = u
+  have hu' := Nat.div_add_mod (x % a + (a - since % a)) a
+  rw [hu] at hu'
+  have huLt : u < a := hu ▸ Nat.mod_lt _ positive
+  generalize hq3 : (x % a + (a - since % a)) / a = q3 at hu'
+  -- `q3 ≤ 1`: the sum is below `2a`.
+  have q3le : q3 ≤ 1 := by
+    rcases Nat.lt_or_ge q3 2 with h | h
+    · omega
+    · have : a * 2 ≤ a * q3 := Nat.mul_le_mul_left a h
+      omega
+  -- `since + u ≡ x (mod a)`.
+  have hs := Nat.div_add_mod since a
+  have target : (since + u) % a = x % a := by
+    have key : since + u = a * (since / a + 1 - q3) + x % a := by
+      rcases Nat.le_one_iff_eq_zero_or_eq_one.mp q3le with h | h
+      · subst h
+        have : a * (since / a + 1 - 0) = a * (since / a) + a := by
+          rw [Nat.sub_zero, Nat.mul_add, Nat.mul_one]
+        rw [Nat.mul_zero] at hu'
+        omega
+      · subst h
+        have : a * (since / a + 1 - 1) = a * (since / a) := by rw [Nat.add_sub_cancel]
+        rw [Nat.mul_one] at hu'
+        omega
+    rw [key, Nat.mul_add_mod, Nat.mod_eq_of_lt ht]
+  unfold runCovers
+  constructor
+  · intro h
+    by_cases c : view < since ∨ a = 0
+    · simp [c] at h
+    · simp only [c, if_false, decide_eq_true_eq] at h
+      rw [hu] at h
+      exact ⟨since + u, by omega, h, target⟩
+  · rintro ⟨y, low, high, congruent⟩
+    have notc : ¬(view < since ∨ a = 0) := by omega
+    simp only [notc, if_false, decide_eq_true_eq]
+    rw [hu]
+    -- `y` and `since + u` share their residue and `since + u − since < a`, so `since + u ≤ y`.
+    apply Classical.byContradiction
+    intro above
+    have hy := Nat.div_add_mod y a
+    have hsu := Nat.div_add_mod (since + u) a
+    rw [congruent] at hy
+    rw [target] at hsu
+    have below : a * (y / a) < a * ((since + u) / a) := by omega
+    have order : y / a < (since + u) / a := (Nat.mul_lt_mul_left positive).mp below
+    have step : a * (y / a + 1) ≤ a * ((since + u) / a) := Nat.mul_le_mul_left a order
+    rw [Nat.mul_add, Nat.mul_one] at step
+    omega
+
+/-- A run never covers anything past its own view or with no rotation. -/
+theorem runCovers_false_of_late (since view x a : Nat) (late : view < since) :
+    runCovers since view x a = false := by
+  simp [runCovers, late]
 
 end Sumeragi.LoadAttestation

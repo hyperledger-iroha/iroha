@@ -11,15 +11,13 @@ every local on the path is assigned once, by the reviewed right-hand side, and n
 borrowed or written through; a payload is read only on the `Some` arm of its discriminant.
 
 * `sign_timeout(w)`: `ownReserved` from `Core.safety` at entry, `ownCarried` with `Core.high_pqc`
-  and `ownLoad` with `current_load()` where `map_or_else` runs (after `advance_to`),
-  `ownRecorded` written into the safety record when there is one, `build_timeout(me, w,
-  carried, load)` (`buildVote`), and `timeout_insert(t)` exactly when it returned `Some(t)`
-  (`ownInserted`). The recorded and the signed load are the one local the pair's second
-  component is moved into.
-* `build_timeout(me, w, carried, load)`: `None` when `Core::sign(..)?` fails, else the aggregate
-  with `Core.instance`, `cfg.epoch.id` (`EpochId` is `(epoch, epochContext)`) and `Core.height`
-  read after `sign`, `view: w`, `high_pqc: carried`, `signer: me.index`, the signature and
-  `load`.
+  where `map_or_else` runs (after `advance_to`), `ownRecorded` written into the safety record
+  when there is one, `build_timeout(me, w, carried)` (`buildVote`), and `timeout_insert(t)`
+  exactly when it returned `Some(t)` (`ownInserted`).
+* `build_timeout(me, w, carried)`: `None` when `Core::sign(..)?` fails, else the aggregate with
+  `Core.instance`, `cfg.epoch.id` (`EpochId` is `(epoch, epochContext)`) and `Core.height`
+  read after `sign` and `attest_load`, `view: w`, `high_pqc: carried`, `signer: me.index`, and
+  the signature and run start `attest_load(me, w, share)` returned (`attested`, [obs]).
 * `restore_round(record)`: `restoreInserted` over `record.timeout`; `build` is the observed
   `build_timeout(me, ·, ·)` call and `same` the observed `same_height(h0)`.
 
@@ -36,34 +34,28 @@ open CompiledRecordCheck (SafetyRecord RecordedTimeout)
 def ownReserved (safety : Option SafetyRecord) (w : UInt64) : Option RecordedTimeout :=
   (safety.bind (·.timeout)).filter (fun t => decide (t.view = w))
 
-/-- `reserved.map_or_else(|| (self.high_pqc.clone(), ..), |t| (t.high_pqc, ..)).0.filter(|_| ..)`:
-the carried QC, with `high` the `Core.high_pqc` that `map_or_else` clones. -/
+/-- `reserved.map_or_else(|| self.high_pqc.clone(), |t| t.high_pqc).filter(|_| ..)`: the carried
+QC, with `high` the `Core.high_pqc` that `map_or_else` clones. -/
 def ownCarried (reserved : Option RecordedTimeout) (high : Option Qc) : Option Qc :=
   (match reserved with
    | none => high
    | some t => t.highPqc).filter (fun _ => !false)
 
-/-- The pair's second component: the reserved record's `load`, else `current_load()`. -/
-def ownLoad (reserved : Option RecordedTimeout) (current : List UInt8) : List UInt8 :=
-  match reserved with
-  | none => current
-  | some t => t.load
+/-- `RecordedTimeout { view: w, high_pqc: carried.clone() }`: the reservation `sign_timeout`
+writes through `self.safety.as_mut()`. -/
+def ownRecorded (w : UInt64) (carried : Option Qc) : RecordedTimeout := ⟨w, carried⟩
 
-/-- `RecordedTimeout { view: w, high_pqc: carried.clone(), load: load.clone() }`: the reservation
-`sign_timeout` writes through `self.safety.as_mut()`. -/
-def ownRecorded (w : UInt64) (carried : Option Qc) (load : List UInt8) : RecordedTimeout :=
-  ⟨w, carried, load⟩
-
-/-- `build_timeout(me, w, carried, load)`: `None` when `sign` returned `None`, else `TimeoutVote
-{ instance, epoch, height, view: w, high_pqc: carried, signer: me.index, sig, load }`. -/
+/-- `build_timeout(me, w, carried)`: `None` when `sign` returned `None`, else `TimeoutVote
+{ instance, epoch, height, view: w, high_pqc: carried, signer: me.index, sig, loaded_since }`
+with `(sig, loaded_since)` what `attest_load(me, w, share)` returned for the share. -/
 def buildVote (instanceId : VotePreimage.Hash32) (epoch : UInt64) (epochContext : VotePreimage.Hash32)
-    (height : UInt64) (index : UInt32) (w : UInt64) (carried : Option Qc) (load : List UInt8)
-    (signature : Option Nat) : Option TimeoutVote :=
-  match signature with
+    (height : UInt64) (index : UInt32) (w : UInt64) (carried : Option Qc)
+    (attested : Option (Nat × Option UInt64)) : Option TimeoutVote :=
+  match attested with
   | none => none
-  | some sig =>
+  | some (sig, since) =>
     some { instanceId := instanceId, epoch := epoch, epochContext := epochContext, height := height,
-            view := w, highPqc := carried, signer := index.toNat, sig := sig, load := load }
+            view := w, highPqc := carried, signer := index.toNat, sig := sig, loadedSince := since }
 
 /-- `sign_timeout`'s `timeout_insert(t)`: reached exactly when `build_timeout` returned
 `Some(t)`, with that `t` moved unchanged. -/
@@ -73,9 +65,9 @@ def ownInserted (built : Option TimeoutVote) : Option TimeoutVote :=
   | some t => some t
 
 /-- `restore_round`'s `timeout_insert(t)`: `record.timeout.clone().and_then(|t|
-self.build_timeout(me, t.view, t.high_pqc, t.load)).filter(|_| self.same_height(h0))`. -/
-def restoreInserted (timeout : Option RecordedTimeout)
-    (build : UInt64 → Option Qc → List UInt8 → Option TimeoutVote) (same : Bool) : Option TimeoutVote :=
-  (timeout.bind fun t => build t.view t.highPqc t.load).filter (fun _ => same)
+self.build_timeout(me, t.view, t.high_pqc)).filter(|_| self.same_height(h0))`. -/
+def restoreInserted (timeout : Option RecordedTimeout) (build : UInt64 → Option Qc → Option TimeoutVote)
+    (same : Bool) : Option TimeoutVote :=
+  (timeout.bind fun t => build t.view t.highPqc).filter (fun _ => same)
 
 end Sumeragi.CompiledTimeoutLinkProgram

@@ -308,22 +308,27 @@ impl SignLog {
             .is_some_and(|keys| keys.iter().all(|key| self.was_signed(key, &preimage)))
     }
 
-    /// O-CERT for a TC: every entry's signer genuinely signed its timeout preimage, and the
-    /// attached `PrepareQC` (if any) passes [`SignLog::qc_provenance_ok`].
+    /// O-CERT for a TC: every entry's signer genuinely signed its timeout preimage and, for an
+    /// attesting entry, its load preimage, and the attached `PrepareQC` (if any) passes
+    /// [`SignLog::qc_provenance_ok`].
     pub fn tc_provenance_ok(&self, committee: &Committee, tc: &TimeoutCert) -> bool {
         let entries_ok = tc.entries.iter().all(|entry| {
             committee.get(entry.signer).is_some_and(|key| {
                 self.was_signed(
                     key,
-                    &preimage::tmo_preimage(
-                        &tc.instance,
-                        &tc.epoch,
-                        tc.height,
-                        tc.view,
-                        entry.hq,
-                        &entry.load,
-                    ),
-                )
+                    &preimage::tmo_preimage(&tc.instance, &tc.epoch, tc.height, tc.view, entry.hq),
+                ) && entry.loaded_since.is_none_or(|since| {
+                    self.was_signed(
+                        key,
+                        &preimage::load_preimage(
+                            &tc.instance,
+                            &tc.epoch,
+                            tc.height,
+                            tc.view,
+                            since,
+                        ),
+                    )
+                })
             })
         });
         entries_ok
@@ -502,12 +507,11 @@ impl FakeValidators {
         }
     }
 
-    /// The load attestation naming every member (work held at every anchor, §2.1): the default
-    /// of [`FakeValidators::timeout`] and [`FakeValidators::tc`], under which every failed
-    /// leader is named as before load attestation.
-    pub fn full_load(&self) -> Bitmap {
-        let n = self.committee.n();
-        Bitmap::from_indices(n, (0..n).map(crate::types::index_of)).expect("indices below n")
+    /// The load attestation of a run from view 0 (work held at every anchor of the height,
+    /// §2.1): the default of [`FakeValidators::timeout`] and [`FakeValidators::tc`], under
+    /// which every failed leader is named as before load attestation.
+    pub fn full_load(&self) -> Option<u64> {
+        Some(0)
     }
 
     /// A signed timeout vote carrying `high_pqc` and [`FakeValidators::full_load`].
@@ -522,7 +526,8 @@ impl FakeValidators {
         self.timeout_with_load(signer, instance, height, view, high_pqc, self.full_load())
     }
 
-    /// A signed timeout vote carrying `high_pqc` and the load attestation `load`.
+    /// A signed timeout vote carrying `high_pqc` and the load attestation `loaded_since`
+    /// (aggregated into its signature, §2.1).
     pub fn timeout_with_load(
         &self,
         signer: ValidatorIndex,
@@ -530,29 +535,36 @@ impl FakeValidators {
         height: u64,
         view: u64,
         high_pqc: Option<Qc>,
-        load: Bitmap,
+        loaded_since: Option<u64>,
     ) -> TimeoutVote {
         let hq = high_pqc.as_ref().map(|qc| qc.view);
-        let msg = preimage::tmo_preimage(
-            instance,
-            &crate::testing::TEST_EPOCH.id,
-            height,
-            view,
-            hq,
-            &load,
-        );
+        let epoch = crate::testing::TEST_EPOCH.id;
+        let key = self.signer(signer);
+        let mut sig = key
+            .sign(&preimage::tmo_preimage(instance, &epoch, height, view, hq))
+            .expect("fixture signing succeeds");
+        if let Some(since) = loaded_since {
+            let load = key
+                .sign(&preimage::load_preimage(
+                    instance, &epoch, height, view, since,
+                ))
+                .expect("fixture signing succeeds");
+            sig = Signature(
+                self.crypto
+                    .aggregate(&[sig, load])
+                    .expect("fixture aggregation succeeds")
+                    .0,
+            );
+        }
         TimeoutVote {
-            epoch: crate::testing::TEST_EPOCH.id,
+            epoch,
             instance: *instance,
             height,
             view,
             high_pqc,
             signer,
-            sig: self
-                .signer(signer)
-                .sign(&msg)
-                .expect("fixture signing succeeds"),
-            load,
+            sig,
+            loaded_since,
         }
     }
 
@@ -566,25 +578,25 @@ impl FakeValidators {
         view: u64,
         entries: &[(ValidatorIndex, Option<Qc>)],
     ) -> TimeoutCert {
-        let entries: Vec<(ValidatorIndex, Option<Qc>, Bitmap)> = entries
+        let entries: Vec<(ValidatorIndex, Option<Qc>, Option<u64>)> = entries
             .iter()
             .map(|(signer, qc)| (*signer, qc.clone(), self.full_load()))
             .collect();
         self.tc_with_loads(instance, height, view, &entries)
     }
 
-    /// [`FakeValidators::tc`] with an explicit load attestation per entry.
+    /// [`FakeValidators::tc`] with an explicit load attestation (`loaded_since`) per entry.
     pub fn tc_with_loads(
         &self,
         instance: &Hash32,
         height: u64,
         view: u64,
-        entries: &[(ValidatorIndex, Option<Qc>, Bitmap)],
+        entries: &[(ValidatorIndex, Option<Qc>, Option<u64>)],
     ) -> TimeoutCert {
         let mut timeouts: Vec<TimeoutVote> = entries
             .iter()
-            .map(|(signer, qc, load)| {
-                self.timeout_with_load(*signer, instance, height, view, qc.clone(), load.clone())
+            .map(|(signer, qc, since)| {
+                self.timeout_with_load(*signer, instance, height, view, qc.clone(), *since)
             })
             .collect();
         timeouts.sort_by_key(|t| t.signer);
@@ -604,7 +616,7 @@ impl FakeValidators {
                 .map(|t| TcEntry {
                     signer: t.signer,
                     hq: t.hq(),
-                    load: t.load.clone(),
+                    loaded_since: t.loaded_since,
                 })
                 .collect(),
             agg_sig: self
@@ -1121,7 +1133,7 @@ mod tests {
             entries: vec![TcEntry {
                 signer: 9,
                 hq: None,
-                load: Bitmap::new(4),
+                loaded_since: None,
             }],
             ..forged_tc
         };

@@ -287,19 +287,14 @@ bb36: switchInt(copy _61) -> [0: bb30, otherwise: bb35];
 bb41: unreachable;
 bb42: goto -> bb34;""",
     'staleTimeout': """bool
-bb0: _4 = copy TimeoutVote.view; _17 = no_retag copy (_1.0: &message::TimeoutVote); _5 = copy TimeoutVote.view; _3 = Gt(move _4, move _5); switchInt(move _3) -> [0: bb2, otherwise: bb1];
-bb1: _0 = const true; goto -> bb12;
-bb2: _7 = copy TimeoutVote.view; _18 = no_retag copy (_1.0: &message::TimeoutVote); _8 = copy TimeoutVote.view; _6 = Eq(move _7, move _8); switchInt(move _6) -> [0: bb8, otherwise: bb3];
-bb3: _11 = TimeoutVote::hq(copy _2) => bb4;
-bb4: _10 = &_11; _19 = no_retag copy (_1.0: &message::TimeoutVote); _13 = TimeoutVote::hq(copy _19) => bb5;
-bb5: _12 = &_13; _9 = <@Option<u64> as PartialEq>::eq(move _10, move _12) => bb6;
-bb6: switchInt(move _9) -> [0: bb8, otherwise: bb7];
-bb7: _15 = &TimeoutVote.load; _20 = no_retag copy (_1.0: &message::TimeoutVote); _16 = &TimeoutVote.load; _14 = <types::Bitmap as PartialEq>::eq(move _15, move _16) => bb9;
-bb8: _0 = const false; goto -> bb12;
-bb9: switchInt(move _14) -> [0: bb11, otherwise: bb10];
-bb10: _0 = const true; goto -> bb12;
-bb11: _0 = const false; goto -> bb12;
-bb12: return;""",
+bb0: _4 = copy TimeoutVote.view; _13 = no_retag copy (_1.0: &message::TimeoutVote); _5 = copy TimeoutVote.view; _3 = Gt(move _4, move _5); switchInt(move _3) -> [0: bb2, otherwise: bb1];
+bb1: _0 = const true; goto -> bb7;
+bb2: _7 = copy TimeoutVote.view; _14 = no_retag copy (_1.0: &message::TimeoutVote); _8 = copy TimeoutVote.view; _6 = Eq(move _7, move _8); switchInt(move _6) -> [0: bb4, otherwise: bb3];
+bb3: _10 = TimeoutVote::hq(copy _2) => bb5;
+bb4: _0 = const false; goto -> bb7;
+bb5: _9 = &_10; _15 = no_retag copy (_1.0: &message::TimeoutVote); _12 = TimeoutVote::hq(copy _15) => bb6;
+bb6: _11 = &_12; _0 = <@Option<u64> as PartialEq>::eq(move _9, move _11) => bb7;
+bb7: return;""",
     'sameView': """bool
 bb0: _3 = copy TimeoutVote.view; _5 = no_retag copy (_1.0: &u64); _4 = copy (*_5); _0 = Eq(move _3, move _4); return;""",
     'onVerifiedTc': """()

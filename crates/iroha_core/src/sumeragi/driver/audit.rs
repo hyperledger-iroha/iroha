@@ -355,7 +355,6 @@ mod tests {
         record.timeout = Some(RecordedTimeout {
             view: 0,
             high_pqc: None,
-            load: iroha_sumeragi::types::Bitmap::new(4),
         });
         record.lock = Some(prepare_qc(1, Hash32([0xb1; 32]), Hash32([0xc1; 32])));
         record
@@ -376,7 +375,6 @@ mod tests {
         record.timeout = Some(RecordedTimeout {
             view: 2,
             high_pqc: Some(prepare_qc(1, Hash32([0xb1; 32]), Hash32([0xc1; 32]))),
-            load: iroha_sumeragi::types::Bitmap::new(4),
         });
         assert!(Signed(&record).to_string().ends_with(",timeout:2:1"));
     }

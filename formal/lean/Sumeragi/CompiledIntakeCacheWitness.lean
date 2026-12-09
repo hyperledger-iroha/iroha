@@ -189,8 +189,6 @@ def core : CompiledRestore.CoreView Unit where
   verifyTc := fun _ _ => true
   prepareSigOk := fun _ => true
   proposalSigOk := fun _ => true
-  n := 4
-  loadFits := fun _ _ => true
 
 /-- The record of height 2 that carries the CommitQC of height 1. -/
 def record : CompiledRestore.Record Unit where

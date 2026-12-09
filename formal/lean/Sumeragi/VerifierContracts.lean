@@ -117,7 +117,8 @@ theorem qcContract_ok (S : QcSetting C H) (q : QC) :
 `check_high_qc`, the nested `verify_qc` call's aggregate call. -/
 def SeenTc (reached : RouteOrigin.Reached) (treached : List (List Nat × List UInt8) → Nat → Prop)
     (tmo : TmoArgs → List UInt8) (v : Verifier) (raw : CompiledTcVerifierProgram.TimeoutCert) (b : Bool) : Prop :=
-  (∀ g, scan v.members raw.view none [] raw.entries = .ok g → treached (tmoGroups tmo raw g) raw.aggSig) ∧
+  (∀ g l, scan v.members raw.view none [] [] raw.entries = .ok (g, l) →
+      treached (tmoGroups tmo raw g ++ loadGroups raw l) raw.aggSig) ∧
     (b = true → ∀ qc, raw.highPqc = some qc → Seen reached v qc)
 
 /-- **[crypto]** The timeout-signature origin premise: an accepted, reached multi-aggregate
@@ -185,7 +186,7 @@ noncomputable def tcContract (S : QcSetting C H) (T : TcSetting C H S) : TcContr
     exact highKind den ok q hq
   highHeight t q any hq := by
     obtain ⟨_, raw, _, den, ok, _⟩ := tcAccepts_of any
-    obtain ⟨_, _, _, _, _, _, hc, _⟩ := verifyTcInner_ok ok
+    obtain ⟨_, _, _, _, _, _, _, hc, _⟩ := verifyTcInner_ok ok
     rw [den.2.2.1] at hq
     rcases highCheck_ok hc with ⟨_, hp⟩ | ⟨_, qc, _, hp, _, _, _, _, height, _⟩
     · rw [hp] at hq
@@ -207,10 +208,10 @@ noncomputable def tcContract (S : QcSetting C H) (T : TcSetting C H S) : TcContr
   tlog := T.tlog
   timeoutOrigin t any p member sig honest := by
     obtain ⟨_, raw, height, den, ok, seen, _⟩ := tcAccepts_of any
-    obtain ⟨inst, ep, ctx, _, g, sc, _, accepted⟩ := verifyTcInner_ok ok
+    obtain ⟨inst, ep, ctx, _, g, l, sc, _, accepted⟩ := verifyTcInner_ok ok
     obtain ⟨e, _, rep, pks, has, mem⟩ := signer_group (tmo := T.tmo) (S.members _) den sc sig
-    obtain ⟨s, logged⟩ := T.timeoutOrigin _ _ (seen g sc) accepted pks _ mem inst ep ctx height p has
-      member honest
+    obtain ⟨s, logged⟩ := T.timeoutOrigin _ _ (seen g l sc) accepted pks _ (List.mem_append_left _ mem)
+      inst ep ctx height p has member honest
     refine ⟨s, ?_⟩
     rw [logged, rep, den.2.1]
   timeoutRecorded := T.timeoutRecorded

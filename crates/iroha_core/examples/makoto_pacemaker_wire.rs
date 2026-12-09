@@ -1,6 +1,7 @@
 //! Stock Rust vectors for the Makoto Sumeragi view-change wire objects: timeout votes with an
-//! optional PrepareQC, `form_tc` with `high_pqc`, `tc_digest`, `att_digest`, the proposal justify
-//! rule, `Status` and the general `SafetyRecord` codec with `resume_view` and
+//! optional PrepareQC and an optional load attestation (`loaded_since`, whose signature is
+//! aggregated into the timeout's), `form_tc` with `high_pqc`, `tc_digest`, `att_digest`, the
+//! proposal justify rule, `Status` and the general `SafetyRecord` codec with `resume_view` and
 //! `RestartPlan::classify`. Real BLS keys at n = 4, 7, 10 and 31.
 //!
 //! Usage: `makoto_pacemaker_wire <out-dir>`. Writes `<n>.roster`, `<n>.pops` and `vectors.txt`.
@@ -10,7 +11,10 @@ use iroha_crypto::{Algorithm, KeyPair, bls::consensus, bls_normal_pop_prove};
 use iroha_sumeragi::{
     crypto::{Crypto, Verifier, form_tc},
     message::{Echo, Qc, Status, TcEntry, TimeoutCert, TimeoutVote, VoteKind, WireMessage},
-    preimage::{att_digest, echo_preimage, prop_preimage, tc_digest, vote_preimage},
+    preimage::{
+        att_digest, echo_preimage, load_preimage, prop_preimage, tc_digest, tmo_preimage,
+        vote_preimage,
+    },
     safety::{RecordedProposal, RecordedTimeout, RecordedVote, RestartPlan, SafetyRecord},
     types::{AggregateSignature, Bitmap, Committee, EpochId, Hash32, Signature},
 };
@@ -128,20 +132,25 @@ impl Net {
         self.qc(VoteKind::Prepare, H, view, first, block)
     }
 
-    /// The load attestation a seat signs (§2.1): seats ≡ 0 (mod 3) attest member 0, seats
-    /// ≡ 1 attest members 0 and 1, seats ≡ 2 attest none, so a TC of three or more seats
-    /// carries distinct loads under one `hq`.
-    fn load(&self, seat: u32) -> Bitmap {
-        let members: &[u32] = match seat % 3 {
-            0 => &[0],
-            1 => &[0, 1],
-            _ => &[],
-        };
-        Bitmap::from_indices(
-            self.n,
-            members.iter().copied().filter(|m| (*m as usize) < self.n),
-        )
-        .unwrap()
+    /// The load attestation a seat signs for a timeout of `view` (§2.1): seats ≡ 0 (mod 3)
+    /// attest a run from view 0, seats ≡ 1 a run of `view` alone, seats ≡ 2 none, so a TC of
+    /// three or more seats carries distinct `loaded_since` under one `hq`.
+    fn since(seat: u32, view: u64) -> Option<u64> {
+        match seat % 3 {
+            0 => Some(0),
+            1 => Some(view),
+            _ => None,
+        }
+    }
+
+    /// The signature of `vote`: its timeout preimage, aggregated with its load preimage when it
+    /// carries `loaded_since`.
+    fn timeout_sig(&self, seat: usize, vote: &TimeoutVote) -> Signature {
+        let mut shares = vec![self.sign(seat, &vote.preimage())];
+        if let Some(load) = vote.load_preimage() {
+            shares.push(self.sign(seat, &load));
+        }
+        Signature(consensus::aggregate(shares).unwrap())
     }
 
     fn timeout(&self, seat: u32, view: u64, high: Option<Qc>) -> TimeoutVote {
@@ -153,9 +162,9 @@ impl Net {
             high_pqc: high,
             signer: seat,
             sig: Signature([0; 96]),
-            load: self.load(seat),
+            loaded_since: Self::since(seat, view),
         };
-        vote.sig = Signature(self.sign(seat as usize % self.n, &vote.preimage()));
+        vote.sig = self.timeout_sig(seat as usize % self.n, &vote);
         vote
     }
 
@@ -194,25 +203,34 @@ fn vote_lines(net: &Net, lines: &mut Vec<String>) {
     votes.push(bad);
     let mut bad = net.timeout(1, V, None);
     bad.epoch.epoch = 6;
-    bad.sig = Signature(net.sign(1, &bad.preimage()));
+    bad.sig = net.timeout_sig(1, &bad);
     votes.push(bad);
+    // Load attestations (§2.1): a run starting after the view (signed), an attestation
+    // stripped from its aggregate, a rewritten run start, an attestation added without its
+    // signature, and the timeout signature presented alone with the attestation.
+    let mut bad = net.timeout(1, V, None);
+    bad.loaded_since = Some(V + 1);
+    bad.sig = net.timeout_sig(1, &bad);
+    votes.push(bad);
+    let mut bad = net.timeout(0, V, None);
+    bad.loaded_since = None;
+    votes.push(bad);
+    let mut bad = net.timeout(0, V, None);
+    bad.loaded_since = Some(1);
+    votes.push(bad);
+    let mut bad = net.timeout(2 % n as u32, V, None);
+    assert!(bad.loaded_since.is_none() || n < 3);
+    bad.loaded_since = Some(0);
+    votes.push(bad);
+    let mut bad = net.timeout(0, V, None);
+    bad.sig = Signature(net.sign(0, &bad.preimage()));
+    votes.push(bad);
+    let mut wide = net.timeout(0, u64::MAX, None);
+    wide.loaded_since = Some(u64::MAX);
+    wide.sig = net.timeout_sig(0, &wide);
+    votes.push(wide);
     let mut bad = net.timeout(1, V, None);
     bad.instance = Hash32([9; 32]);
-    votes.push(bad);
-    // A signed load with a bit at index `n` (or one byte too many): MalformedBitmap.
-    let mut bad = net.timeout(1, V, None);
-    let mut bytes = vec![0_u8; n.div_ceil(8)];
-    if n % 8 == 0 {
-        bytes.push(1);
-    } else {
-        bytes[n / 8] |= 1 << (n % 8);
-    }
-    bad.load = Bitmap::from_bytes(bytes);
-    bad.sig = Signature(net.sign(1, &bad.preimage()));
-    votes.push(bad);
-    // A load rewritten after signing: BadSignature.
-    let mut bad = net.timeout(1, V, None);
-    bad.load = Bitmap::new(n);
     votes.push(bad);
     votes.push(net.timeout(n as u32, V, None));
     let mut qc = net.prepare_qc(3, 0, 0x21);
@@ -337,18 +355,21 @@ fn tc_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
         tc.entries.push(TcEntry {
             signer: extra,
             hq: None,
-            load: net.load(extra),
+            loaded_since: Net::since(extra, V),
         });
         tc.entries.sort_by_key(|e| e.signer);
         let sigs = tc
             .entries
             .iter()
-            .map(|e| {
-                consensus::sign_preimage(
-                    net.keys[e.signer as usize].private_key(),
-                    &iroha_sumeragi::preimage::tmo_preimage(&I, &epoch(), H, V, e.hq, &e.load),
-                )
-                .unwrap()
+            .flat_map(|e| {
+                let key = net.keys[e.signer as usize].private_key();
+                let load = e
+                    .loaded_since
+                    .map(|since| load_preimage(&I, &epoch(), H, V, since));
+                std::iter::once(tmo_preimage(&I, &epoch(), H, V, e.hq))
+                    .chain(load)
+                    .map(|preimage| consensus::sign_preimage(key, &preimage).unwrap())
+                    .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
         tc.agg_sig = AggregateSignature(consensus::aggregate(sigs).unwrap());
@@ -361,6 +382,24 @@ fn tc_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     let mut above = with_high.clone();
     above.entries[0].hq = Some(V + 1);
     cases.push(above);
+    // Load attestations (§2.1): a rewritten run start, a run starting after the view, and an
+    // attestation stripped from an entry (the aggregate still holds its signature).
+    if let Some(at) = with_high
+        .entries
+        .iter()
+        .position(|e| e.loaded_since.is_some())
+    {
+        let mut rewritten = with_high.clone();
+        let since = rewritten.entries[at].loaded_since.unwrap();
+        rewritten.entries[at].loaded_since = Some(if since == 0 { V } else { 0 });
+        cases.push(rewritten);
+        let mut late = with_high.clone();
+        late.entries[at].loaded_since = Some(V + 1);
+        cases.push(late);
+        let mut stripped = with_high.clone();
+        stripped.entries[at].loaded_since = None;
+        cases.push(stripped);
+    }
     let mut wrong = with_high.clone();
     wrong.epoch.epoch = 6;
     cases.push(wrong);
@@ -474,7 +513,6 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     r.timeout = Some(RecordedTimeout {
         view: 0,
         high_pqc: None,
-        load: net.load(1),
     });
     good.push(r);
     let mut r = fresh.clone();
@@ -495,7 +533,6 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     r.timeout = Some(RecordedTimeout {
         view: V + 1,
         high_pqc: Some(high.clone()),
-        load: net.load(1),
     });
     good.push(r.clone());
     good.push(SafetyRecord::fresh(I, epoch(), key.clone(), H, None));
@@ -517,12 +554,7 @@ fn record_lines(net: &Net, formed: &[TimeoutCert], lines: &mut Vec<String>) {
     x.timeout = Some(RecordedTimeout {
         view: 1,
         high_pqc: Some(high.clone()),
-        load: net.load(1),
     });
-    bad.push(x);
-    // A recorded load that is not well formed for the committee.
-    let mut x = full.clone();
-    x.timeout.as_mut().unwrap().load = Bitmap::new(n + 8);
     bad.push(x);
     let mut x = full.clone();
     x.proposal.as_mut().unwrap().view = V + 2;

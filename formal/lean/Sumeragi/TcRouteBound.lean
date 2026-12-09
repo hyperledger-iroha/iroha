@@ -43,7 +43,7 @@ theorem accepted_bounded {v : Verifier} {agg : Aggregate} {multi : MultiAggregat
     {tmo : TmoArgs → List UInt8} {raw : CompiledTcVerifierProgram.TimeoutCert} {b : Bool}
     (ok : verifyTcInner v agg multi tmo raw b = .ok ()) : TcBounded raw := by
   intro qc hq
-  obtain ⟨_, _, _, _, g, sc, hc, _⟩ := verifyTcInner_ok ok
+  obtain ⟨_, _, _, _, g, l, sc, hc, _⟩ := verifyTcInner_ok ok
   obtain ⟨_, _, _, hqs, _, _⟩ := scan_ok sc
   rcases highCheck_ok hc with ⟨_, none⟩ | ⟨m, qc', some, hp, _, _, _, _, _, view, _⟩
   · rw [none] at hq

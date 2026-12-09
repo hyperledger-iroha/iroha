@@ -206,36 +206,68 @@ Let `C = C_h` (canonical order, length `n`, with `f`, `q` of `C_h`).
    ascending), truncated to the first `f_h`. Only headers up to `h − 2` are used because a node
    enters `h` before it necessarily holds block `h − 1` (§6.8). The key count includes keys
    outside `C_h`; within one committee it is the number of distinct members.
-   *Load attestation.* Member `i` keeps, for its current height `h`, `load_i ∈ Bitmap(n_h)` over
-   canonical indices. Bit `m` is set when, at `i`'s anchor of a view `x` of `h` with
-   `L(h, x) = m` (`anchor = min(t_enter + P(x), t_prop)`, §9.1), `i` held work or had accepted
-   the view's proposal. *Held work* is the last `Event::Work { pending }` report of the driver
-   (§12.1), sent whenever its queue changes between holding no includable transaction and
-   holding one; a gossiped transaction counts from its local admission. The node driver reports
-   work on an includable arrival and on a nonempty build, and no work after an `EMPTY` build
-   without arrivals or after an apply that leaves its queue empty. An accepted proposal is
-   built only from nonempty work (§6.10). The core samples at the first event at or after the
-   anchor, before applying it; the report is constant between `Work` events, so the sample is
-   exact. An anchor the node does not reach within the view (it left the view earlier, entered
-   the height later, or was down) sets nothing. The bitmap only gains bits within a height and
-   is empty at height entry. Every timeout carries the bitmap as of its signing (§3.3), and
-   `c(m)` = the number of entries of a TC whose signed load has bit `m`.
-   *Restart.* `RecordedTimeout` holds the load it signed, written before the signature (S4), so a
-   re-sent timeout is byte-identical, and a restarted node resumes the bitmap of its last
-   timeout at the current height. A bit set after that timeout is lost by a crash, and anchors
-   passed while down set nothing: a restarted member never attests work it did not record and
-   counts as not holding work for those views.
+   *Load attestation.* Member `i` samples, at its anchor of each view `x` of its current height
+   `h` (`anchor = min(t_enter + P(x), t_prop)`, §9.1), whether it is *loaded*: it held work or
+   had accepted the view's proposal. *Held work* is the last `Event::Work { pending }` report of
+   the driver (§12.1), sent whenever its queue changes between holding no includable
+   transaction and holding one; a gossiped transaction counts from its local admission. The
+   node driver reports work on an includable arrival and on a nonempty build, and no work after
+   an `EMPTY` build without arrivals or after an apply that leaves its queue empty. An accepted
+   proposal is built only from nonempty work (§6.10). The core samples at the first event at or
+   after the anchor, before applying it; the report is constant between `Work` events, so the
+   sample is exact. The samples form a *run* `(h, since, last)` (`pacemaker::extend_run`): a
+   loaded sample at `x` extends a run of `h` with `last = x − 1` and otherwise starts `[x, x]`;
+   an unloaded sample ends the run, and an anchor the node does not reach within the view (it
+   left the view earlier, entered the height later, or was down) leaves a gap the next sample
+   does not bridge. A timeout of view `w` carries `loaded_since = Some(since)` exactly when the
+   run reaches `w` (`last = w`, `pacemaker::run_since`): the statement "loaded at my anchor of
+   every view `since ≤ y ≤ w` of `h`", signed as `load_preimage(h, w, since)` (§3.3) and
+   aggregated with the timeout's own signature into its one `sig`. For a failed view slot
+   `x < a_h` (`a_h = n − |D_h|`, the rotation period, so `L(h, y) = L(h, x)` for `y ≡ x mod a_h`),
+   `c(x)` = the number of TC entries whose run `[since, tc.view]` contains a view `y ≡ x
+   (mod a_h)` (`message::run_covers`; `Sumeragi.LoadAttestation.runCovers_iff`): such a signer
+   was loaded at an anchor of a view led by `L(h, x)` and at every anchor after it.
+   *Restart.* Nothing new is persisted: `RecordedTimeout` stays `(view, high_pqc)` and the run
+   lives in memory. A re-sent timeout signs the identical `tmo_preimage` and carries the
+   attestation of the run as it stands when it is signed (none after a restart, whose run is
+   empty). The attestation is a standalone signed statement, not part of the timeout's
+   identity: two timeouts of one signer and view that differ only in it are not equivocation
+   (§6.7), and the restarted node never signs a run it did not sample, because a crash ends the
+   run and anchors passed while down are gaps.
+   *Encoding (why a run).* A per-leader bitmap signed inside the timeout preimage (the encoding
+   of the previous revision) made every entry a distinct message, so a TC cost `q` hash-to-curve
+   operations and `q + 1` pairings at every view (n = 1024 at view 0: 1.75 → 205 ms, §15 Q9) and its
+   frames grew by `⌈n/8⌉` bytes per entry (maximal TC 18 075 → 162 459 bytes). Indexing that
+   bitmap by view position in the window instead of by leader changes nothing: signers' bitmaps
+   still differ, so every entry stays a distinct message. Signing one attestation per loaded
+   view and aggregating per view is bounded by the views but costs up to `a_h` hashes and
+   `q · a_h` key additions per TC and one signature and hash per attested view per vote. Signing
+   the run's start inside `tmo_preimage` makes each distinct `(hq, since)` a message, up to
+   `min(q, (view + 2)²)` groups: the bitmap's `q` from view `⌈√q⌉ − 2` on (view 25 at
+   n = 1024). The run keeps the
+   timeout message unchanged and adds one message per distinct `since ≤ view`: a TC verifies
+   with `min(q, view + 2)` groups by `hq` plus `min(q, view + 1)` by `since` (one group more
+   than without attestations at view 0, two at view 1, and at most twice as many at any view;
+   when the honest members held work through the height their runs share one `since`, so `f`
+   faulty entries add at most `f` groups), and an entry or timeout grows by 2 bytes, or by 11
+   when it attests. The attestation is
+   aggregated into the timeout's signature, not sent beside it, so an aggregator cannot strip
+   an honest attestation (which would move (b′)); it is a separate message under kind `0x07`
+   rather than a field of `tmo_preimage`, so that it can be aggregated by `since` across
+   signers with different `hq`. The cost of the stronger statement is that `H_m` below counts
+   only members loaded at every anchor from `m`'s view through the TC's view.
    *Guarantee (b′).* With `n = 3f + 1`, `q = n − f`, at most `f` faulty members, and `H_m` the
-   honest members that held work at an anchor of a failed view led by `m` and signed a timeout of
-   the justifying TC's view: (a) `H_m = ∅` ⇒ `m` is not named, because only faulty entries set
-   bit `m`, at most `f < f + 1` (`Sumeragi.LoadAttestation.idle_count`); (b′) `|H_m| ≥ 2f + 1`
+   honest members loaded at their anchor of a failed view led by `m` and of every later view
+   through the justifying TC's view, and that signed a timeout of that view: (a) `H_m = ∅` ⇒ `m`
+   is not named, because only faulty entries cover `m`'s slot, at most `f < f + 1`
+   (`Sumeragi.LoadAttestation.idle_count`); (b′) `|H_m| ≥ 2f + 1`
    ⇒ `m` is named, because a TC omits `n − q = f` members and so carries at least `f + 1` of
    them (`loaded_count`, `recorded_of_quorum_holders`). Neither the signers nor the aggregator
    can move `m` across these bounds. For `1 ≤ |H_m| ≤ 2f` the faulty members decide: which `q`
    timeouts a TC carries, and whether faulty entries attest. No rule over committed data can
    name `m` whenever `f + 1` honest members hold work and still never name an idle leader: at
-   `n = 4` a faulty member setting bit 1 in an idle run and a faulty leader 1 withholding while
-   honest 0 and 3 hold work and the aggregator omits 3 commit the same entries
+   `n = 4` a faulty member attesting a run in an idle height and a faulty leader 1 withholding
+   while honest 0 and 3 hold work and the aggregator omits 3 commit the same entries
    (`no_rule_for_f_plus_one_holders`).
    *Why (b′) is acceptable.* Under the previous rule (a header was evidence iff it named at most
    `f` members) the timing of transactions alone chose up to `f` honest leaders to demote: a
@@ -245,8 +277,10 @@ Let `C = C_h` (canonical order, length `n`, with `f`, `q` of `C_h`).
    view still fails; by the gossip assumption below this needs network-level control, keeping
    gossiped work away from `m` for a whole view while it reaches others. A leader that fails
    under load visible to every live honest member is still always named: every live honest
-   member holds work at its anchor, and `n − f ≥ 2f + 1` of them sign the TC's view, so P4
-   (§8.2) holds as before. The band `f + 1 … 2f` is transient gossip propagation (work reached
+   member holds work at every anchor from its view on (work leaves a queue only with a commit,
+   and after GST an honest member reaches every anchor of the views it times out), so its run
+   covers the leader's view, and `n − f ≥ 2f + 1` of them sign the TC's view: P4 (§8.2) holds
+   as before. The band `f + 1 … 2f` is transient gossip propagation (work reached
    some honest members but not most); letting the faulty minority decide it costs at most one
    delayed record of a faulty leader, never an honest demotion that (a) excludes.
    *Gossip assumption (G).* After GST every transaction admitted by an honest member reaches
@@ -432,17 +466,16 @@ verification requires equality with the authenticated context installed for that
 prop_preimage(h, v, bh, ad)      = TAG_SIG ‖ 0x01 ‖ I ‖ E ‖ be64(h) ‖ be64(v) ‖ bh ‖ ad
 vote_preimage(kind, h, v, bh, R) = TAG_SIG ‖ kind ‖ I ‖ E ‖ be64(h) ‖ be64(v) ‖ bh ‖ R
                                                          (kind ∈ {0x02, 0x03})
-tmo_preimage(h, v, hq, load)     = TAG_SIG ‖ 0x04 ‖ I ‖ E ‖ be64(h) ‖ be64(v) ‖ enc(hq) ‖ bitmap(load)
-                                   (hq = view of the carried PrepareQC; load: §2.1;
-                                    bitmap(b) = be32(len(b)) ‖ b, b exactly ceil(n_h/8) bytes, spare bits 0)
+tmo_preimage(h, v, hq)           = TAG_SIG ‖ 0x04 ‖ I ‖ E ‖ be64(h) ‖ be64(v) ‖ enc(hq)       (hq = view of the carried PrepareQC)
 echo_preimage(nonce, height)     = TAG_SIG ‖ 0x05 ‖ I ‖ E ‖ be64(nonce) ‖ be64(height)        (probe echo, §3.5, §7.4 R2)
+load_preimage(h, v, since)       = TAG_SIG ‖ 0x07 ‖ I ‖ E ‖ be64(h) ‖ be64(v) ‖ be64(since)   (load attestation, §2.1; 109 bytes)
 
 ad = att_digest(justify, parent_qc)
    = H(TAG_ATT ‖ opt(justify.map(tc_digest)) ‖ opt(parent_qc.map(qc_digest)))
 qc_digest(c) = H(TAG_QC ‖ c.kind ‖ I ‖ E ‖ be64(c.height) ‖ be64(c.view) ‖ c.block_hash ‖ c.result ‖
                  be32(len(c.signers)) ‖ c.signers ‖ c.agg_sig)
 tc_digest(t) = H(TAG_TC ‖ I ‖ E ‖ be64(t.height) ‖ be64(t.view) ‖ be32(len(t.entries)) ‖
-                 [be32(idx) ‖ enc(hq) ‖ bitmap(load)] for each entry ‖ t.agg_sig ‖
+                 [be32(idx) ‖ enc(hq) ‖ enc(loaded_since)] for each entry ‖ t.agg_sig ‖
                  opt(t.high_pqc.map(qc_digest)))
 ```
 
@@ -451,7 +484,14 @@ hash and result in every vote. There is no other consensus voting
 object. The probe echo (kind `0x05`) binds the prober's nonce
 and the replier's reported height, carries no sign-once obligation (a node signs one per probe it
 answers), is never recorded, and cannot verify as a vote, proposal or timeout because of its kind
-byte.
+byte. The load attestation (kind `0x07`; `0x06` stays unassigned, it was the retired
+`att_preimage`, which consensus keys never signed) is likewise never recorded and cannot verify
+as any other message. It is signed at most once per `(signer, h, v, since)` attempt and only
+ever aggregated with the same signer's timeout of the same `(h, v)`; it carries no sign-once
+obligation, because it enters no voting, locking or commit rule (§2.1). Its aggregation with
+a timeout under one key is sound under the proof-of-possession scheme (§1 item 6): the
+messages of one aggregate need not be distinct across keys, and the two messages under one
+key differ in their kind byte.
 The original author's manifest and per-row authorizations use separate availability domains
 (§12.8), signed by the original header proposer under the complete authenticated height source.
 They are retained unchanged across re-proposals, publication and serving; later leaders do not
@@ -460,7 +500,7 @@ re-sign them. A proposal signature binds its complete header and QC/TC attachmen
 that carrier or an actual row cannot frame the leader for a different signed proposal.
 
 The preimages are what is signed, not the signed message itself: production signatures over
-kinds `0x01`–`0x05` and the availability statements are `Sign(sk, SHA-256(preimage))` under
+kinds `0x01`–`0x05` and `0x07` and the availability statements are `Sign(sk, SHA-256(preimage))` under
 `DST_SIG`, through the consensus API of §1 item 6.
 
 ```rust
@@ -483,8 +523,10 @@ struct TimeoutVote {
     epoch: EpochId, // authenticated scheduling epoch and complete context
     instance: Hash32, height: u64, view: u64,
     high_pqc: Option<Qc>,          // the signer's lock at signing time; view ≤ self.view
-    signer: ValidatorIndex, sig: Signature,   // over tmo_preimage(height, view, high_pqc.map(|q| q.view), load)
-    load: Bitmap,                  // load attestation (§2.1); exactly ceil(n/8) bytes, spare bits 0
+    signer: ValidatorIndex,
+    sig: Signature,                // over tmo_preimage(height, view, high_pqc.map(|q| q.view)), or the
+                                   // aggregate of that and load_preimage(height, view, since) (§2.1)
+    loaded_since: Option<u64>,     // load attestation (§2.1): since ≤ view
 }
 ```
 
@@ -520,7 +562,8 @@ struct Qc {
 struct TimeoutCert {
     epoch: EpochId, // authenticated scheduling epoch and complete context
     instance: Hash32, height: u64, view: u64,
-    entries: Vec<(ValidatorIndex, Option<u64>, Bitmap)>, // strictly increasing index; signed hq and load per signer
+    entries: Vec<(ValidatorIndex, Option<u64>, Option<u64>)>, // strictly increasing index; signed hq
+                                                 // and loaded_since per signer
     agg_sig: AggregateSignature,                 // aggregate of the individual timeout signatures
     high_pqc: Option<Qc>,                        // the PrepareQC with view == max(entries.hq)
 }
@@ -537,11 +580,13 @@ valid for the same authenticated value. The committee used is always
 
 **verify_tc(tc, C_h)**: `tc.instance == I`; `tc.epoch` equals the authenticated scheduling
 epoch/context for its height; `len(entries) == q_h`; indices strictly increasing and
-`< n_h`; every `hq ≤ tc.view`; every `load` exactly `ceil(n_h/8)` bytes with spare bits zero
-(no bit `≥ n_h`); group entries by `(hq, load)` and check
-`AggVerifyMulti([(agg_pk(group_g), tmo_preimage(h, tc.view, hq_g, load_g))]_g, agg_sig)` (cost:
-`#groups + 1` pairings and one hash-to-curve per group; at most `q_h` groups, since every signer
-may sign its own load; with `hq` alone the bound was `min(q_h, tc.view + 2)`); let `m = max(hq)` over entries (None if all None): `high_pqc` MUST be `None` iff
+`< n_h`; every `hq ≤ tc.view` and every `loaded_since ≤ tc.view`; group all entries by `hq`
+and, separately, the attesting entries by `loaded_since`, and check
+`AggVerifyMulti([(agg_pk(G), tmo_preimage(h, tc.view, hq_G))]_G ++
+[(agg_pk(S), load_preimage(h, tc.view, since_S))]_S, agg_sig)`, where an attesting signer's key
+is in one group of each kind (cost: `#groups + 1` pairings and one hash-to-curve per group; at
+most `min(q_h, tc.view + 2)` groups by `hq` and `min(q_h, tc.view + 1)` by `since`, so at most
+`2q_h`; one of each after GST with honest signers); let `m = max(hq)` over entries (None if all None): `high_pqc` MUST be `None` iff
 `m = None`, and otherwise `high_pqc.kind == Prepare`, `high_pqc.height == h`,
 `high_pqc.view == m`, `verify_qc(high_pqc, C_h)`.
 
@@ -664,7 +709,7 @@ metadata and its original availability table; actual row bytes travel only in `P
 enum Evidence {
     ProposalEquivocation(Proposal, Proposal),   // same (I,h,v), both signed by L(h,v), different (bh, ad)
     VoteEquivocation(Vote, Vote),               // same (kind,I,h,v,signer), different (bh, R)
-    TimeoutEquivocation(TimeoutVote, TimeoutVote), // same (I,h,v,signer), different (hq, load)
+    TimeoutEquivocation(TimeoutVote, TimeoutVote), // same (I,h,v,signer), different hq
     InvalidProposal { proposal: Proposal, defect: Defect }, // signed-content defect, §6.2 step 7
     ConflictingCertificates(Qc, Qc),            // CommitQCs of the same committed height, different value (§7.6)
 }
@@ -1379,8 +1424,8 @@ that a mutation targets the actual current validation site.
    whose `(kind, view, signer)` slot already holds the same `(bh, R)`; a PrepareQC with view
    `< high_pqc.view` (or equal: same value by the uniqueness lemma); a TC with view
    `≤ high_tc.view` that is not a proposal's `justify`; a CommitQC for a committed height equal in
-   value to the committed one; a timeout equal in `(view, hq, load)` to the stored one of its
-   signer.
+   value to the committed one; a timeout equal in `(view, hq)` to the stored one of its
+   signer (whatever its load attestation, §2.1).
    Every object held by the core (pool entries, timeouts, certificates, proposals) was verified or
    formed locally from verified parts, so a cheap reject only ever compares against verified
    entries. These rules apply to top-level objects; a certificate nested in another object (a
@@ -1563,18 +1608,21 @@ otherwise:
 ```text
 if w > view: advance_to(w)                // enter w directly in timed-out state
 timeout_view = Some(w)
-load = load_h                                 // §2.1, as of now
-safety.timeout = Some((w, high_pqc.clone(), load)); persist()  // the exact (hq, load) is recorded
-t = sign TimeoutVote(h, w, high_pqc, load); mine.timeout = t   // only after the record is durable
+safety.timeout = Some((w, high_pqc.clone())); persist()    // the exact carried PrepareQC is recorded
+t = sign TimeoutVote(h, w, high_pqc); mine.timeout = t
+if run_since(run, h, w) = Some(s):            // §2.1: loaded at every anchor of s ..= w
+    t.loaded_since = Some(s); t.sig = Aggregate(t.sig, Sign(load_preimage(h, w, s)))
 Broadcast(t) to C_h \ {me}; timeout_insert(t)
 ```
 A retry of a recorded timeout for `w` (after a refused signature or a restart) re-signs exactly
-the recorded `(high_pqc, load)`, never the current ones (S4).
+the recorded `high_pqc`, never the current one (S4); its load attestation is the run as it stands
+at the retry (none after a restart). A refused attestation signature or aggregation sends the
+timeout without one.
 No timeout, whatever its caller, changes the start level: §9.2 raises it only for a slow
 execution or a slow *committing* view, never for a view that failed.
 `mine.timeout` is the only timeout for `w` this node ever sends: every re-send, the node's own
-entry in a TC it forms, and the restart path (§7.4 R4, which rebuilds it from the recorded view,
-carried PrepareQC and load) use exactly it. It is never rebuilt from the current `high_pqc`, which may have
+entry in a TC it forms, and the restart path (§7.4 R4, which rebuilds it from the recorded view and
+carried PrepareQC, without a load attestation) use exactly it. It is never rebuilt from the current `high_pqc`, which may have
 risen since.
 
 Callers:
@@ -1594,12 +1642,14 @@ deadline fires for `w`; the timeout is re-sent at every rebroadcast.
 
 On `t` (height `h`, from the wire):
 1. Apply §6.1 rule 5. `t.signer < n`; `t.high_pqc` (if any) is a valid PrepareQC for `(I, h)`
-   with view `≤ t.view`; `t.load` is exactly `ceil(n/8)` bytes with spare bits zero; `t.sig`
-   verifies over `tmo_preimage(h, t.view, t.high_pqc.map(view), t.load)`. Failure → drop.
+   with view `≤ t.view`; `t.loaded_since`, if any, is `≤ t.view`; `t.sig` verifies over
+   `tmo_preimage(h, t.view, t.high_pqc.map(view))`, or, with `loaded_since = Some(s)`, as the
+   aggregate of that and `load_preimage(h, t.view, s)` under the signer's key (two messages,
+   three pairings). Failure → drop.
 2. Let `old = timeouts[t.signer]`. If `old.view > t.view` → drop. If `old.view == t.view`: same
-   `(hq, load)` → drop; different `hq` or `load` → `ReportEvidence(TimeoutEquivocation)`
-   (deduplicated), drop. An honest signer signs one timeout per `(I, h, v)` (S4), so two with
-   different `(hq, load)` are equivocation.
+   `hq` → drop (a different load attestation is not a different timeout, §2.1); different `hq`
+   → `ReportEvidence(TimeoutEquivocation)` (deduplicated), drop. An honest signer signs one
+   timeout per `(I, h, v)` (S4), so two with different `hq` are equivocation.
 3. If `t.high_pqc` is `Some(Q)`: run §6.5 on `Q` (lock update / round sync).
 4. `timeout_insert(t)`.
 
@@ -2486,8 +2536,9 @@ measured `t_retx`, because a Byzantine proxy tail can inflate the measured value
 - **P3** Silent or withholding proxy tail: each gap ≤ `G_norm + 2·t̂ + Δ`. A given member
   causes such a gap only at its view-0 proxy-tail turns: at most `1 + |D_h|` heights per `n`
   consecutive heights (§2.1 fairness; demoted slots pass to successors).
-- **P4** Crashed member under load (guarantee (b′) of §2.1: at its view every live honest member
-  holds work, so at least `2f + 1` honest members attest it): per `W` consecutive heights, at most
+- **P4** Crashed member under load (guarantee (b′) of §2.1: every live honest member holds work
+  at its anchor of the crashed member's view and of every later view of the height, so at least
+  `2f + 1` honest runs cover that view when the TC is signed): per `W` consecutive heights, at most
   one gap up to `P(0) + T(start) + G_norm`, plus `2·t̂ + Δ` when `a_h = q` (then the crashed member
   is view 1's proxy tail, §2.1) — its view-0 leader turn; it is demoted two heights later — plus
   one more such gap for every honest leader recorded in `skipped_leaders` inside the window (an
@@ -4209,13 +4260,13 @@ and MS30.
 | ML5b | `on_vote` step 2 (PrepareQC answer) deleted | `det_l5_lost_vote_retransmitted` (b): P holds PQC(v); a retransmitted Prepare of v arrives → P sends the PQC to that voter | F9 5 % at n=22 | O-PERF P1 |
 | ML6 | §9.2 decay branch deleted | `det_l6_level_decays`: after `decay_after` fast commits the start level drops by one | F15 transient | O-PERF P1 |
 | ML7 | `demoted_set` returns ∅ | `det_l7_demotion_golden`: leader of (h,0) silent, commit at view 1 → from h + 2 it is in `D`, its slot's view-0 leader is its successor, other heights' leaders unchanged | F1 | O-PERF P4 |
-| MLA1 | `tmo_preimage` — the load attestation is not signed | `golden_signing_preimages`: the preimage ends in `bitmap(load)` and two loads give two preimages; `det_la_tc_groups_by_hq_and_load`: swapping two entries' loads, or rewriting a timeout's load, fails verification | — (deterministic) | O-CQ |
+| MLA1 | `load_preimage` — the start of the attested run is not signed | `golden_signing_preimages`: the preimage ends in `be64(since)` and two starts give two preimages; `det_la_tc_groups_by_hq_and_load`: rewriting an entry's `loaded_since` fails verification | — (deterministic) | O-CQ |
 | MLA2 | `skipped_leaders` — every failed leader is named (load ignored) | `det_la_proposer_names_only_attested_leaders`: n = 4, TC(0) with 0 … 3 attesting entries → `L(h, 0)` named exactly from `f + 1 = 2`; `det_l7b_idle_views_are_not_evidence`, `idle_arrival_view_never_selects_a_demotion`, `idle_arrival_within_f_views_differs_from_a_crash`: idle arrivals in views 1 … 4 name nobody, a crash under load names its leader; `skipped_leaders_list` | — (deterministic) | O-PERF P4 |
-| MLA3 | `verify_timeout`/`verify_tc` — load well-formedness unchecked | `det_la_malformed_load_is_rejected`: a load with a bit `≥ n` or one byte too many fails `MalformedBitmap` in a timeout and in a TC entry; `det_la_malformed_timeout_load_is_dropped` | — (deterministic) | O-CQ |
-| MLA4 | `verify_tc` — entries grouped by `hq` alone | `det_la_tc_groups_by_hq_and_load`: n = 7, five entries with one `hq` and four distinct loads verify, and `form_tc` keeps each signer's load | — (deterministic) | O-CQ |
-| MLA5 | `on_timeout` — a same-`hq` timeout with a different load is dropped as a duplicate | `det_la_timeout_equivocation_on_load`: the second timeout is reported as `TimeoutEquivocation`, a byte-identical one is not | — (deterministic) | O-EVID |
-| MLA6 | `sign_timeout` — a retry signs the current load instead of the recorded one | `det_la_refused_timeout_retries_the_recorded_load`: a refused timeout signed before the anchor records an empty load, the anchor then attests `L(h, 0)` in memory, and the retry still signs the empty load | — (deterministic) | S4 |
-| MLA7 | `sample_load` — the load is read when the timeout is signed instead of at the anchor | `det_la_load_is_sampled_at_the_anchor`: work held at the anchor attests `L(h, 0)`; work arriving after the anchor and before the deadline attests nothing | — (deterministic) | O-PERF P4 |
+| MLA3 | `verify_timeout`/`verify_tc` — a load attestation starting after the view is accepted | `det_la_malformed_load_is_rejected`: `loaded_since = view + 1`, signed, fails `HqAboveView` in a timeout and in a TC entry; `det_la_malformed_timeout_load_is_dropped` | — (deterministic) | O-CQ |
+| MLA4 | `verify_tc` — the load attestations are not verified (entries grouped by `hq` alone) | `det_la_tc_groups_by_hq_and_load`: n = 7, five entries with one `hq` and three distinct `since` verify, and a TC whose entry attests a run it did not sign fails | — (deterministic) | O-CQ |
+| MLA5 | `on_timeout` — a timeout differing only in its load attestation is equivocation | `det_la_attestation_is_not_equivocation`: the second timeout is dropped as a duplicate, no evidence | — (deterministic) | O-EVID |
+| MLA6 | `extend_run` — a missed anchor does not end the run | `det_la_run_needs_every_anchor`: a node that leaves view 1 before its anchor attests view 2 alone, not `[0, 2]` | — (deterministic) | O-PERF (a) |
+| MLA7 | `sample_load` — the load is read when the timeout is signed instead of at the anchor | `det_la_load_is_sampled_at_the_anchor`: work held at the anchor attests view 0; work arriving after the anchor and before the deadline attests nothing | — (deterministic) | O-PERF P4 |
 | ML8 | `timeout_insert` — join rule deleted | `det_l8_join_f_plus_1`: `f + 1` other members' timeouts at w ≥ view → X signs a timeout at w | F11 | O-LIVE |
 | ML9 | `persist` — `high_tc` not copied | `det_l9_restart_after_tc_entry`: n=4, D silent, X alone forms TC(6), enters 7, times out, restarts → all reach 7 and commit | F13 + F11 | O-LIVE |
 | ML10 | `on_proposal` step 8 — `StoreBody` omitted | `det_l10_cluster_restart_lock_no_cqc`: PQC(B) locked everywhere, no CQC, whole-cluster restart → B is re-proposed and commits | F32 | O-LIVE |
@@ -5230,43 +5281,55 @@ of `handle` with arbitrary events (no panic, O-MEM holds).
    `Demotion.demoted_eq_of_headers_eq`: the header list is a function of the justifying TC's
    entries, two valid headers for one TC name the same members, `D_h` is a function of the
    window's headers, proved;
-   (e) safety — `load` enters no voting, locking or commit rule (it is read only by the header
-   rule and `D_h`), `Demotion.honest_header_valid` (an honest proposer's header equals the
-   validators' recomputation) and `Demotion.skipped_sub_failed` (a header names a subset of the
-   previous rule's list, so F35 never names more), proved;
+   (e) safety — the load attestation enters no voting, locking or commit rule (it is read only
+   by the header rule and `D_h`), `Demotion.honest_header_valid` (an honest proposer's header
+   equals the validators' recomputation) and `Demotion.skipped_sub_failed` (a header names a
+   subset of the previous rule's list, so F35 never names more), proved;
+   the run arithmetic — `LoadAttestation.runCovers_iff` (`run_covers` is "the run contains a
+   view led by the slot's leader"), proved;
    the gossip claim (G) — tested in the simulator
    (`sim::tests::gossiped_idle_work_never_names_a_running_honest_leader`), not proved; the
-   restart rule's no-equivocation half — proved on the compiled `sign_timeout`/`build_timeout`
-   (`CompiledTimeoutLink.own_load_recorded`: the recorded load is the signed one;
-   `CompiledSigning.timeoutLoad_reserved`: a retry signs the recorded load) and in the driver
-   projection (`DriverTimeoutReservation.sameViewRetry`, `Compatible.load`,
-   `recoveredSignature`: every later record and every restart rebuild at the same view carries
-   the same `(hq, load)`), and tested
-   (`machine::tests::load_attestation::det_la_restart_resends_the_identical_timeout`,
-   `machine::tests::signing::det_la_refused_timeout_retries_the_recorded_load`); its
-   loss half (a bit set after the last timeout is not resumed) — tested
-   (`det_la_bit_after_the_last_timeout_is_lost_on_restart`), not proved.
-   Cost: TC verification groups by `(hq, load)`: at most `q` groups (`q` hash-to-curve and
-   `q + 1` pairings) at every view, where the previous grouping by `hq` alone allowed an
-   adversarial aggregator `min(q, view + 2)` groups; honest TCs of a uniformly loaded or
-   uniformly idle view still form one group per distinct `hq`. A timeout's signed preimage grows
-   by `4 + ceil(n/8)` bytes; on the wire at `n = 1 024` a timeout grows by 140 bytes and a TC
-   entry by 141 (the Norito field framing of the bitmap); the generic maximal proposal frame
-   (1 024 entries of 128-byte loads) grows from 295 504 to 439 888 bytes, still within
-   `2·FRAME_OVERHEAD`, and the generic maximal TC and `Status` control frames by 144 384 bytes
-   (18 075 → 162 459 and 19 303 → 163 687; a timeout 659 → 799),
-   within the 2 MiB control cap. Load bitmaps with a bit `≥ n` or another length than
-   `ceil(n/8)` are rejected before any pairing (MLA3). Measured TC verification
-   (`crates/iroha_crypto/examples/timeout_certificate_verify_bench.rs`, release build, one
-   binary and one preimage format, the two inputs alternated, 31 samples each, adversarially
-   distinct signed messages; medians of process CPU and elapsed time; 2026-12-09, host load
-   average 40–51): `n = 4` (`q = 3`), view 0, 2 → 3 groups: 1.19 → 1.49 ms CPU (1.19 → 1.49 ms
-   elapsed); `n = 31` (`q = 21`), view 0, 2 → 21 groups: 1.20 → 7.91 ms CPU (1.20 → 9.41 ms);
-   `n = 1 024` (`q = 683`), view 0, 2 → 683 groups: 1.76 → 231.9 ms CPU (1.76 → 238.7 ms);
-   `n = 1 024` at view 100 000, where both bounds are 683 groups: 223.6 → 236.2 ms CPU
-   (230.1 → 246.1 ms). Load attestation makes TC verification no faster: at low views an
-   adversarial aggregator reaches the `q + 1`-pairing cost that the previous grouping allowed
-   only from view `q − 2` on.
+   restart rule's no-equivocation half — the timeout's identity is `(view, hq)` as before load
+   attestation and the record is unchanged, so the existing proofs on the compiled
+   `sign_timeout`/`build_timeout` and the driver projection apply unchanged
+   (`DriverTimeoutReservation.sameViewRetry`, `recoveredSignature`: every later record and
+   every restart rebuild at the same view carries the same `hq`); a re-sent timeout with
+   another attestation is not equivocation by definition (§6.7) and is tested
+   (`det_la_attestation_is_not_equivocation`,
+   `det_la_restart_resends_the_recorded_timeout_without_its_attestation`,
+   `machine::tests::signing::det_la_refused_timeout_retries_the_recorded_timeout`); its loss
+   half (the run ends with a crash) — tested (`det_la_run_is_lost_on_restart`), not proved.
+   *Encoding and cost.* The reasoning for the run encoding is in §2.1. Measured with
+   `crates/iroha_crypto/examples/timeout_certificate_verify_bench.rs` (release build; one
+   process runs the seven inputs in turn in every sample; 31 samples; median CPU time, which
+   matched elapsed time within 10 %; 2026-12-09 on the shared host at load average 42–78 over one
+   minute). A timeout is verified once, on receipt, after the duplicate test; the timeout pool
+   has no batch verification and so no fallback path, and a TC formed from pooled timeouts is
+   aggregated, not re-verified. Single timeout: 1.00 ms without an attestation (one hash, two
+   pairings), 1.18 ms with one (two hashes, three pairings), at every `n` and view. A received
+   TC is verified once per digest and cached; worst cases in groups and milliseconds, in the
+   order before load attestation / bitmap (c97365cbab) / run / run with `f` faulty entries
+   after GST (honest runs share one `since`) / run with honest signers after GST:
+
+   | n (q, f) | view | groups | ms |
+   |---|---|---|---|
+   | 4 (3, 1) | 0 | 2 / 3 / 3 / 3 / 2 | 1.18 / 1.46 / 1.47 / 1.47 / 1.18 |
+   | 4 (3, 1) | 1 | 3 / 3 / 5 / 5 / 2 | 1.47 / 1.47 / 2.04 / 2.04 / 1.19 |
+   | 4 (3, 1) | 4 = a_h, 100 000 | 3 / 3 / 6 / 5 / 2 | 1.47 / 1.47 / 2.33 / 2.05 / 1.19 |
+   | 31 (21, 10) | 0 | 2 / 21 / 3 / 3 / 2 | 1.19 / 6.75 / 1.49 / 1.49 / 1.20 |
+   | 31 (21, 10) | 1 | 3 / 21 / 5 / 5 / 2 | 1.48 / 6.76 / 2.07 / 2.07 / 1.20 |
+   | 31 (21, 10) | 31 = a_h | 21 / 21 / 42 / 32 / 2 | 6.76 / 6.77 / 13.8 / 10.2 / 1.21 |
+   | 31 (21, 10) | 100 000 | 21 / 21 / 42 / 32 / 2 | 6.82 / 6.84 / 14.0 / 10.2 / 1.22 |
+   | 1024 (683, 341) | 0 | 2 / 683 / 3 / 3 / 2 | 1.75 / 205 / 2.85 / 2.79 / 2.72 |
+   | 1024 (683, 341) | 1 | 3 / 683 / 5 / 5 / 2 | 2.05 / 262 / 3.29 / 3.10 / 2.77 |
+   | 1024 (683, 341) | 1024 = a_h | 683 / 683 / 1366 / 1025 / 2 | 204 / 204 / 408 / 307 / 2.75 |
+   | 1024 (683, 341) | 100 000 | 683 / 683 / 1366 / 1025 / 2 | 207 / 206 / 411 / 308 / 2.75 |
+
+   The run therefore costs at most twice the unattested worst case at every view (one group
+   more at view 0), against the bitmap's `q` groups at every view; with `f` faulty entries after
+   GST it adds at most `f + 1` groups. Frames: a timeout or TC entry grows by 2 bytes, or 11 when
+   it attests; vote 659 → 670 bytes (bitmap 799), maximal TC 18 075 → 29 339 (bitmap 162 459),
+   status 19 303 → 30 567, maximal proposal 295 504 → 306 768 (bitmap 439 888).
 
 ## 16. Keyed State commitment (application layer)
 
@@ -5762,7 +5825,7 @@ references and `// SPEC:` markers resolve against (checked by `crates/iroha_sume
 | E50 | Driver queues and apply sequencing in the simulator (§13.5) | O-MEM also bounds the queues of a host that owns its scheduling (`Host::backlog`, `sim::host::BacklogBound`: 4 096 held effects and 64 MiB of their payload, one queued record per key, queued bodies only at unapplied heights and within the §8.4 per-height payload, 128 executor operations other than `Execute`s, two serving requests per peer plus eight). The world keeps the post-state a `Prepare` made ready (`sim::driver::Executor::prepared`) as a single live overlay: any other executor operation drops it and a `Commit` without it fails the run, so a driver that interleaves work between prepare and commit is caught. The `iroha_core` conformance adds a replica whose writes all fail for 20 s. | `sim::host::{Backlog, BacklogBound}`, `sim::oracle::observe_core`, `sim::world::perform_op` |
 | E59 | Toy AMX application (F31, O-AMX, §11) | Instance 0 is `G`, every other instance a dataspace. The application runs inside each block's execution over the parent's application state (memoised by `(instance, R)`), and an AMX world certifies `R = H(TAG ‖ R_base ‖ H(records))` with `R_base` the plain simulator result, so a record proof is the header, the `CommitQC` and `(R_base, records)`; worlds without the application keep `R = R_base`. The last block of each epoch (a committee-schedule entry) records the next epoch's context, which is the handoff proof; trackers are anchored at each instance's genesis context. Inputs are workload-format transactions naming an entry of an input registry (proofs are not serialized). Relayers run on chosen machines, resubmit every second until the effect is committed at their own replica of the target, lose their jobs when down or crashed and rebuild them from the committed chain, and delay each prepare relay by up to 4 s and each settlement relay by up to 6 s (per transaction, from its id: `G` sometimes decides before a participant prepares, which then holds the decision, and a participant sometimes verifies `G` blocks above `d` while its `Yes` escrow still waits for the decision); a forging relayer also submits every vote and decision with the record flipped. O-AMX runs every 100 virtual ms over the reference chains and once at the end. | `sim::amx`, `sim::scenarios::f31` |
 | E61 | Host frames (§13.5, §12.8) | A host that owns its scheduling sends opaque frames (`sim::host::Op::Frame` with a `HostFrame`, received through `Host::receive_frame`); the world carries them like messages of their class (NIC bandwidth, delay, loss, duplication, partitions) without reading them, and the network adversary does not rewrite them. The production kernel's availability frames travel so in the §13.5 conformance runs; the fake driver sends none. | `sim::host::{Op, HostFrame}`, `sim::world` |
-| E62 | F35 sparse local work (§8.1, §13.3) | The 100-seed sweep failed F35 seeds 6, 31, 78 and 87 (all `n = 22`): the progress check kept from the heartbeat era (8 heights in 120 s) and O-TXP's sanity check (half of the transactions older than 20 s committed) are not implied once leaders propose only nonempty work (§6.10). With the `f + 1` holders placed at random, up to `2f` workless leaders precede the first holder in a height's rotation and each failed view's timer grows ×1.5 up to `T_max` (§9.1): at `n = 22` one height may take 310 s (seed 6: views 0–7 of height 1, 129 s, had no holder leader; the other seeds lost views the same way, and no view `≥ 1` led by a holder failed). F35 checks the leader-turn bound (`Perf::LeaderTurns`) instead, from §6.10, §8.2 L1, L2, L4 and §9.1: with `v*(h)` the first view `≥ 1` whose leader (ground-truth topology) is a running holder, no honest replica passes `v*(h)` at an uncommitted height, and each commits `h` within `Σ_{v ≤ v*(h)} (P(v) + T(min(level_cap, s + v)) + σ + Δ)` of entering it (+3 % for drift), `s` the highest start level reported at `h`. A holder has work in any view `≥ 1`: the next transaction reaches it within the workload interval (`≤ 9 s`) of the parent's build, before view 1 ends (`P(0) + T(0) + P(1) + T(1) ≥ 10.4 s`, asserted by the scenario). O-TXP then requires each transaction in a block of the second height first committed after its submission (that block is built after the submission by a holder from its whole queue) instead of the 20-s check. The run lasts until heights 1 and 2 are due by the bound (no demotions yet, §2.1; start levels 0 and at most 1), at least 120 s, and requires both. Without gossip the holders are the only members holding work, so a workless leader's view is named when `f + 1` holders sign the justifying TC with its bit set (§2.1, the band `f + 1 … 2f` of guarantee (b′)); it was named unconditionally before load attestation, so F35 never names more leaders than before. `sim::tests::leader_turns_flags_holders_without_work` shows that the bound catches holders whose builders never return work. | `sim::scenarios::f35`, `sim::oracle::check_turns` |
+| E62 | F35 sparse local work (§8.1, §13.3) | The 100-seed sweep failed F35 seeds 6, 31, 78 and 87 (all `n = 22`): the progress check kept from the heartbeat era (8 heights in 120 s) and O-TXP's sanity check (half of the transactions older than 20 s committed) are not implied once leaders propose only nonempty work (§6.10). With the `f + 1` holders placed at random, up to `2f` workless leaders precede the first holder in a height's rotation and each failed view's timer grows ×1.5 up to `T_max` (§9.1): at `n = 22` one height may take 310 s (seed 6: views 0–7 of height 1, 129 s, had no holder leader; the other seeds lost views the same way, and no view `≥ 1` led by a holder failed). F35 checks the leader-turn bound (`Perf::LeaderTurns`) instead, from §6.10, §8.2 L1, L2, L4 and §9.1: with `v*(h)` the first view `≥ 1` whose leader (ground-truth topology) is a running holder, no honest replica passes `v*(h)` at an uncommitted height, and each commits `h` within `Σ_{v ≤ v*(h)} (P(v) + T(min(level_cap, s + v)) + σ + Δ)` of entering it (+3 % for drift), `s` the highest start level reported at `h`. A holder has work in any view `≥ 1`: the next transaction reaches it within the workload interval (`≤ 9 s`) of the parent's build, before view 1 ends (`P(0) + T(0) + P(1) + T(1) ≥ 10.4 s`, asserted by the scenario). O-TXP then requires each transaction in a block of the second height first committed after its submission (that block is built after the submission by a holder from its whole queue) instead of the 20-s check. The run lasts until heights 1 and 2 are due by the bound (no demotions yet, §2.1; start levels 0 and at most 1), at least 120 s, and requires both. Without gossip the holders are the only members holding work, so a workless leader's view is named when `f + 1` holders whose runs cover it sign the justifying TC (§2.1, the band `f + 1 … 2f` of guarantee (b′)); it was named unconditionally before load attestation, so F35 never names more leaders than before. `sim::tests::leader_turns_flags_holders_without_work` shows that the bound catches holders whose builders never return work. | `sim::scenarios::f35`, `sim::oracle::check_turns` |
 | E63 | F4 slow executors (§9.1, E32) | The 1000-seed sweep failed F4 seeds 163, 455, 675 and 799 (all `n = 22`, 6–7 heights in 40 s against 8): the fake builder prices a payload at its own machine's execution cost, so F4's slow executor (`exec_base` 1.5 s, above `exec_budget` = 750 ms at `n = 22` and 500 ms at `n ≤ 7`) fitted no transaction and, since leaders propose only nonempty work (§6.10), led like a silent member besides F4's silent ones (seed 163: views 0 and 1 of height 6, 12.9 s, led by its two slow executors). `exec_budget` is a calibrated estimate (§9.1) and E32 models F4's slow members as delaying only their Prepare, so their builders no longer price that slowness into payloads (`exec_per_kib: 0`, as for F15's and F34's slow executors). | `sim::scenarios::f04` |
 
 ### Native control-witness qualification boundary
@@ -5771,10 +5834,10 @@ references and `// SPEC:` markers resolve against (checked by `crates/iroha_sume
 byte sequence and rejects advertised lengths above 2048 before copying. Norito still applies
 its cumulative element/allocation accounting to those bytes. `FRAME_OVERHEAD` includes the
 generic committee key/TC metadata, 2048 control bytes and explicit framing allowance. The maximal structural frame regression checks
-the actual canonical encoding of a complete maximal proposal against `2·FRAME_OVERHEAD`. Since
-load attestation (§2.1) a maximal TC carries 1 024 loads of 128 bytes, so at the generic bounds
-the certificate/header part of a proposal (308 716 bytes) exceeds `FRAME_OVERHEAD` alone; the
-complete proposal (439 888 bytes, table included) still fits `2·FRAME_OVERHEAD`.
+the actual canonical encoding of that certificate/header part against this declared bound,
+with every TC entry carrying a load attestation (§2.1: an entry or timeout grows by 2 bytes
+without one and by 11 with one, so a maximal TC grows from 18 075 to 29 339 bytes and the
+complete maximal proposal from 295 504 to 306 768).
 Proposals, manifests and sync entries carry signed metadata and the availability table, never
 the payload; payload rows travel as separate frames of at most 256 KiB. The largest table
 (`MAX_AVAILABILITY_FRAME_BYTES`) fits `FRAME_OVERHEAD` too, so a complete proposal, manifest or
@@ -5784,7 +5847,7 @@ limit of every admissible chain, and at the node's admitted bounds (at most 31 v
 bounded by the requested `sync_max_bytes` instead (§6.9 rule 4). Transports decode these frames
 within their class caps; `FRAME_OVERHEAD` is a configuration allowance, never a per-frame charge.
 Control-class frames (votes, certificates, timeouts, status, requests and application control)
-are at most 19,303 canonical bytes at the generic core bounds (a status with full certificates);
+are at most 30,567 canonical bytes at the generic core bounds (a status with full certificates);
 a node refuses to start with a control topic cap below the complete P2P frame of the longest.
 In-memory sync and held-effect bounds count the full inline capacity even for an empty witness.
 

@@ -6,12 +6,13 @@ reducer makes with a consensus key comes from a reviewed site. This translator r
 unoptimized dev-profile MIR of the `iroha_sumeragi` library and fails closed unless:
 
 * the callers of `Core::sign` are exactly `answer_probe` (Echo), `send_proposal` (Proposal),
-  `build_timeout` (Timeout) and `record_vote` (Commit). For each call it resolves the
+  `build_timeout` (Timeout), `attest_load` (Load, the load attestation aggregated into a
+  timeout, §2.1) and `record_vote` (Commit). For each call it resolves the
   `SigningKind` operand to the enum constant (for `record_vote`: the arm of
   `match kind { Prepare => .., Commit => .. }` whose discriminant can reach the call; the call
   lies on the `kind != VoteKind::Prepare` edge) and follows the `preimage` operand through
   `Vec::deref` and `&` back to the single, never mutated `Vec<u8>` built by the preimage
-  builder (`echo_preimage`, `prop_preimage`, `tmo_preimage`, `vote_preimage`);
+  builder (`echo_preimage`, `prop_preimage`, `tmo_preimage`, `load_preimage`, `vote_preimage`);
 * every call of a signing method (`sign`, `sign_prepare`, `sign_proposal`) of a `Signer` is
   one of: `Core::sign`'s `<dyn Signer as Signer>::sign(signer, preimage)`, `record_vote`'s
   `sign_prepare`, `send_proposal::{closure#7}`'s `sign_proposal`, the availability author's
@@ -70,6 +71,7 @@ CORE_SIGN_CALLERS = {
     "intake::answer_probe": ("Echo", "echo_preimage"),
     "propose::send_proposal": ("Proposal", "prop_preimage"),
     "timeout::build_timeout": ("Timeout", "tmo_preimage"),
+    "timeout::attest_load": ("Load", "load_preimage"),
     "votes::record_vote": ("Commit", "vote_preimage"),
 }
 
@@ -89,9 +91,9 @@ PROVIDED = {"sign_prepare": "vote_preimage", "sign_proposal": "prop_preimage"}
 SIGNING = ("sign", "sign_prepare", "sign_proposal")
 NONSIGNING = ("public_key",)
 PREIMAGES = {"prop_preimage": "prop", "vote_preimage": "vote", "tmo_preimage": "tmo",
-             "echo_preimage": "echo"}
+             "echo_preimage": "echo", "load_preimage": "load"}
 APPEND = ("std::vec::Vec::<u8>::push", "std::vec::Vec::<u8>::extend_from_slice")
-HELPERS = ("put_epoch", "enc_view", "put_len32", "put_bitmap")
+HELPERS = ("put_epoch", "enc_view")
 AVAILABILITY_KINDS = {"PayloadManifest", "PayloadRow"}
 
 # ---------------------------------------------------------------------------
@@ -335,17 +337,13 @@ def _immutable_param(what, blocks, local):
 
 @lru_cache(maxsize=8)
 def _append_only(mir, helper):
-    """`helper(_1: &mut Vec<u8>, ..)` only pushes and extends through `_1`, directly or through an
-    earlier helper that does (`put_bitmap` calls `put_len32`)."""
+    """`helper(_1: &mut Vec<u8>, ..)` only pushes and extends through `_1`."""
     _, name, params, ret, body = _unique(mir, rf"fn {helper}\(.*\) -> \(\) \{{", helper)
     require(params.startswith("_1: &mut std::vec::Vec<u8>, ") and ret == "()", f"{helper} signature")
     blocks = _graph(helper, body)
-    earlier = HELPERS[:HELPERS.index(helper)]
     for bb, clean, _, row in _uses(blocks, "_1"):
         call = trace._call(row)
-        if call and call[0] in earlier:
-            _append_only(mir, call[0])
-        require(not clean and call and call[0] in APPEND + earlier and call[1].startswith("copy _1, ")
+        require(not clean and call and call[0] in APPEND and call[1].startswith("copy _1, ")
                 and "_1" not in re.findall(r"_\d+", call[1].split(", ", 1)[1]), f"{helper} bb{bb}: {row}")
 
 
@@ -854,7 +852,7 @@ def SigningKind.byte? : SigningKind → Option Nat
 /-- The builder of the signed bytes. `argument`: `Core::sign` signs its `preimage` argument;
 `statement`: a prefix of `availability::artifact::statement`'s array. -/
 inductive Preimage where
-  | prop | vote | tmo | echo | argument | statement
+  | prop | vote | tmo | echo | load | argument | statement
   deriving DecidableEq, Repr
 
 /-- Signing methods of `Signer`. -/

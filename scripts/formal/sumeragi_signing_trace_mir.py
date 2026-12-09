@@ -113,6 +113,9 @@ DYNAMIC_CALLEES = {
     ("record_vote", "<dyn Signer as Signer>::sign_prepare"),
     ("send_proposal::{closure#7}", "<dyn Signer as Signer>::sign_proposal"),
     ("on_echo", "<dyn Crypto as Crypto>::verify"),
+    # The load attestation (§2.1): aggregates the timeout's signature with the attestation's,
+    # both by-value `Signature`s; it reads and writes no tracked state.
+    ("attest_load", "<dyn Crypto as Crypto>::aggregate"),
 }
 
 # The tracked state: every write or mutable loan of it is a signer write.

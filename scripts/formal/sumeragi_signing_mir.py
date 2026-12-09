@@ -1214,65 +1214,59 @@ def writers(mir):
 # on unwind paths, and certify the SSA operands consumed by each lowering.
 _CT_TILES = {
     'sign_timeout': '''(_1: &mut Core, _2: u64) -> ()
-0 _71 = const false; | _76 = const false; | _75 = const false; | _74 = const false; | _73 = const false; | _72 = const false; | _5 = &(*_1); | _4 = Core::signer(move _5) -> [return: bb1, unwind continue];
-1 _6 = discriminant(_4); | switchInt(move _6) -> [1: bb2, 0: bb40, otherwise: bb56];
+0 _63 = const false; | _66 = const false; | _65 = const false; | _64 = const false; | _5 = &(*_1); | _4 = Core::signer(move _5) -> [return: bb1, unwind continue];
+1 _6 = discriminant(_4); | switchInt(move _6) -> [1: bb2, 0: bb39, otherwise: bb50];
 2 _3 = copy ((_4 as Some).0: machine::Me); | _11 = &((*_1).32: O<safety::SafetyRecord>); | _10 = O::<SafetyRecord>::as_ref(move _11) -> [return: bb3, unwind continue];
 3 _9 = O::<&SafetyRecord>::and_then::<&RecordedTimeout, λ0>(move _10, const ZeroSized: λ0) -> [return: bb4, unwind continue];
 4 _13 = &_2; | _12 = λ1 { w: move _13 }; | _8 = O::<&RecordedTimeout>::filter::<λ1>(move _9, move _12) -> [return: bb5, unwind continue];
-5 _71 = const true; | _7 = O::<&RecordedTimeout>::cloned(move _8) -> [return: bb6, unwind continue];
-6 _16 = &_7; | _15 = O::<RecordedTimeout>::is_some(move _16) -> [return: bb7, unwind: bb55];
+5 _63 = const true; | _7 = O::<&RecordedTimeout>::cloned(move _8) -> [return: bb6, unwind continue];
+6 _16 = &_7; | _15 = O::<RecordedTimeout>::is_some(move _16) -> [return: bb7, unwind: bb49];
 7 switchInt(move _15) -> [0: bb9, otherwise: bb8];
-8 _18 = &(((*_1).40: machine::Mine).3: O<message::TimeoutVote>); | _17 = O::<TimeoutVote>::as_ref(move _18) -> [return: bb10, unwind: bb55];
+8 _18 = &(((*_1).40: machine::Mine).3: O<message::TimeoutVote>); | _17 = O::<TimeoutVote>::as_ref(move _18) -> [return: bb10, unwind: bb49];
 9 _14 = const false; | goto -> bb11;
-10 _20 = &_2; | _19 = λ2 { w: move _20 }; | _14 = O::<&TimeoutVote>::is_none_or::<λ2>(move _17, move _19) -> [return: bb57, unwind: bb55];
-11 _22 = copy ((*_1).21: u64); | _21 = Lt(copy _2, move _22); | switchInt(move _21) -> [0: bb12, otherwise: bb38];
-12 _24 = copy ((*_1).33: O<u64>); | _26 = &_2; | _27 = &_14; | _25 = λ3 { w: move _26, retry: move _27 }; | _23 = O::<u64>::is_some_and::<λ3>(move _24, move _25) -> [return: bb13, unwind: bb55];
-13 switchInt(move _23) -> [0: bb14, otherwise: bb38];
+10 _20 = &_2; | _19 = λ2 { w: move _20 }; | _14 = O::<&TimeoutVote>::is_none_or::<λ2>(move _17, move _19) -> [return: bb51, unwind: bb49];
+11 _22 = copy ((*_1).21: u64); | _21 = Lt(copy _2, move _22); | switchInt(move _21) -> [0: bb12, otherwise: bb37];
+12 _24 = copy ((*_1).33: O<u64>); | _26 = &_2; | _27 = &_14; | _25 = λ3 { w: move _26, retry: move _27 }; | _23 = O::<u64>::is_some_and::<λ3>(move _24, move _25) -> [return: bb13, unwind: bb49];
+13 switchInt(move _23) -> [0: bb14, otherwise: bb37];
 14 _29 = copy ((*_1).21: u64); | _28 = Gt(copy _2, move _29); | switchInt(move _28) -> [0: bb16, otherwise: bb15];
-15 _30 = timeout::<impl Core>::advance_to(copy _1, copy _2, const false) -> [return: bb58, unwind: bb55];
-16 _31 = O::<u64>::Some(copy _2); | ((*_1).33: O<u64>) = move _31; | _71 = const false; | _35 = move _7; | _37 = &(*_1); | _36 = λ4 { self: move _37 }; | _39 = &(*_1); | _38 = λ5 { self: move _39 }; | _34 = O::<RecordedTimeout>::map_or_else::<(O<Qc>, ty::Bitmap), λ4, λ5>(move _35, move _36, move _38) -> [return: bb17, unwind: bb55];
-17 _76 = const true; | _32 = move (_34.0: O<message::Qc>); | _75 = const true; | _33 = move (_34.1: ty::Bitmap); | _76 = const false; | _41 = move _32; | _40 = O::<Qc>::filter::<λ6>(move _41, const ZeroSized: λ6) -> [return: bb18, unwind: bb52];
-18 _74 = const true; | _43 = &mut ((*_1).32: O<safety::SafetyRecord>); | _42 = O::<SafetyRecord>::as_mut(move _43) -> [return: bb19, unwind: bb50];
-19 _44 = discriminant(_42); | switchInt(move _44) -> [1: bb20, 0: bb25, otherwise: bb56];
-20 _45 = move ((_42 as Some).0: &mut safety::SafetyRecord); | _49 = &_40; | _48 = <O<Qc> as Clone>::clone(move _49) -> [return: bb21, unwind: bb50];
-21 _51 = &_33; | _50 = <ty::Bitmap as Clone>::clone(move _51) -> [return: bb22, unwind: bb41];
-22 _47 = RecordedTimeout { view: copy _2, high_pqc: move _48, load: move _50 }; | _46 = O::<RecordedTimeout>::Some(move _47); | drop(((*_45).9: O<safety::RecordedTimeout>)) -> [return: bb23, unwind: bb24];
-23 ((*_45).9: O<safety::RecordedTimeout>) = move _46; | goto -> bb25;
-24! ((*_45).9: O<safety::RecordedTimeout>) = move _46; | goto -> bb50;
-25 _52 = Core::persist(copy _1) -> [return: bb26, unwind: bb50];
-26 _74 = const false; | _55 = move _40; | _75 = const false; | _56 = move _33; | _54 = timeout::<impl Core>::build_timeout(copy _1, copy _3, copy _2, move _55, move _56) -> [return: bb27, unwind: bb50];
-27 _57 = discriminant(_54); | switchInt(move _57) -> [1: bb28, 0: bb29, otherwise: bb56];
-28 _73 = const true; | _53 = move ((_54 as Some).0: message::TimeoutVote); | _60 = &_53; | _59 = <TimeoutVote as Clone>::clone(move _60) -> [return: bb30, unwind: bb48];
-29 _74 = const false; | _75 = const false; | _76 = const false; | goto -> bb38;
-30 _58 = O::<TimeoutVote>::Some(move _59); | drop((((*_1).40: machine::Mine).3: O<message::TimeoutVote>)) -> [return: bb31, unwind: bb32];
-31 (((*_1).40: machine::Mine).3: O<message::TimeoutVote>) = move _58; | _62 = &(*_1); | _61 = Core::members_except_me(move _62) -> [return: bb33, unwind: bb48];
-32! (((*_1).40: machine::Mine).3: O<message::TimeoutVote>) = move _58; | goto -> bb48;
-33 _72 = const true; | _64 = move _61; | _68 = &_53; | _67 = <TimeoutVote as Clone>::clone(move _68) -> [return: bb34, unwind: bb46];
-34 _66 = Box::<TimeoutVote>::new(move _67) -> [return: bb35, unwind: bb46];
-35 _65 = WireMessage::Timeout(move _66); | _72 = const false; | _63 = Core::broadcast(copy _1, move _64, move _65) -> [return: bb36, unwind: bb46];
-36 _72 = const false; | _73 = const false; | _70 = move _53; | _69 = timeout::<impl Core>::timeout_insert(copy _1, move _70) -> [return: bb37, unwind: bb48];
-37 _73 = const false; | _74 = const false; | _75 = const false; | _76 = const false; | _71 = const false; | goto -> bb40;
-38 switchInt(copy _71) -> [0: bb39, otherwise: bb44];
-39 _71 = const false; | goto -> bb40;
-40 return;
-41! drop(_48) -> [return: bb50, unwind terminate(cleanup)];
-42! switchInt(copy _76) -> [0: bb55, otherwise: bb53];
-43! resume;
-44 drop(_7) -> [return: bb39, unwind continue];
-45! drop(_64) -> [return: bb48, unwind terminate(cleanup)];
-46! switchInt(copy _72) -> [0: bb48, otherwise: bb45];
-47! drop(_53) -> [return: bb50, unwind terminate(cleanup)];
-48! switchInt(copy _73) -> [0: bb50, otherwise: bb47];
-49! drop(_40) -> [return: bb52, unwind terminate(cleanup)];
-50! switchInt(copy _74) -> [0: bb52, otherwise: bb49];
-51! drop(_33) -> [return: bb42, unwind terminate(cleanup)];
-52! switchInt(copy _75) -> [0: bb42, otherwise: bb51];
-53! drop(_32) -> [return: bb55, unwind terminate(cleanup)];
-54! drop(_7) -> [return: bb43, unwind terminate(cleanup)];
-55! switchInt(copy _71) -> [0: bb43, otherwise: bb54];
-56 unreachable;
-57 goto -> bb11;
-58 goto -> bb16;''',
+15 _30 = timeout::<impl Core>::advance_to(copy _1, copy _2, const false) -> [return: bb52, unwind: bb49];
+16 _31 = O::<u64>::Some(copy _2); | ((*_1).33: O<u64>) = move _31; | _63 = const false; | _34 = move _7; | _36 = &((*_1).56: O<message::Qc>); | _35 = λ4 { self: move _36 }; | _33 = O::<RecordedTimeout>::map_or_else::<O<Qc>, λ4, λ5>(move _34, move _35, const ZeroSized: λ5) -> [return: bb17, unwind: bb49];
+17 _32 = O::<Qc>::filter::<λ6>(move _33, const ZeroSized: λ6) -> [return: bb18, unwind: bb49];
+18 _66 = const true; | _38 = &mut ((*_1).32: O<safety::SafetyRecord>); | _37 = O::<SafetyRecord>::as_mut(move _38) -> [return: bb19, unwind: bb47];
+19 _39 = discriminant(_37); | switchInt(move _39) -> [1: bb20, 0: bb24, otherwise: bb50];
+20 _40 = move ((_37 as Some).0: &mut safety::SafetyRecord); | _44 = &_32; | _43 = <O<Qc> as Clone>::clone(move _44) -> [return: bb21, unwind: bb47];
+21 _42 = RecordedTimeout { view: copy _2, high_pqc: move _43 }; | _41 = O::<RecordedTimeout>::Some(move _42); | drop(((*_40).9: O<safety::RecordedTimeout>)) -> [return: bb22, unwind: bb23];
+22 ((*_40).9: O<safety::RecordedTimeout>) = move _41; | goto -> bb24;
+23! ((*_40).9: O<safety::RecordedTimeout>) = move _41; | goto -> bb47;
+24 _45 = Core::persist(copy _1) -> [return: bb25, unwind: bb47];
+25 _66 = const false; | _48 = move _32; | _47 = timeout::<impl Core>::build_timeout(copy _1, copy _3, copy _2, move _48) -> [return: bb26, unwind: bb47];
+26 _49 = discriminant(_47); | switchInt(move _49) -> [1: bb27, 0: bb28, otherwise: bb50];
+27 _65 = const true; | _46 = move ((_47 as Some).0: message::TimeoutVote); | _52 = &_46; | _51 = <TimeoutVote as Clone>::clone(move _52) -> [return: bb29, unwind: bb45];
+28 _66 = const false; | goto -> bb37;
+29 _50 = O::<TimeoutVote>::Some(move _51); | drop((((*_1).40: machine::Mine).3: O<message::TimeoutVote>)) -> [return: bb30, unwind: bb31];
+30 (((*_1).40: machine::Mine).3: O<message::TimeoutVote>) = move _50; | _54 = &(*_1); | _53 = Core::members_except_me(move _54) -> [return: bb32, unwind: bb45];
+31! (((*_1).40: machine::Mine).3: O<message::TimeoutVote>) = move _50; | goto -> bb45;
+32 _64 = const true; | _56 = move _53; | _60 = &_46; | _59 = <TimeoutVote as Clone>::clone(move _60) -> [return: bb33, unwind: bb43];
+33 _58 = Box::<TimeoutVote>::new(move _59) -> [return: bb34, unwind: bb43];
+34 _57 = WireMessage::Timeout(move _58); | _64 = const false; | _55 = Core::broadcast(copy _1, move _56, move _57) -> [return: bb35, unwind: bb43];
+35 _64 = const false; | _65 = const false; | _62 = move _46; | _61 = timeout::<impl Core>::timeout_insert(copy _1, move _62) -> [return: bb36, unwind: bb45];
+36 _65 = const false; | _66 = const false; | _63 = const false; | goto -> bb39;
+37 switchInt(copy _63) -> [0: bb38, otherwise: bb41];
+38 _63 = const false; | goto -> bb39;
+39 return;
+40! resume;
+41 drop(_7) -> [return: bb38, unwind continue];
+42! drop(_56) -> [return: bb45, unwind terminate(cleanup)];
+43! switchInt(copy _64) -> [0: bb45, otherwise: bb42];
+44! drop(_46) -> [return: bb47, unwind terminate(cleanup)];
+45! switchInt(copy _65) -> [0: bb47, otherwise: bb44];
+46! drop(_32) -> [return: bb49, unwind terminate(cleanup)];
+47! switchInt(copy _66) -> [0: bb49, otherwise: bb46];
+48! drop(_7) -> [return: bb40, unwind terminate(cleanup)];
+49! switchInt(copy _63) -> [0: bb40, otherwise: bb48];
+50 unreachable;
+51 goto -> bb11;
+52 goto -> bb16;''',
     'sign_timeout::{closure#0}': '''(_1: λ0, _2: &SafetyRecord) -> O<&RecordedTimeout>
 0 _3 = &((*_2).9: O<safety::RecordedTimeout>); | _0 = O::<RecordedTimeout>::as_ref(move _3) -> [return: bb1, unwind continue];
 1 return;''',
@@ -1287,43 +1281,36 @@ _CT_TILES = {
 3 _10 = no_retag copy (_1.1: &bool); | _7 = copy (*_10); | _0 = Not(move _7); | goto -> bb5;
 4 _0 = const false; | goto -> bb5;
 5 return;''',
-    'sign_timeout::{closure#4}': '''(_1: λ4) -> (O<Qc>, ty::Bitmap)
-0 _5 = no_retag copy (_1.0: &machine::Core); | _3 = &((*_5).56: O<message::Qc>); | _2 = <O<Qc> as Clone>::clone(move _3) -> [return: bb1, unwind continue];
-1 _6 = no_retag copy (_1.0: &machine::Core); | _4 = Core::current_load(copy _6) -> [return: bb2, unwind: bb3];
-2 _0 = (move _2, move _4); | return;
-3! drop(_2) -> [return: bb4, unwind terminate(cleanup)];
-4! resume;''',
-    'sign_timeout::{closure#5}': '''(_1: λ5, _2: RecordedTimeout) -> (O<Qc>, ty::Bitmap)
-0 _5 = const false; | _5 = const true; | _5 = const false; | _3 = move (_2.2: ty::Bitmap); | _4 = move (_2.1: O<message::Qc>); | _0 = (move _4, copy _3); | switchInt(copy _5) -> [0: bb1, otherwise: bb2];
-1 return;
-2 drop((_2.2: ty::Bitmap)) -> [return: bb1, unwind continue];''',
+    'sign_timeout::{closure#4}': '''(_1: λ4) -> O<Qc>
+0 _2 = no_retag copy (_1.0: &O<message::Qc>); | _0 = <O<Qc> as Clone>::clone(copy _2) -> [return: bb1, unwind continue];
+1 return;''',
+    'sign_timeout::{closure#5}': '''(_1: λ5, _2: RecordedTimeout) -> O<Qc>
+0 _0 = move (_2.1: O<message::Qc>); | return;''',
     'sign_timeout::{closure#6}': '''(_1: λ6, _2: &Qc) -> bool
 0 _0 = Not(const false); | return;''',
-    'build_timeout': '''(_1: &mut Core, _2: Me, _3: u64, _4: O<Qc>, _5: ty::Bitmap) -> O<TimeoutVote>
-0 _33 = const false; | _32 = const false; | _33 = const true; | _32 = const true; | _8 = &_4; | _7 = O::<Qc>::as_ref(move _8) -> [return: bb1, unwind: bb17];
-1 _6 = O::<&Qc>::map::<u64, λ0>(move _7, const ZeroSized: λ0) -> [return: bb2, unwind: bb17];
-2 _10 = &((*_1).3: ty::Hash32); | _30 = no_retag copy (((*_1).22: ty::HeightConfig).0: Box<ty::EpochConfig>); | _34 = copy (_30.0: std::ptr::Unique<ty::EpochConfig>) as *const ty::EpochConfig (BoxDerefTransmute); | _41 = copy _34 as *const () (PtrToPtr); | _42 = copy _41 as usize (Transmute); | _43 = Sub(const <ty::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); | _44 = BitAnd(copy _42, copy _43); | _45 = Eq(copy _44, const 0_usize); | assert(copy _45, "misaligned pointer dereference: address must be a multiple of {} but is {}", const <ty::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _42) -> [success: bb21, unwind unreachable];
-3 _16 = copy (_2.0: usize); | _17 = SigningKind::Timeout; | _18 = copy ((*_1).20: u64); | _20 = &_9; | _19 = <Vec<u8> as Deref>::deref(copy _20) -> [return: bb4, unwind: bb14];
-4 _15 = Core::sign(copy _1, move _16, move _17, move _18, copy _3, copy _19) -> [return: bb5, unwind: bb14];
-5 _14 = <O<Signature> as Try>::branch(move _15) -> [return: bb6, unwind: bb14];
-6 _21 = discriminant(_14); | switchInt(move _21) -> [0: bb8, 1: bb9, otherwise: bb7];
+    'build_timeout': '''(_1: &mut Core, _2: Me, _3: u64, _4: O<Qc>) -> O<TimeoutVote>
+0 _32 = const false; | _32 = const true; | _7 = &_4; | _6 = O::<Qc>::as_ref(move _7) -> [return: bb1, unwind: bb17];
+1 _5 = O::<&Qc>::map::<u64, λ0>(move _6, const ZeroSized: λ0) -> [return: bb2, unwind: bb17];
+2 _9 = &((*_1).3: ty::Hash32); | _30 = no_retag copy (((*_1).22: ty::HeightConfig).0: Box<ty::EpochConfig>); | _33 = copy (_30.0: std::ptr::Unique<ty::EpochConfig>) as *const ty::EpochConfig (BoxDerefTransmute); | _40 = copy _33 as *const () (PtrToPtr); | _41 = copy _40 as usize (Transmute); | _42 = Sub(const <ty::EpochId as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); | _43 = BitAnd(copy _41, copy _42); | _44 = Eq(copy _43, const 0_usize); | assert(copy _44, "misaligned pointer dereference: address must be a multiple of {} but is {}", const <ty::EpochId as std::mem::SizedTypeProperties>::ALIGN, copy _41) -> [success: bb19, unwind unreachable];
+3 _14 = copy (_2.0: usize); | _15 = SigningKind::Timeout; | _16 = copy ((*_1).20: u64); | _18 = &_8; | _17 = <Vec<u8> as Deref>::deref(copy _18) -> [return: bb4, unwind: bb14];
+4 _13 = Core::sign(copy _1, move _14, move _15, move _16, copy _3, copy _17) -> [return: bb5, unwind: bb14];
+5 _12 = <O<Signature> as Try>::branch(move _13) -> [return: bb6, unwind: bb14];
+6 _19 = discriminant(_12); | switchInt(move _19) -> [0: bb8, 1: bb9, otherwise: bb7];
 7 unreachable;
-8 _22 = copy ((_14 as Continue).0: ty::Signature); | _24 = copy ((*_1).3: ty::Hash32); | _31 = no_retag copy (((*_1).22: ty::HeightConfig).0: Box<ty::EpochConfig>); | _35 = copy (_31.0: std::ptr::Unique<ty::EpochConfig>) as *const ty::EpochConfig (BoxDerefTransmute); | _36 = copy _35 as *const () (PtrToPtr); | _37 = copy _36 as usize (Transmute); | _38 = Sub(const <ty::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); | _39 = BitAnd(copy _37, copy _38); | _40 = Eq(copy _39, const 0_usize); | assert(copy _40, "misaligned pointer dereference: address must be a multiple of {} but is {}", const <ty::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, copy _37) -> [success: bb20, unwind unreachable];
+8 _20 = copy ((_12 as Continue).0: ty::Signature); | _23 = timeout::<impl Core>::attest_load(copy _1, copy _2, copy _3, copy _20) -> [return: bb11, unwind: bb14];
 9 _0 = <O<TimeoutVote> as FromResidual<O<Infallible>>>::from_residual(const O::<Infallible>::None) -> [return: bb10, unwind: bb14];
-10 drop(_9) -> [return: bb11, unwind: bb17];
-11 drop(_5) -> [return: bb12, unwind: bb19];
+10 drop(_8) -> [return: bb12, unwind: bb17];
+11 _21 = copy (_23.0: ty::Signature); | _22 = copy (_23.1: O<u64>); | _25 = copy ((*_1).3: ty::Hash32); | _31 = no_retag copy (((*_1).22: ty::HeightConfig).0: Box<ty::EpochConfig>); | _34 = copy (_31.0: std::ptr::Unique<ty::EpochConfig>) as *const ty::EpochConfig (BoxDerefTransmute); | _35 = copy _34 as *const () (PtrToPtr); | _36 = copy _35 as usize (Transmute); | _37 = Sub(const <ty::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, const 1_usize); | _38 = BitAnd(copy _36, copy _37); | _39 = Eq(copy _38, const 0_usize); | assert(copy _39, "misaligned pointer dereference: address must be a multiple of {} but is {}", const <ty::EpochConfig as std::mem::SizedTypeProperties>::ALIGN, copy _36) -> [success: bb18, unwind unreachable];
 12 drop(_4) -> [return: bb13, unwind continue];
 13 return;
-14! drop(_9) -> [return: bb17, unwind terminate(cleanup)];
+14! drop(_8) -> [return: bb17, unwind terminate(cleanup)];
 15! resume;
-16! drop(_5) -> [return: bb19, unwind terminate(cleanup)];
-17! switchInt(copy _32) -> [0: bb19, otherwise: bb16];
-18! drop(_4) -> [return: bb15, unwind terminate(cleanup)];
-19! switchInt(copy _33) -> [0: bb15, otherwise: bb18];
-20 _51 = copy _35 as *const () (PtrToPtr); | _52 = copy _51 as usize (Transmute); | _53 = Ne(const <ty::EpochConfig as std::mem::SizedTypeProperties>::SIZE, const 0_usize); | _54 = Eq(copy _52, const 0_usize); | _55 = BitAnd(copy _54, copy _53); | _56 = Not(copy _55); | assert(copy _56, "null pointer dereference occurred") -> [success: bb23, unwind unreachable];
-21 _46 = copy _34 as *const () (PtrToPtr); | _47 = copy _46 as usize (Transmute); | _48 = Eq(copy _47, const 0_usize); | _49 = BitAnd(copy _48, const true); | _50 = Not(copy _49); | assert(copy _50, "null reference produced") -> [success: bb22, unwind unreachable];
-22 _11 = &((*_34).1: ty::EpochId); | _12 = copy ((*_1).20: u64); | _13 = &_5; | _9 = tmo_preimage(copy _10, copy _11, move _12, copy _3, copy _6, copy _13) -> [return: bb3, unwind: bb17];
-23 _25 = copy ((*_35).1: ty::EpochId); | _26 = copy ((*_1).20: u64); | _33 = const false; | _27 = move _4; | _28 = copy (_2.1: u32); | _32 = const false; | _29 = move _5; | _23 = TimeoutVote { instance: move _24, epoch: move _25, height: move _26, view: copy _3, high_pqc: move _27, signer: move _28, sig: copy _22, load: move _29 }; | _0 = O::<TimeoutVote>::Some(move _23); | drop(_9) -> [return: bb13, unwind: bb17];''',
+16! drop(_4) -> [return: bb15, unwind terminate(cleanup)];
+17! switchInt(copy _32) -> [0: bb15, otherwise: bb16];
+18 _50 = copy _34 as *const () (PtrToPtr); | _51 = copy _50 as usize (Transmute); | _52 = Ne(const <ty::EpochConfig as std::mem::SizedTypeProperties>::SIZE, const 0_usize); | _53 = Eq(copy _51, const 0_usize); | _54 = BitAnd(copy _53, copy _52); | _55 = Not(copy _54); | assert(copy _55, "null pointer dereference occurred") -> [success: bb21, unwind unreachable];
+19 _45 = copy _33 as *const () (PtrToPtr); | _46 = copy _45 as usize (Transmute); | _47 = Eq(copy _46, const 0_usize); | _48 = BitAnd(copy _47, const true); | _49 = Not(copy _48); | assert(copy _49, "null reference produced") -> [success: bb20, unwind unreachable];
+20 _10 = &((*_33).1: ty::EpochId); | _11 = copy ((*_1).20: u64); | _8 = tmo_preimage(copy _9, copy _10, move _11, copy _3, copy _5) -> [return: bb3, unwind: bb17];
+21 _26 = copy ((*_34).1: ty::EpochId); | _27 = copy ((*_1).20: u64); | _32 = const false; | _28 = move _4; | _29 = copy (_2.1: u32); | _24 = TimeoutVote { instance: move _25, epoch: move _26, height: move _27, view: copy _3, high_pqc: move _28, signer: move _29, sig: copy _21, loaded_since: copy _22 }; | _0 = O::<TimeoutVote>::Some(move _24); | drop(_8) -> [return: bb13, unwind: bb17];''',
     'build_timeout::{closure#0}': '''(_1: λ0, _2: &Qc) -> u64
 0 _0 = copy ((*_2).4: u64); | return;''',
     'try_commit': '''(_1: &mut Core) -> ()
@@ -1362,7 +1349,7 @@ _CT_REL = {"Eq": "==", "Ne": "!=", "Lt": "<", "Le": "≤", "Ge": "≥", "Gt": ">
 _CT_FIELD = {
     "Core": {"view": 21, "instance": 3, "cfg": 22, "rnd": 24, "height": 20, "stage": 35,
              "mine": 40, "safety": 32, "timeout_view": 33, "high_pqc": 56},
-    "Mine": {"commit": 2, "timeout": 3}, "RecordedTimeout": {"view": 0, "high_pqc": 1, "load": 2},
+    "Mine": {"commit": 2, "timeout": 3}, "RecordedTimeout": {"view": 0, "high_pqc": 1},
     "SafetyRecord": {"timeout": 9}, "Me": {"index": 1, "slot": 0}, "HeightConfig": {"epoch": 0},
     "Qc": {"view": 4, "block_hash": 5, "result": 6}, "TimeoutVote": {"view": 3},
 }
@@ -1554,7 +1541,7 @@ def ct_generate(mir):
     tc = cl("sign_timeout", 3)
     timeout_fence = _ct_walk(tc, 0, {1:"true", 3:"(!retry)", 4:"false"}, {
         0:_ct_relation(tc, 0, "t", "w"), 2:_ct_relation(tc, 2, "t", "w")})
-    timeout_guard = _ct_walk(tm, 0, {14:"true",38:"false",40:"false"}, {
+    timeout_guard = _ct_walk(tm, 0, {14:"true",37:"false",39:"false"}, {
         1:"s.signer", 7:"reserved.isSome", 11:_ct_relation(tm,11,"w","s.view"),
         13:"(s.floor.any fun t => timeoutFence t w retry)"})
     advances = _ct_walk(tm, 14, {15:"true",16:"false"}, {14:_ct_relation(tm,14,"w","s.view")})
@@ -1563,23 +1550,9 @@ def ct_generate(mir):
     tc_filter = cl("sign_timeout", 6)[0][0]
     always = {"_0 = Not(const false);": True, "_0 = Not(const true);": False}[tc_filter]
     carry = "(reserved.map Prod.snd).getD cell.high" if always else "none"
-    # The carried pair (_34) is split into the QC (_32) and the load (_33). The load is cloned
-    # into the stored RecordedTimeout and the same local is moved into build_timeout.
-    _ct_require("_33 = move (_34.1: types::Bitmap);" in tm[17], "timeout load split")
-    _ct_require(any(r.startswith("_50 = <types::Bitmap as Clone>::clone(move _51)") for r in tm[21])
-                and "_51 = &_33;" in tm[21], "timeout stored load")
-    _ct_require(any("load: move _50 }" in r for r in tm[22]), "timeout record load")
-    _ct_require("_56 = move _33;" in tm[26] and any(
-        r.startswith("_54 = timeout::<impl Core>::build_timeout(copy _1, copy _3, copy _2, move _55, move _56)")
-        for r in tm[26]), "timeout signed load")
-    fresh = cl("sign_timeout", 4)
-    _ct_require(any("Core::current_load(" in r for r in fresh[1]), "fresh load is current_load")
-    kept = cl("sign_timeout", 5)[0]
-    _ct_require("_3 = move (_2.2: types::Bitmap);" in kept and "_0 = (move _4, copy _3);" in kept,
-                "reserved load is the record's load")
     tmo_ops = {
         "((*_1).33: std::option::Option<u64>) =": ".setFloor w",
-        "((*_45).9: std::option::Option<safety::RecordedTimeout>) =": ".store w carried",
+        "((*_40).9: std::option::Option<safety::RecordedTimeout>) =": ".store w carried",
         "= Core::persist(": ".persist cell.high",
         ">::build_timeout(": ".build e",
         "(((*_1).40: machine::Mine).3: std::option::Option<message::TimeoutVote>) =": ".remember e",
@@ -1594,7 +1567,7 @@ def ct_generate(mir):
             return None
         return read
     def timeout_arm(record, success):
-        return _ct_walk(tm, 16, {40:"[]",38:"[]"}, {19:str(record).lower(),27:str(success).lower()},
+        return _ct_walk(tm, 16, {39:"[]",37:"[]"}, {19:str(record).lower(),26:str(success).lower()},
                         timeout_effect(record))
     tmo = _ct_if("cell.hasRecord",
                  _ct_if("s.signed", timeout_arm(True,True), timeout_arm(True,False)),
@@ -1681,13 +1654,6 @@ def timeoutCarry (s : TimeoutInput) (w : SigningRefinement.View) : Option Commit
 def timeoutEvent (w : SigningRefinement.View) (carried : Option CommitSelection.Candidate) : Event :=
   .timeout w.val (carried.map fun q => q.view.val)
 
-/-- The signed load attestation (§6.7). `map_or_else` yields the reserved record's `load` or
-`current_load()`. That one value is cloned into the stored `RecordedTimeout.load` before
-`persist` and moved into `build_timeout`, so the stored load and the signed load are the same. -/
-def timeoutLoad (reservedLoad current : List UInt8) (s : TimeoutInput) (w : SigningRefinement.View) :
-    List UInt8 :=
-  if (timeoutReserved s w).isSome then reservedLoad else current
-
 def timeoutRun (s : TimeoutInput) (w : SigningRefinement.View) : List CTEffect :=
   let cell := timeoutCellAt s w
   let carried := timeoutCarry s w
@@ -1701,7 +1667,7 @@ def timeoutRun (s : TimeoutInput) (w : SigningRefinement.View) : List CTEffect :
 
 def _timeout_build_arm(mir, graph, projection, success):
     """Execute one Option::Try branch of the checked constructor with SSA value expressions."""
-    slots = {"_3": "w", "_4": "carried", "_5": "load"}
+    slots = {"_3": "w", "_4": "carried"}
     current = "beforeSign"
     pc, visited = 0, set()
     request = None
@@ -1716,21 +1682,27 @@ def _timeout_build_arm(mir, graph, projection, success):
         rows = graph[pc]
         if pc == 0:
             # as_ref borrows the very Option moved into the returned TimeoutVote.
-            borrow = re.fullmatch(r"(_\d+) = &(_\d+);", rows[4])
-            _ct_require(borrow, "build_timeout carried borrow")
-            ref = re.fullmatch(r"(_\d+) = std::option::Option::<Qc>::as_ref\(move (_\d+)\).*", rows[5])
-            _ct_require(ref and ref[2] == borrow[1], "build_timeout as_ref")
-            slots[ref[1]] = slots[borrow[2]]
+            slots["_6"] = slots[rows[2].split("&")[1][:-1]]
         elif pc == 1:
-            dst = re.match(r"(_\d+) = ", rows[0])[1]
-            slots[dst] = f"({inputs(rows[0])[0]}.map {projection})"
-        elif pc in {2, 8}:
-            if pc == 8:
-                # Continue yields the signature produced by the preceding call.
-                cont = re.fullmatch(r"(_\d+) = copy \(\(_14 as Continue\)\.0: types::Signature\);", rows[0])
-                _ct_require(cont, "build_timeout Continue")
-                slots[cont[1]] = "signature"
-            read = rows[0 if pc == 2 else 1]
+            slots["_5"] = f"({inputs(rows[0])[0]}.map {projection})"
+        elif pc == 8:
+            # Continue yields the share produced by the preceding call; `attest_load` aggregates
+            # the load attestation into it (§2.1). It writes no signer state (signing-trace
+            # frame) and is not a reservation.
+            slots["_20"] = "signature"
+            _ct_require(re.fullmatch(r"_23 = timeout::<impl Core>::attest_load\(copy _1, copy _2, copy _3, "
+                                     r"copy _20\) -> \[return: bb11, unwind: bb\d+\];", rows[1]),
+                        "build_timeout attest_load call")
+        elif pc in {2, 11}:
+            if pc == 11:
+                # The returned vote's `sig` is the aggregate `attest_load` returned for the share,
+                # its `loaded_since` the attested run start; the projection keeps the share.
+                _ct_require(rows[:2] == ["_21 = copy (_23.0: types::Signature);",
+                                         "_22 = copy (_23.1: std::option::Option<u64>);"],
+                            "build_timeout attestation result")
+                slots["_21"] = "signature"
+                slots["_22"] = "loadedSince"
+            read = rows[0 if pc == 2 else 2]
             dst, field = re.fullmatch(r"(_\d+) = &?(?:copy )?\(\(\*_1\)\.(\d+): types::Hash32\);", read).groups()
             slots[dst] = current + "." + core[core_names[int(field)]]
             # The remaining instructions load the boxed config and calculate the
@@ -1738,15 +1710,10 @@ def _timeout_build_arm(mir, graph, projection, success):
         elif pc == 3:
             dst, field = re.fullmatch(r"(_\d+) = copy \(_2\.(\d+): usize\);", rows[0]).groups()
             slots[dst] = me[me_names[int(field)]]
-            kind = re.fullmatch(r"(_\d+) = SigningKind::(Timeout);", rows[1])
-            slots[kind[1]] = "." + kind[2].lower()
-            height = re.fullmatch(r"(_\d+) = copy \(\(\*_1\)\.(\d+): u64\);", rows[2])
-            _ct_require(height and core_names[int(height[2])] == "height", "build_timeout signing height")
-            slots[height[1]] = current + ".height"
-            borrow = re.fullmatch(r"(_\d+) = &(_\d+);", rows[3])
-            deref = re.fullmatch(r"(_\d+) = <std::vec::Vec<u8> as Deref>::deref\(copy (_\d+)\).*", rows[4])
-            _ct_require(borrow and deref and deref[2] == borrow[1], "build_timeout preimage borrow")
-            slots[deref[1]] = slots[borrow[2]]  # Vec::deref borrows exactly the preimage bytes.
+            signing_kind = re.fullmatch(r"_15 = SigningKind::(Timeout);", rows[1])[1]
+            slots["_15"] = "." + signing_kind.lower()
+            slots["_16"] = current + ".height"
+            slots["_17"] = slots["_8"]  # Vec::deref borrows exactly the preimage bytes.
         elif pc == 4:
             # Core::sign receives self, slot, phase, height, view and the byte slice.
             args = re.findall(r"\b(?:copy|move) (_\d+)\b", rows[0])
@@ -1762,51 +1729,32 @@ def _timeout_build_arm(mir, graph, projection, success):
             continue
         elif pc == 9:
             slots["_0"] = "none"  # FromResidual<Option<Infallible>>::from_residual(None)
-        elif pc in {10, 11, 12, 20, 21}:
-            # Drops have no vote result on their normal edges. bb20/21 assert
+        elif pc in {10, 12, 18, 19}:
+            # Drops have no vote result on their normal edges. bb18/19 assert
             # non-nullness before the corresponding epoch load.
             pass
-        elif pc == 22:
-            epoch = re.fullmatch(r"(_\d+) = &\(\(\*_\d+\)\.1: types::EpochId\);", rows[0])
-            height = re.fullmatch(r"(_\d+) = copy \(\(\*_1\)\.(\d+): u64\);", rows[1])
-            load = re.fullmatch(r"(_\d+) = &(_\d+);", rows[2])
-            _ct_require(epoch and height and core_names[int(height[2])] == "height" and load,
-                        "build_timeout preimage inputs")
-            slots[epoch[1]] = current + ".epoch"
-            slots[height[1]] = current + ".height"
-            slots[load[1]] = slots[load[2]]
-            call = re.fullmatch(r"(_\d+) = tmo_preimage\((.*)\) -> .*", rows[3])
-            _ct_require(call, "build_timeout tmo_preimage")
-            slots[call[1]] = "⟨" + ", ".join(inputs(rows[3])) + "⟩"
-        elif pc == 23:
-            for row in rows:
-                if m := re.fullmatch(r"(_\d+) = copy \(\(\*_\d+\)\.1: types::EpochId\);", row):
-                    slots[m[1]] = current + ".epoch"
-                elif m := re.fullmatch(r"(_\d+) = copy \(\(\*_1\)\.(\d+): u64\);", row):
-                    _ct_require(core_names[int(m[2])] == "height", "build_timeout vote height")
-                    slots[m[1]] = current + ".height"
-                elif m := re.fullmatch(r"(_\d+) = move (_\d+);", row):
-                    slots[m[1]] = slots[m[2]]
-                elif m := re.fullmatch(r"(_\d+) = copy \(_2\.(\d+): u32\);", row):
-                    slots[m[1]] = me[me_names[int(m[2])]]
-                elif m := re.fullmatch(r"(_\d+) = TimeoutVote \{ (.*) \};", row):
-                    values = {field: slots[n] for field, n in re.findall(r"(\w+): (?:copy|move) (_\d+)", m[2])}
-                    _ct_require(set(values) == {"instance", "epoch", "height", "view", "high_pqc", "signer",
-                                                "sig", "load"}, "build_timeout vote fields")
-                    slots[m[1]] = "⟨" + ", ".join(values[field] for field in
-                        ("instance", "epoch", "height", "view", "high_pqc", "signer", "sig", "load")) + "⟩"
-                elif m := re.fullmatch(r"_0 = std::option::Option::<TimeoutVote>::Some\(move (_\d+)\);", row):
-                    slots["_0"] = "some " + slots[m[1]]
-                elif re.fullmatch(r"_\d+ = const false;", row) or row.startswith("drop("):
-                    pass
-                else:
-                    raise Unsupported(f"build_timeout bb23: {row}")
+        elif pc == 20:
+            slots["_10"] = current + ".epoch"
+            slots["_11"] = current + ".height"
+            slots["_8"] = "⟨" + ", ".join(inputs(rows[2])) + "⟩"
+        elif pc == 21:
+            slots["_26"] = current + ".epoch"
+            slots["_27"] = current + ".height"
+            slots["_28"] = inputs(rows[3])[0]
+            dst, field = re.fullmatch(r"(_\d+) = copy \(_2\.(\d+): u32\);", rows[4]).groups()
+            slots[dst] = me[me_names[int(field)]]
+            vote = re.fullmatch(r"_24 = TimeoutVote \{ (.*) \};", rows[5])[1]
+            values = {field: slots[n] for field, n in re.findall(r"(\w+): (?:copy|move) (_\d+)", vote)}
+            _ct_require(values.get("loaded_since") == "loadedSince", "build_timeout loaded_since source")
+            slots["_24"] = "⟨" + ", ".join(values[field] for field in
+                ("instance", "epoch", "height", "view", "high_pqc", "signer", "sig")) + "⟩"
+            slots["_0"] = "some " + inputs(rows[6])[0]
         elif pc == 13:
             _ct_require(request is not None and "_0" in slots, "build_timeout incomplete return")
             return request, slots["_0"]
         else:
             raise Unsupported(f"unclassified normal build_timeout block {pc}")
-        edge = re.search(r" -> (?:\[(?:success|return): )?bb(\d+)", rows[-1])
+        edge = re.search(r" -> \[(?:success|return): bb(\d+),", rows[-1])
         _ct_require(edge, f"build_timeout bb{pc}: missing normal successor")
         pc = int(edge[1])
     raise Unsupported("build_timeout contains an unmodeled loop")
@@ -1836,8 +1784,6 @@ structure TimeoutPreimageArgs where
   height : UInt64
   view : SigningRefinement.View
   hq : Option SigningRefinement.View
-  /-- The signed load attestation's bytes (`Bitmap`). -/
-  load : List UInt8
   deriving DecidableEq
 
 inductive TimeoutBuildKind where | timeout
@@ -1851,7 +1797,11 @@ structure TimeoutSignerArgs where
   message : TimeoutPreimageArgs
   deriving DecidableEq
 
-/-- The carried certificate is an opaque complete value. Only its view enters the preimage. -/
+/-- The carried certificate is an opaque complete value. Only its view enters the preimage.
+`signature` is the timeout share `Core::sign` returned. The returned `TimeoutVote`'s `sig` is
+that share aggregated with the load attestation by `attest_load`, and its `loaded_since` the
+attested run start (§2.1); neither is projected here (`attest_load` signs a `load_preimage`,
+never a reservation, and writes no signer state). -/
 structure BuiltTimeoutVote (Q : Type) where
   instanceId : Nat
   epoch : Nat
@@ -1860,18 +1810,17 @@ structure BuiltTimeoutVote (Q : Type) where
   highPqc : Option Q
   memberIndex : UInt32
   signature : Nat
-  load : List UInt8
 
 def buildTimeoutRequest {{Q : Type}} (qcView : Q → SigningRefinement.View)
     (beforeSign : TimeoutBuildContext) (slot : Nat) (w : SigningRefinement.View)
-    (carried : Option Q) (load : List UInt8) : TimeoutSignerArgs :=
+    (carried : Option Q) : TimeoutSignerArgs :=
   {request}
 
 def buildTimeoutNormal {{Q : Type}} (qcView : Q → SigningRefinement.View)
     (beforeSign afterSign : TimeoutBuildContext) (slot : Nat) (member : UInt32)
-    (w : SigningRefinement.View) (carried : Option Q) (load : List UInt8)
-    (sign : TimeoutSignerArgs → Option Nat) : Option (BuiltTimeoutVote Q) :=
-  match sign (buildTimeoutRequest qcView beforeSign slot w carried load) with
+    (w : SigningRefinement.View) (carried : Option Q) (sign : TimeoutSignerArgs → Option Nat) :
+    Option (BuiltTimeoutVote Q) :=
+  match sign (buildTimeoutRequest qcView beforeSign slot w carried) with
   | none => {refused}
   | some signature => {ok}
 """

@@ -309,39 +309,22 @@ fn timeout_evidence_compares_signed_highest_view_and_verifies_carried_qc() {
     );
 }
 
-/// Two timeouts of one signer for one view with the same `hq` and different signed loads are
-/// equivocation (§2.1, §6.7, MLA5); byte-identical ones are not.
+/// Two timeouts of one signer for one view with the same `hq` and different load attestations
+/// are not equivocation: each attestation is a standalone statement and only the timeout's
+/// `hq` is bound to the view (§2.1, §6.7, MLA5).
 #[test]
-fn timeout_evidence_compares_signed_load() {
+fn timeout_evidence_ignores_load_attestations() {
     let fixture = Fixture::new();
-    let first =
-        fixture
-            .validators
-            .timeout_with_load(1, &I, 2, 2, None, crate::types::Bitmap::new(4));
-    let second = fixture.validators.timeout_with_load(
-        1,
-        &I,
-        2,
-        2,
-        None,
-        crate::types::Bitmap::from_indices(4, [0]).unwrap(),
-    );
-    assert_eq!(
-        fixture
-            .verify(&Evidence::TimeoutEquivocation(
-                Box::new(first.clone()),
-                Box::new(second)
-            ))
-            .unwrap()
-            .offenders
-            .ones()
-            .collect::<Vec<_>>(),
-        [1]
-    );
+    let first = fixture
+        .validators
+        .timeout_with_load(1, &I, 2, 2, None, None);
+    let second = fixture
+        .validators
+        .timeout_with_load(1, &I, 2, 2, None, Some(0));
     assert_eq!(
         fixture.verify(&Evidence::TimeoutEquivocation(
-            Box::new(first.clone()),
-            Box::new(first)
+            Box::new(first),
+            Box::new(second)
         )),
         Err(EvidenceError::NotConflicting)
     );

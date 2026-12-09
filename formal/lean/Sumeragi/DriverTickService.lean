@@ -16,7 +16,6 @@ structure Context (QC Signature : Type) where
   qcView : QC → View
   sign : Nat → SignFields Nat Nat → Option Signature
   liveQC : Option QC
-  liveLoad : List UInt8
   hasPeers : Bool
   recordId : Reservation QC → Nat
   packetId : Vote Nat Nat QC Signature → Nat
@@ -31,7 +30,7 @@ def Context.packet (c : Context α σ) (v : Vote Nat Nat α σ) : DriverBarrier.
   {kind := .Broadcast, id := c.packetId v, bytes := DriverBarrier.timeoutPayloadBytes}
 
 private def input (c : Context α σ) (s : State α) (current wanted : View) : Input α :=
-  let base := Input.mk current wanted c.liveQC c.liveLoad true false c.hasPeers
+  let base := Input.mk current wanted c.liveQC true false c.hasPeers
   withSigner c.domain c.slot c.index c.qcView c.sign s base
 
 def reservation (c : Context α σ) (s : State α) (v : View) := chosen s (input c s v v)
@@ -167,7 +166,7 @@ theorem dueViewToEffect (c : Context α σ) (s : State α) (pre : DriverPipeline
 the view-three vote; the first successful write cannot release it. -/
 private def exercise : Prop :=
   let c : Context Nat Nat := ⟨⟨7,8,9⟩, 1, 2, id, fun _ => 2, fun _ f => some (100 + f.view.val),
-    some 2, [1], true, fun r => 10 + r.view.val, fun v => 1000 + v.signature⟩
+    some 2, true, fun r => 10 + r.view.val, fun v => 1000 + v.signature⟩
   let s : State Nat := ⟨none, none, none⟩
   let round : ViewDeadline.Round := ⟨1,3,some 1,1,0⟩
   let timer : Core := ⟨false, fun k => if k = .view then some 11 else none⟩
@@ -176,7 +175,7 @@ private def exercise : Prop :=
   let out := tickOutput c s round 10 (clockAtHandle 1 11)
   let routed := (routeOutputs c pre out).1
   let r := reservation c s 3
-  let v : Vote Nat Nat Nat Nat := ⟨c.domain, ⟨3,some 2,[1]⟩, 2, 103⟩
+  let v : Vote Nat Nat Nat Nat := ⟨c.domain, ⟨3,some 2⟩, 2, 103⟩
   nextInput timer queues 10 = some (.localEvent 21, ⟨[],[36]⟩) ∧
     nextInput timer queues 11 = some (.timer, queues) ∧ c.vote r = some v ∧
     out = [.persist r,.sign r,.broadcast r] ∧ Delivered c pre out r v 12 ∧

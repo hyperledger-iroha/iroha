@@ -29,11 +29,10 @@ structure RecordedVote where
   result : VotePreimage.Hash32
   deriving DecidableEq
 
-/-- `RecordedTimeout { view, high_pqc, load }`; `load` is the signed load attestation's bytes. -/
+/-- `RecordedTimeout { view, high_pqc }`. -/
 structure RecordedTimeout where
   view : UInt64
   highPqc : Option CompiledVerifierProgram.Qc
-  load : List UInt8
   deriving DecidableEq
 
 /-- `SafetyRecord`, every field in Rust order; `EpochId` is `(epoch, epochContext)`, public

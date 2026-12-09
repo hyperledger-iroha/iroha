@@ -83,8 +83,8 @@ def require(test, detail):
 
 LAYOUTS = {
     "TimeoutVote": {"instance": 0, "epoch": 1, "height": 2, "view": 3, "high_pqc": 4, "signer": 5, "sig": 6,
-                    "load": 7},
-    "RecordedTimeout": {"view": 0, "high_pqc": 1, "load": 2},
+                    "loaded_since": 7},
+    "RecordedTimeout": {"view": 0, "high_pqc": 1},
 }
 CORE_FIELDS = {"height": 20, "cfg": 22, "high_pqc": 56, "timeouts": 55}
 SAFETY_FIELDS = {"timeout": 9}
@@ -254,7 +254,7 @@ def insert_callers(mir):
 INSERT_CALLERS = [
     "on_timeout bb27 | move _59",
     "restore_round bb60 | copy _123",
-    "sign_timeout bb36 | move _70",
+    "sign_timeout bb35 | move _62",
 ]
 
 
@@ -288,9 +288,7 @@ ENTER_BLOCKS = ("bb33", "bb35", "bb36", "bb37")
 # `Core::blank` (the only `Core { … }` aggregate): `timeouts: vec![None; cfg.committee.n()]`.
 BLANK = ("restart.rs", "blank", None)
 BLANK_BLOCKS = ("bb22", "bb37")
-# `n` also sizes the empty load attestation (`load: (tip.height, Bitmap::new(n))`, bb45); the
-# aggregate follows in bb46.
-BLANK_LOCALS = {"_49": ("bb22", "bb36", "bb37", "bb45"), "_84": ("bb31", "bb46"), "_112": ("bb37", "bb46"),
+BLANK_LOCALS = {"_49": ("bb22", "bb36", "bb37"), "_84": ("bb31", "bb45"), "_112": ("bb37", "bb45"),
                 "_113": ("bb37",)}
 BLANK_FIELDS = ("timeouts: move _112", "cfg: move _84")
 # Programs whose reviewed templates are `sumeragi_learn_mir.LEARN_EXPECTED`'s.
@@ -308,12 +306,10 @@ OPERATORS = {
 # Raw (un-normalized) rows that fix which value a comparison or a call reads.
 RAW_ROWS = {
     ("timeout.rs", "on_timeout::{closure#0}", None): {
-        "bb0": ("_4 = copy ((*_2).3: u64);", "_17 = no_retag copy (_1.0: &message::TimeoutVote);",
-                "_5 = copy ((*_17).3: u64);"),
-        "bb2": ("_7 = copy ((*_2).3: u64);", "_18 = no_retag copy (_1.0: &message::TimeoutVote);",
-                "_8 = copy ((*_18).3: u64);"),
-        "bb7": ("_15 = &((*_2).7: types::Bitmap);", "_20 = no_retag copy (_1.0: &message::TimeoutVote);",
-                "_16 = &((*_20).7: types::Bitmap);"),
+        "bb0": ("_4 = copy ((*_2).3: u64);", "_13 = no_retag copy (_1.0: &message::TimeoutVote);",
+                "_5 = copy ((*_13).3: u64);"),
+        "bb2": ("_7 = copy ((*_2).3: u64);", "_14 = no_retag copy (_1.0: &message::TimeoutVote);",
+                "_8 = copy ((*_14).3: u64);"),
     },
     ("timeout.rs", "on_timeout::{closure#1}", None): {
         "bb0": ("_3 = copy ((*_2).3: u64);", "_5 = no_retag copy (_1.0: &u64);", "_4 = copy (*_5);"),
@@ -340,8 +336,7 @@ RAW_ROWS = {
         "bb31": ("_84 = move _7;",),
     },
     ("restart.rs", "restore_round::{closure#2}", None): {
-        "bb0": ("_4 = copy (_2.0: u64);", "_5 = move (_2.1: std::option::Option<message::Qc>);",
-                "_6 = move (_2.2: types::Bitmap);"),
+        "bb0": ("_4 = copy (_2.0: u64);", "_5 = move (_2.1: std::option::Option<message::Qc>);"),
     },
     # `on_verified_tc(tc, _)` hands `tc.high_pqc` to `on_qc` and computes from `tc.view`.
     ("timeout.rs", "on_verified_tc", "_1: &mut Core, _2: TimeoutCert, _3: bool"): {
@@ -491,7 +486,7 @@ bb1: _5 = usize_of(copy _2) => bb2;
 bb2: _0 = core::slice::<impl [@Option<TimeoutVote>]>::get::<usize>(copy _3, move _5) => bb3;
 bb3: return;""",
     'restoreBuild': """@Option<TimeoutVote>
-bb0: _7 = no_retag copy (_1.0: &mut machine::Core); _8 = no_retag copy (_1.1: &machine::Me); _3 = copy (*_8); _4 = copy (_2.0: u64); _5 = move (_2.1: @Option<message::Qc>); _6 = move (_2.2: types::Bitmap); _0 = timeout::<impl Core>::build_timeout(copy _7, move _3, move _4, move _5, move _6) => bb1;
+bb0: _6 = no_retag copy (_1.0: &mut machine::Core); _7 = no_retag copy (_1.1: &machine::Me); _3 = copy (*_7); _4 = copy (_2.0: u64); _5 = move (_2.1: @Option<message::Qc>); _0 = timeout::<impl Core>::build_timeout(copy _6, move _3, move _4, move _5) => bb1;
 bb1: return;""",
     'restoreSame': """bool
 bb0: _4 = no_retag copy (_1.0: &machine::Core); _5 = no_retag copy (_1.1: &u64); _3 = copy (*_5); _0 = Core::same_height(copy _4, move _3) => bb1;
@@ -539,8 +534,8 @@ aggregate: `timeouts: vec![None; cfg.committee.n()]`, `freshPool`), `enter_heigh
 both: the same reset and the new height) and `timeout_insert` (mutable loan of the pool:
 `timeoutInsert`). So the height is constant between two fresh pools. `timeout_insert` is
 called exactly by `on_timeout` (its argument `t`, after `onTimeoutInserts`), `sign_timeout`
-(the vote `build_timeout(me, w, carried, load)` returned) and `restore_round` (the vote
-`build_timeout(me, r.view, r.high_pqc, r.load)` for the record's `RecordedTimeout` `r`, when
+(the vote `build_timeout(me, w, carried)` returned) and `restore_round` (the vote
+`build_timeout(me, r.view, r.high_pqc)` for the record's `RecordedTimeout` `r`, when
 `same_height(h0)`). After its write, `timeout_insert` only reads the pool (`try_form_tc`, the
 `f`-th highest view) or calls `sign_timeout`, whose insertion is a separate write.
 
@@ -551,8 +546,7 @@ called exactly by `on_timeout` (its argument `t`, after `onTimeoutInserts`), `si
 
 Read from the MIR: the replacement rule `old.view {o['replaces']} view`, the height guard
 `t.height {o['timeoutHeight']} height`, the stale test `o.view {o['staleAbove']} t.view` or
-(`o.view {o['staleSame']} t.view`, equal `hq` and equal `load`: a timeout differing only in its
-signed load is not a duplicate, §6.7), and the equivocation test
+(`o.view {o['staleSame']} t.view` and equal `hq`), and the equivocation test
 `o.view {o['equivocation']} t.view`. -/
 namespace Sumeragi.CompiledTimeoutPoolProgram
 
@@ -578,11 +572,9 @@ def timeoutInsert (pool : Pool) (t : TimeoutVote) : Pool :=
   | some old => if replaces old t.view then pool.set t.signer (some t) else pool
   | none => pool
 
-/-- `on_timeout`'s cheap reject on the stored `old` (derived `PartialEq` of `Bitmap` is byte
-equality). -/
+/-- `on_timeout`'s cheap reject on the stored `old`. -/
 def stale (old : Option TimeoutVote) (t : TimeoutVote) : Bool :=
-  old.any (fun o => decide (o.view {o['staleAbove']} t.view) ||
-    (decide (o.view {o['staleSame']} t.view) && hq o == hq t && o.load == t.load))
+  old.any (fun o => decide (o.view {o['staleAbove']} t.view) || (decide (o.view {o['staleSame']} t.view) && hq o == hq t))
 
 /-- `old.filter(|o| o.view == t.view)` is `Some`: equivocation evidence, no insertion. -/
 def equivocates (old : Option TimeoutVote) (t : TimeoutVote) : Bool :=
@@ -603,14 +595,14 @@ structure TimeoutCall where
   deriving DecidableEq
 
 /-- `on_timeout(t)` reaches `timeout_insert(t)`. `v` is `self.verifier(&self.cfg)`. -/
-def onTimeoutInserts (v : Verifier) (verify : Verify) (tmo : TmoArgs → List UInt8) (i : TimeoutCall)
-    (t : TimeoutVote) : Bool :=
+def onTimeoutInserts (v : Verifier) (verify : Verify) (multi : MultiAggregate) (tmo : TmoArgs → List UInt8)
+    (i : TimeoutCall) (t : TimeoutVote) : Bool :=
   if t.height {o['timeoutHeight']} i.coreHeight then false else
   match i.slot with
   | none => false
   | some old =>
     if stale old t then false else
-    if !isOk (verifyTimeoutSignature v verify tmo t) then false else
+    if !isOk (verifyTimeoutSignature v verify multi tmo t) then false else
     match t.highPqc with
     | none => !equivocates old t
     | some qc =>

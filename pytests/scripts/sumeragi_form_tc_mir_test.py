@@ -64,9 +64,9 @@ def test_check_passes(gate, reducer_mir, monkeypatch):
     (HIGH_TC, "_0 = Lt(move _3, move _4)", "_0 = Le(move _3, move _4)", "decide (w ≤ view)"),
     (SAME_VIEW, "_0 = Eq(move _3, move _4)", "_0 = Ne(move _3, move _4)", "decide (t.view ≠ view)"),
     # A carried QC at the timeout's view would be refused.
-    (SIGNATURE, "_33 = Gt(move _34, move _35)", "_33 = Ge(move _34, move _35)",
+    (SIGNATURE, "_44 = Gt(move _45, move _46)", "_44 = Ge(move _45, move _46)",
      "qc.fields.view ≥ t.view then .error .hqAboveView"),
-    (SIGNATURE, "_16 = Ne(move _26, move _27)", "_16 = Eq(move _26, move _27)", "qc.fields.height = t.height"),
+    (SIGNATURE, "_27 = Ne(move _37, move _38)", "_27 = Eq(move _37, move _38)", "qc.fields.height = t.height"),
     (TIMEOUT_KIND, "_1 = VoteKind::Prepare;", "_1 = VoteKind::Commit;", "qc.fields.kind ≠ .commit"),
 ])
 def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, lean):
@@ -84,10 +84,10 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     # A signer already seen is accepted.
     (FORM_TC, "switchInt(move _46) -> [0: bb30, otherwise: bb33];", "switchInt(move _46) -> [0: bb30, otherwise: bb30];"),
     # The hq check reports a different error (a dropped or merged check).
-    (SIGNATURE, "_36 = CertError::HqAboveView;", "_36 = CertError::HighQcMismatch;"),
+    (SIGNATURE, "_47 = CertError::HqAboveView;", "_47 = CertError::HighQcMismatch;"),
     # verify_timeout no longer verifies the carried QC.
-    (VERIFY_TIMEOUT, "map_or::<std::result::Result<(), CertError>, {closure@crates/iroha_sumeragi/src/crypto.rs:395:50: 395:54}>(move _7, move _9, move _10)",
-     "map_or::<std::result::Result<(), CertError>, {closure@crates/iroha_sumeragi/src/crypto.rs:395:50: 395:54}>(move _7, move _9, move _9)"),
+    (VERIFY_TIMEOUT, "map_or::<std::result::Result<(), CertError>, {closure@crates/iroha_sumeragi/src/crypto.rs:428:50: 428:54}>(move _7, move _9, move _10)",
+     "map_or::<std::result::Result<(), CertError>, {closure@crates/iroha_sumeragi/src/crypto.rs:428:50: 428:54}>(move _7, move _9, move _9)"),
     # The formed TC is entered as a justify TC.
     (TRY_FORM, "on_verified_tc(copy _1, move _36, const false)", "on_verified_tc(copy _1, move _36, const true)"),
     # A changed verify_qc (reviewed by sumeragi_verifier_mir.py).

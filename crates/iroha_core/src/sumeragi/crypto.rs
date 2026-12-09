@@ -578,7 +578,7 @@ mod tests {
     use iroha_sumeragi::{
         crypto::{form_qc, form_tc},
         message::{Qc, TimeoutVote, Vote, VoteKind},
-        types::{Bitmap, Committee, EpochId, SIGNATURE_LEN, ValidatorIndex},
+        types::{Committee, EpochId, SIGNATURE_LEN, ValidatorIndex},
     };
 
     use super::*;
@@ -1258,7 +1258,7 @@ mod tests {
                 high_pqc,
                 signer: index(&committee, signer),
                 sig: Signature([0; SIGNATURE_LEN]),
-                load: Bitmap::from_indices(4, [index(&committee, signer)]).unwrap(),
+                loaded_since: None,
             };
             t.sig = signer.sign(&t.preimage()).unwrap();
             t

@@ -312,11 +312,13 @@ pub struct TimeoutVote {
     pub high_pqc: Option<Qc>,
     /// Canonical index of the signer.
     pub signer: ValidatorIndex,
-    /// Signature over `tmo_preimage(height, view, high_pqc.map(|q| q.view), load)`.
+    /// Signature over `tmo_preimage(height, view, high_pqc.map(|q| q.view))`; with
+    /// `loaded_since = Some(s)`, the aggregate of that signature and the signer's signature over
+    /// `load_preimage(height, view, s)` (§2.1, §3.3), which nobody can separate.
     pub sig: Signature,
-    /// Load attestation (§2.1): bit `m` is set when the signer held work at its anchor of a view
-    /// `x ≤ view` of this height with `L(height, x) = m`. Exactly `ceil(n/8)` bytes, spare bits 0.
-    pub load: Bitmap,
+    /// Load attestation (§2.1): `Some(s)`, `s ≤ view`, when the signer held work (or had accepted
+    /// the view's proposal) at its anchor of every view `s ≤ x ≤ view` of this height.
+    pub loaded_since: Option<u64>,
 }
 
 impl TimeoutVote {
@@ -333,8 +335,14 @@ impl TimeoutVote {
             self.height,
             self.view,
             self.hq(),
-            &self.load,
         )
+    }
+
+    /// The preimage of the load attestation aggregated into `sig`, if any (§2.1).
+    pub fn load_preimage(&self) -> Option<Vec<u8>> {
+        self.loaded_since.map(|since| {
+            preimage::load_preimage(&self.instance, &self.epoch, self.height, self.view, since)
+        })
     }
 }
 
@@ -371,15 +379,15 @@ impl Qc {
 }
 
 /// One signer of a [`TimeoutCert`] with the view of the `PrepareQC` it carried (`hq`) and the
-/// load attestation it signed.
-#[derive(Clone, PartialEq, Eq, Debug, Encode, Decode, IntoSchema)]
+/// start of the load attestation it signed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Encode, Decode, IntoSchema)]
 pub struct TcEntry {
     /// Canonical index of the signer.
     pub signer: ValidatorIndex,
     /// `hq` signed by that signer.
     pub hq: Option<u64>,
-    /// `load` signed by that signer (§2.1).
-    pub load: Bitmap,
+    /// `loaded_since` signed by that signer (§2.1).
+    pub loaded_since: Option<u64>,
 }
 
 /// A timeout certificate for `(height, view)` (§3.4).
@@ -395,9 +403,9 @@ pub struct TimeoutCert {
     pub height: u64,
     /// The timed-out view.
     pub view: u64,
-    /// Signers in strictly increasing index order with their signed `hq` and `load`.
+    /// Signers in strictly increasing index order with their signed `hq` and `loaded_since`.
     pub entries: Vec<TcEntry>,
-    /// Aggregate of the individual timeout signatures.
+    /// Aggregate of the individual timeout signatures (each with its load attestation).
     pub agg_sig: AggregateSignature,
     /// The `PrepareQC` whose view is `max(entries.hq)`; `None` iff every `hq` is `None`.
     pub high_pqc: Option<Qc>,
@@ -414,13 +422,28 @@ impl TimeoutCert {
         preimage::tc_digest(crypto, self)
     }
 
-    /// `c(m)` (§2.1): the number of entries whose signed `load` has bit `member` set.
-    pub fn load_count(&self, member: ValidatorIndex) -> usize {
+    /// `c(x)` (§2.1): the number of entries whose attested run `[loaded_since, view]` contains a
+    /// view `y ≡ x (mod a)`, that is, a view led by `L(h, x)` when `a = a_h` and `x < a_h`.
+    pub fn load_count(&self, x: u64, a: u64) -> usize {
         self.entries
             .iter()
-            .filter(|entry| entry.load.get(member))
+            .filter(|entry| {
+                entry
+                    .loaded_since
+                    .is_some_and(|since| run_covers(since, self.view, x, a))
+            })
             .count()
     }
+}
+
+/// Whether the attested run `[since, view]` contains a view `y ≡ x (mod a)` (§2.1): the least
+/// `y ≥ since` with `y ≡ x` is `since + ((x − since) mod a)`. False for `since > view` or `a = 0`.
+pub fn run_covers(since: u64, view: u64, x: u64, a: u64) -> bool {
+    if since > view || a == 0 {
+        return false;
+    }
+    let offset = (x % a + (a - since % a)) % a;
+    since.checked_add(offset).is_some_and(|y| y <= view)
 }
 
 /// Periodic "state, not custody" summary (§3.5, §6.11). While awaiting (§6.8) a node reports
@@ -713,7 +736,7 @@ impl WireMessage {
             // Fixed signature fields have invariant lengths in their opaque owners.
             Self::Vote(_) | Self::SyncRequest(_) | Self::PayloadRequest(_) => Ok(()),
             Self::Qc(c) => check_qc(c),
-            Self::Timeout(t) => check_timeout(t),
+            Self::Timeout(t) => check_opt_qc(t.high_pqc.as_ref()),
             Self::Tc(t) => check_tc(t),
             Self::Status(s) => {
                 check_opt_qc(s.committed_qc.as_ref())?;
@@ -800,21 +823,7 @@ pub(crate) fn check_tc(tc: &TimeoutCert) -> Result<(), CodecError> {
     if tc.entries.len() > MAX_COMMITTEE_SIZE {
         return Err(CodecError::Limit("tc entries"));
     }
-    if tc
-        .entries
-        .iter()
-        .any(|entry| entry.load.as_bytes().len() > MAX_BITMAP_BYTES)
-    {
-        return Err(CodecError::Limit("bitmap"));
-    }
     check_opt_qc(tc.high_pqc.as_ref())
-}
-
-pub(crate) fn check_timeout(t: &TimeoutVote) -> Result<(), CodecError> {
-    if t.load.as_bytes().len() > MAX_BITMAP_BYTES {
-        return Err(CodecError::Limit("bitmap"));
-    }
-    check_opt_qc(t.high_pqc.as_ref())
 }
 
 pub(crate) fn check_header(header: &BlockHeader) -> Result<(), CodecError> {
@@ -1064,8 +1073,8 @@ impl Evidence {
             }
             Self::VoteEquivocation(_, _) => Ok(()),
             Self::TimeoutEquivocation(first, second) => {
-                check_timeout(first)?;
-                check_timeout(second)
+                check_opt_qc(first.high_pqc.as_ref())?;
+                check_opt_qc(second.high_pqc.as_ref())
             }
             Self::InvalidProposal {
                 proposal: value, ..
@@ -1200,17 +1209,17 @@ mod tests {
                 TcEntry {
                     signer: 0,
                     hq: None,
-                    load: Bitmap::new(4),
+                    loaded_since: None,
                 },
                 TcEntry {
                     signer: 2,
                     hq: Some(1),
-                    load: Bitmap::new(4),
+                    loaded_since: None,
                 },
                 TcEntry {
                     signer: 3,
                     hq: Some(2),
-                    load: Bitmap::new(4),
+                    loaded_since: None,
                 },
             ],
             agg_sig: AggregateSignature([10; SIGNATURE_LEN]),
@@ -1242,7 +1251,7 @@ mod tests {
             high_pqc: Some(sample_qc(VoteKind::Prepare, 2)),
             signer: 1,
             sig: Signature([12; SIGNATURE_LEN]),
-            load: Bitmap::new(4),
+            loaded_since: Some(0),
         }
     }
 
@@ -1580,7 +1589,7 @@ mod tests {
                     TcEntry {
                         signer: 0,
                         hq: None,
-                        load: Bitmap::new(4),
+                        loaded_since: None,
                     };
                     MAX_COMMITTEE_SIZE + 1
                 ],
@@ -1994,7 +2003,7 @@ mod tests {
             .map(|i| TcEntry {
                 signer: crate::types::index_of(i),
                 hq: Some(2),
-                load: Bitmap::new(4),
+                loaded_since: Some(0),
             })
             .collect();
         let proposal = proposal_message(Proposal {
@@ -2095,11 +2104,7 @@ mod tests {
                         .map(|i| TcEntry {
                             signer: crate::types::index_of(i),
                             hq: Some(u64::MAX - 2),
-                            load: Bitmap::from_indices(
-                                count,
-                                (0..count).map(crate::types::index_of),
-                            )
-                            .unwrap(),
+                            loaded_since: Some(u64::MAX - 3),
                         })
                         .collect(),
                     agg_sig: AggregateSignature([10; SIGNATURE_LEN]),
@@ -2133,7 +2138,7 @@ mod tests {
         let smallest_transport = usize::try_from(minimum_transport_frame_bytes(1)).unwrap();
         // Measured canonical lengths; a change to any carrier must update them deliberately.
         for (label, message, measured) in [
-            ("proposal", proposal, 439_888),
+            ("proposal", proposal, 306_768),
             ("manifest", manifest, 276_904),
             ("one-entry sync response", sync, 277_364),
             ("row", row, 262_284),
@@ -2326,5 +2331,29 @@ mod tests {
         assert!(report.encode().is_err());
         let bytes = norito::encode_canonical(&report).unwrap();
         assert!(Evidence::decode(&bytes).is_err());
+    }
+
+    /// `run_covers` (§2.1) against its definition: some `y` with `since ≤ y ≤ view` and
+    /// `y ≡ x (mod a)`.
+    #[test]
+    fn run_covers_matches_definition() {
+        for a in 1..9_u64 {
+            for x in 0..a {
+                for since in 0..20_u64 {
+                    for view in 0..20_u64 {
+                        let brute = (since..=view).any(|y| y % a == x);
+                        assert_eq!(
+                            run_covers(since, view, x, a),
+                            brute,
+                            "{a} {x} {since} {view}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(!run_covers(0, 5, 0, 0));
+        assert!(run_covers(u64::MAX, u64::MAX, u64::MAX % 7, 7));
+        assert!(!run_covers(u64::MAX, u64::MAX, (u64::MAX - 1) % 7, 7));
+        assert!(run_covers(0, u64::MAX, 6, 7));
     }
 }

@@ -26,11 +26,11 @@ namespace Sumeragi.CompiledSignSitesProgram
 
 /-- `api::SigningKind` in discriminant order (its derived `Debug` impl). -/
 inductive SigningKind where
-  | proposal | prepare | commit | timeout | echo | payloadManifest | payloadRow
+  | proposal | prepare | commit | timeout | echo | load | payloadManifest | payloadRow
   deriving DecidableEq, Repr
 
 /-- Every `SigningKind`. -/
-def SigningKind.all : List SigningKind := [.proposal, .prepare, .commit, .timeout, .echo, .payloadManifest, .payloadRow]
+def SigningKind.all : List SigningKind := [.proposal, .prepare, .commit, .timeout, .echo, .load, .payloadManifest, .payloadRow]
 
 theorem SigningKind.mem_all (k : SigningKind) : k ∈ SigningKind.all := by
   cases k <;> decide
@@ -42,13 +42,14 @@ def SigningKind.byte? : SigningKind → Option Nat
   | .commit => some 3
   | .timeout => some 4
   | .echo => some 5
+  | .load => some 7
   | .payloadManifest => none
   | .payloadRow => none
 
 /-- The builder of the signed bytes. `argument`: `Core::sign` signs its `preimage` argument;
 `statement`: a prefix of `availability::artifact::statement`'s array. -/
 inductive Preimage where
-  | prop | vote | tmo | echo | argument | statement
+  | prop | vote | tmo | echo | load | argument | statement
   deriving DecidableEq, Repr
 
 /-- Signing methods of `Signer`. -/
@@ -75,6 +76,7 @@ structure Site where
 def coreSignSites : List Site := [
   ⟨"intake::answer_probe", .echo, .echo, 5⟩,
   ⟨"propose::send_proposal", .proposal, .prop, 1⟩,
+  ⟨"timeout::attest_load", .load, .load, 7⟩,
   ⟨"timeout::build_timeout", .timeout, .tmo, 4⟩,
   ⟨"votes::record_vote", .commit, .vote, 3⟩]
 
@@ -106,9 +108,9 @@ def providedBodies : List (Method × Preimage × Nat) := [(.signPrepare, .vote, 
 def availabilityKinds : List SigningKind := [.payloadManifest, .payloadRow]
 
 /-- The kinds signed under `TAG_SIG`. -/
-def tagSigKinds : List SigningKind := [.proposal, .prepare, .commit, .timeout, .echo]
+def tagSigKinds : List SigningKind := [.proposal, .prepare, .commit, .timeout, .echo, .load]
 
-theorem coreSignSites_kinds : coreSignSites.map Site.kind = [.echo, .proposal, .timeout, .commit] := rfl
+theorem coreSignSites_kinds : coreSignSites.map Site.kind = [.echo, .proposal, .load, .timeout, .commit] := rfl
 
 theorem coreSignSites_byte : ∀ s ∈ coreSignSites, s.kind.byte? = some s.kindByte := by decide
 

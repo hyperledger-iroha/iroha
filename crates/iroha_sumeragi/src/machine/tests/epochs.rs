@@ -63,7 +63,8 @@ fn det_s43_every_signature_binds_epoch_and_complete_context() {
                 preimage::prop_preimage(&I, epoch, 1, 0, &bh, &result),
                 preimage::vote_preimage(VoteKind::Prepare, &I, epoch, 1, 0, &bh, &result),
                 preimage::vote_preimage(VoteKind::Commit, &I, epoch, 1, 0, &bh, &result),
-                preimage::tmo_preimage(&I, epoch, 1, 0, None, &crate::types::Bitmap::new(4)),
+                preimage::tmo_preimage(&I, epoch, 1, 0, None),
+                preimage::load_preimage(&I, epoch, 1, 0, 0),
                 preimage::echo_preimage(&I, epoch, 7, 1),
             ]
         };

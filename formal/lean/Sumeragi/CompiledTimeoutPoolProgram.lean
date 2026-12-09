@@ -13,8 +13,8 @@ aggregate: `timeouts: vec![None; cfg.committee.n()]`, `freshPool`), `enter_heigh
 both: the same reset and the new height) and `timeout_insert` (mutable loan of the pool:
 `timeoutInsert`). So the height is constant between two fresh pools. `timeout_insert` is
 called exactly by `on_timeout` (its argument `t`, after `onTimeoutInserts`), `sign_timeout`
-(the vote `build_timeout(me, w, carried, load)` returned) and `restore_round` (the vote
-`build_timeout(me, r.view, r.high_pqc, r.load)` for the record's `RecordedTimeout` `r`, when
+(the vote `build_timeout(me, w, carried)` returned) and `restore_round` (the vote
+`build_timeout(me, r.view, r.high_pqc)` for the record's `RecordedTimeout` `r`, when
 `same_height(h0)`). After its write, `timeout_insert` only reads the pool (`try_form_tc`, the
 `f`-th highest view) or calls `sign_timeout`, whose insertion is a separate write.
 
@@ -25,8 +25,7 @@ called exactly by `on_timeout` (its argument `t`, after `onTimeoutInserts`), `si
 
 Read from the MIR: the replacement rule `old.view ≤ view`, the height guard
 `t.height ≠ height`, the stale test `o.view > t.view` or
-(`o.view = t.view`, equal `hq` and equal `load`: a timeout differing only in its
-signed load is not a duplicate, §6.7), and the equivocation test
+(`o.view = t.view` and equal `hq`), and the equivocation test
 `o.view = t.view`. -/
 namespace Sumeragi.CompiledTimeoutPoolProgram
 
@@ -52,11 +51,9 @@ def timeoutInsert (pool : Pool) (t : TimeoutVote) : Pool :=
   | some old => if replaces old t.view then pool.set t.signer (some t) else pool
   | none => pool
 
-/-- `on_timeout`'s cheap reject on the stored `old` (derived `PartialEq` of `Bitmap` is byte
-equality). -/
+/-- `on_timeout`'s cheap reject on the stored `old`. -/
 def stale (old : Option TimeoutVote) (t : TimeoutVote) : Bool :=
-  old.any (fun o => decide (o.view > t.view) ||
-    (decide (o.view = t.view) && hq o == hq t && o.load == t.load))
+  old.any (fun o => decide (o.view > t.view) || (decide (o.view = t.view) && hq o == hq t))
 
 /-- `old.filter(|o| o.view == t.view)` is `Some`: equivocation evidence, no insertion. -/
 def equivocates (old : Option TimeoutVote) (t : TimeoutVote) : Bool :=
@@ -77,14 +74,14 @@ structure TimeoutCall where
   deriving DecidableEq
 
 /-- `on_timeout(t)` reaches `timeout_insert(t)`. `v` is `self.verifier(&self.cfg)`. -/
-def onTimeoutInserts (v : Verifier) (verify : Verify) (tmo : TmoArgs → List UInt8) (i : TimeoutCall)
-    (t : TimeoutVote) : Bool :=
+def onTimeoutInserts (v : Verifier) (verify : Verify) (multi : MultiAggregate) (tmo : TmoArgs → List UInt8)
+    (i : TimeoutCall) (t : TimeoutVote) : Bool :=
   if t.height ≠ i.coreHeight then false else
   match i.slot with
   | none => false
   | some old =>
     if stale old t then false else
-    if !isOk (verifyTimeoutSignature v verify tmo t) then false else
+    if !isOk (verifyTimeoutSignature v verify multi tmo t) then false else
     match t.highPqc with
     | none => !equivocates old t
     | some qc =>

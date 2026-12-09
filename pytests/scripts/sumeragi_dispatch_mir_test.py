@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT / "scripts/formal"))
 import sumeragi_dispatch_mir as mir
 
 
-LAYOUT = {"halted": 11, "now": 12, "out": 13}
+LAYOUT = {"halted": 11, "now": 12, "out": 13, "work": 14}
 OBSERVE = [
     "_3 = &((*_1).11: std::option::Option<api::HaltReason>);",
     "_2 = std::option::Option::<HaltReason>::is_none(move _3) -> [return: bb1, unwind continue];",

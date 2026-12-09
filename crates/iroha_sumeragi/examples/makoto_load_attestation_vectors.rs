@@ -4,17 +4,27 @@
 //! absent value. The Makoto checker replays the arguments and must print exactly the expected
 //! text.
 //!
-//! - `tmo <h> <v> <hq|-> <load> = <preimage>`: `preimage::tmo_preimage` with instance
-//!   `[0x11; 32]`, epoch 7 and context `[0x22; 32]`.
-//! - `load_ok <n> <load> = <0|1>`: `Bitmap::is_well_formed(n)` (exact length `ceil(n/8)`, no bit
-//!   `≥ n`).
+//! - `tmo <h> <v> <hq|-> = <preimage>`: `preimage::tmo_preimage` with instance `[0x11; 32]`,
+//!   epoch 7 and context `[0x22; 32]` (unchanged by load attestation).
+//! - `load <h> <v> <since> = <preimage>`: `preimage::load_preimage` with the same instance and
+//!   epoch: `TAG_SIG ‖ 0x07 ‖ I ‖ E ‖ be64(h) ‖ be64(v) ‖ be64(since)`, 109 bytes.
+//! - `since_ok <view> <since|-> = <0|1>`: a timeout or TC entry of `view` may carry
+//!   `loaded_since` (`-`: none, always well formed) only if `since ≤ view`.
+//! - `covers <since> <view> <x> <a> = <0|1>`: `message::run_covers`, whether the run
+//!   `[since, view]` contains a view `y ≡ x (mod a)` (`a = 0` covers nothing).
+//! - `vote <view> <hq|-> <since|-> = <frame>`: the canonical Norito frame of a `TimeoutVote` at
+//!   height 5 from signer 2 with instance and context zero, epoch 0, a zero signature, and,
+//!   when `hq` is given, no carried `PrepareQC` frame (an encoding vector only: `hq` is read
+//!   from `high_pqc`, so `vote` lines always carry `-`).
 //! - `tc <view> <entries> = <frame>`: the canonical Norito frame of a `TimeoutCert` at height 5
 //!   with instance and context zero, epoch 0, a zero aggregate signature and no `high_pqc`
-//!   (an encoding vector only), whose comma-separated entries are `<signer>:<hq|->:<load>`.
-//! - `skipped <n> <height> <demoted> <origin_view> <loads> = <named>`: `Topology::skipped_leaders`
-//!   for the identity permutation of `0..n`, `D_h` = the comma-separated `demoted` list (`-`:
-//!   empty), and a justifying TC whose `q` entries carry the comma-separated `loads` (`-`: no
-//!   TC, view 0). `named` is the comma-separated list of named canonical indices (`-`: none).
+//!   (an encoding vector only), whose comma-separated entries are `<signer>:<hq|->:<since|->`.
+//! - `skipped <n> <height> <demoted> <origin_view> <sinces> = <named>`:
+//!   `Topology::skipped_leaders` for the identity permutation of `0..n`, `D_h` = the
+//!   comma-separated `demoted` list (`-`: empty), and a justifying TC of view
+//!   `origin_view - 1` whose `q` entries (signers `0 … q-1`) carry the comma-separated
+//!   `loaded_since` values (`-` per entry: none; `-` as a whole: no TC, view 0). `named` is
+//!   the comma-separated list of named canonical indices (`-`: none).
 //! - `demoted <n> <height> <window> <k> (<height>:<bitmap>:<length>)* = <D>`: the bitmap of
 //!   `topology::demoted_set` over committed headers whose skipped lists name the bitmap's seats
 //!   in `length` entries (repeats of the lowest seat pad a list longer than the bitmap; genesis
@@ -26,11 +36,11 @@
 use std::fmt::Write as _;
 
 use iroha_sumeragi::{
-    message::{BlockHeader, TcEntry, TimeoutCert},
-    preimage::tmo_preimage,
+    message::{BlockHeader, TcEntry, TimeoutCert, TimeoutVote, WireMessage, run_covers},
+    preimage::{load_preimage, tmo_preimage},
     topology::{Topology, demoted_set},
     types::{
-        AggregateSignature, Bitmap, Committee, ControlWitness, EpochId, Hash32, PublicKey,
+        AggregateSignature, Committee, ControlWitness, EpochId, Hash32, PublicKey, Signature,
         ValidatorIndex,
     },
 };
@@ -99,50 +109,70 @@ fn keys(mask: u32, length: u32) -> Vec<PublicKey> {
     list
 }
 
-fn bits(n: usize, members: &[u32]) -> Bitmap {
-    Bitmap::from_indices(n, members.iter().copied()).unwrap()
-}
-
-fn mask_members(n: usize, mask: u32) -> Vec<u32> {
-    (0..u32::try_from(n).unwrap())
-        .filter(|i| mask & (1 << i) != 0)
-        .collect()
-}
-
-fn tmo(h: u64, v: u64, hq: Option<u64>, load: &Bitmap) -> String {
-    let epoch = EpochId {
+fn epoch7() -> EpochId {
+    EpochId {
         epoch: 7,
         context: Hash32([0x22; 32]),
-    };
-    let preimage = tmo_preimage(&Hash32([0x11; 32]), &epoch, h, v, hq, load);
+    }
+}
+
+fn tmo(h: u64, v: u64, hq: Option<u64>) -> String {
+    let preimage = tmo_preimage(&Hash32([0x11; 32]), &epoch7(), h, v, hq);
+    format!("tmo {h} {v} {} = {}", opt(hq), hex(&preimage))
+}
+
+fn load(h: u64, v: u64, since: u64) -> String {
+    let preimage = load_preimage(&Hash32([0x11; 32]), &epoch7(), h, v, since);
+    assert_eq!(preimage.len(), 109);
+    format!("load {h} {v} {since} = {}", hex(&preimage))
+}
+
+fn since_ok(view: u64, since: Option<u64>) -> String {
+    let ok = since.is_none_or(|since| since <= view);
+    format!("since_ok {view} {} = {}", opt(since), u8::from(ok))
+}
+
+fn covers(since: u64, view: u64, x: u64, a: u64) -> String {
     format!(
-        "tmo {h} {v} {} {} = {}",
-        opt(hq),
-        hex(load.as_bytes()),
-        hex(&preimage)
+        "covers {since} {view} {x} {a} = {}",
+        u8::from(run_covers(since, view, x, a))
     )
 }
 
-fn load_ok(n: usize, load: &[u8]) -> String {
-    let ok = Bitmap::from_bytes(load.to_vec()).is_well_formed(n);
-    format!("load_ok {n} {} = {}", hex(load), u8::from(ok))
+fn zero_epoch() -> EpochId {
+    EpochId {
+        epoch: 0,
+        context: Hash32::ZERO,
+    }
 }
 
-fn tc(view: u64, entries: &[(ValidatorIndex, Option<u64>, Bitmap)]) -> String {
+fn vote(view: u64, since: Option<u64>) -> String {
+    let timeout = TimeoutVote {
+        instance: Hash32::ZERO,
+        epoch: zero_epoch(),
+        height: 5,
+        view,
+        high_pqc: None,
+        signer: 2,
+        sig: Signature([0; 96]),
+        loaded_since: since,
+    };
+    let frame = WireMessage::Timeout(Box::new(timeout)).encode().unwrap();
+    format!("vote {view} - {} = {}", opt(since), hex(&frame))
+}
+
+fn tc(view: u64, entries: &[(ValidatorIndex, Option<u64>, Option<u64>)]) -> String {
     let cert = TimeoutCert {
         instance: Hash32::ZERO,
-        epoch: EpochId {
-            epoch: 0,
-            context: Hash32::ZERO,
-        },
+        epoch: zero_epoch(),
         height: 5,
         view,
         entries: entries
             .iter()
-            .map(|(signer, hq, load)| TcEntry {
+            .map(|(signer, hq, since)| TcEntry {
                 signer: *signer,
                 hq: *hq,
-                load: load.clone(),
+                loaded_since: *since,
             })
             .collect(),
         agg_sig: AggregateSignature([0; 96]),
@@ -150,7 +180,7 @@ fn tc(view: u64, entries: &[(ValidatorIndex, Option<u64>, Bitmap)]) -> String {
     };
     let listed = entries
         .iter()
-        .map(|(signer, hq, load)| format!("{signer}:{}:{}", opt(*hq), hex(load.as_bytes())))
+        .map(|(signer, hq, since)| format!("{signer}:{}:{}", opt(*hq), opt(*since)))
         .collect::<Vec<_>>()
         .join(",");
     let frame = norito::encode_canonical(&cert).unwrap();
@@ -162,44 +192,41 @@ fn skipped(
     height: u64,
     demoted: &[u32],
     origin_view: u64,
-    loads: Option<&[u32]>,
+    sinces: Option<&[Option<u64>]>,
 ) -> String {
     let f = (n - 1) / 3;
     let perm: Vec<ValidatorIndex> = (0..u32::try_from(n).unwrap()).collect();
     let topology = Topology::from_parts(perm, demoted, height).unwrap();
-    let tc = loads.map(|masks| TimeoutCert {
+    let tc = sinces.map(|sinces| TimeoutCert {
         instance: Hash32::ZERO,
-        epoch: EpochId {
-            epoch: 0,
-            context: Hash32::ZERO,
-        },
+        epoch: zero_epoch(),
         height,
         view: origin_view.saturating_sub(1),
-        entries: masks
+        entries: sinces
             .iter()
             .enumerate()
-            .map(|(signer, mask)| TcEntry {
+            .map(|(signer, since)| TcEntry {
                 signer: u32::try_from(signer).unwrap(),
                 hq: None,
-                load: bits(n, &mask_members(n, *mask)),
+                loaded_since: *since,
             })
             .collect(),
         agg_sig: AggregateSignature([0; 96]),
         high_pqc: None,
     });
     let named = topology.skipped_leaders(origin_view, tc.as_ref(), f);
-    let loads = loads.map_or_else(
+    let sinces = sinces.map_or_else(
         || "-".to_owned(),
-        |masks| {
-            masks
+        |sinces| {
+            sinces
                 .iter()
-                .map(|m| hex(bits(n, &mask_members(n, *m)).as_bytes()))
+                .map(|since| opt(*since))
                 .collect::<Vec<_>>()
                 .join(",")
         },
     );
     format!(
-        "skipped {n} {height} {} {origin_view} {loads} = {}",
+        "skipped {n} {height} {} {origin_view} {sinces} = {}",
         list(demoted),
         list(&named)
     )
@@ -235,11 +262,6 @@ impl Rng {
     fn below(&mut self, bound: u64) -> u64 {
         self.next() % bound
     }
-
-    fn mask(&mut self, n: usize) -> u32 {
-        let full = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
-        u32::try_from(self.next() & u64::from(full)).unwrap()
-    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -247,38 +269,55 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let seed: u64 = args.get(1).map_or(1, |s| s.parse().unwrap());
     let count: u64 = args.get(2).map_or(2000, |s| s.parse().unwrap());
-    // Preimages: the load follows enc(hq) as be32(len) ‖ bytes.
+    // Preimages: the timeout preimage is unchanged; the load attestation is its own message.
     let mut out = vec![
-        tmo(5, 3, None, &Bitmap::new(4)),
-        tmo(5, 3, Some(1), &bits(4, &[0, 2])),
-        tmo(u64::MAX, u64::MAX, Some(u64::MAX - 1), &bits(31, &[0, 30])),
-        tmo(9, 0, None, &bits(10, &[9])),
+        tmo(5, 3, None),
+        tmo(5, 3, Some(1)),
+        tmo(u64::MAX, u64::MAX, Some(u64::MAX - 1)),
+        load(5, 3, 0),
+        load(5, 3, 3),
+        load(u64::MAX, u64::MAX, u64::MAX),
+        load(9, 0, 0),
     ];
-    // Well-formedness: spare bits, short, long and empty loads.
-    for (n, load) in [
-        (4usize, vec![0x0f]),
-        (4, vec![0x10]),
-        (4, vec![0x80]),
-        (4, vec![]),
-        (4, vec![0, 0]),
-        (8, vec![0xff]),
-        (9, vec![0xff, 0x01]),
-        (9, vec![0xff, 0x02]),
-        (31, vec![0xff, 0xff, 0xff, 0x7f]),
-        (31, vec![0xff, 0xff, 0xff, 0xff]),
-        (1024, vec![0xff; 128]),
-        (1024, vec![0xff; 129]),
+    // Well-formedness: a run may not start after its timeout's view.
+    for (view, since) in [
+        (0, None),
+        (0, Some(0)),
+        (0, Some(1)),
+        (7, Some(7)),
+        (7, Some(8)),
+        (u64::MAX, Some(u64::MAX)),
+        (u64::MAX - 1, Some(u64::MAX)),
     ] {
-        out.push(load_ok(n, &load));
+        out.push(since_ok(view, since));
     }
+    // Coverage, including wrap-around (det skipped_leaders_list in topology.rs) and the
+    // largest views.
+    for (since, view, x, a) in [
+        (0, 0, 0, 4),
+        (0, 3, 3, 4),
+        (1, 3, 0, 4),
+        (4, 7, 0, 4),
+        (6, 7, 5, 6),
+        (7, 7, 0, 6),
+        (6, 7, 1, 6),
+        (2, 7, 1, 6),
+        (5, 4, 4, 6),
+        (0, 9, 3, 0),
+        (u64::MAX - 1, u64::MAX, 0, 1024),
+        (u64::MAX - 1, u64::MAX, u64::MAX % 1024, 1024),
+        (u64::MAX - 1, u64::MAX, (u64::MAX - 2) % 1024, 1024),
+        (0, u64::MAX, 1023, 1024),
+    ] {
+        out.push(covers(since, view, x, a));
+    }
+    out.push(vote(3, None));
+    out.push(vote(3, Some(1)));
+    out.push(vote(u64::MAX, Some(u64::MAX)));
     // TC entries.
     out.push(tc(
         3,
-        &[
-            (0, None, Bitmap::new(4)),
-            (1, Some(2), bits(4, &[1, 3])),
-            (3, None, bits(4, &[0])),
-        ],
+        &[(0, None, None), (1, Some(2), Some(1)), (3, None, Some(3))],
     ));
     out.push(tc(
         9,
@@ -287,24 +326,39 @@ fn main() {
                 (
                     s,
                     (s % 2 == 1).then_some(u64::from(s % 5)),
-                    bits(31, &[s, 30]),
+                    (s % 3 != 0).then_some(u64::from(s % 10)),
                 )
             })
             .collect::<Vec<_>>(),
     ));
     // det_la_proposer_names_only_attested_leaders: n = 4, TC(0) with 0 … 3 entries attesting
-    // L(h, 0) = member h mod 4 for the identity permutation.
+    // the run [0, 0].
     for attesting in 0..=3u32 {
-        let masks: Vec<u32> = (0..3)
-            .map(|k| if k < attesting { 1 << 1 } else { 0 })
-            .collect();
-        out.push(skipped(4, 5, &[], 1, Some(&masks)));
+        let sinces: Vec<Option<u64>> = (0..3).map(|k| (k < attesting).then_some(0)).collect();
+        out.push(skipped(4, 5, &[], 1, Some(&sinces)));
     }
     // View 0 (no TC) names nobody; an idle run of every view names nobody; a demoted member's
-    // slot passes to its successor, whose failure is named under load.
+    // slot passes to its successor, whose failure is named under load; runs covering only part
+    // of the failed views name only their leaders; wrap-around at `a`.
     out.push(skipped(4, 5, &[], 0, None));
-    out.push(skipped(7, 9, &[], 5, Some(&[0; 5])));
-    out.push(skipped(7, 9, &[3], 3, Some(&[0x7f; 5])));
+    out.push(skipped(7, 9, &[], 5, Some(&[None; 5])));
+    out.push(skipped(7, 9, &[3], 3, Some(&[Some(0); 5])));
+    out.push(skipped(7, 9, &[], 5, Some(&[Some(2); 5])));
+    out.push(skipped(
+        7,
+        9,
+        &[],
+        5,
+        Some(&[Some(0), Some(3), Some(3), None, Some(4)]),
+    ));
+    out.push(skipped(4, 9, &[], 8, Some(&[Some(6), Some(7), Some(5)])));
+    out.push(skipped(
+        7,
+        9,
+        &[0],
+        8,
+        Some(&[Some(6), Some(6), Some(7), Some(7), Some(2)]),
+    ));
     // det_l7b (topology.rs): n = 7, f = 2, height 15, window 128, now with every named seat a
     // candidate.
     let bit = |seats: &[u32]| {
@@ -328,36 +382,34 @@ fn main() {
         let n = sizes[usize::try_from(rng.below(5)).unwrap()];
         let f = (n - 1) / 3;
         let q = n - f;
-        match rng.below(4) {
+        match rng.below(5) {
             0 => {
                 let height = rng.next();
                 let view = rng.next();
-                let hq = (rng.below(2) == 1).then(|| rng.below(view.saturating_add(1)));
-                out.push(tmo(
-                    height,
-                    view,
-                    hq,
-                    &bits(n, &mask_members(n, rng.mask(n))),
-                ));
+                if rng.below(2) == 0 {
+                    let hq = (rng.below(2) == 1).then(|| rng.below(view.saturating_add(1)));
+                    out.push(tmo(height, view, hq));
+                } else {
+                    out.push(load(height, view, rng.below(view.saturating_add(1))));
+                }
             }
             1 => {
-                let mut load = bits(n, &mask_members(n, rng.mask(n))).as_bytes().to_vec();
-                match rng.below(4) {
-                    0 => load.push(0),
-                    1 => {
-                        load.pop();
-                    }
-                    2 => {
-                        if n % 8 != 0 {
-                            let spare = n % 8
-                                + usize::try_from(rng.below(u64::try_from(8 - n % 8).unwrap()))
-                                    .unwrap();
-                            *load.last_mut().unwrap() |= 1 << spare;
-                        }
-                    }
-                    _ => {}
+                let a = rng.below(40);
+                let view = if rng.below(4) == 0 {
+                    u64::MAX - rng.below(100)
+                } else {
+                    rng.below(200)
+                };
+                let since = if rng.below(8) == 0 {
+                    view.saturating_add(1 + rng.below(3))
+                } else {
+                    view - rng.below(view.min(120).saturating_add(1))
+                };
+                if rng.below(2) == 0 {
+                    out.push(since_ok(view, Some(since)));
+                } else {
+                    out.push(covers(since, view, rng.below(a.max(1) + 2), a));
                 }
-                out.push(load_ok(n, &load));
             }
             2 => {
                 let height = 2 + rng.below(1000);
@@ -368,14 +420,17 @@ fn main() {
                         demoted_list.push(m);
                     }
                 }
-                let origin_view = rng.below(u64::try_from(n).unwrap() + 3);
-                // Mostly near the f + 1 bound: each entry attests each member with probability
-                // about one half.
-                let masks: Vec<u32> = (0..q).map(|_| rng.mask(n)).collect();
-                let tc = (origin_view > 0).then_some(masks.as_slice());
+                let origin_view = rng.below(2 * u64::try_from(n).unwrap() + 3);
+                // Near the f + 1 bound: about half the entries attest, each from a random start
+                // within the TC's view.
+                let tc_view = origin_view.saturating_sub(1);
+                let sinces: Vec<Option<u64>> = (0..q)
+                    .map(|_| (rng.below(2) == 0).then(|| rng.below(tc_view + 1)))
+                    .collect();
+                let tc = (origin_view > 0).then_some(sinces.as_slice());
                 out.push(skipped(n, height, &demoted_list, origin_view, tc));
             }
-            _ => {
+            3 => {
                 let n8 = u8::try_from(n).unwrap();
                 let height = 4 + rng.below(60);
                 let window = [1u64, 2, 3, 8, 128][usize::try_from(rng.below(5)).unwrap()];
@@ -397,6 +452,24 @@ fn main() {
                     at_height += 1;
                 }
                 out.push(demoted(n8, height, window, &records));
+            }
+            _ => {
+                let view = rng.next() >> rng.below(64);
+                let since = (rng.below(3) > 0).then(|| view - rng.below(view.min(50) + 1));
+                if rng.below(2) == 0 {
+                    out.push(vote(view, since));
+                } else {
+                    let entries: Vec<_> = (0..u32::try_from(q).unwrap())
+                        .map(|s| {
+                            (
+                                s,
+                                (rng.below(2) == 0).then(|| rng.below(view.max(1))),
+                                (rng.below(2) == 0).then(|| view - rng.below(view.min(9) + 1)),
+                            )
+                        })
+                        .collect();
+                    out.push(tc(view, &entries));
+                }
             }
         }
     }

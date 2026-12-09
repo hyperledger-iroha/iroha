@@ -32,7 +32,7 @@ def parent4 : CompiledVerifierProgram.Qc := qcAt .commit 4 0
 
 /-- A TC of `(5, view 1)` from validators 0, 1, 2, all reporting the lock's view. -/
 def tc4 : CompiledTcVerifierProgram.TimeoutCert :=
-  ⟨zero32, 1, zero32, 5, 1, [⟨0, some 1, [0]⟩, ⟨1, some 1, [0]⟩, ⟨2, some 1, [0]⟩], 0, some lock4⟩
+  ⟨zero32, 1, zero32, 5, 1, [⟨0, some 1, none⟩, ⟨1, some 1, none⟩, ⟨2, some 1, none⟩], 0, some lock4⟩
 
 def record4 : SafetyRecord where
   instanceId := zero32
@@ -45,7 +45,7 @@ def record4 : SafetyRecord where
   proposalSignature := some 11
   prepare := none
   prepareSignature := none
-  timeout := some ⟨2, some lock4, [0]⟩
+  timeout := some ⟨2, some lock4⟩
   lock := some lock4
   highTc := some tc4
 
@@ -106,7 +106,7 @@ def finding2 : SafetyRecord where
   proposalSignature := none
   prepare := none
   prepareSignature := none
-  timeout := some ⟨2, some q3, [0]⟩
+  timeout := some ⟨2, some q3⟩
   lock := some q3
   highTc := none
 

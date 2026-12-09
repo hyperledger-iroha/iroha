@@ -3,15 +3,17 @@ import Sumeragi.Committee
 /-! # Load-attested demotion (§2.1)
 
 A fresh header first proposed in view `v ≥ 1` of height `h` and justified by `TC(v − 1)` names
-in `skipped_leaders` the leaders `L(h, x)` of the views `x < min(v, a_h)` whose bit is set in the
-signed load of at least `f + 1` of the TC's entries (`topology::Topology::skipped_leaders`, with
-`message::TimeoutCert::load_count` as `c(m)`). Validators recompute the list from the carried TC
+in `skipped_leaders` the leaders `L(h, x)` of the views `x < min(v, a_h)` whose slot is covered by
+the signed load attestation (the run `[loaded_since, TC view]`, `message::run_covers`) of at least
+`f + 1` of the TC's entries (`topology::Topology::skipped_leaders`, with
+`message::TimeoutCert::load_count` as `c(x)`). Validators recompute the list from the carried TC
 (`message::Proposal::header_defect`, `Defect::SkippedLeaders`). `D_h` ranks every member named in
 the headers of the window `J_h` by (`last` descending, canonical index ascending) and keeps the
 first `f` (`topology::demoted_set_by`).
 
-What each signer's bit means, and what a faulty minority can do with the bits, is the subject of
-`Sumeragi.LoadAttestation`; this file is about the header rule and `D_h`:
+What an entry's attestation means (`LoadAttestation.runCovers_iff`), and what a faulty minority
+can do with the attestations, is the subject of `Sumeragi.LoadAttestation`; this file is about the
+header rule and `D_h`:
 
 * `mem_skipped_iff`: `m` is named exactly when it led a failed view and `c(m) ≥ f + 1`.
 * `not_named_of_count_le`, `named_of_count_gt`: the threshold, composed with
@@ -31,12 +33,13 @@ What each signer's bit means, and what a faulty minority can do with the bits, i
 
 Member identities are canonical indices `0 … n−1`; an identity `≥ n` is a key outside the current
 committee, which is never a candidate. A TC's entries are represented by their signed loads, each
-the list of members whose bit is set. -/
+the list of members whose slot the entry's attested run covers. -/
 namespace Sumeragi.Demotion
 
 /-! ## The header rule -/
 
-/-- `c(m)`: the number of TC entries whose signed load has bit `m` (`TimeoutCert::load_count`). -/
+/-- `c(m)`: the number of TC entries whose attested run covers `m`'s slot
+(`TimeoutCert::load_count`). -/
 def count (loads : List (List Nat)) (m : Nat) : Nat := loads.countP (fun load => decide (m ∈ load))
 
 /-- `skipped_leaders` of a fresh header: the failed leaders `[L(h, x) for x in 0..min(v, a_h)]`

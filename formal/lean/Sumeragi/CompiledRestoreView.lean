@@ -555,45 +555,43 @@ theorem compiledVote_resent (base : RecordInput) (R : RecordImage) (tv : Option 
 
 /-! ## Item 4: the rebuilt Timeout (`Core::build_timeout`, `machine/timeout.rs:65`) -/
 
-/-- `record.timeout.clone().and_then(|t| self.build_timeout(me, t.view, t.high_pqc, t.load))` with
-the compiled `build_timeout`. `before` and `after` are the `Core` fields read before and after
+/-- `record.timeout.clone().and_then(|t| self.build_timeout(me, t.view, t.high_pqc))` with the
+compiled `build_timeout`. `before` and `after` are the `Core` fields read before and after
 `Core::sign`. -/
 def rebuilt (before after : TimeoutBuildContext) (slot : Nat) (member : UInt32)
     (sign : TimeoutSignerArgs → Option Nat) (r : Rec) : Option (BuiltTimeoutVote CommitSelection.Candidate) :=
-  builtTimeout r fun w q l => buildTimeoutNormal CommitSelection.Candidate.view before after slot member w q l sign
+  builtTimeout r fun w q => buildTimeoutNormal CommitSelection.Candidate.view before after slot member w q sign
 
 /-- A built timeout as `MineImage.timeout` stores it. -/
 def builtImage (b : BuiltTimeoutVote CommitSelection.Candidate) : Nat × Option Nat :=
   (b.view.val, b.highPqc.map fun q => q.view.val)
 
-/-- A rebuilt timeout carries the recorded view, certificate and load and is signed over the
+/-- A rebuilt timeout carries the recorded view and certificate and is signed over the
 request for them. -/
 theorem rebuilt_some {before after : TimeoutBuildContext} {slot : Nat} {member : UInt32}
     {sign : TimeoutSignerArgs → Option Nat} {r : Rec} {b : BuiltTimeoutVote CommitSelection.Candidate}
     (h : rebuilt before after slot member sign r = some b) :
     ∃ t, r.timeout = some t ∧ b.view = t.1 ∧ b.highPqc = t.2 ∧ b.memberIndex = member ∧
       b.instanceId = after.instanceId ∧ b.epoch = after.epoch ∧ b.height = after.height ∧
-      b.load = r.timeoutLoad ∧
-      sign (buildTimeoutRequest CommitSelection.Candidate.view before slot t.1 t.2 r.timeoutLoad) =
-        some b.signature := by
+      sign (buildTimeoutRequest CommitSelection.Candidate.view before slot t.1 t.2) = some b.signature := by
   unfold rebuilt builtTimeout at h
   cases ht : r.timeout with
   | none => simp [ht] at h
   | some t =>
     simp only [ht, Option.bind_some, buildArgs, buildTimeout_result] at h
-    cases hs : sign (buildTimeoutRequest CommitSelection.Candidate.view before slot t.1 t.2 r.timeoutLoad) with
+    cases hs : sign (buildTimeoutRequest CommitSelection.Candidate.view before slot t.1 t.2) with
     | none =>
-      rw [show buildTimeoutRequest CommitSelection.Candidate.view before slot t.1 t.2 r.timeoutLoad =
+      rw [show buildTimeoutRequest CommitSelection.Candidate.view before slot t.1 t.2 =
         ⟨slot, .timeout, before.height, t.1, ⟨before.instanceId, before.epoch, before.height, t.1,
-          t.2.map CommitSelection.Candidate.view, r.timeoutLoad⟩⟩ from rfl] at hs
+          t.2.map CommitSelection.Candidate.view⟩⟩ from rfl] at hs
       simp [hs] at h
     | some sig =>
-      rw [show buildTimeoutRequest CommitSelection.Candidate.view before slot t.1 t.2 r.timeoutLoad =
+      rw [show buildTimeoutRequest CommitSelection.Candidate.view before slot t.1 t.2 =
         ⟨slot, .timeout, before.height, t.1, ⟨before.instanceId, before.epoch, before.height, t.1,
-          t.2.map CommitSelection.Candidate.view, r.timeoutLoad⟩⟩ from rfl] at hs
+          t.2.map CommitSelection.Candidate.view⟩⟩ from rfl] at hs
       simp only [hs, Option.map_some, Option.some.injEq] at h
       subst h
-      exact ⟨t, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, hs⟩
+      exact ⟨t, rfl, rfl, rfl, rfl, rfl, rfl, rfl, hs⟩
 
 /-- **`Restored.built`**: the rebuilt timeout has the recorded `(view, high_pqc)`. -/
 theorem rebuilt_built {R : RecordImage} {r : Rec} (images : Images R r) (before after : TimeoutBuildContext)
@@ -609,12 +607,12 @@ theorem rebuilt_built {R : RecordImage} {r : Rec} (images : Images R r) (before 
     rw [images.timeout, ht]
     simp [builtImage, reservedViews, hv, hq]
 
-/-- The timeout preimage depends only on the views and the load (`tmo_preimage` takes `hq`, the
-carried certificate's view). -/
-theorem same_request (ctx : TimeoutBuildContext) (slot₀ slot : Nat) (load : List UInt8) {w₀ w : View}
+/-- The timeout preimage depends only on the views (`tmo_preimage` takes `hq`, the carried
+certificate's view). -/
+theorem same_request (ctx : TimeoutBuildContext) (slot₀ slot : Nat) {w₀ w : View}
     {c₀ c : Option CommitSelection.Candidate} (views : reservedViews (w₀, c₀) = reservedViews (w, c)) :
-    buildTimeoutRequest CommitSelection.Candidate.view ctx slot₀ w₀ c₀ load =
-      {buildTimeoutRequest CommitSelection.Candidate.view ctx slot w c load with slot := slot₀} := by
+    buildTimeoutRequest CommitSelection.Candidate.view ctx slot₀ w₀ c₀ =
+      {buildTimeoutRequest CommitSelection.Candidate.view ctx slot w c with slot := slot₀} := by
   simp only [reservedViews, Prod.mk.injEq] at views
   obtain ⟨hw, hc⟩ := views
   have hw' : w₀ = w := Fin.ext hw
@@ -623,25 +621,22 @@ theorem same_request (ctx : TimeoutBuildContext) (slot₀ slot : Nat) (load : Li
   simp [buildTimeoutRequest, hw', hc']
 
 /-- **Same preimage arguments.** Any original timeout `(w₀, c₀)` whose views the record
-holds, signed with the recorded load (`sign_timeout` records the load it signs,
-`CompiledSigningProgram.timeoutLoad`), was requested with the same kind, height, view and
-preimage arguments as the rebuilt one, under the same `Core` context; only the key slot may
-differ. The rebuilt signature is the signer's answer to that request. -/
+holds was requested with the same kind, height, view and preimage arguments as the
+rebuilt one, under the same `Core` context; only the key slot may differ. The rebuilt
+signature is the signer's answer to that request. -/
 theorem rebuilt_preimage {R : RecordImage} {r : Rec} (images : Images R r) {before after : TimeoutBuildContext}
     {slot : Nat} {member : UInt32} {sign : TimeoutSignerArgs → Option Nat}
     {b : BuiltTimeoutVote CommitSelection.Candidate} (h : rebuilt before after slot member sign r = some b)
     {w₀ : View} {c₀ : Option CommitSelection.Candidate} (original : R.timeout = some (reservedViews (w₀, c₀)))
     (slot₀ : Nat) :
-    buildTimeoutRequest CommitSelection.Candidate.view before slot₀ w₀ c₀ r.timeoutLoad =
-        {buildTimeoutRequest CommitSelection.Candidate.view before slot b.view b.highPqc b.load
-          with slot := slot₀} ∧
-      sign (buildTimeoutRequest CommitSelection.Candidate.view before slot b.view b.highPqc b.load) =
-        some b.signature := by
-  obtain ⟨t, ht, hv, hq, -, -, -, -, hl, hs⟩ := rebuilt_some h
+    buildTimeoutRequest CommitSelection.Candidate.view before slot₀ w₀ c₀ =
+        {buildTimeoutRequest CommitSelection.Candidate.view before slot b.view b.highPqc with slot := slot₀} ∧
+      sign (buildTimeoutRequest CommitSelection.Candidate.view before slot b.view b.highPqc) = some b.signature := by
+  obtain ⟨t, ht, hv, hq, -, -, -, -, hs⟩ := rebuilt_some h
   rw [images.timeout, ht] at original
   simp only [Option.map_some, Option.some.injEq] at original
-  rw [hv, hq, hl]
-  exact ⟨same_request before slot₀ slot r.timeoutLoad (by rw [← original]), hs⟩
+  rw [hv, hq]
+  exact ⟨same_request before slot₀ slot (by rw [← original]), hs⟩
 
 /-- The rebuilt timeout's event is the one its image names. -/
 theorem rebuilt_event (b : BuiltTimeoutVote CommitSelection.Candidate) :

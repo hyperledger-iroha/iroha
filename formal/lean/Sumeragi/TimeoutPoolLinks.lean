@@ -95,12 +95,11 @@ theorem carry_proj {i : TimeoutInput} {safety : Option SafetyRecord} {lock : Opt
 for the call has the view and carried-QC view of the vote `timeout_insert` receives. -/
 theorem event_proj {i : TimeoutInput} {safety : Option SafetyRecord} {lock : Option Qc} {w : UInt64}
     (o : Observes i safety lock w) {ids : PoolIds} {ctx : TimeoutBuildContext} {member : UInt32}
-    {signature : Option Nat} {load : List UInt8} {t : TimeoutVote}
-    (inserted : ownInserted (built ids ctx member w (ownCarried (ownReserved safety w) lock) load signature) =
-      some t) :
+    {signature : Option (Nat × Option UInt64)} {t : TimeoutVote}
+    (inserted : ownInserted (built ids ctx member w (ownCarried (ownReserved safety w) lock) signature) = some t) :
     timeoutEvent (toView w) (timeoutCarry i (toView w)) =
       .timeout t.view.toNat ((CompiledFormTcProgram.hq t).map UInt64.toNat) := by
-  obtain ⟨_, tv, tq, _, _⟩ := built_some (ownInserted_some inserted)
+  obtain ⟨_, tv, tq, _⟩ := built_some (ownInserted_some inserted)
   rw [carry_proj o, timeoutEvent, CompiledFormTcProgram.hq, tq, tv, Option.map_map, Option.map_map]
   rfl
 
@@ -253,12 +252,11 @@ the compiled carried QC; [obs] the call's reads (`w`, `safety`, `lock`, `ids`, `
 lock and the reservation (`lockEv`, `reservedEv`). -/
 theorem poolOwnV {B : Base C H} {D : Digests H} (me : Nat) (pool : CompiledTimeoutPoolProgram.Pool)
     (t : TimeoutVote) (w : UInt64) (safety : Option SafetyRecord) (lock : Option Qc) (ids : PoolIds)
-    (signature : Option Nat) (ctx : TimeoutBuildContext) (slot : Nat) (member : UInt32)
-    (sign : TimeoutSignerArgs → Option Nat) (vote : BuiltTimeoutVote Qc) {current : List UInt8}
+    (signature : Option (Nat × Option UInt64)) (ctx : TimeoutBuildContext) (slot : Nat) (member : UInt32)
+    (sign : TimeoutSignerArgs → Option Nat) (vote : BuiltTimeoutVote Qc)
     (emitted : buildTimeoutNormal CompiledTimeoutPool.qcView ctx ctx slot member (toView w)
-      (ownCarried (ownReserved safety w) lock) (ownLoad (ownReserved safety w) current) sign = some vote)
-    (inserted : ownInserted (built ids ctx member w (ownCarried (ownReserved safety w) lock)
-      (ownLoad (ownReserved safety w) current) signature) = some t)
+      (ownCarried (ownReserved safety w) lock) sign = some vote)
+    (inserted : ownInserted (built ids ctx member w (ownCarried (ownReserved safety w) lock) signature) = some t)
     (ctxHeight : ctx.height = B.height) (signer : member.toNat = me)
     (logged : ∀ k, C.members[me]? = some k → C.Honest k → ∀ (a : TimeoutSignerArgs) sig, sign a = some sig →
       ∃ s, timeoutLog C H k s = some (a.view.val, a.message.hq.map Fin.val))
@@ -274,12 +272,11 @@ theorem poolOwnV {B : Base C H} {D : Digests H} (me : Nat) (pool : CompiledTimeo
 /-- **`Ev.poolOwn` from the compiled call at the run's position.** -/
 theorem poolOwn' {B : Base C H} {D : Digests H} (me : Nat) (pool : CompiledTimeoutPoolProgram.Pool)
     (t : TimeoutVote) (w : UInt64) (safety : Option SafetyRecord) (lock : Option Qc) (ids : PoolIds)
-    (signature : Option Nat) (ctx : TimeoutBuildContext) (slot : Nat) (member : UInt32)
-    (sign : TimeoutSignerArgs → Option Nat) (vote : BuiltTimeoutVote Qc) {current : List UInt8}
+    (signature : Option (Nat × Option UInt64)) (ctx : TimeoutBuildContext) (slot : Nat) (member : UInt32)
+    (sign : TimeoutSignerArgs → Option Nat) (vote : BuiltTimeoutVote Qc)
     (emitted : buildTimeoutNormal CompiledTimeoutPool.qcView ctx ctx slot member (toView w)
-      (ownCarried (ownReserved safety w) lock) (ownLoad (ownReserved safety w) current) sign = some vote)
-    (inserted : ownInserted (built ids ctx member w (ownCarried (ownReserved safety w) lock)
-      (ownLoad (ownReserved safety w) current) signature) = some t)
+      (ownCarried (ownReserved safety w) lock) sign = some vote)
+    (inserted : ownInserted (built ids ctx member w (ownCarried (ownReserved safety w) lock) signature) = some t)
     (ctxHeight : ctx.height = B.height) (signer : member.toNat = me)
     (logged : ∀ k, C.members[me]? = some k → C.Honest k → ∀ (a : TimeoutSignerArgs) sig, sign a = some sig →
       ∃ s, timeoutLog C H k s = some (a.view.val, a.message.hq.map Fin.val))
@@ -296,10 +293,8 @@ reservation. -/
 theorem recordedOwnV {B : Base C H} {D : Digests H} (w : UInt64) (safety : Option SafetyRecord)
     (lock : Option Qc) (pos : TimeoutAtV lock w)
     (lockEv : ∀ qc, lock = some qc → Ev B D (.lock qc))
-    (reservedEv : ∀ r, (ownReserved safety w).map pairOf = some r → Ev B D (.recorded r))
-    (current : List UInt8) :
-    Ev B D (.recorded (pairOf (ownRecorded w (ownCarried (ownReserved safety w) lock)
-      (ownLoad (ownReserved safety w) current)))) := by
+    (reservedEv : ∀ r, (ownReserved safety w).map pairOf = some r → Ev B D (.recorded r)) :
+    Ev B D (.recorded (pairOf (ownRecorded w (ownCarried (ownReserved safety w) lock)))) := by
   have e := Ev.recordedOwn w lock ((ownReserved safety w).map pairOf) pos.lockView lockEv
     (fun _ h => ownReserved_view h) reservedEv
   rw [← ownCarried_selected] at e
@@ -309,11 +304,9 @@ theorem recordedOwnV {B : Base C H} {D : Digests H} (w : UInt64) (safety : Optio
 theorem recordedOwn' {B : Base C H} {D : Digests H} (w : UInt64) (safety : Option SafetyRecord)
     (lock : Option Qc) (pos : TimeoutAt B D lock w)
     (lockEv : ∀ qc, lock = some qc → Ev B D (.lock qc))
-    (reservedEv : ∀ r, (ownReserved safety w).map pairOf = some r → Ev B D (.recorded r))
-    (current : List UInt8) :
-    Ev B D (.recorded (pairOf (ownRecorded w (ownCarried (ownReserved safety w) lock)
-      (ownLoad (ownReserved safety w) current)))) :=
-  recordedOwnV w safety lock pos.toV lockEv reservedEv current
+    (reservedEv : ∀ r, (ownReserved safety w).map pairOf = some r → Ev B D (.recorded r)) :
+    Ev B D (.recorded (pairOf (ownRecorded w (ownCarried (ownReserved safety w) lock)))) :=
+  recordedOwnV w safety lock pos.toV lockEv reservedEv
 
 /-- **`Ev.poolRestored` from the compiled call**, position without evidence. Premises: the
 record `restore_round` received (`rin`, `rt`, `held`, `bridge` as in `Ev.poolRestored`), the
@@ -324,12 +317,12 @@ theorem poolRestoredV {B : Base C H} {D : Digests H} (me : Nat) (pool : Compiled
     (t : TimeoutVote) {core : CompiledRestore.CoreView SafetyRecord} {x : SafetyRecord} (rin : RecordIn B core x)
     (rt : RecordedTimeout) (held : x.timeout = some rt)
     (bridge : ∀ qc, rt.highPqc = some qc → QcBridge (qcSetting B) core qc)
-    (ids : PoolIds) (signature : Option Nat) (same : Bool)
+    (ids : PoolIds) (signature : Option (Nat × Option UInt64)) (same : Bool)
     (before after : TimeoutBuildContext) (slot : Nat) (member : UInt32)
     (sign : TimeoutSignerArgs → Option Nat) (vote : BuiltTimeoutVote Qc)
     (emitted : buildTimeoutNormal CompiledTimeoutPool.qcView before after slot member (toView rt.view) rt.highPqc
-      rt.load sign = some vote)
-    (inserted : restoreInserted x.timeout (fun v q l => built ids after member v q l signature) same = some t)
+      sign = some vote)
+    (inserted : restoreInserted x.timeout (fun v q => built ids after member v q signature) same = some t)
     (ctxHeight : after.height = core.height) (signer : member.toNat = me)
     (restart : ∀ k, C.members[me]? = some k → C.Honest k → DurableRead (H.events k) x) :
     Ev B D (.poolStep me pool (CompiledTimeoutPoolProgram.timeoutInsert pool t)) := by
@@ -343,12 +336,12 @@ theorem poolRestored' {B : Base C H} {D : Digests H} (me : Nat) (pool : Compiled
     (t : TimeoutVote) {core : CompiledRestore.CoreView SafetyRecord} {x : SafetyRecord} (rin : RecordIn B core x)
     (rt : RecordedTimeout) (held : x.timeout = some rt)
     (bridge : ∀ qc, rt.highPqc = some qc → QcBridge (qcSetting B) core qc)
-    (ids : PoolIds) (signature : Option Nat) (same : Bool)
+    (ids : PoolIds) (signature : Option (Nat × Option UInt64)) (same : Bool)
     (before after : TimeoutBuildContext) (slot : Nat) (member : UInt32)
     (sign : TimeoutSignerArgs → Option Nat) (vote : BuiltTimeoutVote Qc)
     (emitted : buildTimeoutNormal CompiledTimeoutPool.qcView before after slot member (toView rt.view) rt.highPqc
-      rt.load sign = some vote)
-    (inserted : restoreInserted x.timeout (fun v q l => built ids after member v q l signature) same = some t)
+      sign = some vote)
+    (inserted : restoreInserted x.timeout (fun v q => built ids after member v q signature) same = some t)
     (ctxHeight : after.height = core.height) (signer : member.toNat = me)
     (restart : ∀ k, C.members[me]? = some k → C.Honest k → RestartRead B D (H.events k) x) :
     Ev B D (.poolStep me pool (CompiledTimeoutPoolProgram.timeoutInsert pool t)) :=
@@ -363,12 +356,11 @@ hypotheses of the nested evidence are `lockSound` and `reservedSound`). -/
 
 theorem own_case {B : Base C H} {D : Digests H} (me : Nat) (pool : CompiledTimeoutPoolProgram.Pool)
     (t : TimeoutVote) (w : UInt64) (safety : Option SafetyRecord) (lock : Option Qc) (ids : PoolIds)
-    (signature : Option Nat) (ctx : TimeoutBuildContext) (slot : Nat) (member : UInt32)
-    (sign : TimeoutSignerArgs → Option Nat) (vote : BuiltTimeoutVote Qc) {current : List UInt8}
+    (signature : Option (Nat × Option UInt64)) (ctx : TimeoutBuildContext) (slot : Nat) (member : UInt32)
+    (sign : TimeoutSignerArgs → Option Nat) (vote : BuiltTimeoutVote Qc)
     (emitted : buildTimeoutNormal CompiledTimeoutPool.qcView ctx ctx slot member (toView w)
-      (ownCarried (ownReserved safety w) lock) (ownLoad (ownReserved safety w) current) sign = some vote)
-    (inserted : ownInserted (built ids ctx member w (ownCarried (ownReserved safety w) lock)
-      (ownLoad (ownReserved safety w) current) signature) = some t)
+      (ownCarried (ownReserved safety w) lock) sign = some vote)
+    (inserted : ownInserted (built ids ctx member w (ownCarried (ownReserved safety w) lock) signature) = some t)
     (ctxHeight : ctx.height = B.height) (signer : member.toNat = me)
     (logged : ∀ k, C.members[me]? = some k → C.Honest k → ∀ (a : TimeoutSignerArgs) sig, sign a = some sig →
       ∃ s, timeoutLog C H k s = some (a.view.val, a.message.hq.map Fin.val))
@@ -382,22 +374,20 @@ theorem own_case {B : Base C H} {D : Digests H} (me : Nat) (pool : CompiledTimeo
 theorem recorded_case {B : Base C H} {D : Digests H} (w : UInt64) (safety : Option SafetyRecord)
     (lock : Option Qc) (pos : TimeoutAtV lock w)
     (lockSound : ∀ qc, lock = some qc → Goal.Sound B D (.lock qc))
-    (reservedSound : ∀ r, (ownReserved safety w).map pairOf = some r → Goal.Sound B D (.recorded r))
-    (current : List UInt8) :
-    Goal.Sound B D (.recorded (pairOf (ownRecorded w (ownCarried (ownReserved safety w) lock)
-      (ownLoad (ownReserved safety w) current)))) :=
-  own_recorded w safety lock pos lockSound reservedSound current
+    (reservedSound : ∀ r, (ownReserved safety w).map pairOf = some r → Goal.Sound B D (.recorded r)) :
+    Goal.Sound B D (.recorded (pairOf (ownRecorded w (ownCarried (ownReserved safety w) lock)))) :=
+  own_recorded w safety lock pos lockSound reservedSound
 
 theorem restored_case {B : Base C H} {D : Digests H} (me : Nat) (pool : CompiledTimeoutPoolProgram.Pool)
     (t : TimeoutVote) {core : CompiledRestore.CoreView SafetyRecord} {x : SafetyRecord} (rin : RecordIn B core x)
     (rt : RecordedTimeout) (held : x.timeout = some rt)
     (bridge : ∀ qc, rt.highPqc = some qc → QcBridge (qcSetting B) core qc)
-    (ids : PoolIds) (signature : Option Nat) (same : Bool)
+    (ids : PoolIds) (signature : Option (Nat × Option UInt64)) (same : Bool)
     (before after : TimeoutBuildContext) (slot : Nat) (member : UInt32)
     (sign : TimeoutSignerArgs → Option Nat) (vote : BuiltTimeoutVote Qc)
     (emitted : buildTimeoutNormal CompiledTimeoutPool.qcView before after slot member (toView rt.view) rt.highPqc
-      rt.load sign = some vote)
-    (inserted : restoreInserted x.timeout (fun v q l => built ids after member v q l signature) same = some t)
+      sign = some vote)
+    (inserted : restoreInserted x.timeout (fun v q => built ids after member v q signature) same = some t)
     (ctxHeight : after.height = core.height) (signer : member.toNat = me)
     (restart : ∀ k, C.members[me]? = some k → C.Honest k → DurableRead (H.events k) x) :
     Goal.Sound B D (.poolStep me pool (CompiledTimeoutPoolProgram.timeoutInsert pool t)) := by

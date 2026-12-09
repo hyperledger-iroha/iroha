@@ -557,6 +557,8 @@ pub enum SigningKind {
     Timeout,
     /// Restart-probe echo.
     Echo,
+    /// Load attestation aggregated into a timeout vote (§2.1).
+    Load,
     /// RS16 payload manifest.
     PayloadManifest,
     /// RS16 payload row.

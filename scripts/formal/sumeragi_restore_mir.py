@@ -622,12 +622,6 @@ class Walk:
         if m := re.fullmatch(r"SafetyRecord::(proposal|prepare)_signature_verifies", n):
             require(a[0].t == "SafetyRecord" and a[1].t == "Crypto", a)
             return V(f"{self.core_name(a[1])}.{m[1]}SigOk {wrap(a[0].e)}", "bool"), effects
-        if n == "Core::n":
-            require(a[0].t == "Core", a)
-            return V(f"{a[0].e}.n", "usize"), effects
-        if n == "SafetyRecord::timeout_load_fits":
-            require(a[0].t == "SafetyRecord" and a[1].t == "usize" and a[1].e.endswith(".n"), a)
-            return V(f"{a[1].e[:-len('.n')]}.loadFits {wrap(a[0].e)} {a[1].e}", "bool"), effects
         if n == "restart::<impl Core>::record_has_round_certificates":
             require(a[0].t == "SafetyRecord", a)
             return V(f"hasRoundCertificates {wrap(a[0].e)}", "bool"), effects
@@ -1221,11 +1215,6 @@ structure CoreView (σ : Type) where
   verifyTc : Cfg → Tc → Bool
   prepareSigOk : Record σ → Bool
   proposalSigOk : Record σ → Bool
-  /-- `Core::n()`, the committee size. -/
-  n : Nat
-  /-- `SafetyRecord::timeout_load_fits(n)`: the recorded timeout's load, if any, is a
-  well-formed `Bitmap(n)`. -/
-  loadFits : Record σ → Nat → Bool
 
 /-- `u64::checked_add`. -/
 def checkedAdd (a b : UInt64) : Option UInt64 :=

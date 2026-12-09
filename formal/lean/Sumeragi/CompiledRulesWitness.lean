@@ -106,7 +106,7 @@ theorem logRecorded : VoteAuthentication.Recorded H (domain v0 5) log := by
 
 /-- The timeout of the history: instance and context `hash0`, epoch 0, height 5, view 0,
 carrying view 0. -/
-def a0 : TmoArgs := ⟨hash0, 0, hash0, 5, 0, some 0, [0]⟩
+def a0 : TmoArgs := ⟨hash0, 0, hash0, 5, 0, some 0⟩
 
 /-- The group keys 0, 1, 2 signed the compiled `tmo_preimage` bytes of `a0`. -/
 def groupsT : List (List Nat × List UInt8) := [([0, 1, 2], tmoBytes a0)]
@@ -199,16 +199,17 @@ theorem seen_rawQc : Seen (reachedAt 5 reached) v0 rawQc := by
 theorem qc_accepts : Accepts B.ctx B.agg (reachedAt B.height B.reached) (toQC rawQc) :=
   ⟨rawQc, rfl, qc_ok, seen_rawQc⟩
 
-/-- The TC: keys 0, 1, 2 at view 0, each reporting `hq = 0`, carrying `rawQc`. -/
-def entries : List TcEntry := [⟨0, some 0, [0]⟩, ⟨1, some 0, [0]⟩, ⟨2, some 0, [0]⟩]
+/-- The TC: keys 0, 1, 2 at view 0, each reporting `hq = 0` and no load attestation, carrying
+`rawQc`. -/
+def entries : List TcEntry := [⟨0, some 0, none⟩, ⟨1, some 0, none⟩, ⟨2, some 0, none⟩]
 
 def rawTc : CompiledTcVerifierProgram.TimeoutCert :=
   ⟨hash0, 0, hash0, 5, 0, entries, multiSign groupsT, some rawQc⟩
 
-theorem scan_rawTc : scan v0.members rawTc.view none [] rawTc.entries = .ok [((some 0, [0]), [0, 1, 2])] := by
+theorem scan_rawTc : scan v0.members rawTc.view none [] [] rawTc.entries = .ok ([(some 0, [0, 1, 2])], []) := by
   rfl
 
-theorem groups_rawTc : tmoGroups tmoBytes rawTc [((some 0, [0]), [0, 1, 2])] = groupsT := by
+theorem groups_rawTc : tmoGroups tmoBytes rawTc [(some 0, [0, 1, 2])] ++ loadGroups rawTc [] = groupsT := by
   rfl
 
 theorem highCheck_rawTc : highCheck v0 backend rawTc true = .ok () := by
@@ -232,7 +233,7 @@ noncomputable def tW : Tc := denote C4.members rawTc true
 theorem den : Denotes C4.members rawTc tW := denote_denotes C4.unique (by decide) true
 
 theorem seenTc : SeenTc (reachedAt 5 reached) treached tmoBytes v0 rawTc true := by
-  refine ⟨fun g sc => ?_, fun _ qc hq => ?_⟩
+  refine ⟨fun g l sc => ?_, fun _ qc hq => ?_⟩
   · rw [scan_rawTc] at sc
     cases sc
     rw [groups_rawTc]

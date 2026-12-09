@@ -256,21 +256,31 @@ fn idle_arrival_within_f_views_differs_from_a_crash() {
     assert_eq!(crash_d3, vec![first], "a crash under load is demoted (P4)");
 }
 
-/// Re-sign every timeout node `byz` sends with the load `load` (a faulty signer).
-fn forge_loads(c: &mut Cluster, byz: usize, load: crate::types::Bitmap) {
+/// Re-sign every timeout node `byz` sends with the load attestation `since` (a faulty signer).
+fn forge_loads(c: &mut Cluster, byz: usize, since: Option<u64>) {
     let signer = c.v.signer(u32::try_from(byz).unwrap()).clone();
+    let crypto = c.v.crypto.clone();
     c.rewrite = Box::new(move |from, msg| {
         if from != byz {
             return;
         }
         if let WireMessage::Timeout(t) = msg {
-            t.load = load.clone();
-            t.sig = crate::crypto::Signer::sign(&signer, &t.preimage()).expect("fixture signing");
+            t.loaded_since = since.filter(|since| *since <= t.view);
+            let sign = |m: &[u8]| crate::crypto::Signer::sign(&signer, m).expect("fixture signing");
+            t.sig = sign(&t.preimage());
+            if let Some(load) = t.load_preimage() {
+                let shares = [t.sig, sign(&load)];
+                t.sig = crate::types::Signature(
+                    crate::crypto::Crypto::aggregate(&crypto, &shares)
+                        .expect("fixture aggregation")
+                        .0,
+                );
+            }
         }
     });
 }
 
-/// Byzantine direction 1 of (c): a faulty member attests load at every leader of an idle chain.
+/// Byzantine direction 1 of (c): a faulty member attests load at every anchor of an idle chain.
 /// No honest member held work, so at most `f` entries carry any bit: nobody is named or demoted
 /// (requirement (a)).
 #[test]
@@ -278,8 +288,7 @@ fn faulty_load_attestation_never_names_an_idle_leader() {
     let live = [0usize, 1, 2, 3];
     for byz in [1usize, 3] {
         let mut c = Cluster::with(4, LocalParams::default(), ChainParams::default(), true);
-        let every = crate::types::Bitmap::from_indices(4, [0, 1, 2, 3]).unwrap();
-        forge_loads(&mut c, byz, every);
+        forge_loads(&mut c, byz, Some(0));
         idle_until_view(&mut c, &live, 3, 400_000);
         deliver_work(&mut c, &live);
         let d3 = demoted_at(&mut c, &live, 3, 120_000);
@@ -310,7 +319,7 @@ fn faulty_load_denial_never_unnames_a_loaded_failure() {
         .leader(0);
     let crashed = usize::try_from(crashed).unwrap();
     let denier = (crashed + 1) % 7;
-    forge_loads(&mut c, denier, crate::types::Bitmap::new(7));
+    forge_loads(&mut c, denier, None);
     c.crash(crashed);
     let running: Vec<usize> = (0..7).filter(|i| *i != crashed).collect();
     let d3 = demoted_at(&mut c, &running, 3, 200_000);

@@ -46,7 +46,7 @@ use crate::{
     pacemaker::{self, Pacemaker},
     safety::SafetyRecord,
     topology::{Round, Topology},
-    types::{Bitmap, Hash32, HeightConfig, Millis, PublicKey, Signature, ValidatorIndex, usize_of},
+    types::{Hash32, HeightConfig, Millis, PublicKey, Signature, ValidatorIndex, usize_of},
 };
 
 /// The Sumeragi consensus core of one instance (spec §6.0). Sans-IO: it never blocks, never
@@ -154,10 +154,11 @@ pub struct Core {
     // unchanged.
     /// The last `Event::Work` report: the driver's queue holds includable work (§2.1).
     work: bool,
-    /// Load attestation of height `load.0` (§2.1): bit `m` is set when this node held work
-    /// (or the view's proposal) at its anchor of a view `x` with `L(h, x) = m`. Stale (and
-    /// read as empty) once the node is at another height.
-    load: (u64, Bitmap),
+    /// The load run (§2.1): `(height, since, last)` when this node was loaded (held work or the
+    /// view's proposal) at its anchor of every view `since ≤ x ≤ last` of `height`. An anchor
+    /// without load or a missed anchor ends it; it is stale at another height and is not
+    /// persisted, so a restart ends it too.
+    run: Option<(u64, u64, u64)>,
     /// The `(height, view)` whose anchor was last sampled.
     load_sampled: Option<(u64, u64)>,
 }
@@ -961,48 +962,33 @@ impl Core {
         self.timeouts.get(usize_of(signer))
     }
 
-    /// Sample the load attestation at the anchor of the current view (§2.1): once the anchor
-    /// is reached, bit `L(h, view)` is set if the node held work or the view's proposal there.
-    /// An anchor the node does not reach in the view (it left the view or was down) sets
-    /// nothing.
+    /// Sample the load at the anchor of the current view (§2.1): once the anchor is reached, the
+    /// node is loaded if it held work or the view's proposal there, which extends or starts its
+    /// run; otherwise the run ends. An anchor the node does not reach in the view (it left the
+    /// view or was down) samples nothing, and the next sampled view starts a new run.
     fn sample_load(&mut self) {
         let round = (self.height, self.view);
-        if self.awaiting || self.load_sampled == Some(round) {
+        // MLA7: the load is read when the view's timeout is signed instead (see `sign_timeout`).
+        if self.awaiting || self.load_sampled == Some(round) || cfg!(sumeragi_mutation = "MLA7") {
             return;
         }
-        let Some(attest) =
+        let Some(loaded) =
             pacemaker::load_sample(self.now, self.anchor(), self.work, self.t_prop.is_some())
         else {
             return;
         };
         self.load_sampled = Some(round);
-        // MLA7: the load is read when the view's timeout is signed instead (see `sign_timeout`).
-        if attest && !cfg!(sumeragi_mutation = "MLA7") {
-            self.attest_load();
-        }
+        self.extend_run(loaded);
     }
 
-    /// Set bit `L(h, view)` of the current height's load attestation.
-    fn attest_load(&mut self) {
-        let leader = self.topo.leader(self.view);
-        if self.load.0 != self.height {
-            self.load = (self.height, self.current_load());
-        }
-        self.load.1.set(leader);
+    /// Record the load sampled at the anchor of the current view in the run (§2.1).
+    fn extend_run(&mut self, loaded: bool) {
+        self.run = pacemaker::extend_run(self.run, self.height, self.view, loaded);
     }
 
-    /// The load attestation of the current height: the live bitmap once this node sampled an
-    /// anchor of the height; before that, the load of the height's recorded timeout (after a
-    /// restart, §2.1: a bit set after that timeout was not durable and is lost), else empty.
-    fn current_load(&self) -> Bitmap {
-        if self.load.0 == self.height {
-            return self.load.1.clone();
-        }
-        self.safety
-            .as_ref()
-            .filter(|record| record.height == self.height)
-            .and_then(|record| record.timeout.as_ref())
-            .map_or_else(|| Bitmap::new(self.n()), |timeout| timeout.load.clone())
+    /// `loaded_since` of this node's timeout of view `w` (§2.1).
+    fn loaded_since(&self, w: u64) -> Option<u64> {
+        pacemaker::run_since(self.run, self.height, w)
     }
 
     /// `anchor(h, view) = min(t_enter + P(view), t_prop)` (§9.1).

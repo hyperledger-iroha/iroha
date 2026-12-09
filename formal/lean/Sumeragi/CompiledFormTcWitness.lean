@@ -14,7 +14,7 @@ namespace Sumeragi.CompiledFormTcWitness
 open VerifierContractsWitness
 
 open CompiledVerifierProgram CompiledTcVerifierProgram CompiledVerifier CompiledTcVerifier VerifierContracts
-open CompiledFormTcProgram (TimeoutVote Verify verifyTimeout verifyTimeoutSignature carriedCheck preimage tryFormTc)
+open CompiledFormTcProgram (TimeoutVote Verify verifyTimeout verifyTimeoutSignature carriedCheck preimage tryFormTc sigOk)
 open CompiledFormTc (Pooled SeenTimeout SignatureOrigin)
 open CompiledJustify (Tc TcSound)
 open CompiledJustify.Example (C4)
@@ -26,8 +26,8 @@ def sign (pk : Nat) (bytes : List UInt8) : Nat := pk * 256 + bytes.foldl (fun a 
 /-- `Crypto::verify`: accepts every valid single signature. -/
 def verify : Verify := fun pk bytes sig => sig == sign pk bytes
 
-/-- Key `k`'s timeout of view 3 at height 5, carrying `rawQc` and the empty load of four members. -/
-def timeout (k : Nat) : TimeoutVote := ⟨hash0, 0, hash0, 5, 3, some rawQc, k, sign k [1], [0]⟩
+/-- Key `k`'s timeout of view 3 at height 5, carrying `rawQc`. -/
+def timeout (k : Nat) : TimeoutVote := ⟨hash0, 0, hash0, 5, 3, some rawQc, k, sign k [1], none⟩
 
 /-- The timeout pool of view 3, one slot per member: keys 0, 1 and 2, key 3's slot empty. -/
 def pool : List (Option TimeoutVote) := [some (timeout 0), some (timeout 1), some (timeout 2), none]
@@ -57,17 +57,17 @@ theorem key_timeout {k : Nat} (look : v0.members[k]? = some k) :
     key v0 (timeout k).instanceId (timeout k).epoch (timeout k).epochContext (timeout k).signer = .ok k :=
   (key_ok_iff _ _ _ _ _ _).mpr ⟨rfl, rfl, rfl, look⟩
 
-theorem width_timeout (k : Nat) : CompiledSignerKeys.widthOK v0.members.length (timeout k).load = true := by
-  first | rfl | decide
-
 theorem timeout_ok {k : Nat} (look : v0.members[k]? = some k) :
-    verifyTimeout v0 backend verify tmo (timeout k) = .ok () := by
-  have hv : verify k (preimage tmo (timeout k)) (timeout k).sig = true := by
+    verifyTimeout v0 backend verify multi tmo (timeout k) = .ok () := by
+  have hv : sigOk verify multi tmo k (timeout k) = true := by
+    show verify k (preimage tmo (timeout k)) (timeout k).sig = true
     rw [preimage_timeout]
     exact beq_self_eq_true _
-  have hsig : verifyTimeoutSignature v0 verify tmo (timeout k) = .ok () := by
+  have hsig : verifyTimeoutSignature v0 verify multi tmo (timeout k) = .ok () := by
     unfold verifyTimeoutSignature
-    simp [key_timeout look, width_timeout, carried_ok, hv]
+    simp only [key_timeout look]
+    rw [if_neg (by simp [timeout])]
+    simp only [carried_ok, hv, if_true]
   unfold verifyTimeout
   rw [hsig]
   dsimp only [timeout]
@@ -78,6 +78,7 @@ theorem pooled_timeout {k : Nat} (look : v0.members[k]? = some k) :
   refine ⟨rfl, .inl ⟨timeout_ok look, fun pk hk => ?_, fun qc hq => ?_⟩⟩
   · have := (key_timeout look).symm.trans hk
     cases this
+    show vreached k (preimage tmo (timeout k)) (timeout k).sig
     exact ⟨preimage_timeout k, rfl⟩
   · cases hq
     exact seen_rawQc

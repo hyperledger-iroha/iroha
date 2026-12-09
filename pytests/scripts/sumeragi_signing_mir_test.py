@@ -155,8 +155,8 @@ fn new_writer(_1: &mut SafetyRecord) -> () {
 @pytest.mark.parametrize(("owner", "original", "replacement"), [
     ("build_timeout::{closure#0}", "_0 = copy ((*_2).4: u64);", "_0 = copy ((*_2).3: u64);"),
     ("build_timeout", "_15 = SigningKind::Timeout;", "_15 = SigningKind::Commit;"),
-    ("build_timeout", "height: move _24, view: copy _3", "height: copy _3, view: move _24"),
-    ("build_timeout", "high_pqc: move _25", "high_pqc: move _4"),
+    ("build_timeout", "height: move _27, view: copy _3", "height: copy _3, view: move _27"),
+    ("build_timeout", "high_pqc: move _28", "high_pqc: move _4"),
 ])
 def test_build_timeout_rejects_changed_signed_fields(signing_mir, owner, original, replacement):
     from sumeragi_reducer_mir import Unsupported

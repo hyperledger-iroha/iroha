@@ -5,13 +5,12 @@ import Sumeragi.CompiledRules
 
 /-! # The compiled `tmo_preimage` and the settings built from it
 
-`TmoEncoderProgram.tmoBytes` is the byte string `tmo_preimage(instance, epoch, height, view, hq,
-load)` returns, read by `scripts/formal/sumeragi_tmo_encoder_mir.py` from the reducer MIR of
-`tmo_preimage`, `signing_prefix`, `put_epoch`, `enc_view`, `put_bitmap` and `put_len32`
-(`crates/iroha_sumeragi/src/preimage.rs`):
+`TmoEncoderProgram.tmoBytes` is the byte string `tmo_preimage(instance, epoch, height, view, hq)`
+returns, read by `scripts/formal/sumeragi_tmo_encoder_mir.py` from the reducer MIR of
+`tmo_preimage`, `signing_prefix`, `put_epoch` and `enc_view` (`crates/iroha_sumeragi/src/preimage.rs`):
 
-`TAG_SIG ‖ 0x04 ‖ instance ‖ be64(epoch.id) ‖ epoch.context ‖ be64(height) ‖ be64(view) ‖ enc(hq)
-‖ be32(len load) ‖ load`, with `enc(None) = [0]` and `enc(Some w) = [1] ‖ be64(w)`.
+`TAG_SIG ‖ 0x04 ‖ instance ‖ be64(epoch.id) ‖ epoch.context ‖ be64(height) ‖ be64(view) ‖ enc(hq)`,
+with `enc(None) = [0]` and `enc(Some w) = [1] ‖ be64(w)`.
 
 The translator also checks the call link: the only callers of `tmo_preimage` in the library are
 `verify_tc_inner`'s per-group closure, `TimeoutVote::preimage` and `Core::build_timeout`, and
@@ -20,9 +19,7 @@ each passes the arguments that `CompiledTcVerifierProgram.tmoGroups`,
 
 ## Results
 
-* `tmo_injective`: equal bytes give equal arguments (instance, epoch, context, height, view, hq,
-  load). `enc(hq)` is prefix-free and `be32` has four bytes, so the signed load is recovered
-  whatever its length prefix says.
+* `tmo_injective`: equal bytes give equal arguments (instance, epoch, context, height, view, hq).
 * `tmo_ne_vote`, `tmo_ne_prop`, `tmo_ne_echo`: the byte after `TAG_SIG` (index 12) is 4, and the
   vote, proposal and echo encoders write 2/3, 1 and 5 there. `tmo_ne_availability`: the byte at
   index 9 is `'s'` and the availability statement prefix has `'a'`, whatever follows.
@@ -74,28 +71,11 @@ private theorem enc_inj {x y : Option UInt64}
       (match y with | none => [0] | some w => [1] ++ VotePreimage.be64 w)) : x = y := by
   cases x <;> cases y <;> simp_all [VotePreimage.be64_eq_iff]
 
-/-- `enc` is prefix-free: an encoding followed by anything determines both. -/
-private theorem enc_tail_inj {x y : Option UInt64} {r s : List UInt8}
-    (same : (match x with | none => [0] | some w => [1] ++ VotePreimage.be64 w : List UInt8) ++ r =
-      (match y with | none => [0] | some w => [1] ++ VotePreimage.be64 w) ++ s) : x = y ∧ r = s := by
-  cases x with
-  | none =>
-    cases y with
-    | none => simpa using same
-    | some w => simp at same
-  | some v =>
-    cases y with
-    | none => simp at same
-    | some w =>
-      simp only [List.append_assoc, List.cons_append, List.nil_append, List.cons.injEq, true_and] at same
-      obtain ⟨h, t⟩ := List.append_inj same (by simp [VotePreimage.be64_length])
-      exact ⟨by rw [VotePreimage.be64_eq_iff.mp h], t⟩
-
 /-- **`tmo_preimage` is injective**: equal bytes give equal instance, epoch, epoch context,
-height, view, `hq` and load. -/
+height, view and `hq`. -/
 theorem tmo_injective {a b : TmoArgs} (same : tmoBytes a = tmoBytes b) : a = b := by
-  obtain ⟨ia, ea, ca, ha, va, qa, la⟩ := a
-  obtain ⟨ib, eb, cb, hb, vb, qb, lb⟩ := b
+  obtain ⟨ia, ea, ca, ha, va, qa⟩ := a
+  obtain ⟨ib, eb, cb, hb, vb, qb⟩ := b
   simp only [tmoBytes, List.append_assoc, List.append_nil, List.append_cancel_left_eq,
     List.cons_append, List.nil_append, List.cons.injEq, true_and] at same
   obtain ⟨inst, more⟩ := List.append_inj same (by simp)
@@ -103,10 +83,8 @@ theorem tmo_injective {a b : TmoArgs} (same : tmoBytes a = tmoBytes b) : a = b :
   obtain ⟨ctx, more⟩ := List.append_inj more (by simp)
   obtain ⟨height, more⟩ := List.append_inj more (by simp [VotePreimage.be64_length])
   obtain ⟨view, more⟩ := List.append_inj more (by simp [VotePreimage.be64_length])
-  obtain ⟨hq, more⟩ := enc_tail_inj more
-  obtain ⟨_, load⟩ := List.append_inj more (by simp [be32])
   rw [Vector.toList_inj.mp inst, VotePreimage.be64_eq_iff.mp ep, Vector.toList_inj.mp ctx,
-    VotePreimage.be64_eq_iff.mp height, VotePreimage.be64_eq_iff.mp view, hq, load]
+    VotePreimage.be64_eq_iff.mp height, VotePreimage.be64_eq_iff.mp view, enc_inj more]
 
 theorem tmo_eq_iff {a b : TmoArgs} : tmoBytes a = tmoBytes b ↔ a = b :=
   ⟨tmo_injective, fun same => same ▸ rfl⟩
@@ -171,34 +149,30 @@ programs pass the same ones to their `tmo` parameter. -/
 /-- `verify_tc_inner`'s groups with the compiled encoder. -/
 theorem tmoGroups_compiled (tc : CompiledTcVerifierProgram.TimeoutCert) (g : Groups) :
     tmoGroups tmoBytes tc g =
-      g.map fun e => (e.2, tmoBytes ⟨tc.instanceId, tc.epoch, tc.epochContext, tc.height, tc.view, e.1.1,
-        e.1.2⟩) :=
+      g.map fun e => (e.2, tmoBytes ⟨tc.instanceId, tc.epoch, tc.epochContext, tc.height, tc.view, e.1⟩) :=
   rfl
 
 /-- `TimeoutVote::preimage` with the compiled encoder. -/
 theorem preimage_compiled (t : CompiledFormTcProgram.TimeoutVote) :
     CompiledFormTcProgram.preimage tmoBytes t =
-      tmoBytes ⟨t.instanceId, t.epoch, t.epochContext, t.height, t.view, CompiledFormTcProgram.hq t, t.load⟩ :=
+      tmoBytes ⟨t.instanceId, t.epoch, t.epochContext, t.height, t.view, CompiledFormTcProgram.hq t⟩ :=
   rfl
 
 /-- `build_timeout` signs `tmo_preimage(self.instance, &self.cfg.epoch, self.height, w,
-high_pqc.map(view), &load)` and returns a `TimeoutVote` with these instance, epoch, height,
-view, `high_pqc` and load: the bytes it signs are the returned vote's preimage, whatever its
-signer and signature. -/
+high_pqc.map(view))` and returns a `TimeoutVote` with these instance, epoch, height, view and
+`high_pqc`: the bytes it signs are the returned vote's preimage, whatever its signer,
+signature and load attestation (`loaded_since`, §2.1). -/
 theorem build_timeout_signs (inst ctx : VotePreimage.Hash32) (epoch height w : UInt64)
-    (highPqc : Option CompiledVerifierProgram.Qc) (signer sig : Nat) (load : List UInt8) :
-    tmoBytes ⟨inst, epoch, ctx, height, w, highPqc.map fun qc => qc.fields.view, load⟩ =
-      CompiledFormTcProgram.preimage tmoBytes ⟨inst, epoch, ctx, height, w, highPqc, signer, sig, load⟩ :=
+    (highPqc : Option CompiledVerifierProgram.Qc) (signer sig : Nat) (since : Option UInt64) :
+    tmoBytes ⟨inst, epoch, ctx, height, w, highPqc.map fun qc => qc.fields.view⟩ =
+      CompiledFormTcProgram.preimage tmoBytes ⟨inst, epoch, ctx, height, w, highPqc, signer, sig, since⟩ :=
   rfl
 
-/-- A timeout's signed bytes determine its instance, epoch, height, view, carried view and
-load: two timeouts of one signer at one `(I, h, v)` with different `(hq, load)` are two
-signed messages (equivocation evidence, §6.7). -/
+/-- A timeout's signed bytes determine its instance, epoch, height, view and carried view. -/
 theorem preimage_injective {t u : CompiledFormTcProgram.TimeoutVote}
     (same : CompiledFormTcProgram.preimage tmoBytes t = CompiledFormTcProgram.preimage tmoBytes u) :
     t.instanceId = u.instanceId ∧ t.epoch = u.epoch ∧ t.epochContext = u.epochContext ∧
-      t.height = u.height ∧ t.view = u.view ∧ CompiledFormTcProgram.hq t = CompiledFormTcProgram.hq u ∧
-      t.load = u.load := by
+      t.height = u.height ∧ t.view = u.view ∧ CompiledFormTcProgram.hq t = CompiledFormTcProgram.hq u := by
   have h := tmo_injective same
   simp only [TmoArgs.mk.injEq] at h
   exact h
@@ -237,7 +211,7 @@ theorem origins_disjoint (T : TmoBase C H) (f : VotePreimage.Fields) (a : TmoArg
 
 /-- **The two timeout premises agree on a byte string**: one byte string is the timeout
 preimage of at most one argument tuple, so `timeoutOrigin` and `signatureOrigin` applied to the
-same bytes conclude the same log entry `(view, hq)` (and the same load). -/
+same bytes conclude the same log entry `(view, hq)`. -/
 theorem timeout_origins_agree (T : TmoBase C H) {a b : TmoArgs} (same : T.toBase.tmo a = T.toBase.tmo b) :
     (a.view.toNat, a.hq.map UInt64.toNat) = (b.view.toNat, b.hq.map UInt64.toNat) := by
   rw [tmo_injective same]

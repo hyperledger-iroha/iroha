@@ -359,73 +359,57 @@ The signature request reads the pre-call domain. The returned vote reads the
 post-call domain. This equality needs no frame assumption. -/
 theorem buildTimeout_result {Q : Type} (qcView : Q → SigningRefinement.View)
     (beforeSign afterSign : TimeoutBuildContext) (slot : Nat) (member : UInt32)
-    (w : SigningRefinement.View) (carried : Option Q) (load : List UInt8)
-    (sign : TimeoutSignerArgs → Option Nat) :
-    buildTimeoutNormal qcView beforeSign afterSign slot member w carried load sign =
+    (w : SigningRefinement.View) (carried : Option Q) (sign : TimeoutSignerArgs → Option Nat) :
+    buildTimeoutNormal qcView beforeSign afterSign slot member w carried sign =
       (sign ⟨slot, .timeout, beforeSign.height, w,
-        ⟨beforeSign.instanceId, beforeSign.epoch, beforeSign.height, w, carried.map qcView, load⟩⟩).map
+        ⟨beforeSign.instanceId, beforeSign.epoch, beforeSign.height, w, carried.map qcView⟩⟩).map
           (fun sig => (⟨afterSign.instanceId, afterSign.epoch, afterSign.height, w,
-                        carried, member, sig, load⟩ : BuiltTimeoutVote Q)) := by
-  change buildTimeoutNormal qcView beforeSign afterSign slot member w carried load sign =
-    (sign (buildTimeoutRequest qcView beforeSign slot w carried load)).map _
+                        carried, member, sig⟩ : BuiltTimeoutVote Q)) := by
+  change buildTimeoutNormal qcView beforeSign afterSign slot member w carried sign =
+    (sign (buildTimeoutRequest qcView beforeSign slot w carried)).map _
   unfold buildTimeoutNormal
-  cases sign (buildTimeoutRequest qcView beforeSign slot w carried load) <;> rfl
+  cases sign (buildTimeoutRequest qcView beforeSign slot w carried) <;> rfl
 
 /-- When the external signing call preserves the domain fields reread by Core,
-every returned vote carries the original optional QC, the selected member and the
-load it was given. Its own fields reconstruct the successful signature request. -/
+every returned vote carries the original optional QC and the selected member.
+Its own fields reconstruct the successful signature request. -/
 theorem buildTimeout_emitted {Q : Type} (qcView : Q → SigningRefinement.View)
     {beforeSign afterSign : TimeoutBuildContext} {slot : Nat} {member : UInt32}
-    {w : SigningRefinement.View} {carried : Option Q} {load : List UInt8}
-    {sign : TimeoutSignerArgs → Option Nat}
+    {w : SigningRefinement.View} {carried : Option Q} {sign : TimeoutSignerArgs → Option Nat}
     {vote : BuiltTimeoutVote Q} (frame : beforeSign = afterSign)
-    (emitted : buildTimeoutNormal qcView beforeSign afterSign slot member w carried load sign = some vote) :
+    (emitted : buildTimeoutNormal qcView beforeSign afterSign slot member w carried sign = some vote) :
     vote.view = w ∧ vote.highPqc = carried ∧ vote.memberIndex = member ∧
     vote.instanceId = beforeSign.instanceId ∧ vote.epoch = beforeSign.epoch ∧
-    vote.height = beforeSign.height ∧ vote.load = load ∧
+    vote.height = beforeSign.height ∧
     sign ⟨slot, .timeout, vote.height, vote.view,
-      ⟨vote.instanceId, vote.epoch, vote.height, vote.view, vote.highPqc.map qcView, vote.load⟩⟩ =
+      ⟨vote.instanceId, vote.epoch, vote.height, vote.view, vote.highPqc.map qcView⟩⟩ =
         some vote.signature := by
   cases frame
-  cases got : sign (buildTimeoutRequest qcView beforeSign slot w carried load) with
+  cases got : sign (buildTimeoutRequest qcView beforeSign slot w carried) with
   | none => simp [buildTimeoutNormal, got] at emitted
   | some sig =>
     have eq : (⟨beforeSign.instanceId, beforeSign.epoch, beforeSign.height, w, carried,
-      member, sig, load⟩ : BuiltTimeoutVote Q) = vote := by
+      member, sig⟩ : BuiltTimeoutVote Q) = vote := by
       apply Option.some.inj
       simpa only [buildTimeoutNormal, got] using emitted
     cases eq
-    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, got⟩
-
-/-- **A retry re-signs the reserved load.** When `sign_timeout(w)` finds its own reservation for
-`w`, the load it records and signs is the reserved record's (closure #5), not `current_load()`;
-a fresh call signs `current_load()`. With the carried QC (`timeoutCarry`), a retry therefore
-re-signs exactly the reserved `(hq, load)`: one signer never signs two timeout payloads at one
-view through `sign_timeout` (§6.7, S4). -/
-theorem timeoutLoad_reserved (reservedLoad current : List UInt8) (i : TimeoutInput) (w : SigningRefinement.View)
-    (held : (timeoutReserved i w).isSome = true) : timeoutLoad reservedLoad current i w = reservedLoad := by
-  simp [timeoutLoad, held]
-
-theorem timeoutLoad_fresh (reservedLoad current : List UInt8) (i : TimeoutInput) (w : SigningRefinement.View)
-    (free : timeoutReserved i w = none) : timeoutLoad reservedLoad current i w = current := by
-  simp [timeoutLoad, free]
+    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, got⟩
 
 /-- The caller's abstract event has exactly the view and QC view of a
 successfully built vote, even if the Core domain changes during signing. -/
 theorem buildTimeout_event {beforeSign afterSign : TimeoutBuildContext}
     {slot : Nat} {member : UInt32} {w : SigningRefinement.View}
-    {carried : Option CommitSelection.Candidate} {load : List UInt8}
-    {sign : TimeoutSignerArgs → Option Nat}
+    {carried : Option CommitSelection.Candidate} {sign : TimeoutSignerArgs → Option Nat}
     {vote : BuiltTimeoutVote CommitSelection.Candidate}
     (emitted : buildTimeoutNormal CommitSelection.Candidate.view beforeSign afterSign
-      slot member w carried load sign = some vote) :
+      slot member w carried sign = some vote) :
     timeoutEvent w carried =
       Event.timeout vote.view.val (vote.highPqc.map fun q => q.view.val) := by
-  cases got : sign (buildTimeoutRequest CommitSelection.Candidate.view beforeSign slot w carried load) with
+  cases got : sign (buildTimeoutRequest CommitSelection.Candidate.view beforeSign slot w carried) with
   | none => simp [buildTimeoutNormal, got] at emitted
   | some sig =>
     have eq : (⟨afterSign.instanceId, afterSign.epoch, afterSign.height, w, carried,
-      member, sig, load⟩ : BuiltTimeoutVote CommitSelection.Candidate) = vote := by
+      member, sig⟩ : BuiltTimeoutVote CommitSelection.Candidate) = vote := by
       apply Option.some.inj
       simpa only [buildTimeoutNormal, got] using emitted
     cases eq
@@ -727,9 +711,8 @@ inductive OriginalStep : SigningSite → Signer.Record → Event → Signer.Reco
   | timeout (i : TimeoutInput) (w : SigningRefinement.View) (old : RecordImage) (tc : Option Nat)
       (domain : TimeoutBuildContext) (slot : Nat) (member : UInt32)
       (sign : TimeoutSignerArgs → Option Nat) (v : BuiltTimeoutVote CommitSelection.Candidate)
-      (reservedLoad current : List UInt8)
       (issued : buildTimeoutNormal CommitSelection.Candidate.view domain domain slot member w
-        (timeoutCarry i w) (timeoutLoad reservedLoad current i w) sign = some v)
+        (timeoutCarry i w) sign = some v)
       (floor : (signingImage old).voteFloor = Signer.rank (i.floor.map Fin.val)) (fresh : timeoutReserved i w = none)
       (record : (timeoutCellAt i w).hasRecord = true)
       (locked : (signingImage old).lock = CommitSelection.lockOf (timeoutCellAt i w).high)
@@ -751,7 +734,7 @@ theorem originalStep {site s e s'} (step : OriginalStep site s e s') :
     obtain ⟨_, _, allowed, snap, saved, updated, _⟩ :=
       commitEmittedStep i b old x v entry floor locked cast issued
     simpa [saved] using And.intro allowed updated
-  | timeout i w old tc d slot member sign v _ _ issued floor fresh record locked bound broadcast =>
+  | timeout i w old tc d slot member sign v issued floor fresh record locked bound broadcast =>
     rw [← buildTimeout_event issued, ctImageFold]
     obtain ⟨allowed, state, _⟩ := timeoutStep i w (signingImage old) _ floor fresh record locked bound broadcast
     exact ⟨allowed, state⟩
@@ -802,7 +785,7 @@ example : let cell : TimeoutCell := ⟨true, none⟩
   dsimp only
   apply Calls.next Calls.start
   exact OriginalStep.timeout _ 0 {} none ⟨1, 2, 3⟩ 0 0 (fun _ => some 42)
-    ⟨1, 2, 3, 0, none, 0, 42, [1]⟩ [] [1] rfl rfl rfl rfl rfl (fun q bad => by cases bad) (by decide)
+    ⟨1, 2, 3, 0, none, 0, 42⟩ rfl rfl rfl rfl rfl (fun q bad => by cases bad) (by decide)
 
 /-- Appending the bare helper's unchecked output really falsifies Follows, even
 when the starting record is the fold of a valid, empty history. -/

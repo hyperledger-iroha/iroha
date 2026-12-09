@@ -71,8 +71,8 @@ def test_check_passes(gate, reducer_mir, monkeypatch):
     # An entry reporting hq = view would be rejected.
     (HQ_ABOVE, "_0 = Gt(copy _2, move _3)", "_0 = Ge(copy _2, move _3)", "decide (hq ≥ view)", True),
     # The attached QC need not be at max_hq.
-    (INNER, "_104 = Ne(move _105, copy _87)", "_104 = Eq(move _105, copy _87)", "qc.fields.view = m", True),
-    (INNER, "_101 = Ne(move _102, move _103)", "_101 = Eq(move _102, move _103)", "qc.fields.height = tc.height", True),
+    (INNER, "_122 = Ne(move _123, copy _105)", "_122 = Eq(move _123, copy _105)", "qc.fields.view = m", True),
+    (INNER, "_119 = Ne(move _120, move _121)", "_119 = Eq(move _120, move _121)", "qc.fields.height = tc.height", True),
     # The attached QC must be a Commit QC.
     (PREPARE, "_1 = VoteKind::Prepare;", "_1 = VoteKind::Commit;", "qc.fields.kind ≠ .commit", True),
 ])
@@ -89,10 +89,10 @@ def test_changed_comparison_reaches_lean(gate, reducer_mir, header, old, new, le
     (VERIFY_QC, "verify_aggregate(copy _61, copy _51, copy _53, copy _56)",
      "verify_aggregate(copy _61, copy _53, copy _51, copy _56)"),
     # verify_tc skips the nested verify_qc whatever check_high_qc says.
-    (INNER, "switchInt(copy _3) -> [0: bb71, otherwise: bb70];", "switchInt(copy _3) -> [0: bb71, otherwise: bb71];"),
+    (INNER, "switchInt(copy _3) -> [0: bb84, otherwise: bb83];", "switchInt(copy _3) -> [0: bb84, otherwise: bb84];"),
     # The multi-aggregate is not called with the signature.
-    (INNER, "verify_aggregate_multi(copy _135, copy _125, copy _127)",
-     "verify_aggregate_multi(copy _135, copy _125, copy _125)"),
+    (INNER, "verify_aggregate_multi(copy _159, copy _149, copy _151)",
+     "verify_aggregate_multi(copy _159, copy _149, copy _149)"),
     # max_hq takes the minimum.
     (MAX_HQ, "as Iterator>::max(move _2)", "as Iterator>::min(move _2)"),
     # keys_of no longer checks the bitmap shape.

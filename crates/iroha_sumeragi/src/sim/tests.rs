@@ -1055,14 +1055,8 @@ fn o_cert_requires_exactly_q_signers() {
                 "kind={kind:?}, count={count}"
             );
         }
-        let preimage = preimage::tmo_preimage(
-            &instance.id,
-            &instance.config(1).epoch.id,
-            1,
-            0,
-            None,
-            &crate::types::Bitmap::new(committee.n()),
-        );
+        let preimage =
+            preimage::tmo_preimage(&instance.id, &instance.config(1).epoch.id, 1, 0, None);
         let signatures: Vec<_> = indices
             .iter()
             .map(|index| {
@@ -1085,7 +1079,7 @@ fn o_cert_requires_exactly_q_signers() {
                 .map(|signer| TcEntry {
                     signer: *signer,
                     hq: None,
-                    load: crate::types::Bitmap::new(committee.n()),
+                    loaded_since: None,
                 })
                 .collect(),
             agg_sig: crypto

@@ -19,7 +19,7 @@ namespace Sumeragi.CompiledTimeoutPoolWitness
 open VerifierContractsWitness CompiledFormTcWitness
 
 open CompiledVerifierProgram CompiledTcVerifierProgram CompiledVerifier CompiledTcVerifier VerifierContracts
-open CompiledFormTcProgram (TimeoutVote verifyTimeout verifyTimeoutSignature carriedCheck preimage tryFormTc)
+open CompiledFormTcProgram (TimeoutVote verifyTimeout verifyTimeoutSignature carriedCheck preimage tryFormTc sigOk)
 open CompiledTimeoutPoolProgram
 open CompiledTimeoutPool
 open CompiledJustify (Tc TcSound)
@@ -35,24 +35,27 @@ lock `None`, `verify_qc_cached(rawQc)` true, the height unchanged after `on_qc`.
 def received : TimeoutCall := ⟨5, some none, none, true, true⟩
 
 theorem signature_ok {k : Nat} (look : v0.members[k]? = some k) :
-    verifyTimeoutSignature v0 verify tmo (timeout k) = .ok () := by
-  have hv : verify k (preimage tmo (timeout k)) (timeout k).sig = true := by
+    verifyTimeoutSignature v0 verify multi tmo (timeout k) = .ok () := by
+  have hv : sigOk verify multi tmo k (timeout k) = true := by
+    show verify k (preimage tmo (timeout k)) (timeout k).sig = true
     rw [preimage_timeout]
     exact beq_self_eq_true _
   unfold verifyTimeoutSignature
-  simp only [key_timeout look, width_timeout, carried_ok, hv, if_true, Bool.not_true, Bool.false_eq_true,
-    if_false]
+  simp only [key_timeout look]
+  rw [if_neg (by simp [timeout])]
+  simp only [carried_ok, hv, if_true]
 
 theorem inserts {k : Nat} (look : v0.members[k]? = some k) :
-    onTimeoutInserts v0 verify tmo received (timeout k) = true := by
+    onTimeoutInserts v0 verify multi tmo received (timeout k) = true := by
   unfold onTimeoutInserts
   simp only [signature_ok look]
   rfl
 
-theorem sigSeen {k : Nat} (look : v0.members[k]? = some k) : SigSeen vreached tmo v0 (timeout k) := by
+theorem sigSeen {k : Nat} (look : v0.members[k]? = some k) : SigSeen vreached treached tmo v0 (timeout k) := by
   intro pk hk
   have := (key_timeout look).symm.trans hk
   cases this
+  show vreached k (preimage tmo (timeout k)) (timeout k).sig
   exact ⟨preimage_timeout k, rfl⟩
 
 /-- `verify_qc_cached(rawQc)`: a miss on the empty cache, then the full `verify_qc`. -/
@@ -124,11 +127,11 @@ timeout under every backend, and the receiver (key 3) is not its signer, so it s
 neither branch of `CompiledFormTc.Pooled`. `PoolStep.received` asks instead for the lock's
 soundness (`lockSound`). -/
 theorem gate_not_pooled :
-    onTimeoutInserts v0 verify tmo badCall badTimeout = true ∧
-      (∀ agg, verifyTimeout v0 agg verify tmo badTimeout ≠ .ok ()) ∧
+    onTimeoutInserts v0 verify multi tmo badCall badTimeout = true ∧
+      (∀ agg, verifyTimeout v0 agg verify multi tmo badTimeout ≠ .ok ()) ∧
       ¬ CompiledFormTc.Pooled S T verify vreached 3 badTimeout := by
-  have sig : verifyTimeoutSignature v0 verify tmo badTimeout = .ok () := by
-    have hv : verify 0 (preimage tmo badTimeout) badTimeout.sig = true := by
+  have sig : verifyTimeoutSignature v0 verify multi tmo badTimeout = .ok () := by
+    have hv : sigOk verify multi tmo 0 badTimeout = true := by
       show verify 0 (preimage tmo badTimeout) (sign 0 [1]) = true
       have : preimage tmo badTimeout = [1] := by
         simp [preimage, tmo, badTimeout, badQc, timeout, CompiledFormTcProgram.hq, rawQc, fx]
@@ -139,11 +142,12 @@ theorem gate_not_pooled :
     have hc : carriedCheck badTimeout = .ok () := by
       simp [carriedCheck, badTimeout, badQc, timeout, rawQc, fx, epochEq]
     unfold verifyTimeoutSignature
-    simp only [hk, width_timeout 0, show badTimeout.load = (timeout 0).load from rfl, hc, hv, if_true,
-      Bool.not_true, Bool.false_eq_true, if_false]
-  have rejected : ∀ agg, verifyTimeout v0 agg verify tmo badTimeout ≠ .ok () := by
+    simp only [hk]
+    rw [if_neg (by simp [badTimeout, timeout])]
+    simp only [hc, hv, if_true]
+  have rejected : ∀ agg, verifyTimeout v0 agg verify multi tmo badTimeout ≠ .ok () := by
     intro agg
-    have err : verifyTimeout v0 agg verify tmo badTimeout = .error .highQcInvalid := by
+    have err : verifyTimeout v0 agg verify multi tmo badTimeout = .error .highQcInvalid := by
       unfold verifyTimeout
       rw [sig]
       rfl

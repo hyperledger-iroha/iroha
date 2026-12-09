@@ -288,7 +288,7 @@ fn det_l7b_idle_views_are_not_evidence() {
     // §2.1), the block commits at view 2. Its header names nobody, nobody is demoted, and the
     // rotation stays the undemoted one.
     let mut h = H::new(4, pick::set_b(0));
-    h.load = Some(crate::types::Bitmap::new(4));
+    h.load = None;
     h.enter_view(1);
     h.enter_view(2);
     let block = h.commit_with(2, b"B2");

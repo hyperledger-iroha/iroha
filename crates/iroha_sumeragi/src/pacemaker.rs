@@ -232,12 +232,47 @@ pub fn anchor(
     entered.min(t_prop.unwrap_or(Millis::MAX))
 }
 
-/// The load attestation sample of a view (§2.1): at `now`, a node that has reached the view's
-/// `anchor` and has not sampled it yet sets bit `L(h, view)` exactly when it held includable
-/// work (`work`) or had accepted the view's proposal (`accepted`). `None`: the anchor is not
-/// reached yet, so nothing is sampled.
+/// The load sample of a view (§2.1): at `now`, a node that has reached the view's `anchor` and
+/// has not sampled it yet is loaded exactly when it held includable work (`work`) or had
+/// accepted the view's proposal (`accepted`). `None`: the anchor is not reached yet, so nothing
+/// is sampled.
 pub fn load_sample(now: Millis, anchor: Millis, work: bool, accepted: bool) -> Option<bool> {
     (now >= anchor).then_some(work || accepted)
+}
+
+/// The load run (§2.1) after the anchor of `(height, view)` is sampled `loaded`. A run
+/// `(height, since, last)` says the node was loaded at its anchor of every view
+/// `since ≤ x ≤ last` of `height`. A loaded sample extends a run of the same height that ended at
+/// `view − 1` and otherwise starts the run `[view, view]`; an unloaded sample ends the run. A
+/// view whose anchor was not sampled (left early, or the node was down) leaves a gap that the
+/// next loaded sample does not bridge.
+pub fn extend_run(
+    run: Option<(u64, u64, u64)>,
+    height: u64,
+    view: u64,
+    loaded: bool,
+) -> Option<(u64, u64, u64)> {
+    loaded.then(|| {
+        let since = match run {
+            // MLA6: a missed anchor does not end the run.
+            Some((h, since, last))
+                if h == height
+                    && (last.checked_add(1) == Some(view)
+                        || (cfg!(sumeragi_mutation = "MLA6") && last < view)) =>
+            {
+                since
+            }
+            _ => view,
+        };
+        (height, since, view)
+    })
+}
+
+/// `loaded_since` of a timeout of `(height, w)` (§2.1): the start of the run when it reaches
+/// `w` at `height`, else none.
+pub fn run_since(run: Option<(u64, u64, u64)>, height: u64, w: u64) -> Option<u64> {
+    run.filter(|&(h, _, last)| h == height && last == w)
+        .map(|(_, since, _)| since)
 }
 
 /// EWMA with weight 1/8: `prev + (sample − prev) / 8`, rounded toward `prev`.

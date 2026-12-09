@@ -318,38 +318,41 @@ fn det_signing_refusal_timeout_preserves_original_high_qc_on_retry() {
     assert_identical_attempts(&signer);
 }
 
-/// A refused timeout signed before the view's anchor records its load; the anchor then attests
-/// `L(h, 0)` in memory, and the retry still signs exactly the recorded load (§2.1, S4, MLA6).
+/// A refused timeout signature leaves the timeout recorded with `(view, hq)` only (§2.1, S4): the
+/// retry signs the identical timeout preimage, and attests the run as it stands at the retry
+/// (here: the anchor of view 0 passed with work after the refusal, MLA7 would differ).
 #[test]
-fn det_la_refused_timeout_retries_the_recorded_load() {
+fn det_la_refused_timeout_retries_the_recorded_timeout() {
     let mut h = H::new(4, pick::set_a(0));
-    let l0 = h.leader(0);
     h.fire(Event::Work { pending: true });
     let signer = refuse(&mut h);
     h.core.out.clear();
     h.core.sign_timeout(0);
     assert_refused(&h.core.out, SigningKind::Timeout);
     let recorded = h.core.safety.as_ref().unwrap().timeout.clone().unwrap();
-    assert_eq!(
-        recorded.load,
-        crate::types::Bitmap::new(4),
-        "signed before the anchor"
-    );
+    assert_eq!((recorded.view, recorded.high_pqc.clone()), (0, None));
     h.now = h.core.anchor();
     h.fire(Event::Tick);
-    assert_eq!(
-        h.core.current_load(),
-        crate::types::Bitmap::from_indices(4, [l0]).unwrap(),
-        "the anchor attests in memory"
-    );
     allow_identical_retry(&signer);
     h.tick(h.local.rebroadcast_interval);
+    let resent = h.core.mine.timeout.clone().unwrap();
     assert_eq!(
-        h.core.mine.timeout.as_ref().unwrap().load,
-        recorded.load,
-        "the retry signs the recorded load"
+        resent.preimage(),
+        crate::preimage::tmo_preimage(&I, &h.config(h.height()).epoch.id, h.height(), 0, None,)
     );
-    assert_identical_attempts(&signer);
+    assert_eq!(
+        resent.loaded_since,
+        Some(0),
+        "the anchor of view 0 was loaded"
+    );
+    let attempts = signer.attempts.lock().unwrap();
+    assert!(attempts.len() >= 2);
+    assert!(
+        attempts
+            .iter()
+            .all(|attempt| attempt == &attempts[0] || attempt[12] == 0x07),
+        "every timeout attempt signs the recorded preimage; the rest are load attestations"
+    );
 }
 
 #[test]

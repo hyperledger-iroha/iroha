@@ -49,8 +49,8 @@ the generated `Rec` read from the generated `SafetyRecord`). -/
 def rR : Rec := EntryCases.recOf xR
 
 /-- It is the signed Prepare reservation of view 0 for `x`, the timeout of view 0 carrying the
-lock of view 0 for `x` with the empty load of four members, that lock, and the TC of view 0. -/
-theorem rR_eq : rR = ⟨none, some ⟨0, x⟩, some 42, some (0, some ⟨0, x⟩), [0], some ⟨0, x⟩, some 0⟩ := rfl
+lock of view 0 for `x`, that lock, and the TC of view 0. -/
+theorem rR_eq : rR = ⟨none, some ⟨0, x⟩, some 42, some (0, some ⟨0, x⟩), some ⟨0, x⟩, some 0⟩ := rfl
 
 /-- The record image `restore_round` installs (`safety := some(record)`). -/
 def R : RecordImage := imageOf rR (some 0) 0
@@ -276,7 +276,7 @@ theorem durable : CompiledTimeoutPool.RestoredDurable C4 H tv0 := by
 /-- **`restore_round`'s pooled Timeout** (`Ev.poolRestored`). -/
 theorem pool_restored : Ev B D (.poolStep 0 (CompiledTimeoutPoolProgram.freshPool 4)
     (CompiledTimeoutPoolProgram.timeoutInsert (CompiledTimeoutPoolProgram.freshPool 4) tv0)) :=
-  Ev.poolRestored 0 _ tv0 rinR ⟨0, some rawQc, [0]⟩ rfl (fun _ h => by cases h; exact qcBridge) ctx0 ctx0 0 0 0 sign0
+  Ev.poolRestored 0 _ tv0 rinR ⟨0, some rawQc⟩ rfl (fun _ h => by cases h; exact qcBridge) ctx0 ctx0 0 0 0 sign0
     vote0 emitted0 rfl ⟨rfl, rfl, rfl, rfl⟩ rfl rfl durable
 
 /-- The timeout pool after it, reached from the fresh pool. -/

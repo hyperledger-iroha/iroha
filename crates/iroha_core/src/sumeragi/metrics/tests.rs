@@ -128,7 +128,7 @@ fn timeout(height: u64, view: u64, broadcast: bool) -> Action {
         high_pqc: None,
         signer: 0,
         sig: Signature([0; 96]),
-        load: Bitmap::new(4),
+        loaded_since: None,
     }));
     if broadcast {
         Action::Broadcast { to: vec![], msg }

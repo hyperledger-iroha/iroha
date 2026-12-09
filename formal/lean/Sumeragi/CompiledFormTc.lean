@@ -12,8 +12,11 @@ Theorems over `CompiledFormTcProgram`, the projection of the reviewed MIR of `fo
   order, re-sorted by signer, and the attached QC of the first of them.
 * `formed`: under the pool invariant `Pooled` (every pooled timeout is at the height and was
   verified by this receiver with `verify_timeout`, or is the node's own), the single-signature
-  origin premise `SignatureOrigin` [crypto] and the timeout record `TcSetting.timeoutRecorded`,
-  a TC that `try_form_tc` forms is `TcSound`: the `formed` field of `Step.formedTc`.
+  origin premise `SignatureOrigin` [crypto], the multi-aggregate origin premise
+  `TcSetting.timeoutOrigin` [crypto] (for a timeout carrying a load attestation, §2.1: its
+  signature is the aggregate of the timeout and load signatures under one key) and the timeout
+  record `TcSetting.timeoutRecorded`, a TC that `try_form_tc` forms is `TcSound`: the `formed`
+  field of `Step.formedTc`.
 
 `form_tc` itself checks neither `hq ≤ view` nor the attached QC: both come from `Pooled`. -/
 namespace Sumeragi.CompiledFormTc
@@ -161,7 +164,7 @@ theorem formTc_some {n : Nat} {aggregate : List Nat → Option Nat} {ts : List T
       raw.instanceId = first.instanceId ∧ raw.epoch = first.epoch ∧ raw.epochContext = first.epochContext ∧
       raw.height = first.height ∧ raw.view = first.view ∧
       raw.entries = ((chosen n ts).mergeSort (fun a b => decide (a.signer ≤ b.signer))).map
-        (fun t => (⟨t.signer, hq t, t.load⟩ : TcEntry)) ∧
+        (fun t => (⟨t.signer, hq t, t.loadedSince⟩ : TcEntry)) ∧
       raw.highPqc = (chosen n ts).head?.bind TimeoutVote.highPqc := by
   cases ts with
   | nil => simp [formTc] at formed
@@ -203,11 +206,22 @@ theorem chosen_facts {n : Nat} {ts : List TimeoutVote} (enough : committeeQ n �
 
 variable {C : Committee} {H : History C}
 
-/-- **[obs]** The calls of a `verify_timeout` run are reached events: `Crypto::verify` on the
-signer's key, the preimage and the signature, and the nested `verify_qc`'s aggregate call. -/
-def SeenTimeout (S : QcSetting C H) (vreached : Nat → List UInt8 → Nat → Prop) (tmo : TmoArgs → List UInt8)
+/-- **[obs]** The signature call of a `verify_timeout_signature` run is a reached event:
+`Crypto::verify` on the signer's key, the preimage and the signature, or, for a timeout carrying
+a load attestation, `Crypto::verify_aggregate_multi` on the timeout and load groups. -/
+def SigReached (vreached : Nat → List UInt8 → Nat → Prop)
+    (treached : List (List Nat × List UInt8) → Nat → Prop) (tmo : TmoArgs → List UInt8) (pk : Nat)
+    (t : TimeoutVote) : Prop :=
+  match loadPreimage t with
+  | none => vreached pk (preimage tmo t) t.sig
+  | some load => treached [([pk], preimage tmo t), ([pk], load)] t.sig
+
+/-- **[obs]** The calls of a `verify_timeout` run are reached events: the signature call
+(`SigReached`), and the nested `verify_qc`'s aggregate call. -/
+def SeenTimeout (S : QcSetting C H) (vreached : Nat → List UInt8 → Nat → Prop)
+    (treached : List (List Nat × List UInt8) → Nat → Prop) (tmo : TmoArgs → List UInt8)
     (v : Verifier) (t : TimeoutVote) : Prop :=
-  (∀ pk, key v t.instanceId t.epoch t.epochContext t.signer = .ok pk → vreached pk (preimage tmo t) t.sig) ∧
+  (∀ pk, key v t.instanceId t.epoch t.epochContext t.signer = .ok pk → SigReached vreached treached tmo pk t) ∧
     (∀ qc, t.highPqc = some qc → Seen S.reached v qc)
 
 /-- **[crypto]** The single timeout-signature origin premise: an accepted, reached signature
@@ -234,18 +248,18 @@ node's own. -/
 def Pooled (S : QcSetting C H) (T : TcSetting C H S) (verify : Verify)
     (vreached : Nat → List UInt8 → Nat → Prop) (me : Nat) (t : TimeoutVote) : Prop :=
   t.height = T.height ∧
-    ((verifyTimeout (S.ctx T.height) S.agg verify T.tmo t = .ok () ∧
-        SeenTimeout S vreached T.tmo (S.ctx T.height) t) ∨
+    ((verifyTimeout (S.ctx T.height) S.agg verify T.multi T.tmo t = .ok () ∧
+        SeenTimeout S vreached T.treached T.tmo (S.ctx T.height) t) ∨
       (t.signer = me ∧ OwnTimeout C H T.tlog t))
 
 /-- `verify_timeout`, in order. -/
-theorem verifyTimeout_ok {v : Verifier} {agg : Aggregate} {verify : Verify} {tmo : TmoArgs → List UInt8}
-    {t : TimeoutVote} (ok : verifyTimeout v agg verify tmo t = .ok ()) :
-    ∃ pk, key v t.instanceId t.epoch t.epochContext t.signer = .ok pk ∧ verify pk (preimage tmo t) t.sig = true ∧
+theorem verifyTimeout_ok {v : Verifier} {agg : Aggregate} {verify : Verify} {multi : MultiAggregate}
+    {tmo : TmoArgs → List UInt8} {t : TimeoutVote} (ok : verifyTimeout v agg verify multi tmo t = .ok ()) :
+    ∃ pk, key v t.instanceId t.epoch t.epochContext t.signer = .ok pk ∧ sigOk verify multi tmo pk t = true ∧
       ∀ qc, t.highPqc = some qc → qc.fields.kind = .prepare ∧ qc.fields.height = t.height ∧
         qc.fields.view ≤ t.view ∧ verifyQc v agg qc = .ok () := by
   unfold verifyTimeout at ok
-  cases sig : verifyTimeoutSignature v verify tmo t with
+  cases sig : verifyTimeoutSignature v verify multi tmo t with
   | error e => simp [sig] at ok
   | ok u =>
     cases u
@@ -255,16 +269,16 @@ theorem verifyTimeout_ok {v : Verifier} {agg : Aggregate} {verify : Verify} {tmo
     | error e => simp [hk] at sig
     | ok pk =>
       simp only [hk] at sig
-      by_cases wide : (!CompiledSignerKeys.widthOK v.members.length t.load) = true
-      · rw [if_pos wide] at sig
+      by_cases late : t.loadedSince.any (fun s => decide (s > t.view)) = true
+      · rw [if_pos late] at sig
         cases sig
-      rw [if_neg wide] at sig
+      rw [if_neg late] at sig
       cases hc : carriedCheck t with
       | error e => simp [hc] at sig
       | ok u =>
         cases u
         simp only [hc] at sig
-        cases hv : verify pk (preimage tmo t) t.sig with
+        cases hv : sigOk verify multi tmo pk t with
         | false => simp [hv] at sig
         | true =>
           refine ⟨pk, by first | exact hk | rfl, by first | exact hv | rfl, fun qc hq => ?_⟩
@@ -308,9 +322,21 @@ theorem pooled_facts (S : QcSetting C H) (T : TcSetting C H S) {verify : Verify}
     refine ⟨fun k hk' honest => ?_, fun qc hq => ?_⟩
     · rw [look] at hk'
       cases hk'
-      obtain ⟨s, logged⟩ := origin pk ⟨t.instanceId, t.epoch, t.epochContext, t.height, t.view, hq t, t.load⟩ t.sig
-        (seen.1 pk hk) hv inst ep ctx height (List.mem_of_getElem? look) honest
-      exact T.timeoutRecorded pk s _ _ logged honest
+      have reached := seen.1 pk hk
+      unfold SigReached at reached
+      unfold sigOk at hv
+      cases lp : loadPreimage t with
+      | none =>
+        rw [lp] at reached hv
+        obtain ⟨s, logged⟩ := origin pk ⟨t.instanceId, t.epoch, t.epochContext, t.height, t.view, hq t⟩ t.sig
+          reached hv inst ep ctx height (List.mem_of_getElem? look) honest
+        exact T.timeoutRecorded pk s _ _ logged honest
+      | some load =>
+        rw [lp] at reached hv
+        obtain ⟨s, logged⟩ := T.timeoutOrigin _ _ reached hv [pk]
+          ⟨t.instanceId, t.epoch, t.epochContext, t.height, t.view, hq t⟩ (List.mem_cons_self ..)
+          inst ep ctx height pk (List.mem_singleton_self pk) (List.mem_of_getElem? look) honest
+        exact T.timeoutRecorded pk s _ _ logged honest
     · obtain ⟨kind, qcHeight, le, checked⟩ := carried qc hq
       refine ⟨le, ?_⟩
       have accepts : Accepts S.ctx S.agg S.reached (toQC qc) := by
@@ -388,12 +414,12 @@ theorem formed (S : QcSetting C H) (T : TcSetting C H S) (verify : Verify)
     omega
   -- The entries are the kept timeouts.
   have perm := List.mergeSort_perm (chosen C.members.length ts) (fun a b => decide (a.signer ≤ b.signer))
-  have entryMem : ∀ e ∈ raw.entries, ∃ x ∈ chosen C.members.length ts, e = ⟨x.signer, hq x, x.load⟩ := by
+  have entryMem : ∀ e ∈ raw.entries, ∃ x ∈ chosen C.members.length ts, e = ⟨x.signer, hq x, x.loadedSince⟩ := by
     intro e m
     rw [rEntries] at m
     obtain ⟨x, mx, rfl⟩ := List.mem_map.mp m
     exact ⟨x, perm.mem_iff.mp mx, rfl⟩
-  have memEntry : ∀ x ∈ chosen C.members.length ts, (⟨x.signer, hq x, x.load⟩ : TcEntry) ∈ raw.entries := by
+  have memEntry : ∀ x ∈ chosen C.members.length ts, (⟨x.signer, hq x, x.loadedSince⟩ : TcEntry) ∈ raw.entries := by
     intro x m
     rw [rEntries]
     exact List.mem_map.mpr ⟨x, perm.mem_iff.mpr m, rfl⟩

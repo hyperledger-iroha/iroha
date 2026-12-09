@@ -111,9 +111,10 @@ pub(super) struct H {
     pub last_build: Option<u64>,
     /// `Init.demotion_window` (default [`W`]).
     pub w: u64,
-    /// Load attestation of every timeout the harness signs for other members (§2.1); `None`
-    /// attests every member (work everywhere), under which every failed leader is named.
-    pub load: Option<crate::types::Bitmap>,
+    /// Load attestation (`loaded_since`) of every timeout the harness signs for other members
+    /// (§2.1); the default `Some(0)` attests work at every anchor of the height, under which
+    /// every failed leader is named.
+    pub load: Option<u64>,
 }
 
 impl H {
@@ -172,7 +173,7 @@ impl H {
             nonce: 0,
             last_build: None,
             w: W,
-            load: None,
+            load: Some(0),
         };
         h.install_keys();
         h.restart();
@@ -901,16 +902,8 @@ impl H {
         self.vote_value(kind, signer, view, value)
     }
 
-    /// The load attestation the harness signs ([`H::load`]).
-    pub fn load(&self) -> crate::types::Bitmap {
-        let n = self.committee().n();
-        self.load.clone().unwrap_or_else(|| {
-            crate::types::Bitmap::from_indices(n, (0..n).map(crate::types::index_of)).unwrap()
-        })
-    }
-
     pub fn timeout(&self, signer: ValidatorIndex, view: u64, qc: Option<Qc>) -> TimeoutVote {
-        self.timeout_with_load(signer, view, qc, self.load())
+        self.timeout_with_load(signer, view, qc, self.load)
     }
 
     pub fn timeout_with_load(
@@ -918,26 +911,32 @@ impl H {
         signer: ValidatorIndex,
         view: u64,
         qc: Option<Qc>,
-        load: crate::types::Bitmap,
+        loaded_since: Option<u64>,
     ) -> TimeoutVote {
         let hq = qc.as_ref().map(|q| q.view);
-        let msg = preimage::tmo_preimage(
-            &I,
-            &self.config(self.height()).epoch.id,
-            self.height(),
-            view,
-            hq,
-            &load,
-        );
+        let epoch = self.config(self.height()).epoch.id;
+        let msg = preimage::tmo_preimage(&I, &epoch, self.height(), view, hq);
+        let mut sig = self.sign_as(signer, &msg);
+        if let Some(since) = loaded_since {
+            let load = preimage::load_preimage(&I, &epoch, self.height(), view, since);
+            let shares = [sig, self.sign_as(signer, &load)];
+            sig = Signature(
+                self.v
+                    .crypto
+                    .aggregate(&shares)
+                    .expect("fixture aggregation succeeds")
+                    .0,
+            );
+        }
         TimeoutVote {
-            epoch: self.config(self.height()).epoch.id,
+            epoch,
             instance: I,
             height: self.height(),
             view,
             high_pqc: qc,
             signer,
-            sig: self.sign_as(signer, &msg),
-            load,
+            sig,
+            loaded_since,
         }
     }
 
@@ -945,22 +944,20 @@ impl H {
     pub fn tc(&self, view: u64, entries: &[(ValidatorIndex, Option<Qc>)]) -> TimeoutCert {
         let entries: Vec<_> = entries
             .iter()
-            .map(|(signer, qc)| (*signer, qc.clone(), self.load()))
+            .map(|(signer, qc)| (*signer, qc.clone(), self.load))
             .collect();
         self.tc_with_loads(view, &entries)
     }
 
-    /// [`H::tc`] with an explicit signed load per entry.
+    /// [`H::tc`] with an explicit load attestation (`loaded_since`) per entry.
     pub fn tc_with_loads(
         &self,
         view: u64,
-        entries: &[(ValidatorIndex, Option<Qc>, crate::types::Bitmap)],
+        entries: &[(ValidatorIndex, Option<Qc>, Option<u64>)],
     ) -> TimeoutCert {
         let mut timeouts: Vec<TimeoutVote> = entries
             .iter()
-            .map(|(signer, qc, load)| {
-                self.timeout_with_load(*signer, view, qc.clone(), load.clone())
-            })
+            .map(|(signer, qc, since)| self.timeout_with_load(*signer, view, qc.clone(), *since))
             .collect();
         timeouts.sort_by_key(|t| t.signer);
         let high_pqc = timeouts
@@ -979,7 +976,7 @@ impl H {
                 .map(|t| TcEntry {
                     signer: t.signer,
                     hq: t.hq(),
-                    load: t.load.clone(),
+                    loaded_since: t.loaded_since,
                 })
                 .collect(),
             agg_sig: self

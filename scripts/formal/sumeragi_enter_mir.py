@@ -1883,7 +1883,7 @@ def restore_round_program(mir):
                 "Topology::round":(("core.topo","resumed"),"round","round"),
                 "types::Bitmap::ones":(("lock.signers",),"signers","bitmap_ones"),
                 "Round::in_set_b":(("round","index"),"setB","in_set_b"),
-                "timeout::<impl Core>::build_timeout":(("core","me","timeout.view","timeout.high_pqc","timeout.load"),"builtTimeout","build_timeout"),
+                "timeout::<impl Core>::build_timeout":(("core","me","timeout.view","timeout.high_pqc"),"builtTimeout","build_timeout"),
                 "std::vec::Vec::<PublicKey>::new":((),"empty",""),
                 "votes::<impl Core>::record_vote":(("core","me","Prepare",("tuple","prepare.block_hash","prepare.result")),"recordedVote","record_vote"),
                 "Core::signer_keys":(("core","wantedQc"),"sources","signer_keys"),

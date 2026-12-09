@@ -10,10 +10,10 @@ use iroha_core::{
 use iroha_data_model::block::decode_framed_signed_block;
 use iroha_sumeragi::{
     availability::{AvailableBody, verify_availability},
-    crypto::{Signer, Verifier, form_qc, form_tc},
+    crypto::{Crypto as _, Signer, Verifier, form_qc, form_tc},
     message::{Proposal, ProposalMessage, TimeoutVote, Vote, VoteKind, WireMessage},
     topology::Topology,
-    types::{Bitmap, Signature},
+    types::Signature,
 };
 use std::{fs, path::Path};
 
@@ -79,12 +79,16 @@ pub(super) fn first(
             signer: seat,
             sig: Signature([0; 96]),
             // Every timing-out member held work at the anchor of view 0 (§2.1).
-            load: Bitmap::from_indices(cfg.committee.n(), [topo.leader(0)])
-                .ok_or("load attestation")?,
+            loaded_since: Some(0),
         };
-        v.sig = owner(seat)?
-            .sign(&v.preimage())
-            .map_err(|e| format!("{e:?}"))?;
+        let signer = owner(seat)?;
+        let shares = [
+            signer.sign(&v.preimage()).map_err(|e| format!("{e:?}"))?,
+            signer
+                .sign(&v.load_preimage().ok_or("load attestation")?)
+                .map_err(|e| format!("{e:?}"))?,
+        ];
+        v.sig = Signature(crypto.aggregate(&shares).map_err(|e| format!("{e:?}"))?.0);
         verifier.verify_timeout(&v).map_err(|e| format!("{e:?}"))?;
         votes.push(v);
     }

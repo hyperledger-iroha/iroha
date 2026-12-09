@@ -1,6 +1,6 @@
 //! Consensus BLS signing suite (`specs/sumeragi.md` §1 item 6, `specs/sccp.md` §3.8).
 //!
-//! Sumeragi signatures of kinds `0x01`–`0x05` and the RS16 availability statements are made
+//! Sumeragi signatures of kinds `0x01`–`0x05` and `0x07` and the RS16 availability statements are made
 //! and checked only through this module. A signature is `σ = sk · hash_to_G2(m, DST_SIG)`
 //! over `m = SHA-256(P)`, where `P` is a preimage admitted by
 //! [`ConsensusDigest::from_preimage`] and [`DST_SIG`] is the IETF min-pk
@@ -18,7 +18,8 @@
 //!   ([`crate::ETHEREUM_BLS_POP_DST`]): a separate verify-only API over Ethereum keys that
 //!   shares only hash-to-curve with this module and produces no signature.
 //! - A [`ConsensusDigest`] can be built only from an allowlisted preimage, so the signer
-//!   refuses every other message. Kind `0x06` (`att_preimage`) is not allowlisted.
+//!   refuses every other message. Kind `0x06` (the retired `att_preimage`) is not
+//!   allowlisted.
 //!
 //! Rogue keys: [`verify_fast_aggregate`] and [`verify_aggregate_multi`] take
 //! [`BlsNormalPopVerifiedKey`], whose w3f proof of possession (unchanged) was verified at
@@ -70,11 +71,6 @@ const TAG_AVAILABILITY_SIGN: &[u8] = b"sumeragi/availability/sign";
 const SIG_PREFIX_LEN: usize = TAG_SIG.len() + 1 + 32 + 8 + 32;
 /// Offset of the `enc(hq)` discriminant in a timeout preimage.
 const TIMEOUT_HQ_OFFSET: usize = SIG_PREFIX_LEN + 8 + 8;
-/// Length of a timeout preimage before `bitmap(load)` without and with a high QC.
-const TIMEOUT_HEAD_LEN: [usize; 2] = [TIMEOUT_HQ_OFFSET + 1, TIMEOUT_HQ_OFFSET + 1 + 8];
-/// Largest byte length of a timeout's load attestation (`MAX_COMMITTEE_SIZE / 8`,
-/// `specs/sumeragi.md` §3.3).
-pub const MAX_TIMEOUT_LOAD_BYTES: usize = 128;
 
 /// One row of the consensus allowlist (`specs/sumeragi.md` §1 item 6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -85,14 +81,14 @@ pub enum ConsensusContext {
     Prepare,
     /// `vote_preimage(0x03, …)`: `TAG_SIG ‖ 0x03`, 165 bytes (frozen, `specs/sumeragi.md` §3.3.1).
     Commit,
-    /// `tmo_preimage(…, None, load)`: `TAG_SIG ‖ 0x04`, byte 101 = `0x00`, then
-    /// `be32(b) ‖ load` with `1 ≤ b ≤ 128`: `106 + b` bytes.
+    /// `tmo_preimage(…, None)`: `TAG_SIG ‖ 0x04`, 102 bytes with byte 101 = `0x00`.
     TimeoutWithoutHighQc,
-    /// `tmo_preimage(…, Some(hq), load)`: `TAG_SIG ‖ 0x04`, byte 101 = `0x01`, `be64(hq)`, then
-    /// `be32(b) ‖ load` with `1 ≤ b ≤ 128`: `114 + b` bytes.
+    /// `tmo_preimage(…, Some(hq))`: `TAG_SIG ‖ 0x04`, 110 bytes with byte 101 = `0x01`.
     TimeoutWithHighQc,
     /// `echo_preimage`: `TAG_SIG ‖ 0x05`, 101 bytes.
     Echo,
+    /// `load_preimage(h, v, since)`: `TAG_SIG ‖ 0x07`, 109 bytes (`specs/sumeragi.md` §2.1).
+    LoadAttestation,
     /// RS16 `statement(0)`: `"sumeragi/availability/sign" ‖ 0x00`, 179 bytes.
     AvailabilityManifest,
     /// RS16 `statement(1) ‖ be32(i) ‖ be32(len) ‖ row_hash`: `… ‖ 0x01`, 219 bytes.
@@ -101,13 +97,14 @@ pub enum ConsensusContext {
 
 impl ConsensusContext {
     /// Every allowlist row, in table order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Proposal,
         Self::Prepare,
         Self::Commit,
         Self::TimeoutWithoutHighQc,
         Self::TimeoutWithHighQc,
         Self::Echo,
+        Self::LoadAttestation,
         Self::AvailabilityManifest,
         Self::AvailabilityRow,
     ];
@@ -120,8 +117,10 @@ impl ConsensusContext {
                 (0x01, 165) => Self::Proposal,
                 (0x02, 165) => Self::Prepare,
                 (0x03, 165) => Self::Commit,
-                (0x04, _) => Self::of_timeout(preimage)?,
+                (0x04, 102) if preimage[TIMEOUT_HQ_OFFSET] == 0x00 => Self::TimeoutWithoutHighQc,
+                (0x04, 110) if preimage[TIMEOUT_HQ_OFFSET] == 0x01 => Self::TimeoutWithHighQc,
                 (0x05, 101) => Self::Echo,
+                (0x07, 109) => Self::LoadAttestation,
                 _ => return None,
             };
             return Some(context);
@@ -134,37 +133,17 @@ impl ConsensusContext {
         }
     }
 
-    /// A timeout row: the `enc(hq)` discriminant fixes the head length, and the declared
-    /// `be32` load length must be `1 ..= 128` and account for every remaining byte.
-    fn of_timeout(preimage: &[u8]) -> Option<Self> {
-        let (head, context) = match *preimage.get(TIMEOUT_HQ_OFFSET)? {
-            0x00 => (TIMEOUT_HEAD_LEN[0], Self::TimeoutWithoutHighQc),
-            0x01 => (TIMEOUT_HEAD_LEN[1], Self::TimeoutWithHighQc),
-            _ => return None,
-        };
-        let declared = preimage.get(head..head + 4)?;
-        let load = usize::try_from(u32::from_be_bytes(declared.try_into().ok()?)).ok()?;
-        ((1..=MAX_TIMEOUT_LOAD_BYTES).contains(&load) && preimage.len() == head + 4 + load)
-            .then_some(context)
-    }
-
-    /// The shortest and longest preimage of this row (equal except for timeouts, whose
-    /// load attestation is `1 ..= 128` bytes).
+    /// The exact preimage length of this row.
     #[must_use]
-    pub const fn preimage_len_bounds(self) -> (usize, usize) {
+    pub const fn preimage_len(self) -> usize {
         match self {
-            Self::Proposal | Self::Prepare | Self::Commit => (165, 165),
-            Self::TimeoutWithoutHighQc => (
-                TIMEOUT_HEAD_LEN[0] + 4 + 1,
-                TIMEOUT_HEAD_LEN[0] + 4 + MAX_TIMEOUT_LOAD_BYTES,
-            ),
-            Self::TimeoutWithHighQc => (
-                TIMEOUT_HEAD_LEN[1] + 4 + 1,
-                TIMEOUT_HEAD_LEN[1] + 4 + MAX_TIMEOUT_LOAD_BYTES,
-            ),
-            Self::Echo => (101, 101),
-            Self::AvailabilityManifest => (179, 179),
-            Self::AvailabilityRow => (219, 219),
+            Self::Proposal | Self::Prepare | Self::Commit => 165,
+            Self::TimeoutWithoutHighQc => 102,
+            Self::TimeoutWithHighQc => 110,
+            Self::Echo => 101,
+            Self::LoadAttestation => 109,
+            Self::AvailabilityManifest => 179,
+            Self::AvailabilityRow => 219,
         }
     }
 }

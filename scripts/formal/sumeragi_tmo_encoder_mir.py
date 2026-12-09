@@ -35,9 +35,7 @@ parameter:
   `CompiledTimeoutPool.PoolStep.own`).
 
 Trusted, not checked: `Vec::with_capacity` returns an empty vector, `push`/`extend_from_slice`
-append, `u64::to_be_bytes` and `u32::to_be_bytes` are big endian, `u32::try_from(len)
-.unwrap_or(u32::MAX)` saturates, `PtrMetadata` of a byte slice is its length,
-`Bitmap::as_bytes` (body checked) returns the bitmap's bytes, `Option`'s discriminants are `None = 0` and
+append, `u64::to_be_bytes` is big endian, `Option`'s discriminants are `None = 0` and
 `Some = 1`, and the tuple, field and reference rows mean what they say.
 
 Usage: `--check` (compare with the generated file, exit 1 on any difference or unsupported
@@ -74,11 +72,11 @@ def require(test, detail):
 
 BUILDERS = {
     "tmo_preimage": (
-        "_1: &Hash32, _2: &EpochId, _3: u64, _4: u64, _5: std::option::Option<u64>, _6: &types::Bitmap",
-        ["instance", "epoch", "height", "view", "hq", "load"],
+        "_1: &Hash32, _2: &EpochId, _3: u64, _4: u64, _5: std::option::Option<u64>",
+        ["instance", "epoch", "height", "view", "hq"],
         "CompiledTcVerifierProgram.TmoArgs",
         [("hash", "a.instanceId"), ("epoch", "a"), ("u64", "a.height"), ("u64", "a.view"),
-         ("optu64", "a.hq"), ("bitmap", "a.load")],
+         ("optu64", "a.hq")],
     ),
     "prop_preimage": (
         "_1: &Hash32, _2: &EpochId, _3: u64, _4: u64, _5: &Hash32, _6: &Hash32",
@@ -100,12 +98,7 @@ HELPERS = {
                        ["kind", "instance", "epoch"]),
     "put_epoch": ("_1: &mut std::vec::Vec<u8>, _2: &EpochId", "()", ["out", "epoch"]),
     "enc_view": ("_1: &mut std::vec::Vec<u8>, _2: std::option::Option<u64>", "()", ["out", "view"]),
-    "put_bitmap": ("_1: &mut std::vec::Vec<u8>, _2: &types::Bitmap", "()", ["out", "bitmap"]),
-    "put_len32": ("_1: &mut std::vec::Vec<u8>, _2: usize", "()", ["out", "len"]),
 }
-
-# `u32::try_from(len).unwrap_or(u32::MAX)` of `put_len32`, as a Lean `UInt32`.
-U32_MAX = 4294967295
 
 CALLERS = ("crypto::verify_tc_inner::{closure#2}", "message::preimage", "timeout::build_timeout")
 
@@ -137,23 +130,6 @@ def field_index(mir, struct, field):
 @lru_cache(maxsize=2)
 def kinds(mir):
     return sites.kind_constants(mir)
-
-
-@lru_cache(maxsize=2)
-def bitmap_bytes(mir):
-    """`Bitmap::as_bytes` returns its byte vector dereferenced to a slice (the runtime body)."""
-    pattern = (r"fn types::<impl at " + re.escape(SRC) + r"types\.rs:\d+:\d+: \d+:\d+>::as_bytes\(_1: &types::Bitmap\) "
-               r"-> &\[u8\] \{")
-    lines = sites._lines(mir)
-    hits = [i for i, line in enumerate(lines, 1) if line.startswith("fn ") and re.fullmatch(pattern, line)]
-    runtime = [i for i in hits if i < 2 or lines[i - 2] != "// MIR FOR CTFE"]
-    require(len(runtime) == 1, f"{len(runtime)} runtime definitions of Bitmap::as_bytes")
-    _, _, _, body = sites._body(mir, runtime[0])
-    blocks = sites._graph("Bitmap::as_bytes", body)
-    require(blocks == {0: (False, ["_2 = &((*_1).0: std::vec::Vec<u8>);",
-                                   "_0 = <std::vec::Vec<u8> as Deref>::deref(copy _2) -> [return: bb1, unwind continue];"]),
-                       1: (False, ["return;"])}, "Bitmap::as_bytes body")
-    return True
 
 
 @lru_cache(maxsize=2)
@@ -201,8 +177,7 @@ def function(mir, fn):
 
 class Machine:
     """Typed symbolic values: ('vec', id), ('bytes', lean), ('byte', lean), ('u64', lean),
-    ('hash', lean), ('epoch', prefix), ('optu64', lean), ('disc', lean), ('bitmap', lean),
-    ('usize', lean), ('tryu32', lean), ('u32', lean), ('unit', None)."""
+    ('hash', lean), ('epoch', prefix), ('optu64', lean), ('disc', lean), ('unit', None)."""
 
     def __init__(self, mir):
         self.mir = mir
@@ -260,11 +235,6 @@ class Machine:
         elif r := re.fullmatch(r"copy \(\((_\d+) as Some\)\.0: u64\)", rhs):
             require(payload is not None and payload[0] == r[1], f"{fn}: Some payload read outside its arm: {row}")
             env[dst] = ("u64", payload[1])
-        elif r := re.fullmatch(r"PtrMetadata\(copy (_\d+)\)", rhs):
-            # The length of a byte slice.
-            bytes_ = self.typed(env.get(r[1]), "bytes", f"{fn} {row}")
-            require(re.fullmatch(r"[\w.]+", bytes_), f"{fn}: length of a compound slice {row}")
-            env[dst] = ("usize", f"{bytes_}.length")
         elif r := re.fullmatch(r"move (_\d+)", rhs):
             require(r[1] in env, f"{fn}: move of uninitialized {r[1]}")
             self.typed(env[r[1]], "vec", f"{fn} {row}")
@@ -294,25 +264,6 @@ class Machine:
         if callee == "core::num::<impl u64>::to_be_bytes":
             require(len(argv) == 1, f"{fn}: {row}")
             return ("bytes", "VotePreimage.be64 " + self.typed(self.read(env, argv[0], fn), "u64", f"{fn} {row}"))
-        if callee == "types::Bitmap::as_bytes":
-            require(len(argv) == 1 and bitmap_bytes(self.mir), f"{fn}: {row}")
-            return ("bytes", self.typed(self.read(env, argv[0], fn), "bitmap", f"{fn} {row}"))
-        if callee == "<u32 as TryFrom<usize>>::try_from":
-            require(len(argv) == 1, f"{fn}: {row}")
-            return ("tryu32", self.typed(self.read(env, argv[0], fn), "usize", f"{fn} {row}"))
-        if callee == "std::result::Result::<u32, TryFromIntError>::unwrap_or":
-            require(len(argv) == 2 and argv[1] == "const core::num::<impl u32>::MAX", f"{fn}: {row}")
-            n = self.typed(self.read(env, argv[0], fn), "tryu32", f"{fn} {row}")
-            return ("u32", f"UInt32.ofNat (min {n} {U32_MAX})")
-        if callee == "core::num::<impl u32>::to_be_bytes":
-            require(len(argv) == 1, f"{fn}: {row}")
-            return ("bytes", f"be32 ({self.typed(self.read(env, argv[0], fn), 'u32', f'{fn} {row}')})")
-        if callee == "put_bitmap" and fn == "tmo_preimage":
-            require(len(argv) == 2, f"{fn}: {row}")
-            return self.execute("put_bitmap", [self.read(env, a, fn) for a in argv])
-        if callee == "put_len32" and fn == "put_bitmap":
-            require(len(argv) == 2, f"{fn}: {row}")
-            return self.execute("put_len32", [self.read(env, a, fn) for a in argv])
         if callee == "Hash32::as_bytes":
             require(len(argv) == 1 and hash_bytes(self.mir), f"{fn}: {row}")
             return ("bytes", self.typed(self.read(env, argv[0], fn), "hash", f"{fn} {row}") + ".toList")
@@ -473,7 +424,7 @@ def _caller_blocks(mir, caller):
 
 
 def _args(what, row):
-    m = re.fullmatch(r"(_\d+) = tmo_preimage\(((?:(?:copy|move) _\d+, ){5}(?:copy|move) _\d+)\) "
+    m = re.fullmatch(r"(_\d+) = tmo_preimage\(((?:(?:copy|move) _\d+, ){4}(?:copy|move) _\d+)\) "
                      r"-> \[return: bb(\d+), " + UNWIND + r"\];", row)
     require(m, f"{what}: call shape {row}")
     return m[1], [re.fullmatch(OPERAND, a)[1] for a in m[2].split(", ")], int(m[3])
@@ -489,12 +440,12 @@ def _field_ref(mir, what, blocks, local, struct, base, borrow, typ):
 
 
 def link_verify_groups(mir):
-    """`verify_tc_inner::{closure#2}`: `((hq, load), pks) -> (pks, tmo_preimage(tc.., hq, &Bitmap::from_bytes(load.to_vec())))`."""
+    """`verify_tc_inner::{closure#2}`: `(hq, pks) -> (pks, tmo_preimage(tc.., hq))`."""
     what = "verify_tc_inner::{closure#2}"
     name, params, ret, blocks, row = _caller_blocks(mir, CALLERS[0])
     require(re.fullmatch(r"crypto::<impl at " + re.escape(SRC) + r"crypto\.rs:\d+:\d+: \d+:\d+>::verify_tc_inner::"
                          r"\{closure#2\}", name), f"{what} owner {name}")
-    require(params.endswith(", _2: ((std::option::Option<u64>, &[u8]), std::vec::Vec<&PublicKey>)")
+    require(params.endswith(", _2: (std::option::Option<u64>, std::vec::Vec<&PublicKey>)")
             and ret == "(std::vec::Vec<&PublicKey>, std::vec::Vec<u8>)", f"{what} signature")
     out, args, nxt = _args(what, row)
     tc = r"_\d+"
@@ -506,33 +457,17 @@ def link_verify_groups(mir):
                 f"{what}: {base} is not the captured TC")
         fields.append(field)
     require(fields == ["instance", "epoch", "height", "view"], f"{what}: TC fields {fields}")
-    key = "(_2.0: (std::option::Option<u64>, &[u8]))"
-    require(_one(what, blocks, args[4]) == f"{args[4]} = copy ({key}.0: std::option::Option<u64>);",
-            f"{what}: hq is not the group key's")
-    # The load: a bitmap of exactly the group key's bytes.
-    borrow = re.fullmatch(rf"{args[5]} = &(_\d+);", _one(what, blocks, args[5]))
-    require(borrow, f"{what}: load is not a borrowed local")
-    built = re.fullmatch(rf"{borrow[1]} = types::Bitmap::from_bytes\(move (_\d+)\) -> \[return: bb\d+, {UNWIND}\];",
-                         _one(what, blocks, borrow[1]))
-    require(built, f"{what}: load is not Bitmap::from_bytes")
-    vec = re.fullmatch(rf"{built[1]} = std::slice::<impl \[u8\]>::to_vec\(copy (_\d+)\) -> \[return: bb\d+, {UNWIND}\];",
-                       _one(what, blocks, built[1]))
-    require(vec and _one(what, blocks, vec[1]) == f"{vec[1]} = copy ({key}.1: &[u8]);",
-            f"{what}: load bytes are not the group key's")
-    # The result pairs the group's keys with the bytes; the load bitmap is dropped.
+    require(_one(what, blocks, args[4]) == f"{args[4]} = copy (_2.0: std::option::Option<u64>);",
+            f"{what}: hq is not the group key")
+    # The result pairs the group's keys with the bytes.
     ret_rows = blocks.get(nxt)
     pks = ret_rows and re.fullmatch(rf"_0 = \(move (_\d+), move {out}\);", ret_rows[1][0])
-    drop = ret_rows and re.fullmatch(rf"drop\({borrow[1]}\) -> \[return: bb(\d+), {UNWIND}\];", ret_rows[1][-1])
-    tail = drop and blocks.get(int(drop[1]))
-    require(ret_rows and not ret_rows[0] and pks and len(ret_rows[1]) == 2 and drop and tail and not tail[0]
-            and tail[1][-1] == "return;"
-            and all(re.fullmatch(r"_\d+ = const (?:true|false);", r) for r in tail[1][:-1]), f"{what}: result")
+    require(ret_rows and not ret_rows[0] and pks and ret_rows[1][1:] == ["return;"], f"{what}: result")
     moved = _one(what, blocks, pks[1])
     src = re.fullmatch(rf"{pks[1]} = move (_\d+);", moved)
     require(src and _one(what, blocks, src[1]) == f"{src[1]} = move (_2.1: std::vec::Vec<&types::PublicKey>);",
             f"{what}: keys are not the group's")
-    return ("crypto::verify_tc_inner::{closure#2}",
-            ["tc.instance", "tc.epoch", "tc.height", "tc.view", "group.hq", "group.load"])
+    return ("crypto::verify_tc_inner::{closure#2}", ["tc.instance", "tc.epoch", "tc.height", "tc.view", "group.hq"])
 
 
 def link_vote_preimage(mir):
@@ -551,10 +486,7 @@ def link_vote_preimage(mir):
     require(fields == ["instance", "epoch", "height", "view"], f"{what}: vote fields {fields}")
     require(re.fullmatch(rf"{args[4]} = TimeoutVote::hq\(copy _1\) -> \[return: bb\d+, {UNWIND}\];",
                          _one(what, blocks, args[4])), f"{what}: hq is not TimeoutVote::hq(self)")
-    field, _ = _field_ref(mir, what, blocks, args[5], "TimeoutVote", "_1", True, "types::Bitmap")
-    require(field == "load", f"{what}: load is not self.load")
-    return ("message::TimeoutVote::preimage",
-            ["vote.instance", "vote.epoch", "vote.height", "vote.view", "vote.hq", "vote.load"])
+    return ("message::TimeoutVote::preimage", ["vote.instance", "vote.epoch", "vote.height", "vote.view", "vote.hq"])
 
 
 def _cfg_epoch(mir, what, blocks, local):
@@ -578,7 +510,7 @@ def link_build_timeout(mir):
     name, params, ret, blocks, row = _caller_blocks(mir, CALLERS[2])
     require(re.fullmatch(r"timeout::<impl at " + re.escape(SRC) + r"machine/timeout\.rs:\d+:\d+: \d+:\d+>::build_timeout",
                          name)
-            and params == "_1: &mut Core, _2: Me, _3: u64, _4: std::option::Option<Qc>, _5: types::Bitmap"
+            and params == "_1: &mut Core, _2: Me, _3: u64, _4: std::option::Option<Qc>"
             and ret == "std::option::Option<TimeoutVote>", f"{what} signature")
     out, args, _ = _args(what, row)
     instance, height = field_index(mir, "Core", "instance"), field_index(mir, "Core", "height")
@@ -618,14 +550,8 @@ def link_build_timeout(mir):
     require(src["view"][1] == "_3", f"{what}: vote view is not w")
     require(_one(what, blocks, src["high_pqc"][1]) == f"{src['high_pqc'][1]} = move _4;",
             f"{what}: vote high_pqc is not the carried QC")
-    # The signed load is the parameter, and the returned vote carries the same parameter.
-    require(_one(what, blocks, args[5]) == f"{args[5]} = &_5;", f"{what}: signed load is not the parameter")
-    require(_one(what, blocks, src["load"][1]) == f"{src['load'][1]} = move _5;",
-            f"{what}: vote load is not the signed load")
-    require(not any(re.search(r"&mut _5\b", r) for clean, rows in blocks.values() for r in rows if not clean),
-            f"{what}: the load parameter is mutably borrowed")
     return ("timeout::build_timeout",
-            ["self.instance", "self.cfg.epoch.id", "self.height", "w", "high_pqc.map(view)", "load"])
+            ["self.instance", "self.cfg.epoch.id", "self.height", "w", "high_pqc.map(view)"])
 
 
 @lru_cache(maxsize=2)
@@ -660,10 +586,7 @@ def generate(mir):
            "The byte programs of `preimage::tmo_preimage`, `prop_preimage` and `echo_preimage`",
            "(`crates/iroha_sumeragi/src/preimage.rs`) through `signing_prefix`, `put_epoch` and",
            "`enc_view`, read from the reducer's dev-profile MIR. `Vec::with_capacity` is the empty list,",
-           "`push`/`extend_from_slice` append, `u64::to_be_bytes` is `VotePreimage.be64`,",
-           "`u32::to_be_bytes` is `be32`, `u32::try_from(len).unwrap_or(u32::MAX)` is",
-           "`UInt32.ofNat (min len (2^32 - 1))`, the load bitmap (`put_bitmap`, `put_len32`) is its",
-           "byte list `a.load` and",
+           "`push`/`extend_from_slice` append, `u64::to_be_bytes` is `VotePreimage.be64` and",
            "`Hash32::as_bytes` is the 32 bytes of the hash (trusted collection and integer semantics).",
            "`vote_preimage` is `CompiledPoolProgram.voteBytes` (`sumeragi_pool_mir.py`).",
            "",
@@ -671,10 +594,6 @@ def generate(mir):
            "argument: the translator fails closed on any other caller or argument. -/",
            "namespace Sumeragi.TmoEncoderProgram", "",
            "open CompiledTcVerifierProgram (TmoArgs)", "",
-           "/-- `u32::to_be_bytes`: the four big-endian bytes. -/",
-           "def be32 (x : UInt32) : List UInt8 :=",
-           "  [UInt8.ofNat (x.toNat / 16777216), UInt8.ofNat (x.toNat / 65536), UInt8.ofNat (x.toNat / 256),",
-           "    UInt8.ofNat x.toNat]", "",
            "/-- `preimage::TAG_SIG`. -/",
            "def tagSig : List UInt8 := [" + ", ".join(str(b) for b in enc["tag"]) + "]", ""]
     for name in ("KIND_PROPOSAL", "KIND_PREPARE", "KIND_COMMIT", "KIND_TIMEOUT", "KIND_ECHO"):
@@ -692,7 +611,7 @@ def generate(mir):
                 f"def {LEAN_NAMES[fn]} (a : {typ}) : List UInt8 :=",
                 "  " + " ++\n  ".join(segments + ["[]"]), ""]
     out += ["/-- Every call of `tmo_preimage` in the reducer: the caller and the source of each argument",
-            "`(instance, epoch, height, view, hq, load)`. -/",
+            "`(instance, epoch, height, view, hq)`. -/",
             "def tmoCallSites : List (String × List String) := ["]
     out += [",\n".join(f'  ("{c}", [' + ", ".join(f'"{a}"' for a in args) + "])" for c, args in link) + "]", ""]
     out += ["end Sumeragi.TmoEncoderProgram", ""]
