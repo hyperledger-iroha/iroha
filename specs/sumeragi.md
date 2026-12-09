@@ -1557,7 +1557,9 @@ On `t` (height `h`, from the wire):
   given up on `w*`, so joining can never be forced by `f` Byzantine nodes alone.
 
 On `tc` (height `h`; from wire, from a proposal's `justify`, from `Status`, or formed locally):
-1. Verify (§3.4) unless formed locally or cached. Failure → drop.
+1. Verify (§3.4) unless formed locally or cached. Failure → drop. If `tc.view = u64::MAX` → drop
+   whole: no view follows it, and rules 2–3 alone would leave the lock above `view`. Only `q`
+   timeouts of view `u64::MAX` can form it, which needs `2^64 − 1` view changes of the height.
 2. If `high_tc` is `None` or `tc.view > high_tc.view`: `high_tc = tc`.
 3. If `tc.high_pqc = Some(Q)`: run §6.5 steps 2a and 2c on `Q` (lock and want only, §6.5).
 4. If `tc.view ≥ view`: `advance_to(tc.view + 1)`; then, if `L(h, tc.view + 1) ≠ me` and `tc`
