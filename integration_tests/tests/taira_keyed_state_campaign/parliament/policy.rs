@@ -220,8 +220,10 @@ pub(super) fn commit_and_draft_for(
             _ => None,
         })
         .ok_or_else(|| eyre!("Spartan did not bind the ledger"))?;
+    // Spartan's change set starts from the selection that Parliament's change set produced.
+    let parliament_successor = parliament.successor;
     ensure!(
-        change.predecessor == parliament.successor
+        change.predecessor == parliament_successor
             && change.id()? != parliament.id()?
             && rebind.interface == old.interface
             && rebind.implementation != old.implementation
