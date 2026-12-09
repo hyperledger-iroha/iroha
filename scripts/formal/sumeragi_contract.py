@@ -452,6 +452,9 @@ MODELS = {
     "Sumeragi.Rotation": {
         "topology": ("fn from_parts(", "fn leader(&self, view:", "fn modulo("),
     },
+    "Sumeragi.Demotion": {
+        "topology": ("pub fn skip_is_evidence(", "pub(crate) fn demoted_set_by<T>(", "pub fn demotion_window("),
+    },
     "Sumeragi.Synchronization": {
         "machine/votes": ("fn on_qc(",),
         "machine/timeout": (

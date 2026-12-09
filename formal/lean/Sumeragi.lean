@@ -131,6 +131,7 @@ import Sumeragi.PrepareReservation
 import Sumeragi.Recovery
 import Sumeragi.SafetyWitness
 import Sumeragi.LivenessWitness
+import Sumeragi.Demotion
 import Sumeragi.LaneSafetyWitness
 import Sumeragi.WitnessBase
 import Sumeragi.WitnessSession
