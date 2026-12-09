@@ -1429,6 +1429,52 @@ fn capture_executables<'a>(
             )) if &**reason == "authority cannot modify a role it does not hold" => 150,
             Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::Repetition(error),
+                    ),
+                ),
+            )) if *error.instruction() == iroha_data_model::isi::InstructionType::Register
+                && matches!(error.id, iroha_data_model::id::IdBox::RoleId(_)) =>
+            {
+                152
+            }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::InstructionFailed(
+                        iroha_data_model::isi::error::InstructionExecutionError::Find(
+                            iroha_data_model::query::error::FindError::Account(_),
+                        ),
+                    ),
+                ),
+            )) => 157,
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
+                    iroha_data_model::ValidationFail::NotPermitted(reason),
+                ),
+            )) if matches!(
+                &**reason,
+                "Can't register role"
+                    | "Can't unregister role"
+                    | "reserved multisig role names may not be registered"
+            ) || reason.starts_with("Can't seed role with permission ") =>
+            {
+                match &**reason {
+                    "Can't register role" => 153,
+                    "Can't unregister role" => 154,
+                    "reserved multisig role names may not be registered" => 155,
+                    "Can't seed role with permission `CanModifyAccountMetadata`" => 156,
+                    "Can't seed role with permission `CanManageRoles`" => 158,
+                    "Can't seed role with permission `CanTransferAsset`" => 159,
+                    "Can't seed role with permission `CanTransferAssetWithDefinition`" => 160,
+                    "Can't seed role with permission `CanMintAssetToAccount`" => 161,
+                    "Can't seed role with permission `CanMintAssetWithDefinition`" => 162,
+                    "Can't seed role with permission `CanBurnAsset`" => 163,
+                    "Can't seed role with permission `CanBurnAssetWithDefinition`" => 164,
+                    other => return Err(format!("unexpected role rejection: {other}").into()),
+                }
+            }
+            Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
+                iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::NotPermitted(reason),
                 ),
             )) if &**reason

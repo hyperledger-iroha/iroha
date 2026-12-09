@@ -19,6 +19,7 @@ pub(super) enum Mode {
     IdentityTransfers,
     MintBudget,
     LedgerRoles,
+    RoleLifecycle,
     SupplyDelegation,
     TransferDelegation,
 }
@@ -36,6 +37,7 @@ impl Mode {
             Some("--ledger-delegation") => Some(Self::Delegation),
             Some("--ordered-ledger") => Some(Self::OrderedLedger),
             Some("--supply-delegation") => Some(Self::SupplyDelegation),
+            Some("--role-lifecycle") => Some(Self::RoleLifecycle),
             Some("--ledger-roles") => Some(Self::LedgerRoles),
             Some("--mint-budget") => Some(Self::MintBudget),
             Some("--identity-transfers") => Some(Self::IdentityTransfers),
@@ -129,6 +131,7 @@ pub(super) fn genesis(
             | Mode::Shared
             | Mode::Batch
             | Mode::Mixed
+            | Mode::RoleLifecycle
             | Mode::TransferDelegation
             | Mode::MultiCurrency
     ) {
@@ -149,6 +152,7 @@ pub(super) fn genesis(
         Mode::TransferDelegation
             | Mode::MultiCurrency
             | Mode::IdentityTransfers
+            | Mode::RoleLifecycle
             | Mode::LedgerRoles
             | Mode::SupplyDelegation
     ) {
@@ -182,6 +186,15 @@ pub(super) fn genesis(
         ]);
     }
     let permissions: Vec<iroha_data_model::permission::Permission> = match mode {
+        Mode::RoleLifecycle => {
+            use iroha_data_model::role::Role;
+            use iroha_executor_data_model::permission::role::CanManageRoles;
+            let managers = Role::new("managers".parse().unwrap(), accounts[1].clone())
+                .add_permission(CanManageRoles);
+            cfg.genesis_instructions
+                .push(Register::role(managers).into());
+            vec![CanManageRoles.into()]
+        }
         Mode::ExactGrants => vec![
             CanMintAssetToAccount {
                 asset_definition: business.clone(),
@@ -248,6 +261,229 @@ pub(super) fn cases(
          name: &str,
          signed: Vec<(usize, Vec<InstructionBox>)>,
          codes: &[u8]| { publish_asset(chain, business, name, signed, codes) };
+    if mode == Mode::RoleLifecycle {
+        use iroha_data_model::{isi::Unregister, permission::Permission, role::Role};
+        use iroha_executor_data_model::permission::{
+            account::CanModifyAccountMetadata, asset::CanTransferAsset, role::CanManageRoles,
+        };
+        let empty =
+            |name: &str, who: usize| Role::new(name.parse().unwrap(), accounts[who].clone());
+        let delete =
+            |name: &str| -> InstructionBox { Unregister::role(name.parse().unwrap()).into() };
+        let grant = |name: &str, who: usize| -> InstructionBox {
+            Grant::account_role(name.parse().unwrap(), accounts[who].clone()).into()
+        };
+        let metadata = || CanModifyAccountMetadata {
+            account: accounts[0].clone(),
+        };
+        let set = |rank: u32| -> InstructionBox {
+            SetKeyValue::account(
+                accounts[0].clone(),
+                "rank".parse().unwrap(),
+                iroha_primitives::json::Json::new(rank),
+            )
+            .into()
+        };
+        let asset = AssetId::new(business.clone(), accounts[0].clone());
+        let send = |amount: u32| -> InstructionBox {
+            Transfer::asset_quantity(asset.clone(), amount, accounts[1].clone()).into()
+        };
+        // Initial rebuilds the role from typed grants. The caller's epoch is
+        // discarded and both representations of the same transfer coalesce.
+        let redundant = Permission::new(
+            "CanTransferAsset".into(),
+            iroha_primitives::json::Json::new(
+                norito::json!({"asset": (asset.to_string()), "extra": 7}),
+            ),
+        );
+        let create = |include_typed: bool| -> InstructionBox {
+            let mut role = empty("editors", 1)
+                .add_permission_with_epoch(metadata(), 77)
+                .add_permission(redundant.clone());
+            if include_typed {
+                role = role.add_permission(CanTransferAsset {
+                    asset: asset.clone(),
+                });
+            }
+            Register::role(role).into()
+        };
+        let blank = || -> InstructionBox { Register::role(empty("empty", 0)).into() };
+        publish(
+            chain,
+            "role-create",
+            vec![
+                (1, vec![delete("unknown")]),
+                (0, vec![create(true)]),
+                (1, vec![set(1), send(1), grant("editors", 0)]),
+            ],
+            &[148, 1, 1],
+        )?;
+        publish(
+            chain,
+            "role-create-errors",
+            vec![
+                (0, vec![create(true)]),
+                (1, vec![create(true)]),
+                (
+                    0,
+                    vec![Register::role(empty("MULTISIG_SIGNATORY/test", 0)).into()],
+                ),
+                (0, vec![delete("missing")]),
+            ],
+            &[152, 152, 155, 148],
+        )?;
+        publish(
+            chain,
+            "role-delete-rollback",
+            vec![
+                (0, vec![delete("editors"), delete("editors")]),
+                (1, vec![set(2), send(1)]),
+                (0, vec![blank(), blank()]),
+                (0, vec![delete("empty")]),
+            ],
+            &[148, 1, 152, 148],
+        )?;
+        publish(
+            chain,
+            "role-recreate",
+            vec![
+                (0, vec![delete("editors"), create(false)]),
+                (1, vec![set(3), grant("editors", 0)]),
+                (0, vec![blank()]),
+            ],
+            &[1, 1, 1],
+        )?;
+        publish(
+            chain,
+            "role-delete",
+            vec![
+                (1, vec![send(1)]),
+                (0, vec![delete("editors")]),
+                (1, vec![set(4)]),
+                (1, vec![send(2)]),
+            ],
+            &[1, 1, 133, 142],
+        )?;
+        let seed = |name: &str| -> InstructionBox {
+            Register::role(empty(name, 1).add_permission(metadata())).into()
+        };
+        publish(
+            chain,
+            "role-inherited-manager",
+            vec![
+                (1, vec![seed("seed")]),
+                (
+                    0,
+                    vec![
+                        Register::role(empty("escalated", 1).add_permission(CanManageRoles)).into(),
+                    ],
+                ),
+                (1, vec![delete("empty")]),
+            ],
+            &[156, 158, 1],
+        )?;
+        publish(
+            chain,
+            "role-remove-manager",
+            vec![
+                (1, vec![delete("managers"), blank()]),
+                (1, vec![blank(), delete("empty"), delete("managers")]),
+                (1, vec![delete("managers")]),
+                (1, vec![seed("seed-again")]),
+                (1, vec![blank()]),
+            ],
+            &[153, 1, 154, 156, 153],
+        )?;
+        let missing = Role::new(
+            "orphan".parse()?,
+            AccountId::new(
+                KeyPair::from_seed(vec![93; 32], Algorithm::Ed25519)
+                    .public_key()
+                    .clone(),
+            ),
+        );
+        publish(
+            chain,
+            "role-missing-owner",
+            vec![
+                (0, vec![Register::role(missing).into()]),
+                (0, vec![delete("orphan")]),
+                (
+                    1,
+                    vec![Register::role(empty("MULTISIG_SIGNATORY", 1)).into()],
+                ),
+                (
+                    0,
+                    vec![
+                        Register::role(empty("MULTISIG_SIGNATORY_extra", 0)).into(),
+                        delete("MULTISIG_SIGNATORY_extra"),
+                    ],
+                ),
+            ],
+            &[157, 148, 155, 1],
+        )?;
+
+        use iroha_executor_data_model::permission::asset::{
+            CanBurnAsset, CanBurnAssetWithDefinition, CanMintAssetToAccount,
+            CanMintAssetWithDefinition, CanTransferAssetWithDefinition,
+        };
+        // Each denial precedes the management check. The definition owner
+        // then registers the whole set and the sole member relinquishes it.
+        let seeds: [Permission; 6] = [
+            CanTransferAsset {
+                asset: asset.clone(),
+            }
+            .into(),
+            CanTransferAssetWithDefinition {
+                asset_definition: business.clone(),
+            }
+            .into(),
+            CanMintAssetToAccount {
+                asset_definition: business.clone(),
+                account: accounts[0].clone(),
+            }
+            .into(),
+            CanMintAssetWithDefinition {
+                asset_definition: business.clone(),
+            }
+            .into(),
+            CanBurnAsset {
+                asset: asset.clone(),
+            }
+            .into(),
+            CanBurnAssetWithDefinition {
+                asset_definition: business.clone(),
+            }
+            .into(),
+        ];
+        let mut requests = Vec::new();
+        let mut all = empty("treasury", 1);
+        for token in seeds {
+            let proposed = empty("treasury", 1).add_permission(token.clone());
+            requests.push((1, vec![Register::role(proposed).into()]));
+            all = all.add_permission(token);
+        }
+        requests.push((0, vec![Register::role(all).into()]));
+        publish(
+            chain,
+            "role-quantity-seeds",
+            requests,
+            &[159, 160, 161, 162, 163, 164, 1],
+        )?;
+        let leave = Revoke::account_role("treasury".parse()?, accounts[1].clone());
+        publish(
+            chain,
+            "role-last-member",
+            vec![(1, vec![leave.into()])],
+            &[1],
+        )?;
+        return publish(
+            chain,
+            "role-delete-unassigned",
+            vec![(0, vec![delete("treasury")])],
+            &[1],
+        );
+    }
     if mode == Mode::SupplyDelegation {
         use iroha_data_model::permission::Permission;
         use iroha_executor_data_model::permission::asset::{
