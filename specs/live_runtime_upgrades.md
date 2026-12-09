@@ -155,10 +155,11 @@ definitions; it never reinterprets the bundle.
   implementation; triggers and callbacks add more, so it can contain cycles. Frozen recursion,
   reentrancy and gas limits in the services profile bound it.
 
-Native code must not bypass resolution. Today multisig calls
-`Revoke::account_role(..).execute(..)` directly (`smartcontracts/isi/multisig.rs`), so rebinding
-`Revoke` would not reach that call. A native cross-instruction call goes through selection-aware
-dispatch, or the callee is a private primitive inside the caller's reference closure.
+Native code must not bypass resolution. A native handler that called, for example,
+`Revoke::account_role(..).execute(..)` directly would not reach a rebound `Revoke`. A native
+cross-instruction call goes through selection-aware dispatch, or the callee is a private primitive
+inside the caller's reference closure. (Multisig no longer calls `Grant` or `Revoke`: it writes no
+role, see `specs/multisig_proposal_occurrences.md`.)
 
 ### 3.3 Each root executes one resolved selection
 

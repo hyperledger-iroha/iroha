@@ -314,8 +314,9 @@ Notes:
 - Signatory/quorum syscalls update the multisig spec stored in account metadata key `multisig/spec`.
   The target account is selected by canonical `AccountId`; signatory accounts must exist and the
   resulting spec must remain acyclic with quorum reachable.
-- These syscalls update multisig roles and metadata and rekey the account controller to the
-  canonical multisig id derived from the spec (signatories must be single-key accounts).
+- These syscalls update the multisig specification and its signatory index and rekey the account
+  controller to the canonical multisig id derived from the spec (signatories must be single-key
+  accounts). They write no role.
 
 Assets (FT)
 - 0x20 REGISTER_ASSET — Args: `r10=&AssetDefinitionId, r11=&Blob(UTF-8 display name), r12=numeric_spec:u64, r13=mintability:u64, r14=&DomainId(owning domain)` → 0 — Gas: G_reg_asset
