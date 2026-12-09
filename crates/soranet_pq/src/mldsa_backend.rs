@@ -46,6 +46,10 @@ pub(super) fn sign(
         MlDsaSuite::MlDsa87 => mldsa87::sign(secret_key, context, message, coins),
     }
 }
+#[expect(
+    clippy::inline_always,
+    reason = "forced inlining kept from c7c1b6d164 (\"...with compact linked clients\"): a fixed-suite caller sees the suite dispatch, so, as the backend notes, \"fixed-suite clients link one signing kernel\""
+)]
 #[inline(always)]
 pub(super) fn validate_secret_key(suite: MlDsaSuite, secret_key: &[u8]) -> Result<(), MlDsaError> {
     match suite {
@@ -54,6 +58,10 @@ pub(super) fn validate_secret_key(suite: MlDsaSuite, secret_key: &[u8]) -> Resul
         MlDsaSuite::MlDsa87 => mldsa87::validate_secret_key(secret_key).map(drop),
     }
 }
+#[expect(
+    clippy::inline_always,
+    reason = "forced inlining kept from c7c1b6d164 (\"...with compact linked clients\"): a fixed-suite caller sees the suite dispatch, so, as the backend notes, \"fixed-suite clients link one signing kernel\""
+)]
 #[inline(always)]
 pub(super) fn public_key_from_secret_key(
     suite: MlDsaSuite,
