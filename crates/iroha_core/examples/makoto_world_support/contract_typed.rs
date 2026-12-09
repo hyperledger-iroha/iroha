@@ -994,7 +994,8 @@ pub(super) fn execute(
                             record(&scalar()?, slot == 0)?
                         })
                     }
-                    "multi-large-set" if slot == 0 => Some(large_record()?),
+                    // Every absent slot receives the first (large) literal.
+                    "multi-large-set" if decision == 1 => Some(large_record()?),
                     "multi-fee-read" => None,
                     "block-calls" | "block-rollback" | "batch-items" | "batch-fail"
                         if decision == 1 =>
