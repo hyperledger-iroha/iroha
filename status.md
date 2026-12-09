@@ -255,6 +255,13 @@ pinned host; no development entry point for that cadence exists.
 Current-source happy-day settlements and serial restart have functional coverage;
 fault, leakage, performance and release campaigns remain open. Earlier source or
 component observations do not qualify the final combined candidate.
+Each leg's capsule padding class is fixed inside its governed audit-policy body
+and authenticated only through the on-chain policy digest; activation and
+rotation apply no padding mask, and the public commitment of the class is open
+([N15](roadmap.md#ledger-consensus-and-configuration)). This policy format has
+no qualified rollout onto a network holding earlier private-settlement material.
+The shipped file wallet cannot spend an output it received in an earlier
+settlement on the same pool ([N16](roadmap.md#ledger-consensus-and-configuration)).
 See the [protocol](specs/private_settlement.md).
 
 The flattened derived indexes store one row per key/member, with separate
