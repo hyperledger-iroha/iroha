@@ -102,6 +102,7 @@ pub(super) fn general_names() -> Vec<String> {
         "items"
         | "items-get"
         | "batch-items"
+        | "batch-fail"
         | "block-calls"
         | "block-rollback"
         | "multi-large-open"
@@ -809,6 +810,10 @@ pub(super) fn execute(
         "argument" => vec![(200_000, 1), (200_000, 183)],
         "map-write" => vec![(200_000, 1), (10, 180)],
         "block-calls" | "block-rollback" => vec![(200_000, 1), (200_000, 1)],
+        // The first call inserts both slots for 499 gas. The second call has the
+        // remaining 501 of the signed limit and runs out before its replacement
+        // completes, so Rust must discard the first call's writes as well.
+        "batch-fail" => vec![(1_000, 180), (200_000, 1)],
         "multi-large-set" | "multi-fee-read" => vec![(200_000, 1)],
         "multi-hints-gas" => vec![(498, 180)],
         "multi-foreign-get" | "multi-cycle" | "multi-contract-abort" | "multi-malformed-open" => {
@@ -851,7 +856,7 @@ pub(super) fn execute(
             };
             invocation.arguments = Some(argument(index == 0)?.try_into()?);
         }
-        if mode() == "batch-items" {
+        if matches!(mode().as_str(), "batch-items" | "batch-fail") {
             use iroha_data_model::transaction::ExecutableBatchItem;
             let Executable::ContractCall(invocation) = call else {
                 unreachable!()
@@ -921,7 +926,9 @@ pub(super) fn execute(
                     }
                     "multi-large-set" if slot == 0 => Some(large_record()?),
                     "multi-fee-read" => None,
-                    "block-calls" | "block-rollback" | "batch-items" if decision == 1 => {
+                    "block-calls" | "block-rollback" | "batch-items" | "batch-fail"
+                        if decision == 1 =>
+                    {
                         Some(record(&scalar()?, false)?)
                     }
                     _ if decision == 1 => Some(record(&scalar()?, index == 0)?),
