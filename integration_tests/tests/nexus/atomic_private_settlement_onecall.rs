@@ -126,7 +126,9 @@ pub(super) struct PreparedPublic {
     proof_lengths: Vec<u64>,
     size_json: Vec<u8>,
 }
-fn sidecar_digest(
+/// Digest binding one leg's original prepared sidecar: policy, authority, statement, delta and
+/// capsule, canonically encoded together.
+pub(super) fn sidecar_digest(
     policy: &PrivateSettlementAuditPolicyV1,
     authority: &PrivateSettlementCommitteeAuthorityV1,
     statement: &PrivateSettlementProofStatementV1,
@@ -379,6 +381,24 @@ impl N3SdkFlow {
     }
     pub(super) fn availability_manifest(&self) -> Result<AtomicPrivateSettlementV1> {
         Ok(self.public()?.manifest)
+    }
+    // TODO: only the standalone padding-class cases read this; it is unused until they land.
+    /// Sidecar digests of the original prepared material, in leg order.
+    pub(super) fn original_sidecar_digests(&self) -> Result<Vec<Hash>> {
+        Ok(self.public()?.sidecar_digests)
+    }
+    // TODO: only the standalone padding-class cases read this; it is unused until they land.
+    /// Audit capsule digests of the original prepared material, in leg order.
+    ///
+    /// Only the warm flow holds the producer's materials; the cold report carries no capsule.
+    pub(super) fn original_capsule_digests(&self) -> Result<Vec<Hash>> {
+        match self {
+            Self::Prepared { materials, .. } => materials
+                .iter()
+                .map(|material| Ok(material.audit_capsule.digest()?))
+                .collect(),
+            Self::Cold(_) => Err(eyre!("the cold flow retains no original capsule")),
+        }
     }
     pub(super) fn artifact_sizes(&self) -> Result<norito::json::Value> {
         Ok(norito::json::from_slice(&self.public()?.size_json)?)

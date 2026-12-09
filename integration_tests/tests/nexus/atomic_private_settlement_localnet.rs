@@ -11,6 +11,9 @@
 #[cfg(feature = "atomic-private-settlement-smoke")]
 #[path = "atomic_private_settlement_onecall.rs"]
 mod atomic_private_settlement_onecall;
+#[cfg(feature = "atomic-private-settlement-smoke")]
+#[path = "atomic_private_settlement_padding_class_cases.rs"]
+mod atomic_private_settlement_padding_class_cases;
 #[path = "atomic_private_settlement_observation.rs"]
 mod peer_observation;
 #[cfg(feature = "atomic-private-settlement-smoke")]
@@ -1303,12 +1306,51 @@ fn governed_legs_with_asset_definitions(
     expiry_height: u64,
     asset_definition_ids: Option<&[AssetDefinitionId]>,
 ) -> Result<Vec<GovernedLeg>> {
+    governed_legs_with_asset_definitions_and_classes(
+        routes,
+        authority_context_height,
+        expiry_height,
+        asset_definition_ids,
+        &vec![PrivateSettlementCapsulePaddingV1::KiB16; routes.len()],
+    )
+}
+
+/// Governed legs whose revision-1 audit policies fix the given capsule classes, one per route.
+///
+/// [`governed_legs`] is this function with every class `KiB16`; the standalone padding-class
+/// cases use it for mixed classes.
+fn governed_legs_with_classes(
+    routes: &[PrivateSettlementRouteV1],
+    authority_context_height: u64,
+    expiry_height: u64,
+    classes: &[PrivateSettlementCapsulePaddingV1],
+) -> Result<Vec<GovernedLeg>> {
+    governed_legs_with_asset_definitions_and_classes(
+        routes,
+        authority_context_height,
+        expiry_height,
+        None,
+        classes,
+    )
+}
+
+fn governed_legs_with_asset_definitions_and_classes(
+    routes: &[PrivateSettlementRouteV1],
+    authority_context_height: u64,
+    expiry_height: u64,
+    asset_definition_ids: Option<&[AssetDefinitionId]>,
+    classes: &[PrivateSettlementCapsulePaddingV1],
+) -> Result<Vec<GovernedLeg>> {
     if let Some(asset_definition_ids) = asset_definition_ids {
         ensure!(
             asset_definition_ids.len() == routes.len(),
             "private settlement asset override count must equal the route count"
         );
     }
+    ensure!(
+        classes.len() == routes.len(),
+        "private settlement capsule class count must equal the route count"
+    );
     routes
         .iter()
         .enumerate()
@@ -1326,7 +1368,7 @@ fn governed_legs_with_asset_definitions(
                 activation_height: authority_context_height,
                 retirement_height: Some(expiry_height + 1),
                 min_approvals: 1,
-                capsule_padding: PrivateSettlementCapsulePaddingV1::KiB16,
+                capsule_padding: classes[ordinal],
                 auditors: vec![PrivateSettlementAuditorV1 {
                     auditor_id,
                     signing_key: auditor_signing.public_key().clone(),
@@ -5306,6 +5348,10 @@ fn release_sources_do_not_construct_fee_free_non_genesis_transactions() {
             "release harness",
             include_str!("atomic_private_settlement_real_process_harness.rs"),
         ),
+        (
+            "padding-class cases",
+            include_str!("atomic_private_settlement_padding_class_cases.rs"),
+        ),
     ] {
         assert!(
             !source.contains(&forbidden_constructor),
@@ -6248,6 +6294,85 @@ fn genesis_private_note_readiness_rejects_substituted_profiles_and_insufficient_
             .to_string()
             .contains("invalid committed private-note policy")
     );
+}
+
+#[test]
+fn governed_legs_with_uniform_kib16_classes_equal_governed_legs() {
+    // The auditor hybrid key is hedged with live entropy (`HybridKeyPair::generate`), so two builds
+    // differ in that key and in every digest over it. Everything else must be equal.
+    let normalized = |reference: &GovernedLeg, leg: &GovernedLeg| {
+        let mut policy = leg.policy.body.clone();
+        policy.capsule_padding = reference.policy.body.capsule_padding;
+        for (auditor, reference) in policy
+            .auditors
+            .iter_mut()
+            .zip(&reference.policy.body.auditors)
+        {
+            auditor.encryption_key = reference.encryption_key.clone();
+        }
+        let mut governance = leg.governance.body.clone();
+        governance.audit_policy_digest = reference.governance.body.audit_policy_digest;
+        (policy, governance)
+    };
+    let routes = (1..=3)
+        .map(|id| PrivateSettlementRouteV1 {
+            dataspace_id: DataSpaceId::new(u64::from(id)),
+            lane_id: LaneId::new(id),
+            lane_incarnation: hash(id as u8),
+        })
+        .collect::<Vec<_>>();
+    let uniform = [PrivateSettlementCapsulePaddingV1::KiB16; 3];
+    let governed = governed_legs(&routes, 301, 401).expect("governance");
+    let classed = governed_legs_with_classes(&routes, 301, 401, &uniform).expect("governance");
+    assert_eq!(governed.len(), classed.len());
+    for (leg, classed) in governed.iter().zip(&classed) {
+        assert_eq!(leg.route, classed.route);
+        assert_eq!(
+            leg.policy.body.capsule_padding,
+            PrivateSettlementCapsulePaddingV1::KiB16
+        );
+        assert_eq!(
+            classed.policy.body.capsule_padding,
+            PrivateSettlementCapsulePaddingV1::KiB16
+        );
+        let (policy, governance) = normalized(leg, classed);
+        assert!(
+            policy == leg.policy.body,
+            "uniform KiB16 policy body changed"
+        );
+        assert!(
+            governance == leg.governance.body,
+            "uniform KiB16 governance body changed"
+        );
+        assert_eq!(
+            leg.auditor_signing.public_key(),
+            classed.auditor_signing.public_key()
+        );
+    }
+
+    let mixed = [
+        PrivateSettlementCapsulePaddingV1::KiB16,
+        PrivateSettlementCapsulePaddingV1::KiB64,
+        PrivateSettlementCapsulePaddingV1::KiB16,
+    ];
+    let mixed_legs = governed_legs_with_classes(&routes, 301, 401, &mixed).expect("governance");
+    for (ordinal, (leg, mixed_leg)) in governed.iter().zip(&mixed_legs).enumerate() {
+        assert_eq!(mixed_leg.policy.body.capsule_padding, mixed[ordinal]);
+        assert_eq!(
+            mixed_leg.governance.body.audit_policy_digest,
+            mixed_leg.policy.policy_digest
+        );
+        let (policy, governance) = normalized(leg, mixed_leg);
+        assert!(
+            policy == leg.policy.body,
+            "a class choice changed another policy field"
+        );
+        assert!(
+            governance == leg.governance.body,
+            "a class choice changed another governance field"
+        );
+    }
+    assert!(governed_legs_with_classes(&routes, 301, 401, &mixed[..2]).is_err());
 }
 
 #[test]
