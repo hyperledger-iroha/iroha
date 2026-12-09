@@ -121,7 +121,7 @@ fn cases() -> [(Error, String, bool); 24] {
         ),
         (
             Error::HandshakeConfidentialMismatch,
-            "Peer confidential handshake mismatch (`enabled/assume_valid/backend`)".into(),
+            "Peer confidential handshake mismatch (confidential feature digest)".into(),
             false,
         ),
         (

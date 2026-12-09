@@ -76,8 +76,8 @@ fixture remains a local wallet codec fixture and grants no monetary authority.
 ## Consensus Commitments & Capability Gating
 - Block headers expose `conf_features = { vk_set_hash, poseidon_params_id, pedersen_params_id, conf_rules_version }`; the digest participates in the consensus hash and must equal the local registry view for block acceptance.
 - Governance can stage upgrades by programming `next_conf_features` with a future `activation_height`; until that height, block producers must continue to emit the previous digest.
-- Validator nodes MUST operate with `confidential.enabled = true` and `assume_valid = false`. Startup checks refuse to join the validator set if either condition fails or if local `conf_features` diverge.
-- P2P handshake metadata now includes `{ enabled, assume_valid, conf_features }`. Peers advertising unsupported features are rejected with `HandshakeConfidentialMismatch` and never enter consensus rotation.
+- Validator nodes MUST operate with `confidential.enabled = true` and `assume_valid = false`. Startup checks refuse to join the validator set if either condition fails or if local `conf_features` diverge. These are checks of the node's own configuration, never of a peer's.
+- The P2P handshake compares one confidential value: the feature digest (`ConfidentialFeatureDigest`: rules version and the release's confidential policy hash). A peer whose digest is missing or differs is rejected with `HandshakeConfidentialMismatch` and never enters consensus rotation. The handshake still carries `enabled`, `assume_valid` and `verifier_backend`, but they are node-local switches and are not compared: two peers whose digests agree validate alike and connect whatever their switches (ZK delivery F.4 deletes the switches, census `cfg.confidential.node_switches`). See [`p2p.md`](p2p.md#confidential-capability-outcomes).
 - Non-validator observers may set `assume_valid = true`; they blindly apply confidential deltas but do not influence consensus safety.
 
 ## Asset Policies
@@ -345,7 +345,7 @@ still require their complete verifier and adversarial evidence.
 - Pointer-ABI docs updated to clarify proof buffer layout and registry handles.
 
 ## Node Capability Negotiation
-- Handshake advertises `feature_bits.confidential` together with a `ConfidentialFeatureDigest { vk_set_hash, poseidon_params_id, pedersen_params_id, conf_rules_version }`. Validator participation requires `confidential.enabled=true`, `assume_valid=false`, identical verifier backend identifiers, and matching digests; mismatches fail the handshake with `HandshakeConfidentialMismatch`.
+- Handshake advertises a `ConfidentialFeatureDigest { vk_set_hash, poseidon_params_id, pedersen_params_id, conf_rules_version, policy hash }`. A missing or different digest fails the handshake with `HandshakeConfidentialMismatch`; the node-local switches (`confidential.enabled`, `assume_valid`, verifier backend) are not compared (see Consensus Commitments & Capability Gating above).
 - Config supports `assume_valid` for observer nodes only: when disabled, encountering confidential instructions yields deterministic `UnsupportedInstruction` without panic; when enabled, observers apply declared state deltas without verifying proofs.
 - Mempool rejects confidential transactions if local capability is disabled. Gossip filters avoid sending shielded transactions to peers without matching capability while blind-forwarding unknown verifier IDs within size limits.
 

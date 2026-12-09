@@ -6217,22 +6217,16 @@ mod state {
         let Some(caps) = caps else {
             return Ok(());
         };
-        let HandshakeConfidentialMeta {
-            enabled,
-            assume_valid,
-            verifier_backend,
-            features,
-        } = meta.clone();
-        let enabled = enabled.ok_or(crate::Error::HandshakeConfidentialMismatch)?;
-        let assume_valid = assume_valid.ok_or(crate::Error::HandshakeConfidentialMismatch)?;
-        let backend = verifier_backend.ok_or(crate::Error::HandshakeConfidentialMismatch)?;
-        let remote_features = features.map(crate::ConfidentialFeatureDigest::from);
-        if enabled != caps.enabled
-            || assume_valid != caps.assume_valid
-            || backend != caps.verifier_backend
-        {
-            return Err(crate::Error::HandshakeConfidentialMismatch);
-        }
+        // Two peers validate confidential transactions alike exactly when their feature
+        // digests (rules version and the release's policy hash) agree; block headers bind
+        // the committed registry state. `enabled`, `assume_valid` and `verifier_backend`
+        // are node-local switches (census `cfg.confidential.node_switches`, deleted by
+        // ZK delivery F.4): they are still carried but never compared, so peers that
+        // validate alike are not refused for how each runs its own verifier.
+        let remote_features = meta
+            .features
+            .clone()
+            .map(crate::ConfidentialFeatureDigest::from);
         match (&caps.features, remote_features.as_ref()) {
             (Some(local), Some(remote)) if remote == local => {}
             (Some(_), Some(_) | None) => {

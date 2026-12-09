@@ -395,7 +395,7 @@ async fn confidential_caps_match_connects() {
     assert_peer_connects(&net1, p2.id()).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn confidential_caps_mismatch_rejected() {
+async fn confidential_caps_switch_mismatch_connects() {
     let chain = super::test_network_id("conf-caps-test");
     let kp1 = super::random_node_key_pair();
     let kp2 = super::random_node_key_pair();
@@ -414,9 +414,10 @@ async fn confidential_caps_mismatch_rejected() {
         verifier_backend: "halo2-ipa-pallas".to_string(),
         features: features.clone(),
     };
-    let caps_bad = ConfidentialHandshakeCaps {
+    let caps_observer = ConfidentialHandshakeCaps {
         enabled: true,
-        assume_valid: true, // observers allowed; should mismatch validators
+        // An observer's node-local switch: not compared, the digest is the same.
+        assume_valid: true,
         verifier_backend: "halo2-ipa-pallas".to_string(),
         features,
     };
@@ -438,7 +439,7 @@ async fn confidential_caps_mismatch_rejected() {
         cfg(addr2.clone()),
         chain.clone(),
         None,
-        Some(caps_bad.clone()),
+        Some(caps_observer.clone()),
         ShutdownSignal::new(),
     )
     .await
@@ -453,10 +454,10 @@ async fn confidential_caps_mismatch_rejected() {
     )])));
     net1.update_topology(UpdateTopology([p2.id().clone()].into_iter().collect()));
     net1.update_peers_addresses(UpdatePeers(vec![(p2.id().clone(), addr2.clone())]));
-    assert_peer_stays_offline(&net1, p2.id()).await;
+    assert_peer_connects(&net1, p2.id()).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn confidential_caps_backend_mismatch_rejected() {
+async fn confidential_caps_backend_mismatch_connects() {
     let chain = super::test_network_id("conf-caps-test");
     let kp1 = super::random_node_key_pair();
     let kp2 = super::random_node_key_pair();
@@ -475,9 +476,10 @@ async fn confidential_caps_backend_mismatch_rejected() {
         verifier_backend: "halo2-ipa-pallas".to_string(),
         features: features.clone(),
     };
-    let caps_bad = ConfidentialHandshakeCaps {
+    let caps_other_backend = ConfidentialHandshakeCaps {
         enabled: true,
         assume_valid: false,
+        // A node-local verifier choice: not compared, the digest is the same.
         verifier_backend: "halo2-ipa-goldilocks".to_string(),
         features,
     };
@@ -499,7 +501,7 @@ async fn confidential_caps_backend_mismatch_rejected() {
         cfg(addr2.clone()),
         chain.clone(),
         None,
-        Some(caps_bad.clone()),
+        Some(caps_other_backend.clone()),
         ShutdownSignal::new(),
     )
     .await
@@ -514,7 +516,7 @@ async fn confidential_caps_backend_mismatch_rejected() {
     )])));
     net1.update_topology(UpdateTopology([p2.id().clone()].into_iter().collect()));
     net1.update_peers_addresses(UpdatePeers(vec![(p2.id().clone(), addr2.clone())]));
-    assert_peer_stays_offline(&net1, p2.id()).await;
+    assert_peer_connects(&net1, p2.id()).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn confidential_caps_features_mismatch_rejected() {

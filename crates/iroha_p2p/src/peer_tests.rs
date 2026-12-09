@@ -1036,13 +1036,6 @@ mod tests {
             features,
         }
     }
-    fn confidential_zk_caps_with_flags(
-        assume_valid: bool,
-        verifier_backend: &str,
-        features: Option<crate::ConfidentialFeatureDigest>,
-    ) -> ConfidentialHandshakeCaps {
-        confidential_zk_caps_full(true, assume_valid, verifier_backend, features)
-    }
     fn confidential_zk_caps_full(
         enabled: bool,
         assume_valid: bool,
@@ -1066,6 +1059,16 @@ mod tests {
         sender_caps: Option<ConfidentialHandshakeCaps>,
         receiver_caps: Option<ConfidentialHandshakeCaps>,
     ) -> crate::Error {
+        match confidential_handshake_outcome(sender_caps, receiver_caps).await {
+            Ok(()) => panic!("confidential capability mismatch must reject handshake"),
+            Err(err) => err,
+        }
+    }
+    /// Runs one handshake in which the receiver checks the sender's confidential caps.
+    async fn confidential_handshake_outcome(
+        sender_caps: Option<ConfidentialHandshakeCaps>,
+        receiver_caps: Option<ConfidentialHandshakeCaps>,
+    ) -> Result<(), crate::Error> {
         let addr: SocketAddr = "127.0.0.1:1338".parse().unwrap();
         let key_pair = random_node_key_pair();
         let cryptographer =
@@ -1106,15 +1109,12 @@ mod tests {
             let _ = SendKey::send_our_public_key(send_key).await?;
             Result::<(), crate::Error>::Ok(())
         });
-        let err = match GetKey::read_their_public_key(get_key).await {
-            Ok(_) => panic!("confidential capability mismatch must reject handshake"),
-            Err(err) => err,
-        };
+        let outcome = GetKey::read_their_public_key(get_key).await.map(|_| ());
         sender
             .await
             .expect("sender task panicked")
             .expect("sending handshake should succeed");
-        err
+        outcome
     }
     #[tokio::test(flavor = "current_thread")]
     async fn handshake_rejects_confidential_zk_policy_hash_mismatch() {
@@ -1231,38 +1231,29 @@ mod tests {
             );
         }
     }
+    /// Two peers with one feature digest validate confidential transactions alike; the
+    /// node-local switches (`enabled`, `assume_valid`, verifier backend) differ and must
+    /// not make either refuse the other (they are not compared; ZK delivery F.4).
     #[tokio::test(flavor = "current_thread")]
-    async fn handshake_rejects_confidential_assume_valid_mismatch() {
+    async fn handshake_accepts_one_digest_whatever_the_node_local_switches() {
         let features = Some(confidential_feature_digest(Some(0xAA)));
+        let validator = || confidential_zk_caps_full(true, false, "halo2-ipa-pallas", features);
+        for (label, other) in [
+            ("enabled", confidential_zk_caps_full(false, false, "halo2-ipa-pallas", features)),
+            ("assume_valid", confidential_zk_caps_full(true, true, "halo2-ipa-pallas", features)),
+            ("verifier_backend", confidential_zk_caps_full(true, false, "other-backend", features)),
+            ("all three", confidential_zk_caps_full(false, true, "other-backend", features)),
+        ] {
+            for (sender, receiver) in [(other.clone(), validator()), (validator(), other.clone())] {
+                let outcome = confidential_handshake_outcome(Some(sender), Some(receiver)).await;
+                assert!(outcome.is_ok(), "{label}: peers with one digest refused: {outcome:?}");
+            }
+        }
+        // The digest is still compared when the switches agree or differ.
+        let other = Some(confidential_feature_digest(Some(0xBB)));
         let err = confidential_handshake_error(
-            confidential_zk_caps_with_flags(true, "halo2-ipa-pallas", features),
-            confidential_zk_caps_with_flags(false, "halo2-ipa-pallas", features),
-        )
-        .await;
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
-    }
-    #[tokio::test(flavor = "current_thread")]
-    async fn handshake_rejects_confidential_enabled_mismatch() {
-        let features = Some(confidential_feature_digest(Some(0xAA)));
-        let err = confidential_handshake_error(
-            confidential_zk_caps_full(false, false, "halo2-ipa-pallas", features),
-            confidential_zk_caps_full(true, false, "halo2-ipa-pallas", features),
-        )
-        .await;
-        assert!(
-            matches!(err, crate::Error::HandshakeConfidentialMismatch),
-            "expected confidential mismatch, got {err:?}"
-        );
-    }
-    #[tokio::test(flavor = "current_thread")]
-    async fn handshake_rejects_confidential_verifier_backend_mismatch() {
-        let features = Some(confidential_feature_digest(Some(0xAA)));
-        let err = confidential_handshake_error(
-            confidential_zk_caps_with_flags(false, "halo2-ipa-pallas-alt", features),
-            confidential_zk_caps_with_flags(false, "halo2-ipa-pallas", features),
+            confidential_zk_caps_full(false, true, "other-backend", other),
+            validator(),
         )
         .await;
         assert!(
