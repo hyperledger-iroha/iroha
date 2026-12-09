@@ -623,7 +623,7 @@ fn project(
         }
         let key = RoleIdWithOwner::new(proposal.account.clone(), COMPLIANCE_ROLE.clone());
         if granted {
-            if tx.world.account_roles.insert(key, ()).is_some() {
+            if tx.world.insert_role_assignment(key).is_some() {
                 return Err(invalid("SoraFS compliance membership already exists"));
             }
             tx.world
@@ -632,7 +632,7 @@ fn project(
                     role: COMPLIANCE_ROLE.clone(),
                 })));
         } else {
-            if tx.world.account_roles.remove(key).is_none() {
+            if tx.world.remove_role_assignment(key).is_none() {
                 return Err(invalid("SoraFS compliance membership disappeared"));
             }
             tx.world

@@ -1256,6 +1256,7 @@ macro_rules! with_world_overlay_fields {
             roles,
             account_permissions,
             account_roles,
+            accounts_by_role,
             oracle_feeds,
             oracle_observations,
             oracle_history,
@@ -4319,6 +4320,9 @@ pub struct WorldData {
     pub(crate) account_permissions: Storage<AccountId, Permissions>,
     /// Roles of an account.
     pub(crate) account_roles: Storage<RoleIdWithOwner, ()>,
+    /// Derived reverse membership rows in canonical account order.
+    #[norito(skip)]
+    pub(crate) accounts_by_role: Storage<(RoleId, AccountId), ()>,
     /// Oracle feed configurations.
     pub(crate) oracle_feeds:
         Storage<iroha_data_model::oracle::FeedId, iroha_data_model::oracle::FeedConfig>,
@@ -5434,6 +5438,9 @@ pub struct WorldBlockFields<'world> {
     pub(crate) account_permissions: StorageField<'world, AccountId, Permissions>,
     /// Roles of an account.
     pub(crate) account_roles: StorageField<'world, RoleIdWithOwner, ()>,
+    /// Derived reverse membership rows in canonical account order.
+    #[norito(skip)]
+    pub(crate) accounts_by_role: StorageField<'world, (RoleId, AccountId), ()>,
     /// Oracle feed configurations.
     pub(crate) oracle_feeds: StorageField<
         'world,
@@ -6826,6 +6833,7 @@ impl WorldBlock<'_> {
             roles,
             account_permissions,
             account_roles,
+            accounts_by_role,
             oracle_feeds,
             oracle_observations,
             oracle_history,
@@ -7355,6 +7363,8 @@ pub struct WorldTransaction<'block, 'world> {
     pub(crate) account_permissions: StorageTransaction<'block, AccountId, Permissions>,
     /// Roles of an account.
     pub(crate) account_roles: StorageTransaction<'block, RoleIdWithOwner, ()>,
+    /// Derived reverse membership rows in canonical account order.
+    pub(crate) accounts_by_role: StorageTransaction<'block, (RoleId, AccountId), ()>,
     /// Oracle feed configurations.
     pub(crate) oracle_feeds: StorageTransaction<
         'block,
@@ -9748,6 +9758,8 @@ pub struct WorldView<'world> {
     pub(crate) account_permissions: StorageView<'world, AccountId, Permissions>,
     /// Roles of an account.
     pub(crate) account_roles: StorageView<'world, RoleIdWithOwner, ()>,
+    /// Derived reverse membership rows in canonical account order.
+    pub(crate) accounts_by_role: StorageView<'world, (RoleId, AccountId), ()>,
     /// Oracle feed configurations.
     pub(crate) oracle_feeds:
         StorageView<'world, iroha_data_model::oracle::FeedId, iroha_data_model::oracle::FeedConfig>,
@@ -20685,6 +20697,7 @@ impl World {
         let mut world = Self(Box::new(WorldData {
             domains,
             domains_by_owner: Storage::default(),
+            accounts_by_role: Storage::default(),
             kaigi_relay_registry: Storage::default(),
             kaigi_account_dependencies: Storage::default(),
             accounts,
@@ -20871,6 +20884,8 @@ impl World {
     ///
     /// This directly mutates role assignments without emitting events.
     pub fn grant_role_for_tests(&mut self, account: AccountId, role: RoleId) {
+        self.accounts_by_role
+            .insert((role.clone(), account.clone()), ());
         self.account_roles
             .insert(RoleIdWithOwner::new(account, role), ());
     }
@@ -21286,6 +21301,24 @@ impl World {
         self.confidential_policy_transition_counts =
             rebuild_derived_storage_with_previous(counts, previous_counts);
         Ok(())
+    }
+    // Reversing the key is bijective, including tombstones and redundant
+    // touches. Preserve both images so a restored tip can still be replaced.
+    fn rebuild_role_members(&mut self) {
+        let history = self.account_roles.history();
+        let reverse = |key: &RoleIdWithOwner| (key.id.clone(), key.account.clone());
+        let current = history
+            .current()
+            .iter()
+            .map(|(key, ())| (reverse(key), ()))
+            .collect();
+        let undo = history
+            .revert_map()
+            .iter()
+            .map(|(key, prior)| (reverse(key), *prior))
+            .collect();
+        drop(history);
+        self.accounts_by_role = Storage::from_snapshot_parts(current, undo);
     }
     fn rebuild_domain_owner_index(&mut self) {
         self.domains_by_owner =
@@ -22280,6 +22313,8 @@ macro_rules! world_ro_accessors {
             storage account_permissions: AccountId => Permissions;
             /// Account roles mapping (read-only).
             storage account_roles: RoleIdWithOwner => ();
+            /// Derived membership index ordered by role and then account.
+            storage accounts_by_role: (RoleId, AccountId) => ();
         );
     };
     (oracle_and_incentives, $mode:ident) => {
@@ -26299,6 +26334,7 @@ impl WorldTransaction<'_, '_> {
             roles: _,
             account_permissions: _,
             account_roles: _,
+            accounts_by_role: _,
             oracle_feeds: _,
             oracle_observations: _,
             oracle_history: _,
@@ -26845,6 +26881,7 @@ impl WorldTransaction<'_, '_> {
         self.viral_campaign_budget.apply();
         self.viral_reward_budget.apply();
         self.account_roles.apply();
+        self.accounts_by_role.apply();
         self.uaid_dataspaces.apply();
         self.axt_policies.apply();
         self.axt_handle_counters.apply();
@@ -26991,6 +27028,20 @@ impl WorldTransaction<'_, '_> {
         }
         true
     }
+    /// Change both orientations inside the same MV transaction. Return the
+    /// previous canonical membership using the storage API's convention.
+    pub(crate) fn insert_role_assignment(&mut self, key: RoleIdWithOwner) -> Option<()> {
+        self.accounts_by_role
+            .insert((key.id.clone(), key.account.clone()), ());
+        self.account_roles.insert(key, ())
+    }
+
+    pub(crate) fn remove_role_assignment(&mut self, key: RoleIdWithOwner) -> Option<()> {
+        self.accounts_by_role
+            .remove((key.id.clone(), key.account.clone()));
+        self.account_roles.remove(key)
+    }
+
     /// Remove all [`Role`]s from the [`Account`]
     pub fn remove_account_roles(&mut self, account: &AccountId) {
         let roles_to_remove = self
@@ -26998,7 +27049,7 @@ impl WorldTransaction<'_, '_> {
             .map(|role| RoleIdWithOwner::new(account.clone(), role.clone()))
             .collect::<Vec<_>>();
         for role in roles_to_remove {
-            self.account_roles.remove(role);
+            self.remove_role_assignment(role);
         }
     }
     #[cfg(any(test, feature = "iroha-core-tests"))]
@@ -44881,11 +44932,8 @@ impl StateTransaction<'_, '_> {
         self.perm_cache.mark_accounts_dirty(accounts);
     }
     pub(crate) fn accounts_with_role(&self, role: &RoleId) -> Vec<AccountId> {
-        self.world
-            .account_roles
-            .iter()
-            .filter(|(rid, ())| rid.id == *role)
-            .map(|(rid, ())| rid.account.clone())
+        index_members(&self.world.accounts_by_role, role)
+            .cloned()
             .collect()
     }
     /// Return the deterministic identity of the current direct/internal execution slot.
@@ -47630,6 +47678,8 @@ mod npos_effect_application_tests {
 }
 #[cfg(test)]
 mod event_carrier_tests;
+#[cfg(test)]
+mod role_membership_tests;
 #[cfg(test)]
 #[path = "state/sorafs_authority_closure_index_tests.rs"]
 mod sorafs_authority_closure_index_tests;

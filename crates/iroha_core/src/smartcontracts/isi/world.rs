@@ -17830,15 +17830,7 @@ pub mod isi {
         ) -> Result<(), Error> {
             let role_id = self.object().clone();
             super::sorafs_authority::guard_role_mutation(&state_transaction.world, &role_id)?;
-            let accounts_with_role = state_transaction
-                .world
-                .account_roles
-                .iter()
-                .map(|(role, ())| role)
-                .filter(|role| role.id.eq(&role_id))
-                .map(|role| &role.account)
-                .cloned()
-                .collect::<Vec<_>>();
+            let accounts_with_role = state_transaction.accounts_with_role(&role_id);
             for account_id in accounts_with_role {
                 let revoke = Revoke::account_role(role_id.clone(), account_id);
                 revoke.execute(authority, state_transaction)?

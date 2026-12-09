@@ -208,11 +208,10 @@ fn create_implicit_account(
         let role_key = RoleIdWithOwner::new(destination.clone(), role.clone());
         if state_transaction
             .world
-            .account_roles
-            .insert(role_key.clone(), ())
+            .insert_role_assignment(role_key.clone())
             .is_some()
         {
-            state_transaction.world.account_roles.remove(role_key);
+            state_transaction.world.remove_role_assignment(role_key);
             state_transaction.world.accounts.remove(destination.clone());
             return Err(AccountAdmissionError::DefaultRoleError(
                 AccountAdmissionDefaultRoleError {

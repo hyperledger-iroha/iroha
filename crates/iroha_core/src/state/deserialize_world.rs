@@ -9292,6 +9292,7 @@ fn decode_world_fields(
         roles,
         account_permissions,
         account_roles,
+        accounts_by_role: Storage::default(),
         oracle_feeds,
         oracle_observations,
         oracle_history,
@@ -10073,6 +10074,7 @@ fn parse_world(
             })?;
     }
     world.rebuild_domain_owner_index();
+    world.rebuild_role_members();
     world
         .rebuild_account_identity_indexes()
         .map_err(|message| json::Error::InvalidField {

@@ -329,3 +329,53 @@ fn flat_projection_retains_member_preimages_without_touching_neighbours() {
     assert_eq!(previous.get(&(8, 1)), None);
     assert_eq!(previous.get(&(9, 3)), Some(&()));
 }
+
+#[test]
+fn role_members_follow_rollback_restore_and_tip_replacement() {
+    let alice = iroha_test_samples::ALICE_ID.clone();
+    let bob = iroha_test_samples::BOB_ID.clone();
+    let id: RoleId = "operators".parse().unwrap();
+    let other: RoleId = "readers".parse().unwrap();
+    let mut live = World::new();
+    live.grant_role_for_tests(alice.clone(), id.clone());
+    live.grant_role_for_tests(bob.clone(), other.clone());
+    {
+        let mut block = live.block();
+        {
+            let mut tx = block.transaction_without_telemetry(LaneConfig::default(), 0);
+            tx.remove_account_roles(&alice);
+            assert!(index_members(&tx.accounts_by_role, &id).next().is_none());
+        }
+        let mut tx = block.transaction_without_telemetry(LaneConfig::default(), 0);
+        assert_eq!(
+            index_members(&tx.accounts_by_role, &id).collect::<Vec<_>>(),
+            vec![&alice]
+        );
+        tx.remove_account_roles(&alice);
+        tx.insert_role_assignment(RoleIdWithOwner::new(bob.clone(), id.clone()));
+        tx.apply();
+        block.commit();
+    }
+    let mut reopened = World::new();
+    reopened.account_roles = restored(&live.account_roles);
+    reopened.rebuild_role_members();
+    assert_eq!(
+        encoded(&live.accounts_by_role),
+        encoded(&reopened.accounts_by_role)
+    );
+    let view = reopened.view();
+    assert_eq!(
+        index_members(&view.accounts_by_role, &id).collect::<Vec<_>>(),
+        vec![&bob]
+    );
+    drop(view);
+    let replacement = reopened.block_and_revert();
+    assert_eq!(
+        index_members(&replacement.accounts_by_role, &id).collect::<Vec<_>>(),
+        vec![&alice]
+    );
+    assert_eq!(
+        index_members(&replacement.accounts_by_role, &other).collect::<Vec<_>>(),
+        vec![&bob]
+    );
+}

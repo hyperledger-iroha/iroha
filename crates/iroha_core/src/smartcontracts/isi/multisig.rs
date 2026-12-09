@@ -912,22 +912,35 @@ fn rekey_account_id(
             .roles
             .insert(new_multisig_role.clone(), role);
     }
-    let mut role_updates = Vec::new();
-    for (role_id, ()) in state_transaction.world.account_roles.iter() {
-        let mut updated = role_id.clone();
+    // Only the moving account and holders of the renamed role can change.
+    // The intersection must be rewritten once, updating both components.
+    let mut assignments: BTreeSet<_> = state_transaction
+        .world
+        .account_roles_iter(old_account)
+        .map(|id| crate::role::RoleIdWithOwner::new(old_account.clone(), id.clone()))
+        .collect();
+    if old_multisig_role != new_multisig_role {
+        assignments.extend(
+            state_transaction
+                .accounts_with_role(&old_multisig_role)
+                .into_iter()
+                .map(|account| {
+                    crate::role::RoleIdWithOwner::new(account, old_multisig_role.clone())
+                }),
+        );
+    }
+    for key in assignments {
+        let mut updated = key.clone();
         if updated.account == *old_account {
             updated.account = new_account.clone();
         }
         if updated.id == old_multisig_role {
             updated.id = new_multisig_role.clone();
         }
-        if &updated != role_id {
-            role_updates.push((role_id.clone(), updated));
+        if updated != key {
+            state_transaction.world.remove_role_assignment(key);
+            state_transaction.world.insert_role_assignment(updated);
         }
-    }
-    for (old_key, new_key) in role_updates {
-        state_transaction.world.account_roles.remove(old_key);
-        state_transaction.world.account_roles.insert(new_key, ());
     }
     for asset_id in assets_to_move {
         // Rekey has its own verified authority, but its quantity-source owner is
@@ -8323,5 +8336,56 @@ seiyaku TriggerDispatch { permission Admin;
                 ))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn rekey_moves_both_role_prefixes_and_their_intersection_once() {
+        use iroha_crypto::Algorithm;
+        let account =
+            |seed| new_account_id(&KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519));
+        let old = account(21);
+        let new = account(22);
+        let other = account(23);
+        let world = World::with(
+            [],
+            [
+                Account::new(old.clone()).build(&old),
+                Account::new(other.clone()).build(&old),
+            ],
+            [],
+        );
+        tx!(state, block, tx, world, "role-prefix-rekey");
+        let source = multisig_role_for(None, &old);
+        let target = multisig_role_for(None, &new);
+        let shared: RoleId = "shared".parse().unwrap();
+        for id in [&source, &shared] {
+            Register::role(Role::new(id.clone(), old.clone()))
+                .execute(&old, &mut tx)
+                .unwrap();
+            Grant::account_role(id.clone(), other.clone())
+                .execute(&old, &mut tx)
+                .unwrap();
+        }
+        rekey_account_id(&mut tx, &old, &new, None).unwrap();
+        assert!(tx.accounts_with_role(&source).is_empty());
+        assert!(tx.world.account_roles_iter(&old).next().is_none());
+        let expected = BTreeSet::from([new.clone(), other.clone()]);
+        for id in [&target, &shared] {
+            assert_eq!(
+                tx.accounts_with_role(id)
+                    .into_iter()
+                    .collect::<BTreeSet<_>>(),
+                expected
+            );
+        }
+        for owner in [&new, &other] {
+            assert_eq!(
+                tx.world
+                    .account_roles_iter(owner)
+                    .cloned()
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([target.clone(), shared.clone()])
+            );
+        }
     }
 }
