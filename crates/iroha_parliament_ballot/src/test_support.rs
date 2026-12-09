@@ -512,7 +512,7 @@ pub(crate) fn signed_fixture_ballot(
             .unwrap();
     let target =
         stamp_payload_digest_encoded_v1(&authorization, context.encoded_context()).unwrap();
-    let envelope = fixture_envelope_v1(&authorization, offset_nonce(236_659_590)).unwrap();
+    let envelope = fixture_envelope_v1(&authorization, offset_nonce(53_285_805)).unwrap();
     assert!(
         iroha_data_model::governance::anonymous_ballot::digests::verify_stamp_encoded_v1(
             &authorization,
