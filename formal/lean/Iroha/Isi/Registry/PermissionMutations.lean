@@ -3,7 +3,8 @@ import Iroha.Isi.Registry.PermissionPolicy
 /-!
 # Successful permission and role mutations
 
-`guards` enumerates Initial admission before the ordered native guards. The SoraFS service
+`guards` enumerates Initial admission before the ordered native guards. A grant of an existing
+role in the reserved multisig namespace is refused; revocation of one stays open. The SoraFS service
 guard is evaluated again when registration auto-grants the role. Unregister traverses a snapshot of
 the same membership table it removes from. The inner removal therefore always finds its entry,
 and its SoraFS guard reads the same role until the final deletion. The pointwise filter is the
@@ -29,7 +30,9 @@ def Cmd.admission (c : Cmd) (who : AccountId) (w : World State) : Guards :=
   | .membership give _ r =>
     let ps := w.fam.names.ordered ((w.authz.rolePerms r).getD [])
     ps.flatMap (deploymentGuard w who) ++ ps.flatMap (entryGuard w who) ++
-    [(w.fam.special.contractContext.isNone,.unauthorized),(w.fam.genesis || member w.authz r who, .unauthorized),
+    [(w.fam.special.contractContext.isNone,.unauthorized),
+     (!(give && reservedRole w.fam r && (w.authz.rolePerms r).isSome),.unauthorized),
+     (w.fam.genesis || member w.authz r who, .unauthorized),
      ((w.authz.rolePerms r).isSome,.unauthorized)] ++
     ps.flatMap (fun p => delegationGuards w who (Fee.normalizeRoleToken p) true ⟨exchange give,none⟩)
   | .content give r p =>

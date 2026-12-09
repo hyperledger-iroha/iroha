@@ -215,7 +215,6 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn reconcile_multisig_transition(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_state_from_policy(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn persist_multisig_account_state(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn configure_roles(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_public_lane(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_governance(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn replace_account_id_in_oracle(",
@@ -34745,6 +34744,8 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn approved_weight_by_subject(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn upsert_subject_approval(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn spec_authorizes(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn spec_contains_signatory_subject(",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn check_multisig("
    ],
    "obligations": [
@@ -35094,8 +35095,8 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn resolve_signatory_account(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_spec(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_home_domain(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn multisig_role_for(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn account_role_suffix(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn spec_authorizes(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn spec_contains_signatory_subject(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig_fee_proposal.rs::pub fn fee_proposal_key_is_unused",
     "crates/iroha_core/src/smartcontracts/isi/multisig_fee_proposal.rs::fn validate_registered_account_state",
@@ -35196,7 +35197,6 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn reconcile_multisig_transition(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn persist_multisig_account_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn materialize_missing_signatory_accounts(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn configure_roles(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for Register<Account> {"
    ],
    "obligations": [
@@ -36109,7 +36109,6 @@
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn persist_multisig_account_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn require_no_outstanding_proposals(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn materialize_missing_signatory_accounts(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn configure_roles(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn initial_accounts_share_active_lineage(",
     "crates/iroha_core/src/executor_initial_permission_authority.rs::fn can_replace_account_controller_initial("
    ],

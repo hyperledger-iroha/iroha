@@ -78,7 +78,7 @@ theorem scan_ok {c : Preflight.Codec} {w : World Preflight.State} {old new home}
   have done : plan.assets = Preflight.held w.fam w.ledger old := by
     split at h
     all_goals
-      iterate 4
+      iterate 3
         first
           | (cases h; rfl)
           | (obtain ⟨_,_,h'⟩ := bind_ok h; replace h := h'; clear h')

@@ -168,7 +168,6 @@ isi "iroha.custom" / "Register" where
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn reconcile_multisig_transition(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn persist_multisig_account_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn materialize_missing_signatory_accounts(",
-    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn configure_roles(",
     "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for Register<Account> {"]
   model := exec
   characterization := [exec_ok]

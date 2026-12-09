@@ -100,7 +100,7 @@ theorem exec_within (run : Executor x) {fx : Effects} (hf : fx.fam = true)
   · exact Prog.Within.pure _
   · exact MultisigExecute.commit_within run hf good _ _ _ _ _
 
-/-- Only the account itself, one of its signatories or a holder of its signatory role votes. -/
+/-- Only the account itself or one of its signatories votes. -/
 theorem authority {run : Executor x} {c dec fee who owner i hash w v}
     (h : (exec run c dec fee who owner i hash).run w = .ok ((),v)) :
     qualified c w.fam.approval w.authz who owner = true :=
@@ -164,6 +164,8 @@ isi "iroha.custom" / "Approve" where
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn store_multisig_proposal_state(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn approved_weight_by_subject(",
     "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn upsert_subject_approval(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn spec_authorizes(",
+    "crates/iroha_core/src/smartcontracts/isi/multisig.rs::fn spec_contains_signatory_subject(",
     "crates/iroha_core/src/runtime/deferred_consent.rs::pub(crate) fn check_multisig("]
   model := exec
   characterization := [exec_ok]

@@ -58,10 +58,10 @@ theorem single_ledger {c who old new r k} {m v : World State}
   split at hn
   · obtain ⟨_,x,h1,h2⟩ := bind_ok_iff.1 hn
     have a : x.ledger = m.ledger := by rw [modifyFam_ok_iff.1 h1]; rfl
-    exact (quiet (reconcile_none ..) h2).trans a
+    exact (quiet (reconcile_none c.members who new r) h2).trans a
   · obtain ⟨_,x,h1,h2⟩ := bind_ok_iff.1 hn
     have a : x.ledger = m.ledger := by rw [(pure_ok_iff.1 h1).2]; rfl
-    exact (quiet (reconcile_none ..) h2).trans a
+    exact (quiet (reconcile_none c.members who new r) h2).trans a
 
 theorem replaced_distinct {c who old target} {w v : World State} (h : Replaced c who old target w v) :
     old ≠ c.members.account target := fun e => h.1.changes e.symm

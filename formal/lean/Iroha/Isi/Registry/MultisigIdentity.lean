@@ -37,17 +37,12 @@ structure Codecs where
   i105 : AccountId → Option String
   hashText : AccountId → String
 
+/-- No role name is derived from a multisig: membership and authority come from the row's
+specification alone (`specs/multisig_proposal_occurrences.md`, Authority). -/
 structure Names where
   rows : Nat → Option Bytes
   metadataSpec : AccountId → Option Bytes
   metadataHome : AccountId → Option Bytes
-  /-- Interned RoleId and DomainId canonical encodings. -/
-  roleId : String → RoleId
-  domainText : Nat → String
-
-def role (c : Codecs) (s : Names) (home : Option Nat) (a : AccountId) : RoleId :=
-  let suffix := ((c.i105 a).filter (fun str => str.utf8ByteSize ≤ 128)).getD (c.hashText a)
-  s.roleId ("MULTISIG_SIGNATORY/" ++ (home.map s.domainText).getD "domainless" ++ "/" ++ suffix)
 
 def encodedMembers (c : Codecs) (spec : AccountSpec) : List (Key × UInt8) :=
   (spec.members.filterMap (fun (a,w) => ((c.single a).bind c.parts).map (·,w))).mergeSort

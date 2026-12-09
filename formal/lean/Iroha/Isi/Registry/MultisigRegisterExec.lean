@@ -89,7 +89,7 @@ def derived (c : Codec) (i : Args) (w : World Whole.State) : Check Ready := do
   check (Multisig.candidates c.multisig i.account w.fam.proposals).isEmpty .unauthorized
   return ⟨next,next⟩
 
-/-- First native record, signatories and roles of the registered account. -/
+/-- First native record and signatories of the registered account. No role is written. -/
 def members (c : Codec) (who : AccountId) (r : Native.Record) : Prog Whole.State Unit := do
   modifyFam (refreshSigners c)
   (do Members.store c.members none r

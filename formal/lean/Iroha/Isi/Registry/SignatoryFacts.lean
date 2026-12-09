@@ -71,8 +71,11 @@ theorem membership_within (c e who sgn r) : (membership c e who sgn r).Within Me
     refine Prog.Within.bind (readResult_within _ _) (fun o => ?_)
     refine Prog.Within.bind (Members.registers_within _ _ _) (fun _ => ?_)
     refine Prog.Within.bind Prog.Within.view (fun m => ?_)
-    exact Prog.Within.bind (readResult_within _ _) (fun _ => Members.liftRoles _)
-  | remove k => exact Members.liftRoles _
+    exact Prog.Within.bind (readResult_within _ _) (fun _ =>
+      Prog.Within.bind (readResult_within _ _) (fun _ => Prog.Within.pure _))
+  | remove k =>
+    unfold membership
+    exact Prog.Within.bind Prog.Within.view (fun _ => Prog.Within.require _ _)
   | quorum q nz => exact Prog.Within.pure _
 
 theorem members_within (c e who r) : (members c e who r).Within bounds := by

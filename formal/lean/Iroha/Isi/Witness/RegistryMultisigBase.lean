@@ -18,8 +18,7 @@ def identityCodecs : Codecs :=
    fun a => a.id, fun _ => none, fun _ => "h"⟩
 
 def identityNames : Names :=
-  ⟨fun k => if k = 100 then some [1] else none, fun _ => none, fun _ => none, fun _ => ⟨5⟩,
-   fun _ => "wonderland"⟩
+  ⟨fun k => if k = 100 then some [1] else none, fun _ => none, fun _ => none⟩
 
 /-- The proposal created by `proposeArgs` (see `RegistryMultisig`) with approvals `rest`. -/
 def msProposal0 : Multisig.Proposal :=

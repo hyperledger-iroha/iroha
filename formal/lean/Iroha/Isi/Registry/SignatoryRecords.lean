@@ -35,13 +35,14 @@ theorem membership_native {c e who sgn r} {w v : World Members.State}
   cases e with
   | add k =>
     simp only [membership,bind_ok_iff,view_ok_iff,readResult_ok] at h
-    obtain ⟨_,_,⟨rfl,rfl⟩,o,_,⟨_,rfl⟩,⟨⟩,m,hm,_,_,⟨rfl,rfl⟩,_,_,⟨_,rfl⟩,hl⟩ := h
-    obtain ⟨x,_,rfl⟩ := Whole.lift_ok.1 hl
-    have keep := registers_native hm
-    exact keep
+    obtain ⟨_,_,⟨rfl,rfl⟩,o,_,⟨_,rfl⟩,⟨⟩,m,hm,_,_,⟨rfl,rfl⟩,_,_,⟨_,rfl⟩,_,_,⟨_,rfl⟩,hp⟩ := h
+    rw [(pure_ok_iff.1 hp).2]
+    exact registers_native hm
   | remove k =>
-    obtain ⟨x,_,rfl⟩ := Whole.lift_ok.1 h
-    rfl
+    obtain ⟨_,_,hv,g⟩ := bind_ok_iff.1 (show (view >>= fun x =>
+      require (x.ledger.account sgn) .notFound : Prog Members.State Unit).run w = .ok ((),v) from h)
+    obtain ⟨rfl,rfl⟩ := view_ok_iff.1 hv
+    rw [(require_ok_iff.1 g).2]
   | quorum q nz => rw [(pure_ok_iff.1 h).2]
 
 theorem done_native {c e who r} {m n : World Whole.State} (h : MembersDone c e who r m n) :

@@ -114,12 +114,11 @@ def store (c : Codec) (prior : Option Native.Record) (r : Native.Record) : Prog 
 def reconcile (c : Codec) (who active : AccountId) (prior target : Option Native.Record) :
     Prog State Unit := do
   let w ← view
-  let home := (prior.bind (·.home)).orElse (fun _ => target.bind (·.home))
   let roleWorld : Roles.W := ⟨w.ledger,w.authz,w.fam.roles⟩
-  let old ← readResult (Roles.resolve roleWorld (memberIds prior))
-  let new ← readResult (Roles.resolve roleWorld (memberIds target))
+  -- Both specifications' signatories must resolve. No role is revoked or configured.
+  let _ ← readResult (Roles.resolve roleWorld (memberIds prior))
+  let _ ← readResult (Roles.resolve roleWorld (memberIds target))
   if prior.isSome then
-    (Roles.commit (fun v => Roles.removePrior c.role v who active home old new target.isNone)).lift rolesLens
     if target.isNone then
       let m ← view
       let s ← readResult (sync c m.fam prior none)
@@ -132,9 +131,8 @@ def reconcile (c : Codec) (who active : AccountId) (prior target : Option Native
   if let some r := target then
     store c prior r
     let m ← view
-    let owner ← readResult (domainOwner m.fam r.home r.account)
-    (Roles.commit (fun v => Roles.configure c.role v owner r.account r.home
-      (r.spec.signatories.map Prod.fst))).lift rolesLens
+    -- The owner of the home domain must resolve; it gains no role.
+    let _ ← readResult (domainOwner m.fam r.home r.account)
 
 def finish (c : Codec) (who old active : AccountId) (prior : Option Native.Record)
     (target : Admission.Controller) : Prog State Unit := do

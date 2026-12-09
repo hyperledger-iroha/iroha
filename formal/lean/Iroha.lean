@@ -631,7 +631,6 @@ import Iroha.Isi.Registry.MultisigRegisterCatalog
 import Iroha.Isi.Registry.MultisigRegisterExec
 import Iroha.Isi.Registry.MultisigRegisterExisting
 import Iroha.Isi.Registry.MultisigRegisterTakeover
-import Iroha.Isi.Registry.MultisigRoleConfig
 import Iroha.Isi.Registry.MultisigTerminal
 import Iroha.Isi.Registry.Peer
 import Iroha.Isi.Registry.PermissionAuthority
