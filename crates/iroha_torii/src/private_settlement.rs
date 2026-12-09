@@ -3533,6 +3533,10 @@ fn bundle_receipt_v1(app: &SharedAppState, bundle_id: Hash) -> Response {
 }
 
 #[cfg(test)]
+#[path = "private_settlement_padding_class_tests.rs"]
+mod padding_class_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use iroha_crypto::{Algorithm, HashOf, KeyPair};
