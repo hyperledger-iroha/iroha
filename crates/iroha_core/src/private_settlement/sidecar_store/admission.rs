@@ -582,7 +582,7 @@ mod tests {
     /// OS entropy), so the audit policy digest, and with it the bundle id,
     /// differ between calls. Alignment keeps the bundle id.
     fn aligned_upload_from(
-        mut restricted: SidecarFixtureV1,
+        restricted: SidecarFixtureV1,
         caller_selected_root: bool,
     ) -> AlignedUploadV1 {
         let initial_commitments = restricted
@@ -610,6 +610,45 @@ mod tests {
         )
         .expect("other valid pool frontier");
         assert_ne!(other_head.root(), pool.root());
+        align_restricted_to_head(
+            restricted,
+            governance,
+            pool,
+            other_head,
+            caller_selected_root,
+        )
+    }
+
+    /// As [`aligned_upload_from`], but extending the head of `committed`'s pool instead of a
+    /// head bootstrapped under `restricted`'s own governance. The upload's pool, head and pool
+    /// governance digest are then `committed`'s; `governance` keeps the projection of
+    /// `restricted`'s own governance.
+    fn aligned_upload_extending(
+        restricted: SidecarFixtureV1,
+        committed: &AlignedUploadV1,
+    ) -> AlignedUploadV1 {
+        let governance = PrivateSettlementPoolGovernanceProjectionV1::from_restricted(
+            &restricted.pool_governance,
+        )
+        .expect("fixture governance projection");
+        align_restricted_to_head(
+            restricted,
+            governance,
+            committed.pool.clone(),
+            committed.other_head.clone(),
+            false,
+        )
+    }
+
+    /// Rebind `restricted` to extend `pool`, naming `other_head`'s root as the successor when
+    /// `caller_selected_root`, and re-sign its availability certificate.
+    fn align_restricted_to_head(
+        mut restricted: SidecarFixtureV1,
+        governance: PrivateSettlementPoolGovernanceProjectionV1,
+        pool: PrivateSettlementPoolStateV1,
+        other_head: PrivateSettlementPoolStateV1,
+        caller_selected_root: bool,
+    ) -> AlignedUploadV1 {
         let successor = pool
             .successor(&restricted.sidecar.payload.statement.output_commitments)
             .expect("fixture successor frontier");
@@ -1803,6 +1842,123 @@ mod tests {
                     0
                 ),
                 "{label}: refused under the committed revision"
+            );
+        }
+    }
+
+    /// Fresh admission refuses, at the audit policy digest binding of the committed governance,
+    /// a self-consistent substitute policy on an upload that extends the committed head of the
+    /// pool. The World is the committed upload's, unlike the substitute's own pool in
+    /// `substituted_policy_body_is_refused_before_precheck_and_proof`, so the pool's governance
+    /// digest and every head, replay and asset binding gate admit the substitute. Admission
+    /// reports every refusal as `NotAdmissible`. A control pins this refusal to the binding: it
+    /// changes only the projection's audit policy digest to the substitute's, which entitles the
+    /// same upload in the same World. No chain holds that control projection, whose governance
+    /// digest commits to the committed policy; it only isolates the field.
+    #[test]
+    fn substitute_extending_the_committed_head_is_refused_at_the_policy_digest_binding() {
+        use crate::private_settlement::{
+            sidecar_store::tests::{other_capsule_padding, sidecar_fixture_with_padding},
+            state::PrivateSettlementStateErrorV1,
+        };
+
+        let committed = aligned_upload();
+        let (world, key) = world_with_pool(&committed, committed.pool.clone());
+        assert_eq!(
+            admit_counting(&world, &committed.material, Ok(()), true),
+            (Ok(()), 1, 1),
+            "the committed upload is admitted"
+        );
+        let committed_policy = &committed.material.audit_policy;
+        let committed_statement = &committed.material.statement;
+        for (label, fixture) in [
+            (
+                "another class",
+                sidecar_fixture_with_padding(other_capsule_padding(
+                    committed_policy.body.capsule_padding,
+                )),
+            ),
+            ("the same class", sidecar_fixture()),
+        ] {
+            let substitute = aligned_upload_extending(fixture, &committed);
+            let material = &substitute.material;
+            let policy = &material.audit_policy;
+            material.validate().expect("a self-consistent substitute");
+            assert_ne!(
+                policy.policy_digest, committed_policy.policy_digest,
+                "{label}"
+            );
+            assert_eq!(
+                (
+                    &policy.body.dataspace_id,
+                    &policy.body.policy_id,
+                    &policy.body.revision,
+                    &policy.body.key_epoch,
+                    &policy.body.activation_height,
+                    &policy.body.retirement_height,
+                ),
+                (
+                    &committed_policy.body.dataspace_id,
+                    &committed_policy.body.policy_id,
+                    &committed_policy.body.revision,
+                    &committed_policy.body.key_epoch,
+                    &committed_policy.body.activation_height,
+                    &committed_policy.body.retirement_height,
+                ),
+                "{label}: the committed revision's lineage and lifetime"
+            );
+            let statement = &material.statement;
+            assert_eq!(
+                (
+                    &statement.route,
+                    &statement.pool_id,
+                    &statement.asset_binding_commitment,
+                    &statement.old_epoch,
+                    &statement.old_root,
+                    &material.manifest.authority_context_height,
+                ),
+                (
+                    &committed_statement.route,
+                    &committed_statement.pool_id,
+                    &committed_statement.asset_binding_commitment,
+                    &committed_statement.old_epoch,
+                    &committed_statement.old_root,
+                    &committed.material.manifest.authority_context_height,
+                ),
+                "{label}: extends the committed head of the same pool"
+            );
+            assert_eq!(
+                admit_counting(&world, material, Ok(()), true),
+                (
+                    Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible),
+                    0,
+                    0
+                ),
+                "{label}: refused under the committed governance"
+            );
+            let height = material.manifest.authority_context_height;
+            assert_eq!(
+                committed
+                    .governance
+                    .validate_against_policy_at(policy, height),
+                Err(PrivateSettlementStateErrorV1::PoolGovernance),
+                "{label}"
+            );
+            let mut naming_substitute = committed.governance.clone();
+            naming_substitute.audit_policy_digest = policy.policy_digest;
+            assert_eq!(
+                naming_substitute.validate_against_policy_at(policy, height),
+                Ok(()),
+                "{label}: only the audit policy digest differs"
+            );
+            let (mut control, _) = world_with_pool(&committed, committed.pool.clone());
+            control
+                .private_settlement_governance
+                .insert(key, naming_substitute);
+            assert_eq!(
+                admit_counting(&control, material, Ok(()), true),
+                (Ok(()), 1, 1),
+                "{label}: entitled once the projection names its policy digest"
             );
         }
     }
