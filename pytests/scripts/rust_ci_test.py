@@ -209,11 +209,9 @@ def test_native_filesystem_owner_selects_real_custody_consumers() -> None:
     # impacted, its library dependants are not); this selection then narrows to
     # iroha_config_base, iroha_derive, iroha_fs, iroha_operation_journal and iroha_telemetry.
     assert result.lane_packages["foundation"] == (
-        "build-support", "iroha_config_base", "iroha_crypto", "iroha_derive", "iroha_fhe",
-        "iroha_fs", "iroha_i18n", "iroha_macro", "iroha_measurement", "iroha_model_base",
-        "iroha_operation_journal", "iroha_petal", "iroha_primitives", "iroha_primitives_derive",
-        "iroha_schema", "iroha_schema_derive", "iroha_telemetry", "iroha_version", "mv",
-        "norito", "norito_derive",
+        "iroha_config_base", "iroha_crypto", "iroha_derive", "iroha_fs", "iroha_macro",
+        "iroha_model_base", "iroha_operation_journal", "iroha_primitives",
+        "iroha_primitives_derive", "iroha_telemetry", "iroha_version",
     )
     assert "iroha_storage_client" in result.lane_packages["services"]
     assert "iroha_deploy" in result.lane_packages["node"]

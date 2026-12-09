@@ -139,6 +139,13 @@ boundaries can refresh it. Release source seals bind each candidate's lock to
 its own artifacts. Schema 4 retains source-budget records only as authenticated
 history; candidate source files have no line-count limits.
 
+For the one-time promotion from main commit
+`fbe677b98ed309808074ec5a0a8a16de2a0c2286`, a reachable single-parent snapshot
+can carry the lineage through an exact `Iroha-Source-Commit` Git trailer. The
+full source commit must descend from the pinned lock anchor and have the same
+complete Git tree as the snapshot. Full-history checkouts must retain the
+source commit locally. The historical ancestry checks still apply.
+
 The anchor's OpenPGP issuer fingerprint is structural metadata bound by the
 pinned commit object. No trusted public key is part of this contract, so the
 guard does **not** claim cryptographic signer authentication. It disables Git

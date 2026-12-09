@@ -710,13 +710,13 @@ DIRECT_PYTHON_POLICY="$(
     "${IROHA_PRIVACY_AUTHENTICATED_CARGO_HOME}" \
     "${IROHA_PRIVACY_AUTHENTICATED_CARGO_HOME_DIRECTORY_STATE}" \
     "${DIRECT_PYTHON_POLICY_PATH}" \
-    "1.14.1"
+    "1.15.0"
 )"
 expect_wrapper_rejection \
   "Python-build policy marker is not exactly authenticated" \
   env \
   IROHA_PRIVACY_AUTHENTICATED_PYO3_PYTHON="${DIRECT_PYTHON_POLICY_PATH}" \
-  IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION=1.14.1 \
+  IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION=1.15.0 \
   IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY="${DIRECT_PYTHON_POLICY}-near-miss" \
   PYO3_PYTHON="${DIRECT_PYTHON_POLICY_PATH}" \
   IROHA_PYTHON_SKIP_RUNTIME_LINK=1 \
@@ -2126,7 +2126,7 @@ printf '%s\n' \
   'if [[ "${1:-}" == "-c" ]]; then echo "3.12"; exit 0; fi' \
   'if [[ "${1:-}" == "-I" && "${2:-}" == "--version" ]]; then echo "Python 3.12.0"; exit 0; fi' \
   'if [[ "${1:-}" == "-I" && "${2:-}" == "-c" ]]; then' \
-  '  case "${3:-}" in *"version(\"maturin\")"*) echo "1.14.1" ;; *) echo "3.12" ;; esac' \
+  '  case "${3:-}" in *"version(\"maturin\")"*) echo "1.15.0" ;; *) echo "3.12" ;; esac' \
   '  exit 0' \
   'fi' \
   '# BEGIN explicitly inert source-pin dispatch control.' \
@@ -2208,7 +2208,7 @@ printf '%s\n' \
   '        [[ -n "${sdk_output:-}" && -d "${sdk_output}" ]] || exit 105' \
   '        printf "%s\n" "fake fresh pure SDK wheel" >"${sdk_output}/iroha_python-0.0.0-py3-none-any.whl"' \
   '        ;;' \
-  '      *" -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir install --no-compile --no-deps --no-index --force-reinstall "*)' \
+  '      *" -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir install --no-compile --no-deps --no-index --no-build-isolation --force-reinstall "*)' \
   '        [[ "${isolated_bytecode_disabled}" == "1" ]] || { echo "private wheel pip install must disable bytecode" >&2; exit 119; }' \
   '        sdk_wheel="${!#}"' \
   '        native_index=$(($# - 1))' \
@@ -2276,6 +2276,7 @@ printf '%s\n' \
   '    if [[ "${FAKE_MATURIN_REORDER_CARGO:-0}" != "1" ]]; then' \
   '      "${metadata_environment_command[@]}" cargo metadata --format-version 1 --manifest-path "${metadata_manifest}" --locked --offline' \
   '    fi' \
+  '    "${metadata_environment_command[@]}" cargo tree --manifest-path "${metadata_manifest}" --edges normal,build,dev --prefix none --format "{p}|{f}" --color never --locked --offline --target all' \
   '    case "${IROHA_PRIVACY_AUTHENTICATED_RUST_TOOLCHAIN_SELECTOR:-}" in' \
   '      1.99.1-aarch64-apple-darwin) host_triple="aarch64-apple-darwin"; maturin_host_kind="darwin" ;;' \
   '      1.99.1-x86_64-unknown-linux-gnu) host_triple="x86_64-unknown-linux-gnu"; maturin_host_kind="linux" ;;' \
@@ -2321,10 +2322,10 @@ printf '%s\n' \
   '      [[ "${omit_policy}" == "CARGO_ENCODED_RUSTFLAGS" ]] || rustc_environment+=("CARGO_ENCODED_RUSTFLAGS=${encoded_rustflags}")' \
   '      [[ "${omit_policy}" == "MACOSX_DEPLOYMENT_TARGET" ]] || rustc_environment+=("MACOSX_DEPLOYMENT_TARGET=${macosx_deployment_target}")' \
   '      "${rustc_environment_command[@]}" "${rustc_environment[@]}" \' \
-  '        "${cargo_program}" rustc --jobs 1 --profile "${rustc_profile}" --target-dir "${CARGO_TARGET_DIR}" --message-format "${rustc_message_format}" --locked --offline --manifest-path "${rustc_manifest}" --lib -- -C "${rustc_link_arg}"' \
+  '        "${cargo_program}" rustc --jobs 1 --profile "${rustc_profile}" --target-dir "${CARGO_TARGET_DIR}" --message-format "${rustc_message_format}" --locked --offline --manifest-path "${rustc_manifest}" --lib --crate-type cdylib -- -C strip=none -C "${rustc_link_arg}"' \
   '    elif [[ "${FAKE_MATURIN_SKIP_RUSTC:-0}" != "1" ]]; then' \
   '      "${rustc_environment_command[@]}" "${rustc_environment[@]}" \' \
-  '        "${cargo_program}" rustc --jobs 1 --profile "${rustc_profile}" --target-dir "${CARGO_TARGET_DIR}" --message-format "${rustc_message_format}" --locked --offline --manifest-path "${rustc_manifest}" --lib' \
+  '        "${cargo_program}" rustc --jobs 1 --profile "${rustc_profile}" --target-dir "${CARGO_TARGET_DIR}" --message-format "${rustc_message_format}" --locked --offline --manifest-path "${rustc_manifest}" --lib --crate-type cdylib -- -C strip=none' \
   '    fi' \
   '    if [[ "${FAKE_MATURIN_REORDER_CARGO:-0}" == "1" ]]; then' \
   '      "${metadata_environment_command[@]}" cargo metadata --format-version 1 --manifest-path "${metadata_manifest}" --locked --offline' \
@@ -2351,6 +2352,9 @@ printf '%s\n' \
   'esac' \
   >"${INTEGRATION_VENV}/bin/python"
 chmod 700 "${INTEGRATION_VENV}/bin/python"
+printf '%s\n' '#!/usr/bin/env bash' 'exec "$(dirname "$0")/python" -I -m maturin "$@"' \
+  >"${INTEGRATION_VENV}/bin/maturin"
+chmod 700 "${INTEGRATION_VENV}/bin/maturin"
 VENV_RUSTC_SHADOW_MARKER="${TEST_ROOT}/venv-rustc-shadow-executed"
 printf '%s\n' \
   '#!/usr/bin/env bash' \
@@ -3823,8 +3827,8 @@ for line in lines:
         raise SystemExit("fake Cargo transcript lacks an invocation delimiter")
     else:
         groups[-1].append(line)
-if len(groups) != 2:
-    raise SystemExit("fake Cargo did not record exactly two wrapped invocations")
+if len(groups) != 3:
+    raise SystemExit("fake Cargo did not record exactly three wrapped invocations")
 homes = []
 targets = []
 for group in groups:
@@ -3865,6 +3869,23 @@ expected_arguments = (
         "--offline",
     ],
     [
+        "tree",
+        "--manifest-path",
+        manifest_path,
+        "--edges",
+        "normal,build,dev",
+        "--prefix",
+        "none",
+        "--format",
+        "{p}|{f}",
+        "--color",
+        "never",
+        "--locked",
+        "--offline",
+        "--target",
+        "all",
+    ],
+    [
         "rustc",
         "--jobs",
         "1",
@@ -3879,7 +3900,11 @@ expected_arguments = (
         "--manifest-path",
         manifest_path,
         "--lib",
+        "--crate-type",
+        "cdylib",
         "--",
+        "-C",
+        "strip=none",
         "-C",
         "link-args=-Wl,-install_name,@rpath/iroha_native._crypto.abi3.so",
     ],
@@ -4063,10 +4088,10 @@ def checked_maturin_layout(
         raise SystemExit(
             "Maturin output directory is not one private wheel directory"
         )
-    if observed_cargo_targets != [target_path, target_path]:
+    if observed_cargo_targets != [target_path] * 3:
         raise SystemExit(
-            "Maturin target does not match both wrapped Cargo invocations: "
-            f"{observed_cargo_targets!r} != {[target_path, target_path]!r}"
+            "Maturin target does not match all wrapped Cargo invocations: "
+            f"{observed_cargo_targets!r} != {([target_path] * 3)!r}"
         )
     return target_path, wheel_path
 
@@ -4077,7 +4102,7 @@ for label, near_miss_arguments, near_miss_targets in (
     (
         "Cargo target mismatch",
         maturin,
-        [target.parent / "other" / "target"] * 2,
+        [target.parent / "other" / "target"] * 3,
     ),
     (
         "wheel output parent mismatch",
@@ -4135,7 +4160,10 @@ if arguments(8) != [
     "--no-compile",
     "--no-deps",
     "--no-index",
+    "--no-build-isolation",
     "--force-reinstall",
+    str(root / "python/norito_py"),
+    str(root / "python/iroha_torii_client"),
     str(wheel),
     str(sdk_wheel),
 ]:
@@ -4294,7 +4322,7 @@ run_maturin_policy_negative_control() {
     rustc-link-arg)
       variable_name="FAKE_MATURIN_RUSTC_LINK_ARG_NEAR_MISS"
       variable_value="1"
-      expected_failure="Maturin Cargo arguments do not match pinned 1.14.1"
+      expected_failure="Maturin Cargo arguments do not match pinned 1.15.0"
       ;;
     python-sys)
       variable_name="FAKE_MATURIN_PYTHON_SYS_NEAR_MISS"
@@ -4350,7 +4378,7 @@ run_maturin_policy_negative_control() {
     *) echo "invalid Maturin policy negative kind" >&2; exit 1 ;;
   esac
   expect_integration_failure_delta \
-    "${expected_failure}" 1 "${require_first_diagnostic}" \
+    "${expected_failure}" 2 "${require_first_diagnostic}" \
     run_python_guard_for_root "${INTEGRATION_ROOT}" \
     env \
     "${variable_name}=${variable_value}" \
@@ -4385,10 +4413,10 @@ for maturin_argument_near_miss in \
   metadata-manifest rustc-manifest rustc-profile rustc-message; do
   case "${maturin_argument_near_miss}" in
     metadata-manifest) expected_maturin_argument_delta=0 ;;
-    *) expected_maturin_argument_delta=1 ;;
+    *) expected_maturin_argument_delta=2 ;;
   esac
   expect_integration_failure_delta \
-    "Maturin Cargo arguments do not match pinned 1.14.1" \
+    "Maturin Cargo arguments do not match pinned 1.15.0" \
     "${expected_maturin_argument_delta}" 0 \
     run_python_guard_for_root "${INTEGRATION_ROOT}" \
     env \
@@ -4413,7 +4441,7 @@ for maturin_cargo_environment_near_miss in \
     rustc-present)
       expected_maturin_cargo_environment_failure=\
 "Maturin rustc must not inherit the Cargo selector environment"
-      expected_maturin_cargo_environment_delta=1
+      expected_maturin_cargo_environment_delta=2
       ;;
   esac
   expect_integration_failure_delta \
@@ -4489,7 +4517,7 @@ PATH="${PROVISION_BIN}:${PATH}" \
   export PATH
   cd "${PROVISIONED_GATE_ROOT}"
   expect_provision_failure_delta \
-    "Linux Maturin rustc environment is not exactly authenticated" 1 1 \
+    "Linux Maturin rustc environment is not exactly authenticated" 2 1 \
     env \
     FAKE_MATURIN_OMIT_POLICY=CARGO_ENCODED_RUSTFLAGS \
     INTEGRATION_CARGO_LOG="${INTEGRATION_CARGO_LOG}" \
@@ -4503,7 +4531,7 @@ grep -Fq "CARGO_HOME=${PROVISIONED_GATE_CORRIDOR}/cargo-home" \
   "${PROVISION_CARGO_LOG}"
 
 expect_failure \
-  "exactly for metadata then rustc" \
+  "exactly for metadata, tree, then rustc" \
   run_python_guard_for_root "${INTEGRATION_ROOT}" \
   env \
   FAKE_MATURIN_BYPASS_WRAPPER=1 \
@@ -4519,15 +4547,15 @@ for audit_negative in missing reordered extra; do
   case "${audit_negative}" in
     missing)
       audit_variable="FAKE_MATURIN_SKIP_RUSTC"
-      audit_expected="exactly for metadata then rustc"
+      audit_expected="exactly for metadata, tree, then rustc"
       ;;
     reordered)
       audit_variable="FAKE_MATURIN_REORDER_CARGO"
-      audit_expected="exactly for metadata then rustc"
+      audit_expected="exactly for metadata, tree, then rustc"
       ;;
     extra)
       audit_variable="FAKE_MATURIN_EXTRA_CARGO_COMMAND"
-      audit_expected="authenticated Python build permits only metadata and rustc"
+      audit_expected="authenticated Python build permits only metadata, tree, and rustc"
       ;;
   esac
   expect_failure \
@@ -4763,7 +4791,7 @@ grep -Fq 'Maturin metadata must select the authenticated Cargo wrapper' \
 grep -Fq 'Maturin rustc must not inherit the Cargo selector environment' \
   "${WRAPPER_PATH}"
 grep -Fq 'assert_authenticated_maturin_arguments' "${WRAPPER_PATH}"
-grep -Fq 'Maturin Cargo arguments do not match pinned 1.14.1' "${WRAPPER_PATH}"
+grep -Fq 'Maturin Cargo arguments do not match pinned 1.15.0' "${WRAPPER_PATH}"
 grep -Fq 'IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY' "${WRAPPER_PATH}"
 grep -Fq 'native Cargo invocation rejected an unauthenticated Python-build surface' \
   "${WRAPPER_PATH}"
@@ -4784,7 +4812,7 @@ grep -Fq 'PYO3_PYTHON="${VENV_DIR}/bin/python"' "${PYTHON_GUARD_PATH}"
 grep -Fq 'export CARGO_BUILD_JOBS=1' "${PYTHON_GUARD_PATH}"
 grep -Fq 'export CARGO_NET_OFFLINE=true' "${PYTHON_GUARD_PATH}"
 grep -Fq 'export CARGO_TARGET_DIR="${PRIVATE_CARGO_TARGET_DIR}"' "${PYTHON_GUARD_PATH}"
-grep -Fq -- '-I -m maturin build' "${PYTHON_GUARD_PATH}"
+grep -Fq -- '/bin/maturin" build'  "${PYTHON_GUARD_PATH}"
 grep -Fq -- '--offline' "${PYTHON_GUARD_PATH}"
 grep -Fq -- '--jobs 1' "${PYTHON_GUARD_PATH}"
 grep -Fq -- '--target-dir "${PRIVATE_CARGO_TARGET_DIR}"' "${PYTHON_GUARD_PATH}"
@@ -4826,7 +4854,7 @@ grep -Fq 'privacy SDK CI Cargo selector must be absent before wrapper selection'
   "${LOCK_HELPER_PATH}"
 grep -Fq 'privacy SDK CI deterministic Cargo environment changed' \
   "${LOCK_HELPER_PATH}"
-grep -Fq 'exactly for metadata then rustc' "${PYTHON_GUARD_PATH}"
+grep -Fq 'exactly for metadata, tree, then rustc' "${PYTHON_GUARD_PATH}"
 grep -Fq 'inherited authenticated Cargo home does not match CARGO_HOME' \
   "${PYTHON_GUARD_PATH}"
 grep -Fq 'validate_repository_cargo_configuration' "${PYTHON_GUARD_PATH}"

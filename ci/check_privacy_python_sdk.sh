@@ -391,6 +391,40 @@ print(resolved)
 PY
 }
 
+remove_locked_setuptools_startup_shim() {
+  # The hash-locked setuptools wheel includes a .pth that registers distutils.
+  # Remove that exact installed member before starting the private interpreter.
+  "${PYTHON_BIN}" -I -S - "${VENV_DIR}" <<'PY'
+import hashlib
+import os
+import stat
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+path = root / "lib/python3.12/site-packages/distutils-precedence.pth"
+if not os.path.lexists(path):
+    raise SystemExit(0)
+if path.resolve(strict=True) != path:
+    raise SystemExit("error: setuptools startup shim path must be canonical")
+
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+with os.fdopen(os.open(path, flags), "rb") as source:
+    info = os.fstat(source.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 151:
+        raise SystemExit("error: setuptools startup shim must be the locked regular file")
+    digest = hashlib.sha256(source.read(info.st_size + 1)).hexdigest()
+    if digest != "2638ce9e2500e572a5e0de7faed6661eb569d1b696fcba07b0dd223da5f5d224":
+        raise SystemExit("error: setuptools startup shim differs from the locked wheel")
+    final = path.lstat()
+    if (final.st_dev, final.st_ino, final.st_size, final.st_ctime_ns) != (
+        info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns
+    ):
+        raise SystemExit("error: setuptools startup shim changed during validation")
+path.unlink()
+PY
+}
+
 assert_no_python_startup_injection() {
   "${PYTHON_BIN}" -I - "${VENV_DIR}" <<'PY'
 import sys
@@ -455,7 +489,7 @@ PY
 
 assert_expected_venv_distributions() {
   local include_sdk="$1"
-  "${PYTHON_BIN}" -I - \
+  "${VENV_DIR}/bin/python" -I - \
     "${VENV_DIR}" \
     "${REQUIREMENTS_LOCKFILE}" \
     "${BOOTSTRAP_VENV_DISTRIBUTIONS}" \
@@ -465,6 +499,8 @@ import json
 import re
 import sys
 from pathlib import Path
+
+from packaging.requirements import Requirement
 
 root = Path(sys.argv[1]).resolve(strict=True)
 requirements = Path(sys.argv[2]).read_text(encoding="utf-8")
@@ -476,15 +512,17 @@ def canonical(name):
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-locked = {
-    canonical(match.group(1))
-    for match in re.finditer(r"(?m)^([A-Za-z0-9_.-]+)==", requirements)
-}
+locked = set()
+for line in requirements.splitlines():
+    if re.match(r"^[A-Za-z0-9_.-]+==", line):
+        requirement = Requirement(line.rstrip().removesuffix("\\").rstrip())
+        if requirement.marker is None or requirement.marker.evaluate():
+            locked.add(canonical(requirement.name))
 if not locked:
     raise SystemExit("error: requirements lock contains no pinned distributions")
 expected = baseline | locked
 if include_sdk:
-    expected.update(("iroha-native", "iroha-python"))
+    expected.update(("iroha-native", "iroha-norito", "iroha-python", "iroha-torii-client"))
 
 site_roots = sorted(
     path.resolve(strict=True)
@@ -1036,6 +1074,7 @@ PIP_CONFIG_FILE=/dev/null \
   --only-binary=:all: \
   --force-reinstall \
   -r "${REQUIREMENTS_LOCKFILE}"
+remove_locked_setuptools_startup_shim
 assert_no_python_startup_injection
 if [[ "${TEST_MODE}" == "0" ]]; then
   assert_expected_venv_distributions 0
@@ -1045,8 +1084,8 @@ MATURIN_VERSION="$(
   "${VENV_DIR}/bin/python" -I -c \
     'from importlib.metadata import version; print(version("maturin"))'
 )"
-if [[ "${MATURIN_VERSION}" != "1.14.1" ]]; then
-  echo "error: privacy Python SDK requires authenticated Maturin 1.14.1" >&2
+if [[ "${MATURIN_VERSION}" != "1.15.0" ]]; then
+  echo "error: privacy Python SDK requires authenticated Maturin 1.15.0" >&2
   exit 1
 fi
 export IROHA_PRIVACY_AUTHENTICATED_MATURIN_VERSION="${MATURIN_VERSION}"
@@ -1091,16 +1130,16 @@ if [[ -z "${SOURCE_BEFORE_PIN}" ]]; then
 fi
 
 cd "${ROOT_DIR}/python/iroha_native"
-"${VENV_DIR}/bin/python" -I -m maturin build \
+"${VENV_DIR}/bin/maturin" build \
   --release \
   --locked \
   --offline \
   --jobs 1 \
   --target-dir "${PRIVATE_CARGO_TARGET_DIR}" \
   --out "${PRIVATE_WHEEL_DIR}"
-if ! printf '%s\n' metadata rustc | cmp -s - "${PRIVATE_CARGO_AUDIT_PATH}"; then
+if ! printf '%s\n' metadata tree rustc | cmp -s - "${PRIVATE_CARGO_AUDIT_PATH}"; then
   echo \
-    "error: maturin must use the authenticated Cargo wrapper exactly for metadata then rustc" \
+    "error: maturin must use the authenticated Cargo wrapper exactly for metadata, tree, then rustc" \
     >&2
   exit 1
 fi
@@ -1143,7 +1182,9 @@ PIP_CONFIG_FILE=/dev/null \
   --no-compile \
   --no-deps \
   --no-index \
+  --no-build-isolation \
   --force-reinstall \
+  "${ROOT_DIR}/python/norito_py" "${ROOT_DIR}/python/iroha_torii_client" \
   "${WHEEL_PATH}" "${SDK_WHEEL_PATH}"
 assert_no_python_startup_injection
 if [[ "${TEST_MODE}" == "0" ]]; then

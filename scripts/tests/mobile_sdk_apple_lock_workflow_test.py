@@ -19,7 +19,7 @@ WORKFLOW = ROOT / ".github/workflows/mobile_sdk_artifacts.yml"
 APPLE_WORKFLOWS = (
     (WORKFLOW, "apple-mobile-sdk", 3),
     (ROOT / ".github/workflows/sorafs-orchestrator-sdk.yml", "sdk-parity", 2),
-    (ROOT / ".github/workflows/numeric_v1_sdk.yml", "swift", 1),
+    (ROOT / ".github/workflows/numeric_v1_sdk.yml", "swift", 2),
 )
 STEP_NAME = "Materialize the authenticated external Apple Cargo lock"
 LOCK_INPUT = b'version = 4\n\n[[package]]\nname = "reviewed-fixture"\nversion = "1.0.0"\n'

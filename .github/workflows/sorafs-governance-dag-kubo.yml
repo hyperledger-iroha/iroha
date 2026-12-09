@@ -43,9 +43,9 @@ jobs:
           install_dir="$RUNNER_TEMP/sorafs-kubo"
           mkdir -p "$download_dir" "$install_dir"
           cd "$download_dir"
-          curl --proto '=https' --tlsv1.2 --fail --location --retry 3 \
+          curl --proto '=https' --tlsv1.2 --fail --location --retry 3 --connect-timeout 15 \
             --output "$archive" \
-            "https://dist.ipfs.tech/kubo/${KUBO_VERSION}/${archive}"
+            "https://github.com/ipfs/kubo/releases/download/${KUBO_VERSION}/${archive}"
           printf '%s  %s\n' "$KUBO_LINUX_AMD64_SHA512" "$archive" \
             | sha512sum --check --strict
           tar --extract --gzip --file "$archive" --directory "$install_dir"

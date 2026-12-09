@@ -59,7 +59,7 @@ fn transfer_fixture(rows: usize) -> TransitionBatch {
         let account = |role: &str| {
             let seed: [u8; Hash::LENGTH] =
                 Hash::new(format!("fastpq-resource-v1/{role}/{index:08}")).into();
-            let keypair = KeyPair::try_from_seed(seed.to_vec(), Algorithm::default())
+            let keypair = KeyPair::try_from_seed(seed.to_vec(), Algorithm::Ed25519)
                 .expect("deterministic fixture account");
             AccountId::new(keypair.public_key().clone())
         };

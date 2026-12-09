@@ -346,7 +346,7 @@ do not establish physical-device qualification.
   retained but may differ because those orchestration tools remain outside the
   hermetic Cargo invocation. Release builds must not use these modes.
 - `.github/workflows/mobile_sdk_artifacts.yml` runs the packaging and artifact
-  checkers on `macos-14`, uploads the generated archives, and publishes release
+  checkers on `macos-15`, uploads the generated archives, and publishes release
   assets for `v*` tags.
 - `ci/check_swift_samples.sh` gates the Swift demos against the freshly
   generated framework.

@@ -16,6 +16,7 @@ packages = [
   "bytes",
   "concread",
   "http-body-util",
+  "iroha_aigis",
   "iroha_allocation",
   "iroha_audio",
   "iroha_config_base",

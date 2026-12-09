@@ -5,7 +5,12 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/pr_sorafs_pin_register_sdk.yml"
+      - ".github/actions/build-sdk-test-bridge/action.yml"
       - "ci/check_no_tracked_python_bytecode.sh"
+      - "crates/connect_norito_bridge/**"
+      - "python/iroha_native/**"
+      - "python/iroha_python/iroha_python_rs/**"
+      - "python/iroha_python/requirements-ci.lock"
       - "ci/check_sorafs_pin_register_csharp_sdk.sh"
       - "ci/check_sorafs_pin_register_js_sdk.sh"
       - "ci/check_sorafs_pin_register_jvm_sdk.sh"
@@ -82,18 +87,19 @@ jobs:
 
   sorafs_pin_register_csharp_sdk_tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
         with:
           dotnet-version: 10.0.403
+      - uses: ./.github/actions/build-sdk-test-bridge
       - name: SoraFS pin-register C# SDK tests
         run: bash ci/check_sorafs_pin_register_csharp_sdk.sh
 
   sorafs_pin_register_javascript_sdk_tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
@@ -103,17 +109,43 @@ jobs:
           cache-dependency-path: javascript/iroha_js/package-lock.json
       - name: Install JavaScript SDK dependencies
         run: npm ci --prefix javascript/iroha_js
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: sorafs-pin-register-js-native
+      - name: Prime locked Cargo dependencies for the offline native build
+        run: cargo fetch --locked
+      - name: Build and publish the authenticated V3 native binding
+        run: >-
+          env -u CARGO_PROFILE_DEV_DEBUG -u CARGO_BUILD_WARNINGS
+          CARGO_BUILD_JOBS=1
+          CARGO_INCREMENTAL=0
+          CARGO_NET_OFFLINE=true
+          CARGO_TARGET_DIR="${GITHUB_WORKSPACE}/target"
+          IROHA_JS_CARGO_LOCKFILE_PATH="${GITHUB_WORKSPACE}/Cargo.lock"
+          IROHA_JS_CARGO_PATH="$(rustup which --toolchain 1.99.1 cargo)"
+          RUSTC="$(rustup which --toolchain 1.99.1 rustc)"
+          RUSTDOC="$(rustup which --toolchain 1.99.1 rustdoc)"
+          npm run build:native --prefix javascript/iroha_js
+      - name: Build the published distribution
+        run: npm run build:dist --prefix javascript/iroha_js
       - name: SoraFS pin-register JavaScript SDK tests
         run: bash ci/check_sorafs_pin_register_js_sdk.sh
 
   sorafs_pin_register_python_sdk_tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: numeric-v1-sdk-python
       - name: SoraFS pin-register Python SDK tests
         run: bash ci/check_sorafs_pin_register_python_sdk.sh
 

@@ -1,0 +1,19 @@
+name: Build SDK test bridge
+description: Build this checkout's ABI-33 bridge for JVM and C# tests on Linux.
+runs:
+  using: composite
+  steps:
+    - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      with:
+        shared-key: abi33-sdk-test-bridge
+    - name: Build the ABI-33 native library
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      run: |
+        cargo build --locked --lib -p connect_norito_bridge \
+          --no-default-features --features privacy-production-enabled
+        native_dir="$GITHUB_WORKSPACE/target/debug"
+        test -f "$native_dir/libconnect_norito_bridge.so"
+        echo "IROHA_NATIVE_LIBRARY_PATH=$native_dir" >> "$GITHUB_ENV"
+        echo "LD_LIBRARY_PATH=$native_dir" >> "$GITHUB_ENV"

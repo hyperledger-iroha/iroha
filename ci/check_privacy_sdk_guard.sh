@@ -929,7 +929,7 @@ def _check_cargo_workflow(
         ),
     }
     native_lane_job_digests = {
-        "privacy_swift_sdk_parse": "b3398cffdf74a72e7f44e7f01c40ea3ebe9e0e604133c5e986677fbfb4a9023a",
+        "privacy_swift_sdk_parse": "0a06f848affa5b3d7de9e6b73c256a2a3611ebc052cd637805f737a92ba14723",
         "privacy_jvm_sdk_tests": "e1965ab9b5f852bb4e3de87a26946ceec4b48530d166f3c31f1f309fadafaa8d",
         "privacy_csharp_sdk_tests": "3208dd59975a442234fe3cb46a83669c95b2a33cb6a71c6f001c10b2602102e8",
         "privacy_javascript_sdk_tests": "54ab7f9bc6c370545f2548577e8308ed63680640150fa3a96cbb82e310e2522a",
@@ -2527,7 +2527,7 @@ def check(overrides: dict[str, str] | None = None) -> None:
         and "Maturin rustc must not inherit the Cargo selector environment"
         in cargo_wrapper_source
         and "assert_authenticated_maturin_arguments" in cargo_wrapper_source
-        and "Maturin Cargo arguments do not match pinned 1.14.1"
+        and "Maturin Cargo arguments do not match pinned 1.15.0"
         in cargo_wrapper_source
         and "IROHA_PRIVACY_AUTHENTICATED_PYTHON_BUILD_POLICY"
         in cargo_wrapper_source
@@ -2588,7 +2588,7 @@ def check(overrides: dict[str, str] | None = None) -> None:
         and "configure_private_cargo_home" in python_sdk_guard_source
         and 'privacy_sdk_assert_ci_cargo_lock_state "${ROOT_DIR}" "${PYTHON_BIN}"'
         in python_sdk_guard_source
-        and "exactly for metadata then rustc" in python_sdk_guard_source
+        and "exactly for metadata, tree, then rustc" in python_sdk_guard_source
         and "inherited authenticated Cargo home does not match CARGO_HOME"
         in python_sdk_guard_source
         and "validate_repository_cargo_configuration" in python_sdk_guard_source
@@ -2613,7 +2613,7 @@ def check(overrides: dict[str, str] | None = None) -> None:
         and "--jobs 1" in python_sdk_guard_source
         and '--target-dir "${PRIVATE_CARGO_TARGET_DIR}"'
         in python_sdk_guard_source
-        and "-I -m maturin build" in python_sdk_guard_source
+        and '/bin/maturin" build' in python_sdk_guard_source
         and "-m maturin develop" not in python_sdk_guard_source
         and '--out "${PRIVATE_WHEEL_DIR}"' in python_sdk_guard_source,
         "privacy Python SDK native build must produce a wheel offline, single-job, runtime-unlinked, and private-targeted",

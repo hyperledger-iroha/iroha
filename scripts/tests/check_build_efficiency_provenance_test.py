@@ -7,6 +7,8 @@ import copy
 import hashlib
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -236,6 +238,7 @@ def test_sanitized_git_environment_drops_injected_git_controls() -> None:
         {
             "PATH": "/usr/bin",
             "GIT_DIR": "/attacker/repository",
+            "GIT_GRAFT_FILE": "/attacker/grafts",
             "GIT_WORK_TREE": "/attacker/worktree",
             "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": "core.fsmonitor",
@@ -249,6 +252,7 @@ def test_sanitized_git_environment_drops_injected_git_controls() -> None:
     assert sanitized["GIT_NO_REPLACE_OBJECTS"] == "1"
     assert sanitized["GIT_CONFIG_NOSYSTEM"] == "1"
     assert "GIT_DIR" not in sanitized
+    assert sanitized["GIT_GRAFT_FILE"] == os.devnull
     assert "GIT_WORK_TREE" not in sanitized
     assert "GIT_CONFIG_COUNT" not in sanitized
     assert "GIT_CONFIG_KEY_0" not in sanitized
@@ -345,6 +349,112 @@ def test_ancestry_mutation_is_rejected(
 
     with pytest.raises(MODULE.ProvenanceError, match="donor -> protected_integration"):
         MODULE.validate_provenance(tmp_path, manifest, store)
+
+
+def test_exact_promotion_evidence_is_only_used_for_the_head_ancestry_edge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest, store = prepare_valid_fixture(tmp_path, monkeypatch)
+    anchor = manifest["lineage"]["signed_lock_anchor"]["commit"]
+    store.false_ancestry = (anchor, store.head_oid)
+    calls = []
+
+    def verify_snapshot(evidence_store: FakeObjectStore, start: str, end: str) -> bool:
+        calls.append((evidence_store, start, end))
+        return True
+
+    monkeypatch.setattr(MODULE, "verify_main_promotion_lineage", verify_snapshot)
+
+    MODULE.validate_provenance(tmp_path, manifest, store)
+    assert calls == [(store, anchor, store.head_oid)]
+
+
+def run_fixture_git(root: Path, *args: str, payload: bytes | None = None) -> str:
+    """Use Git to construct real objects for a local verification graph."""
+    result = subprocess.run(
+        ["git", "-C", str(root), *args],
+        input=payload,
+        capture_output=True,
+        check=True,
+    )
+    return result.stdout.decode("ascii").strip()
+
+
+def promotion_fixture(
+    root: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> tuple[Any, str, str]:
+    """Create a promotion as the second parent of a synthetic GitHub merge."""
+    run_fixture_git(root, "init", "-q", "--object-format=sha1")
+    empty_tree = run_fixture_git(root, "mktree", payload=b"")
+    blob = run_fixture_git(root, "hash-object", "-w", "--stdin", payload=b"checkout content\n")
+    source_tree = run_fixture_git(
+        root, "mktree", payload=f"100644 blob {blob}\tcheckout.txt\n".encode("ascii")
+    )
+
+    def commit(tree: str, parents: tuple[str, ...], message: str) -> str:
+        headers = [f"tree {tree}", *(f"parent {parent}" for parent in parents)]
+        headers += [
+            "author Fixture <fixture@example.invalid> 0 +0000",
+            "committer Fixture <fixture@example.invalid> 0 +0000",
+        ]
+        raw = ("\n".join(headers) + "\n\n" + message + "\n").encode("ascii")
+        return run_fixture_git(root, "hash-object", "-t", "commit", "-w", "--stdin", payload=raw)
+
+    base = commit(empty_tree, (), "Pinned main")
+    anchor = commit(empty_tree, (base,), "Lock anchor")
+    known_source = commit(source_tree, (anchor,), "Source candidate")
+    foreign_source = commit(source_tree, (base,), "Unrelated source")
+    source = {
+        "foreign": foreign_source,
+        "missing": "f" * 40,
+        "blob": blob,
+        "abbreviated": known_source[:10],
+    }.get(case, known_source)
+    trailer = f"Iroha-Source-Commit: {source}"
+    message = f"Promote source to main\n\n{trailer}\nSigned-off-by: Fixture <fixture@example.invalid>"
+    if case == "duplicated":
+        message += f"\n{trailer}"
+    if case == "body":
+        message += "\n\nA later paragraph"
+    parents = (foreign_source,) if case == "foreign-parent" else (base,)
+    snapshot = commit(empty_tree if case == "changed-tree" else source_tree, parents, message)
+    main_tip = commit(empty_tree, (base,), "Another main descendant")
+    head = commit(source_tree, (main_tip, snapshot), "Synthetic GitHub merge")
+
+    monkeypatch.setattr(MODULE, "MAIN_PROMOTION_PARENT", base)
+    store = MODULE.GitObjectStore(root)
+    assert not store.is_ancestor(anchor, head)
+    return store, anchor, head
+
+
+def test_exact_tree_snapshot_behind_synthetic_merge_preserves_lineage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, anchor, head = promotion_fixture(tmp_path, monkeypatch, "valid")
+
+    assert MODULE.verify_main_promotion_lineage(store, anchor, head)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["changed-tree", "foreign", "foreign-parent", "abbreviated", "duplicated", "body"],
+)
+def test_unproven_snapshot_cannot_supply_lineage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    store, anchor, head = promotion_fixture(tmp_path, monkeypatch, case)
+
+    assert not MODULE.verify_main_promotion_lineage(store, anchor, head)
+
+
+@pytest.mark.parametrize(("case", "message"), [("missing", "cat-file"), ("blob", "expected 'commit'")])
+def test_promotion_source_requires_a_local_commit_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, message: str
+) -> None:
+    store, anchor, head = promotion_fixture(tmp_path, monkeypatch, case)
+
+    with pytest.raises(MODULE.ProvenanceError, match=message):
+        MODULE.verify_main_promotion_lineage(store, anchor, head)
 
 
 def test_historical_rust_count_mutation_is_rejected(

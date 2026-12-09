@@ -30,6 +30,9 @@ OBJECT_FORMAT = "sha1"
 OID_RE = re.compile(r"[0-9a-f]{40}\Z")
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 REGULAR_FILE_MODES = frozenset({"100644", "100755"})
+MAIN_PROMOTION_PARENT = "fbe677b98ed309808074ec5a0a8a16de2a0c2286"
+SOURCE_COMMIT_TRAILER = re.compile(rb"Iroha-Source-Commit: ([0-9a-f]{40})")
+COMMIT_TRAILER_LINE = re.compile(rb"[A-Za-z0-9-]+: [^\r\n\x00]+")
 
 REQUIRED_ROLE_IDS = {
     "implementation_origin": "6552815b5abb0ebe8921bcfcdbcec76f464216ae",
@@ -269,6 +272,7 @@ def sanitized_git_environment(
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_GRAFT_FILE": os.devnull,
             "GIT_NO_LAZY_FETCH": "1",
             "GIT_NO_REPLACE_OBJECTS": "1",
             "GIT_OPTIONAL_LOCKS": "0",
@@ -425,6 +429,22 @@ class GitObjectStore:
         )
         return result.returncode == 0
 
+    def main_promotion_candidates(self, head: str) -> list[str]:
+        """Find direct children of the pinned main commit reachable from HEAD."""
+        require_oid(head, "promotion HEAD")
+        raw = self._run(
+            "rev-list", "--ancestry-path", "--parents", f"{MAIN_PROMOTION_PARENT}..{head}"
+        ).stdout
+        try:
+            entries = [line.split() for line in raw.decode("ascii").splitlines()]
+        except UnicodeError as err:
+            raise ProvenanceError("Git returned non-ASCII promotion ancestry") from err
+        return [
+            require_oid(entry[0], "promotion snapshot")
+            for entry in entries
+            if entry[1:] == [MAIN_PROMOTION_PARENT]
+        ]
+
     def blob_bytes_many(self, oids: Sequence[str]) -> dict[str, bytes]:
         """Read exact blob objects through one local ``cat-file --batch`` call."""
         ordered = list(dict.fromkeys(oids))
@@ -523,6 +543,45 @@ def parse_commit_headers(raw: bytes) -> CommitHeaders:
         parents=tuple(parents),
         gpgsig=signatures[0] if signatures else None,
     )
+
+
+def snapshot_source_commit(raw: bytes) -> str | None:
+    """Read one exact source commit trailer from the final message paragraph."""
+    message = raw.partition(b"\n\n")[2].rstrip(b"\n")
+    _, separator, trailer_block = message.rpartition(b"\n\n")
+    trailers = trailer_block.split(b"\n")
+    if not separator or not all(COMMIT_TRAILER_LINE.fullmatch(line) for line in trailers):
+        return None
+    matches = [
+        line for line in message.split(b"\n")
+        if line.partition(b":")[0].strip().lower() == b"iroha-source-commit"
+    ]
+    if len(matches) != 1 or matches[0] not in trailers:
+        return None
+    match = SOURCE_COMMIT_TRAILER.fullmatch(matches[0])
+    return match[1].decode("ascii") if match is not None else None
+
+
+def verify_main_promotion_lineage(store: GitObjectStore, anchor: str, head: str) -> bool:
+    """Follow exact Git tree identity through the pinned main promotion."""
+    for snapshot in store.main_promotion_candidates(head):
+        raw_snapshot = store.object_bytes(snapshot, "commit")
+        verify_object_id(snapshot, "commit", raw_snapshot)
+        snapshot_headers = parse_commit_headers(raw_snapshot)
+        if snapshot_headers.parents != (MAIN_PROMOTION_PARENT,):
+            continue
+        source = snapshot_source_commit(raw_snapshot)
+        if source is None:
+            continue
+        raw_source = store.object_bytes(source, "commit")
+        verify_object_id(source, "commit", raw_source)
+        source_headers = parse_commit_headers(raw_source)
+        if source_headers.tree != snapshot_headers.tree or not store.is_ancestor(anchor, source):
+            continue
+        tree = store.object_bytes(snapshot_headers.tree, "tree")
+        verify_object_id(snapshot_headers.tree, "tree", tree)
+        return True
+    return False
 
 
 def _crc24(payload: bytes) -> int:
@@ -979,10 +1038,16 @@ def validate_provenance(root: Path, payload: Any, store: Any) -> dict[str, int |
     for ancestor_role, descendant_role in REQUIRED_ANCESTRY:
         ancestor = lineage[ancestor_role]["commit"]
         descendant = head if descendant_role == "HEAD" else lineage[descendant_role]["commit"]
-        if not store.is_ancestor(ancestor, descendant):
-            raise ProvenanceError(
-                f"required ancestry is false: {ancestor_role} -> {descendant_role}"
-            )
+        if store.is_ancestor(ancestor, descendant):
+            continue
+        if (
+            (ancestor_role, descendant_role) == ("signed_lock_anchor", "HEAD")
+            and verify_main_promotion_lineage(store, ancestor, head)
+        ):
+            continue
+        raise ProvenanceError(
+            f"required ancestry is false: {ancestor_role} -> {descendant_role}"
+        )
 
     verified_blobs: dict[str, bytes] = {}
     donor_commit = lineage["donor"]["commit"]

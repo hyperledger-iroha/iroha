@@ -95,6 +95,7 @@ jobs:
   binding-parity:
     name: Complete Norito binding parity
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -107,6 +108,7 @@ jobs:
           distribution: temurin
           java-version: "21"
           cache: gradle
+      - uses: ./.github/actions/build-sdk-test-bridge
       - name: Run Python, Java, and Kotlin parity with no capability skips
         run: bash ci/check_norito_bindings_sync.sh
 

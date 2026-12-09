@@ -87,6 +87,13 @@ esac
   "${ROOT_DIR}/python/norito_py" \
   "${ROOT_DIR}/python/iroha_torii_client"
 
+(
+  VIRTUAL_ENV="$(cd "${VENV_DIR}" && pwd -P)"
+  cd "${ROOT_DIR}/python/iroha_native"
+  VIRTUAL_ENV="${VIRTUAL_ENV}" IROHA_PYTHON_SKIP_RUNTIME_LINK=1 \
+    "${VIRTUAL_ENV}/bin/maturin" develop --locked
+)
+
 PYTHONPATH="${ROOT_DIR}/python/iroha_python/src:${ROOT_DIR}/python/norito_py/src:${ROOT_DIR}/python" \
   "${VENV_DIR}/bin/python" -m pytest -q \
   "${ROOT_DIR}/python/iroha_python/tests/client_sorafs_pin_register_test.py"

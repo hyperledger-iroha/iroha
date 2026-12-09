@@ -4,7 +4,7 @@ use getset::Getters;
 use iroha_data_model_derive::model;
 use iroha_primitives::json::Json;
 use iroha_schema::{Ident, IntoSchema};
-use std::{collections::BTreeSet, format, string::String, vec::Vec};
+use std::{collections::BTreeSet, format, string::String};
 /// Collection of [`Permission`]s
 pub type Permissions = BTreeSet<Permission>;
 #[model]
