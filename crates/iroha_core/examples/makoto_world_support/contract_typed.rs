@@ -933,12 +933,12 @@ pub(super) fn execute(
             let Executable::ContractCall(invocation) = call else {
                 unreachable!()
             };
+            let calls: usize = env::var("MAKOTO_BATCH_CALLS")
+                .ok()
+                .map(|s| s.parse().expect("batch call count"))
+                .unwrap_or(2);
             call = Executable::Batch(
-                vec![
-                    ExecutableBatchItem::ContractCall(invocation.clone()),
-                    ExecutableBatchItem::ContractCall(invocation),
-                ]
-                .into(),
+                vec![ExecutableBatchItem::ContractCall(invocation); calls].into(),
             );
         }
         let (limits, decisions) =

@@ -42,7 +42,9 @@ fn refused_hints() -> bool {
 pub(super) fn refusal_message() -> Option<String> {
     let (access, number) = match hints().as_deref() {
         Some("empty") => ("StateRead", ivm::syscalls::SYSCALL_STATE_HAS),
-        Some("read-only") => ("StateWrite", ivm::syscalls::SYSCALL_STATE_SET),
+        Some("read-only") | Some("wild-read") | Some("branch-skip") => {
+            ("StateWrite", ivm::syscalls::SYSCALL_STATE_SET)
+        }
         _ => return None,
     };
     Some(format!(
@@ -90,6 +92,11 @@ pub(super) fn permission(cfg: &mut TestChainConfig, account: &AccountId) {
     if let Some(items) = typed_guest::item_limit() {
         cfg.genesis_parameters.push(Parameter::SmartContract(
             iroha_data_model::parameter::SmartContractParameter::MaxOutputItems(items),
+        ));
+    }
+    if let Some(value) = typed_guest::override_limit("MAKOTO_MAX_INSTRUCTIONS") {
+        cfg.genesis_parameters.push(Parameter::Transaction(
+            iroha_data_model::parameter::TransactionParameter::MaxInstructions(value),
         ));
     }
     if missing_grant() {
@@ -207,6 +214,24 @@ fn artifact_with(
         Some("empty") if !covering => entry.read_keys.clear(),
         Some("read-only") if covering => entry.write_keys = vec![format!("state:{}", slot())],
         Some("decoy") => entry.read_keys = vec!["state:decoy".into()],
+        Some("wild-read") if covering => entry.write_keys = vec![format!("state:{}", slot())],
+        Some("wild-read") => entry.read_keys = vec!["*".into()],
+        Some("branch-skip") if covering => entry.write_keys = vec![format!("state:{}", slot())],
+        Some("write-covers") => {
+            entry.read_keys.clear();
+            entry.write_keys = vec![format!("state:{}", slot())];
+        }
+        Some("wild-write") => {
+            entry.read_keys.clear();
+            entry.write_keys = vec!["*".into()];
+        }
+        Some("dup") => {
+            entry.read_keys = vec![format!("state:{}", slot()), format!("state:{}", slot())]
+        }
+        Some("incomplete") => {
+            entry.read_keys.clear();
+            entry.access_hints_complete = None;
+        }
         _ => {}
     }
     let entrypoints = descriptor
@@ -272,8 +297,21 @@ fn artifact_with(
     ] {
         code.extend(word.to_le_bytes());
     }
-    if hints().as_deref() == Some("read-only") {
+    if matches!(
+        hints().as_deref(),
+        Some("read-only" | "wild-read" | "wild-write")
+    ) {
         // Never executed: Rust refuses the deployment for its uncovered SET.
+        code.extend((0x62000000 | ivm::syscalls::SYSCALL_STATE_SET).to_le_bytes());
+    }
+    if hints().as_deref() == Some("abort-tail") {
+        // CONTRACT_ABORT ends reachability; the SET after it is unreachable.
+        code.extend((0x60000000 | ivm::syscalls::SYSCALL_CONTRACT_ABORT).to_le_bytes());
+        code.extend((0x62000000 | ivm::syscalls::SYSCALL_STATE_SET).to_le_bytes());
+    }
+    if hints().as_deref() == Some("branch-skip") {
+        use ivm_abi::baseline::{encoding::wide as base, instruction::wide as isa};
+        code.extend(base::encode_branch(isa::control::BEQ, 0, 0, 2).to_le_bytes());
         code.extend((0x62000000 | ivm::syscalls::SYSCALL_STATE_SET).to_le_bytes());
     }
     for word in [0x310c0000_u32, 0x200a0c00, 0x200b0001, 0x48000100] {
@@ -405,6 +443,15 @@ pub(super) fn cases(
         assert!(view.contract_instances().get(&address).is_none());
         assert!(view.contract_subject_bindings().get(&address).is_none());
         assert!(view.accounts().get(&address.subject_id()).is_none());
+        return Ok(());
+    }
+    if matches!(
+        hints().as_deref(),
+        Some("abort-tail" | "write-covers" | "wild-write" | "dup" | "incomplete")
+    ) {
+        // Verifier probes compare the deployment only.
+        let view = chain.state().world_view();
+        assert!(view.contract_instances().get(&address).is_some());
         return Ok(());
     }
     deployed_originals(chain, output, &address, &account)?;
