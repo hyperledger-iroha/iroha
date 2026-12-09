@@ -9303,6 +9303,21 @@ impl Executor {
                     .to_owned(),
             ));
         }
+        // Roles in the reserved namespace exist only in a World written by an earlier release,
+        // whose multisig handlers wrote marker roles. They confer nothing; refusing further
+        // grants keeps them from consuming another account's role assignments. Revocation stays
+        // open. While no such role exists the earlier refusals decide unchanged.
+        if let Some(PermissionOrRoleMutation::AccountRole {
+            role,
+            is_revoke: false,
+        }) = extract_permission_or_role_mutation(instruction)
+            && is_reserved_multisig_role_id(role)
+            && state_transaction.world.roles().get(role).is_some()
+        {
+            return Err(ValidationFail::NotPermitted(
+                "reserved multisig role names may not be granted".to_owned(),
+            ));
+        }
         if let Some(register_role) = extract_register_role(instruction) {
             if is_reserved_multisig_role_id(register_role.object().id()) {
                 return Err(ValidationFail::NotPermitted(
