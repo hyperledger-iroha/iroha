@@ -32,6 +32,10 @@ use crate::{
     selection, signer, tip, unix_ms,
 };
 
+#[expect(
+    dead_code,
+    reason = "the campaign uses only the harness's runtime view, height, attestation, submission and activation helpers; its Parliament proposal, attempt and addition helpers serve tests/governed_activation.rs, which the governed_activation and core_api targets compile"
+)]
 #[path = "../../support/governed_activation.rs"]
 pub(super) mod governed;
 
