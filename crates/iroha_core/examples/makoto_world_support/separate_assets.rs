@@ -19,6 +19,7 @@ pub(super) enum Mode {
     IdentityTransfers,
     MintBudget,
     LedgerRoles,
+    SupplyDelegation,
     TransferDelegation,
 }
 impl Mode {
@@ -34,6 +35,7 @@ impl Mode {
             Some("--ledger-permissions") => Some(Self::Permissions),
             Some("--ledger-delegation") => Some(Self::Delegation),
             Some("--ordered-ledger") => Some(Self::OrderedLedger),
+            Some("--supply-delegation") => Some(Self::SupplyDelegation),
             Some("--ledger-roles") => Some(Self::LedgerRoles),
             Some("--mint-budget") => Some(Self::MintBudget),
             Some("--identity-transfers") => Some(Self::IdentityTransfers),
@@ -122,6 +124,7 @@ pub(super) fn genesis(
     if matches!(
         mode,
         Mode::Supply
+            | Mode::SupplyDelegation
             | Mode::MintBudget
             | Mode::Shared
             | Mode::Batch
@@ -147,6 +150,7 @@ pub(super) fn genesis(
             | Mode::MultiCurrency
             | Mode::IdentityTransfers
             | Mode::LedgerRoles
+            | Mode::SupplyDelegation
     ) {
         let fee = iroha_config::parameters::actual::Nexus::default()
             .fees
@@ -244,6 +248,111 @@ pub(super) fn cases(
          name: &str,
          signed: Vec<(usize, Vec<InstructionBox>)>,
          codes: &[u8]| { publish_asset(chain, business, name, signed, codes) };
+    if mode == Mode::SupplyDelegation {
+        use iroha_data_model::permission::Permission;
+        use iroha_executor_data_model::permission::asset::{
+            CanBurnAsset, CanBurnAssetWithDefinition, CanMintAssetToAccount,
+            CanMintAssetWithDefinition, CanTransferAsset,
+        };
+        let holding = |i: usize| AssetId::new(business.clone(), accounts[i].clone());
+        let mint =
+            |i: usize, n: u32| -> InstructionBox { Mint::asset_quantity(n, holding(i)).into() };
+        let burn =
+            |i: usize, n: u32| -> InstructionBox { Burn::asset_quantity(n, holding(i)).into() };
+        let give = |p: Permission, i: usize| -> InstructionBox {
+            Grant::account_permission(p, accounts[i].clone()).into()
+        };
+        let take = |p: Permission, i: usize| -> InstructionBox {
+            Revoke::account_permission(p, accounts[i].clone()).into()
+        };
+        let exact_mint = || {
+            CanMintAssetToAccount {
+                asset_definition: business.clone(),
+                account: accounts[1].clone(),
+            }
+            .into()
+        };
+        let exact_burn = || CanBurnAsset { asset: holding(1) }.into();
+        let wide_mint = || {
+            CanMintAssetWithDefinition {
+                asset_definition: business.clone(),
+            }
+            .into()
+        };
+        let wide_burn = || {
+            CanBurnAssetWithDefinition {
+                asset_definition: business.clone(),
+            }
+            .into()
+        };
+        let transfer = || CanTransferAsset { asset: holding(1) }.into();
+        publish(
+            chain,
+            "supply-owner",
+            vec![
+                (0, vec![mint(1, 50)]),
+                (1, vec![give(exact_mint(), 1)]),
+                (0, vec![give(transfer(), 0)]),
+                (0, vec![give(exact_burn(), 1)]),
+            ],
+            &[1, 141, 141, 1],
+        )?;
+        publish(
+            chain,
+            "supply-exact",
+            vec![
+                (0, vec![give(exact_mint(), 1)]),
+                (1, vec![mint(1, 7)]),
+                (1, vec![mint(0, 3)]),
+                (1, vec![burn(0, 2)]),
+                (1, vec![give(exact_burn(), 0)]),
+            ],
+            &[1, 1, 137, 138, 1],
+        )?;
+        publish(
+            chain,
+            "supply-regrant",
+            vec![
+                (1, vec![give(exact_mint(), 0)]),
+                (1, vec![take(exact_mint(), 1)]),
+                (1, vec![mint(1, 4)]),
+                (0, vec![take(exact_burn(), 1)]),
+            ],
+            &[1, 1, 137, 1],
+        )?;
+        publish(
+            chain,
+            "supply-wide",
+            vec![
+                (0, vec![give(wide_mint(), 1), give(wide_burn(), 1)]),
+                (1, vec![mint(0, 11), burn(0, 9)]),
+                (1, vec![give(exact_mint(), 1)]),
+            ],
+            &[1, 1, 141],
+        )?;
+        publish(
+            chain,
+            "supply-revoke-rollback",
+            vec![
+                (1, vec![take(wide_mint(), 1), mint(0, 5)]),
+                (1, vec![mint(1, 12)]),
+                (0, vec![take(wide_burn(), 1)]),
+                (1, vec![burn(0, 4)]),
+            ],
+            &[137, 1, 1, 138],
+        )?;
+        return publish(
+            chain,
+            "supply-final",
+            vec![
+                (0, vec![take(wide_mint(), 1)]),
+                (1, vec![take(wide_mint(), 1)]),
+                (1, vec![give(exact_burn(), 1)]),
+                (0, vec![take(exact_burn(), 1)]),
+            ],
+            &[1, 141, 1, 1],
+        );
+    }
     if mode == Mode::LedgerRoles {
         let holding = |i: usize| AssetId::new(business.clone(), accounts[i].clone());
         let set = |rank: u32| -> InstructionBox {
@@ -342,7 +451,7 @@ pub(super) fn cases(
             ],
             &[142, 1, 1, 142],
         )?;
-        return publish(
+        publish(
             chain,
             "role-net-zero",
             vec![
@@ -352,6 +461,26 @@ pub(super) fn cases(
                 (1, vec![send(13)]),
             ],
             &[1, 142, 147, 142],
+        )?;
+        let issue = || -> InstructionBox { Mint::asset_quantity(1u32, holding(0)).into() };
+        let add = Grant::account_role("issuers".parse()?, accounts[0].clone());
+        let remove = Revoke::account_role("issuers".parse()?, accounts[1].clone());
+        publish(
+            chain,
+            "role-issuer-grant",
+            vec![(1, vec![add.into()]), (0, vec![issue()])],
+            &[1, 1],
+        )?;
+        return publish(
+            chain,
+            "role-issuer-revoke",
+            vec![
+                (0, vec![remove.into()]),
+                (1, vec![issue()]),
+                (1, vec![set(6)]),
+                (0, vec![issue()]),
+            ],
+            &[1, 137, 133, 1],
         );
     }
     if mode == Mode::MintBudget {

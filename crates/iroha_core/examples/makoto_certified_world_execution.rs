@@ -1429,6 +1429,10 @@ fn capture_executables<'a>(
             )) if matches!(
                 &**reason,
                 "authority cannot grant or revoke permission `CanModifyAccountMetadata`"
+                    | "authority cannot grant or revoke permission `CanMintAssetToAccount`"
+                    | "authority cannot grant or revoke permission `CanMintAssetWithDefinition`"
+                    | "authority cannot grant or revoke permission `CanBurnAsset`"
+                    | "authority cannot grant or revoke permission `CanBurnAssetWithDefinition`"
                     | "authority cannot grant or revoke permission `CanTransferAsset`"
                     | "authority cannot grant or revoke permission `CanTransferAssetWithDefinition`"
             ) =>
