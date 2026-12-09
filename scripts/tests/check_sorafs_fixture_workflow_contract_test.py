@@ -772,6 +772,9 @@ def test_native_release_jobs_build_and_require_the_bridge() -> None:
         'IROHA_JS_CARGO_PATH="${native_cargo}"',
         'RUSTC="${native_rustc}"',
         "unset RUSTC_BOOTSTRAP",
+        "unset CARGO_PROFILE_DEV_DEBUG CARGO_BUILD_WARNINGS",
+        "export MACOSX_DEPLOYMENT_TARGET=13.0",
+        'native_build_target="$(cd "${native_build_target}" && pwd -P)"',
         'RUSTDOC="${native_rustdoc}"',
     ):
         assert build_binding in parity_runner

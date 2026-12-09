@@ -122,11 +122,14 @@ class ReleaseConsumersTests(unittest.TestCase):
         self.assertIn('.product(name: "IrohaSwiftMobileTransports", package: "IrohaSwift")', sdk_manifest)
         sdk_source = (OWNER.FIXTURES / "sdk/Sources/IrohaNativeConsumer/main.swift").read_text()
         self.assertIn("import IrohaSwiftMobileTransports", sdk_source)
-        for kind, product in (("sdk", "IrohaNativeConsumer"), ("archive", "ArchiveConsumer")):
+        for kind, product, rejected_key in (
+            ("sdk", "IrohaNativeConsumer", "all-zero peer key"),
+            ("archive", "ArchiveConsumer", "all-zero encapsulation key"),
+        ):
             manifest = (OWNER.FIXTURES / kind / "Package.swift").read_text()
             self.assertNotIn("unsafeFlags", manifest)
             source = (OWNER.FIXTURES / kind / "Sources" / product / "main.swift").read_text()
-            self.assertIn("all-zero peer key", source)
+            self.assertIn(rejected_key, source)
             self.assertIn("== 33", source)
             self.assertIn("changed message", source)
 

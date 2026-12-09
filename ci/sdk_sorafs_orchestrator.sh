@@ -491,12 +491,17 @@ run_javascript_parity() {
       mktemp -d "${TMPDIR:-/tmp}/iroha-sorafs-js-native-target.XXXXXX"
     )"
     trap 'rm -rf -- "${native_build_target}"' EXIT
+    native_build_target="$(cd "${native_build_target}" && pwd -P)"
     native_cargo="$(rustup which cargo)"
     native_rustc="$(rustup which rustc)"
     native_rustdoc="$(rustup which rustdoc)"
 
     # The shared Apple job envelope is not the stock JavaScript compiler envelope.
     unset RUSTC_BOOTSTRAP
+    unset CARGO_PROFILE_DEV_DEBUG CARGO_BUILD_WARNINGS
+    if [[ "$(uname -s)" == Darwin ]]; then
+      export MACOSX_DEPLOYMENT_TARGET=13.0
+    fi
     cd "${sdk_root}"
     npm ci
     "${node_binary}" --test "${REPO_ROOT}/scripts/tests/sorafs_javascript_child_contract_test.mjs" "${sdk_root}/test/sorafsNativeSuiteStructure.test.js"

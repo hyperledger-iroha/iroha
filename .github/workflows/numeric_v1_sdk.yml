@@ -205,6 +205,8 @@ jobs:
     timeout-minutes: 360
     env:
       MOBILE_SDK_REQUIRE_EXTERNAL_APPLE_ARTIFACT: "1"
+      MOBILE_SDK_WALLET_RUNTIME_AUTHORITY: ${{ vars.MOBILE_SDK_WALLET_RUNTIME_AUTHORITY }}
+      MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX: ${{ vars.MOBILE_SDK_WALLET_RUNTIME_TRUST_ED25519_HEX }}
     defaults:
       run:
         working-directory: IrohaSwift

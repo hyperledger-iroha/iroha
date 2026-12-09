@@ -18,7 +18,7 @@
 //! ([`PackedTemplates::relink`]) without unpacking anything. A builder-form
 //! wiring (`full::Wiring::default`, the tests' and tools') is packed once
 //! its last row is added instead
-//! ([`UniformCircuit::build_packed_rows_grouped_with_release`] takes the
+//! ([`UniformCircuit::build_rows_grouped`] takes the
 //! sealed form; `pack_templates` packs a built circuit).
 //!
 //! Nothing is recomputed and no value changes: every reader below returns

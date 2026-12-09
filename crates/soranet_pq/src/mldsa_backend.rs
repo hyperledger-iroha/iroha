@@ -46,7 +46,7 @@ pub(super) fn sign(
         MlDsaSuite::MlDsa87 => mldsa87::sign(secret_key, context, message, coins),
     }
 }
-#[inline(always)]
+#[inline]
 pub(super) fn validate_secret_key(suite: MlDsaSuite, secret_key: &[u8]) -> Result<(), MlDsaError> {
     match suite {
         MlDsaSuite::MlDsa44 => mldsa44::validate_secret_key(secret_key).map(drop),
@@ -54,7 +54,7 @@ pub(super) fn validate_secret_key(suite: MlDsaSuite, secret_key: &[u8]) -> Resul
         MlDsaSuite::MlDsa87 => mldsa87::validate_secret_key(secret_key).map(drop),
     }
 }
-#[inline(always)]
+#[inline]
 pub(super) fn public_key_from_secret_key(
     suite: MlDsaSuite,
     secret_key: &[u8],
