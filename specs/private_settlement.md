@@ -1323,24 +1323,32 @@ authorization that reservation would return. Sizing reads the wallet. The file
 wallet decrypts, decodes and validates the staged authorization under its custody
 lock, with the same terms, opening, original-digest, input-exclusion, signature and
 bound-round checks as reservation, and returns that inspection, which includes the
-exact canonical Norito length of the audit plaintext. It reserves nothing, binds no round and publishes nothing; taking the custody lock
-may complete or remove an interrupted earlier staging write, which recovers a prior
-write rather than creating an effect. Preparation rewrites only fixed-width memo
+exact canonical Norito length of the audit plaintext. Preflight creates no new
+wallet reservation, binds no wallet reservation to a round, generates no proof and
+publishes no prepared leg. Taking the wallet lock may recover an interrupted earlier
+write. Preparation rewrites only fixed-width memo
 digests and commitments, so that length is the one sealed. If any leg does not fit
 the class its policy fixes, the call stops before any new reservation, proof or
 prepared-leg publication on any leg. Earlier staged exclusions, reservations and
-prepared legs survive, and the selected context may already be durable. Reservation reacquires the custody
+prepared legs survive. Reservation reacquires the custody
 lock and repeats its round, terminal and selection checks, so a conflict still
 stops that leg. The reserved authorization's inspection must then equal the sized
 one, length included, before that leg is proved. Leg preparation checks the fit
 again at entry, seals in the class of the authenticated policy and requires the
-same canonical length at seal.
+same canonical length at seal. On a first-pass mask or fit refusal before any round
+binding, the journal retains the round identity with no participant, transcript,
+custody handle or verdict. The selected context is durable and a preparation
+finality checkpoint may also exist. The workflow remains in progress. With the same
+staged authorization, resuming the same request records the round as waiting and
+repeats the refusal against the original cut. Requesting cancellation can leave
+this workflow in the cancelling state indefinitely.
 
 A fit refusal is a local typed error that carries the leg ordinal, the governed
 class and the exact count. Only the count's accessor reveals it: Display names the
-leg and class, Debug redacts the count, and the error has no codec. The journal
-records only `ResourceLimitExceeded`; transient local capacity stays
-`LocalResourceUnavailable`. Settlement never retries a leg in another class. The
+leg and class, Debug redacts the count, and the error has no codec. The local fit
+error maps to the workflow code `ResourceLimitExceeded`. This first-pass refusal
+writes no failure code or plaintext byte count to the journal. Transient local
+capacity maps to `LocalResourceUnavailable`. Settlement never retries a leg in another class. The
 exact plaintext byte count stays local to the authorized wallet caller, although an
 observer may infer a refusal from timing or the absence of subsequent requests.
 

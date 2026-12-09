@@ -180,8 +180,9 @@ refused locally, in one-call preparation, before any new reservation, proof or
 upload of any leg. The exact plaintext byte count stays local to the authorized
 wallet caller, although an observer may infer a refusal from timing or the
 absence of subsequent requests.
-The refusal's journal record, wire, bridge diagnostics, logs and telemetry carry
-only the `ResourceLimitExceeded` category, never the count.
+The refusal's wire, bridge diagnostics, logs and telemetry carry only the
+`ResourceLimitExceeded` category, never the count; the first-pass refusal writes
+no failure code or count to the journal.
 
 Auditors see exact parties, asset, amount, memo, policy references, view data,
 and note openings for their local leg. They do not receive spending secrets or
