@@ -1,9 +1,12 @@
 //! Deploy through ordinary signed instructions, then execute against that certified World.
 use super::*;
+#[path = "contract_artifact.rs"]
+mod artifact_kinds;
 #[path = "contract_typed.rs"]
 mod typed_guest;
 #[path = "contract_write.rs"]
 mod writes;
+pub(super) use artifact_kinds::decision as artifact_decision;
 use iroha_data_model::{
     alias_setup::ResolvedAccountAliasV1,
     isi::smart_contract_code::{
@@ -47,8 +50,13 @@ pub(super) fn refusal_message() -> Option<String> {
          under-reports transitively reachable {access} syscall 0x{number:06x}"
     ))
 }
+/// `--contract-artifact KIND` deploys one signed artifact shape (see `contract_artifact.rs`).
+pub(super) fn artifact_mode() -> bool {
+    artifact_kinds::kind().is_some()
+}
 pub(super) fn selected() -> bool {
     typed()
+        || artifact_mode()
         || writes::selected()
         || missing_grant()
         || pointer()
@@ -56,6 +64,7 @@ pub(super) fn selected() -> bool {
         || env::args().nth(2).as_deref() == Some("--contract-state")
 }
 pub(super) fn permission(cfg: &mut TestChainConfig, account: &AccountId) {
+    artifact_kinds::genesis(cfg).expect("artifact genesis parameters");
     if let Some(bytes) = writes::output_bytes() {
         use iroha_data_model::parameter::SmartContractParameter;
         cfg.genesis_parameters.push(Parameter::SmartContract(
@@ -300,6 +309,9 @@ pub(super) fn cases(
     let account = AccountId::new(keys[0].public_key().clone());
     let address = ContractAddress::derive(&chain.network_id(), &account, 0, DS)?;
     let alias = ContractAlias::from_components("state_probe", None, "universal")?;
+    if artifact_mode() {
+        return artifact_kinds::cases(chain, keys, id, output, &account, &address, alias);
+    }
     let (code, entrypoints) = artifact_with(pointer, false)?;
     let verified = if refused_hints() {
         // Rust refuses this artifact when the deployment executes. Sign the
@@ -395,41 +407,7 @@ pub(super) fn cases(
         assert!(view.accounts().get(&address.subject_id()).is_none());
         return Ok(());
     }
-    {
-        let view = chain.state().world_view();
-        let subject = address.subject_id();
-        let active = view
-            .contract_subject_bindings()
-            .get(&address)
-            .ok_or("missing deployed identity")?;
-        let alias = view
-            .contract_alias_bindings()
-            .get(&address)
-            .ok_or("missing deployment alias")?;
-        assert_eq!(view.contract_aliases().get(&alias.alias), Some(&address));
-        assert!(view.accounts().get(&subject).is_some());
-        for (name, bare) in [
-            ("subject-binding", norito::codec::encode_adaptive(active)),
-            ("alias-binding", norito::codec::encode_adaptive(alias)),
-            ("subject", norito::codec::encode_adaptive(&subject)),
-            ("address", norito::codec::encode_adaptive(&address)),
-            ("owner", norito::codec::encode_adaptive(&account)),
-            (
-                "owner-account",
-                norito::codec::encode_adaptive(
-                    view.accounts().get(&account).ok_or("missing owner")?,
-                ),
-            ),
-            (
-                "subject-account",
-                norito::codec::encode_adaptive(
-                    view.accounts().get(&subject).ok_or("missing subject")?,
-                ),
-            ),
-        ] {
-            fs::write(output.join(format!("2.{name}.bare")), bare)?;
-        }
-    }
+    deployed_originals(chain, output, &address, &account)?;
     let call = Executable::ContractCall(ContractInvocation {
         contract_address: address.clone(),
         expected_code_hash: hash,
@@ -469,6 +447,45 @@ pub(super) fn cases(
         Round::Fresh,
         100_000,
     )
+}
+
+/// Record the deployed identity, alias and accounts as height-2 originals.
+fn deployed_originals(
+    chain: &CertifiedTestChain,
+    output: &Path,
+    address: &ContractAddress,
+    account: &AccountId,
+) -> Result<()> {
+    let view = chain.state().world_view();
+    let subject = address.subject_id();
+    let active = view
+        .contract_subject_bindings()
+        .get(address)
+        .ok_or("missing deployed identity")?;
+    let alias = view
+        .contract_alias_bindings()
+        .get(address)
+        .ok_or("missing deployment alias")?;
+    assert_eq!(view.contract_aliases().get(&alias.alias), Some(address));
+    assert!(view.accounts().get(&subject).is_some());
+    for (name, bare) in [
+        ("subject-binding", norito::codec::encode_adaptive(active)),
+        ("alias-binding", norito::codec::encode_adaptive(alias)),
+        ("subject", norito::codec::encode_adaptive(&subject)),
+        ("address", norito::codec::encode_adaptive(address)),
+        ("owner", norito::codec::encode_adaptive(account)),
+        (
+            "owner-account",
+            norito::codec::encode_adaptive(view.accounts().get(account).ok_or("missing owner")?),
+        ),
+        (
+            "subject-account",
+            norito::codec::encode_adaptive(view.accounts().get(&subject).ok_or("missing subject")?),
+        ),
+    ] {
+        fs::write(output.join(format!("2.{name}.bare")), bare)?;
+    }
+    Ok(())
 }
 
 pub(super) fn fault_code() -> u8 {

@@ -1297,6 +1297,9 @@ fn capture_executables<'a>(
         let result = row.result();
         let code = match result.as_ref() {
             Ok(_) => 1,
+            Err(rejection) if contract_state::artifact_mode() => {
+                contract_state::artifact_decision(output, height, rejection)?
+            }
             Err(iroha_data_model::block::execution_output::TransactionRejectionRef::Baseline(
                 iroha_data_model::transaction::error::TransactionRejectionReason::Validation(
                     iroha_data_model::ValidationFail::InstructionFailed(
@@ -1619,7 +1622,10 @@ fn capture_executables<'a>(
                 .map(|receipt| receipt.fee_amount.to_string()),
         );
     }
-    assert_eq!(decisions, expected_codes);
+    // An artifact-shape capture records the committed decisions instead.
+    if !contract_state::artifact_mode() {
+        assert_eq!(decisions, expected_codes);
+    }
     let cut = state.with_native_resource_names_snapshot_v1(
         &committed,
         &accounts[0],
