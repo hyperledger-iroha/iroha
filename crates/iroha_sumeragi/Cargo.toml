@@ -1,0 +1,51 @@
+[package]
+name = "iroha_sumeragi"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+description = "Sumeragi: sans-IO BFT consensus core with a B-Chain style topology overlay"
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Deterministic fake crypto, test harness helpers and the simulator.
+sim = ["dep:sha2"]
+# Test-only: lets `build.rs` compile in the §13.4 mutation named by `SUMERAGI_MUTATION`
+# (`cfg(sumeragi_mutation = "<ID>")`). Without this feature no build is ever mutated. Used by
+# `scripts/sumeragi_mutation_gate.py`; never enable it in a production build.
+mutation-testing = []
+
+[dependencies]
+# Shared original-pool custody of admitted witnesses, availability tables, payloads and rows.
+iroha_allocation = { workspace = true }
+iroha_primitives = { workspace = true, default-features = false, features = ["simd-accel"] }
+# Pure compiled type descriptions (no IO): the consensus wire root of the release wire-schema
+# identity (`iroha_core::release_identity::wire_schema_hash`).
+iroha_schema = { workspace = true }
+norito = { workspace = true, default-features = false, features = ["base-codec", "simd-accel"] }
+
+# The fake hash implementation is compiled only by `sim` or the crate's unit tests.
+sha2 = { version = "0.11.1", default-features = false, features = ["alloc"], optional = true }
+
+[dev-dependencies]
+sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
+
+# sha2's AArch64 SHA instructions retain runtime detection and a portable fallback.
+# Its assembly dependency rejects Windows, which keeps the ordinary portable backend.
+[target.'cfg(all(target_arch = "aarch64", not(target_os = "windows")))'.dependencies]
+sha2 = { version = "0.11.1", default-features = false, features = ["alloc"], optional = true }
+
+[target.'cfg(all(target_arch = "aarch64", not(target_os = "windows")))'.dev-dependencies]
+sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
+
+[[test]]
+name = "lean_conformance"
+required-features = ["sim"]

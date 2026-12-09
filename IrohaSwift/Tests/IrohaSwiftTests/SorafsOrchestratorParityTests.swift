@@ -1,32 +1,24 @@
-import Darwin
 import Foundation
 import XCTest
 @testable import IrohaSwift
 
 private enum ParityHarnessError: Error {
     case encodingFailed
-    case unzipFailed(String)
-    case missingSymbol(String)
-    case ffiFailure(Int32)
 }
 
 final class SorafsOrchestratorParityTests: XCTestCase {
-    override class func setUp() {
-        super.setUp()
-        _ = SorafsBridgeBootstrap.ensureLoaded()
-    }
-
     func testLocalFetchParityIsDeterministic() async throws {
-        guard SorafsBridgeBootstrap.ensureLoaded() else {
-            throw XCTSkip("SoraFS Norito bridge artifacts unavailable")
-        }
         guard NoritoNativeBridge.shared.isAvailable else {
-            throw XCTSkip("NoritoBridge unavailable on this platform")
+            XCTFail("ABI-33 NoritoBridge is required on this platform")
+            return
         }
 
         let orchestratorFixture = try OrchestratorFixture.load()
-        let planSpecs = orchestratorFixture.plan
-        let planJSON = try encodeJSONString(planSpecs)
+        let planEnvelope = orchestratorFixture.plan
+        XCTAssertEqual(planEnvelope.schema, "sorafs.chunk_fetch_plan.v1")
+        XCTAssertEqual(planEnvelope.payloadDigestBlake3Hex.count, 64)
+        let planSpecs = planEnvelope.chunkFetchSpecs
+        let planJSON = try encodeJSONString(planEnvelope)
         let payloadBytes = try Data(contentsOf: orchestratorFixture.payloadURL())
         let maxChunkLength = planSpecs.map(\.length).max() ?? 0
         XCTAssertGreaterThan(maxChunkLength, 0)
@@ -146,28 +138,6 @@ final class SorafsOrchestratorParityTests: XCTestCase {
         XCTAssertFalse(emptyJSON.contains("write_mode"))
     }
 
-    func testGatewayOptionsEncodingIncludesTaikaiCache() throws {
-        let cache = SorafsTaikaiCacheOptions(
-            hotCapacityBytes: 8_388_608,
-            hotRetentionSecs: 45,
-            warmCapacityBytes: 33_554_432,
-            warmRetentionSecs: 180,
-            coldCapacityBytes: 268_435_456,
-            coldRetentionSecs: 3_600,
-            qos: SorafsTaikaiCacheQosOptions(
-                priorityRateBps: 83_886_080,
-                standardRateBps: 41_943_040,
-                bulkRateBps: 12_582_912,
-                burstMultiplier: 4
-            )
-        )
-        let options = SorafsGatewayFetchOptions(taikaiCache: cache)
-        let json = try options.jsonString()
-        XCTAssertTrue(json.contains("\"taikai_cache\""))
-        XCTAssertTrue(json.contains("\"burst_multiplier\":4"))
-        XCTAssertTrue(json.contains("\"hot_capacity_bytes\":8388608"))
-    }
-
     private func encodeJSONString<T: Encodable>(_ value: T) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -185,230 +155,6 @@ final class SorafsOrchestratorParityTests: XCTestCase {
         return directory
     }
 
-}
-
-// MARK: - Bridge bootstrap
-
-private enum SorafsBridgeBootstrap {
-    private static var cachedResult: Bool?
-    private static var handle: UnsafeMutableRawPointer?
-    private static let requiredSymbols = [
-        "connect_norito_free",
-        "connect_norito_sorafs_local_fetch",
-    ]
-
-    static func ensureLoaded() -> Bool {
-        if let result = cachedResult {
-            return result
-        }
-        do {
-            let loaded = try attemptLoad()
-            cachedResult = loaded
-            return loaded
-        } catch {
-            cachedResult = false
-            return false
-        }
-    }
-
-    private static func attemptLoad() throws -> Bool {
-        if handle != nil {
-            return true
-        }
-
-        if let inProcessHandle = openInProcessHandleIfAvailable() {
-            handle = inProcessHandle
-            return true
-        }
-
-        let fileManager = FileManager.default
-        let candidates = try candidateLibraryURLs(fileManager: fileManager)
-
-        for libraryURL in candidates {
-            guard fileManager.fileExists(atPath: libraryURL.path) else { continue }
-            guard let opened = dlopen(libraryURL.path, RTLD_NOW | RTLD_GLOBAL) else { continue }
-
-            handle = opened
-            return true
-        }
-
-        handle = nil
-        return false
-    }
-
-    private static func openInProcessHandleIfAvailable() -> UnsafeMutableRawPointer? {
-        if let executableURL = Bundle.main.executableURL {
-            let debugDylibURL = executableURL.deletingLastPathComponent()
-                .appendingPathComponent(executableURL.lastPathComponent + ".debug.dylib")
-            if FileManager.default.fileExists(atPath: debugDylibURL.path),
-               let handle = openImageIfSymbolsPresent(at: debugDylibURL) {
-                return handle
-            }
-            if let handle = openImageIfSymbolsPresent(at: executableURL) {
-                return handle
-            }
-        }
-
-        if let handle = dlopen(nil, RTLD_NOW | RTLD_GLOBAL),
-           hasRequiredSymbols(in: handle) {
-            return handle
-        }
-
-        return nil
-    }
-
-    private static func openImageIfSymbolsPresent(at url: URL) -> UnsafeMutableRawPointer? {
-        let handle = dlopen(url.path, RTLD_NOW | RTLD_GLOBAL)
-        guard hasRequiredSymbols(in: handle) else {
-            if let handle {
-                dlclose(handle)
-            }
-            return nil
-        }
-        return handle
-    }
-
-    private static func hasRequiredSymbols(in handle: UnsafeMutableRawPointer?) -> Bool {
-        guard let handle else { return false }
-        for symbol in requiredSymbols where dlsym(handle, symbol) == nil {
-            return false
-        }
-        return true
-    }
-
-    private static func candidateLibraryURLs(fileManager: FileManager) throws -> [URL] {
-        var urls: [URL] = []
-
-        let distRoot = SorafsFixturePaths.repoRoot.appendingPathComponent("dist", isDirectory: true)
-        let prebuilt = prebuiltCandidates(in: distRoot)
-        var hasPrebuilt = appendExisting(prebuilt, fileManager: fileManager, into: &urls)
-        if !hasPrebuilt {
-            let zipURL = distRoot.appendingPathComponent("NoritoBridge.xcframework.zip")
-            if fileManager.fileExists(atPath: zipURL.path) {
-                try unzipArchive(at: zipURL, into: distRoot)
-                hasPrebuilt = appendExisting(prebuilt, fileManager: fileManager, into: &urls)
-            }
-        }
-
-        // Prefer the prebuilt bridge when it is available; build locally only when needed.
-        if hasPrebuilt {
-            return urls
-        }
-
-        let repoRoot = SorafsFixturePaths.repoRoot
-        let built = builtCandidates(in: repoRoot)
-        var hasBuilt = appendExisting(built, fileManager: fileManager, into: &urls)
-        if !hasBuilt, let builtURL = try buildBridgeWithCargo(at: repoRoot) {
-            if fileManager.fileExists(atPath: builtURL.path) {
-                urls.append(builtURL)
-                hasBuilt = true
-            }
-        }
-
-        return urls
-    }
-
-    private static func prebuiltCandidates(in distRoot: URL) -> [URL] {
-        let components = bridgeBinaryPathComponents()
-        let primary = appendPathComponents(
-            distRoot.appendingPathComponent("NoritoBridge.xcframework", isDirectory: true),
-            components: components
-        )
-        let nested = appendPathComponents(
-            distRoot.appendingPathComponent("dist/NoritoBridge.xcframework", isDirectory: true),
-            components: components
-        )
-        return [primary, nested]
-    }
-
-    private static func builtCandidates(in repoRoot: URL) -> [URL] {
-        let swiftBridgeTargetDir = repoRoot.appendingPathComponent("target/swift-sorafs-bridge", isDirectory: true)
-        return [
-            swiftBridgeTargetDir.appendingPathComponent("release/libconnect_norito_bridge.dylib"),
-            swiftBridgeTargetDir.appendingPathComponent("debug/libconnect_norito_bridge.dylib"),
-            repoRoot.appendingPathComponent("target/release/libconnect_norito_bridge.dylib"),
-            repoRoot.appendingPathComponent("target/debug/libconnect_norito_bridge.dylib"),
-        ]
-    }
-
-    @discardableResult
-    private static func appendExisting(
-        _ candidates: [URL],
-        fileManager: FileManager,
-        into urls: inout [URL]
-    ) -> Bool {
-        var found = false
-        for candidate in candidates where fileManager.fileExists(atPath: candidate.path) {
-            if !urls.contains(candidate) {
-                urls.append(candidate)
-            }
-            found = true
-        }
-        return found
-    }
-
-    private static func bridgeBinaryPathComponents() -> [String] {
-        #if arch(arm64)
-        return ["macos-arm64", "libNoritoBridge.a"]
-        #else
-        return ["ios-arm64_x86_64-simulator", "libNoritoBridge.a"]
-        #endif
-    }
-
-    private static func appendPathComponents(_ base: URL, components: [String]) -> URL {
-        components.reduce(base) { partial, component in
-            let isDirectory = component.hasSuffix(".framework") || component.hasSuffix(".xcframework")
-            return partial.appendingPathComponent(component, isDirectory: isDirectory)
-        }
-    }
-
-    private static func buildBridgeWithCargo(at repoRoot: URL) throws -> URL? {
-        let bridgeTargetDir = repoRoot.appendingPathComponent("target/swift-sorafs-bridge", isDirectory: true)
-        let releasePath = bridgeTargetDir.appendingPathComponent("release/libconnect_norito_bridge.dylib")
-        if FileManager.default.fileExists(atPath: releasePath.path) {
-            return releasePath
-        }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["cargo", "build", "-p", "connect_norito_bridge", "--release"]
-        process.currentDirectoryURL = repoRoot
-        var env = ProcessInfo.processInfo.environment
-        // Avoid build-dir lock contention with other concurrent cargo tasks (common in CI and local dev).
-        env["CARGO_TARGET_DIR"] = bridgeTargetDir.path
-        env["NORITO_SKIP_BINDINGS_SYNC"] = "1"
-        process.environment = env
-        let outputPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = outputPipe
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            return nil
-        }
-
-        if FileManager.default.fileExists(atPath: releasePath.path) {
-            return releasePath
-        }
-
-        return nil
-    }
-
-    private static func unzipArchive(at zipURL: URL, into directory: URL) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        process.arguments = ["-oq", zipURL.path, "-d", directory.path]
-        let errorPipe = Pipe()
-        process.standardError = errorPipe
-        process.standardOutput = Pipe()
-        try process.run()
-        process.waitUntilExit()
-        if process.terminationStatus != 0 {
-            let messageData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-            let message = String(data: messageData, encoding: .utf8) ?? "unknown unzip error"
-            throw ParityHarnessError.unzipFailed(message)
-        }
-    }
 }
 
 // MARK: - Fixtures and payloads
@@ -470,6 +216,18 @@ private struct PlanChunkSpec: Codable {
     }
 }
 
+private struct ChunkFetchPlanFixture: Codable {
+    let schema: String
+    let payloadDigestBlake3Hex: String
+    let chunkFetchSpecs: [PlanChunkSpec]
+
+    enum CodingKeys: String, CodingKey {
+        case schema
+        case payloadDigestBlake3Hex = "payload_digest_blake3_hex"
+        case chunkFetchSpecs = "chunk_fetch_specs"
+    }
+}
+
 private struct OrchestratorFixture {
     struct OptionsFixture: Decodable {
         let verifyDigests: Bool
@@ -521,7 +279,7 @@ private struct OrchestratorFixture {
         }
     }
 
-    let plan: [PlanChunkSpec]
+    let plan: ChunkFetchPlanFixture
     let providers: [ProviderMetadata]
     let telemetry: [TelemetryEntry]
     let options: OptionsFixture
@@ -532,7 +290,7 @@ private struct OrchestratorFixture {
         decoder.keyDecodingStrategy = .useDefaultKeys
 
         let planData = try Data(contentsOf: SorafsFixturePaths.orchestratorPlanURL)
-        let plan = try decoder.decode([PlanChunkSpec].self, from: planData)
+        let plan = try decoder.decode(ChunkFetchPlanFixture.self, from: planData)
 
         let providersData = try Data(contentsOf: SorafsFixturePaths.orchestratorProvidersURL)
         let providers = try decoder.decode([ProviderMetadata].self, from: providersData)

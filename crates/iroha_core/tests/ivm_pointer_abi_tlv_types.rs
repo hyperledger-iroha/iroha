@@ -1,35 +1,28 @@
 //! Type-mismatch validation for `CoreHost` pointer-ABI decoding.
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 
 use iroha_core::smartcontracts::ivm::host::CoreHost;
 use iroha_data_model::prelude::*;
-use ivm::{IVM, Memory, PointerType, ProgramMetadata, encoding, instruction, syscalls as ivm_sys};
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::name::Name;
+use iroha_test_samples::{ALICE_ID, BOB_ID};
+use ivm::{IVM, Memory, PointerType, ProgramMetadata, encoding, syscalls as ivm_sys};
+use ivm_abi::error::VmTrap;
 use norito::to_bytes;
-
-fn fixture_account(hex_public_key: &str) -> AccountId {
-    let public_key = hex_public_key.parse().expect("public key");
-    AccountId::new(public_key)
-}
-
 fn program_scall(sys: u32) -> Vec<u8> {
     let mut code = Vec::new();
-    let scall = instruction::wide::system::SCALL;
-    let sys_u8 = u8::try_from(sys).unwrap();
-    code.extend_from_slice(&encoding::wide::encode_sys(scall, sys_u8).to_le_bytes());
+    code.extend_from_slice(&encoding::wide::encode_scall(sys).to_le_bytes());
     code.extend_from_slice(&encoding::wide::encode_halt().to_le_bytes());
     let meta = ProgramMetadata {
         version_major: 1,
-        version_minor: 0,
+        version_minor: 1,
         mode: 0,
-        vector_length: 0,
-        max_cycles: 10_000,
+        max_cycles: 0,
         abi_version: 1,
     };
     let mut out = meta.encode();
     out.extend_from_slice(&code);
     out
 }
-
 fn tlv_envelope(type_id: u16, payload: &[u8]) -> Vec<u8> {
     let mut blob = Vec::with_capacity(2 + 1 + 4 + payload.len() + 32);
     blob.extend_from_slice(&type_id.to_be_bytes());
@@ -40,35 +33,29 @@ fn tlv_envelope(type_id: u16, payload: &[u8]) -> Vec<u8> {
     blob.extend_from_slice(h.as_ref());
     blob
 }
-
 #[test]
 fn wrong_type_for_asset_def_rejected() {
     // Transfer asset expects (&AccountId, &AccountId, &AssetDefinitionId, amount)
-    let program = program_scall(ivm_sys::SYSCALL_TRANSFER_ASSET);
+    let program = program_scall(ivm_sys::SYSCALL_TRANSFER_ASSET_SCOPED);
     let mut vm = IVM::new(u64::MAX);
-    let authority =
-        fixture_account("ed0120AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    let authority = ALICE_ID.clone();
     vm.set_host(CoreHost::new(authority.clone()));
-
     let from = to_bytes(&authority).expect("encode account");
-    let to =
-        fixture_account("ed0120BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
+    let to = BOB_ID.clone();
     let to = to_bytes(&to).expect("encode account");
     // Wrong type: Name TLV instead of AssetDefinitionId
     let wrong: Name = "not_an_asset".parse().unwrap();
     let wrong = to_bytes(&wrong).expect("encode name");
-    let amount_payload = to_bytes(&Numeric::from(1_u64)).expect("encode numeric");
     let tlv_from = tlv_envelope(PointerType::AccountId as u16, &from);
     let tlv_to = tlv_envelope(PointerType::AccountId as u16, &to);
     let tlv_wrong = tlv_envelope(PointerType::Name as u16, &wrong);
-    let tlv_amount = tlv_envelope(PointerType::NoritoBytes as u16, &amount_payload);
-
+    let tlv_amount = ivm_abi::numeric_tlv::encode_quantity(&Quantity::from(1_u64))
+        .expect("encode quantity pointer envelope");
     let align8 = |n: u64| (n + 7) & !7;
     let off_from = 0u64;
     let off_to = align8(off_from + tlv_from.len() as u64);
     let off_wrong = align8(off_to + tlv_to.len() as u64);
     let off_amount = align8(off_wrong + tlv_wrong.len() as u64);
-
     vm.memory
         .preload_input(off_from, &tlv_from)
         .expect("preload input");
@@ -85,17 +72,20 @@ fn wrong_type_for_asset_def_rejected() {
     vm.set_register(11, Memory::INPUT_START + off_to);
     vm.set_register(12, Memory::INPUT_START + off_wrong);
     vm.set_register(13, Memory::INPUT_START + off_amount);
-    vm.load_program(&program).unwrap();
+    vm.load_program_for_profile(
+        &program,
+        ivm::IvmProfileId::declared(&program)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .unwrap();
     let err = vm.run().unwrap_err();
-    assert!(matches!(err, ivm::VMError::NoritoInvalid));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::NoritoInvalid)));
 }
-
 #[test]
 fn wrong_type_for_set_account_detail_value_rejected() {
     let program = program_scall(ivm_sys::SYSCALL_SET_ACCOUNT_DETAIL);
     let mut vm = IVM::new(u64::MAX);
-    let authority =
-        fixture_account("ed0120AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    let authority = ALICE_ID.clone();
     vm.set_host(CoreHost::new(authority.clone()));
     let acc_payload = to_bytes(&authority).expect("encode account");
     let acc = tlv_envelope(PointerType::AccountId as u16, &acc_payload);
@@ -103,7 +93,7 @@ fn wrong_type_for_set_account_detail_value_rejected() {
     let key_payload = to_bytes(&key).expect("encode name");
     let key = tlv_envelope(PointerType::Name as u16, &key_payload);
     // Wrong type: AssetDefinitionId TLV where Json is expected
-    let asset_def_payload = to_bytes(&AssetDefinitionId::new(
+    let asset_def_payload = to_bytes(&AssetDefinitionId::derive_from_components(
         DomainId::try_new("wonder", "universal").unwrap(),
         "coin".parse().unwrap(),
     ))
@@ -125,7 +115,12 @@ fn wrong_type_for_set_account_detail_value_rejected() {
     vm.set_register(10, Memory::INPUT_START + off_acc);
     vm.set_register(11, Memory::INPUT_START + off_key);
     vm.set_register(12, Memory::INPUT_START + off_wrong);
-    vm.load_program(&program).unwrap();
+    vm.load_program_for_profile(
+        &program,
+        ivm::IvmProfileId::declared(&program)
+            .unwrap_or(ivm::IvmProfileId::of_policy(ivm::SyscallPolicy::AbiV1)),
+    )
+    .unwrap();
     let err = vm.run().unwrap_err();
-    assert!(matches!(err, ivm::VMError::NoritoInvalid));
+    assert!(matches!(err, ivm::VMError::Trap(VmTrap::NoritoInvalid)));
 }

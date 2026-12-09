@@ -1,0 +1,233 @@
+{
+  "assumptions": [
+    "the instance was first deployed with this code, or its previous code maintained the same invariants (this seiyaku declares no kaizen)",
+    "ledger statements are about the effects this invocation queues; network fees, admission fees and triggers are applied outside it"
+  ],
+  "checkers": [
+    {
+      "name": "kotodama-kernel",
+      "status": "checked",
+      "version": "1"
+    },
+    {
+      "name": "ivm-bytecode",
+      "status": "not_run",
+      "version": "1"
+    }
+  ],
+  "schema": "iroha.proof_report.v1",
+  "subject": {
+    "kind": "seiyaku",
+    "name": "Savings",
+    "source": "savings.ko",
+    "source_hash": "e3682bc8e0ed9066a69c40b8bc8d211f49c38b9d660cc03437a1051f20254cf1"
+  },
+  "totals": {
+    "proved": 10,
+    "refuted": 0,
+    "unknown": 0,
+    "unsupported": 0
+  },
+  "units": [
+    {
+      "kind": "hajimari",
+      "name": "hajimari",
+      "obligations": [
+        {
+          "certificate": {
+            "digest": "6389d5d060dfdead5ce60daf664c6fd4d852275525ea4c17440cfce75a5a916b",
+            "nodes": 1
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "Savings::hajimari/invariant/0",
+          "kind": "invariant",
+          "location": {
+            "column": 22,
+            "file": "savings.ko",
+            "line": 11
+          },
+          "status": "proved",
+          "title": "backed: sum(balances) == total"
+        }
+      ]
+    },
+    {
+      "kind": "kotoage",
+      "name": "deposit",
+      "obligations": [
+        {
+          "certificate": {
+            "digest": "bd612f2af212aeacf347c2a0af2decbc4029e1113b738d90119ec36d7079bf81",
+            "nodes": 1
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "Savings::deposit/ensures/0",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "savings.ko",
+            "line": 19
+          },
+          "status": "proved",
+          "title": "balances.get(owner).unwrap_or(0) == old(balances.get(owner).unwrap_or(0)) + amount"
+        },
+        {
+          "certificate": {
+            "digest": "bd612f2af212aeacf347c2a0af2decbc4029e1113b738d90119ec36d7079bf81",
+            "nodes": 1
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "Savings::deposit/ensures/1",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "savings.ko",
+            "line": 20
+          },
+          "status": "proved",
+          "title": "total == old(total) + amount"
+        },
+        {
+          "certificate": {
+            "digest": "9075f5ea6320c5131a04fe95baf8a76c1a5758ce1ddeb7e94d44eb754c9b3ef3",
+            "nodes": 35
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "Savings::deposit/invariant/2",
+          "kind": "invariant",
+          "location": {
+            "column": 22,
+            "file": "savings.ko",
+            "line": 11
+          },
+          "status": "proved",
+          "title": "backed: sum(balances) == total"
+        }
+      ]
+    },
+    {
+      "kind": "kotoage",
+      "name": "withdraw",
+      "obligations": [
+        {
+          "certificate": {
+            "digest": "bd612f2af212aeacf347c2a0af2decbc4029e1113b738d90119ec36d7079bf81",
+            "nodes": 1
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "Savings::withdraw/ensures/0",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "savings.ko",
+            "line": 29
+          },
+          "status": "proved",
+          "title": "total == old(total) - amount"
+        },
+        {
+          "certificate": {
+            "digest": "bd612f2af212aeacf347c2a0af2decbc4029e1113b738d90119ec36d7079bf81",
+            "nodes": 1
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "Savings::withdraw/ensures/1",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "savings.ko",
+            "line": 30
+          },
+          "status": "proved",
+          "title": "balances.get(owner).unwrap_or(0) == old(balances.get(owner).unwrap_or(0)) - amount"
+        },
+        {
+          "certificate": {
+            "digest": "77f4615b03ce9ce71620d5091a2af32dc9225e800f4a550d2ce80d73ccd59609",
+            "nodes": 29
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "Savings::withdraw/invariant/2",
+          "kind": "invariant",
+          "location": {
+            "column": 22,
+            "file": "savings.ko",
+            "line": 11
+          },
+          "status": "proved",
+          "title": "backed: sum(balances) == total"
+        }
+      ]
+    },
+    {
+      "kind": "kotoage",
+      "name": "move_between",
+      "obligations": [
+        {
+          "certificate": {
+            "digest": "b5166a32cce046917e6da44fa8b8038658cb76663e8575a5b6c3c0856bcbc0fb",
+            "nodes": 1
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "Savings::move_between/ensures/0",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "savings.ko",
+            "line": 43
+          },
+          "status": "proved",
+          "title": "total == old(total)"
+        },
+        {
+          "certificate": {
+            "digest": "23ffa7db24e0a72d89e4d811ee5760e1544594acc3dc3094cd49bc0ac2fbf707",
+            "nodes": 60
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "Savings::move_between/invariant/1",
+          "kind": "invariant",
+          "location": {
+            "column": 22,
+            "file": "savings.ko",
+            "line": 11
+          },
+          "status": "proved",
+          "title": "backed: sum(balances) == total"
+        }
+      ]
+    },
+    {
+      "kind": "view",
+      "name": "balance_of",
+      "obligations": [
+        {
+          "certificate": {
+            "digest": "51c8954d2358c2f2649bfcb1ff5f2d760f49105e1506a669944c7a419e87bb53",
+            "nodes": 22
+          },
+          "counterexample": null,
+          "detail": null,
+          "id": "Savings::balance_of/ensures/0",
+          "kind": "ensures",
+          "location": {
+            "column": 17,
+            "file": "savings.ko",
+            "line": 50
+          },
+          "status": "proved",
+          "title": "result <= total"
+        }
+      ]
+    }
+  ]
+}

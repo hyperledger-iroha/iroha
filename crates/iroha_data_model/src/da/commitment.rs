@@ -1,39 +1,74 @@
-use std::{fmt, str::FromStr};
-
-use iroha_crypto::{Hash, HashOf, Signature};
-use iroha_schema::IntoSchema;
-use norito::{
-    codec::{Decode, Encode},
-    core::{self as ncore, DecodeFromSlice},
-    to_bytes,
-};
-use thiserror::Error;
-
-#[cfg(feature = "json")]
 use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{
     da::types::{BlobDigest, RetentionPolicy, StorageTicketId},
-    nexus::{DataSpaceId, LaneId},
     sorafs::pin_registry::ManifestDigest,
 };
+use iroha_crypto::{Hash, HashOf, Signature};
+use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
+use iroha_schema::IntoSchema;
+use norito::{
+    codec::{Decode, Encode},
+    encode_canonical,
+};
+use std::{fmt, str::FromStr};
+use thiserror::Error;
+
+/// Last completed admission/fill milestone for one original DA source.
+///
+/// Partial physical allocations remain in their original slots at the current
+/// milestone. Advancing never releases a charge or skips a refused allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PreparationPhase {
+    Unadmitted,
+    MetadataAdmitted,
+    Planned,
+    PayloadAdmitted,
+    Ready,
+}
 
 /// Proof scheme used to authenticate DA commitments.
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema, Hash, Default,
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    Hash,
+    Default,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(feature = "json", norito(tag = "type", content = "value"))]
+#[norito(tag = "type", content = "value", decode_from_slice)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::da::commitment::DaProofScheme")]
 pub enum DaProofScheme {
-    /// Merkle proof over SHA-256 chunk digests.
+    /// SoraFS proof of retrievability over the domain-separated BLAKE3 chunk tree.
     #[default]
-    MerkleSha256,
-    /// Polynomial commitment using BLS12-381 KZG.
-    KzgBls12_381,
+    SorafsPorBlake3,
 }
-
 /// Policy snapshot describing the proof scheme expected for a lane.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema, Hash)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    Hash,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(deny_unknown_fields, decode_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::da::commitment::DaProofPolicy")]
 pub struct DaProofPolicy {
     /// Numeric lane identifier.
     pub lane_id: LaneId,
@@ -44,77 +79,61 @@ pub struct DaProofPolicy {
     /// Proof scheme enforced for DA commitments on this lane.
     pub proof_scheme: DaProofScheme,
 }
-
-/// Versioned bundle of proof policies for all configured lanes.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-pub struct DaProofPolicyBundle {
-    /// Bundle layout version.
-    pub version: u16,
-    /// Deterministic hash over the ordered policies in this bundle.
-    pub policy_hash: Hash,
-    /// Ordered proof policies referenced by lanes.
-    pub policies: Vec<DaProofPolicy>,
-}
-
-impl DaProofPolicyBundle {
-    /// Initial version identifier for proof policy bundles.
-    pub const VERSION_V1: u16 = 1;
-
-    /// Construct a bundle using the latest supported version.
-    #[must_use]
-    pub fn new(policies: Vec<DaProofPolicy>) -> Self {
-        Self {
-            version: Self::VERSION_V1,
-            policy_hash: hash_policies(&policies),
-            policies,
-        }
-    }
-}
+mod proof_policy;
+pub use proof_policy::{
+    DaProofPolicyBundle, DaProofPolicyCustodyError, PreparedDaProofPolicyBundle,
+};
 
 fn hash_policies(policies: &[DaProofPolicy]) -> Hash {
-    let bytes = to_bytes(&policies.to_vec())
+    let bytes = encode_canonical(&policies.to_vec())
         .expect("serializing proof policies with Norito must not fail at runtime");
     Hash::new(bytes)
 }
-
 impl DaProofScheme {
     /// Returns the canonical string representation.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::MerkleSha256 => "merkle_sha256",
-            Self::KzgBls12_381 => "kzg_bls12_381",
+            Self::SorafsPorBlake3 => "sorafs_por_blake3",
         }
     }
 }
-
 impl fmt::Display for DaProofScheme {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
-
 /// Error surfaced when parsing [`DaProofScheme`] from a string.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("invalid DA proof scheme `{0}`")]
 pub struct DaProofSchemeParseError(pub String);
-
 impl FromStr for DaProofScheme {
     type Err = DaProofSchemeParseError;
-
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_ascii_lowercase().as_str() {
-            "merkle_sha256" | "merkle-sha256" | "merkle" => Ok(Self::MerkleSha256),
-            "kzg_bls12_381" | "kzg-bls12-381" | "kzg" => Ok(Self::KzgBls12_381),
+        match s {
+            "sorafs_por_blake3" => Ok(Self::SorafsPorBlake3),
             other => Err(DaProofSchemeParseError(other.to_string())),
         }
     }
 }
-
 /// Canonical DA commitment persisted in Nexus blocks.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema, Hash)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    Hash,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(deny_unknown_fields, decode_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::da::commitment::DaCommitmentRecord")]
 pub struct DaCommitmentRecord {
     /// Lane the blob belongs to.
     pub lane_id: LaneId,
@@ -129,10 +148,9 @@ pub struct DaCommitmentRecord {
     /// Proof scheme expected for the target lane.
     pub proof_scheme: DaProofScheme,
     /// Merkle root over chunk digests for the blob.
-    pub chunk_root: Hash,
-    /// Optional KZG commitment accompanying the chunk root.
-    pub kzg_commitment: Option<KzgCommitment>,
+    pub chunk_root: BlobDigest,
     /// Optional digest covering PDP/PoTR scheduling metadata.
+    #[norito(required)]
     pub proof_digest: Option<Hash>,
     /// Retention summary applied to this blob.
     pub retention_class: RetentionClass,
@@ -141,8 +159,18 @@ pub struct DaCommitmentRecord {
     /// Signature issued by the Torii DA service key.
     pub acknowledgement_sig: Signature,
 }
-
 impl DaCommitmentRecord {
+    /// Exact domain-separated BLAKE3 digest approved by the producer's pin witnesses.
+    #[must_use]
+    pub fn pin_scope_digest(&self) -> BlobDigest {
+        let bytes =
+            encode_canonical(self).expect("a DA commitment record has a canonical encoding");
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"iroha:da:commitment-record:v1\0");
+        hasher.update(&bytes);
+        BlobDigest::from_hash(hasher.finalize())
+    }
+
     /// Convenience constructor assembling a record with the default bundle version.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -152,8 +180,7 @@ impl DaCommitmentRecord {
         client_blob_id: BlobDigest,
         manifest_hash: ManifestDigest,
         proof_scheme: DaProofScheme,
-        chunk_root: Hash,
-        kzg_commitment: Option<KzgCommitment>,
+        chunk_root: BlobDigest,
         proof_digest: Option<Hash>,
         retention_class: RetentionClass,
         storage_ticket: StorageTicketId,
@@ -167,7 +194,6 @@ impl DaCommitmentRecord {
             manifest_hash,
             proof_scheme,
             chunk_root,
-            kzg_commitment,
             proof_digest,
             retention_class,
             storage_ticket,
@@ -175,138 +201,30 @@ impl DaCommitmentRecord {
         }
     }
 }
-
-/// Bundle embedded into `SignedBlockWire` and hashed inside `BlockHeader`.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[norito(decode_from_slice)]
-pub struct DaCommitmentBundle {
-    /// Bundle layout version.
-    pub version: u16,
-    /// Ordered commitment records contained in the block.
-    pub commitments: Vec<DaCommitmentRecord>,
-}
-
-impl DaCommitmentBundle {
-    /// Initial version identifier for on-chain bundles.
-    pub const VERSION_V1: u16 = 1;
-
-    /// Construct a bundle using the latest supported version.
-    #[must_use]
-    pub fn new(commitments: Vec<DaCommitmentRecord>) -> Self {
-        Self {
-            version: Self::VERSION_V1,
-            commitments,
-        }
-    }
-
-    /// Returns `true` if there are no commitments in the bundle.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.commitments.is_empty()
-    }
-
-    /// Canonical Merkle root over the commitment records in this bundle.
-    ///
-    /// Leaves are `hash(norito::to_bytes(DaCommitmentRecord))`. Odd leaves are
-    /// promoted unchanged to the next layer instead of being duplicated.
-    #[must_use]
-    pub fn merkle_root(&self) -> Option<Hash> {
-        if self.commitments.is_empty() {
-            return None;
-        }
-
-        let mut layer: Vec<Hash> = self.commitments.iter().map(commitment_leaf_hash).collect();
-        while layer.len() > 1 {
-            let mut next = Vec::with_capacity(layer.len().div_ceil(2));
-            let mut iter = layer.chunks(2);
-            for pair in iter.by_ref() {
-                let combined = if pair.len() == 1 {
-                    pair[0]
-                } else {
-                    let mut buf = Vec::with_capacity(Hash::LENGTH * 2);
-                    buf.extend_from_slice(pair[0].as_ref());
-                    buf.extend_from_slice(pair[1].as_ref());
-                    Hash::new(buf)
-                };
-                next.push(combined);
-            }
-            layer = next;
-        }
-
-        layer.pop()
-    }
-
-    /// Hash the bundle with the canonical `Hash` function.
-    #[must_use]
-    pub fn canonical_hash(&self) -> HashOf<Self> {
-        // Encoding must not fail for well-formed bundles.
-        let encoded =
-            to_bytes(self).expect("DA commitment bundle Norito encoding must succeed for hashing");
-        HashOf::<Self>::from_untyped_unchecked(Hash::new(encoded))
-    }
-}
-
-impl Default for DaCommitmentBundle {
-    fn default() -> Self {
-        Self::new(Vec::new())
-    }
-}
-
-/// KZG commitment wrapper used when blocks embed polynomial proofs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Encode, Decode, IntoSchema)]
-#[repr(transparent)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(feature = "json", norito(transparent))]
-pub struct KzgCommitment(
-    #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))] pub [u8; 48],
-);
-
-impl KzgCommitment {
-    /// Canonical zero commitment (identity point in compressed form).
-    pub const ZERO_BYTES: [u8; 48] = [0; 48];
-
-    /// Construct a commitment from raw bytes (BLS12-381 G1 compressed form).
-    #[must_use]
-    pub const fn new(bytes: [u8; 48]) -> Self {
-        Self(bytes)
-    }
-
-    /// Access the raw bytes.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 48] {
-        &self.0
-    }
-
-    /// Convenience constructor returning the zero commitment.
-    #[must_use]
-    pub const fn zero() -> Self {
-        Self(Self::ZERO_BYTES)
-    }
-}
-
-impl Default for KzgCommitment {
-    fn default() -> Self {
-        Self::zero()
-    }
-}
-
-impl<'a> DecodeFromSlice<'a> for KzgCommitment {
-    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), ncore::Error> {
-        let mut cursor = bytes;
-        let start_len = cursor.len();
-        let value = Self::decode(&mut cursor)?;
-        let consumed = start_len - cursor.len();
-        Ok((value, consumed))
-    }
-}
+mod commitment_bundle;
+pub use commitment_bundle::{
+    DaCommitmentBundle, DaCommitmentCustodyError, PreparedDaCommitmentBundle,
+};
 
 /// Alias representing the retained policy class recorded on-chain.
 pub type RetentionClass = RetentionPolicy;
-
 /// Canonical key identifying a DA commitment across lanes/epochs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::da::commitment::DaCommitmentKey")]
 pub struct DaCommitmentKey {
     /// Lane the blob belongs to.
     pub lane_id: LaneId,
@@ -315,7 +233,6 @@ pub struct DaCommitmentKey {
     /// Monotonic sequence inside `(lane_id, epoch)`.
     pub sequence: u64,
 }
-
 impl DaCommitmentKey {
     /// Build a key from an existing commitment record.
     #[must_use]
@@ -327,57 +244,114 @@ impl DaCommitmentKey {
         }
     }
 }
-
 /// Location of a sealed DA commitment inside the blockchain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, Hash)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    Hash,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::da::commitment::DaCommitmentLocation")]
 pub struct DaCommitmentLocation {
     /// Height of the block that sealed the commitment.
     pub block_height: u64,
     /// Index within the commitment bundle for that block (0-based).
     pub index_in_bundle: u32,
 }
-
 /// Commitment record paired with its on-chain location.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::da::commitment::DaCommitmentWithLocation")]
 pub struct DaCommitmentWithLocation {
     /// Raw commitment stored on chain.
     pub commitment: DaCommitmentRecord,
     /// Position of this commitment within the chain.
     pub location: DaCommitmentLocation,
 }
-
 /// Direction of a sibling inside a binary Merkle tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, Hash)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
-#[cfg_attr(feature = "json", norito(tag = "direction", content = "value"))]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    Hash,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(tag = "direction", content = "value")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::da::commitment::MerkleDirection")]
 pub enum MerkleDirection {
     /// Sibling hash is on the left.
     Left,
     /// Sibling hash is on the right.
     Right,
 }
-
 /// A single hop inside a Merkle proof path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, Hash)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    Hash,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::da::commitment::MerklePathItem")]
 pub struct MerklePathItem {
     /// Hash of the sibling node at this tree level.
     pub sibling: Hash,
     /// Whether the sibling sits to the left or right of the target node.
     pub direction: MerkleDirection,
 }
-
 /// Membership proof for a DA commitment inside a block bundle.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, Hash)]
-#[cfg_attr(feature = "json", derive(DeriveJsonSerialize, DeriveJsonDeserialize))]
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    Hash,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::da::commitment::DaCommitmentProof")]
 pub struct DaCommitmentProof {
     /// Commitment covered by the proof.
     pub commitment: DaCommitmentRecord,
     /// Position of the commitment inside the block bundle.
     pub location: DaCommitmentLocation,
-    /// Hash of the full commitment bundle as stored in the block header.
+    /// Header commitment to the tree version, leaf count, and Merkle root.
     pub bundle_hash: HashOf<DaCommitmentBundle>,
     /// Total number of commitments in the bundle.
     pub bundle_len: u32,
@@ -386,27 +360,46 @@ pub struct DaCommitmentProof {
     /// Merkle path connecting the commitment leaf to `root`.
     pub path: Vec<MerklePathItem>,
 }
-
-/// Hash a commitment into its Merkle leaf value.
+const DA_COMMITMENT_MERKLE_LEAF_DOMAIN_V1: &[u8] = b"iroha:da:commitment-merkle:leaf:v1\0";
+const DA_COMMITMENT_MERKLE_INTERNAL_DOMAIN_V1: &[u8] = b"iroha:da:commitment-merkle:internal:v1\0";
+const DA_COMMITMENT_MERKLE_COMMITMENT_DOMAIN_V1: &[u8] =
+    b"iroha:da:commitment-merkle:commitment:v1\0";
+/// Hash a commitment into its domain-separated Merkle leaf value.
 #[must_use]
 pub fn commitment_leaf_hash(record: &DaCommitmentRecord) -> Hash {
     // Encoding a commitment must be infallible; treat failures as unreachable.
-    let bytes = to_bytes(record).expect("DA commitment must encode");
-    Hash::new(bytes)
+    let bytes = encode_canonical(record).expect("DA commitment must encode");
+    Hash::new_from_chunks(&[DA_COMMITMENT_MERKLE_LEAF_DOMAIN_V1, &bytes])
 }
-
+/// Hash two child nodes into a domain-separated DA commitment Merkle node.
+#[must_use]
+pub fn commitment_internal_hash(left: &Hash, right: &Hash) -> Hash {
+    Hash::new_from_chunks(&[
+        DA_COMMITMENT_MERKLE_INTERNAL_DOMAIN_V1,
+        left.as_ref(),
+        right.as_ref(),
+    ])
+}
+/// Reconstruct the header commitment for a DA commitment Merkle tree.
+#[must_use]
+pub fn commitment_merkle_commitment(
+    version: u16,
+    leaf_count: u32,
+    root: &Hash,
+) -> HashOf<DaCommitmentBundle> {
+    HashOf::from_untyped_unchecked(Hash::new_from_chunks(&[
+        DA_COMMITMENT_MERKLE_COMMITMENT_DOMAIN_V1,
+        &version.to_le_bytes(),
+        &leaf_count.to_le_bytes(),
+        root.as_ref(),
+    ]))
+}
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
-
-    use iroha_crypto::Hash;
-    use norito::{
-        codec::{DecodeAll, encode_adaptive},
-        core::DecodeFromSlice,
-    };
-
     use super::*;
-
+    use iroha_crypto::Hash;
+    use norito::codec::{DecodeAll, decode_exact_from_slice, encode_adaptive};
+    use std::str::FromStr;
     fn sample_record() -> DaCommitmentRecord {
         DaCommitmentRecord {
             lane_id: LaneId::new(7),
@@ -414,22 +407,115 @@ mod tests {
             sequence: 3,
             client_blob_id: BlobDigest::new([0x11; 32]),
             manifest_hash: ManifestDigest::new([0x22; 32]),
-            proof_scheme: DaProofScheme::MerkleSha256,
-            chunk_root: Hash::prehashed([0x33; 32]),
-            kzg_commitment: Some(KzgCommitment::new([0x44; 48])),
+            proof_scheme: DaProofScheme::SorafsPorBlake3,
+            chunk_root: BlobDigest::new([0x33; 32]),
             proof_digest: Some(Hash::prehashed([0x55; 32])),
             retention_class: RetentionClass::default(),
             storage_ticket: StorageTicketId::new([0x66; 32]),
-            acknowledgement_sig: Signature::from_bytes(&[0x77; 64]),
+            acknowledgement_sig: Signature::try_from_bytes(&[0x77; 64])
+                .expect("checked data-model DA commitment acknowledgement signature fixture"),
         }
     }
-
+    #[test]
+    fn producer_commitment_digest_covers_retention_root_and_acknowledgement() {
+        let record = sample_record();
+        let original = record.pin_scope_digest();
+        let leaf = commitment_leaf_hash(&record);
+        let mut changed = record.clone();
+        changed.retention_class.hot_retention_secs += 1;
+        assert_ne!(changed.pin_scope_digest(), original);
+        changed = record.clone();
+        changed.chunk_root.0[31] ^= 1;
+        assert_ne!(commitment_leaf_hash(&changed), leaf);
+        assert_ne!(
+            encode_canonical(&changed).unwrap(),
+            encode_canonical(&record).unwrap()
+        );
+        assert_ne!(changed.pin_scope_digest(), original);
+        changed = record.clone();
+        changed.acknowledgement_sig = Signature::try_from_bytes(&[0x29; 64]).unwrap();
+        assert_ne!(changed.pin_scope_digest(), original);
+        let decoded: DaCommitmentRecord =
+            norito::decode_from_bytes(&encode_canonical(&record).unwrap()).unwrap();
+        assert_eq!(original, decoded.pin_scope_digest());
+        for flags in [0, norito::core::header_flags::COMPACT_LEN] {
+            let _layout = norito::core::DecodeFlagsGuard::enter(flags);
+            assert_eq!(original, record.pin_scope_digest());
+            assert_eq!(leaf, commitment_leaf_hash(&record));
+        }
+    }
     #[test]
     fn commitment_round_trip() {
         let record = sample_record();
         let bytes = encode_adaptive(&record);
         let decoded = DaCommitmentRecord::decode_all(&mut bytes.as_slice()).expect("decode");
         assert_eq!(record, decoded);
+    }
+
+    #[test]
+
+    fn consensus_da_json_requires_exact_current_fields() {
+        let record = sample_record();
+        let mut missing = norito::json::to_value(&record).expect("serialize DA commitment record");
+        missing
+            .as_object_mut()
+            .expect("DA commitment JSON object")
+            .remove("proof_digest");
+        assert!(
+            norito::json::from_value::<DaCommitmentRecord>(missing).is_err(),
+            "the first-release DA commitment must require its nullable proof-digest slot"
+        );
+
+        let mut unknown = norito::json::to_value(&record).expect("serialize DA commitment record");
+        unknown
+            .as_object_mut()
+            .expect("DA commitment JSON object")
+            .insert("pre_release_field".to_owned(), norito::json::Value::Null);
+        assert!(
+            norito::json::from_value::<DaCommitmentRecord>(unknown).is_err(),
+            "the first-release DA commitment must reject unknown fields"
+        );
+
+        let policy = DaProofPolicy {
+            lane_id: LaneId::SINGLE,
+            dataspace_id: DataSpaceId::UNIVERSAL,
+            alias: "default".to_owned(),
+            proof_scheme: DaProofScheme::SorafsPorBlake3,
+        };
+        let mut unknown_policy =
+            norito::json::to_value(&policy).expect("serialize DA proof policy");
+        unknown_policy
+            .as_object_mut()
+            .expect("DA proof policy JSON object")
+            .insert("pre_release_field".to_owned(), norito::json::Value::Null);
+        assert!(
+            norito::json::from_value::<DaProofPolicy>(unknown_policy).is_err(),
+            "the first-release DA proof policy must reject unknown fields"
+        );
+
+        let policy_bundle = DaProofPolicyBundle::new(vec![policy]);
+        let mut unknown_policy_bundle =
+            norito::json::to_value(&policy_bundle).expect("serialize DA proof-policy bundle");
+        unknown_policy_bundle
+            .as_object_mut()
+            .expect("DA proof-policy bundle JSON object")
+            .insert("pre_release_field".to_owned(), norito::json::Value::Null);
+        assert!(
+            norito::json::from_value::<DaProofPolicyBundle>(unknown_policy_bundle).is_err(),
+            "the first-release DA proof-policy bundle must reject unknown fields"
+        );
+
+        let commitment_bundle = DaCommitmentBundle::new(vec![record]);
+        let mut unknown_commitment_bundle =
+            norito::json::to_value(&commitment_bundle).expect("serialize DA commitment bundle");
+        unknown_commitment_bundle
+            .as_object_mut()
+            .expect("DA commitment bundle JSON object")
+            .insert("pre_release_field".to_owned(), norito::json::Value::Null);
+        assert!(
+            norito::json::from_value::<DaCommitmentBundle>(unknown_commitment_bundle).is_err(),
+            "the first-release DA commitment bundle must reject unknown fields"
+        );
     }
 
     #[test]
@@ -440,33 +526,60 @@ mod tests {
         assert_eq!(bundle, decoded);
         assert!(!bundle.is_empty());
     }
-
+    #[test]
+    fn bundle_new_sorts_commitments_canonically() {
+        let mut earlier = sample_record();
+        earlier.sequence = 1;
+        let later = sample_record();
+        let bundle = DaCommitmentBundle::new(vec![later.clone(), earlier.clone()]);
+        assert_eq!(bundle.commitments(), vec![earlier, later]);
+    }
+    #[test]
+    fn bundle_new_makes_tree_commitment_independent_of_input_order() {
+        let records: Vec<_> = (0..3)
+            .map(|idx| {
+                let tag = u8::try_from(idx).expect("test index fits in u8");
+                let mut record = sample_record();
+                record.sequence = idx;
+                record.client_blob_id = BlobDigest::new([0x10 + tag; 32]);
+                record.manifest_hash = ManifestDigest::new([0x20 + tag; 32]);
+                record.storage_ticket = StorageTicketId::new([0x30 + tag; 32]);
+                record.acknowledgement_sig = Signature::try_from_bytes(&[0x40 + tag; 64])
+                    .expect("checked data-model DA commitment acknowledgement signature fixture");
+                record
+            })
+            .collect();
+        let canonical = DaCommitmentBundle::new(records.clone());
+        let shuffled = DaCommitmentBundle::new(vec![
+            records[2].clone(),
+            records[0].clone(),
+            records[1].clone(),
+        ]);
+        assert_eq!(canonical.commitments(), records);
+        assert_eq!(shuffled.commitments(), canonical.commitments());
+        assert_eq!(shuffled.merkle_root(), canonical.merkle_root());
+        assert_eq!(shuffled.merkle_commitment(), canonical.merkle_commitment());
+    }
     #[test]
     fn bundle_decode_from_slice_rejects_trailing_bytes() {
         let bundle = DaCommitmentBundle::new(vec![sample_record()]);
         let mut bytes = encode_adaptive(&bundle);
         bytes.push(0);
-
-        let err = DaCommitmentBundle::decode_from_slice(&bytes)
+        let err = decode_exact_from_slice::<DaCommitmentBundle>(&bytes)
             .expect_err("DA commitment bundle slice decoder must reject trailing bytes");
-
         assert!(matches!(err, norito::core::Error::LengthMismatch));
     }
-
     #[test]
     fn merkle_root_returns_none_for_empty_bundle() {
         assert!(DaCommitmentBundle::default().merkle_root().is_none());
     }
-
     #[test]
     fn merkle_root_uses_single_leaf_without_hashing_upwards() {
         let record = sample_record();
         let leaf = commitment_leaf_hash(&record);
         let bundle = DaCommitmentBundle::new(vec![record]);
-
         assert_eq!(bundle.merkle_root(), Some(leaf));
     }
-
     #[test]
     fn merkle_root_promotes_last_leaf_on_odd_layers() {
         let mut records = Vec::new();
@@ -477,87 +590,141 @@ mod tests {
             records.push(record);
         }
         let bundle = DaCommitmentBundle::new(records.clone());
-
         let leaves: Vec<_> = records.iter().map(commitment_leaf_hash).collect();
-        let level1_left = {
-            let mut buf = Vec::with_capacity(Hash::LENGTH * 2);
-            buf.extend_from_slice(leaves[0].as_ref());
-            buf.extend_from_slice(leaves[1].as_ref());
-            Hash::new(buf)
-        };
-        let expected_root = {
-            let mut buf = Vec::with_capacity(Hash::LENGTH * 2);
-            buf.extend_from_slice(level1_left.as_ref());
-            buf.extend_from_slice(leaves[2].as_ref());
-            Hash::new(buf)
-        };
-
+        let level1_left = commitment_internal_hash(&leaves[0], &leaves[1]);
+        let expected_root = commitment_internal_hash(&level1_left, &leaves[2]);
         assert_eq!(bundle.merkle_root(), Some(expected_root));
     }
-
     #[test]
-    fn canonical_hash_matches_encoded_bundle() {
+    fn merkle_leaf_and_internal_nodes_use_disjoint_hash_domains() {
         let record = sample_record();
-        let bundle = DaCommitmentBundle::new(vec![record]);
-        let encoded = to_bytes(&bundle).expect("encode bundle");
-        let expected = HashOf::<DaCommitmentBundle>::from_untyped_unchecked(Hash::new(encoded));
-
-        assert_eq!(bundle.canonical_hash(), expected);
+        let encoded = encode_canonical(&record).expect("encode commitment");
+        assert_eq!(
+            commitment_leaf_hash(&record),
+            Hash::new([DA_COMMITMENT_MERKLE_LEAF_DOMAIN_V1, &encoded].concat())
+        );
+        assert_ne!(commitment_leaf_hash(&record), Hash::new(&encoded));
+        let left = Hash::new(b"left");
+        let right = Hash::new(b"right");
+        let mut untagged = Vec::with_capacity(Hash::LENGTH * 2);
+        untagged.extend_from_slice(left.as_ref());
+        untagged.extend_from_slice(right.as_ref());
+        assert_eq!(
+            commitment_internal_hash(&left, &right),
+            Hash::new([DA_COMMITMENT_MERKLE_INTERNAL_DOMAIN_V1, &untagged].concat())
+        );
+        assert_ne!(commitment_internal_hash(&left, &right), Hash::new(untagged));
     }
-
     #[test]
-    fn proof_scheme_from_str_handles_aliases() {
+    fn merkle_commitment_binds_version_leaf_count_and_root() {
+        let root = Hash::new(b"root");
+        let baseline = commitment_merkle_commitment(DaCommitmentBundle::VERSION_V1, 3, &root);
         assert_eq!(
-            DaProofScheme::from_str("merkle_sha256").expect("parse"),
-            DaProofScheme::MerkleSha256
+            baseline,
+            HashOf::from_untyped_unchecked(Hash::new(
+                [
+                    DA_COMMITMENT_MERKLE_COMMITMENT_DOMAIN_V1,
+                    &DaCommitmentBundle::VERSION_V1.to_le_bytes(),
+                    &3_u32.to_le_bytes(),
+                    root.as_ref()
+                ]
+                .concat()
+            ))
         );
-        assert_eq!(
-            DaProofScheme::from_str("kzg-bls12-381").expect("parse"),
-            DaProofScheme::KzgBls12_381
+        assert_ne!(
+            baseline,
+            commitment_merkle_commitment(DaCommitmentBundle::VERSION_V1 + 1, 3, &root)
         );
+        assert_ne!(
+            baseline,
+            commitment_merkle_commitment(DaCommitmentBundle::VERSION_V1, 4, &root)
+        );
+        assert_ne!(
+            baseline,
+            commitment_merkle_commitment(
+                DaCommitmentBundle::VERSION_V1,
+                3,
+                &Hash::new(b"other-root"),
+            )
+        );
+        assert!(DaCommitmentBundle::default().merkle_commitment().is_none());
     }
-
+    #[test]
+    fn proof_scheme_uses_only_sorafs_por_labels() {
+        assert_eq!(
+            DaProofScheme::from_str("sorafs_por_blake3").expect("parse"),
+            DaProofScheme::SorafsPorBlake3
+        );
+        let tag = r#"{"type":"SorafsPorBlake3","value":null}"#;
+        assert_eq!(
+            norito::json::from_str::<DaProofScheme>(tag).unwrap(),
+            DaProofScheme::SorafsPorBlake3
+        );
+        assert_eq!(
+            norito::json::to_value(&DaProofScheme::SorafsPorBlake3).unwrap(),
+            norito::json::from_str::<norito::json::Value>(tag).unwrap()
+        );
+        assert!(
+            norito::json::from_str::<DaProofScheme>(r#"{"type":"MerkleSha256","value":null}"#)
+                .is_err()
+        );
+        for retired_alias in [
+            "merkle_sha256",
+            "MerkleSha256",
+            "merkle",
+            "sorafs-por-blake3",
+            "SorafsPorBlake3",
+        ] {
+            assert!(
+                DaProofScheme::from_str(retired_alias).is_err(),
+                "non-canonical proof scheme `{retired_alias}` must fail closed"
+            );
+        }
+    }
+    #[test]
+    fn proof_scheme_from_str_rejects_unimplemented_kzg() {
+        assert!(DaProofScheme::from_str("kzg_bls12_381").is_err());
+        assert!(DaProofScheme::from_str("kzg-bls12-381").is_err());
+        assert!(DaProofScheme::from_str("kzg").is_err());
+    }
     #[test]
     fn proof_scheme_from_str_rejects_unknown() {
         assert!(DaProofScheme::from_str("unknown-scheme").is_err());
     }
-
     #[test]
     fn proof_policy_bundle_hash_changes_on_drift() {
         let base = DaProofPolicy {
             lane_id: LaneId::SINGLE,
             dataspace_id: DataSpaceId::new(11),
             alias: "lane-a".to_string(),
-            proof_scheme: DaProofScheme::MerkleSha256,
+            proof_scheme: DaProofScheme::SorafsPorBlake3,
         };
         let mut switched = base.clone();
-        switched.proof_scheme = DaProofScheme::KzgBls12_381;
-
+        switched.alias = "lane-b".to_string();
         let bundle_a = DaProofPolicyBundle::new(vec![base]);
         let bundle_b = DaProofPolicyBundle::new(vec![switched]);
-
-        assert_ne!(bundle_a.policy_hash, bundle_b.policy_hash);
+        assert_ne!(bundle_a.policy_hash(), bundle_b.policy_hash());
     }
-
     #[test]
     fn proof_policy_bundle_hash_stable_for_same_ordering() {
         let policy_a = DaProofPolicy {
             lane_id: LaneId::new(1),
             dataspace_id: DataSpaceId::new(1),
             alias: "one".to_string(),
-            proof_scheme: DaProofScheme::MerkleSha256,
+            proof_scheme: DaProofScheme::SorafsPorBlake3,
         };
         let policy_b = DaProofPolicy {
             lane_id: LaneId::new(2),
             dataspace_id: DataSpaceId::new(2),
             alias: "two".to_string(),
-            proof_scheme: DaProofScheme::KzgBls12_381,
+            proof_scheme: DaProofScheme::SorafsPorBlake3,
         };
-
         let first = DaProofPolicyBundle::new(vec![policy_a.clone(), policy_b.clone()]);
         let second = DaProofPolicyBundle::new(vec![policy_a, policy_b]);
-
-        assert_eq!(first.policy_hash, second.policy_hash);
-        assert_eq!(first.version, DaProofPolicyBundle::VERSION_V1);
+        assert_eq!(first.policy_hash(), second.policy_hash());
+        assert_eq!(first.version(), DaProofPolicyBundle::VERSION_V1);
     }
 }
+
+#[cfg(test)]
+mod captured_commitment_schema_tests;

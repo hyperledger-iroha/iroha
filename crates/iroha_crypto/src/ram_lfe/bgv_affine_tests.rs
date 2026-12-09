@@ -1,0 +1,791 @@
+//! Genuine encrypted affine normalization, fixed padding and refusal controls.
+
+use super::*;
+use crate::ram_lfe::{
+    HiddenRamFheInstruction as Op, HiddenRamFheProgram, RamLfeReferenceInputV1,
+    clearing::cleared_cells, ram_lfe_reference_execute_v1, ram_lfe_reference_normalize_v1,
+};
+use iroha_fhe::bgv::{
+    BgvCandidate, BgvParameters, KeySet, Plaintext,
+    fixtures::{self, FixtureEntropy},
+};
+use zeroize::Zeroizing;
+
+fn arithmetic_profile(primes: usize) -> BgvProfile {
+    BgvProfile::new(BgvParameters::derive(8, 257, 1, (40, primes), (41, 2), primes.min(2)).unwrap())
+        .unwrap()
+}
+
+fn tape(instructions: impl IntoIterator<Item = Op>) -> HiddenRamFheProgram {
+    let mut builder = HiddenRamFheProgram::builder().unwrap();
+    for instruction in instructions {
+        builder.push(instruction).unwrap();
+    }
+    builder.finish().unwrap()
+}
+
+fn prepared(
+    plan: &RamLfeBgvAffinePlanV1,
+    program: &HiddenRamFheProgram,
+) -> RamLfeBgvAffineProgramV1 {
+    let normal = ram_lfe_reference_normalize_v1(RamLfeClassV1::Affine, program).unwrap();
+    RamLfeBgvAffineProgramV1::from_normal_form(&normal, plan).unwrap()
+}
+
+fn keys(profile: &BgvProfile, plan: &RamLfeBgvAffinePlanV1) -> KeySet {
+    fixtures::key_set(
+        profile,
+        plan.galois_elements(),
+        &mut FixtureEntropy::new([29; 64]),
+    )
+    .unwrap()
+}
+
+fn encrypted_input(
+    profile: &BgvProfile,
+    keys: &KeySet,
+    input: &RamLfeReferenceInputV1,
+) -> Ciphertext {
+    let encoding = SlotEncoding::new(profile, profile.plaintext_precision(1).unwrap()).unwrap();
+    let mut slots = Zeroizing::new([0_u64; SLOTS]);
+    for (to, &from) in slots.iter_mut().zip(input.slots()) {
+        *to = u64::from(from);
+    }
+    fixtures::encrypt(
+        profile,
+        &keys.public,
+        &encoding.encode(profile, &*slots).unwrap(),
+        &mut FixtureEntropy::new([31; 64]),
+    )
+    .unwrap()
+}
+
+fn assert_encrypted_matches_reference(
+    profile: &BgvProfile,
+    plan: &RamLfeBgvAffinePlanV1,
+    keys: &KeySet,
+    program: &HiddenRamFheProgram,
+    input: &RamLfeReferenceInputV1,
+    memory: &RamLfeInitialMemoryV1,
+) -> CiphertextShape {
+    let cipher = encrypted_input(profile, keys, input);
+    let output = prepared(plan, program)
+        .evaluate(profile, plan, memory, &cipher, &keys.evaluation)
+        .unwrap();
+    let opened = keys.secret.decrypt(profile, &output).unwrap();
+    let slots = SlotEncoding::new(profile, profile.plaintext_precision(1).unwrap())
+        .unwrap()
+        .decode(&opened)
+        .unwrap();
+    let reference =
+        ram_lfe_reference_execute_v1(RamLfeClassV1::Affine, program, memory, input).unwrap();
+    let expected = reference.output().padded_for_opening();
+    assert_eq!(
+        crate::RamLfeOrderedOutputV1::from_bgv_plaintext(profile, &opened).unwrap(),
+        expected
+    );
+    for (&actual, &expected) in slots[..RAM_LFE_V1_MAX_OUTPUTS]
+        .iter()
+        .zip(expected.scalars())
+    {
+        assert_eq!(actual, u64::from(expected));
+    }
+    assert!(slots[RAM_LFE_V1_MAX_OUTPUTS..].iter().all(|&x| x == 0));
+    assert_eq!(&output.shape(), plan.output_shape());
+    output.shape()
+}
+
+#[test]
+fn encrypted_maximum_scale_chain_folds_without_sequential_noise_growth() {
+    let profile = arithmetic_profile(3);
+    let plan =
+        RamLfeBgvAffinePlanV1::new(&profile, profile.plaintext_precision(1).unwrap()).unwrap();
+    let keys = keys(&profile, &plan);
+    let input = RamLfeReferenceInputV1::from_bytes(&[37; 63]).unwrap();
+    let memory = RamLfeInitialMemoryV1::from_lanes(&[0; 32]).unwrap();
+    let long = tape(
+        [Op::LoadInput(0, 1)]
+            .into_iter()
+            .chain(std::iter::repeat_n(Op::MulPlain(0, 0, 128), 254))
+            .chain([Op::Output(0)]),
+    );
+    let reduced = (0..254).fold(1_u64, |a, _| a * 128 % 257);
+    let short = tape([
+        Op::LoadInput(0, 1),
+        Op::MulPlain(0, 0, reduced),
+        Op::Output(0),
+    ]);
+    let normal_long = ram_lfe_reference_normalize_v1(RamLfeClassV1::Affine, &long).unwrap();
+    let normal_short = ram_lfe_reference_normalize_v1(RamLfeClassV1::Affine, &short).unwrap();
+    assert_eq!(normal_long.output_form(0), normal_short.output_form(0));
+    let output = prepared(&plan, &long)
+        .evaluate(
+            &profile,
+            &plan,
+            &memory,
+            &encrypted_input(&profile, &keys, &input),
+            &keys.evaluation,
+        )
+        .unwrap();
+    let reference = prepared(&plan, &short)
+        .evaluate(
+            &profile,
+            &plan,
+            &memory,
+            &encrypted_input(&profile, &keys, &input),
+            &keys.evaluation,
+        )
+        .unwrap();
+    // Equal normalized programs and original ciphertext produce identical
+    // complete output ciphertexts, not merely equal cleartext projections.
+    assert_eq!(output, reference);
+    assert_encrypted_matches_reference(&profile, &plan, &keys, &long, &input, &memory);
+    let mut sequential = profile
+        .plan_fresh(profile.plaintext_precision(1).unwrap())
+        .unwrap();
+    let mut rejected = false;
+    for _ in 0..254 {
+        match profile.plan_mul_plain(
+            &sequential,
+            Plaintext::constant_bound(&profile, profile.plaintext_precision(1).unwrap()),
+        ) {
+            Ok(next) => sequential = next,
+            Err(BgvError::NoiseBudgetExceeded { .. }) => {
+                rejected = true;
+                break;
+            }
+            other => panic!("unexpected planning outcome: {other:?}"),
+        }
+    }
+    assert!(
+        rejected,
+        "the instruction-by-instruction counterexample remains real"
+    );
+}
+
+#[test]
+fn encrypted_state_aliasing_output_snapshots_and_full_padding_match_reference() {
+    let profile = arithmetic_profile(3);
+    let plan =
+        RamLfeBgvAffinePlanV1::new(&profile, profile.plaintext_precision(1).unwrap()).unwrap();
+    let keys = keys(&profile, &plan);
+    let input = RamLfeReferenceInputV1::from_bytes(&[0, 255, 1, 113]).unwrap();
+    let memory = RamLfeInitialMemoryV1::from_lanes(&std::array::from_fn::<_, 32, _>(|i| {
+        u16::try_from((i * 31 + 5) % 257).unwrap()
+    }))
+    .unwrap();
+    let program = tape([
+        Op::LoadInput(0, 2),
+        Op::Output(0),
+        Op::LoadState(1, 31),
+        Op::Add(1, 1, 0),
+        Op::StoreState(0, 1),
+        Op::LoadConst(2, 256),
+        Op::SubPlain(2, 2, 256),
+        Op::AddPlain(2, 2, 256),
+        Op::MulPlain(1, 1, 128),
+        Op::LoadState(3, 0),
+        Op::Add(3, 3, 1),
+        Op::StoreState(31, 3),
+        Op::LoadState(0, 31),
+        Op::Output(0),
+        Op::Output(2),
+        Op::SubPlain(0, 0, 19),
+        Op::Output(0),
+    ]);
+    let shape =
+        assert_encrypted_matches_reference(&profile, &plan, &keys, &program, &input, &memory);
+    let all_outputs = tape(
+        [Op::LoadInput(0, 1)]
+            .into_iter()
+            .chain(std::iter::repeat_n(Op::Output(0), 64)),
+    );
+    assert_eq!(
+        shape,
+        assert_encrypted_matches_reference(&profile, &plan, &keys, &all_outputs, &input, &memory)
+    );
+    let zero = tape([Op::Output(0)]);
+    assert_eq!(
+        shape,
+        assert_encrypted_matches_reference(&profile, &plan, &keys, &zero, &input, &memory)
+    );
+    assert_eq!(plan.galois_applications(), 22);
+    assert_eq!(plan.galois_elements().len(), 7);
+}
+
+#[test]
+fn public_plan_matches_independent_closed_noise_recurrence_at_candidate_size() {
+    let current = BgvProfile::candidate(BgvCandidate::AffineF257).unwrap();
+    let proposed =
+        BgvProfile::new(BgvParameters::derive(14, 257, 1, (50, 4), (60, 2), 2).unwrap()).unwrap();
+    // The existing C.3 four-prime proposal is tested arithmetically only. It
+    // is not selected, and the missing sanitizer has no noise allowance here.
+    assert_eq!(current.top_level(), 5);
+    assert_eq!(proposed.top_level(), 3);
+    assert_ne!(current.identity(), proposed.identity());
+    for profile in [current, proposed] {
+        let plan = RamLfeBgvAffinePlanV1::at_level(
+            &profile,
+            profile.plaintext_precision(1).unwrap(),
+            profile.top_level(),
+        )
+        .unwrap();
+        let encoding =
+            SlotEncoding::new(&profile, profile.plaintext_precision(1).unwrap()).unwrap();
+        assert_eq!(
+            (plan.routing.baby_count(), plan.routing.giant_count()),
+            (8, 16)
+        );
+        assert_eq!(plan.galois_applications(), 22);
+        assert_eq!(plan.routing.plaintext_products(), 126);
+        let l = encoding.vector_bound().l1;
+        let k = profile.key_switch_noise(profile.top_level()).unwrap();
+        // Of the 128 odd group elements, 129 and 255 do not map any lower-half
+        // input slot to a lower-half output slot. Both use the identity baby
+        // image, so neither removes a baby key-switch term. All 16 giant
+        // leaves remain nonempty. The routing bias and memory offset add 128 each.
+        let expected = profile
+            .fresh_noise()
+            .mul_u64(126)
+            .add(&k.mul_u64(192))
+            .mul_u64(l)
+            .add(&k.mul_u64(15))
+            .add_u64(256);
+        assert_eq!(plan.output_shape().bound(), &expected);
+        assert!(plan.output_shape().bound() < profile.capacity(profile.top_level()).unwrap());
+        assert_eq!(plan.output_shape().level(), profile.top_level());
+        assert_eq!(plan.output_shape().components(), 2);
+    }
+}
+
+#[test]
+fn non_affine_profiles_and_short_chains_refuse_before_private_evaluation() {
+    let profile = arithmetic_profile(3);
+    let plan =
+        RamLfeBgvAffinePlanV1::new(&profile, profile.plaintext_precision(1).unwrap()).unwrap();
+    let program = tape([Op::LoadInput(0, 1), Op::Mul(0, 0, 0), Op::Output(0)]);
+    let bounded = ram_lfe_reference_normalize_v1(RamLfeClassV1::Bounded, &program).unwrap();
+    let before = cleared_cells();
+    assert_eq!(
+        RamLfeBgvAffineProgramV1::from_normal_form(&bounded, &plan).unwrap_err(),
+        RamLfeBgvAffineErrorV1::ClassNotAffine
+    );
+    assert_eq!(cleared_cells(), before);
+    let small =
+        BgvProfile::new(BgvParameters::derive(6, 257, 1, (40, 3), (41, 2), 2).unwrap()).unwrap();
+    assert_eq!(
+        RamLfeBgvAffinePlanV1::new(&small, small.plaintext_precision(1).unwrap()).unwrap_err(),
+        RamLfeBgvAffineErrorV1::UnsupportedProfile
+    );
+    let other =
+        BgvProfile::new(BgvParameters::derive(8, 65537, 1, (40, 3), (41, 2), 2).unwrap()).unwrap();
+    assert_eq!(
+        RamLfeBgvAffinePlanV1::new(&other, other.plaintext_precision(1).unwrap()).unwrap_err(),
+        RamLfeBgvAffineErrorV1::UnsupportedProfile
+    );
+    assert!(matches!(
+        {
+            let short = arithmetic_profile(1);
+            RamLfeBgvAffinePlanV1::new(&short, short.plaintext_precision(1).unwrap())
+        },
+        Err(RamLfeBgvAffineErrorV1::Routing(SlotLinearError::Bgv(
+            BgvError::NoiseBudgetExceeded { .. }
+        )))
+    ));
+}
+
+#[test]
+fn wrong_input_shape_profile_and_missing_keys_refuse() {
+    let profile = arithmetic_profile(3);
+    let plan =
+        RamLfeBgvAffinePlanV1::new(&profile, profile.plaintext_precision(1).unwrap()).unwrap();
+    let keys = keys(&profile, &plan);
+    let input = RamLfeReferenceInputV1::from_bytes(&[8]).unwrap();
+    let cipher = encrypted_input(&profile, &keys, &input);
+    let memory = RamLfeInitialMemoryV1::from_lanes(&[1; 32]).unwrap();
+    let program = prepared(&plan, &tape([Op::LoadInput(0, 1), Op::Output(0)]));
+    let doubled = profile.add(&cipher, &cipher).unwrap();
+    assert_eq!(
+        program
+            .evaluate(&profile, &plan, &memory, &doubled, &keys.evaluation)
+            .unwrap_err(),
+        RamLfeBgvAffineErrorV1::InputShape
+    );
+    let empty = fixtures::evaluation_keys(
+        &profile,
+        &keys.secret,
+        &[],
+        &mut FixtureEntropy::new([41; 64]),
+    )
+    .unwrap();
+    assert_eq!(
+        program
+            .evaluate(&profile, &plan, &memory, &cipher, &empty)
+            .unwrap_err(),
+        RamLfeBgvAffineErrorV1::Bgv(BgvError::WrongSwitchingKey)
+    );
+    let another = arithmetic_profile(4);
+    assert_eq!(
+        program
+            .evaluate(&another, &plan, &memory, &cipher, &keys.evaluation)
+            .unwrap_err(),
+        RamLfeBgvAffineErrorV1::Bgv(BgvError::ProfileMismatch)
+    );
+}
+
+#[test]
+fn prepared_mapping_retains_only_public_support_and_clears_its_memory_coefficients() {
+    let profile = arithmetic_profile(3);
+    let plan =
+        RamLfeBgvAffinePlanV1::new(&profile, profile.plaintext_precision(1).unwrap()).unwrap();
+    let program = tape([Op::LoadConst(0, 197), Op::Output(0)]);
+    let normal = ram_lfe_reference_normalize_v1(RamLfeClassV1::Affine, &program).unwrap();
+    let before = cleared_cells();
+    let owner = RamLfeBgvAffineProgramV1::from_normal_form(&normal, &plan).unwrap();
+    assert_eq!(
+        format!("{owner:?}"),
+        "[REDACTED RAM-LFE affine BGV program]"
+    );
+    assert_eq!(plan.routing.coefficient_count(), 64 * 64);
+    assert_eq!(plan.routing.coefficient_bytes(), 8_192);
+    assert_eq!(
+        plan.routing.preparation_scratch_bytes(),
+        129 * size_of::<u32>()
+    );
+    assert_eq!(owner.memory_coefficients.len(), 64 * 33);
+    // The shared map populates its own clearing row scratch. The wrapper
+    // allocates only the persistent memory coefficients before the request.
+    assert_eq!(cleared_cells(), before);
+    drop(owner);
+    assert_eq!(cleared_cells() - before, MEMORY_COEFFICIENTS);
+    let failure = || -> Result<(), RamLfeBgvAffineErrorV1> {
+        let _owner = RamLfeBgvAffineProgramV1::from_normal_form(&normal, &plan)?;
+        Err(RamLfeBgvAffineErrorV1::InputShape)
+    };
+    assert!(failure().is_err());
+    assert_eq!(cleared_cells() - before, MEMORY_COEFFICIENTS * 2);
+    assert!(
+        std::panic::catch_unwind(|| {
+            let _owner = RamLfeBgvAffineProgramV1::from_normal_form(&normal, &plan).unwrap();
+            panic!("test private affine owner unwind");
+        })
+        .is_err()
+    );
+    assert_eq!(cleared_cells() - before, MEMORY_COEFFICIENTS * 3);
+}
+
+#[test]
+fn dense_maximum_tape_uses_every_input_slot_and_reduced_lane_constants() {
+    let profile = arithmetic_profile(3);
+    let plan =
+        RamLfeBgvAffinePlanV1::new(&profile, profile.plaintext_precision(1).unwrap()).unwrap();
+    let keys = keys(&profile, &plan);
+    let bytes = std::array::from_fn::<_, 63, _>(|i| u8::try_from((i * 43 + 7) % 256).unwrap());
+    let input = RamLfeReferenceInputV1::from_bytes(&bytes).unwrap();
+    let memory = RamLfeInitialMemoryV1::from_lanes(&std::array::from_fn::<_, 32, _>(|i| {
+        u16::try_from((i * 19 + 197) % 257).unwrap()
+    }))
+    .unwrap();
+    let mut instructions = vec![Op::LoadConst(0, 0)];
+    let mut expected = 256_u64;
+    for slot in 0..64_u16 {
+        let coefficient = (u64::from(slot) * 37 + 256) % 257;
+        instructions.extend([
+            Op::LoadInput(1, slot),
+            Op::MulPlain(1, 1, coefficient),
+            Op::Add(0, 0, 1),
+        ]);
+        expected = (expected + coefficient * u64::from(input.slots()[usize::from(slot)])) % 257;
+    }
+    for lane in [0_u16, 1, 16, 31] {
+        instructions.extend([Op::LoadState(2, lane), Op::Add(0, 0, 2)]);
+        expected = (expected + u64::from(memory.lanes()[usize::from(lane)])) % 257;
+    }
+    instructions.extend([
+        Op::AddPlain(0, 0, 256),
+        Op::MulPlain(0, 0, 256),
+        Op::MulPlain(0, 0, 256),
+    ]);
+    while instructions.len() < 255 {
+        instructions.push(Op::AddPlain(0, 0, 0));
+    }
+    instructions.push(Op::Output(0));
+    assert_eq!(instructions.len(), 256);
+    let program = tape(instructions);
+    let clear =
+        ram_lfe_reference_execute_v1(RamLfeClassV1::Affine, &program, &memory, &input).unwrap();
+    assert_eq!(
+        clear.output().scalars(),
+        &[u16::try_from(expected).unwrap()]
+    );
+    assert_encrypted_matches_reference(&profile, &plan, &keys, &program, &input, &memory);
+}
+
+#[test]
+fn one_prepared_map_uses_current_lanes_and_ignores_unused_input_slots() {
+    let profile = arithmetic_profile(3);
+    let plan =
+        RamLfeBgvAffinePlanV1::new(&profile, profile.plaintext_precision(1).unwrap()).unwrap();
+    let keys = keys(&profile, &plan);
+    let input = RamLfeReferenceInputV1::from_bytes(&[37, 255, 0]).unwrap();
+    let program = tape([
+        Op::LoadState(0, 31),
+        Op::LoadInput(1, 1),
+        Op::Add(0, 0, 1),
+        Op::Output(0),
+        Op::LoadState(0, 0),
+        Op::Output(0),
+        Op::LoadConst(0, 256),
+        Op::Output(0),
+    ]);
+    let owner = prepared(&plan, &program);
+    let mut slots = Zeroizing::new([0_u64; SLOTS]);
+    for (slot, &value) in slots[..64].iter_mut().zip(input.slots()) {
+        *slot = u64::from(value);
+    }
+    for (index, slot) in slots[64..].iter_mut().enumerate() {
+        *slot = ((index * 29 + 256) % 257) as u64;
+    }
+    let encoding = SlotEncoding::new(&profile, profile.plaintext_precision(1).unwrap()).unwrap();
+    let cipher = fixtures::encrypt(
+        &profile,
+        &keys.public,
+        &encoding.encode(&profile, &*slots).unwrap(),
+        &mut FixtureEntropy::new([149; 64]),
+    )
+    .unwrap();
+    let memory_a = RamLfeInitialMemoryV1::from_lanes(&std::array::from_fn::<_, 32, _>(|i| {
+        u16::try_from((i * 13 + 256) % 257).unwrap()
+    }))
+    .unwrap();
+    let memory_b = RamLfeInitialMemoryV1::from_lanes(&std::array::from_fn::<_, 32, _>(|i| {
+        u16::try_from((i * 31 + 17) % 257).unwrap()
+    }))
+    .unwrap();
+    let mut first = None;
+    for (run, memory) in [&memory_a, &memory_b, &memory_a].into_iter().enumerate() {
+        let result = owner
+            .evaluate(&profile, &plan, memory, &cipher, &keys.evaluation)
+            .unwrap();
+        let opened = keys.secret.decrypt(&profile, &result).unwrap();
+        let actual = encoding.decode(&opened).unwrap();
+        let reference =
+            ram_lfe_reference_execute_v1(RamLfeClassV1::Affine, &program, memory, &input).unwrap();
+        let padded = reference.output().padded_for_opening();
+        for (&value, &expected) in actual[..64].iter().zip(padded.scalars()) {
+            assert_eq!(value, u64::from(expected));
+        }
+        assert!(actual[64..].iter().all(|&x| x == 0));
+        assert_eq!(actual[0], (u64::from(memory.lanes()[31]) + 37) % 257);
+        assert_eq!(actual[1], u64::from(memory.lanes()[0]));
+        assert_eq!(actual[2], 256);
+        assert_eq!(&result.shape(), plan.output_shape());
+        if run == 0 {
+            first = Some(result);
+        } else if run == 2 {
+            assert_eq!(Some(result), first);
+        }
+    }
+}
+
+#[test]
+fn prepared_map_profile_mismatch_refuses_before_reading_current_lanes() {
+    let profile = arithmetic_profile(3);
+    let plan =
+        RamLfeBgvAffinePlanV1::new(&profile, profile.plaintext_precision(1).unwrap()).unwrap();
+    let other = arithmetic_profile(4);
+    let other_plan =
+        RamLfeBgvAffinePlanV1::new(&other, other.plaintext_precision(1).unwrap()).unwrap();
+    let program = tape([Op::LoadState(0, 31), Op::Output(0)]);
+    let owner = prepared(&other_plan, &program);
+    let keys = keys(&profile, &plan);
+    let input = RamLfeReferenceInputV1::from_bytes(&[17]).unwrap();
+    let cipher = encrypted_input(&profile, &keys, &input);
+    let memory = RamLfeInitialMemoryV1::from_lanes(&[256; 32]).unwrap();
+    let before = cleared_cells();
+    assert_eq!(
+        owner
+            .evaluate(&profile, &plan, &memory, &cipher, &keys.evaluation)
+            .unwrap_err(),
+        RamLfeBgvAffineErrorV1::Bgv(BgvError::ProfileMismatch)
+    );
+    assert_eq!(
+        cleared_cells(),
+        before,
+        "no request initialization buffer existed"
+    );
+}
+
+#[test]
+fn effective_f257_affine_under_prime_power_masters_matches_current_memory_and_reference() {
+    let program = tape([
+        Op::LoadInput(0, 1),
+        Op::Output(0),
+        Op::LoadState(1, 31),
+        Op::Add(1, 1, 0),
+        Op::StoreState(0, 1),
+        Op::MulPlain(1, 1, 128),
+        Op::LoadState(2, 0),
+        Op::Add(2, 2, 1),
+        Op::Output(2),
+        Op::SubPlain(1, 1, 256),
+        Op::Output(1),
+    ]);
+    let input = RamLfeReferenceInputV1::from_bytes(&[37, 255, 0, 128]).unwrap();
+    for master_exponent in [2, 3] {
+        let profile = BgvProfile::new(
+            BgvParameters::derive(8, 257, master_exponent, (50, 4), (60, 2), 2).unwrap(),
+        )
+        .unwrap();
+        let precision = profile.plaintext_precision(1).unwrap();
+        let plan = RamLfeBgvAffinePlanV1::new(&profile, precision).unwrap();
+        assert_eq!(plan.input.plaintext_precision(), precision);
+        assert_eq!(
+            plan.input.bound(),
+            &iroha_fhe::natural::Natural::from_u64(
+                128 + profile.master_plaintext_modulus() * 21 * (2 * profile.degree() as u64 + 1)
+            )
+        );
+        let keys = keys(&profile, &plan);
+        for seed in [7_u16, 191, 7] {
+            let lanes =
+                std::array::from_fn::<_, 32, _>(|i| (seed + u16::try_from(i).unwrap() * 3) % 257);
+            let memory = RamLfeInitialMemoryV1::from_lanes(&lanes).unwrap();
+            let shape = assert_encrypted_matches_reference(
+                &profile, &plan, &keys, &program, &input, &memory,
+            );
+            assert_eq!(shape.plaintext_precision(), precision);
+        }
+        let before = cleared_cells();
+        assert_eq!(
+            RamLfeBgvAffinePlanV1::new(&profile, profile.plaintext_precision(2).unwrap())
+                .unwrap_err(),
+            RamLfeBgvAffineErrorV1::UnsupportedProfile
+        );
+        let other = arithmetic_profile(3);
+        assert_eq!(
+            RamLfeBgvAffinePlanV1::new(&profile, other.plaintext_precision(1).unwrap())
+                .unwrap_err(),
+            RamLfeBgvAffineErrorV1::Bgv(BgvError::ProfileMismatch)
+        );
+        assert_eq!(cleared_cells(), before);
+    }
+}
+
+#[test]
+fn public_source_levels_use_actual_switches_and_reject_substituted_shapes() {
+    let profile = arithmetic_profile(4);
+    let precision = profile.plaintext_precision(1).unwrap();
+    let top = RamLfeBgvAffinePlanV1::new(&profile, precision).unwrap();
+    let keys = keys(&profile, &top);
+    let input = RamLfeReferenceInputV1::from_bytes(&[255; 63]).unwrap();
+    let mut ciphertext = encrypted_input(&profile, &keys, &input);
+    let memory = RamLfeInitialMemoryV1::from_lanes(&[256; 32]).unwrap();
+    let program = tape([
+        Op::LoadInput(0, 63),
+        Op::LoadState(1, 31),
+        Op::Add(0, 0, 1),
+        Op::Output(0),
+        Op::Output(1),
+    ]);
+    let prepared = prepared(&top, &program);
+    let encoding = SlotEncoding::new(&profile, precision).unwrap();
+    let automatic = prepared
+        .evaluate(&profile, &top, &memory, &ciphertext, &keys.evaluation)
+        .unwrap();
+    let mut lowest = profile.top_level();
+    let mut admitted = 0;
+    for level in (0..=profile.top_level()).rev() {
+        if ciphertext.level() > level {
+            ciphertext = profile.switch_down(&ciphertext).unwrap();
+        }
+        if level != profile.top_level() {
+            assert_eq!(
+                prepared
+                    .evaluate(&profile, &top, &memory, &ciphertext, &keys.evaluation)
+                    .unwrap_err(),
+                RamLfeBgvAffineErrorV1::InputShape
+            );
+        }
+        match RamLfeBgvAffinePlanV1::at_level(&profile, precision, level) {
+            Ok(plan) => {
+                lowest = level;
+                let out = prepared
+                    .evaluate(&profile, &plan, &memory, &ciphertext, &keys.evaluation)
+                    .unwrap();
+                assert_eq!(out.shape(), *plan.output_shape());
+                assert_eq!(out.level(), level);
+                if automatic.level() == level {
+                    assert_eq!(
+                        automatic, out,
+                        "automatic and explicit transfers must agree word-for-word"
+                    );
+                }
+                let plain = keys.secret.decrypt(&profile, &out).unwrap();
+                let slots = encoding.decode(&plain).unwrap();
+                assert_eq!(&slots[..2], &[254, 256]);
+                assert!(slots[2..].iter().all(|&slot| slot == 0));
+                admitted += 1;
+            }
+            Err(RamLfeBgvAffineErrorV1::Routing(SlotLinearError::Bgv(
+                BgvError::NoiseBudgetExceeded { .. },
+            )))
+            | Err(RamLfeBgvAffineErrorV1::Bgv(BgvError::NoiseBudgetExceeded { .. })) => {}
+            other => panic!("unexpected level {level} plan: {other:?}"),
+        }
+    }
+    assert_eq!(automatic.level(), lowest);
+    assert!(admitted >= 2, "fixture must execute at a reduced level");
+    assert!(matches!(
+        RamLfeBgvAffinePlanV1::at_level(&profile, precision, usize::MAX),
+        Err(RamLfeBgvAffineErrorV1::Bgv(BgvError::LevelMismatch { .. }))
+    ));
+}
+
+#[test]
+fn local_threshold_and_single_key_open_the_same_padded_affine_commitment() {
+    use crate::{RamLfeOrderedOutputV1, RamLfeOutputBlindingV1, RamLfeOutputCommitmentV1};
+    use iroha_fhe::bgv::threshold::{DealerKeyShares, ThresholdContext, ThresholdSelection};
+
+    let profile = arithmetic_profile(4);
+    let plan = RamLfeBgvAffinePlanV1::new(&profile, profile.master_plaintext()).unwrap();
+    let keys = keys(&profile, &plan);
+    let program = tape([
+        Op::LoadInput(0, 1),
+        Op::AddPlain(0, 0, 1),
+        Op::Output(0),
+        Op::Output(1),
+    ]);
+    let input = RamLfeReferenceInputV1::from_bytes(&[255]).unwrap();
+    let memory = RamLfeInitialMemoryV1::from_lanes(&[0; 32]).unwrap();
+    let output = prepared(&plan, &program)
+        .evaluate(
+            &profile,
+            &plan,
+            &memory,
+            &encrypted_input(&profile, &keys, &input),
+            &keys.evaluation,
+        )
+        .unwrap();
+    let plain = keys.secret.decrypt(&profile, &output).unwrap();
+    let single = RamLfeOrderedOutputV1::from_bgv_plaintext(&profile, &plain).unwrap();
+
+    let context = ThresholdContext::new(&profile, [42; 32], 1, 2, vec![1, 2, 3]).unwrap();
+    let budget = DealerKeyShares::required_secret_bytes(&profile, &context).unwrap();
+    let mut dealer =
+        DealerKeyShares::split(&profile, context.clone(), keys.secret, budget).unwrap();
+    let subset = [1, 3];
+    let selection =
+        ThresholdSelection::new(&profile, &context, *dealer.instance(), &subset).unwrap();
+    let shares = subset
+        .into_iter()
+        .map(|id| {
+            dealer
+                .take_share(id)
+                .unwrap()
+                .try_into_subset_additive(&profile, &selection)
+                .unwrap()
+        })
+        .collect();
+    let limit = selection
+        .required_opening_secret_bytes(&profile, output.level())
+        .unwrap();
+    let threshold_plain = selection
+        .open_local(&profile, &output, shares, limit)
+        .unwrap();
+    let opened = RamLfeOrderedOutputV1::from_bgv_plaintext(&profile, &threshold_plain).unwrap();
+    let reference =
+        ram_lfe_reference_execute_v1(RamLfeClassV1::Affine, &program, &memory, &input).unwrap();
+    assert_eq!(reference.output().scalars(), &[256, 0]);
+    assert_eq!(opened, reference.output().padded_for_opening());
+    let blinding = RamLfeOutputBlindingV1::from_bytes([73; 32]).unwrap();
+    assert_eq!(
+        RamLfeOutputCommitmentV1::commit(&single, &blinding).unwrap(),
+        RamLfeOutputCommitmentV1::commit(&opened, &blinding).unwrap()
+    );
+}
+
+#[test]
+fn committed_affine_execution_checks_the_opening_and_rederives_each_requests_memory() {
+    use crate::{RamLfeOrderedOutputV1, RamLfeQueryLimitV1};
+    let profile = arithmetic_profile(4);
+    let plan = RamLfeBgvAffinePlanV1::new(&profile, profile.master_plaintext()).unwrap();
+    let keys = keys(&profile, &plan);
+    let input = RamLfeReferenceInputV1::from_bytes(&[77]).unwrap();
+    let encrypted = encrypted_input(&profile, &keys, &input);
+    let key = RamLfeProgramKeyV1::from_bytes([3; 32]).unwrap();
+    let limit = RamLfeQueryLimitV1::new(30, 10).unwrap();
+    let tape_a = tape([
+        Op::LoadState(0, 31),
+        Op::LoadInput(1, 1),
+        Op::Add(0, 0, 1),
+        Op::Output(0),
+    ]);
+    let identity =
+        RamLfeFunctionIdentityV1::commit(RamLfeClassV1::Affine, &key, &tape_a, limit).unwrap();
+    let prepared = RamLfeBgvAffineFunctionV1::prepare(&identity, &key, &tape_a, &plan).unwrap();
+    let wrong = RamLfeProgramKeyV1::from_bytes([4; 32]).unwrap();
+    assert!(matches!(
+        RamLfeBgvAffineFunctionV1::prepare(&identity, &wrong, &tape_a, &plan),
+        Err(RamLfeBgvAffineFunctionErrorV1::Canonical(
+            RamLfeError::CommitmentMismatch
+        ))
+    ));
+    let other = tape([Op::Output(1)]);
+    assert!(matches!(
+        RamLfeBgvAffineFunctionV1::prepare(&identity, &key, &other, &plan),
+        Err(RamLfeBgvAffineFunctionErrorV1::Canonical(
+            RamLfeError::CommitmentMismatch
+        ))
+    ));
+    let bounded =
+        RamLfeFunctionIdentityV1::commit(RamLfeClassV1::Bounded, &key, &tape_a, limit).unwrap();
+    assert!(matches!(
+        RamLfeBgvAffineFunctionV1::prepare(&bounded, &key, &tape_a, &plan),
+        Err(RamLfeBgvAffineFunctionErrorV1::Affine(
+            RamLfeBgvAffineErrorV1::ClassNotAffine
+        ))
+    ));
+    let a = RamLfeExecutionContextIdV1::commit(b"a").unwrap();
+    let b = RamLfeExecutionContextIdV1::commit(b"b").unwrap();
+    let mut seen = Vec::new();
+    for (associated, context) in [(b"x", a), (b"x", b), (b"y", a), (b"x", a)] {
+        let (cipher, commitment) = prepared
+            .evaluate(&profile, &encrypted, &keys.evaluation, associated, context)
+            .unwrap();
+        let digest = RamLfeAssociatedDataHashV1::commit(associated).unwrap();
+        let memory = RamLfeInitialMemoryV1::derive(&key, identity.id().unwrap(), digest).unwrap();
+        assert_eq!(
+            commitment,
+            RamLfeInitializedMemoryCommitmentV1::commit(
+                &key,
+                identity.id().unwrap(),
+                digest,
+                context,
+                &memory
+            )
+            .unwrap()
+        );
+        let decrypted = keys.secret.decrypt(&profile, &cipher).unwrap();
+        let reference =
+            ram_lfe_reference_execute_v1(identity.class, &tape_a, &memory, &input).unwrap();
+        assert_eq!(
+            RamLfeOrderedOutputV1::from_bgv_plaintext(&profile, &decrypted).unwrap(),
+            reference.output().padded_for_opening()
+        );
+        seen.push((cipher, commitment));
+    }
+    assert_eq!(seen[0].0, seen[1].0);
+    assert_ne!(seen[0].1, seen[1].1);
+    assert_ne!(seen[0].1, seen[2].1);
+    assert_eq!(seen[0], seen[3]);
+    let altered = profile.add(&encrypted, &encrypted).unwrap();
+    let before = cleared_cells();
+    assert!(matches!(
+        prepared.evaluate(&profile, &altered, &keys.evaluation, b"x", a),
+        Err(RamLfeBgvAffineFunctionErrorV1::Affine(
+            RamLfeBgvAffineErrorV1::InputShape
+        ))
+    ));
+    assert_eq!(cleared_cells(), before);
+}

@@ -13,33 +13,47 @@
     "proposalDeployContract": {
       "found": true,
       "proposal": {
-        "proposer": "34mSYmhpgCPNxWQs5cVbkLKGozajDgsRT6UneZ6ZUUsDauwCPqJMJz5zmsCPzxpLNUvnWzMkx",
+        "proposer": "sorauﾛ1P738ｷﾈｹｵﾙﾍﾉﾂUｿﾚｹﾑbﾄ1xYﾆｷvWzﾒkﾒ5ﾛﾘuE1ﾌsﾛXB6V1Y",
         "created_height": 42,
-        "status": "Approved",
+        "status": "Enacted",
         "kind": {
-          "DeployContract": {
-            "contract_address": "tairac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9ggff82m7",
-            "code_hash_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "abi_hash_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "abi_version": "1"
+          "kind": "DeployContract",
+          "payload": {
+            "proposal_operator": "sorauﾛ1P738ｷﾈｹｵﾙﾍﾉﾂUｿﾚｹﾑbﾄ1xYﾆｷvWzﾒkﾒ5ﾛﾘuE1ﾌsﾛXB6V1Y",
+            "contract_address": "irohac1qyqqqqqqqqqqqq95fes93ygegsv5enq9mqsz6x4lv4vp9gg4yxgjw",
+            "code_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "abi_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "abi_version": 1,
+            "manifest_provenance": {
+              "signer": "ed012017CB79FB2B4120F2B1EC65E4198D6E08B28E813FEB01E4A400839B85E18080CE",
+              "signature": "C74557F062FDC5799D64FD2561103F6B13263B1FCE11F3148D48A34781F43D6C3ACB87C885BA666624A98D848AF3BF48A0A0C79FB3F28B244703269A52128809"
+            }
           }
         }
       }
     },
     "referendumMissing": {
-      "found": false,
-      "referendum": null
+      "found": false
     },
     "locks": {
       "found": true,
       "referendum_id": "ref-1",
       "locks": {
-        "34mSYmhpgCPNxWQs5cVbkLKGozajDgsRT6UneZ6ZUUsDauwCPqJMJz5zmsCPzxpLNUvnWzMkx": {
-          "owner": "34mSYmhpgCPNxWQs5cVbkLKGozajDgsRT6UneZ6ZUUsDauwCPqJMJz5zmsCPzxpLNUvnWzMkx",
-          "amount": 10,
-          "expiry_height": 55,
-          "direction": 1,
-          "duration_blocks": 5
+        "locks": {
+          "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D": {
+            "owner": "sorauﾛ1PaQｽGh1ｴ6pAﾜnqｸfJuｿMﾑVqﾏvQﾐﾚｼｾﾋaﾈｳﾊc1ｺﾊ1GGM2D",
+            "amount": "18446744073709551616.25",
+            "slashed": "0.25",
+            "expiry_height": 55,
+            "direction": 0,
+            "duration_blocks": 5,
+            "custody": {
+              "escrowed": true,
+              "asset_definition_id": "4xmB7KmeLcoWBY9fXWrqoNoG8sD6",
+              "bond_escrow_account": "sorauﾛ1PｸCｶrﾑhyﾜｴﾄhｳﾔSqP2GFGﾗヱﾐｹﾇﾏzﾍｵﾐMﾇﾖﾄksJヱRRJXVB",
+              "slash_receiver_account": "sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"
+            }
+          }
         }
       }
     },
@@ -51,59 +65,46 @@
     },
     "tally": {
       "referendum_id": "ref-1",
-      "approve": "7",
+      "evaluated_block_height": 42,
+      "evaluated_block_hash": "1212121212121212121212121212121212121212121212121212121212121212",
+      "approve": 7,
       "reject": 3,
-      "abstain": "1"
+      "abstain": 1
     },
     "draftResponse": {
       "ok": true,
       "proposal_id": "CDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCDCD",
       "tx_instructions": [
         {
-          "wire_id": "FinalizeReferendum",
+          "wire_id": "CreateParliamentGovernanceAttemptV1",
           "payload_hex": "0XAAAAAAAA"
-        },
-        {
-          "wire_id": "PersistCouncilForEpoch"
         }
       ]
     },
     "deployContractDraft": {
-      "ok": true,
       "proposal_id": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
       "tx_instructions": [
         {
-          "wire_id": "ProposeDeployContract"
+"wire_id": "iroha.instruction.v1::governance::ProposeDeployContract",
+          "payload_hex": "00"
         }
       ]
     },
-    "plainBallotResponse": {
-      "ok": true,
-      "accepted": true,
-      "reason": null,
+    "plainBallotDraftResponse": {
+      "drafted": true,
       "tx_instructions": [
         {
-          "wire_id": "CastPlainBallot"
+          "wire_id": "CastPlainBallot",
+          "payload_hex": "00"
         }
       ]
     },
-    "zkBallotAccepted": {
-      "ok": true,
-      "accepted": true,
-      "reason": null,
+    "zkBallotDraftResponse": {
+      "drafted": true,
       "tx_instructions": [
         {
-          "wire_id": "CastZkBallot"
-        }
-      ]
-    },
-    "zkBallotDeferred": {
-      "ok": true,
-      "accepted": false,
-      "reason": "build transaction skeleton",
-      "tx_instructions": [
-        {
-          "wire_id": "CastZkBallot"
+          "wire_id": "CastZkBallot",
+          "payload_hex": "00"
         }
       ]
     },
@@ -117,56 +118,6 @@
         "apps",
         "system"
       ]
-    },
-    "councilCurrent": {
-      "epoch": 77,
-      "members": [
-        {
-          "account_id": "34mSYnDgbaJM58rbLoif4Tkp7G4LTcGTWkBnWUGuYYFogLyNhhuq386y2zQoSXk5oi1iY4YYx"
-        },
-        {
-          "account_id": "34mSYnDgbaJM58rbLoif4Tkp7G7xyPF1PgLSee8pqojx4ez57GhytrmGcqoufRsDGSX2Umc7i"
-        }
-      ],
-      "alternates": [
-        {
-          "account_id": "34mSYnDgbaJM58rbLoif4Tkp7G7YZ5g3PsY6LcceZ1Kf1tcQGqPbGs7g4fy6LPy8AjNxDXGrg"
-        }
-      ],
-      "candidate_count": 3,
-      "verified": 2,
-      "derived_by": "Vrf"
-    },
-    "councilDerive": {
-      "epoch": 9,
-      "members": [
-        {
-          "account_id": "34mSYmhpgCPNxWQs5cVbkLKGozfqYki1YUf9FpBYFrfTVR5tkj1NBgaQmvpV1bgPyxUWuyiar"
-        }
-      ],
-      "alternates": [],
-      "total_candidates": 1,
-      "verified": 1,
-      "derived_by": "Vrf"
-    },
-    "councilPersist": {
-      "epoch": 1,
-      "members": [],
-      "alternates": [],
-      "total_candidates": 1,
-      "verified": 1,
-      "derived_by": "Vrf"
-    },
-    "councilAudit": {
-      "epoch": 10,
-      "seed_hex": "abababababababababababababababab",
-      "beacon_hex": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
-      "members_count": 5,
-      "candidate_count": 8,
-      "alternates_count": 2,
-      "verified": 7,
-      "derived_by": "Vrf",
-      "chain_id": "chain"
     }
   },
   "repo": {
@@ -182,6 +133,7 @@
             "quantity": "1000",
             "metadata": {}
           },
+          "cash_source": "7EAD8EFYUx1aVKZPUU1fyKvr8dF1@34mSYnDgbaJM58rbLoif4Tkp7G7xyPF1PgLSee8pqojx4ez57GhytrmGcqoufRsDGSX2Umc7i",
           "collateral_leg": {
             "asset_definition_id": "4fEiy2n5VMFVfi6BzDJge519zAzg",
             "quantity": "1100",
@@ -189,14 +141,18 @@
               "isin": "US0000000001"
             }
           },
+          "collateral_custody_asset": "4fEiy2n5VMFVfi6BzDJge519zAzg@34mSYnDgbaJM58rbLoif4Tkp7G7xyPF1PgLSee8pqojx4ez57GhytrmGcqoufRsDGSX2Umc7i",
           "rate_bps": 150,
           "maturity_timestamp_ms": 1728000000,
           "initiated_timestamp_ms": 1600000000,
           "last_margin_check_timestamp_ms": 1600086400,
           "governance": {
             "haircut_bps": 1500,
-            "margin_frequency_secs": 86400
-          }
+            "margin_frequency_secs": 86400,
+            "allow_early_repayment": false
+          },
+          "settlement_timestamp_ms": null,
+          "status": "active"
         }
       ],
       "total": 1
@@ -206,7 +162,7 @@
     "portfolio": {
       "uaid": "uaid:0f4d86b20839a8ddbe8a1a3d21cf1c502d49f3f79f0fa1cd88d5f24c56c0ab11",
       "totals": {
-        "accounts": 2,
+        "accounts": 1,
         "positions": 3
       },
       "dataspaces": [
@@ -219,7 +175,7 @@
               "label": null,
               "assets": [
                 {
-                  "asset_id": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+                  "asset_id": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM#34mSYn6NQ7iBn9WuFdt8iwCjCutwZEr6WMRz92XBxAp7yWwsND6KjsETDFaJKR3qfzzwUA3CT",
                   "asset_definition_id": "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
                   "quantity": "500"
                 }
@@ -232,16 +188,16 @@
           "dataspace_alias": "cbdc",
           "accounts": [
             {
-              "account_id": "34mSYn6NQ7iBn9WuFdt8iwCjCuqiFHCGGo3SYWifYFWaTvryjW6MR26uMcyy14xZazVHC3sYA",
+              "account_id": "34mSYn6NQ7iBn9WuFdt8iwCjCutwZEr6WMRz92XBxAp7yWwsND6KjsETDFaJKR3qfzzwUA3CT",
               "label": "primary-cbdc",
               "assets": [
                 {
-                  "asset_id": "61CtjvNd9T3THAR65GsMVHr82Bjc",
+                  "asset_id": "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYn6NQ7iBn9WuFdt8iwCjCutwZEr6WMRz92XBxAp7yWwsND6KjsETDFaJKR3qfzzwUA3CT#dataspace:11",
                   "asset_definition_id": "61CtjvNd9T3THAR65GsMVHr82Bjc",
                   "quantity": "250"
                 },
                 {
-                  "asset_id": "5Pz9SwdN9eXPbiXPX9HRCpzCcE3o",
+                  "asset_id": "5Pz9SwdN9eXPbiXPX9HRCpzCcE3o#34mSYn6NQ7iBn9WuFdt8iwCjCutwZEr6WMRz92XBxAp7yWwsND6KjsETDFaJKR3qfzzwUA3CT#dataspace:11",
                   "asset_definition_id": "5Pz9SwdN9eXPbiXPX9HRCpzCcE3o",
                   "quantity": "25"
                 }
@@ -265,13 +221,16 @@
           "dataspace_id": 11,
           "dataspace_alias": "cbdc",
           "accounts": [
-            "34mSYn6NQ7iBn9WuFdt8iwCjCuqiFHCGGo3SYWifYFWaTvryjW6MR26uMcyy14xZazVHC3sYA"
+            "34mSYn6NQ7iBn9WuFdt8iwCjCutwZEr6WMRz92XBxAp7yWwsND6KjsETDFaJKR3qfzzwUA3CT"
           ]
         }
       ]
     },
     "manifests": {
       "uaid": "uaid:0f4d86b20839a8ddbe8a1a3d21cf1c502d49f3f79f0fa1cd88d5f24c56c0ab11",
+      "total": 1,
+      "has_more": false,
+      "count_mode": "exact",
       "manifests": [
         {
           "dataspace_id": 11,
@@ -284,10 +243,10 @@
             "revocation": null
           },
           "accounts": [
-            "34mSYn4TZhVv7sagGwMiLB3yZqpLGr1uT5EUMKSZ41dTTNjceDhLG89u5Rr13AoSbs59rbLyA"
+            "34mSYn6NQ7iBn9WuFdt8iwCjCutwZEr6WMRz92XBxAp7yWwsND6KjsETDFaJKR3qfzzwUA3CT"
           ],
           "manifest": {
-            "version": "V1",
+            "version": 1,
             "uaid": "uaid:0f4d86b20839a8ddbe8a1a3d21cf1c502d49f3f79f0fa1cd88d5f24c56c0ab11",
             "dataspace": 11,
             "issued_ms": 1762723200000,
@@ -314,8 +273,7 @@
                   "Deny": {
                     "reason": "maintenance"
                   }
-                },
-                "notes": null
+                }
               }
             ]
           }

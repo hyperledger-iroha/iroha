@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import sys
 from pathlib import Path
 
 MODULE_PATH = (Path(__file__).resolve().parents[1] / "android_codegen_docs.py")
@@ -10,6 +12,41 @@ SPEC = importlib.util.spec_from_file_location("android_codegen_docs", MODULE_PAT
 assert SPEC and SPEC.loader  # pragma: no cover - import guard
 docs_mod = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(docs_mod)  # type: ignore[misc]
+
+
+def test_exporter_covers_revisioned_contract_lifecycle_surface() -> None:
+    """Android descriptors include every first-release lifecycle instruction."""
+
+    exporter = (
+        MODULE_PATH.parents[1] / "tools/norito_codegen_exporter/src/main.rs"
+    ).read_text(encoding="utf-8")
+    lifecycle_types = {
+        "ActivateContractInstance",
+        "DeactivateContractInstance",
+        "SetContractParliamentDelegation",
+        "OfferContractOwnership",
+        "AcceptContractOwnership",
+        "CancelContractOwnershipOffer",
+        "CommitContractDeployment",
+    }
+
+    for type_name in lifecycle_types:
+        assert (
+            f"iroha_data_model::isi::smart_contract_code::{type_name}" in exporter
+        ), type_name
+
+    for type_name in (
+        "ProposeContractLifecycleGovernance",
+        "ProposeContractEmergencyHold",
+        "ProposeGlobalDataTriggerPermissionGovernance",
+    ):
+        assert f"iroha_data_model::isi::governance::{type_name}" in exporter
+
+    documented_notes = {
+        type_name.rsplit("::", 1)[-1]
+        for type_name in docs_mod.SMART_CONTRACT_NOTES
+    }
+    assert lifecycle_types <= documented_notes
 
 
 def test_render_instructions_renders_tables(tmp_path: Path) -> None:
@@ -75,9 +112,9 @@ def test_manifest_tables_are_inlined(tmp_path: Path) -> None:
             "layout": {
                 "kind": "struct",
                 "fields": [
-                    {"name": "digest", "type": "ManifestDigest"},
-                    {"name": "policy", "type": "PinPolicy"},
+                    {"name": "manifest_payload", "type": "Vec<u8>"},
                     {"name": "alias", "type": "Option<ManifestAliasBinding>"},
+                    {"name": "successor_of", "type": "Option<ManifestDigest>"},
                 ],
             },
         }
@@ -86,10 +123,23 @@ def test_manifest_tables_are_inlined(tmp_path: Path) -> None:
     docs_mod.render_instructions(instructions, out_path)
     content = out_path.read_text(encoding="utf-8")
     assert "### Manifest field details" in content
-    assert "#### PinPolicy fields" in content
-    assert "| `min_replicas` | `u16` | Minimum replica count required by governance." in content
-    assert "#### StorageClass variants" in content
-    assert "| `Hot` | Low-latency replicas for developer workflows." in content
+    assert "#### ManifestAliasBinding fields" in content
+    assert "`[a-z0-9._-]{1,128}`" in content
+    assert "canonical padded base64" in content
+    assert "decoded size at most 1 MiB" in content
+    assert "`digest` | `ManifestDigest`" not in content
+    assert "#### PinPolicy fields" not in content
+
+
+def test_contract_feature_bitmap_is_not_documented_as_host_hardware() -> None:
+    fields = docs_mod.MANIFEST_TYPE_TABLES["ContractManifest"]["fields"]
+    feature = next(field for field in fields if field["name"] == "features_bitmap")
+    description = feature["description"]
+
+    assert "Compiler-derived" in description
+    assert "hash-covered" in description
+    assert "ZK is the only bit" in description
+    assert "never host SIMD, Metal, or CUDA" in description
 
 
 def test_manifest_catalog_captures_builders(tmp_path: Path) -> None:
@@ -140,3 +190,62 @@ def test_manifest_catalog_captures_builders(tmp_path: Path) -> None:
     assert "<br />" in content
     # Entries without builders should render the fallback symbol.
     assert "| `iroha.mint` | `iroha::MintBox` | `def` | — |" in content
+
+
+def test_codegen_metadata_is_generated_from_descriptors(tmp_path: Path) -> None:
+    out_path = tmp_path / "codegen_manifest_metadata.json"
+    manifest = {
+        "version": 1,
+        "generated_at": "2026-07-26T10:00:00Z",
+        "instructions": [{"discriminant": "iroha.alpha"}],
+    }
+    builders = {
+        "generated_at": "2026-07-26T10:00:00Z",
+        "builders": [{"discriminant": "iroha.alpha"}],
+    }
+
+    docs_mod.render_codegen_metadata(manifest, builders, out_path)
+    metadata = json.loads(out_path.read_text(encoding="utf-8"))
+
+    assert metadata["instruction_manifest"]["entry_count"] == 1
+    assert metadata["builder_index"]["entry_count"] == 1
+    assert "generated_at" not in metadata["instruction_manifest"]
+    assert "generated_at" not in metadata["builder_index"]
+
+
+def test_main_generates_only_canonical_english_outputs(
+    tmp_path: Path, monkeypatch
+) -> None:
+    manifest_path = tmp_path / "instruction_manifest.json"
+    builders_path = tmp_path / "builder_index.json"
+    output_dir = tmp_path / "generated"
+    manifest_path.write_text(
+        json.dumps({"version": 1, "instructions": []}),
+        encoding="utf-8",
+    )
+    builders_path.write_text(
+        json.dumps({"builders": []}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            str(MODULE_PATH),
+            "--manifest",
+            str(manifest_path),
+            "--builders",
+            str(builders_path),
+            "--out",
+            str(output_dir),
+        ],
+    )
+
+    docs_mod.main()
+
+    assert sorted(path.name for path in output_dir.iterdir()) == [
+        "builders.md",
+        "codegen_manifest_metadata.json",
+        "instructions.md",
+        "manifest_catalog.md",
+    ]

@@ -1,13 +1,10 @@
-use std::{
-    collections::BTreeMap,
-    convert::TryFrom,
-    error::Error,
-    fs,
-    io::{self, Write},
-    path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+#[cfg(test)]
+use crate::ministry_agenda::{
+    ConflictDetail, HashFamilyImpact, ImpactTotals, SelectedMemberSummary, SortitionDigestSummary,
 };
-
+use crate::ministry_agenda::{
+    ConflictSource, ImpactReport, ProposalImpactSummary, SortitionSummary,
+};
 use eyre::{Context, Result, ensure, eyre};
 use hex::encode as hex_encode;
 use iroha_data_model::{
@@ -21,24 +18,21 @@ use iroha_data_model::{
     },
     sorafs::moderation::{MODERATION_REPRO_MANIFEST_VERSION_V1, ModerationReproManifestV1},
 };
-use norito::json::{JsonDeserialize, Map as JsonMap, Value};
-use serde::de::DeserializeOwned;
-
-#[cfg(test)]
-use crate::ministry_agenda::{
-    ConflictDetail, HashFamilyImpact, ImpactTotals, SelectedMemberSummary, SortitionDigestSummary,
+use norito::json::{self, JsonDeserialize, Map as JsonMap, Value};
+use std::{
+    collections::BTreeMap,
+    convert::TryFrom,
+    error::Error,
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
-use crate::ministry_agenda::{
-    ConflictSource, ImpactReport, ProposalImpactSummary, SortitionSummary,
-};
-
 type ParseResult<T> = std::result::Result<T, String>;
-
 pub enum Command {
     Synthesize(SynthesizeOptions),
     Packet(PacketOptions),
 }
-
 #[derive(Clone)]
 pub struct SynthesizeOptions {
     pub proposal_path: PathBuf,
@@ -49,7 +43,6 @@ pub struct SynthesizeOptions {
     pub language_override: Option<String>,
     pub generated_at_unix_ms: Option<u64>,
 }
-
 #[derive(Clone)]
 pub struct PacketOptions {
     pub synth: SynthesizeOptions,
@@ -58,29 +51,24 @@ pub struct PacketOptions {
     pub output_path: PathBuf,
     pub summary_out_path: Option<PathBuf>,
 }
-
 pub fn run(command: Command) -> Result<(), Box<dyn Error>> {
     match command {
         Command::Synthesize(options) => synthesize(options).map_err(|err| err.into()),
         Command::Packet(options) => packet(options).map_err(|err| err.into()),
     }
 }
-
 pub fn synthesize_summary(options: &SynthesizeOptions) -> Result<ReviewPanelSummaryV1> {
     validate_panel_round(&options.panel_round_id)?;
-
     let proposal: AgendaProposalV1 = load_json(&options.proposal_path, "proposal")?;
     proposal
         .validate()
         .map_err(|err| eyre!("proposal validation failed: {err}"))?;
-
     let manifest: ModerationReproManifestV1 = load_json(&options.ai_manifest_path, "AI manifest")?;
     ensure!(
         manifest.body.schema_version == MODERATION_REPRO_MANIFEST_VERSION_V1,
         "AI manifest uses unsupported schema version {}",
         manifest.body.schema_version
     );
-
     let volunteer_raw: Value = load_json(&options.volunteer_path, "volunteer dataset")?;
     let briefs = parse_volunteer_briefs(volunteer_raw, &proposal.proposal_id)?;
     let filtered: Vec<VolunteerBrief> = briefs
@@ -91,16 +79,13 @@ pub fn synthesize_summary(options: &SynthesizeOptions) -> Result<ReviewPanelSumm
         !filtered.is_empty(),
         "volunteer dataset contains no on-topic submissions"
     );
-
     build_review_panel_summary(options, &proposal, &manifest, &filtered)
 }
-
 fn synthesize(options: SynthesizeOptions) -> Result<()> {
     let summary = synthesize_summary(&options)?;
     write_summary(&summary, &options.output_path)?;
     Ok(())
 }
-
 fn packet(options: PacketOptions) -> Result<()> {
     let packet = build_packet(&options)?;
     if let Some(summary_out) = &options.summary_out_path {
@@ -113,19 +98,18 @@ fn packet(options: PacketOptions) -> Result<()> {
     );
     Ok(())
 }
-
 fn build_packet(options: &PacketOptions) -> Result<ReferendumPacketV1> {
     let summary = synthesize_summary(&options.synth)?;
     let proposal: AgendaProposalV1 =
         load_json(&options.synth.proposal_path, "proposal for packet")?;
     let sortition: SortitionSummary =
-        load_serde_json(&options.sortition_summary_path, "sortition summary")?;
+        load_json(&options.sortition_summary_path, "sortition summary")?;
     ensure!(
         sortition.format_version == 1,
         "unsupported sortition summary format version {}",
         sortition.format_version
     );
-    let impact: ImpactReport = load_serde_json(&options.impact_report_path, "impact report")?;
+    let impact: ImpactReport = load_json(&options.impact_report_path, "impact report")?;
     let sortition_evidence = build_sortition_evidence(&sortition)?;
     let panelists = build_panelists(&sortition)?;
     let impact_summary = build_referendum_impact_summary(&impact, &proposal.proposal_id)?;
@@ -138,27 +122,15 @@ fn build_packet(options: &PacketOptions) -> Result<ReferendumPacketV1> {
         impact_summary,
     })
 }
-
 fn load_json<T>(path: &Path, label: &str) -> Result<T>
 where
     T: JsonDeserialize,
 {
     let bytes = fs::read(path)
         .with_context(|| format!("failed to read {label} from {}", path.display()))?;
-    norito::json::from_slice(&bytes)
+    json::from_slice(&bytes)
         .with_context(|| format!("failed to parse {label} JSON at {}", path.display()))
 }
-
-fn load_serde_json<T>(path: &Path, label: &str) -> Result<T>
-where
-    T: DeserializeOwned,
-{
-    let bytes = fs::read(path)
-        .with_context(|| format!("failed to read {label} from {}", path.display()))?;
-    serde_json::from_slice(&bytes)
-        .with_context(|| format!("failed to parse {label} JSON at {}", path.display()))
-}
-
 fn build_sortition_evidence(summary: &SortitionSummary) -> Result<ReferendumSortitionEvidence> {
     Ok(ReferendumSortitionEvidence {
         algorithm: summary.algorithm.clone(),
@@ -170,7 +142,6 @@ fn build_sortition_evidence(summary: &SortitionSummary) -> Result<ReferendumSort
         eligible_members: to_u32(summary.eligible_members, "eligible members")?,
     })
 }
-
 fn build_panelists(summary: &SortitionSummary) -> Result<Vec<ReferendumPanelist>> {
     summary
         .selected
@@ -192,7 +163,6 @@ fn build_panelists(summary: &SortitionSummary) -> Result<Vec<ReferendumPanelist>
         })
         .collect()
 }
-
 fn build_referendum_impact_summary(
     report: &ImpactReport,
     proposal_id: &str,
@@ -202,7 +172,6 @@ fn build_referendum_impact_summary(
         .iter()
         .find(|proposal| proposal.proposal_id == proposal_id)
         .ok_or_else(|| eyre!("impact report missing proposal `{proposal_id}`"))?;
-
     let hash_families = entry
         .hash_families
         .iter()
@@ -218,7 +187,6 @@ fn build_referendum_impact_summary(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-
     let conflicts = entry
         .conflicts
         .iter()
@@ -230,7 +198,6 @@ fn build_referendum_impact_summary(
             note: conflict.note.clone(),
         })
         .collect();
-
     Ok(ReferendumImpactSummary {
         report_generated_at: report.generated_at.clone(),
         total_targets: to_u32(entry.total_targets, "proposal targets")?,
@@ -240,20 +207,18 @@ fn build_referendum_impact_summary(
         conflicts,
     })
 }
-
 fn convert_conflict_source(source: ConflictSource) -> ReferendumImpactConflictSource {
     match source {
         ConflictSource::DuplicateRegistry => ReferendumImpactConflictSource::DuplicateRegistry,
         ConflictSource::PolicySnapshot => ReferendumImpactConflictSource::PolicySnapshot,
     }
 }
-
 fn to_u32(value: usize, label: &str) -> Result<u32> {
     u32::try_from(value).map_err(|_| eyre!("`{label}` value {value} exceeds u32 range"))
 }
-
 #[cfg(test)]
 mod parse_tests {
+    use super::*;
     use iroha_data_model::{
         ministry::{
             AGENDA_PROPOSAL_VERSION_V1, AgendaEvidenceAttachment, AgendaEvidenceKind,
@@ -268,9 +233,6 @@ mod parse_tests {
     };
     use norito::json::{JsonSerialize, Value as NoritoValue};
     use tempfile::TempDir;
-
-    use super::*;
-
     #[test]
     fn packet_command_emits_referendum_packet() {
         let tmp = TempDir::new().expect("tempdir");
@@ -282,12 +244,11 @@ mod parse_tests {
         let manifest_path = tmp.path().join("manifest.json");
         write_norito_json(&manifest_path, &sample_manifest());
         let sortition_path = tmp.path().join("sortition.json");
-        serde_write(&sortition_path, &sample_sortition_summary());
+        write_norito_json(&sortition_path, &sample_sortition_summary());
         let impact_path = tmp.path().join("impact.json");
-        serde_write(&impact_path, &sample_impact_report());
+        write_norito_json(&impact_path, &sample_impact_report());
         let packet_path = tmp.path().join("packet.json");
         let summary_path = tmp.path().join("summary.json");
-
         let options = PacketOptions {
             synth: SynthesizeOptions {
                 proposal_path: proposal_path.clone(),
@@ -303,42 +264,26 @@ mod parse_tests {
             output_path: packet_path.clone(),
             summary_out_path: Some(summary_path.clone()),
         };
-
         packet(options).expect("packet workflow runs");
-
         assert!(summary_path.exists(), "summary output must be written");
-
         let packet_bytes = fs::read(&packet_path).expect("packet read");
-        let packet: ReferendumPacketV1 =
-            norito::json::from_slice(&packet_bytes).expect("packet decode");
+        let packet: ReferendumPacketV1 = json::from_slice(&packet_bytes).expect("packet decode");
         assert_eq!(packet.proposal.proposal_id, "AC-2026-001");
         assert_eq!(packet.review_summary.panel_round_id, "RP-2026-05");
         assert_eq!(packet.panelists.len(), 2);
         assert_eq!(packet.impact_summary.hash_families.len(), 1);
     }
-
     fn write_norito_json<T>(path: &Path, value: &T)
     where
         T: JsonSerialize,
     {
-        let bytes =
-            norito::json::to_vec_pretty(value).expect("serialize Norito-compatible structure");
+        let bytes = json::to_vec_pretty(value).expect("serialize Norito-compatible structure");
         fs::write(path, bytes).expect("write Norito json");
     }
-
     fn write_norito_json_value(path: &Path, value: &NoritoValue) {
-        let bytes = norito::json::to_vec_pretty(value).expect("serialize Norito value");
+        let bytes = json::to_vec_pretty(value).expect("serialize Norito value");
         fs::write(path, bytes).expect("write value json");
     }
-
-    fn serde_write<T>(path: &Path, value: &T)
-    where
-        T: serde::Serialize,
-    {
-        let bytes = serde_json::to_vec_pretty(value).expect("serialize serde value");
-        fs::write(path, bytes).expect("write serde json");
-    }
-
     fn sample_proposal() -> AgendaProposalV1 {
         AgendaProposalV1 {
             version: AGENDA_PROPOSAL_VERSION_V1,
@@ -373,43 +318,51 @@ mod parse_tests {
             duplicates: vec![],
         }
     }
-
     fn sample_manifest() -> ModerationReproManifestV1 {
-        ModerationReproManifestV1 {
-            body: ModerationReproBodyV1 {
-                schema_version: MODERATION_REPRO_MANIFEST_VERSION_V1,
-                manifest_id: [0x11; 16],
-                manifest_digest: [0x22; 32],
-                runner_hash: [0x33; 32],
-                runtime_version: "sorafs-ai-runner 0.5.0".into(),
-                issued_at_unix: 1_780_000_000,
-                seed_material: ModerationSeedMaterialV1 {
-                    domain_tag: "ai-runner".into(),
-                    seed_version: 1,
-                    run_nonce: [0x44; 32],
-                },
-                thresholds: ModerationThresholdsV1 {
-                    quarantine: 7200,
-                    escalate: 3100,
-                },
-                models: vec![ModerationModelFingerprintV1 {
-                    model_id: [0x55; 16],
-                    artifact_digest: [0x66; 32],
-                    weights_digest: [0x77; 32],
-                    opset: 17,
-                    weight: Some(5000),
-                }],
-                notes: Some("Test manifest".into()),
+        let mut body = ModerationReproBodyV1 {
+            schema_version: MODERATION_REPRO_MANIFEST_VERSION_V1,
+            manifest_id: [0x11; 16],
+            manifest_digest: [0; 32],
+            runner_hash: [0x33; 32],
+            runtime_version: "sorafs-ai-runner 0.5.0".into(),
+            issued_at_unix: 1_780_000_000,
+            seed_material: ModerationSeedMaterialV1 {
+                domain_tag: "ai-runner".into(),
+                seed_version: 1,
+                run_nonce: [0x44; 32],
             },
+            thresholds: ModerationThresholdsV1 {
+                quarantine: 3100,
+                escalate: 7200,
+            },
+            models: vec![ModerationModelFingerprintV1 {
+                model_id: [0x55; 16],
+                artifact_path: "models/model-55.norito".into(),
+                artifact_bytes: 1,
+                artifact_digest: [0x66; 32],
+                weights_digest: [0x77; 32],
+                engine: iroha_data_model::sorafs::moderation::ModerationModelEngineV1::DeterministicLinearV1,
+                feature_profile: iroha_data_model::sorafs::moderation::ModerationFeatureProfileV1::ByteHistogramAndBigramV1,
+                calibration_knot_count: 2,
+                max_input_bytes: 1024,
+                max_operations: 3073,
+                working_memory_bytes: 4096,
+                weight: Some(5000),
+            }],
+            notes: Some("Test manifest".into()),
+        };
+        body.refresh_manifest_digest()
+            .expect("refresh ministry panel fixture digest");
+        ModerationReproManifestV1 {
+            body,
             signatures: Vec::new(),
         }
     }
-
     fn sample_sortition_summary() -> SortitionSummary {
         SortitionSummary {
             format_version: 1,
             algorithm: "agenda-sortition-blake3-v1".into(),
-            roster_path: "docs/examples/ministry/agenda_council_roster.json".into(),
+            roster_path: "fixtures/documentation/ministry/agenda_council_roster.json".into(),
             roster_digest: SortitionDigestSummary {
                 blake3_hex: "7c6f6cbfbcb8eec595655ffb5f84355a84772b65d741f6a53fb966ab0c4b5858"
                     .into(),
@@ -461,7 +414,6 @@ mod parse_tests {
             ],
         }
     }
-
     fn sample_impact_report() -> ImpactReport {
         ImpactReport {
             format_version: 1,
@@ -470,7 +422,7 @@ mod parse_tests {
                 proposal_id: "AC-2026-001".into(),
                 action: "add-to-denylist".into(),
                 total_targets: 1,
-                source_path: "docs/examples/ministry/agenda_proposal_example.json".into(),
+                source_path: "fixtures/documentation/ministry/agenda_proposal_example.json".into(),
                 hash_families: vec![HashFamilyImpact {
                     hash_family: "blake3-256".into(),
                     targets: 1,
@@ -502,7 +454,6 @@ mod parse_tests {
             },
         }
     }
-
     fn sample_volunteer_dataset() -> NoritoValue {
         NoritoValue::Array(vec![
             volunteer_entry(
@@ -513,7 +464,6 @@ mod parse_tests {
             volunteer_entry("oppose-1", "oppose", "https://evidence.example.org/oppose"),
         ])
     }
-
     fn volunteer_entry(id: &str, stance: &str, citation: &str) -> NoritoValue {
         let summary_title = format!("Summary {id}");
         let claim_id = format!("{id}-F1");
@@ -551,10 +501,9 @@ mod parse_tests {
         })
     }
 }
-
 fn write_summary(summary: &ReviewPanelSummaryV1, path: &Path) -> Result<()> {
-    let bytes = norito::json::to_vec_pretty(summary)
-        .context("failed to serialise review panel summary to JSON")?;
+    let bytes =
+        json::to_vec_pretty(summary).context("failed to serialise review panel summary to JSON")?;
     if path == Path::new("-") {
         let mut stdout = io::stdout().lock();
         stdout
@@ -567,10 +516,9 @@ fn write_summary(summary: &ReviewPanelSummaryV1, path: &Path) -> Result<()> {
     }
     Ok(())
 }
-
 fn write_packet(packet: &ReferendumPacketV1, path: &Path) -> Result<()> {
-    let bytes = norito::json::to_vec_pretty(packet)
-        .context("failed to serialise referendum packet to JSON")?;
+    let bytes =
+        json::to_vec_pretty(packet).context("failed to serialise referendum packet to JSON")?;
     if path == Path::new("-") {
         let mut stdout = io::stdout().lock();
         stdout
@@ -583,7 +531,6 @@ fn write_packet(packet: &ReferendumPacketV1, path: &Path) -> Result<()> {
     }
     Ok(())
 }
-
 fn parse_volunteer_briefs(value: Value, expected_proposal_id: &str) -> Result<Vec<VolunteerBrief>> {
     let entries = value
         .as_array()
@@ -596,7 +543,6 @@ fn parse_volunteer_briefs(value: Value, expected_proposal_id: &str) -> Result<Ve
     }
     Ok(briefs)
 }
-
 fn build_review_panel_summary(
     options: &SynthesizeOptions,
     proposal: &AgendaProposalV1,
@@ -609,7 +555,6 @@ fn build_review_panel_summary(
         stats.contains_key(&Stance::Support) && stats.contains_key(&Stance::Oppose),
         "volunteer dataset must include both support and oppose stances"
     );
-
     let manifest_hex = hex_encode(manifest.body.manifest_id);
     let highlights = build_highlights(
         briefs,
@@ -625,7 +570,6 @@ fn build_review_panel_summary(
         highlights.iter().any(|h| h.stance == "oppose"),
         "failed to generate an oppose highlight with citations"
     );
-
     warnings.extend(
         briefs
             .iter()
@@ -642,7 +586,6 @@ fn build_review_panel_summary(
                 )
             }),
     );
-
     let stance_distribution = build_stance_distribution(&stats);
     let total_briefs: u32 = stance_distribution
         .iter()
@@ -678,7 +621,6 @@ fn build_review_panel_summary(
             proposal.evidence.len()
         ),
     };
-
     let volunteer_references = briefs
         .iter()
         .map(|brief| ReviewPanelVolunteerReference {
@@ -693,7 +635,6 @@ fn build_review_panel_summary(
                 .count() as u32,
         })
         .collect();
-
     Ok(ReviewPanelSummaryV1 {
         version: REVIEW_PANEL_SUMMARY_VERSION_V1,
         proposal_id: proposal.proposal_id.clone(),
@@ -717,7 +658,6 @@ fn build_review_panel_summary(
         warnings,
     })
 }
-
 fn build_highlights(
     briefs: &[VolunteerBrief],
     manifest_hex: &str,
@@ -792,7 +732,6 @@ fn build_highlights(
     }
     Ok(highlights)
 }
-
 fn build_stance_distribution(stats: &BTreeMap<Stance, StanceStats>) -> Vec<ReviewPanelStanceCount> {
     let mut out = Vec::new();
     for stance in [Stance::Support, Stance::Oppose, Stance::Context] {
@@ -806,7 +745,6 @@ fn build_stance_distribution(stats: &BTreeMap<Stance, StanceStats>) -> Vec<Revie
     }
     out
 }
-
 fn aggregate_stance_stats(briefs: &[VolunteerBrief]) -> BTreeMap<Stance, StanceStats> {
     let mut stats: BTreeMap<Stance, StanceStats> = BTreeMap::new();
     for brief in briefs {
@@ -816,14 +754,12 @@ fn aggregate_stance_stats(briefs: &[VolunteerBrief]) -> BTreeMap<Stance, StanceS
     }
     stats
 }
-
 fn current_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
 }
-
 fn validate_panel_round(value: &str) -> Result<()> {
     ensure!(
         value.starts_with("RP-"),
@@ -835,7 +771,6 @@ fn validate_panel_round(value: &str) -> Result<()> {
     );
     Ok(())
 }
-
 #[derive(Clone, Debug)]
 struct VolunteerBrief {
     id: String,
@@ -845,7 +780,6 @@ struct VolunteerBrief {
     off_topic: bool,
     fact_rows: Vec<FactRow>,
 }
-
 impl VolunteerBrief {
     fn from_value(value: &Value, expected_proposal_id: &str) -> ParseResult<Self> {
         let map = value
@@ -891,7 +825,6 @@ impl VolunteerBrief {
         })
     }
 }
-
 #[derive(Clone, Debug)]
 struct FactRow {
     id: String,
@@ -900,7 +833,6 @@ struct FactRow {
     impact: Vec<String>,
     citations: Vec<String>,
 }
-
 fn parse_fact_rows(value: &Value) -> ParseResult<Vec<FactRow>> {
     let rows = value
         .as_array()
@@ -946,14 +878,12 @@ fn parse_fact_rows(value: &Value) -> ParseResult<Vec<FactRow>> {
     }
     Ok(out)
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Stance {
     Support,
     Oppose,
     Context,
 }
-
 impl Stance {
     fn parse(raw: &str) -> ParseResult<Self> {
         match raw.trim().to_lowercase().as_str() {
@@ -963,7 +893,6 @@ impl Stance {
             other => Err(format!("stance `{other}` is not supported")),
         }
     }
-
     const fn as_str(self) -> &'static str {
         match self {
             Self::Support => "support",
@@ -972,20 +901,17 @@ impl Stance {
         }
     }
 }
-
 #[derive(Clone)]
 struct HighlightSource {
     stance: Stance,
     brief_title: String,
     row: FactRow,
 }
-
 #[derive(Default)]
 struct StanceStats {
     brief_count: u32,
     fact_rows: u32,
 }
-
 fn require_string(map: &JsonMap, key: &str) -> ParseResult<String> {
     map.get(key)
         .and_then(Value::as_str)
@@ -993,17 +919,14 @@ fn require_string(map: &JsonMap, key: &str) -> ParseResult<String> {
         .filter(|value| !value.is_empty())
         .ok_or_else(|| format!("field `{key}` missing or not a string"))
 }
-
 #[cfg(test)]
 mod tests {
+    use super::*;
     use iroha_data_model::ministry::{
         AGENDA_PROPOSAL_VERSION_V1, AgendaEvidenceAttachment, AgendaEvidenceKind,
         AgendaProposalAction, AgendaProposalSubmitter, AgendaProposalSummary, AgendaProposalTarget,
         AgendaProposalV1,
     };
-
-    use super::*;
-
     fn sample_proposal() -> AgendaProposalV1 {
         AgendaProposalV1 {
             version: AGENDA_PROPOSAL_VERSION_V1,
@@ -1038,17 +961,15 @@ mod tests {
             duplicates: vec![],
         }
     }
-
     fn sample_manifest() -> ModerationReproManifestV1 {
         use iroha_data_model::sorafs::moderation::{
             ModerationModelFingerprintV1, ModerationReproBodyV1, ModerationReproSignatureV1,
             ModerationSeedMaterialV1, ModerationThresholdsV1,
         };
-        ModerationReproManifestV1 {
-            body: ModerationReproBodyV1 {
+        let mut body = ModerationReproBodyV1 {
                 schema_version: MODERATION_REPRO_MANIFEST_VERSION_V1,
                 manifest_id: [0x11; 16],
-                manifest_digest: [0x22; 32],
+                manifest_digest: [0; 32],
                 runner_hash: [0x33; 32],
                 runtime_version: "sorafs-ai-runner 0.5.0".into(),
                 issued_at_unix: 1_780_000_000,
@@ -1058,18 +979,29 @@ mod tests {
                     run_nonce: [0x44; 32],
                 },
                 thresholds: ModerationThresholdsV1 {
-                    quarantine: 7800,
-                    escalate: 3200,
+                    quarantine: 3200,
+                    escalate: 7800,
                 },
                 models: vec![ModerationModelFingerprintV1 {
                     model_id: [0x55; 16],
+                    artifact_path: "models/model-55.norito".into(),
+                    artifact_bytes: 1,
                     artifact_digest: [0x66; 32],
                     weights_digest: [0x77; 32],
-                    opset: 17,
+                    engine: iroha_data_model::sorafs::moderation::ModerationModelEngineV1::DeterministicLinearV1,
+                    feature_profile: iroha_data_model::sorafs::moderation::ModerationFeatureProfileV1::ByteHistogramAndBigramV1,
+                    calibration_knot_count: 2,
+                    max_input_bytes: 1024,
+                    max_operations: 3073,
+                    working_memory_bytes: 4096,
                     weight: Some(5_000),
                 }],
                 notes: None,
-            },
+            };
+        body.refresh_manifest_digest()
+            .expect("refresh ministry panel fixture digest");
+        ModerationReproManifestV1 {
+            body,
             signatures: vec![ModerationReproSignatureV1 {
                 role: "council".into(),
                 public_key: iroha_crypto::PublicKey::from_hex(
@@ -1078,12 +1010,12 @@ mod tests {
                 )
                 .expect("public key"),
                 signature: iroha_crypto::SignatureOf::from_signature(
-                    iroha_crypto::Signature::from_hex(hex_encode([0xAA; 64])).expect("signature"),
+                    iroha_crypto::Signature::try_from_bytes(&[0xAA; 64])
+                        .expect("ministry panel fixture signature is non-empty and nonzero"),
                 ),
             }],
         }
     }
-
     fn sample_brief(stance: Stance, id: &str, claim_suffix: &str) -> VolunteerBrief {
         VolunteerBrief {
             id: id.into(),
@@ -1100,7 +1032,6 @@ mod tests {
             }],
         }
     }
-
     #[test]
     fn volunteer_parser_rejects_mismatched_proposal_id() {
         let value = norito::json!([{
@@ -1125,7 +1056,6 @@ mod tests {
             "unexpected error message: {err}"
         );
     }
-
     #[test]
     fn summary_requires_balanced_stances() {
         let options = SynthesizeOptions {
@@ -1147,7 +1077,6 @@ mod tests {
                 .contains("include both support and oppose stances")
         );
     }
-
     #[test]
     fn summary_includes_highlights_and_citations() {
         let options = SynthesizeOptions {

@@ -1,71 +1,122 @@
 //! `SoraNet` handshake helpers shared across runtime components and the fixture harness.
 //!
 //! Provides capability TLV parsing, transcript hashing, a deterministic Noise XX
-//! handshake simulation (with ML-KEM material, dual signatures, and padded
+//! handshake simulation (with ML-KEM material, authenticated relay identity, and padded
 //! frames), plus helpers for salt/telemetry fixture generation.
-
-use std::{
-    convert::{TryFrom, TryInto},
-    fmt, fs,
-    ops::Deref,
-    path::{Path, PathBuf},
-    str::FromStr,
+use crate::{
+    Algorithm, KeyPair, PublicKey, SessionKey, Signature, kex::is_x25519_low_order_public_key,
 };
-
-use base64::{Engine as _, engine::general_purpose::STANDARD as Base64};
+use base64::{
+    Engine as _, encoded_len as base64_encoded_len, engine::general_purpose::STANDARD as Base64,
+};
+use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::{Signer, SigningKey};
 use hex::FromHex;
-use hkdf::Hkdf;
+use hkdf::{SimpleHkdf, SimpleHkdfExtract};
 use norito::{
     derive::{JsonDeserialize, JsonSerialize},
     json::{self, Map, Value},
 };
-use rand_core::{CryptoRng, RngCore};
+use rand_core::TryCryptoRng;
 use sha3::{
-    Digest, Sha3_256, Shake256,
+    Digest, Sha3_256,
     digest::{ExtendableOutput, Update, XofReader},
 };
+use shake::Shake256;
 use soranet_pq::{
-    HedgedRngSeed, MlKemMetadata, MlKemParameters, MlKemSharedSecret, MlKemSuite,
-    decapsulate_mlkem, encapsulate_mlkem_from_os, generate_mlkem_keypair,
-    generate_mlkem_keypair_from_os, hedged_chacha20_rng, mlkem_metadata, validate_mlkem_ciphertext,
-    validate_mlkem_public_key,
+    HedgedRngSeed, MlDsaSuite, MlKemMetadata, MlKemParameters, MlKemSharedSecret, MlKemSuite,
+    decapsulate_mlkem, deterministic_chacha20_rng, encapsulate_mlkem_from_os,
+    generate_mlkem_keypair, generate_mlkem_keypair_from_os, hedged_chacha20_rng, mlkem_metadata,
+    validate_mlkem_ciphertext, validate_mlkem_public_key, verify_mldsa,
 };
+use std::{
+    convert::{TryFrom, TryInto},
+    fmt, fs, io,
+    ops::Deref,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::Arc,
+};
+use subtle::ConstantTimeEq as _;
 use tempfile::TempDir;
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
-use zeroize::Zeroizing;
-
-use crate::KeyPair;
-
+use zeroize::{Zeroize as _, Zeroizing};
 /// Domain separation tag for transcript hashing.
 const TRANSCRIPT_DOMAIN: &[u8] = b"soranet.transcript.v1";
+const EXPAND_MATERIAL_DOMAIN: &[u8] = b"soranet.expand-material.v1";
+const SESSION_KEY_IKM_DOMAIN: &[u8] = b"soranet.session-key.ikm.v1";
+const NOISE_XX_DH_IKM_DOMAIN: &[u8] = b"soranet.handshake.x25519.xx.v1";
 const STEP_DOMAIN: &[u8] = b"soranet.noise.step.v1";
-
+const RELAY_AUTH_DOMAIN: &[u8] = b"soranet.handshake.relay-auth.v1";
+const RELAY_AUTH_MLDSA_CONTEXT: &[u8] = b"soranet.handshake.relay-auth.v1";
+const RELAY_AUTH_VERSION_V1: u8 = 1;
+const RELAY_AUTH_SCHEME_ED25519_MLDSA65_V1: u8 = 1;
+/// ALPN used by the public `SoraNet` QUIC transport.
+pub const SORANET_QUIC_ALPN: &[u8] = b"soranet/1";
+/// Placeholder TLS name used by non-VPN harnesses that do not terminate TLS.
+pub const DEFAULT_TLS_SERVER_NAME: &str = "soranet.invalid";
 const HYBRID_CLIENT_HELLO_TYPE: u8 = 0x11;
 const HYBRID_RELAY_RESPONSE_TYPE: u8 = 0x12;
 const PQFS_CLIENT_COMMIT_TYPE: u8 = 0x21;
 const PQFS_RELAY_RESPONSE_TYPE: u8 = 0x22;
-const NK2_CONFIRM_LABEL: &[u8] = b"soranet.handshake.nk2.confirm";
-const NK3_PRIMARY_CONFIRM_LABEL: &[u8] = b"soranet.handshake.nk3.confirm.primary";
-const NK3_FORWARD_CONFIRM_LABEL: &[u8] = b"soranet.handshake.nk3.confirm.forward";
-
+const NK2_CONFIRM_LABEL: &[u8] = b"soranet.handshake.nk2.confirm.v1";
+const NK3_PRIMARY_CONFIRM_LABEL: &[u8] = b"soranet.handshake.nk3.confirm.primary.v1";
+const NK3_FORWARD_CONFIRM_LABEL: &[u8] = b"soranet.handshake.nk3.confirm.forward.v1";
 const DILITHIUM3_SIGNATURE_LEN: usize = 2701;
 const ED25519_SIGNATURE_LEN: usize = 64;
 const NOISE_SECRET_LEN: usize = 32;
 const NOISE_PADDING_BLOCK: usize = 1024;
-
+const TRANSCRIPT_BINDING_LEN: usize = 32;
+/// Maximum accepted size of one padded runtime-handshake frame.
+///
+/// Iroha's transport prefixes the complete handshake payload with a `u16`
+/// length, so no wire-encodable frame can exceed this value. Individual
+/// length-prefixed fields remain bounded separately, and the aggregate check
+/// prevents a builder from producing a frame that the transport cannot send.
+/// It also prevents an unauthenticated parser from scanning and hashing
+/// arbitrary trailing zero padding.
+pub const MAX_HANDSHAKE_FRAME_LEN: usize = u16::MAX as usize;
+/// Salt announcements contain only fixed-width metadata and one 32-byte salt.
+const SALT_ANNOUNCEMENT_FIXTURE_MAX_BYTES_V1: usize = 16 * 1024;
+/// A generated JSON fixture may hex-encode several maximum-size wire frames.
+/// One MiB bounds admission while leaving room for four `u16`-sized frames plus
+/// JSON field names, public keys, signatures, and formatting overhead.
+const HANDSHAKE_FIXTURE_MAX_BYTES_V1: usize = 1024 * 1024;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const HANDSHAKE_FIXTURE_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const HANDSHAKE_FIXTURE_O_NOFOLLOW_FLAG: i32 = rustix::fs::OFlags::NOFOLLOW.bits().cast_signed();
+#[cfg(any(
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const HANDSHAKE_FIXTURE_O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
+compile_error!("SoraNet handshake fixture loading requires a defined no-follow open flag");
 const STEP_NOTE_HYBRID_INIT: &str = "Client sends NK2 hybrid init";
 const STEP_NOTE_HYBRID_RESPONSE: &str = "Relay completes NK2 hybrid handshake";
 const STEP_NOTE_PQFS_COMMIT: &str = "Client commits NK3 forward-secure material";
 const STEP_NOTE_PQFS_RESPONSE: &str = "Relay finalises NK3 forward-secure handshake";
-
 /// Range reserved for GREASE TLVs which should be ignored during negotiation
 /// but still included in transcript hashing.
 const GREASE_RANGE_START: u16 = 0x7F00;
 const GREASE_RANGE_END: u16 = 0x7FFF;
-
 const SIGNATURE_PREFIX_DILITHIUM: &str = "dilithium3";
 const SIGNATURE_PREFIX_ED25519: &str = "ed25519";
 const TELEMETRY_DILITHIUM_LABEL: &[u8] = b"soranet.sig.dilithium.telemetry";
@@ -81,71 +132,285 @@ const CAPABILITY_ROLE: u16 = 0x0201;
 const CAPABILITY_PADDING: u16 = 0x0202;
 const CAPABILITY_CONSTANT_RATE: u16 = 0x0203;
 const CAPABILITY_REQUIRED_FLAG: u8 = 0x01;
+const SUITE_LIST_REQUIRED_FLAG: u8 = 0x80;
+const SUITE_LIST_ID_MASK: u8 = 0x7F;
+const FIRST_RELEASE_PQSIG_ID: u8 = 0x01;
+const FIRST_RELEASE_ROLE_MASK: u8 = 0x07;
+const FIRST_RELEASE_CONSTANT_RATE_VERSION: u8 = 0x01;
+const FIRST_RELEASE_CONSTANT_RATE_CELL_BYTES: u16 = 1_024;
+/// Maximum encoded capability-vector size accepted by the first-release handshake.
+pub const MAX_CAPABILITY_VECTOR_LEN: usize = 4_096;
 /// Negotiated handshake suite identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum HandshakeSuite {
     /// Two-flight hybrid handshake mixing classical and PQ material.
-    Nk2Hybrid = 0x02,
+    Nk2Hybrid = 0x04,
     /// Forward-secure PQ handshake with dual commitments.
-    Nk3PqForwardSecure = 0x03,
+    Nk3PqForwardSecure = 0x05,
 }
-
 impl HandshakeSuite {
     /// Canonical label used when rendering the negotiated handshake flavour.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Nk2Hybrid => "nk2.hybrid",
-            Self::Nk3PqForwardSecure => "nk3.pq_forward_secure",
+            Self::Nk2Hybrid => "nk2.hybrid.v1",
+            Self::Nk3PqForwardSecure => "nk3.pq_forward_secure.v1",
         }
     }
 }
-
 impl TryFrom<u8> for HandshakeSuite {
     type Error = HarnessError;
-
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
-            0x02 => Ok(Self::Nk2Hybrid),
-            0x03 => Ok(Self::Nk3PqForwardSecure),
+            0x04 => Ok(Self::Nk2Hybrid),
+            0x05 => Ok(Self::Nk3PqForwardSecure),
             other => Err(HarnessError::Validation(format!(
                 "unsupported handshake suite identifier {other:#04x}"
             ))),
         }
     }
 }
-
 impl From<HandshakeSuite> for u8 {
     fn from(value: HandshakeSuite) -> Self {
         value as u8
     }
 }
-
 impl fmt::Display for HandshakeSuite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.label())
     }
 }
+/// Relay-side key custody for the mandatory first-release dual authentication tail.
+///
+/// Cloning this value only clones two [`Arc`] handles. It never serializes or
+/// duplicates either private-key payload.
+#[derive(Clone)]
+pub struct RelayAuthenticationSignerV1 {
+    ed25519_key_pair: Arc<KeyPair>,
+    mldsa65_key_pair: Arc<KeyPair>,
+    authenticated_binding_digest: [u8; TRANSCRIPT_BINDING_LEN],
+}
+impl fmt::Debug for RelayAuthenticationSignerV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RelayAuthenticationSignerV1")
+            .field("ed25519_public_key", self.ed25519_key_pair.public_key())
+            .field("mldsa65_public_key", self.mldsa65_key_pair.public_key())
+            .field(
+                "authenticated_binding_digest",
+                &hex::encode(self.authenticated_binding_digest),
+            )
+            .finish_non_exhaustive()
+    }
+}
+impl RelayAuthenticationSignerV1 {
+    /// Bind the exact Ed25519 and ML-DSA-65 identity keys to authenticated relay metadata.
+    ///
+    /// # Errors
+    /// Returns an error unless both key pairs use the required algorithms and
+    /// `authenticated_binding_digest` is nonzero.
+    pub fn try_new(
+        ed25519_key_pair: Arc<KeyPair>,
+        mldsa65_key_pair: Arc<KeyPair>,
+        authenticated_binding_digest: [u8; TRANSCRIPT_BINDING_LEN],
+    ) -> Result<Self, HarnessError> {
+        relay_authentication_public_key_payload(
+            "relay Ed25519 identity",
+            ed25519_key_pair.public_key(),
+            Algorithm::Ed25519,
+        )?;
+        relay_authentication_public_key_payload(
+            "relay ML-DSA-65 identity",
+            mldsa65_key_pair.public_key(),
+            Algorithm::MlDsa,
+        )?;
+        validate_relay_authentication_binding_digest(&authenticated_binding_digest)?;
+        Ok(Self {
+            ed25519_key_pair,
+            mldsa65_key_pair,
+            authenticated_binding_digest,
+        })
+    }
 
+    /// Build the public verifier corresponding exactly to this signer.
+    #[must_use]
+    pub fn verifier(&self) -> RelayAuthenticationVerifierV1 {
+        RelayAuthenticationVerifierV1 {
+            ed25519_public_key: self.ed25519_key_pair.public_key().clone(),
+            mldsa65_public_key: self.mldsa65_key_pair.public_key().clone(),
+            authenticated_binding_digest: self.authenticated_binding_digest,
+        }
+    }
+
+    /// Return the exact Ed25519 public identity bound by this signer.
+    #[must_use]
+    pub fn ed25519_public_key(&self) -> &PublicKey {
+        self.ed25519_key_pair.public_key()
+    }
+
+    /// Return the exact ML-DSA-65 public identity bound by this signer.
+    #[must_use]
+    pub fn mldsa65_public_key(&self) -> &PublicKey {
+        self.mldsa65_key_pair.public_key()
+    }
+
+    /// Return the authenticated metadata digest bound by both signatures.
+    #[must_use]
+    pub const fn authenticated_binding_digest(&self) -> &[u8; TRANSCRIPT_BINDING_LEN] {
+        &self.authenticated_binding_digest
+    }
+}
+/// Client-side public identity and metadata binding required for relay authentication.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RelayAuthenticationVerifierV1 {
+    ed25519_public_key: PublicKey,
+    mldsa65_public_key: PublicKey,
+    authenticated_binding_digest: [u8; TRANSCRIPT_BINDING_LEN],
+}
+impl fmt::Debug for RelayAuthenticationVerifierV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RelayAuthenticationVerifierV1")
+            .field("ed25519_public_key", &self.ed25519_public_key)
+            .field("mldsa65_public_key", &self.mldsa65_public_key)
+            .field(
+                "authenticated_binding_digest",
+                &hex::encode(self.authenticated_binding_digest),
+            )
+            .finish()
+    }
+}
+impl RelayAuthenticationVerifierV1 {
+    /// Bind exact public relay identities to authenticated relay metadata.
+    ///
+    /// # Errors
+    /// Returns an error unless the public keys use Ed25519 and ML-DSA-65
+    /// respectively and `authenticated_binding_digest` is nonzero.
+    pub fn try_new(
+        ed25519_public_key: PublicKey,
+        mldsa65_public_key: PublicKey,
+        authenticated_binding_digest: [u8; TRANSCRIPT_BINDING_LEN],
+    ) -> Result<Self, HarnessError> {
+        relay_authentication_public_key_payload(
+            "relay Ed25519 identity",
+            &ed25519_public_key,
+            Algorithm::Ed25519,
+        )?;
+        relay_authentication_public_key_payload(
+            "relay ML-DSA-65 identity",
+            &mldsa65_public_key,
+            Algorithm::MlDsa,
+        )?;
+        validate_relay_authentication_binding_digest(&authenticated_binding_digest)?;
+        Ok(Self {
+            ed25519_public_key,
+            mldsa65_public_key,
+            authenticated_binding_digest,
+        })
+    }
+
+    /// Return the exact expected Ed25519 public identity.
+    #[must_use]
+    pub const fn ed25519_public_key(&self) -> &PublicKey {
+        &self.ed25519_public_key
+    }
+
+    /// Return the exact expected ML-DSA-65 public identity.
+    #[must_use]
+    pub const fn mldsa65_public_key(&self) -> &PublicKey {
+        &self.mldsa65_public_key
+    }
+
+    /// Return the authenticated metadata digest bound by both identities.
+    #[must_use]
+    pub const fn authenticated_binding_digest(&self) -> &[u8; TRANSCRIPT_BINDING_LEN] {
+        &self.authenticated_binding_digest
+    }
+}
+/// Bounded, cryptographically parsed fields needed by a relay before admission.
+///
+/// This view is produced by the same parser used by [`process_client_hello`],
+/// so transport runtimes do not need a second wire-format implementation.
+#[derive(PartialEq, Eq)]
+pub struct ClientHelloMetadata {
+    handshake_suite: HandshakeSuite,
+    kem_id: u8,
+    sig_id: u8,
+    client_capabilities: Vec<u8>,
+    resume_hash: Option<Vec<u8>>,
+}
+impl fmt::Debug for ClientHelloMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientHelloMetadata")
+            .field("handshake_suite", &self.handshake_suite)
+            .field("kem_id", &self.kem_id)
+            .field("sig_id", &self.sig_id)
+            .field("client_capabilities", &self.client_capabilities)
+            .field("resume_hash_present", &self.resume_hash.is_some())
+            .finish()
+    }
+}
+impl ClientHelloMetadata {
+    fn clear_sensitive_fields(&mut self) {
+        clear_sensitive_vec(&mut self.client_capabilities);
+        if let Some(resume_hash) = self.resume_hash.as_mut() {
+            clear_sensitive_vec(resume_hash);
+        }
+        self.resume_hash = None;
+    }
+
+    /// Return the handshake suite encoded by the client frame.
+    #[must_use]
+    pub const fn handshake_suite(&self) -> HandshakeSuite {
+        self.handshake_suite
+    }
+    /// Return the requested ML-KEM identifier.
+    #[must_use]
+    pub const fn kem_id(&self) -> u8 {
+        self.kem_id
+    }
+    /// Return the requested signature identifier.
+    #[must_use]
+    pub const fn sig_id(&self) -> u8 {
+        self.sig_id
+    }
+    /// Return the exact client capability vector committed by the frame.
+    #[must_use]
+    pub fn client_capabilities(&self) -> &[u8] {
+        &self.client_capabilities
+    }
+    /// Return the optional resume binding carried by the frame.
+    #[must_use]
+    pub fn resume_hash(&self) -> Option<&[u8]> {
+        self.resume_hash.as_deref()
+    }
+}
+impl Drop for ClientHelloMetadata {
+    fn drop(&mut self) {
+        self.clear_sensitive_fields();
+    }
+}
+
+fn clear_sensitive_vec(bytes: &mut Vec<u8>) {
+    // Resizing to the existing capacity does not allocate and exposes every
+    // spare byte so the complete allocation can be scrubbed before release.
+    bytes.resize(bytes.capacity(), 0);
+    bytes.zeroize();
+}
 #[derive(Debug)]
 struct SuiteList {
     suites: Vec<HandshakeSuite>,
-    #[allow(dead_code)]
-    required: bool,
 }
-
 impl SuiteList {
     fn preferred(&self) -> Option<HandshakeSuite> {
         self.suites.first().copied()
     }
 }
-
 #[derive(Debug)]
 struct HandshakeSuiteNegotiation {
     selected: HandshakeSuite,
     warnings: Vec<CapabilityWarning>,
 }
-
 /// Parsed capability TLV entry.
 #[derive(Debug, Clone, PartialEq, Eq, JsonSerialize)]
 pub struct CapabilityTlv {
@@ -156,14 +421,12 @@ pub struct CapabilityTlv {
     /// Whether the capability was marked as required by its TLV-specific flag.
     pub required: bool,
 }
-
 impl CapabilityTlv {
     /// Returns `true` when this capability occupies the GREASE-reserved range.
     pub fn is_grease(&self) -> bool {
         (GREASE_RANGE_START..=GREASE_RANGE_END).contains(&self.ty)
     }
 }
-
 /// Errors surfaced while parsing or validating the handshake inputs.
 #[derive(Debug, Error)]
 pub enum HarnessError {
@@ -185,9 +448,17 @@ pub enum HarnessError {
     /// Supplied capability identifier was not recognised.
     #[error("invalid capability type: {0}")]
     CapabilityType(String),
-    /// Duplicate capability TLV encountered for a singleton type.
+    /// Duplicate capability TLV or repeated algorithm identifier encountered.
     #[error("duplicate capability {0}")]
     DuplicateCapability(String),
+    /// Encoded capability vector exceeded the first-release resource bound.
+    #[error("capability vector is {actual} bytes; first-release maximum is {max} bytes")]
+    CapabilityVectorTooLong {
+        /// Observed encoded byte length.
+        actual: usize,
+        /// Maximum accepted encoded byte length.
+        max: usize,
+    },
     /// Timestamp failed to parse according to RFC3339.
     #[error("invalid timestamp {timestamp}: {source}")]
     Timestamp {
@@ -200,9 +471,6 @@ pub enum HarnessError {
     /// Rendering a JSON payload failed.
     #[error("failed to render JSON: {0}")]
     Json(#[from] json::Error),
-    /// Placeholder for features that have not yet been implemented.
-    #[error("feature not yet implemented: {0}")]
-    NotImplemented(&'static str),
     /// Propagated I/O failure while reading or writing fixtures.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -220,61 +488,151 @@ pub enum HarnessError {
     /// ML-KEM operation failed while constructing the handshake.
     #[error("ml-kem operation failed: {0}")]
     Kem(String),
+    /// Random byte generation failed while constructing secret handshake material.
+    #[error("random byte generation failed while {operation}: {message}")]
+    RandomBytes {
+        /// Operation that requested random bytes.
+        operation: &'static str,
+        /// Underlying RNG error message.
+        message: String,
+    },
     /// HKDF expansion failed while deriving confirmation or session material.
     #[error("hkdf expansion failed")]
     Kdf,
+    /// Signature witness encoding failed while rendering fixture telemetry.
+    #[error("signature encoding failed: {0}")]
+    SignatureEncoding(String),
 }
-
+fn fill_random<R: TryCryptoRng>(
+    rng: &mut R,
+    operation: &'static str,
+    dest: &mut [u8],
+) -> Result<(), HarnessError> {
+    rng.try_fill_bytes(dest)
+        .map_err(|err| HarnessError::RandomBytes {
+            operation,
+            message: err.to_string(),
+        })?;
+    if !dest.is_empty() && dest.iter().all(|&byte| byte == 0) {
+        return Err(HarnessError::RandomBytes {
+            operation,
+            message: "rng returned all-zero material".to_owned(),
+        });
+    }
+    if dest.len() > 1 && dest.iter().all(|&byte| byte == dest[0]) {
+        return Err(HarnessError::RandomBytes {
+            operation,
+            message: "rng returned all-identical-byte material".to_owned(),
+        });
+    }
+    Ok(())
+}
+fn reject_repeated_random_material(
+    operation: &'static str,
+    candidate: &[u8],
+    prior: &[(&'static str, &[u8])],
+) -> Result<(), HarnessError> {
+    if let Some((prior_label, _)) = prior
+        .iter()
+        .find(|(_, prior_bytes)| constant_time_bytes_eq(prior_bytes, candidate))
+    {
+        return Err(HarnessError::RandomBytes {
+            operation,
+            message: format!("rng repeated {prior_label} material"),
+        });
+    }
+    Ok(())
+}
 /// Parse a capability vector into structured TLVs.
 ///
 /// # Errors
 /// Returns an error when the TLV encoding is truncated or otherwise malformed.
 pub fn parse_capabilities(buf: &[u8]) -> Result<Vec<CapabilityTlv>, HarnessError> {
+    if buf.len() > MAX_CAPABILITY_VECTOR_LEN {
+        return Err(HarnessError::CapabilityVectorTooLong {
+            actual: buf.len(),
+            max: MAX_CAPABILITY_VECTOR_LEN,
+        });
+    }
     let mut offset = 0;
     let mut out = Vec::new();
     let mut seen_singletons = std::collections::BTreeSet::new();
-
+    let mut seen_algorithms = std::collections::BTreeSet::new();
     while offset < buf.len() {
-        if offset + 4 > buf.len() {
-            return Err(HarnessError::TlvTruncated(offset));
-        }
-        let ty = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
-        let len = u16::from_be_bytes([buf[offset + 2], buf[offset + 3]]) as usize;
-        offset += 4;
-
-        if offset + len > buf.len() {
-            return Err(HarnessError::TlvLengthExceeded(offset));
-        }
-        let mut value = buf[offset..offset + len].to_vec();
-        offset += len;
-
+        let (ty, len) = read_capability_header(buf, &mut offset)?;
+        let mut value = read_capability_value(buf, &mut offset, len)?;
         let grease = (GREASE_RANGE_START..=GREASE_RANGE_END).contains(&ty);
         if !grease && !capability_is_known(ty) {
             return Err(HarnessError::CapabilityType(capability_label(ty)));
         }
         if !grease {
             validate_capability_payload(ty, &value)?;
-            if !capability_allows_duplicates(ty) && !seen_singletons.insert(ty) {
+            if capability_allows_duplicates(ty) {
+                let algorithm_id = value[0];
+                if !seen_algorithms.insert((ty, algorithm_id)) {
+                    return Err(HarnessError::DuplicateCapability(format!(
+                        "{} algorithm id 0x{algorithm_id:02x}",
+                        capability_label(ty)
+                    )));
+                }
+            } else if !seen_singletons.insert(ty) {
                 return Err(HarnessError::DuplicateCapability(capability_label(ty)));
             }
         }
-
         let required = parse_required_flag(ty, &mut value);
-
         out.push(CapabilityTlv {
             ty,
             value,
             required,
         });
     }
-
     if offset != buf.len() {
         return Err(HarnessError::ExtraBytes);
     }
-
     Ok(out)
 }
-
+/// Validate a client capability vector, including its canonical type ordering.
+///
+/// Relay vectors intentionally do not use this validator: their wire order is
+/// transcript-bound, while only clients are required to encode capability
+/// types in nondecreasing order.
+///
+/// # Errors
+/// Returns an error when the vector is oversized, malformed, or not in
+/// nondecreasing capability-type order.
+pub fn validate_client_capability_vector(buf: &[u8]) -> Result<(), HarnessError> {
+    let capabilities = parse_capabilities(buf)?;
+    validate_client_capability_order(&capabilities)
+}
+fn read_capability_header(buf: &[u8], offset: &mut usize) -> Result<(u16, usize), HarnessError> {
+    let start = *offset;
+    let end = start
+        .checked_add(4)
+        .ok_or(HarnessError::TlvTruncated(start))?;
+    let header = buf
+        .get(start..end)
+        .ok_or(HarnessError::TlvTruncated(start))?;
+    *offset = end;
+    Ok((
+        u16::from_be_bytes([header[0], header[1]]),
+        u16::from_be_bytes([header[2], header[3]]) as usize,
+    ))
+}
+fn read_capability_value(
+    buf: &[u8],
+    offset: &mut usize,
+    len: usize,
+) -> Result<Vec<u8>, HarnessError> {
+    let start = *offset;
+    let end = start
+        .checked_add(len)
+        .ok_or(HarnessError::TlvLengthExceeded(start))?;
+    let value = buf
+        .get(start..end)
+        .ok_or(HarnessError::TlvLengthExceeded(start))?;
+    *offset = end;
+    Ok(value.to_vec())
+}
 /// Helper to decode hex strings supplied on the CLI.
 ///
 /// # Errors
@@ -282,7 +640,6 @@ pub fn parse_capabilities(buf: &[u8]) -> Result<Vec<CapabilityTlv>, HarnessError
 pub fn decode_hex(input: &str) -> Result<Vec<u8>, HarnessError> {
     Ok(Vec::from_hex(input)?)
 }
-
 /// Decode a blinded CID salt from hex into a fixed 32-byte array.
 ///
 /// # Errors
@@ -296,7 +653,6 @@ pub fn decode_salt_hex(input: &str) -> Result<[u8; 32], HarnessError> {
     salt.copy_from_slice(&bytes);
     Ok(salt)
 }
-
 fn parse_timestamp_nanos(ts: &str) -> Result<i128, HarnessError> {
     let dt = OffsetDateTime::parse(ts, &Rfc3339).map_err(|source| HarnessError::Timestamp {
         timestamp: ts.to_owned(),
@@ -304,7 +660,6 @@ fn parse_timestamp_nanos(ts: &str) -> Result<i128, HarnessError> {
     })?;
     Ok(dt.unix_timestamp_nanos())
 }
-
 fn nanos_to_i64(value: i128, field: &str) -> Result<i64, HarnessError> {
     i64::try_from(value).map_err(|_| {
         HarnessError::Validation(format!(
@@ -312,11 +667,9 @@ fn nanos_to_i64(value: i128, field: &str) -> Result<i64, HarnessError> {
         ))
     })
 }
-
 fn option_str_to_value(value: Option<&str>) -> Value {
     value.map_or(Value::Null, Value::from)
 }
-
 fn capability_name(ty: u16) -> Option<&'static str> {
     match ty {
         CAPABILITY_PQKEM => Some("snnet.pqkem"),
@@ -329,14 +682,12 @@ fn capability_name(ty: u16) -> Option<&'static str> {
         _ => None,
     }
 }
-
 fn capability_label(ty: u16) -> String {
     capability_name(ty).map_or_else(
         || format!("type=0x{ty:04x}"),
         |name| format!("type=0x{ty:04x} ({name})"),
     )
 }
-
 fn capability_is_known(ty: u16) -> bool {
     matches!(
         ty,
@@ -349,11 +700,9 @@ fn capability_is_known(ty: u16) -> bool {
             | CAPABILITY_CONSTANT_RATE
     )
 }
-
 fn capability_allows_duplicates(ty: u16) -> bool {
     matches!(ty, CAPABILITY_PQKEM | CAPABILITY_PQSIG)
 }
-
 fn validate_capability_payload(ty: u16, value: &[u8]) -> Result<(), HarnessError> {
     match ty {
         CAPABILITY_PQKEM => {
@@ -363,6 +712,8 @@ fn validate_capability_payload(ty: u16, value: &[u8]) -> Result<(), HarnessError
                     value.len()
                 )));
             }
+            suite_for_kem_id(value[0])?;
+            validate_capability_flag_bits(ty, value[1])?;
         }
         CAPABILITY_PQSIG => {
             if value.len() != 2 {
@@ -371,6 +722,13 @@ fn validate_capability_payload(ty: u16, value: &[u8]) -> Result<(), HarnessError
                     value.len()
                 )));
             }
+            if value[0] != FIRST_RELEASE_PQSIG_ID {
+                return Err(HarnessError::Validation(format!(
+                    "unsupported first-release signature identifier {:#04x}",
+                    value[0]
+                )));
+            }
+            validate_capability_flag_bits(ty, value[1])?;
         }
         CAPABILITY_TRANSCRIPT_COMMIT => {
             if value.len() != 32 {
@@ -386,12 +744,25 @@ fn validate_capability_payload(ty: u16, value: &[u8]) -> Result<(), HarnessError
                     "suite_list capability must contain at least one identifier".into(),
                 ));
             }
+            parse_first_release_suite_ids(value.iter().enumerate().map(|(index, &id)| {
+                if index == 0 {
+                    id & SUITE_LIST_ID_MASK
+                } else {
+                    id
+                }
+            }))?;
         }
         CAPABILITY_ROLE => {
             if value.len() != 1 {
                 return Err(HarnessError::Validation(format!(
                     "snnet.role capability must be 1 byte, got {}",
                     value.len()
+                )));
+            }
+            if value[0] == 0 || value[0] & !FIRST_RELEASE_ROLE_MASK != 0 {
+                return Err(HarnessError::Validation(format!(
+                    "snnet.role capability uses invalid first-release role bits 0x{:02x}",
+                    value[0]
                 )));
             }
         }
@@ -404,10 +775,23 @@ fn validate_capability_payload(ty: u16, value: &[u8]) -> Result<(), HarnessError
             }
         }
         CAPABILITY_CONSTANT_RATE => {
-            if value.len() < 2 {
+            if value.len() != 4 {
                 return Err(HarnessError::Validation(format!(
-                    "snnet.constant_rate capability must be at least 2 bytes, got {}",
+                    "snnet.constant_rate capability must be exactly 4 bytes, got {}",
                     value.len()
+                )));
+            }
+            if value[0] != FIRST_RELEASE_CONSTANT_RATE_VERSION {
+                return Err(HarnessError::Validation(format!(
+                    "snnet.constant_rate capability uses unsupported version 0x{:02x}",
+                    value[0]
+                )));
+            }
+            validate_capability_flag_bits(ty, value[1])?;
+            let cell_bytes = u16::from_le_bytes([value[2], value[3]]);
+            if cell_bytes != FIRST_RELEASE_CONSTANT_RATE_CELL_BYTES {
+                return Err(HarnessError::Validation(format!(
+                    "snnet.constant_rate capability advertises unsupported cell size {cell_bytes}; expected {FIRST_RELEASE_CONSTANT_RATE_CELL_BYTES}"
                 )));
             }
         }
@@ -415,12 +799,21 @@ fn validate_capability_payload(ty: u16, value: &[u8]) -> Result<(), HarnessError
     }
     Ok(())
 }
-
+fn validate_capability_flag_bits(ty: u16, flags: u8) -> Result<(), HarnessError> {
+    let undefined = flags & !CAPABILITY_REQUIRED_FLAG;
+    if undefined != 0 {
+        return Err(HarnessError::Validation(format!(
+            "{} capability uses undefined flag bits 0x{undefined:02x}",
+            capability_label(ty)
+        )));
+    }
+    Ok(())
+}
 fn parse_required_flag(ty: u16, value: &mut [u8]) -> bool {
     match ty {
         CAPABILITY_SUITE_LIST => value.first_mut().is_some_and(|first| {
-            let required = (*first & 0x80) != 0;
-            *first &= 0x7F;
+            let required = (*first & SUITE_LIST_REQUIRED_FLAG) != 0;
+            *first &= SUITE_LIST_ID_MASK;
             required
         }),
         CAPABILITY_PQKEM | CAPABILITY_PQSIG | CAPABILITY_CONSTANT_RATE => value
@@ -429,15 +822,14 @@ fn parse_required_flag(ty: u16, value: &mut [u8]) -> bool {
         _ => false,
     }
 }
-
 fn apply_required_flag(ty: u16, value: &mut [u8], required: bool) {
     match ty {
         CAPABILITY_SUITE_LIST => {
             if let Some(first) = value.first_mut() {
                 if required {
-                    *first |= 0x80;
+                    *first |= SUITE_LIST_REQUIRED_FLAG;
                 } else {
-                    *first &= 0x7F;
+                    *first &= SUITE_LIST_ID_MASK;
                 }
             }
         }
@@ -453,57 +845,76 @@ fn apply_required_flag(ty: u16, value: &mut [u8], required: bool) {
         _ => {}
     }
 }
-
-fn parse_suite_list(cap: &CapabilityTlv) -> Result<SuiteList, HarnessError> {
-    if cap.value.is_empty() {
-        return Err(HarnessError::Validation(
-            "suite_list capability must contain at least one identifier".into(),
-        ));
-    }
-    let mut suites = Vec::with_capacity(cap.value.len());
-    let mut ignored = Vec::new();
-    for &id in &cap.value {
-        // Ignore unknown suite identifiers for forward compatibility.
+fn parse_first_release_suite_ids(
+    ids: impl IntoIterator<Item = u8>,
+) -> Result<Vec<HandshakeSuite>, HarnessError> {
+    let mut suites = Vec::new();
+    let mut unsupported = Vec::new();
+    let mut duplicates = Vec::new();
+    for id in ids {
         match HandshakeSuite::try_from(id) {
-            Ok(suite) => {
-                if suites.contains(&suite) {
-                    continue;
+            Ok(suite) if suites.contains(&suite) => {
+                if !duplicates.contains(&id) {
+                    duplicates.push(id);
                 }
-                suites.push(suite);
             }
-            Err(_) => ignored.push(id),
+            Ok(suite) => suites.push(suite),
+            Err(_) => {
+                if !unsupported.contains(&id) {
+                    unsupported.push(id);
+                }
+            }
         }
     }
-    if suites.is_empty() {
-        let unsupported = ignored
+    if !unsupported.is_empty() {
+        let rejected = unsupported
+            .iter()
+            .map(|id| {
+                if matches!(id, 0x02 | 0x03) {
+                    format!("{id:#04x} (retired pre-release)")
+                } else {
+                    format!("{id:#04x} (unknown)")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(HarnessError::Validation(format!(
+            "suite_list contains unsupported first-release handshake suite identifiers: {rejected}"
+        )));
+    }
+    if !duplicates.is_empty() {
+        let repeated = duplicates
             .iter()
             .map(|id| format!("{id:#04x}"))
             .collect::<Vec<_>>()
             .join(", ");
         return Err(HarnessError::Validation(format!(
-            "suite_list capability must include at least one supported identifier; got {unsupported}"
+            "suite_list contains duplicate first-release handshake suite identifiers: {repeated}"
         )));
     }
-    Ok(SuiteList {
-        suites,
-        required: cap.required,
-    })
+    if suites.is_empty() {
+        return Err(HarnessError::Validation(
+            "suite_list capability must contain at least one identifier".into(),
+        ));
+    }
+    Ok(suites)
 }
-
+fn parse_suite_list(cap: &CapabilityTlv) -> Result<SuiteList, HarnessError> {
+    let suites = parse_first_release_suite_ids(cap.value.iter().copied())?;
+    Ok(SuiteList { suites })
+}
 fn suite_list_capability(caps: &[CapabilityTlv]) -> Result<Option<SuiteList>, HarnessError> {
     caps.iter()
         .find(|cap| cap.ty == CAPABILITY_SUITE_LIST)
         .map(parse_suite_list)
         .transpose()
 }
-
 fn suite_warning(message: impl Into<String>) -> CapabilityWarning {
     CapabilityWarning {
         capability_type: CAPABILITY_SUITE_LIST,
         message: message.into(),
     }
 }
-
 fn describe_suites(suites: &[HandshakeSuite]) -> String {
     suites
         .iter()
@@ -511,7 +922,16 @@ fn describe_suites(suites: &[HandshakeSuite]) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
-
+fn validate_client_capability_order(caps: &[CapabilityTlv]) -> Result<(), HarnessError> {
+    if let Some(pair) = caps.windows(2).find(|pair| pair[0].ty > pair[1].ty) {
+        return Err(HarnessError::Validation(format!(
+            "client capability types must be in nondecreasing order; {} precedes {}",
+            capability_label(pair[0].ty),
+            capability_label(pair[1].ty)
+        )));
+    }
+    Ok(())
+}
 fn handle_both_suite_lists(
     client: &SuiteList,
     relay: &SuiteList,
@@ -531,7 +951,6 @@ fn handle_both_suite_lists(
         ))],
         telemetry: None,
     })?;
-
     let mut warnings = Vec::new();
     if let Some(preferred) = client.preferred()
         && preferred != selected
@@ -551,17 +970,15 @@ fn handle_both_suite_lists(
             selected.label()
         )));
     }
-
     Ok(HandshakeSuiteNegotiation { selected, warnings })
 }
-
 fn negotiate_handshake_suite(
     client_caps: &[CapabilityTlv],
     relay_caps: &[CapabilityTlv],
 ) -> Result<HandshakeSuiteNegotiation, HarnessError> {
+    validate_client_capability_order(client_caps)?;
     let client_list = suite_list_capability(client_caps)?;
     let relay_list = suite_list_capability(relay_caps)?;
-
     match (client_list, relay_list) {
         (Some(client), Some(relay)) => handle_both_suite_lists(&client, &relay),
         (Some(client), None) => Err(HarnessError::Downgrade {
@@ -586,7 +1003,6 @@ fn negotiate_handshake_suite(
         }),
     }
 }
-
 fn negotiate_handshake_suite_with_telemetry(
     client_caps: &[CapabilityTlv],
     relay_caps: &[CapabilityTlv],
@@ -608,18 +1024,21 @@ fn negotiate_handshake_suite_with_telemetry(
         other => other,
     })
 }
-
-fn encode_signature(prefix: &str, bytes: &[u8]) -> String {
-    let encoded_len = 4 * bytes.len().div_ceil(3);
+fn encode_signature(prefix: &str, bytes: &[u8]) -> Result<String, HarnessError> {
+    let Some(encoded_len) = base64_encoded_len(bytes.len(), true) else {
+        return Err(HarnessError::SignatureEncoding(
+            "base64 output length overflow".to_string(),
+        ));
+    };
     let mut buffer = vec![0u8; encoded_len];
-    let written = Base64
-        .encode_slice(bytes, &mut buffer)
-        .expect("base64 buffer length must be sufficient");
+    let written = Base64.encode_slice(bytes, &mut buffer).map_err(|err| {
+        HarnessError::SignatureEncoding(format!("base64 encode buffer rejected: {err}"))
+    })?;
     buffer.truncate(written);
-    let encoded = String::from_utf8(buffer).expect("base64 encoding produced invalid UTF-8");
-    format!("{prefix}:{encoded}")
+    let encoded = String::from_utf8(buffer)
+        .map_err(|err| HarnessError::SignatureEncoding(err.to_string()))?;
+    Ok(format!("{prefix}:{encoded}"))
 }
-
 fn signature_pair_from_static(
     static_key: &[u8],
     payload: &[u8],
@@ -633,11 +1052,10 @@ fn signature_pair_from_static(
     );
     let ed = derive_ed25519_signature(ed25519_label, static_key, &[payload])?;
     Ok((
-        encode_signature(SIGNATURE_PREFIX_DILITHIUM, &dilithium),
-        encode_signature(SIGNATURE_PREFIX_ED25519, ed.as_ref()),
+        encode_signature(SIGNATURE_PREFIX_DILITHIUM, &dilithium)?,
+        encode_signature(SIGNATURE_PREFIX_ED25519, ed.as_ref())?,
     ))
 }
-
 fn alarm_payload_map(spec: &FixtureSpec, alarm: AlarmSpec) -> Map {
     let mut map = Map::new();
     map.insert("relay_id".to_string(), Value::from(alarm.relay_id));
@@ -664,7 +1082,6 @@ fn alarm_payload_map(spec: &FixtureSpec, alarm: AlarmSpec) -> Map {
     map.insert("counter".to_string(), Value::from(1u32));
     map
 }
-
 fn signed_alarm_value(
     spec: &FixtureSpec,
     alarm: AlarmSpec,
@@ -683,7 +1100,6 @@ fn signed_alarm_value(
     map.insert("witness_signature".to_string(), Value::from(witness));
     Ok(Value::Object(map))
 }
-
 /// Compare client and relay capability vectors and produce warnings for missing
 /// required entries. GREASE capabilities are ignored.
 pub fn diff_capabilities(
@@ -698,7 +1114,9 @@ pub fn diff_capabilities(
         if !cap.required {
             continue;
         }
-        let supported = relay.iter().any(|r| r.ty == cap.ty && r.value == cap.value);
+        let supported = relay
+            .iter()
+            .any(|relay_cap| capability_payloads_match(cap, relay_cap));
         if !supported {
             warnings.push(CapabilityWarning {
                 capability_type: cap.ty,
@@ -711,39 +1129,99 @@ pub fn diff_capabilities(
     }
     warnings
 }
-
-fn encode_capabilities(entries: &[CapabilityTlv]) -> Vec<u8> {
+fn capability_payloads_match(client: &CapabilityTlv, relay: &CapabilityTlv) -> bool {
+    if client.ty != relay.ty || client.value.len() != relay.value.len() {
+        return false;
+    }
+    client
+        .value
+        .iter()
+        .zip(&relay.value)
+        .enumerate()
+        .all(|(index, (&client_byte, &relay_byte))| {
+            // Requiredness is local policy for the advertising side, not part
+            // of the capability's algorithm or transport-profile identity.
+            if index == 1
+                && matches!(
+                    client.ty,
+                    CAPABILITY_PQKEM | CAPABILITY_PQSIG | CAPABILITY_CONSTANT_RATE
+                )
+            {
+                client_byte & !CAPABILITY_REQUIRED_FLAG == relay_byte & !CAPABILITY_REQUIRED_FLAG
+            } else {
+                client_byte == relay_byte
+            }
+        })
+}
+fn capability_contains_id(caps: &[CapabilityTlv], ty: u16, id: u8) -> bool {
+    caps.iter()
+        .any(|cap| cap.ty == ty && cap.value.first().copied() == Some(id))
+}
+fn push_selected_capability_warning(
+    warnings: &mut Vec<CapabilityWarning>,
+    role: &str,
+    caps: &[CapabilityTlv],
+    ty: u16,
+    id: u8,
+) {
+    if capability_contains_id(caps, ty, id) {
+        return;
+    }
+    warnings.push(CapabilityWarning {
+        capability_type: ty,
+        message: format!(
+            "{role} capability {} does not advertise selected id {id:#04x}",
+            capability_label(ty)
+        ),
+    });
+}
+fn encode_capabilities(entries: &[CapabilityTlv]) -> Result<Vec<u8>, HarnessError> {
     let mut buf = Vec::new();
     for cap in entries {
         let mut value = cap.value.clone();
         apply_required_flag(cap.ty, &mut value, cap.required);
+        let len = u16::try_from(value.len()).map_err(|_| {
+            HarnessError::Validation(format!(
+                "capability {} value length {} exceeds u16::MAX",
+                capability_label(cap.ty),
+                value.len()
+            ))
+        })?;
+        let encoded_len = buf
+            .len()
+            .checked_add(4)
+            .and_then(|encoded_len| encoded_len.checked_add(value.len()))
+            .ok_or_else(|| {
+                HarnessError::Validation("capability vector length overflowed usize".to_owned())
+            })?;
+        if encoded_len > MAX_CAPABILITY_VECTOR_LEN {
+            return Err(HarnessError::CapabilityVectorTooLong {
+                actual: encoded_len,
+                max: MAX_CAPABILITY_VECTOR_LEN,
+            });
+        }
         buf.extend_from_slice(&cap.ty.to_be_bytes());
-        let len = u16::try_from(value.len()).expect("capability value fits u16");
         buf.extend_from_slice(&len.to_be_bytes());
         buf.extend_from_slice(&value);
     }
-    buf
+    Ok(buf)
 }
-
 /// Return a capability vector based on `base` with the suite list replaced by `suites`.
 ///
 /// # Errors
-/// Returns [`HarnessError::Validation`] when `suites` is empty or the capability stream is malformed.
+/// Returns [`HarnessError::Validation`] when `suites` is empty or contains duplicates, the
+/// capability stream is malformed, or the resulting capability vector would exceed the
+/// first-release aggregate limit.
 pub fn update_suite_list(
     base: &[u8],
     suites: &[HandshakeSuite],
     required: bool,
 ) -> Result<Vec<u8>, HarnessError> {
-    if suites.is_empty() {
-        return Err(HarnessError::Validation(
-            "interop suite list requires at least one entry".into(),
-        ));
-    }
     let mut entries = parse_capabilities(base)?;
-    let mut value = Vec::with_capacity(suites.len());
-    for suite in suites {
-        value.push(u8::from(*suite));
-    }
+    let value = parse_first_release_suite_ids(suites.iter().copied().map(u8::from))?
+        .into_iter()
+        .map(u8::from)
+        .collect();
     if let Some(existing) = entries
         .iter_mut()
         .find(|cap| cap.ty == CAPABILITY_SUITE_LIST)
@@ -758,11 +1236,9 @@ pub fn update_suite_list(
         });
     }
     entries.sort_by_key(|cap| cap.ty);
-    Ok(encode_capabilities(&entries))
+    encode_capabilities(&entries)
 }
-
 /// Transcript hash inputs for the Noise XX handshake.
-#[derive(Debug)]
 pub struct TranscriptInputs<'a> {
     /// Merkle commitment for the relay descriptor.
     pub descriptor_commit: &'a [u8],
@@ -781,40 +1257,75 @@ pub struct TranscriptInputs<'a> {
     /// Optional resume hash supplied when resuming a session.
     pub resume_hash: Option<&'a [u8]>,
 }
-
+impl fmt::Debug for TranscriptInputs<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TranscriptInputs")
+            .field("descriptor_commit_len", &self.descriptor_commit.len())
+            .field("client_nonce", &"[REDACTED]")
+            .field("relay_nonce", &"[REDACTED]")
+            .field("capability_bytes_len", &self.capability_bytes.len())
+            .field("kem_id", &self.kem_id)
+            .field("sig_id", &self.sig_id)
+            .field("handshake_suite", &self.handshake_suite)
+            .field("resume_hash_present", &self.resume_hash.is_some())
+            .finish()
+    }
+}
 impl TranscriptInputs<'_> {
     /// Compute the transcript hash as described in the working draft.
-    pub fn compute_hash(&self) -> [u8; 32] {
+    ///
+    /// # Errors
+    /// Returns [`HarnessError::Validation`] when fixed-width transcript fields
+    /// or suite identifiers are invalid, or when the capability vector length
+    /// cannot be represented in its fixed `u32` length field.
+    pub fn compute_hash(&self) -> Result<[u8; 32], HarnessError> {
+        validate_exact_field_len(
+            "descriptor commitment",
+            self.descriptor_commit,
+            TRANSCRIPT_BINDING_LEN,
+        )?;
+        validate_exact_field_len("client nonce", self.client_nonce, TRANSCRIPT_BINDING_LEN)?;
+        validate_exact_field_len("relay nonce", self.relay_nonce, TRANSCRIPT_BINDING_LEN)?;
+        if let Some(resume_hash) = self.resume_hash {
+            validate_exact_field_len("resume hash", resume_hash, TRANSCRIPT_BINDING_LEN)?;
+        }
+        suite_for_kem_id(self.kem_id)?;
+        if self.sig_id != FIRST_RELEASE_PQSIG_ID {
+            return Err(HarnessError::Validation(format!(
+                "unsupported signature identifier {:#04x}",
+                self.sig_id
+            )));
+        }
         let mut hasher = Sha3_256::new();
         Update::update(&mut hasher, TRANSCRIPT_DOMAIN);
-
         let desc_hash = Sha3_256::digest(self.descriptor_commit);
         Update::update(&mut hasher, desc_hash.as_ref());
         Update::update(&mut hasher, self.client_nonce);
         Update::update(&mut hasher, self.relay_nonce);
-
-        let cap_len = u32::try_from(self.capability_bytes.len())
-            .expect("capability vector length fits u32")
-            .to_be_bytes();
+        let cap_len = transcript_capability_len_bytes(self.capability_bytes.len())?;
         Update::update(&mut hasher, &cap_len);
         Update::update(&mut hasher, self.capability_bytes);
-
         Update::update(&mut hasher, &[self.kem_id]);
         Update::update(&mut hasher, &[self.sig_id]);
         Update::update(&mut hasher, &[self.handshake_suite as u8]);
-
         if let Some(resume) = self.resume_hash {
             Update::update(&mut hasher, resume);
         }
-
-        hasher.finalize().into()
+        Ok(hasher.finalize().into())
     }
 }
-
+fn transcript_capability_len_bytes(capability_len: usize) -> Result<[u8; 4], HarnessError> {
+    let len = u32::try_from(capability_len).map_err(|_| {
+        HarnessError::Validation(format!(
+            "transcript capability vector length {capability_len} exceeds u32::MAX"
+        ))
+    })?;
+    Ok(len.to_be_bytes())
+}
 /// Utility for pretty-printing capability TLVs.
 pub fn format_capabilities(caps: &[CapabilityTlv]) -> impl fmt::Display + '_ {
     struct Formatter<'a>(&'a [CapabilityTlv]);
-
     impl fmt::Display for Formatter<'_> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             for cap in self.0 {
@@ -830,18 +1341,15 @@ pub fn format_capabilities(caps: &[CapabilityTlv]) -> impl fmt::Display + '_ {
             Ok(())
         }
     }
-
     Formatter(caps)
 }
-
 /// Helper structure for serialising capability summaries to JSON fixtures.
-#[derive(Debug, JsonSerialize)]
+#[derive(Debug)]
 /// JSON-friendly summary of capability TLVs.
 pub struct CapabilitySummary<'a> {
     /// Capability entries to encode.
     pub tlvs: &'a [CapabilityTlv],
 }
-
 impl CapabilitySummary<'_> {
     /// Convert the TLV summary into human-readable JSON.
     ///
@@ -858,20 +1366,16 @@ impl CapabilitySummary<'_> {
         json::to_string_pretty(&Value::from(map))
     }
 }
-
 /// Convenience type for passing optional hex on the CLI.
 /// Newtype wrapper for hex-decoded CLI inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HexInput(pub Vec<u8>);
-
 impl FromStr for HexInput {
     type Err = HarnessError;
-
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Ok(HexInput(decode_hex(s)?))
     }
 }
-
 /// Parameters for generating a salt announcement JSON payload.
 #[derive(Debug, Copy, Clone)]
 pub struct SaltAnnouncementParams<'a> {
@@ -892,7 +1396,6 @@ pub struct SaltAnnouncementParams<'a> {
     /// Optional signature covering the announcement.
     pub signature: Option<&'a str>,
 }
-
 #[derive(Debug, JsonSerialize)]
 struct SaltAnnouncement<'a> {
     epoch_id: u32,
@@ -904,7 +1407,6 @@ struct SaltAnnouncement<'a> {
     notes: Option<&'a str>,
     signature: Option<&'a str>,
 }
-
 /// Render a pretty-printed JSON `SaltAnnouncement` payload from the provided parameters.
 ///
 /// # Errors
@@ -925,7 +1427,6 @@ pub fn salt_announcement_json(params: &SaltAnnouncementParams<'_>) -> Result<Str
     let value = json::to_value(&payload)?;
     Ok(json::to_string_pretty(&value)?)
 }
-
 #[derive(Debug, JsonDeserialize)]
 struct SaltAnnouncementRecord {
     epoch_id: u32,
@@ -937,7 +1438,6 @@ struct SaltAnnouncementRecord {
     notes: Option<String>,
     signature: Option<String>,
 }
-
 /// Result of verifying a salt announcement fixture.
 #[derive(Debug)]
 pub struct SaltAnnouncementValidation {
@@ -956,15 +1456,23 @@ pub struct SaltAnnouncementValidation {
     /// Optional operator notes included in the announcement.
     pub notes: Option<String>,
 }
-
 /// Verify a `SaltAnnouncement` fixture stored on disk.
 ///
 /// # Errors
 /// Returns an error if the fixture cannot be parsed or fails validation checks.
 pub fn verify_salt_vector(path: &Path) -> Result<SaltAnnouncementValidation, HarnessError> {
-    let contents = fs::read_to_string(path)?;
-    let record: SaltAnnouncementRecord = json::from_str(&contents)?;
-
+    let bytes = read_bounded_direct_fixture(
+        path,
+        SALT_ANNOUNCEMENT_FIXTURE_MAX_BYTES_V1,
+        "salt announcement fixture",
+    )?;
+    let contents = std::str::from_utf8(&bytes).map_err(|error| {
+        HarnessError::Validation(format!(
+            "salt fixture {} is not valid UTF-8: {error}",
+            path.display()
+        ))
+    })?;
+    let record: SaltAnnouncementRecord = json::from_str(contents)?;
     decode_salt_hex(&record.blinded_cid_salt_hex).map_err(|err| match err {
         HarnessError::SaltLength(len) => HarnessError::Validation(format!(
             "salt fixture {}: blinded_cid_salt_hex must decode to 32 bytes, got {len}",
@@ -972,7 +1480,6 @@ pub fn verify_salt_vector(path: &Path) -> Result<SaltAnnouncementValidation, Har
         )),
         other => other,
     })?;
-
     if record.valid_after >= record.valid_until {
         return Err(HarnessError::Validation(format!(
             "salt fixture {}: valid_until ({}) must be greater than valid_after ({})",
@@ -981,7 +1488,6 @@ pub fn verify_salt_vector(path: &Path) -> Result<SaltAnnouncementValidation, Har
             record.valid_after
         )));
     }
-
     if let Some(prev) = record.previous_epoch
         && prev.checked_add(1) != Some(record.epoch_id)
     {
@@ -991,12 +1497,10 @@ pub fn verify_salt_vector(path: &Path) -> Result<SaltAnnouncementValidation, Har
             record.epoch_id
         )));
     }
-
     let has_signature = record
         .signature
         .as_ref()
         .is_some_and(|sig| !sig.trim().is_empty());
-
     Ok(SaltAnnouncementValidation {
         epoch_id: record.epoch_id,
         previous_epoch: record.previous_epoch,
@@ -1007,7 +1511,6 @@ pub fn verify_salt_vector(path: &Path) -> Result<SaltAnnouncementValidation, Har
         notes: record.notes,
     })
 }
-
 /// Alarm report emitted when capability negotiation detects misuse.
 #[derive(Debug, JsonSerialize)]
 pub struct AlarmReport<'a> {
@@ -1034,7 +1537,6 @@ pub struct AlarmReport<'a> {
     /// Optional witness signature accompanying the alarm.
     pub witness_signature: Option<&'a str>,
 }
-
 /// Render an alarm report into a canonical JSON value.
 ///
 /// # Errors
@@ -1073,7 +1575,6 @@ pub fn alarm_report_json(report: &AlarmReport<'_>) -> Result<String, HarnessErro
     );
     Ok(json::to_string_pretty(&Value::from(map))?)
 }
-
 /// Telemetry report summarising recent relay performance.
 #[derive(Debug)]
 pub struct TelemetryReport<'a> {
@@ -1096,7 +1597,6 @@ pub struct TelemetryReport<'a> {
     /// Optional witness signature attached to the telemetry packet.
     pub witness_signature: Option<&'a str>,
 }
-
 /// Render a `SoraNet` telemetry payload as pretty JSON, optionally signing it with a relay secret.
 ///
 /// # Errors
@@ -1131,7 +1631,6 @@ pub fn soranet_telemetry_json(
         "incident_reference".to_string(),
         option_str_to_value(report.incident_reference),
     );
-
     if let Some(key) = signing_key {
         let payload_value = Value::Object(map.clone());
         let payload_bytes = json::to_vec(&payload_value)?;
@@ -1153,10 +1652,8 @@ pub fn soranet_telemetry_json(
             option_str_to_value(report.witness_signature),
         );
     }
-
     Ok(json::to_string_pretty(&Value::Object(map))?)
 }
-
 #[derive(Debug, Clone, JsonSerialize)]
 /// Recorded handshake message exchanged between client and relay.
 pub struct HandshakeStep {
@@ -1169,7 +1666,6 @@ pub struct HandshakeStep {
     /// Additional notes describing the step.
     pub note: &'static str,
 }
-
 impl HandshakeStep {
     fn new(role: &'static str, action: &'static str, note: &'static str, message: Vec<u8>) -> Self {
         Self {
@@ -1180,7 +1676,6 @@ impl HandshakeStep {
         }
     }
 }
-
 #[derive(Debug, Clone, JsonSerialize)]
 /// Warning emitted when capability negotiation detects mismatches.
 pub struct CapabilityWarning {
@@ -1189,14 +1684,13 @@ pub struct CapabilityWarning {
     /// Human-readable warning message.
     pub message: String,
 }
-
 /// Output captured from a simulated handshake run.
 #[derive(Debug)]
 /// Artifacts produced by a deterministic handshake simulation.
 pub struct SimulationResult {
     /// SHA3-256 transcript hash computed for the handshake.
     pub transcript_hash: [u8; 32],
-    /// Capability compatibility warnings surfaced during the run.
+    /// Capability negotiation warnings surfaced during the run.
     pub warnings: Vec<CapabilityWarning>,
     /// Negotiated handshake suite for the simulation.
     pub handshake_suite: HandshakeSuite,
@@ -1209,9 +1703,7 @@ pub struct SimulationResult {
     /// Chronological record of handshake steps.
     pub handshake_steps: Vec<HandshakeStep>,
 }
-
 /// Input parameters for performing a deterministic handshake simulation.
-#[derive(Debug)]
 pub struct SimulationParams<'a> {
     /// Serialized client capability TLVs.
     pub client_capabilities: &'a [u8],
@@ -1234,7 +1726,23 @@ pub struct SimulationParams<'a> {
     /// Selected signature suite identifier.
     pub sig_id: u8,
 }
-
+impl fmt::Debug for SimulationParams<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SimulationParams")
+            .field("client_capabilities_len", &self.client_capabilities.len())
+            .field("relay_capabilities_len", &self.relay_capabilities.len())
+            .field("client_static_sk", &"[REDACTED]")
+            .field("relay_static_sk", &"[REDACTED]")
+            .field("resume_hash_present", &self.resume_hash.is_some())
+            .field("descriptor_commit_len", &self.descriptor_commit.len())
+            .field("client_nonce_len", &self.client_nonce.len())
+            .field("relay_nonce_len", &self.relay_nonce.len())
+            .field("kem_id", &self.kem_id)
+            .field("sig_id", &self.sig_id)
+            .finish()
+    }
+}
 /// Execute a deterministic Noise XX handshake simulation.
 ///
 /// # Errors
@@ -1252,10 +1760,13 @@ pub fn simulate_handshake(params: &SimulationParams<'_>) -> Result<SimulationRes
         params.sig_id,
     )?;
     warnings.extend(diff_capabilities(&client_caps, &relay_caps));
-
     let client_static = validate_static_key("client", params.client_static_sk)?;
     let relay_static = validate_static_key("relay", params.relay_static_sk)?;
-
+    if bool::from(client_static.ct_eq(&relay_static)) {
+        return Err(HarnessError::Validation(
+            "client and relay static keys must be distinct".into(),
+        ));
+    }
     let transcript_hash = TranscriptInputs {
         descriptor_commit: params.descriptor_commit,
         client_nonce: params.client_nonce,
@@ -1266,8 +1777,7 @@ pub fn simulate_handshake(params: &SimulationParams<'_>) -> Result<SimulationRes
         handshake_suite,
         resume_hash: params.resume_hash,
     }
-    .compute_hash();
-
+    .compute_hash()?;
     let artifacts = build_handshake_artifacts(
         params,
         &client_static,
@@ -1276,7 +1786,6 @@ pub fn simulate_handshake(params: &SimulationParams<'_>) -> Result<SimulationRes
         handshake_suite,
         &warnings,
     )?;
-
     Ok(SimulationResult {
         transcript_hash,
         warnings,
@@ -1287,59 +1796,156 @@ pub fn simulate_handshake(params: &SimulationParams<'_>) -> Result<SimulationRes
         handshake_steps: artifacts.steps,
     })
 }
-
 struct HandshakeArtifacts {
     steps: Vec<HandshakeStep>,
     telemetry_payloads: Vec<Vec<u8>>,
 }
-
 struct KemProfile {
     metadata: MlKemMetadata,
 }
-
 impl KemProfile {
     fn suite(&self) -> MlKemSuite {
         self.metadata.suite
     }
-
     fn parameters(&self) -> MlKemParameters {
         self.metadata.parameters
     }
 }
-
 struct SimulatedKemArtifacts {
     client_public: Vec<u8>,
-    relay_public: Vec<u8>,
     ciphertext: Vec<u8>,
     confirmation: Vec<u8>,
     shared_secret: Vec<u8>,
 }
-
+impl SimulatedKemArtifacts {
+    fn zeroize_sensitive_fields(&mut self) {
+        self.client_public.zeroize();
+        self.ciphertext.zeroize();
+        self.confirmation.zeroize();
+        self.shared_secret.zeroize();
+    }
+}
+impl Drop for SimulatedKemArtifacts {
+    fn drop(&mut self) {
+        self.zeroize_sensitive_fields();
+    }
+}
 #[derive(Clone, Copy)]
 enum KemVariant {
     Primary,
     ForwardSecure,
 }
-
 struct KemLabelSet {
     client: &'static [u8],
-    relay: &'static [u8],
     ciphertext: &'static [u8],
     confirmation: &'static [u8],
     shared: &'static [u8],
 }
-
+struct NoiseXxDhSecrets {
+    ee: Zeroizing<[u8; NOISE_SECRET_LEN]>,
+    es: Zeroizing<[u8; NOISE_SECRET_LEN]>,
+    se: Zeroizing<[u8; NOISE_SECRET_LEN]>,
+}
+impl NoiseXxDhSecrets {
+    fn zeroize_sensitive_fields(&mut self) {
+        self.ee.zeroize();
+        self.es.zeroize();
+        self.se.zeroize();
+    }
+}
 struct DeterministicHandshakeMaterial {
-    client_static_bytes: [u8; NOISE_SECRET_LEN],
     client_static_public: [u8; NOISE_SECRET_LEN],
     client_ephemeral_public: [u8; NOISE_SECRET_LEN],
     relay_static_bytes: [u8; NOISE_SECRET_LEN],
     relay_static_public: [u8; NOISE_SECRET_LEN],
     relay_ephemeral_public: [u8; NOISE_SECRET_LEN],
+    noise_xx_dh: NoiseXxDhSecrets,
     primary_kem: SimulatedKemArtifacts,
     forward_secure_kem: SimulatedKemArtifacts,
 }
-
+impl DeterministicHandshakeMaterial {
+    fn zeroize_sensitive_fields(&mut self) {
+        self.client_static_public.zeroize();
+        self.client_ephemeral_public.zeroize();
+        self.relay_static_bytes.zeroize();
+        self.relay_static_public.zeroize();
+        self.relay_ephemeral_public.zeroize();
+        self.noise_xx_dh.zeroize_sensitive_fields();
+        self.primary_kem.zeroize_sensitive_fields();
+        self.forward_secure_kem.zeroize_sensitive_fields();
+    }
+}
+impl Drop for DeterministicHandshakeMaterial {
+    fn drop(&mut self) {
+        self.zeroize_sensitive_fields();
+    }
+}
+fn simulation_relay_authentication_signer(
+    material: &DeterministicHandshakeMaterial,
+) -> Result<RelayAuthenticationSignerV1, HarnessError> {
+    let ed25519_key_pair =
+        KeyPair::try_from_seed(material.relay_static_bytes.to_vec(), Algorithm::Ed25519).map_err(
+            |error| {
+                HarnessError::Validation(format!(
+                    "failed to derive deterministic simulation Ed25519 identity: {error}"
+                ))
+            },
+        )?;
+    let mldsa65_seed = Zeroizing::new(expand_material(
+        b"soranet.handshake.fixture.mldsa65-key.v1",
+        &[material.relay_static_bytes.as_slice()],
+        32,
+    ));
+    let mldsa65_key_pair = KeyPair::try_from_seed(mldsa65_seed.to_vec(), Algorithm::MlDsa)
+        .map_err(|error| {
+            HarnessError::Validation(format!(
+                "failed to derive deterministic simulation ML-DSA-65 identity: {error}"
+            ))
+        })?;
+    let binding_digest: [u8; TRANSCRIPT_BINDING_LEN] = expand_material(
+        b"soranet.handshake.fixture.authenticated-binding.v1",
+        &[material.relay_static_public.as_slice()],
+        TRANSCRIPT_BINDING_LEN,
+    )
+    .try_into()
+    .map_err(|_| {
+        HarnessError::Validation(
+            "failed to derive simulation relay authenticated binding".to_owned(),
+        )
+    })?;
+    RelayAuthenticationSignerV1::try_new(
+        Arc::new(ed25519_key_pair),
+        Arc::new(mldsa65_key_pair),
+        binding_digest,
+    )
+}
+fn simulation_relay_authentication_rng(
+    material: &DeterministicHandshakeMaterial,
+    client_hello: &[u8],
+    relay_body: &[u8],
+    transcript_hash: &[u8; TRANSCRIPT_BINDING_LEN],
+) -> Result<soranet_pq::HedgedChaCha20Rng, HarnessError> {
+    let seed: [u8; 32] = expand_material(
+        b"soranet.handshake.fixture.mldsa65-signature.v1",
+        &[
+            material.relay_static_bytes.as_slice(),
+            client_hello,
+            relay_body,
+            transcript_hash,
+        ],
+        32,
+    )
+    .try_into()
+    .map_err(|_| {
+        HarnessError::Validation(
+            "failed to derive simulation relay signature randomness".to_owned(),
+        )
+    })?;
+    Ok(deterministic_chacha20_rng(
+        HedgedRngSeed::from_entropy(seed),
+        b"soranet-handshake:fixture-relay-authentication",
+    ))
+}
 fn derive_kem_artifacts(
     variant: KemVariant,
     params: &SimulationParams<'_>,
@@ -1349,38 +1955,29 @@ fn derive_kem_artifacts(
 ) -> SimulatedKemArtifacts {
     let labels = match variant {
         KemVariant::Primary => KemLabelSet {
-            client: b"soranet.kem.client.public",
-            relay: b"soranet.kem.relay.public",
-            ciphertext: b"soranet.kem.ciphertext",
-            confirmation: b"soranet.kem.confirmation",
-            shared: b"soranet.kem.shared",
+            client: b"soranet.kem.client.public.v1",
+            ciphertext: b"soranet.kem.ciphertext.v1",
+            confirmation: b"soranet.kem.confirmation.v1",
+            shared: b"soranet.kem.shared.v1",
         },
         KemVariant::ForwardSecure => KemLabelSet {
-            client: b"soranet.kem.fs.client.public",
-            relay: b"soranet.kem.fs.relay.public",
-            ciphertext: b"soranet.kem.fs.ciphertext",
-            confirmation: b"soranet.kem.fs.confirmation",
-            shared: b"soranet.kem.fs.shared",
+            client: b"soranet.kem.fs.client.public.v1",
+            ciphertext: b"soranet.kem.fs.ciphertext.v1",
+            confirmation: b"soranet.kem.fs.confirmation.v1",
+            shared: b"soranet.kem.fs.shared.v1",
         },
     };
-
     let kem_params = profile.parameters();
-
     let client_public = expand_material(
         labels.client,
         &[client_static.as_ref(), params.client_nonce],
-        kem_params.public_key,
-    );
-    let relay_public = expand_material(
-        labels.relay,
-        &[relay_static.as_ref(), params.relay_nonce],
         kem_params.public_key,
     );
     let ciphertext = expand_material(
         labels.ciphertext,
         &[
             relay_static.as_ref(),
-            relay_public.as_slice(),
+            params.relay_nonce,
             client_public.as_slice(),
         ],
         kem_params.ciphertext,
@@ -1390,7 +1987,7 @@ fn derive_kem_artifacts(
         &[
             client_static.as_ref(),
             client_public.as_slice(),
-            relay_public.as_slice(),
+            ciphertext.as_slice(),
         ],
         kem_params.shared_secret,
     );
@@ -1400,45 +1997,49 @@ fn derive_kem_artifacts(
             client_static.as_ref(),
             relay_static.as_ref(),
             client_public.as_slice(),
-            relay_public.as_slice(),
+            ciphertext.as_slice(),
         ],
         kem_params.shared_secret,
     );
-
     SimulatedKemArtifacts {
         client_public,
-        relay_public,
         ciphertext,
         confirmation,
         shared_secret,
     }
 }
-
 fn derive_handshake_material(
     params: &SimulationParams<'_>,
     client_static: &[u8; NOISE_SECRET_LEN],
     relay_static: &[u8; NOISE_SECRET_LEN],
 ) -> Result<DeterministicHandshakeMaterial, HarnessError> {
     let profile = kem_profile(params.kem_id)?;
-    let client_static_public =
-        X25519PublicKey::from(&StaticSecret::from(*client_static)).to_bytes();
-    let relay_static_public = X25519PublicKey::from(&StaticSecret::from(*relay_static)).to_bytes();
-
-    let client_ephemeral_public = {
-        let secret = StaticSecret::from(derive_seed(
-            b"soranet.noise.client.ephemeral",
+    let client_static_secret = StaticSecret::from(*client_static);
+    let client_static_public = X25519PublicKey::from(&client_static_secret).to_bytes();
+    let relay_static_secret = StaticSecret::from(*relay_static);
+    let relay_static_public = X25519PublicKey::from(&relay_static_secret).to_bytes();
+    let client_ephemeral_secret = {
+        let seed = Zeroizing::new(derive_seed(
+            b"soranet.noise.client.ephemeral.v1",
             &[client_static.as_ref(), params.client_nonce],
         )?);
-        X25519PublicKey::from(&secret).to_bytes()
+        StaticSecret::from(*seed)
     };
-    let relay_ephemeral_public = {
-        let secret = StaticSecret::from(derive_seed(
-            b"soranet.noise.relay.ephemeral",
+    let client_ephemeral_public = X25519PublicKey::from(&client_ephemeral_secret).to_bytes();
+    let relay_ephemeral_secret = {
+        let seed = Zeroizing::new(derive_seed(
+            b"soranet.noise.relay.ephemeral.v1",
             &[relay_static.as_ref(), params.relay_nonce],
         )?);
-        X25519PublicKey::from(&secret).to_bytes()
+        StaticSecret::from(*seed)
     };
-
+    let relay_ephemeral_public = X25519PublicKey::from(&relay_ephemeral_secret).to_bytes();
+    let noise_xx_dh = derive_client_noise_xx_dh(
+        &client_ephemeral_secret,
+        &client_static_secret,
+        &relay_ephemeral_public,
+        &relay_static_public,
+    )?;
     let primary_kem = derive_kem_artifacts(
         KemVariant::Primary,
         params,
@@ -1453,19 +2054,17 @@ fn derive_handshake_material(
         relay_static,
         &profile,
     );
-
     Ok(DeterministicHandshakeMaterial {
-        client_static_bytes: *client_static,
         client_static_public,
         client_ephemeral_public,
         relay_static_bytes: *relay_static,
         relay_static_public,
         relay_ephemeral_public,
+        noise_xx_dh,
         primary_kem,
         forward_secure_kem,
     })
 }
-
 #[allow(clippy::too_many_lines)]
 fn build_nk2_artifacts(
     params: &SimulationParams<'_>,
@@ -1474,78 +2073,50 @@ fn build_nk2_artifacts(
     warnings: &[CapabilityWarning],
 ) -> Result<HandshakeArtifacts, HarnessError> {
     let primary = &material.primary_kem;
-
     let mut client_init = Vec::new();
     client_init.push(HYBRID_CLIENT_HELLO_TYPE);
-    append_len_prefixed(&mut client_init, params.client_nonce);
+    append_len_prefixed(&mut client_init, params.client_nonce)?;
     client_init.push(u8::from(HandshakeSuite::Nk2Hybrid));
     client_init.push(params.kem_id);
     client_init.push(params.sig_id);
     client_init.extend_from_slice(&material.client_ephemeral_public);
-    append_len_prefixed(&mut client_init, &material.client_static_public);
-    append_len_prefixed(&mut client_init, &primary.client_public);
-    append_len_prefixed(&mut client_init, params.client_capabilities);
+    append_len_prefixed(&mut client_init, &material.client_static_public)?;
+    append_len_prefixed(&mut client_init, &primary.client_public)?;
+    append_len_prefixed(&mut client_init, params.client_capabilities)?;
     match params.resume_hash {
         Some(hash) => {
             client_init.push(1);
-            append_len_prefixed(&mut client_init, hash);
+            append_len_prefixed(&mut client_init, hash)?;
         }
         None => client_init.push(0),
     }
-    let client_body = client_init.clone();
-    let client_dilithium = expand_material(
-        b"soranet.sig.dilithium.hybrid.client",
-        &[
-            material.client_static_bytes.as_ref(),
-            client_body.as_slice(),
-            transcript_hash,
-        ],
-        DILITHIUM3_SIGNATURE_LEN,
-    );
-    append_len_prefixed(&mut client_init, &client_dilithium);
-    let client_ed = derive_ed25519_signature(
-        b"soranet.sig.ed25519.hybrid.client",
-        material.client_static_bytes.as_ref(),
-        &[client_body.as_slice(), transcript_hash],
-    )?;
-    append_len_prefixed(&mut client_init, &client_ed);
     pad_to_noise_block(&mut client_init);
-
     let mut relay_response = Vec::new();
     relay_response.push(HYBRID_RELAY_RESPONSE_TYPE);
-    append_len_prefixed(&mut relay_response, params.relay_nonce);
-    relay_response.extend_from_slice(&material.relay_ephemeral_public);
-    append_len_prefixed(&mut relay_response, &material.relay_static_public);
-    append_len_prefixed(&mut relay_response, params.relay_capabilities);
-    append_len_prefixed(&mut relay_response, params.descriptor_commit);
-    append_len_prefixed(&mut relay_response, &primary.relay_public);
-    append_len_prefixed(&mut relay_response, &primary.ciphertext);
-    append_len_prefixed(&mut relay_response, &primary.confirmation);
-    append_len_prefixed(&mut relay_response, transcript_hash);
+    append_len_prefixed(&mut relay_response, params.relay_nonce)?;
+    append_len_prefixed(&mut relay_response, &material.relay_ephemeral_public)?;
+    append_len_prefixed(&mut relay_response, &material.relay_static_public)?;
+    append_len_prefixed(&mut relay_response, params.relay_capabilities)?;
+    append_len_prefixed(&mut relay_response, params.descriptor_commit)?;
+    append_len_prefixed(&mut relay_response, &primary.ciphertext)?;
+    append_len_prefixed(&mut relay_response, &primary.confirmation)?;
+    append_len_prefixed(&mut relay_response, transcript_hash)?;
     let relay_body = relay_response.clone();
-    let relay_dilithium = expand_material(
-        b"soranet.sig.dilithium.hybrid.relay",
-        &[
-            material.relay_static_bytes.as_ref(),
-            client_init.as_slice(),
-            relay_body.as_slice(),
-            transcript_hash,
-        ],
-        DILITHIUM3_SIGNATURE_LEN,
-    );
-    append_len_prefixed(&mut relay_response, &relay_dilithium);
-    let relay_ed = derive_ed25519_signature(
-        b"soranet.sig.ed25519.hybrid.relay",
-        material.relay_static_bytes.as_ref(),
-        &[
-            client_init.as_slice(),
-            relay_body.as_slice(),
-            transcript_hash,
-        ],
+    let relay_authentication = simulation_relay_authentication_signer(material)?;
+    let mut relay_authentication_rng =
+        simulation_relay_authentication_rng(material, &client_init, &relay_body, transcript_hash)?;
+    append_relay_authentication_with_hedged_rng(
+        &mut relay_response,
+        HandshakeSuite::Nk2Hybrid,
+        &client_init,
+        &relay_body,
+        transcript_hash,
+        &relay_authentication,
+        SORANET_QUIC_ALPN,
+        DEFAULT_TLS_SERVER_NAME,
+        &mut relay_authentication_rng,
     )?;
-    append_len_prefixed(&mut relay_response, &relay_ed);
     pad_to_noise_block(&mut relay_response);
-
     let mut telemetry_map = Map::new();
     telemetry_map.insert(
         "event".to_string(),
@@ -1557,10 +2128,6 @@ fn build_nk2_artifacts(
     );
     telemetry_map.insert("kem_id".to_string(), Value::from(params.kem_id));
     telemetry_map.insert("sig_id".to_string(), Value::from(params.sig_id));
-    telemetry_map.insert(
-        "shared_secret_hex".to_string(),
-        Value::from(hex::encode(&primary.shared_secret)),
-    );
     telemetry_map.insert("warning_count".to_string(), Value::from(warnings.len()));
     telemetry_map.insert(
         "resume_hash_present".to_string(),
@@ -1580,7 +2147,6 @@ fn build_nk2_artifacts(
     telemetry_map.insert("signature".to_string(), Value::from(signature));
     telemetry_map.insert("witness_signature".to_string(), Value::from(witness));
     let telemetry_json = norito::json::to_string_pretty(&Value::Object(telemetry_map))?;
-
     Ok(HandshakeArtifacts {
         steps: vec![
             HandshakeStep::new(
@@ -1599,7 +2165,6 @@ fn build_nk2_artifacts(
         telemetry_payloads: vec![telemetry_json.into_bytes()],
     })
 }
-
 #[allow(clippy::too_many_lines)]
 fn build_nk3_artifacts(
     params: &SimulationParams<'_>,
@@ -1611,7 +2176,7 @@ fn build_nk3_artifacts(
     let forward = &material.forward_secure_kem;
     let fs_commitment = Sha3_256::digest(forward.client_public.as_slice()).to_vec();
     let dual_mix = expand_material(
-        b"soranet.kem.dual.mix",
+        b"soranet.kem.dual.mix.v1",
         &[
             primary.shared_secret.as_slice(),
             forward.shared_secret.as_slice(),
@@ -1619,85 +2184,60 @@ fn build_nk3_artifacts(
         ],
         forward.shared_secret.len(),
     );
-
     let mut client_commit = Vec::new();
     client_commit.push(PQFS_CLIENT_COMMIT_TYPE);
-    append_len_prefixed(&mut client_commit, params.client_nonce);
+    append_len_prefixed(&mut client_commit, params.client_nonce)?;
     client_commit.push(u8::from(HandshakeSuite::Nk3PqForwardSecure));
     client_commit.push(params.kem_id);
     client_commit.push(params.sig_id);
     client_commit.extend_from_slice(&material.client_ephemeral_public);
-    append_len_prefixed(&mut client_commit, &material.client_static_public);
-    append_len_prefixed(&mut client_commit, &primary.client_public);
-    append_len_prefixed(&mut client_commit, &forward.client_public);
-    append_len_prefixed(&mut client_commit, params.client_capabilities);
+    append_len_prefixed(&mut client_commit, &material.client_static_public)?;
+    append_len_prefixed(&mut client_commit, &primary.client_public)?;
+    append_len_prefixed(&mut client_commit, &forward.client_public)?;
+    append_len_prefixed(&mut client_commit, params.client_capabilities)?;
     match params.resume_hash {
         Some(hash) => {
             client_commit.push(1);
-            append_len_prefixed(&mut client_commit, hash);
+            append_len_prefixed(&mut client_commit, hash)?;
         }
         None => client_commit.push(0),
     }
-    append_len_prefixed(&mut client_commit, &fs_commitment);
-    let client_body = client_commit.clone();
-    let client_dilithium = expand_material(
-        b"soranet.sig.dilithium.pqfs.client",
-        &[
-            material.client_static_bytes.as_ref(),
-            client_body.as_slice(),
-            transcript_hash,
-        ],
-        DILITHIUM3_SIGNATURE_LEN,
-    );
-    append_len_prefixed(&mut client_commit, &client_dilithium);
-    let client_ed = derive_ed25519_signature(
-        b"soranet.sig.ed25519.pqfs.client",
-        material.client_static_bytes.as_ref(),
-        &[client_body.as_slice(), transcript_hash],
-    )?;
-    append_len_prefixed(&mut client_commit, &client_ed);
+    append_len_prefixed(&mut client_commit, &fs_commitment)?;
     pad_to_noise_block(&mut client_commit);
-
     let mut relay_response = Vec::new();
     relay_response.push(PQFS_RELAY_RESPONSE_TYPE);
-    append_len_prefixed(&mut relay_response, params.relay_nonce);
-    relay_response.extend_from_slice(&material.relay_ephemeral_public);
-    append_len_prefixed(&mut relay_response, &material.relay_static_public);
-    append_len_prefixed(&mut relay_response, params.relay_capabilities);
-    append_len_prefixed(&mut relay_response, params.descriptor_commit);
-    append_len_prefixed(&mut relay_response, &primary.relay_public);
-    append_len_prefixed(&mut relay_response, &primary.ciphertext);
-    append_len_prefixed(&mut relay_response, &forward.relay_public);
-    append_len_prefixed(&mut relay_response, &forward.ciphertext);
-    append_len_prefixed(&mut relay_response, &primary.confirmation);
-    append_len_prefixed(&mut relay_response, &forward.confirmation);
-    append_len_prefixed(&mut relay_response, transcript_hash);
-    append_len_prefixed(&mut relay_response, &fs_commitment);
-    append_len_prefixed(&mut relay_response, &dual_mix);
+    append_len_prefixed(&mut relay_response, params.relay_nonce)?;
+    append_len_prefixed(&mut relay_response, &material.relay_ephemeral_public)?;
+    append_len_prefixed(&mut relay_response, &material.relay_static_public)?;
+    append_len_prefixed(&mut relay_response, params.relay_capabilities)?;
+    append_len_prefixed(&mut relay_response, params.descriptor_commit)?;
+    append_len_prefixed(&mut relay_response, &primary.ciphertext)?;
+    append_len_prefixed(&mut relay_response, &forward.ciphertext)?;
+    append_len_prefixed(&mut relay_response, &primary.confirmation)?;
+    append_len_prefixed(&mut relay_response, &forward.confirmation)?;
+    append_len_prefixed(&mut relay_response, transcript_hash)?;
+    append_len_prefixed(&mut relay_response, &fs_commitment)?;
+    append_len_prefixed(&mut relay_response, &dual_mix)?;
     let relay_body = relay_response.clone();
-    let relay_dilithium = expand_material(
-        b"soranet.sig.dilithium.pqfs.relay",
-        &[
-            material.relay_static_bytes.as_ref(),
-            client_commit.as_slice(),
-            relay_body.as_slice(),
-            transcript_hash,
-        ],
-        DILITHIUM3_SIGNATURE_LEN,
-    );
-    append_len_prefixed(&mut relay_response, &relay_dilithium);
-    let relay_ed = derive_ed25519_signature(
-        b"soranet.sig.ed25519.pqfs.relay",
-        material.relay_static_bytes.as_ref(),
-        &[
-            client_commit.as_slice(),
-            relay_body.as_slice(),
-            transcript_hash,
-        ],
+    let relay_authentication = simulation_relay_authentication_signer(material)?;
+    let mut relay_authentication_rng = simulation_relay_authentication_rng(
+        material,
+        &client_commit,
+        &relay_body,
+        transcript_hash,
     )?;
-    append_len_prefixed(&mut relay_response, &relay_ed);
+    append_relay_authentication_with_hedged_rng(
+        &mut relay_response,
+        HandshakeSuite::Nk3PqForwardSecure,
+        &client_commit,
+        &relay_body,
+        transcript_hash,
+        &relay_authentication,
+        SORANET_QUIC_ALPN,
+        DEFAULT_TLS_SERVER_NAME,
+        &mut relay_authentication_rng,
+    )?;
     pad_to_noise_block(&mut relay_response);
-
     let mut telemetry_map = Map::new();
     telemetry_map.insert(
         "event".to_string(),
@@ -1709,10 +2249,6 @@ fn build_nk3_artifacts(
     );
     telemetry_map.insert("kem_id".to_string(), Value::from(params.kem_id));
     telemetry_map.insert("sig_id".to_string(), Value::from(params.sig_id));
-    telemetry_map.insert(
-        "shared_secret_hex".to_string(),
-        Value::from(hex::encode(&dual_mix)),
-    );
     telemetry_map.insert(
         "fs_commitment_hex".to_string(),
         Value::from(hex::encode(&fs_commitment)),
@@ -1736,7 +2272,6 @@ fn build_nk3_artifacts(
     telemetry_map.insert("signature".to_string(), Value::from(signature));
     telemetry_map.insert("witness_signature".to_string(), Value::from(witness));
     let telemetry_json = norito::json::to_string_pretty(&Value::Object(telemetry_map))?;
-
     Ok(HandshakeArtifacts {
         steps: vec![
             HandshakeStep::new(
@@ -1755,7 +2290,6 @@ fn build_nk3_artifacts(
         telemetry_payloads: vec![telemetry_json.into_bytes()],
     })
 }
-
 fn build_handshake_artifacts(
     params: &SimulationParams<'_>,
     client_static: &[u8; NOISE_SECRET_LEN],
@@ -1774,7 +2308,6 @@ fn build_handshake_artifacts(
         }
     }
 }
-
 fn validate_static_key(label: &str, key: &[u8]) -> Result<[u8; NOISE_SECRET_LEN], HarnessError> {
     if key.len() != NOISE_SECRET_LEN {
         return Err(HarnessError::Validation(format!(
@@ -1784,46 +2317,59 @@ fn validate_static_key(label: &str, key: &[u8]) -> Result<[u8; NOISE_SECRET_LEN]
     }
     let mut out = [0u8; NOISE_SECRET_LEN];
     out.copy_from_slice(key);
+    let repeated = [out[0]; NOISE_SECRET_LEN];
+    if bool::from(out.ct_eq(&repeated)) {
+        out.zeroize();
+        return Err(HarnessError::Validation(format!(
+            "{label} static key must not be an all-zero or repeated-byte degenerate key"
+        )));
+    }
     Ok(out)
 }
-
 fn suite_for_kem_id(kem_id: u8) -> Result<MlKemSuite, HarnessError> {
     MlKemSuite::from_kem_id(kem_id).ok_or_else(|| {
         HarnessError::Validation(format!("unsupported ML-KEM identifier {kem_id:#04x}"))
     })
 }
-
 fn kem_profile(kem_id: u8) -> Result<KemProfile, HarnessError> {
     let suite = suite_for_kem_id(kem_id)?;
     let metadata = mlkem_metadata(suite);
     Ok(KemProfile { metadata })
 }
-
 fn derive_seed(label: &[u8], parts: &[&[u8]]) -> Result<[u8; NOISE_SECRET_LEN], HarnessError> {
     let material = expand_material(label, parts, NOISE_SECRET_LEN);
     material
         .try_into()
         .map_err(|_| HarnessError::Validation("failed to derive deterministic Noise secret".into()))
 }
-
 fn expand_material(label: &[u8], parts: &[&[u8]], len: usize) -> Vec<u8> {
     let mut hasher = Shake256::default();
-    Update::update(&mut hasher, label);
+    update_expand_material_component(&mut hasher, EXPAND_MATERIAL_DOMAIN);
+    update_expand_material_component(&mut hasher, label);
+    Update::update(&mut hasher, &(parts.len() as u64).to_be_bytes());
     for part in parts {
-        Update::update(&mut hasher, part);
+        update_expand_material_component(&mut hasher, part);
     }
     let mut reader = hasher.finalize_xof();
     let mut out = vec![0u8; len];
-    reader.read(&mut out);
+    XofReader::read(&mut reader, &mut out);
     out
 }
-
-fn append_len_prefixed(buf: &mut Vec<u8>, data: &[u8]) {
-    let len = u16::try_from(data.len()).expect("handshake field exceeds u16 length");
+fn update_expand_material_component(hasher: &mut Shake256, component: &[u8]) {
+    Update::update(hasher, &(component.len() as u64).to_be_bytes());
+    Update::update(hasher, component);
+}
+fn append_len_prefixed(buf: &mut Vec<u8>, data: &[u8]) -> Result<(), HarnessError> {
+    let len = u16::try_from(data.len()).map_err(|_| {
+        HarnessError::Validation(format!(
+            "handshake field length {} exceeds u16::MAX",
+            data.len()
+        ))
+    })?;
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(data);
+    Ok(())
 }
-
 fn pad_to_noise_block(buf: &mut Vec<u8>) {
     let rem = buf.len() % NOISE_PADDING_BLOCK;
     if rem != 0 {
@@ -1831,7 +2377,6 @@ fn pad_to_noise_block(buf: &mut Vec<u8>) {
         buf.resize(buf.len() + pad_len, 0);
     }
 }
-
 fn derive_ed25519_signature(
     label: &[u8],
     static_key: &[u8],
@@ -1842,7 +2387,6 @@ fn derive_ed25519_signature(
         .try_into()
         .map_err(|_| HarnessError::Validation("failed to derive Ed25519 signing key".into()))?;
     let signing = SigningKey::from_bytes(&seed);
-
     let mut hasher = Sha3_256::new();
     Update::update(&mut hasher, STEP_DOMAIN);
     for part in transcript_parts {
@@ -1852,7 +2396,326 @@ fn derive_ed25519_signature(
     let signature = signing.sign(&digest);
     Ok(signature.to_bytes())
 }
+fn relay_authentication_public_key_payload<'key>(
+    label: &str,
+    public_key: &'key PublicKey,
+    expected_algorithm: Algorithm,
+) -> Result<&'key [u8], HarnessError> {
+    let (algorithm, payload) = public_key
+        .try_to_bytes()
+        .map_err(|error| HarnessError::Validation(format!("invalid {label}: {error}")))?;
+    if algorithm != expected_algorithm {
+        return Err(HarnessError::Validation(format!(
+            "{label} must use {expected_algorithm}, found {algorithm}"
+        )));
+    }
+    match expected_algorithm {
+        Algorithm::Ed25519 if payload.len() != 32 => {
+            return Err(HarnessError::Validation(format!(
+                "{label} must be 32 bytes, got {}",
+                payload.len()
+            )));
+        }
+        Algorithm::MlDsa => MlDsaSuite::MlDsa65
+            .validate_public_key(payload)
+            .map_err(|error| HarnessError::Validation(format!("invalid {label}: {error}")))?,
+        _ => {}
+    }
+    if payload.iter().all(|byte| *byte == 0) {
+        return Err(HarnessError::Validation(format!(
+            "{label} must not be all zero"
+        )));
+    }
+    Ok(payload)
+}
+fn validate_relay_authentication_binding_digest(
+    digest: &[u8; TRANSCRIPT_BINDING_LEN],
+) -> Result<(), HarnessError> {
+    if digest.iter().all(|byte| *byte == 0) {
+        return Err(HarnessError::Validation(
+            "relay authenticated binding digest must not be all zero".to_owned(),
+        ));
+    }
+    Ok(())
+}
+struct RelayAuthenticationSignaturesV1 {
+    ed25519: [u8; ED25519_SIGNATURE_LEN],
+    mldsa65: Vec<u8>,
+}
+impl RelayAuthenticationSignerV1 {
+    fn sign_digest(
+        &self,
+        digest: &[u8; TRANSCRIPT_BINDING_LEN],
+    ) -> Result<RelayAuthenticationSignaturesV1, HarnessError> {
+        let ed25519 =
+            Signature::try_new(self.ed25519_key_pair.private_key(), digest).map_err(|error| {
+                HarnessError::Validation(format!("relay Ed25519 signing failed: {error}"))
+            })?;
+        let mldsa65 = Signature::try_new_with_context(
+            self.mldsa65_key_pair.private_key(),
+            RELAY_AUTH_MLDSA_CONTEXT,
+            digest,
+        )
+        .map_err(|error| {
+            HarnessError::Validation(format!("relay ML-DSA-65 signing failed: {error}"))
+        })?;
+        RelayAuthenticationSignaturesV1::try_from_slices(ed25519.payload(), mldsa65.payload())
+    }
 
+    fn sign_digest_with_hedged_rng(
+        &self,
+        digest: &[u8; TRANSCRIPT_BINDING_LEN],
+        rng: &mut soranet_pq::HedgedChaCha20Rng,
+    ) -> Result<RelayAuthenticationSignaturesV1, HarnessError> {
+        let ed25519 =
+            Signature::try_new(self.ed25519_key_pair.private_key(), digest).map_err(|error| {
+                HarnessError::Validation(format!("relay Ed25519 signing failed: {error}"))
+            })?;
+        let mldsa65 = Signature::try_new_mldsa_with_context_and_hedged_rng(
+            self.mldsa65_key_pair.private_key(),
+            RELAY_AUTH_MLDSA_CONTEXT,
+            digest,
+            rng,
+        )
+        .map_err(|error| {
+            HarnessError::Validation(format!("relay ML-DSA-65 signing failed: {error}"))
+        })?;
+        RelayAuthenticationSignaturesV1::try_from_slices(ed25519.payload(), mldsa65.payload())
+    }
+}
+impl RelayAuthenticationSignaturesV1 {
+    fn try_from_slices(ed25519: &[u8], mldsa65: &[u8]) -> Result<Self, HarnessError> {
+        if ed25519.len() != ED25519_SIGNATURE_LEN {
+            return Err(HarnessError::Validation(format!(
+                "relay Ed25519 signature must be {ED25519_SIGNATURE_LEN} bytes, got {}",
+                ed25519.len()
+            )));
+        }
+        if ed25519.iter().all(|byte| *byte == 0) {
+            return Err(HarnessError::Validation(
+                "relay Ed25519 signature must not be all zero".to_owned(),
+            ));
+        }
+        MlDsaSuite::MlDsa65
+            .validate_signature(mldsa65)
+            .map_err(|error| {
+                HarnessError::Validation(format!("invalid relay ML-DSA-65 signature: {error}"))
+            })?;
+        let mut ed25519_bytes = [0u8; ED25519_SIGNATURE_LEN];
+        ed25519_bytes.copy_from_slice(ed25519);
+        Ok(Self {
+            ed25519: ed25519_bytes,
+            mldsa65: mldsa65.to_vec(),
+        })
+    }
+}
+fn update_relay_auth_component(hasher: &mut Sha3_256, component: &[u8]) {
+    Update::update(hasher, &(component.len() as u64).to_be_bytes());
+    Update::update(hasher, component);
+}
+struct RelayAuthDigestInputs<'a> {
+    suite: HandshakeSuite,
+    client_hello: &'a [u8],
+    relay_body: &'a [u8],
+    transcript_hash: &'a [u8; 32],
+    ed25519_public_key: &'a [u8],
+    mldsa65_public_key: &'a [u8],
+    authenticated_binding_digest: &'a [u8; TRANSCRIPT_BINDING_LEN],
+    transport_alpn: &'a [u8],
+    tls_server_name: &'a str,
+}
+fn relay_auth_digest(inputs: &RelayAuthDigestInputs<'_>) -> [u8; 32] {
+    let mut hasher = Sha3_256::new();
+    let version = [RELAY_AUTH_VERSION_V1];
+    let scheme = [RELAY_AUTH_SCHEME_ED25519_MLDSA65_V1];
+    let suite_id = [u8::from(inputs.suite)];
+    for component in [
+        RELAY_AUTH_DOMAIN,
+        version.as_slice(),
+        scheme.as_slice(),
+        suite_id.as_slice(),
+        inputs.client_hello,
+        inputs.relay_body,
+        inputs.transcript_hash,
+        inputs.ed25519_public_key,
+        inputs.mldsa65_public_key,
+        inputs.authenticated_binding_digest,
+        inputs.transport_alpn,
+        inputs.tls_server_name.as_bytes(),
+    ] {
+        update_relay_auth_component(&mut hasher, component);
+    }
+    hasher.finalize().into()
+}
+#[allow(
+    clippy::too_many_arguments,
+    reason = "relay authentication keeps every protocol-bound input explicit"
+)]
+fn append_relay_authentication(
+    frame: &mut Vec<u8>,
+    suite: HandshakeSuite,
+    client_hello: &[u8],
+    relay_body: &[u8],
+    transcript_hash: &[u8; 32],
+    signer: &RelayAuthenticationSignerV1,
+    transport_alpn: &[u8],
+    tls_server_name: &str,
+) -> Result<(), HarnessError> {
+    let ed25519_public_key = relay_authentication_public_key_payload(
+        "relay Ed25519 identity",
+        signer.ed25519_public_key(),
+        Algorithm::Ed25519,
+    )?;
+    let mldsa65_public_key = relay_authentication_public_key_payload(
+        "relay ML-DSA-65 identity",
+        signer.mldsa65_public_key(),
+        Algorithm::MlDsa,
+    )?;
+    let digest = relay_auth_digest(&RelayAuthDigestInputs {
+        suite,
+        client_hello,
+        relay_body,
+        transcript_hash,
+        ed25519_public_key,
+        mldsa65_public_key,
+        authenticated_binding_digest: signer.authenticated_binding_digest(),
+        transport_alpn,
+        tls_server_name,
+    });
+    let signatures = signer.sign_digest(&digest)?;
+    append_relay_authentication_signatures(frame, &signatures);
+    Ok(())
+}
+#[allow(
+    clippy::too_many_arguments,
+    reason = "deterministic fixture authentication keeps every protocol-bound input explicit"
+)]
+fn append_relay_authentication_with_hedged_rng(
+    frame: &mut Vec<u8>,
+    suite: HandshakeSuite,
+    client_hello: &[u8],
+    relay_body: &[u8],
+    transcript_hash: &[u8; 32],
+    signer: &RelayAuthenticationSignerV1,
+    transport_alpn: &[u8],
+    tls_server_name: &str,
+    rng: &mut soranet_pq::HedgedChaCha20Rng,
+) -> Result<(), HarnessError> {
+    let ed25519_public_key = relay_authentication_public_key_payload(
+        "relay Ed25519 identity",
+        signer.ed25519_public_key(),
+        Algorithm::Ed25519,
+    )?;
+    let mldsa65_public_key = relay_authentication_public_key_payload(
+        "relay ML-DSA-65 identity",
+        signer.mldsa65_public_key(),
+        Algorithm::MlDsa,
+    )?;
+    let digest = relay_auth_digest(&RelayAuthDigestInputs {
+        suite,
+        client_hello,
+        relay_body,
+        transcript_hash,
+        ed25519_public_key,
+        mldsa65_public_key,
+        authenticated_binding_digest: signer.authenticated_binding_digest(),
+        transport_alpn,
+        tls_server_name,
+    });
+    let signatures = signer.sign_digest_with_hedged_rng(&digest, rng)?;
+    append_relay_authentication_signatures(frame, &signatures);
+    Ok(())
+}
+fn append_relay_authentication_signatures(
+    frame: &mut Vec<u8>,
+    signatures: &RelayAuthenticationSignaturesV1,
+) {
+    frame.push(RELAY_AUTH_SCHEME_ED25519_MLDSA65_V1);
+    frame.extend_from_slice(&signatures.ed25519);
+    frame.extend_from_slice(&signatures.mldsa65);
+}
+#[allow(
+    clippy::too_many_arguments,
+    reason = "relay authentication keeps every protocol-bound input explicit"
+)]
+fn verify_relay_authentication(
+    suite: HandshakeSuite,
+    client_hello: &[u8],
+    relay_body: &[u8],
+    transcript_hash: &[u8; 32],
+    signatures: &RelayAuthenticationSignaturesV1,
+    verifier: &RelayAuthenticationVerifierV1,
+    transport_alpn: &[u8],
+    tls_server_name: &str,
+) -> Result<(), HarnessError> {
+    let ed25519_public_key = relay_authentication_public_key_payload(
+        "expected relay Ed25519 identity",
+        verifier.ed25519_public_key(),
+        Algorithm::Ed25519,
+    )?;
+    let mldsa65_public_key = relay_authentication_public_key_payload(
+        "expected relay ML-DSA-65 identity",
+        verifier.mldsa65_public_key(),
+        Algorithm::MlDsa,
+    )?;
+    let digest = relay_auth_digest(&RelayAuthDigestInputs {
+        suite,
+        client_hello,
+        relay_body,
+        transcript_hash,
+        ed25519_public_key,
+        mldsa65_public_key,
+        authenticated_binding_digest: verifier.authenticated_binding_digest(),
+        transport_alpn,
+        tls_server_name,
+    });
+    Signature::try_from_bytes(&signatures.ed25519)
+        .map_err(|error| {
+            HarnessError::Validation(format!("invalid relay Ed25519 signature: {error}"))
+        })?
+        .verify(verifier.ed25519_public_key(), &digest)
+        .map_err(|_| {
+            HarnessError::Validation("relay Ed25519 signature verification failed".into())
+        })?;
+    verify_mldsa(
+        MlDsaSuite::MlDsa65,
+        mldsa65_public_key,
+        RELAY_AUTH_MLDSA_CONTEXT,
+        &digest,
+        &signatures.mldsa65,
+    )
+    .map_err(|_| HarnessError::Validation("relay ML-DSA-65 signature verification failed".into()))
+}
+fn read_relay_authentication(
+    cursor: &mut MessageCursor<'_>,
+) -> Result<RelayAuthenticationSignaturesV1, HarnessError> {
+    let scheme = cursor.read_u8()?;
+    if scheme != RELAY_AUTH_SCHEME_ED25519_MLDSA65_V1 {
+        return Err(HarnessError::Validation(format!(
+            "unsupported relay authentication scheme {scheme:#04x}"
+        )));
+    }
+    let ed25519 = cursor.read_exact(ED25519_SIGNATURE_LEN)?;
+    let mldsa65 = cursor.read_exact(MlDsaSuite::MlDsa65.signature_len())?;
+    RelayAuthenticationSignaturesV1::try_from_slices(ed25519, mldsa65)
+}
+fn validate_noise_padding(
+    context: &str,
+    frame_len: usize,
+    padding: &[u8],
+) -> Result<(), HarnessError> {
+    if !frame_len.is_multiple_of(NOISE_PADDING_BLOCK) {
+        return Err(HarnessError::Validation(format!(
+            "{context} frame length must be a multiple of {NOISE_PADDING_BLOCK} bytes, got {frame_len}"
+        )));
+    }
+    if padding.iter().any(|&byte| byte != 0) {
+        return Err(HarnessError::Validation(format!(
+            "{context} padding must be zero-filled"
+        )));
+    }
+    Ok(())
+}
 /// Render a simulation report as pretty JSON.
 ///
 /// # Errors
@@ -1862,10 +2725,8 @@ pub fn simulation_report_json(
     filter: Option<&[u16]>,
 ) -> Result<String, HarnessError> {
     use std::collections::BTreeSet;
-
     let filter_set = filter.map(|slice| slice.iter().copied().collect::<BTreeSet<_>>());
     let matches = |ty: u16| filter_set.as_ref().is_none_or(|set| set.contains(&ty));
-
     let filtered_warnings: Vec<&CapabilityWarning> = result
         .warnings
         .iter()
@@ -1881,7 +2742,6 @@ pub fn simulation_report_json(
         .iter()
         .filter(|cap| matches(cap.ty))
         .collect();
-
     let capability_filter_value = filter_set.as_ref().map_or(Value::Null, |set| {
         let entries = set
             .iter()
@@ -1889,25 +2749,21 @@ pub fn simulation_report_json(
             .collect::<Vec<_>>();
         Value::Array(entries)
     });
-
     let mut warnings_arr = Vec::new();
     for warning in filtered_warnings {
         warnings_arr.push(json::to_value(warning)?);
     }
     let warnings_value = Value::Array(warnings_arr);
-
     let mut client_caps_arr = Vec::new();
     for cap in filtered_client_caps {
         client_caps_arr.push(json::to_value(cap)?);
     }
     let client_caps_value = Value::Array(client_caps_arr);
-
     let mut relay_caps_arr = Vec::new();
     for cap in filtered_relay_caps {
         relay_caps_arr.push(json::to_value(cap)?);
     }
     let relay_caps_value = Value::Array(relay_caps_arr);
-
     let mut handshake_steps_arr = Vec::new();
     for step in &result.handshake_steps {
         handshake_steps_arr.push(json::to_value(step)?);
@@ -1920,7 +2776,6 @@ pub fn simulation_report_json(
             .map(|payload| Value::from(hex::encode(payload)))
             .collect(),
     );
-
     let mut map = Map::new();
     map.insert(
         "transcript_hash_hex".to_string(),
@@ -1939,10 +2794,8 @@ pub fn simulation_report_json(
         "telemetry_payloads_hex".to_string(),
         telemetry_payloads_value,
     );
-
     Ok(json::to_string_pretty(&Value::Object(map))?)
 }
-
 #[derive(Clone, Copy)]
 struct FixtureSpec {
     id: &'static str,
@@ -1961,7 +2814,6 @@ struct FixtureSpec {
     expected_alarm: Option<AlarmSpec>,
     relay_role: u8,
 }
-
 #[derive(Clone, Copy)]
 struct AlarmSpec {
     relay_id: &'static str,
@@ -1969,20 +2821,19 @@ struct AlarmSpec {
     reason: &'static str,
     capability_value_hex: Option<&'static str>,
 }
-
 const FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         id: "snnet-cap-001-success",
         description: "PQ-capable guard echoes ML-KEM-768 + Dilithium3",
-        client_hex: "0101000201010102000201010104000282030202000200047f100004deadbeef7f110004cafebabe",
-        relay_hex: "0101000201010102000201010103002076d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f01040002820302010001010202000200047f12000412345678",
+        client_hex: "0101000201010102000201010104000284050202000200047f100004deadbeef7f110004cafebabe",
+        relay_hex: "0101000201010102000201010103002076d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f01040002840502010001010202000200047f12000412345678",
         descriptor_commit_hex: "76d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f",
         client_nonce_hex: "2c1f64028dbe42410d1921cd9a316bed4f8f5b52ffb62b4dcaf149048393ca8a",
         relay_nonce_hex: "d5f4f2f9c2b1a39e88bbd3c0a4f9e178d93e7bfacaf0c3e872b712f4a341c9de",
         resume_hash_hex: None,
         kem_id: 1,
         sig_id: 1,
-        transcript_hash_hex: "fd92a86d953dfa161d27c79785d495108bfd6991d3ed3baff11752baff4e0bf8",
+        transcript_hash_hex: "33a45f0a24124d1e0cb4363aa9cdc473b81d2c8f81d2965a308d64165130642d",
         warnings: &[],
         expected_outcome: "success",
         expected_alarm: None,
@@ -1991,15 +2842,15 @@ const FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         id: "snnet-cap-002-downgrade",
         description: "Relay strips snnet.pqkem; client aborts with downgrade alarm",
-        client_hex: "0101000201010102000201010104000282030202000200047f100004deadbeef7f110004cafebabe",
-        relay_hex: "0102000201010103002076d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f01040002820302010001010202000200047f1300040badc0de",
+        client_hex: "0101000201010102000201010104000284050202000200047f100004deadbeef7f110004cafebabe",
+        relay_hex: "0102000201010103002076d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f01040002840502010001010202000200047f1300040badc0de",
         descriptor_commit_hex: "76d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f",
         client_nonce_hex: "1f2e3d4c5b6a79888796a5b4c3d2e1f00112233445566778899aabbccddeeff0",
         relay_nonce_hex: "2b64a7e5c1d3f4b2a9c8d7e6f5a4132233445566778899aabbccddeeff001122",
         resume_hash_hex: None,
         kem_id: 1,
         sig_id: 1,
-        transcript_hash_hex: "8ff199b86cbc6a80b38321fbe8f6723ea705141f12bdbc940d573cce39379839",
+        transcript_hash_hex: "7f1160cbab026c202bab2098fb216e82869c053252b3ea99b266fc0e39eaed95",
         warnings: &["relay missing required snnet.pqkem"],
         expected_outcome: "downgrade_abort",
         expected_alarm: Some(AlarmSpec {
@@ -2013,15 +2864,15 @@ const FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         id: "snnet-cap-006-constant-rate",
         description: "Client requires snnet.constant_rate; relay lacking TLV triggers downgrade",
-        client_hex: "0101000201010102000201010104000282030202000200047f100004deadbeef7f110004cafebabe020300020101",
-        relay_hex: "0101000201010102000201010103002076d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f01040002820302010001010202000200047f12000412345678",
+        client_hex: "01010002010101020002010101040002840502020002000402030004010100047f100004deadbeef7f110004cafebabe",
+        relay_hex: "0101000201010102000201010103002076d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f01040002840502010001010202000200047f12000412345678",
         descriptor_commit_hex: "76d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f",
         client_nonce_hex: "1f2e3d4c5b6a79888796a5b4c3d2e1f00112233445566778899aabbccddeeff0",
         relay_nonce_hex: "2b64a7e5c1d3f4b2a9c8d7e6f5a4132233445566778899aabbccddeeff001122",
         resume_hash_hex: None,
         kem_id: 1,
         sig_id: 1,
-        transcript_hash_hex: "78e0c7782b4cfa1a6c0ffe750562776b986be13514ff7b7b42ac5a17936ff680",
+        transcript_hash_hex: "a2ad01866bb231ec5244d7060014fd9c16723e5025f6b1129a8a25f8ec11b1ca",
         warnings: &["relay missing required capability type=0x0203 (snnet.constant_rate)"],
         expected_outcome: "downgrade_abort",
         expected_alarm: None,
@@ -2030,15 +2881,15 @@ const FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         id: "snnet-cap-003-digest-mismatch",
         description: "Relay echoes PQ TLVs but mutates the transcript commit digest",
-        client_hex: "0101000201010102000201010104000282030202000200047f100004deadbeef7f110004cafebabe",
-        relay_hex: "01010002010101020002010101030020ea157a5af59deee040cfc371a724790ed969d32295e05fea6a4ff4539449827501040002820302010001010202000200047f140004cafed00d",
+        client_hex: "0101000201010102000201010104000284050202000200047f100004deadbeef7f110004cafebabe",
+        relay_hex: "01010002010101020002010101030020ea157a5af59deee040cfc371a724790ed969d32295e05fea6a4ff4539449827501040002840502010001010202000200047f140004cafed00d",
         descriptor_commit_hex: "ea157a5af59deee040cfc371a724790ed969d32295e05fea6a4ff45394498275",
         client_nonce_hex: "abcdef0123456789fedcba98765432100123456789abcdef0011223344556677",
         relay_nonce_hex: "00112233445566778899aabbccddeeff112233445566778899aabbccddeeff11",
         resume_hash_hex: None,
         kem_id: 1,
         sig_id: 1,
-        transcript_hash_hex: "a5d11071d76f3f367d1c03dcd9fc95200faf7e4c9d69c06f99a5ac2ed4b0917a",
+        transcript_hash_hex: "6db5c6766fa5f1473e62ca8ca2331881c5b4bfc911eb46664705ca2f941a64ab",
         warnings: &["relay transcript commit differs"],
         expected_outcome: "digest_mismatch",
         expected_alarm: None,
@@ -2047,22 +2898,21 @@ const FIXTURES: &[FixtureSpec] = &[
     FixtureSpec {
         id: "snnet-cap-004-grease",
         description: "Negotiation succeeds while preserving GREASE TLVs for transcript hashing",
-        client_hex: "0101000201010102000201010104000282030202000280047f200004112233447f2100085566778899aabbcc",
-        relay_hex: "0101000201010102000201010103002076d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f01040002820302010001010202000200047f220004deadc0de7f2300080011223344556677",
+        client_hex: "0101000201010102000201010104000284050202000280047f200004112233447f2100085566778899aabbcc",
+        relay_hex: "0101000201010102000201010103002076d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f01040002840502010001010202000200047f220004deadc0de7f2300080011223344556677",
         descriptor_commit_hex: "76d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f",
         client_nonce_hex: "112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00",
         relay_nonce_hex: "cafebabefeedface00112233445566778899aabbccddeeff0011223344556677",
-        resume_hash_hex: Some("aabbccddeeff00112233445566778899"),
+        resume_hash_hex: Some("aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"),
         kem_id: 1,
         sig_id: 1,
-        transcript_hash_hex: "3c2d5722530ebee2557851e6626033a9c90edb8507527d24f163019d98ff3ed8",
+        transcript_hash_hex: "656f8dd4c73dca0bcaa3772b3d09e9c278ad514950b5dd119ad6050f66657e0d",
         warnings: &[],
         expected_outcome: "success",
         expected_alarm: None,
         relay_role: 0x01,
     },
 ];
-
 struct InteropSpec {
     id: &'static str,
     description: &'static str,
@@ -2079,9 +2929,7 @@ struct InteropSpec {
     kem_id: u8,
     sig_id: u8,
 }
-
 const INTEROP_LANGUAGES: &[&str] = &["rust", "go", "cpp"];
-
 const INTEROP_SPECS: &[InteropSpec] = &[
     InteropSpec {
         id: "snnet-interop-nk2-v1",
@@ -2128,7 +2976,6 @@ const INTEROP_SPECS: &[InteropSpec] = &[
         sig_id: 1,
     },
 ];
-
 struct SaltFixtureSpec {
     file: &'static str,
     epoch_id: u32,
@@ -2139,7 +2986,6 @@ struct SaltFixtureSpec {
     emergency_rotation: bool,
     notes: Option<&'static str>,
 }
-
 const SALT_FIXTURES: &[SaltFixtureSpec] = &[SaltFixtureSpec {
     file: "epoch-000042.norito.json",
     epoch_id: 42,
@@ -2150,7 +2996,6 @@ const SALT_FIXTURES: &[SaltFixtureSpec] = &[SaltFixtureSpec {
     emergency_rotation: false,
     notes: Some("Routine rotation"),
 }];
-
 /// Generate JSON fixtures describing supported capability combinations.
 ///
 /// # Errors
@@ -2168,7 +3013,6 @@ pub fn generate_capability_fixtures(output: &Path) -> Result<(), HarnessError> {
     generate_interop_vectors(output)?;
     Ok(())
 }
-
 /// Verify existing capability fixtures by re-running the simulations and alarms.
 ///
 /// # Errors
@@ -2181,12 +3025,10 @@ pub fn verify_fixtures(output: &Path) -> Result<(), HarnessError> {
             path = canonical.display()
         )));
     }
-
     let temp = TempDir::new()?;
     let temp_capabilities = temp.path().join("capabilities");
     fs::create_dir_all(&temp_capabilities)?;
     generate_capability_fixtures(&temp_capabilities)?;
-
     for spec in FIXTURES {
         compare_fixture(
             &capability_path(&temp_capabilities, spec.id),
@@ -2199,7 +3041,6 @@ pub fn verify_fixtures(output: &Path) -> Result<(), HarnessError> {
             )?;
         }
     }
-
     let canonical_salt = salt_dir(&canonical);
     let temp_salt = salt_dir(&temp_capabilities);
     for spec in SALT_FIXTURES {
@@ -2208,26 +3049,20 @@ pub fn verify_fixtures(output: &Path) -> Result<(), HarnessError> {
             &salt_path(&canonical_salt, spec.file),
         )?;
     }
-
     compare_interop_vectors(&temp_capabilities, &canonical)?;
-
     println!("verified fixtures at {}", canonical.display());
     Ok(())
 }
-
 fn interop_dir(base: &Path) -> PathBuf {
     base.parent()
         .map_or_else(|| base.join("interop"), |parent| parent.join("interop"))
 }
-
 fn interop_language_dir(base: &Path, language: &str) -> PathBuf {
     interop_dir(base).join(language)
 }
-
 fn interop_vector_path(base: &Path, language: &str, spec: &InteropSpec) -> PathBuf {
     interop_language_dir(base, language).join(format!("{}.json", spec.id))
 }
-
 fn decode_fixed_hex<const N: usize>(label: &str, input: &str) -> Result<[u8; N], HarnessError> {
     let bytes = decode_hex(input)?;
     if bytes.len() != N {
@@ -2240,7 +3075,6 @@ fn decode_fixed_hex<const N: usize>(label: &str, input: &str) -> Result<[u8; N],
     out.copy_from_slice(&bytes);
     Ok(out)
 }
-
 struct CapabilityContext {
     client_caps: Vec<u8>,
     relay_caps: Vec<u8>,
@@ -2248,7 +3082,6 @@ struct CapabilityContext {
     relay_tlvs: Vec<CapabilityTlv>,
     warnings: Vec<CapabilityWarning>,
 }
-
 fn prepare_capability_context(spec: &InteropSpec) -> Result<CapabilityContext, HarnessError> {
     let client_caps = update_suite_list(
         &DEFAULT_CLIENT_CAPABILITIES,
@@ -2262,7 +3095,6 @@ fn prepare_capability_context(spec: &InteropSpec) -> Result<CapabilityContext, H
     )?;
     let client_tlvs = parse_capabilities(&client_caps)?;
     let relay_tlvs = parse_capabilities(&relay_caps)?;
-
     let HandshakeSuiteNegotiation {
         selected,
         mut warnings,
@@ -2281,7 +3113,6 @@ fn prepare_capability_context(spec: &InteropSpec) -> Result<CapabilityContext, H
         )));
     }
     warnings.extend(diff_capabilities(&client_tlvs, &relay_tlvs));
-
     Ok(CapabilityContext {
         client_caps,
         relay_caps,
@@ -2290,7 +3121,6 @@ fn prepare_capability_context(spec: &InteropSpec) -> Result<CapabilityContext, H
         warnings,
     })
 }
-
 struct HandshakeInputs {
     client_static: [u8; NOISE_SECRET_LEN],
     relay_static: [u8; NOISE_SECRET_LEN],
@@ -2298,17 +3128,34 @@ struct HandshakeInputs {
     relay_nonce: [u8; NOISE_SECRET_LEN],
     resume_hash: Option<Vec<u8>>,
 }
-
+impl HandshakeInputs {
+    fn zeroize_sensitive_fields(&mut self) {
+        self.client_static.zeroize();
+        self.relay_static.zeroize();
+        self.client_nonce.zeroize();
+        self.relay_nonce.zeroize();
+        self.resume_hash.zeroize();
+    }
+}
+impl Drop for HandshakeInputs {
+    fn drop(&mut self) {
+        self.zeroize_sensitive_fields();
+    }
+}
 fn decode_handshake_inputs(spec: &InteropSpec) -> Result<HandshakeInputs, HarnessError> {
     Ok(HandshakeInputs {
         client_static: decode_fixed_hex("client_static_sk_hex", spec.client_static_sk_hex)?,
         relay_static: decode_fixed_hex("relay_static_sk_hex", spec.relay_static_sk_hex)?,
         client_nonce: decode_fixed_hex("client_nonce_hex", spec.client_nonce_hex)?,
         relay_nonce: decode_fixed_hex("relay_nonce_hex", spec.relay_nonce_hex)?,
-        resume_hash: spec.resume_hash_hex.map(decode_hex).transpose()?,
+        resume_hash: spec
+            .resume_hash_hex
+            .map(|hex| {
+                decode_fixed_hex::<TRANSCRIPT_BINDING_LEN>("resume_hash_hex", hex).map(Vec::from)
+            })
+            .transpose()?,
     })
 }
-
 fn build_simulation_params<'a>(
     spec: &InteropSpec,
     capabilities: &'a CapabilityContext,
@@ -2327,8 +3174,10 @@ fn build_simulation_params<'a>(
         sig_id: spec.sig_id,
     }
 }
-
-fn compute_transcript_hash(params: &SimulationParams<'_>, suite: HandshakeSuite) -> [u8; 32] {
+fn compute_transcript_hash(
+    params: &SimulationParams<'_>,
+    suite: HandshakeSuite,
+) -> Result<[u8; 32], HarnessError> {
     TranscriptInputs {
         descriptor_commit: params.descriptor_commit,
         client_nonce: params.client_nonce,
@@ -2341,7 +3190,6 @@ fn compute_transcript_hash(params: &SimulationParams<'_>, suite: HandshakeSuite)
     }
     .compute_hash()
 }
-
 struct SessionArtifacts {
     handshake: HandshakeArtifacts,
     session_key: Vec<u8>,
@@ -2350,7 +3198,20 @@ struct SessionArtifacts {
     forward_shared: Option<Vec<u8>>,
     dual_mix: Option<Vec<u8>>,
 }
-
+impl SessionArtifacts {
+    fn zeroize_sensitive_fields(&mut self) {
+        self.session_key.zeroize();
+        self.session_confirmation.zeroize();
+        self.primary_shared.zeroize();
+        self.forward_shared.zeroize();
+        self.dual_mix.zeroize();
+    }
+}
+impl Drop for SessionArtifacts {
+    fn drop(&mut self) {
+        self.zeroize_sensitive_fields();
+    }
+}
 fn build_session_artifacts(
     spec: &InteropSpec,
     params: &SimulationParams<'_>,
@@ -2366,16 +3227,14 @@ fn build_session_artifacts(
             build_nk3_artifacts(params, transcript_hash, material, warnings)?
         }
     };
-
     let forward_shared = if spec.suite == HandshakeSuite::Nk3PqForwardSecure {
         Some(material.forward_secure_kem.shared_secret.clone())
     } else {
         None
     };
-
     let dual_mix = if spec.suite == HandshakeSuite::Nk3PqForwardSecure {
         Some(expand_material(
-            b"soranet.kem.dual.mix",
+            b"soranet.kem.dual.mix.v1",
             &[
                 material.primary_kem.shared_secret.as_slice(),
                 material.forward_secure_kem.shared_secret.as_slice(),
@@ -2386,25 +3245,23 @@ fn build_session_artifacts(
     } else {
         None
     };
-
     let session_inputs = SessionKeyInputs {
         suite: spec.suite,
         transcript_hash,
+        noise_xx_dh: &material.noise_xx_dh,
         primary_shared: material.primary_kem.shared_secret.as_slice(),
         forward_shared: forward_shared.as_deref(),
     };
     let (session_key, nk2_confirmation) = derive_session_key_and_confirmation(session_inputs)?;
-
     Ok(SessionArtifacts {
         handshake,
-        session_key,
+        session_key: session_key.payload().to_vec(),
         session_confirmation: nk2_confirmation,
         primary_shared: material.primary_kem.shared_secret.clone(),
         forward_shared,
         dual_mix,
     })
 }
-
 fn telemetry_payload_values(artifacts: &HandshakeArtifacts) -> Result<Vec<Value>, HarnessError> {
     let mut telemetry_arr = Vec::new();
     for payload in &artifacts.telemetry_payloads {
@@ -2414,14 +3271,12 @@ fn telemetry_payload_values(artifacts: &HandshakeArtifacts) -> Result<Vec<Value>
     }
     Ok(telemetry_arr)
 }
-
 fn warning_values(warnings: &[CapabilityWarning]) -> Result<Vec<Value>, HarnessError> {
     Ok(warnings
         .iter()
         .map(json::to_value)
         .collect::<Result<Vec<_>, _>>()?)
 }
-
 fn handshake_step_values(artifacts: &HandshakeArtifacts) -> Result<Vec<Value>, HarnessError> {
     Ok(artifacts
         .steps
@@ -2429,11 +3284,9 @@ fn handshake_step_values(artifacts: &HandshakeArtifacts) -> Result<Vec<Value>, H
         .map(json::to_value)
         .collect::<Result<Vec<_>, _>>()?)
 }
-
 fn optional_hex(bytes: Option<&[u8]>) -> Value {
     bytes.map_or(Value::Null, |slice| Value::from(hex::encode(slice)))
 }
-
 fn render_inputs_map(
     spec: &InteropSpec,
     capabilities: &CapabilityContext,
@@ -2449,7 +3302,6 @@ fn render_inputs_map(
         .iter()
         .map(json::to_value)
         .collect::<Result<Vec<_>, _>>()?;
-
     let mut inputs_map = Map::new();
     inputs_map.insert(
         "client_capabilities_hex".to_string(),
@@ -2493,7 +3345,6 @@ fn render_inputs_map(
     );
     Ok(inputs_map)
 }
-
 fn render_outputs_map(
     spec: &InteropSpec,
     transcript_hash: &[u8; 32],
@@ -2504,7 +3355,6 @@ fn render_outputs_map(
     let steps_arr = handshake_step_values(&session.handshake)?;
     let telemetry_arr = telemetry_payload_values(&session.handshake)?;
     let warnings_arr = warning_values(warnings)?;
-
     let mut outputs_map = Map::new();
     outputs_map.insert(
         "transcript_hash_hex".to_string(),
@@ -2547,13 +3397,11 @@ fn render_outputs_map(
     outputs_map.insert("warnings".to_string(), Value::from(warnings_arr));
     Ok(outputs_map)
 }
-
 fn build_interop_value(spec: &InteropSpec) -> Result<Value, HarnessError> {
     let capability_context = prepare_capability_context(spec)?;
     let inputs = decode_handshake_inputs(spec)?;
     let params = build_simulation_params(spec, &capability_context, &inputs);
-    let transcript_hash = compute_transcript_hash(&params, spec.suite);
-
+    let transcript_hash = compute_transcript_hash(&params, spec.suite)?;
     let material = derive_handshake_material(&params, &inputs.client_static, &inputs.relay_static)?;
     let session = build_session_artifacts(
         spec,
@@ -2562,7 +3410,6 @@ fn build_interop_value(spec: &InteropSpec) -> Result<Value, HarnessError> {
         &material,
         &capability_context.warnings,
     )?;
-
     let inputs_map = render_inputs_map(spec, &capability_context, inputs.resume_hash.as_ref())?;
     let outputs_map = render_outputs_map(
         spec,
@@ -2571,7 +3418,6 @@ fn build_interop_value(spec: &InteropSpec) -> Result<Value, HarnessError> {
         &session,
         &capability_context.warnings,
     )?;
-
     let mut root = Map::new();
     root.insert("id".to_string(), Value::from(spec.id));
     root.insert("description".to_string(), Value::from(spec.description));
@@ -2584,10 +3430,8 @@ fn build_interop_value(spec: &InteropSpec) -> Result<Value, HarnessError> {
     root.insert("sig_id".to_string(), Value::from(spec.sig_id));
     root.insert("inputs".to_string(), Value::Object(inputs_map));
     root.insert("outputs".to_string(), Value::Object(outputs_map));
-
     Ok(Value::Object(root))
 }
-
 fn generate_interop_vectors(base: &Path) -> Result<(), HarnessError> {
     for language in INTEROP_LANGUAGES {
         fs::create_dir_all(interop_language_dir(base, language))?;
@@ -2606,7 +3450,6 @@ fn generate_interop_vectors(base: &Path) -> Result<(), HarnessError> {
     }
     Ok(())
 }
-
 fn compare_interop_vectors(temp: &Path, canonical: &Path) -> Result<(), HarnessError> {
     for spec in INTEROP_SPECS {
         for language in INTEROP_LANGUAGES {
@@ -2618,7 +3461,6 @@ fn compare_interop_vectors(temp: &Path, canonical: &Path) -> Result<(), HarnessE
     }
     Ok(())
 }
-
 fn write_fixture(output: &Path, spec: &FixtureSpec) -> Result<(), HarnessError> {
     decode_hex(spec.client_hex)?;
     decode_hex(spec.relay_hex)?;
@@ -2628,18 +3470,15 @@ fn write_fixture(output: &Path, spec: &FixtureSpec) -> Result<(), HarnessError> 
     if let Some(hex) = spec.resume_hash_hex {
         decode_hex(hex)?;
     }
-
     let warnings_values = spec
         .warnings
         .iter()
         .map(|warning| Value::from(*warning))
         .collect::<Vec<_>>();
-
     let expected_alarm_value = spec
         .expected_alarm
         .map(|alarm| signed_alarm_value(spec, alarm, &FIXTURE_RELAY_SIGNATURE_KEY))
         .transpose()?;
-
     let mut map = Map::new();
     map.insert("fixture_id".to_string(), Value::from(spec.id));
     map.insert("description".to_string(), Value::from(spec.description));
@@ -2681,7 +3520,6 @@ fn write_fixture(output: &Path, spec: &FixtureSpec) -> Result<(), HarnessError> 
     );
     map.insert("fixture_signature".to_string(), Value::Null);
     let fixture_json = Value::Object(map);
-
     let path = capability_path(output, spec.id);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -2692,7 +3530,6 @@ fn write_fixture(output: &Path, spec: &FixtureSpec) -> Result<(), HarnessError> 
     println!("wrote {}", canonical_path(&path).display());
     Ok(())
 }
-
 fn write_alarm_fixture(
     output: &Path,
     spec: &FixtureSpec,
@@ -2723,7 +3560,6 @@ fn write_alarm_fixture(
     map.insert("counter".to_string(), Value::from(1u32));
     map.insert("signature".to_string(), Value::Null);
     let json = Value::Object(map);
-
     let path = telemetry_path(output, spec.id);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -2732,7 +3568,6 @@ fn write_alarm_fixture(
     println!("wrote {}", canonical_path(&path).display());
     Ok(())
 }
-
 fn generate_salt_fixtures(dir: &Path) -> Result<(), HarnessError> {
     fs::create_dir_all(dir)?;
     for spec in SALT_FIXTURES {
@@ -2740,7 +3575,6 @@ fn generate_salt_fixtures(dir: &Path) -> Result<(), HarnessError> {
     }
     Ok(())
 }
-
 fn write_salt_fixture(dir: &Path, spec: &SaltFixtureSpec) -> Result<(), HarnessError> {
     let salt = decode_salt_hex(spec.blinded_cid_salt_hex)?;
     let json = salt_announcement_json(&SaltAnnouncementParams {
@@ -2753,7 +3587,6 @@ fn write_salt_fixture(dir: &Path, spec: &SaltFixtureSpec) -> Result<(), HarnessE
         notes: spec.notes,
         signature: None,
     })?;
-
     let path = salt_path(dir, spec.file);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -2762,42 +3595,47 @@ fn write_salt_fixture(dir: &Path, spec: &SaltFixtureSpec) -> Result<(), HarnessE
     println!("wrote {}", canonical_path(&path).display());
     Ok(())
 }
-
 fn capability_path(root: &Path, spec_id: &str) -> PathBuf {
     root.join(format!("{spec_id}.norito.json"))
 }
-
 fn telemetry_path(root: &Path, spec_id: &str) -> PathBuf {
     root.parent()
         .unwrap_or(root)
         .join("telemetry")
         .join(format!("{spec_id}-alarm.norito.json"))
 }
-
 fn salt_dir(capabilities_dir: &Path) -> PathBuf {
     capabilities_dir
         .parent()
         .unwrap_or(capabilities_dir)
         .join("salt")
 }
-
 fn salt_path(root: &Path, file: &str) -> PathBuf {
     root.join(file)
 }
-
 fn canonical_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
-
 fn compare_fixture(expected: &Path, actual: &Path) -> Result<(), HarnessError> {
-    if !actual.exists() {
-        return Err(HarnessError::Validation(format!(
-            "expected fixture {} to exist; run `cargo xtask soranet-fixtures` to regenerate",
-            actual.display()
-        )));
-    }
-    let expected_bytes = fs::read(expected)?;
-    let actual_bytes = fs::read(actual)?;
+    let expected_bytes = read_bounded_direct_fixture(
+        expected,
+        HANDSHAKE_FIXTURE_MAX_BYTES_V1,
+        "expected handshake fixture",
+    )?;
+    let actual_bytes = match read_bounded_direct_fixture(
+        actual,
+        HANDSHAKE_FIXTURE_MAX_BYTES_V1,
+        "generated handshake fixture",
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(HarnessError::Validation(format!(
+                "expected fixture {} to exist; run `cargo xtask soranet-fixtures` to regenerate",
+                actual.display()
+            )));
+        }
+        Err(error) => return Err(error.into()),
+    };
     if expected_bytes != actual_bytes {
         return Err(HarnessError::Validation(format!(
             "fixture {} is out of date; run `cargo xtask soranet-fixtures` to refresh",
@@ -2806,21 +3644,157 @@ fn compare_fixture(expected: &Path, actual: &Path) -> Result<(), HarnessError> {
     }
     Ok(())
 }
+fn read_bounded_direct_fixture(
+    path: &Path,
+    max_bytes: usize,
+    subject: &str,
+) -> io::Result<Vec<u8>> {
+    let named_before = fs::symlink_metadata(path)?;
+    validate_direct_fixture_metadata(&named_before, subject)?;
+    if named_before.len() > max_bytes as u64 {
+        return Err(fixture_too_large(subject, max_bytes));
+    }
 
+    #[cfg(not(any(unix, windows)))]
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "direct handshake fixture loading is unsupported on this platform",
+        ));
+    }
+    #[cfg(any(unix, windows))]
+    let mut file = open_direct_handshake_fixture(path)?;
+    #[cfg(any(unix, windows))]
+    {
+        let opened_before = file.metadata()?;
+        validate_direct_fixture_metadata(&opened_before, subject)?;
+        if !fixture_path_identifies_open_file(path, &named_before, &file)?
+            || opened_before.len() != named_before.len()
+            || opened_before.len() > max_bytes as u64
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{subject} changed while it was opened"),
+            ));
+        }
+        let capacity = usize::try_from(opened_before.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{subject} length cannot be addressed on this platform"),
+            )
+        })?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(capacity)
+            .map_err(|_| io::Error::other(format!("failed to reserve memory for {subject}")))?;
+        let mut bounded_reader = io::Read::take(&mut file, (max_bytes as u64).saturating_add(1));
+        io::Read::read_to_end(&mut bounded_reader, &mut bytes)?;
+        if bytes.len() > max_bytes {
+            return Err(fixture_too_large(subject, max_bytes));
+        }
+
+        let opened_after = file.metadata()?;
+        let named_after = fs::symlink_metadata(path)?;
+        validate_direct_fixture_metadata(&opened_after, subject)?;
+        validate_direct_fixture_metadata(&named_after, subject)?;
+        if !fixture_open_metadata_identifies_same_file(&opened_before, &opened_after)
+            || !fixture_path_identifies_open_file(path, &named_after, &file)?
+            || opened_before.len() != opened_after.len()
+            || opened_after.len() != named_after.len()
+            || opened_after.len() != bytes.len() as u64
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{subject} changed while it was read"),
+            ));
+        }
+        Ok(bytes)
+    }
+}
+fn validate_direct_fixture_metadata(metadata: &fs::Metadata, subject: &str) -> io::Result<()> {
+    if fixture_metadata_is_indirect(metadata) || !metadata.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{subject} must be a direct regular file"),
+        ));
+    }
+    Ok(())
+}
+fn fixture_metadata_is_indirect(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        return metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    }
+    #[cfg(not(windows))]
+    false
+}
+#[cfg(unix)]
+fn fixture_open_metadata_identifies_same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+#[cfg(windows)]
+fn fixture_open_metadata_identifies_same_file(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
+    true
+}
+
+#[cfg(unix)]
+fn open_direct_handshake_fixture(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut options = fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(HANDSHAKE_FIXTURE_O_NOFOLLOW_FLAG);
+    options.open(path)
+}
+
+#[cfg(windows)]
+fn open_direct_handshake_fixture(path: &Path) -> io::Result<fs::File> {
+    super::windows_file_identity::open_direct_file(path)
+}
+
+#[cfg(unix)]
+fn fixture_path_identifies_open_file(
+    _path: &Path,
+    named: &fs::Metadata,
+    opened: &fs::File,
+) -> io::Result<bool> {
+    Ok(fixture_open_metadata_identifies_same_file(
+        named,
+        &opened.metadata()?,
+    ))
+}
+
+#[cfg(windows)]
+fn fixture_path_identifies_open_file(
+    path: &Path,
+    _named: &fs::Metadata,
+    opened: &fs::File,
+) -> io::Result<bool> {
+    super::windows_file_identity::path_identifies_file(path, opened)
+}
+fn fixture_too_large(subject: &str, max_bytes: usize) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{subject} exceeds the {max_bytes}-byte first-release limit"),
+    )
+}
 /// Descriptor commitment used in the reference fixture bundle.
 pub const DEFAULT_DESCRIPTOR_COMMIT: [u8; 32] =
     hex_literal::hex!("76d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f");
-
 /// Default capability vector advertised by clients during the handshake.
 pub const DEFAULT_CLIENT_CAPABILITIES: [u8; 40] = hex_literal::hex!(
-    "0101000201010102000201010104000282030202000200047f100004deadbeef7f110004cafebabe"
+    "0101000201010102000201010104000284050202000200047f100004deadbeef7f110004cafebabe"
 );
-
 /// Default capability vector advertised by relays during the handshake.
 pub const DEFAULT_RELAY_CAPABILITIES: [u8; 73] = hex_literal::hex!(
-    "0101000201010102000201010103002076d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f01040002820302010001010202000200047f12000412345678"
+    "0101000201010102000201010103002076d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f01040002840502010001010202000200047f12000412345678"
 );
-
 /// Parameters controlling the runtime handshake.
 #[derive(Clone)]
 pub struct RuntimeParams<'a> {
@@ -2834,10 +3808,13 @@ pub struct RuntimeParams<'a> {
     pub kem_id: u8,
     /// Signature suite identifier negotiated for the session.
     pub sig_id: u8,
+    /// Exact QUIC ALPN bound into relay authentication.
+    pub transport_alpn: &'a [u8],
+    /// Exact TLS DNS name bound into relay authentication.
+    pub tls_server_name: &'a str,
     /// Optional resume hash carried over from a previous circuit.
     pub resume_hash: Option<&'a [u8]>,
 }
-
 impl RuntimeParams<'_> {
     /// Return the canonical runtime parameters matching the published fixtures.
     #[must_use]
@@ -2846,17 +3823,56 @@ impl RuntimeParams<'_> {
             descriptor_commit: &DEFAULT_DESCRIPTOR_COMMIT,
             client_capabilities: &DEFAULT_CLIENT_CAPABILITIES,
             relay_capabilities: &DEFAULT_RELAY_CAPABILITIES,
-            kem_id: 1,
+            kem_id: MlKemSuite::DEFAULT.kem_id(),
             sig_id: 1,
+            transport_alpn: SORANET_QUIC_ALPN,
+            tls_server_name: DEFAULT_TLS_SERVER_NAME,
             resume_hash: None,
         }
     }
 }
 
+/// Validate one complete runtime handshake configuration before it is installed.
+///
+/// This preflight checks the fixed-width transcript fields, capability syntax,
+/// selected KEM/signature advertisement, suite negotiation, and the mandatory
+/// relay descriptor commitment. It is intended for configuration loaders so a
+/// permanently incompatible policy fails at startup instead of after transport
+/// establishment.
+///
+/// # Errors
+/// Returns an error when any runtime field is malformed, capability negotiation
+/// would abort, or `snnet.transcript_commit` does not match
+/// [`RuntimeParams::descriptor_commit`].
+pub fn validate_runtime_configuration(params: &RuntimeParams<'_>) -> Result<(), HarnessError> {
+    validate_runtime_params(params)?;
+    verify_capabilities_alignment(
+        params.kem_id,
+        params.sig_id,
+        params.client_capabilities,
+        params.relay_capabilities,
+    )?;
+    let relay_capabilities = parse_capabilities(params.relay_capabilities)?;
+    let advertised_descriptor = relay_capabilities
+        .iter()
+        .find(|capability| capability.ty == CAPABILITY_TRANSCRIPT_COMMIT)
+        .ok_or_else(|| {
+            HarnessError::Validation(
+                "relay capability vector must advertise snnet.transcript_commit".to_owned(),
+            )
+        })?;
+    if advertised_descriptor.value.as_slice() != params.descriptor_commit {
+        return Err(HarnessError::Validation(
+            "relay snnet.transcript_commit does not match the configured descriptor commitment"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
 /// Shared handshake outcome containing the derived session key and metadata.
 pub struct SessionSecrets {
-    /// Session key derived from the hybrid handshake (Kyber + X25519 + HKDF).
-    pub session_key: Vec<u8>,
+    /// Session key derived from the hybrid handshake via transcript-bound HKDF.
+    pub session_key: SessionKey,
     /// Transcript hash binding descriptor, nonces, and capability TLVs.
     pub transcript_hash: [u8; 32],
     /// Negotiated handshake suite for the runtime session.
@@ -2866,17 +3882,12 @@ pub struct SessionSecrets {
     /// Optional telemetry payload emitted as part of the handshake.
     pub telemetry_payload: Option<Vec<u8>>,
 }
-
-/// Opaque state retained by the client between `ClientHello` and `ClientFinish`.
-#[allow(dead_code)]
+/// Opaque state retained by the client between its hello and the relay response.
 pub struct ClientState {
     client_nonce: [u8; 32],
     client_ephemeral_secret: StaticSecret,
-    client_ephemeral_public: [u8; 32],
     client_static_secret: StaticSecret,
-    client_static_public: [u8; 32],
     client_kem_secret: Zeroizing<Vec<u8>>,
-    client_kem_public: Vec<u8>,
     forward_kem_secret: Option<Zeroizing<Vec<u8>>>,
     forward_kem_public: Option<Vec<u8>>,
     client_capabilities: Vec<u8>,
@@ -2887,58 +3898,6 @@ pub struct ClientState {
     handshake_suite: HandshakeSuite,
     client_hello: Vec<u8>,
 }
-
-/// Opaque state retained by the relay between `RelayHello` and `ClientFinish`.
-#[allow(dead_code)]
-pub struct RelayState {
-    client_nonce: [u8; 32],
-    client_ephemeral_public: [u8; 32],
-    client_capabilities: Vec<u8>,
-    client_kem_public: Vec<u8>,
-    resume_hash: Option<Vec<u8>>,
-    client_static_public: Option<[u8; 32]>,
-    relay_nonce: [u8; 32],
-    relay_ephemeral_secret: StaticSecret,
-    relay_ephemeral_public: [u8; 32],
-    relay_static_secret: StaticSecret,
-    relay_static_public: [u8; 32],
-    relay_kem_secret: Zeroizing<Vec<u8>>,
-    relay_kem_public: Vec<u8>,
-    /// Shared secret derived when encapsulating to the client.
-    relay_kem_shared: Zeroizing<Vec<u8>>,
-    forward_kem_secret: Option<Zeroizing<Vec<u8>>>,
-    forward_kem_public: Option<Vec<u8>>,
-    forward_kem_shared: Option<Zeroizing<Vec<u8>>>,
-    forward_ciphertext: Option<Vec<u8>>,
-    relay_capabilities: Vec<u8>,
-    descriptor_commit: Vec<u8>,
-    kem_ciphertext: Vec<u8>,
-    transcript_confirm_primary: Option<Vec<u8>>,
-    transcript_confirm_forward: Option<Vec<u8>>,
-    dual_mix: Option<Vec<u8>>,
-    transcript_hash: [u8; 32],
-    kem_id: u8,
-    sig_id: u8,
-    handshake_suite: HandshakeSuite,
-    warnings: Vec<CapabilityWarning>,
-    relay_hello: Vec<u8>,
-    pending_session: Option<SessionSecrets>,
-    requires_client_finish: bool,
-}
-
-impl RelayState {
-    /// Returns `true` if the relay must await a `ClientFinish` frame before the session is usable.
-    pub fn requires_client_finish(&self) -> bool {
-        self.requires_client_finish
-    }
-
-    /// Transcript hash derived during the handshake.
-    #[must_use]
-    pub const fn transcript_hash(&self) -> &[u8; 32] {
-        &self.transcript_hash
-    }
-}
-
 struct ClientHelloMaterials {
     nonce: [u8; 32],
     ephemeral_secret: StaticSecret,
@@ -2948,7 +3907,6 @@ struct ClientHelloMaterials {
     kem_secret: Zeroizing<Vec<u8>>,
     kem_public: Vec<u8>,
 }
-
 impl ClientHelloMaterials {
     fn into_state(
         self,
@@ -2961,15 +3919,11 @@ impl ClientHelloMaterials {
             Some((secret, public)) => (Some(secret), Some(public)),
             None => (None, None),
         };
-
         ClientState {
             client_nonce: self.nonce,
             client_ephemeral_secret: self.ephemeral_secret,
-            client_ephemeral_public: self.ephemeral_public,
             client_static_secret: self.static_secret,
-            client_static_public: self.static_public,
             client_kem_secret: self.kem_secret,
-            client_kem_public: self.kem_public,
             forward_kem_secret,
             forward_kem_public,
             client_capabilities: params.client_capabilities.to_vec(),
@@ -2982,44 +3936,81 @@ impl ClientHelloMaterials {
         }
     }
 }
-
 /// Build the `ClientHello` payload and return the state required for completion.
 ///
 /// # Errors
 /// Returns an error when the configured KEM profile is unsupported or when
 /// constructing the handshake payload fails.
-pub fn build_client_hello<R: CryptoRng + RngCore>(
+pub fn build_client_hello<R: TryCryptoRng>(
     params: &RuntimeParams<'_>,
     rng: &mut R,
 ) -> Result<(Vec<u8>, ClientState), HarnessError> {
+    validate_runtime_params(params)?;
+    let kem_profile = kem_profile(params.kem_id)?;
     let (handshake_suite, _) = verify_capabilities_alignment(
         params.kem_id,
         params.sig_id,
         params.client_capabilities,
         params.relay_capabilities,
     )?;
-    let kem_profile = kem_profile(params.kem_id)?;
-
     let mut client_nonce = [0u8; 32];
-    rng.fill_bytes(&mut client_nonce);
-
-    let mut client_static_bytes = [0u8; NOISE_SECRET_LEN];
-    rng.fill_bytes(&mut client_static_bytes);
-    let client_static_secret = StaticSecret::from(client_static_bytes);
+    fill_random(rng, "building client hello nonce", &mut client_nonce)?;
+    let mut client_static_bytes = Zeroizing::new([0u8; NOISE_SECRET_LEN]);
+    fill_random(
+        rng,
+        "building client static Noise secret",
+        client_static_bytes.as_mut(),
+    )?;
+    reject_repeated_random_material(
+        "building client static Noise secret",
+        client_static_bytes.as_ref(),
+        &[("client nonce", client_nonce.as_slice())],
+    )?;
+    let client_static_secret = StaticSecret::from(*client_static_bytes);
     let client_static_public = X25519PublicKey::from(&client_static_secret).to_bytes();
-
-    let mut client_ephemeral_bytes = [0u8; NOISE_SECRET_LEN];
-    rng.fill_bytes(&mut client_ephemeral_bytes);
-    let client_ephemeral_secret = StaticSecret::from(client_ephemeral_bytes);
+    let mut client_ephemeral_bytes = Zeroizing::new([0u8; NOISE_SECRET_LEN]);
+    fill_random(
+        rng,
+        "building client ephemeral Noise secret",
+        client_ephemeral_bytes.as_mut(),
+    )?;
+    reject_repeated_random_material(
+        "building client ephemeral Noise secret",
+        client_ephemeral_bytes.as_ref(),
+        &[
+            ("client nonce", client_nonce.as_slice()),
+            ("client static Noise secret", client_static_bytes.as_ref()),
+        ],
+    )?;
+    let client_ephemeral_secret = StaticSecret::from(*client_ephemeral_bytes);
     let client_ephemeral_public = X25519PublicKey::from(&client_ephemeral_secret).to_bytes();
-
-    let mut kem_seed = [0u8; 32];
-    rng.fill_bytes(&mut kem_seed);
+    if client_ephemeral_public == client_static_public {
+        return Err(HarnessError::RandomBytes {
+            operation: "building client ephemeral Noise secret",
+            message: "rng produced the same effective client static and ephemeral Noise key"
+                .to_owned(),
+        });
+    }
+    let mut kem_seed = Zeroizing::new([0u8; 32]);
+    fill_random(rng, "building client ML-KEM seed", kem_seed.as_mut())?;
+    reject_repeated_random_material(
+        "building client ML-KEM seed",
+        kem_seed.as_ref(),
+        &[
+            ("client nonce", client_nonce.as_slice()),
+            ("client static Noise secret", client_static_bytes.as_ref()),
+            (
+                "client ephemeral Noise secret",
+                client_ephemeral_bytes.as_ref(),
+            ),
+        ],
+    )?;
     let mut kem_rng = hedged_chacha20_rng(
-        HedgedRngSeed::from_entropy(kem_seed),
+        HedgedRngSeed::from_entropy(*kem_seed),
         b"soranet-handshake:client-kem",
     );
-    let kem_keys = generate_mlkem_keypair(kem_profile.suite(), &mut kem_rng);
+    let kem_keys = generate_mlkem_keypair(kem_profile.suite(), &mut kem_rng)
+        .map_err(|err| HarnessError::Kem(err.to_string()))?;
     let client_kem_public = kem_keys.public_key.clone();
     let client_kem_secret = {
         let secret = kem_keys.secret_key;
@@ -3041,53 +4032,31 @@ pub fn build_client_hello<R: CryptoRng + RngCore>(
         }
     }
 }
-
 fn build_client_hello_nk2(
     params: &RuntimeParams<'_>,
     materials: ClientHelloMaterials,
 ) -> Result<(Vec<u8>, ClientState), HarnessError> {
     let mut client_init = Vec::new();
     client_init.push(HYBRID_CLIENT_HELLO_TYPE);
-    append_len_prefixed(&mut client_init, materials.nonce.as_ref());
+    append_len_prefixed(&mut client_init, materials.nonce.as_ref())?;
     client_init.push(u8::from(HandshakeSuite::Nk2Hybrid));
     client_init.push(params.kem_id);
     client_init.push(params.sig_id);
     client_init.extend_from_slice(materials.ephemeral_public.as_ref());
-    append_len_prefixed(&mut client_init, materials.static_public.as_ref());
-    append_len_prefixed(&mut client_init, materials.kem_public.as_slice());
-    append_len_prefixed(&mut client_init, params.client_capabilities);
+    append_len_prefixed(&mut client_init, materials.static_public.as_ref())?;
+    append_len_prefixed(&mut client_init, materials.kem_public.as_slice())?;
+    append_len_prefixed(&mut client_init, params.client_capabilities)?;
     if let Some(resume) = params.resume_hash {
         client_init.push(1);
-        append_len_prefixed(&mut client_init, resume);
+        append_len_prefixed(&mut client_init, resume)?;
     } else {
         client_init.push(0);
     }
-    let client_body = client_init.clone();
-    let placeholder_hash = [0u8; 32];
-    let static_secret_bytes = materials.static_secret.to_bytes();
-    let client_dilithium = expand_material(
-        b"soranet.sig.dilithium.hybrid.client",
-        &[
-            static_secret_bytes.as_ref(),
-            client_body.as_slice(),
-            placeholder_hash.as_ref(),
-        ],
-        DILITHIUM3_SIGNATURE_LEN,
-    );
-    append_len_prefixed(&mut client_init, client_dilithium.as_slice());
-    let client_ed = derive_ed25519_signature(
-        b"soranet.sig.ed25519.hybrid.client",
-        static_secret_bytes.as_ref(),
-        &[client_body.as_slice(), placeholder_hash.as_ref()],
-    )?;
-    append_len_prefixed(&mut client_init, client_ed.as_ref());
     pad_to_noise_block(&mut client_init);
-
+    validate_handshake_frame_len("NK2 client hello", client_init.len())?;
     let state = materials.into_state(params, HandshakeSuite::Nk2Hybrid, client_init.clone(), None);
-
     Ok((client_init, state))
 }
-
 fn build_client_hello_nk3(
     params: &RuntimeParams<'_>,
     materials: ClientHelloMaterials,
@@ -3101,46 +4070,26 @@ fn build_client_hello_nk3(
         Zeroizing::new(secret.deref().clone())
     };
     let forward_commitment = Sha3_256::digest(forward_public.as_slice()).to_vec();
-
     let mut client_commit = Vec::new();
     client_commit.push(PQFS_CLIENT_COMMIT_TYPE);
-    append_len_prefixed(&mut client_commit, materials.nonce.as_ref());
+    append_len_prefixed(&mut client_commit, materials.nonce.as_ref())?;
     client_commit.push(u8::from(HandshakeSuite::Nk3PqForwardSecure));
     client_commit.push(params.kem_id);
     client_commit.push(params.sig_id);
     client_commit.extend_from_slice(materials.ephemeral_public.as_ref());
-    append_len_prefixed(&mut client_commit, materials.static_public.as_ref());
-    append_len_prefixed(&mut client_commit, materials.kem_public.as_slice());
-    append_len_prefixed(&mut client_commit, forward_public.as_slice());
-    append_len_prefixed(&mut client_commit, params.client_capabilities);
+    append_len_prefixed(&mut client_commit, materials.static_public.as_ref())?;
+    append_len_prefixed(&mut client_commit, materials.kem_public.as_slice())?;
+    append_len_prefixed(&mut client_commit, forward_public.as_slice())?;
+    append_len_prefixed(&mut client_commit, params.client_capabilities)?;
     if let Some(resume) = params.resume_hash {
         client_commit.push(1);
-        append_len_prefixed(&mut client_commit, resume);
+        append_len_prefixed(&mut client_commit, resume)?;
     } else {
         client_commit.push(0);
     }
-    append_len_prefixed(&mut client_commit, forward_commitment.as_slice());
-    let client_body = client_commit.clone();
-    let placeholder_hash = [0u8; 32];
-    let static_secret_bytes = materials.static_secret.to_bytes();
-    let client_dilithium = expand_material(
-        b"soranet.sig.dilithium.pqfs.client",
-        &[
-            static_secret_bytes.as_ref(),
-            client_body.as_slice(),
-            placeholder_hash.as_ref(),
-        ],
-        DILITHIUM3_SIGNATURE_LEN,
-    );
-    append_len_prefixed(&mut client_commit, client_dilithium.as_slice());
-    let client_ed = derive_ed25519_signature(
-        b"soranet.sig.ed25519.pqfs.client",
-        static_secret_bytes.as_ref(),
-        &[client_body.as_slice(), placeholder_hash.as_ref()],
-    )?;
-    append_len_prefixed(&mut client_commit, client_ed.as_ref());
+    append_len_prefixed(&mut client_commit, forward_commitment.as_slice())?;
     pad_to_noise_block(&mut client_commit);
-
+    validate_handshake_frame_len("NK3 client hello", client_commit.len())?;
     let forward_bundle = Some((forward_secret, forward_public.clone()));
     let state = materials.into_state(
         params,
@@ -3148,10 +4097,8 @@ fn build_client_hello_nk3(
         client_commit.clone(),
         forward_bundle,
     );
-
     Ok((client_commit, state))
 }
-
 #[cfg(test)]
 fn fixture_noise_state() -> RelayNoiseState {
     let static_secret = StaticSecret::from([0x11; NOISE_SECRET_LEN]);
@@ -3166,59 +4113,47 @@ fn fixture_noise_state() -> RelayNoiseState {
         static_public,
     }
 }
-
 #[cfg(test)]
-fn fixture_kem_artifacts(
-    public: &[u8],
-    secret: &[u8],
-    shared: &[u8],
-    ciphertext: &[u8],
-) -> RuntimeKemArtifacts {
+fn fixture_kem_artifacts(shared: &[u8], ciphertext: &[u8]) -> RuntimeKemArtifacts {
     RuntimeKemArtifacts {
-        relay_public: public.to_vec(),
-        relay_secret: Zeroizing::new(secret.to_vec()),
         shared_secret: Zeroizing::new(shared.to_vec()),
         ciphertext: ciphertext.to_vec(),
     }
 }
-
-#[allow(dead_code)]
 struct HybridRelayParsed {
     relay_nonce: [u8; 32],
     relay_ephemeral_pub: [u8; NOISE_SECRET_LEN],
     relay_static_pub: [u8; NOISE_SECRET_LEN],
     relay_capabilities: Vec<u8>,
     descriptor_commit: Vec<u8>,
-    relay_kem_public: Vec<u8>,
     kem_ciphertext: Vec<u8>,
     confirmation: Vec<u8>,
     transcript_hash: [u8; 32],
+    signed_relay_body: Vec<u8>,
+    relay_authentication: RelayAuthenticationSignaturesV1,
 }
-
-#[allow(dead_code)]
 struct PqfsRelayParsed {
     relay_nonce: [u8; 32],
     relay_ephemeral_pub: [u8; NOISE_SECRET_LEN],
     relay_static_pub: [u8; NOISE_SECRET_LEN],
     relay_capabilities: Vec<u8>,
     descriptor_commit: Vec<u8>,
-    primary_relay_public: Vec<u8>,
     primary_ciphertext: Vec<u8>,
-    forward_relay_public: Vec<u8>,
     forward_ciphertext: Vec<u8>,
     primary_confirmation: Vec<u8>,
     forward_confirmation: Vec<u8>,
     transcript_hash: [u8; 32],
     forward_commitment: Vec<u8>,
     dual_mix: Vec<u8>,
+    signed_relay_body: Vec<u8>,
+    relay_authentication: RelayAuthenticationSignaturesV1,
 }
-
-#[allow(dead_code)]
 fn parse_hybrid_relay_response(
     relay_message: &[u8],
     expected_descriptor: &[u8],
     kem_suite: MlKemSuite,
 ) -> Result<HybridRelayParsed, HarnessError> {
+    validate_handshake_frame_len("hybrid relay response", relay_message.len())?;
     let mut cursor = MessageCursor::new(relay_message);
     let msg_type = cursor.read_u8()?;
     if msg_type != HYBRID_RELAY_RESPONSE_TYPE {
@@ -3226,7 +4161,6 @@ fn parse_hybrid_relay_response(
             "expected hybrid relay response type ({HYBRID_RELAY_RESPONSE_TYPE:#04x}), got {msg_type:#04x}"
         )));
     }
-
     let relay_nonce_bytes = cursor.read_len_prefixed()?;
     if relay_nonce_bytes.len() != 32 {
         return Err(HarnessError::Validation(
@@ -3235,25 +4169,11 @@ fn parse_hybrid_relay_response(
     }
     let mut relay_nonce = [0u8; 32];
     relay_nonce.copy_from_slice(relay_nonce_bytes);
-
-    let relay_ephemeral_bytes = cursor.read_len_prefixed()?;
-    if relay_ephemeral_bytes.len() != NOISE_SECRET_LEN {
-        return Err(HarnessError::Validation(
-            "relay ephemeral key must be 32 bytes".to_string(),
-        ));
-    }
-    let mut relay_ephemeral_pub = [0u8; NOISE_SECRET_LEN];
-    relay_ephemeral_pub.copy_from_slice(relay_ephemeral_bytes);
-
+    let relay_ephemeral_pub =
+        decode_noise_public_key("relay ephemeral key", cursor.read_len_prefixed()?)?;
     let relay_static_bytes = cursor.read_len_prefixed()?.to_vec();
-    if relay_static_bytes.len() != NOISE_SECRET_LEN {
-        return Err(HarnessError::Validation(
-            "relay static key must be 32 bytes".to_string(),
-        ));
-    }
-    let mut relay_static_pub = [0u8; NOISE_SECRET_LEN];
-    relay_static_pub.copy_from_slice(&relay_static_bytes);
-
+    let relay_static_pub = decode_noise_public_key("relay static key", &relay_static_bytes)?;
+    validate_distinct_noise_public_keys("relay", &relay_ephemeral_pub, &relay_static_pub)?;
     let relay_capabilities = cursor.read_len_prefixed()?.to_vec();
     let descriptor_commit = cursor.read_len_prefixed()?.to_vec();
     if descriptor_commit.as_slice() != expected_descriptor {
@@ -3263,49 +4183,45 @@ fn parse_hybrid_relay_response(
             hex::encode(&descriptor_commit)
         )));
     }
-
-    let relay_kem_public = cursor.read_len_prefixed()?.to_vec();
-    validate_mlkem_public_key(kem_suite, &relay_kem_public)
-        .map_err(|err| HarnessError::Kem(err.to_string()))?;
-
     let kem_ciphertext = cursor.read_len_prefixed()?.to_vec();
     validate_mlkem_ciphertext(kem_suite, &kem_ciphertext)
         .map_err(|err| HarnessError::Kem(err.to_string()))?;
-
     let confirmation = cursor.read_len_prefixed()?.to_vec();
-
+    validate_exact_field_len(
+        "relay confirmation",
+        &confirmation,
+        kem_suite.shared_secret_len(),
+    )?;
     let transcript_bytes = cursor.read_len_prefixed()?.to_vec();
-    if transcript_bytes.len() != 32 {
-        return Err(HarnessError::Validation(
-            "transcript hash must be 32 bytes".to_string(),
-        ));
-    }
+    validate_exact_field_len("transcript hash", &transcript_bytes, TRANSCRIPT_BINDING_LEN)?;
     let mut transcript_hash = [0u8; 32];
     transcript_hash.copy_from_slice(&transcript_bytes);
-
-    let _relay_dilithium_sig = cursor.read_len_prefixed()?;
-    let _relay_ed_sig = cursor.read_len_prefixed()?;
-    let _padding = cursor.remaining_slice();
-
+    let signed_relay_body = relay_message[..cursor.pos].to_vec();
+    let relay_authentication = read_relay_authentication(&mut cursor)?;
+    validate_noise_padding(
+        "hybrid relay response",
+        relay_message.len(),
+        cursor.remaining_slice(),
+    )?;
     Ok(HybridRelayParsed {
         relay_nonce,
         relay_ephemeral_pub,
         relay_static_pub,
         relay_capabilities,
         descriptor_commit,
-        relay_kem_public,
         kem_ciphertext,
         confirmation,
         transcript_hash,
+        signed_relay_body,
+        relay_authentication,
     })
 }
-
-#[allow(dead_code)]
 fn parse_pqfs_relay_response(
     relay_message: &[u8],
     expected_descriptor: &[u8],
     kem_suite: MlKemSuite,
 ) -> Result<PqfsRelayParsed, HarnessError> {
+    validate_handshake_frame_len("pqfs relay response", relay_message.len())?;
     let mut cursor = MessageCursor::new(relay_message);
     let msg_type = cursor.read_u8()?;
     if msg_type != PQFS_RELAY_RESPONSE_TYPE {
@@ -3313,7 +4229,6 @@ fn parse_pqfs_relay_response(
             "expected pqfs relay response type ({PQFS_RELAY_RESPONSE_TYPE:#04x}), got {msg_type:#04x}"
         )));
     }
-
     let relay_nonce_bytes = cursor.read_len_prefixed()?;
     if relay_nonce_bytes.len() != 32 {
         return Err(HarnessError::Validation(
@@ -3322,25 +4237,11 @@ fn parse_pqfs_relay_response(
     }
     let mut relay_nonce = [0u8; 32];
     relay_nonce.copy_from_slice(relay_nonce_bytes);
-
-    let relay_ephemeral_bytes = cursor.read_len_prefixed()?;
-    if relay_ephemeral_bytes.len() != NOISE_SECRET_LEN {
-        return Err(HarnessError::Validation(
-            "relay ephemeral key must be 32 bytes".to_string(),
-        ));
-    }
-    let mut relay_ephemeral_pub = [0u8; NOISE_SECRET_LEN];
-    relay_ephemeral_pub.copy_from_slice(relay_ephemeral_bytes);
-
+    let relay_ephemeral_pub =
+        decode_noise_public_key("relay ephemeral key", cursor.read_len_prefixed()?)?;
     let relay_static_bytes = cursor.read_len_prefixed()?.to_vec();
-    if relay_static_bytes.len() != NOISE_SECRET_LEN {
-        return Err(HarnessError::Validation(
-            "relay static key must be 32 bytes".to_string(),
-        ));
-    }
-    let mut relay_static_pub = [0u8; NOISE_SECRET_LEN];
-    relay_static_pub.copy_from_slice(&relay_static_bytes);
-
+    let relay_static_pub = decode_noise_public_key("relay static key", &relay_static_bytes)?;
+    validate_distinct_noise_public_keys("relay", &relay_ephemeral_pub, &relay_static_pub)?;
     let relay_capabilities = cursor.read_len_prefixed()?.to_vec();
     let descriptor_commit = cursor.read_len_prefixed()?.to_vec();
     if descriptor_commit.as_slice() != expected_descriptor {
@@ -3350,115 +4251,130 @@ fn parse_pqfs_relay_response(
             hex::encode(&descriptor_commit)
         )));
     }
-
-    let primary_relay_public = cursor.read_len_prefixed()?.to_vec();
-    validate_mlkem_public_key(kem_suite, &primary_relay_public)
-        .map_err(|err| HarnessError::Kem(err.to_string()))?;
     let primary_ciphertext = cursor.read_len_prefixed()?.to_vec();
     validate_mlkem_ciphertext(kem_suite, &primary_ciphertext)
-        .map_err(|err| HarnessError::Kem(err.to_string()))?;
-
-    let forward_relay_public = cursor.read_len_prefixed()?.to_vec();
-    validate_mlkem_public_key(kem_suite, &forward_relay_public)
         .map_err(|err| HarnessError::Kem(err.to_string()))?;
     let forward_ciphertext = cursor.read_len_prefixed()?.to_vec();
     validate_mlkem_ciphertext(kem_suite, &forward_ciphertext)
         .map_err(|err| HarnessError::Kem(err.to_string()))?;
-
     let primary_confirmation = cursor.read_len_prefixed()?.to_vec();
     let forward_confirmation = cursor.read_len_prefixed()?.to_vec();
-
+    validate_exact_field_len(
+        "primary relay confirmation",
+        &primary_confirmation,
+        kem_suite.shared_secret_len(),
+    )?;
+    validate_exact_field_len(
+        "forward relay confirmation",
+        &forward_confirmation,
+        kem_suite.shared_secret_len(),
+    )?;
     let transcript_bytes = cursor.read_len_prefixed()?.to_vec();
-    if transcript_bytes.len() != 32 {
-        return Err(HarnessError::Validation(
-            "transcript hash must be 32 bytes".to_string(),
-        ));
-    }
+    validate_exact_field_len("transcript hash", &transcript_bytes, TRANSCRIPT_BINDING_LEN)?;
     let mut transcript_hash = [0u8; 32];
     transcript_hash.copy_from_slice(&transcript_bytes);
-
     let forward_commitment = cursor.read_len_prefixed()?.to_vec();
     let dual_mix = cursor.read_len_prefixed()?.to_vec();
-
-    let _relay_dilithium_sig = cursor.read_len_prefixed()?;
-    let _relay_ed_sig = cursor.read_len_prefixed()?;
-    let _padding = cursor.remaining_slice();
-
+    validate_exact_field_len(
+        "forward commitment",
+        &forward_commitment,
+        TRANSCRIPT_BINDING_LEN,
+    )?;
+    validate_exact_field_len("dual mix", &dual_mix, kem_suite.shared_secret_len())?;
+    let signed_relay_body = relay_message[..cursor.pos].to_vec();
+    let relay_authentication = read_relay_authentication(&mut cursor)?;
+    validate_noise_padding(
+        "pqfs relay response",
+        relay_message.len(),
+        cursor.remaining_slice(),
+    )?;
     Ok(PqfsRelayParsed {
         relay_nonce,
         relay_ephemeral_pub,
         relay_static_pub,
         relay_capabilities,
         descriptor_commit,
-        primary_relay_public,
         primary_ciphertext,
-        forward_relay_public,
         forward_ciphertext,
         primary_confirmation,
         forward_confirmation,
         transcript_hash,
         forward_commitment,
         dual_mix,
+        signed_relay_body,
+        relay_authentication,
     })
 }
-
 /// Consume the relay response and derive the session key for the negotiated suite.
 ///
 /// # Errors
 /// Returns an error when the relay message is malformed, negotiates unsupported
 /// capabilities, or cryptographic verification fails during the handshake.
-pub fn client_handle_relay_hello<R: CryptoRng + RngCore>(
+pub fn client_handle_relay_hello(
     state: ClientState,
     relay_hello: &[u8],
-    _key_pair: &KeyPair,
-    _params: &RuntimeParams<'_>,
-    _rng: &mut R,
-) -> Result<(Option<Vec<u8>>, SessionSecrets), HarnessError> {
+    relay_authentication: &RelayAuthenticationVerifierV1,
+    params: &RuntimeParams<'_>,
+) -> Result<SessionSecrets, HarnessError> {
+    validate_runtime_params(params)?;
     match state.handshake_suite {
-        HandshakeSuite::Nk2Hybrid => handle_nk2_client_finish(state, relay_hello),
-        HandshakeSuite::Nk3PqForwardSecure => handle_nk3_client_finish(state, relay_hello),
+        HandshakeSuite::Nk2Hybrid => {
+            handle_nk2_relay_response(state, relay_hello, relay_authentication, params)
+        }
+        HandshakeSuite::Nk3PqForwardSecure => {
+            handle_nk3_relay_response(state, relay_hello, relay_authentication, params)
+        }
     }
 }
-
-fn handle_nk2_client_finish(
+fn handle_nk2_relay_response(
     state: ClientState,
     relay_message: &[u8],
-) -> Result<(Option<Vec<u8>>, SessionSecrets), HarnessError> {
+    relay_authentication: &RelayAuthenticationVerifierV1,
+    params: &RuntimeParams<'_>,
+) -> Result<SessionSecrets, HarnessError> {
     let ClientState {
         client_nonce,
+        client_ephemeral_secret,
+        client_static_secret,
         client_kem_secret,
         client_capabilities,
         descriptor_commit,
         resume_hash,
         kem_id,
         sig_id,
+        client_hello,
         ..
     } = state;
-
     let profile = kem_profile(kem_id)?;
     let parsed = parse_hybrid_relay_response(relay_message, &descriptor_commit, profile.suite())?;
-
-    let client_caps = parse_capabilities(&client_capabilities)?;
-    let relay_caps = parse_capabilities(&parsed.relay_capabilities)?;
-    let HandshakeSuiteNegotiation {
-        selected,
-        mut warnings,
-    } = negotiate_handshake_suite_with_telemetry(&client_caps, &relay_caps, kem_id, sig_id)?;
-    warnings.extend(diff_capabilities(&client_caps, &relay_caps));
+    verify_relay_authentication(
+        HandshakeSuite::Nk2Hybrid,
+        &client_hello,
+        &parsed.signed_relay_body,
+        &parsed.transcript_hash,
+        &parsed.relay_authentication,
+        relay_authentication,
+        params.transport_alpn,
+        params.tls_server_name,
+    )?;
+    let (selected, _) = verify_capabilities_alignment(
+        kem_id,
+        sig_id,
+        &client_capabilities,
+        &parsed.relay_capabilities,
+    )?;
     if selected != HandshakeSuite::Nk2Hybrid {
-        warnings.push(suite_warning(format!(
+        let warning = suite_warning(format!(
             "relay negotiated {} but NK2 Hybrid response was received",
             selected.label()
-        )));
-    }
-    if !warnings.is_empty() {
-        let telemetry = build_telemetry_payload(kem_id, sig_id, &warnings).ok();
+        ));
+        let telemetry =
+            build_telemetry_payload(kem_id, sig_id, std::slice::from_ref(&warning)).ok();
         return Err(HarnessError::Downgrade {
-            warnings,
+            warnings: vec![warning],
             telemetry,
         });
     }
-
     let transcript_inputs = TranscriptInputs {
         descriptor_commit: parsed.descriptor_commit.as_slice(),
         client_nonce: client_nonce.as_slice(),
@@ -3469,76 +4385,66 @@ fn handle_nk2_client_finish(
         handshake_suite: HandshakeSuite::Nk2Hybrid,
         resume_hash: resume_hash.as_deref(),
     };
-    let transcript = transcript_inputs.compute_hash();
+    let transcript = transcript_inputs.compute_hash()?;
     if transcript != parsed.transcript_hash {
         return Err(HarnessError::Validation(
             "relay transcript hash mismatch in NK2 handshake".to_string(),
         ));
     }
-
+    let noise_xx_dh = derive_client_noise_xx_dh(
+        &client_ephemeral_secret,
+        &client_static_secret,
+        &parsed.relay_ephemeral_pub,
+        &parsed.relay_static_pub,
+    )?;
     let shared_secret = decapsulate_mlkem(
         profile.suite(),
         client_kem_secret.as_ref(),
         &parsed.kem_ciphertext,
     )
     .map_err(|err| HarnessError::Kem(err.to_string()))?;
-
     let (session_key, confirmation) = derive_session_key_and_confirmation(SessionKeyInputs {
         suite: HandshakeSuite::Nk2Hybrid,
         transcript_hash: &transcript,
+        noise_xx_dh: &noise_xx_dh,
         primary_shared: shared_secret.as_bytes(),
         forward_shared: None,
     })?;
-
-    if confirmation != parsed.confirmation {
-        return Err(HarnessError::Validation(format!(
-            "relay confirmation mismatch in NK2 handshake (expected {}, got {})",
-            hex::encode(&parsed.confirmation),
-            hex::encode(&confirmation)
-        )));
+    if !constant_time_bytes_eq(&confirmation, &parsed.confirmation) {
+        return Err(HarnessError::Validation(
+            "relay confirmation mismatch in NK2 handshake".to_owned(),
+        ));
     }
-
-    Ok((
-        None,
-        SessionSecrets {
-            session_key,
-            transcript_hash: transcript,
-            handshake_suite: HandshakeSuite::Nk2Hybrid,
-            warnings: Vec::new(),
-            telemetry_payload: None,
-        },
-    ))
+    Ok(SessionSecrets {
+        session_key,
+        transcript_hash: transcript,
+        handshake_suite: HandshakeSuite::Nk2Hybrid,
+        warnings: Vec::new(),
+        telemetry_payload: None,
+    })
 }
-
 fn ensure_nk3_negotiation(
     client_capabilities: &[u8],
     relay_capabilities: &[u8],
     kem_id: u8,
     sig_id: u8,
 ) -> Result<(), HarnessError> {
-    let client_caps = parse_capabilities(client_capabilities)?;
-    let relay_caps = parse_capabilities(relay_capabilities)?;
-    let HandshakeSuiteNegotiation {
-        selected,
-        mut warnings,
-    } = negotiate_handshake_suite_with_telemetry(&client_caps, &relay_caps, kem_id, sig_id)?;
-    warnings.extend(diff_capabilities(&client_caps, &relay_caps));
+    let (selected, _) =
+        verify_capabilities_alignment(kem_id, sig_id, client_capabilities, relay_capabilities)?;
     if selected != HandshakeSuite::Nk3PqForwardSecure {
-        warnings.push(suite_warning(format!(
+        let warning = suite_warning(format!(
             "relay negotiated {} but NK3 PQ-FS response was received",
             selected.label()
-        )));
+        ));
+        let telemetry =
+            build_telemetry_payload(kem_id, sig_id, std::slice::from_ref(&warning)).ok();
+        return Err(HarnessError::Downgrade {
+            warnings: vec![warning],
+            telemetry,
+        });
     }
-    if warnings.is_empty() {
-        return Ok(());
-    }
-    let telemetry = build_telemetry_payload(kem_id, sig_id, &warnings).ok();
-    Err(HarnessError::Downgrade {
-        warnings,
-        telemetry,
-    })
+    Ok(())
 }
-
 fn compute_nk3_transcript(
     parsed: &PqfsRelayParsed,
     client_nonce: &[u8; 32],
@@ -3557,7 +4463,7 @@ fn compute_nk3_transcript(
         handshake_suite: HandshakeSuite::Nk3PqForwardSecure,
         resume_hash,
     };
-    let transcript = transcript_inputs.compute_hash();
+    let transcript = transcript_inputs.compute_hash()?;
     if transcript != parsed.transcript_hash {
         return Err(HarnessError::Validation(
             "relay transcript hash mismatch in NK3 handshake".to_string(),
@@ -3565,7 +4471,6 @@ fn compute_nk3_transcript(
     }
     Ok(transcript)
 }
-
 fn decapsulate_nk3_secrets(
     suite: MlKemSuite,
     client_secret: &Zeroizing<Vec<u8>>,
@@ -3580,62 +4485,54 @@ fn decapsulate_nk3_secrets(
             "forward commitment mismatch in NK3 handshake".to_string(),
         ));
     }
-
     let primary_shared =
         decapsulate_mlkem(suite, client_secret.as_ref(), &parsed.primary_ciphertext)
             .map_err(|err| HarnessError::Kem(err.to_string()))?;
     let forward_shared =
         decapsulate_mlkem(suite, forward_secret.as_ref(), &parsed.forward_ciphertext)
             .map_err(|err| HarnessError::Kem(err.to_string()))?;
-
     let expected_primary_confirmation = compute_kem_confirmation(
         NK3_PRIMARY_CONFIRM_LABEL,
         primary_shared.as_bytes(),
         transcript,
     )?;
-    if expected_primary_confirmation != parsed.primary_confirmation {
-        return Err(HarnessError::Validation(format!(
-            "primary confirmation mismatch in NK3 handshake (expected {}, got {})",
-            hex::encode(&parsed.primary_confirmation),
-            hex::encode(&expected_primary_confirmation)
-        )));
+    if !constant_time_bytes_eq(&expected_primary_confirmation, &parsed.primary_confirmation) {
+        return Err(HarnessError::Validation(
+            "primary confirmation mismatch in NK3 handshake".to_owned(),
+        ));
     }
-
     let expected_forward_confirmation = compute_kem_confirmation(
         NK3_FORWARD_CONFIRM_LABEL,
         forward_shared.as_bytes(),
         transcript,
     )?;
-    if expected_forward_confirmation != parsed.forward_confirmation {
-        return Err(HarnessError::Validation(format!(
-            "forward confirmation mismatch in NK3 handshake (expected {}, got {})",
-            hex::encode(&parsed.forward_confirmation),
-            hex::encode(&expected_forward_confirmation)
-        )));
+    if !constant_time_bytes_eq(&expected_forward_confirmation, &parsed.forward_confirmation) {
+        return Err(HarnessError::Validation(
+            "forward confirmation mismatch in NK3 handshake".to_owned(),
+        ));
     }
-
     let expected_dual_mix = compute_dual_mix(
         primary_shared.as_bytes(),
         forward_shared.as_bytes(),
         transcript,
     );
-    if expected_dual_mix != parsed.dual_mix {
-        return Err(HarnessError::Validation(format!(
-            "dual-mix mismatch in NK3 handshake (expected {}, got {})",
-            hex::encode(&parsed.dual_mix),
-            hex::encode(&expected_dual_mix)
-        )));
+    if !constant_time_bytes_eq(&expected_dual_mix, &parsed.dual_mix) {
+        return Err(HarnessError::Validation(
+            "dual-mix mismatch in NK3 handshake".to_owned(),
+        ));
     }
-
     Ok((primary_shared, forward_shared))
 }
-
-fn handle_nk3_client_finish(
+fn handle_nk3_relay_response(
     state: ClientState,
     relay_message: &[u8],
-) -> Result<(Option<Vec<u8>>, SessionSecrets), HarnessError> {
+    relay_authentication: &RelayAuthenticationVerifierV1,
+    params: &RuntimeParams<'_>,
+) -> Result<SessionSecrets, HarnessError> {
     let ClientState {
         client_nonce,
+        client_ephemeral_secret,
+        client_static_secret,
         client_kem_secret,
         forward_kem_secret,
         forward_kem_public,
@@ -3644,26 +4541,33 @@ fn handle_nk3_client_finish(
         resume_hash,
         kem_id,
         sig_id,
+        client_hello,
         ..
     } = state;
-
     let forward_kem_secret = forward_kem_secret.ok_or_else(|| {
         HarnessError::Validation("forward ML-KEM secret missing in NK3 handshake".to_string())
     })?;
     let forward_public = forward_kem_public.ok_or_else(|| {
         HarnessError::Validation("forward ML-KEM public key missing in NK3 handshake".to_string())
     })?;
-
     let profile = kem_profile(kem_id)?;
     let parsed = parse_pqfs_relay_response(relay_message, &descriptor_commit, profile.suite())?;
-
+    verify_relay_authentication(
+        HandshakeSuite::Nk3PqForwardSecure,
+        &client_hello,
+        &parsed.signed_relay_body,
+        &parsed.transcript_hash,
+        &parsed.relay_authentication,
+        relay_authentication,
+        params.transport_alpn,
+        params.tls_server_name,
+    )?;
     ensure_nk3_negotiation(
         &client_capabilities,
         &parsed.relay_capabilities,
         kem_id,
         sig_id,
     )?;
-
     let transcript = compute_nk3_transcript(
         &parsed,
         &client_nonce,
@@ -3672,7 +4576,12 @@ fn handle_nk3_client_finish(
         sig_id,
         resume_hash.as_deref(),
     )?;
-
+    let noise_xx_dh = derive_client_noise_xx_dh(
+        &client_ephemeral_secret,
+        &client_static_secret,
+        &parsed.relay_ephemeral_pub,
+        &parsed.relay_static_pub,
+    )?;
     let (primary_shared, forward_shared) = decapsulate_nk3_secrets(
         profile.suite(),
         &client_kem_secret,
@@ -3681,27 +4590,22 @@ fn handle_nk3_client_finish(
         &parsed,
         &transcript,
     )?;
-
     let (session_key, _final_confirmation) =
         derive_session_key_and_confirmation(SessionKeyInputs {
             suite: HandshakeSuite::Nk3PqForwardSecure,
             transcript_hash: &transcript,
+            noise_xx_dh: &noise_xx_dh,
             primary_shared: primary_shared.as_bytes(),
             forward_shared: Some(forward_shared.as_bytes()),
         })?;
-
-    Ok((
-        None,
-        SessionSecrets {
-            session_key,
-            transcript_hash: transcript,
-            handshake_suite: HandshakeSuite::Nk3PqForwardSecure,
-            warnings: Vec::new(),
-            telemetry_payload: None,
-        },
-    ))
+    Ok(SessionSecrets {
+        session_key,
+        transcript_hash: transcript,
+        handshake_suite: HandshakeSuite::Nk3PqForwardSecure,
+        warnings: Vec::new(),
+        telemetry_payload: None,
+    })
 }
-
 struct ClientHelloParsed {
     client_nonce: [u8; 32],
     handshake_suite: HandshakeSuite,
@@ -3715,25 +4619,45 @@ struct ClientHelloParsed {
     client_capabilities: Vec<u8>,
     resume_hash: Option<Vec<u8>>,
 }
-
 fn parse_client_hello(
     client_hello: &[u8],
     expected_resume: Option<&[u8]>,
 ) -> Result<ClientHelloParsed, HarnessError> {
+    let parsed = parse_client_hello_unbound(client_hello)?;
+    validate_client_resume_hash(parsed.resume_hash.as_deref(), expected_resume)?;
+    Ok(parsed)
+}
+fn parse_client_hello_unbound(client_hello: &[u8]) -> Result<ClientHelloParsed, HarnessError> {
+    validate_handshake_frame_len("client hello", client_hello.len())?;
     let mut cursor = MessageCursor::new(client_hello);
     let msg_type = cursor.read_u8()?;
     match msg_type {
-        HYBRID_CLIENT_HELLO_TYPE => parse_client_hello_nk2(cursor, expected_resume),
-        PQFS_CLIENT_COMMIT_TYPE => parse_client_hello_nk3(cursor, expected_resume),
+        HYBRID_CLIENT_HELLO_TYPE => parse_client_hello_nk2(cursor),
+        PQFS_CLIENT_COMMIT_TYPE => parse_client_hello_nk3(cursor),
         other => Err(HarnessError::Validation(format!(
             "unexpected client hello message type {other:#04x}"
         ))),
     }
 }
-
+fn validate_client_resume_hash(
+    actual_resume: Option<&[u8]>,
+    expected_resume: Option<&[u8]>,
+) -> Result<(), HarnessError> {
+    match (expected_resume, actual_resume) {
+        (Some(expected), Some(actual)) if !constant_time_bytes_eq(actual, expected) => Err(
+            HarnessError::Validation("client resume hash mismatch".to_string()),
+        ),
+        (Some(_), None) => Err(HarnessError::Validation(
+            "client omitted required resume hash".to_string(),
+        )),
+        (None, Some(_)) => Err(HarnessError::Validation(
+            "client supplied unexpected resume hash".to_string(),
+        )),
+        _ => Ok(()),
+    }
+}
 fn parse_client_hello_nk2(
     mut cursor: MessageCursor<'_>,
-    expected_resume: Option<&[u8]>,
 ) -> Result<ClientHelloParsed, HarnessError> {
     let client_nonce_bytes = cursor.read_len_prefixed()?;
     if client_nonce_bytes.len() != 32 {
@@ -3743,7 +4667,11 @@ fn parse_client_hello_nk2(
     }
     let mut client_nonce = [0u8; 32];
     client_nonce.copy_from_slice(client_nonce_bytes);
-
+    if client_nonce.iter().all(|byte| *byte == 0) {
+        return Err(HarnessError::Validation(
+            "client nonce must not be all zero".to_string(),
+        ));
+    }
     let suite_byte = cursor.read_u8()?;
     let handshake_suite = HandshakeSuite::try_from(suite_byte)?;
     if handshake_suite != HandshakeSuite::Nk2Hybrid {
@@ -3751,56 +4679,21 @@ fn parse_client_hello_nk2(
             "client advertised unsupported NK2 suite id {suite_byte:#04x}"
         )));
     }
-
     let kem_id = cursor.read_u8()?;
     let sig_id = cursor.read_u8()?;
-
-    let mut client_ephemeral_public = [0u8; NOISE_SECRET_LEN];
-    client_ephemeral_public.copy_from_slice(cursor.read_exact(NOISE_SECRET_LEN)?);
-
+    let client_ephemeral_public =
+        decode_noise_public_key("client ephemeral key", cursor.read_exact(NOISE_SECRET_LEN)?)?;
     let client_static_bytes = cursor.read_len_prefixed()?.to_vec();
-    if client_static_bytes.len() != NOISE_SECRET_LEN {
-        return Err(HarnessError::Validation(
-            "client static key must be 32 bytes".to_string(),
-        ));
-    }
-    let mut client_static_public = [0u8; NOISE_SECRET_LEN];
-    client_static_public.copy_from_slice(&client_static_bytes);
-
+    let client_static_public = decode_noise_public_key("client static key", &client_static_bytes)?;
+    validate_distinct_noise_public_keys("client", &client_ephemeral_public, &client_static_public)?;
     let client_kem_public = cursor.read_len_prefixed()?.to_vec();
     let client_capabilities = cursor.read_len_prefixed()?.to_vec();
-    let resume_flag = cursor.read_u8()?;
-    let resume_hash = if resume_flag == 1 {
-        Some(cursor.read_len_prefixed()?.to_vec())
-    } else {
-        None
-    };
-
-    match (expected_resume, resume_hash.as_deref()) {
-        (Some(expected), Some(actual)) if actual != expected => {
-            return Err(HarnessError::Validation(format!(
-                "client resume hash mismatch (expected {}, got {})",
-                hex::encode(expected),
-                hex::encode(actual)
-            )));
-        }
-        (Some(_), None) => {
-            return Err(HarnessError::Validation(
-                "client omitted required resume hash".to_string(),
-            ));
-        }
-        (None, Some(_)) => {
-            return Err(HarnessError::Validation(
-                "client supplied unexpected resume hash".to_string(),
-            ));
-        }
-        _ => {}
-    }
-
-    let _dilithium = cursor.read_len_prefixed()?;
-    let _ed = cursor.read_len_prefixed()?;
-    let _padding = cursor.remaining_slice();
-
+    let resume_hash = read_optional_resume_hash(&mut cursor)?;
+    validate_noise_padding(
+        "nk2 client hello",
+        cursor.buf.len(),
+        cursor.remaining_slice(),
+    )?;
     Ok(ClientHelloParsed {
         client_nonce,
         handshake_suite,
@@ -3815,10 +4708,8 @@ fn parse_client_hello_nk2(
         resume_hash,
     })
 }
-
 fn parse_client_hello_nk3(
     mut cursor: MessageCursor<'_>,
-    expected_resume: Option<&[u8]>,
 ) -> Result<ClientHelloParsed, HarnessError> {
     let client_nonce_bytes = cursor.read_len_prefixed()?;
     if client_nonce_bytes.len() != 32 {
@@ -3828,7 +4719,11 @@ fn parse_client_hello_nk3(
     }
     let mut client_nonce = [0u8; 32];
     client_nonce.copy_from_slice(client_nonce_bytes);
-
+    if client_nonce.iter().all(|byte| *byte == 0) {
+        return Err(HarnessError::Validation(
+            "client nonce must not be all zero".to_string(),
+        ));
+    }
     let suite_byte = cursor.read_u8()?;
     let handshake_suite = HandshakeSuite::try_from(suite_byte)?;
     if handshake_suite != HandshakeSuite::Nk3PqForwardSecure {
@@ -3836,58 +4731,28 @@ fn parse_client_hello_nk3(
             "client advertised unsupported NK3 suite id {suite_byte:#04x}"
         )));
     }
-
     let kem_id = cursor.read_u8()?;
     let sig_id = cursor.read_u8()?;
-
-    let mut client_ephemeral_public = [0u8; NOISE_SECRET_LEN];
-    client_ephemeral_public.copy_from_slice(cursor.read_exact(NOISE_SECRET_LEN)?);
-
+    let client_ephemeral_public =
+        decode_noise_public_key("client ephemeral key", cursor.read_exact(NOISE_SECRET_LEN)?)?;
     let client_static_bytes = cursor.read_len_prefixed()?.to_vec();
-    if client_static_bytes.len() != NOISE_SECRET_LEN {
-        return Err(HarnessError::Validation(
-            "client static key must be 32 bytes".to_string(),
-        ));
-    }
-    let mut client_static_public = [0u8; NOISE_SECRET_LEN];
-    client_static_public.copy_from_slice(&client_static_bytes);
-
+    let client_static_public = decode_noise_public_key("client static key", &client_static_bytes)?;
+    validate_distinct_noise_public_keys("client", &client_ephemeral_public, &client_static_public)?;
     let client_kem_public = cursor.read_len_prefixed()?.to_vec();
     let forward_kem_public = cursor.read_len_prefixed()?.to_vec();
     let client_capabilities = cursor.read_len_prefixed()?.to_vec();
-    let resume_flag = cursor.read_u8()?;
-    let resume_hash = if resume_flag == 1 {
-        Some(cursor.read_len_prefixed()?.to_vec())
-    } else {
-        None
-    };
-
-    match (expected_resume, resume_hash.as_deref()) {
-        (Some(expected), Some(actual)) if actual != expected => {
-            return Err(HarnessError::Validation(format!(
-                "client resume hash mismatch (expected {}, got {})",
-                hex::encode(expected),
-                hex::encode(actual)
-            )));
-        }
-        (Some(_), None) => {
-            return Err(HarnessError::Validation(
-                "client omitted required resume hash".to_string(),
-            ));
-        }
-        (None, Some(_)) => {
-            return Err(HarnessError::Validation(
-                "client supplied unexpected resume hash".to_string(),
-            ));
-        }
-        _ => {}
-    }
-
+    let resume_hash = read_optional_resume_hash(&mut cursor)?;
     let forward_commitment = cursor.read_len_prefixed()?.to_vec();
-    let _dilithium = cursor.read_len_prefixed()?;
-    let _ed = cursor.read_len_prefixed()?;
-    let _padding = cursor.remaining_slice();
-
+    validate_exact_field_len(
+        "forward commitment",
+        &forward_commitment,
+        TRANSCRIPT_BINDING_LEN,
+    )?;
+    validate_noise_padding(
+        "nk3 client hello",
+        cursor.buf.len(),
+        cursor.remaining_slice(),
+    )?;
     Ok(ClientHelloParsed {
         client_nonce,
         handshake_suite,
@@ -3902,7 +4767,6 @@ fn parse_client_hello_nk3(
         resume_hash,
     })
 }
-
 struct RelayNoiseState {
     nonce: [u8; 32],
     ephemeral_secret: StaticSecret,
@@ -3910,60 +4774,75 @@ struct RelayNoiseState {
     static_secret: StaticSecret,
     static_public: [u8; NOISE_SECRET_LEN],
 }
-
 impl RelayNoiseState {
-    fn generate<R: CryptoRng + RngCore>(rng: &mut R) -> Self {
+    fn generate<R: TryCryptoRng>(rng: &mut R) -> Result<Self, HarnessError> {
         let mut nonce = [0u8; 32];
-        rng.fill_bytes(&mut nonce);
-
-        let mut ephemeral_bytes = [0u8; NOISE_SECRET_LEN];
-        rng.fill_bytes(&mut ephemeral_bytes);
-        let ephemeral_secret = StaticSecret::from(ephemeral_bytes);
+        fill_random(rng, "building relay nonce", &mut nonce)?;
+        let mut ephemeral_bytes = Zeroizing::new([0u8; NOISE_SECRET_LEN]);
+        fill_random(
+            rng,
+            "building relay ephemeral Noise secret",
+            ephemeral_bytes.as_mut(),
+        )?;
+        reject_repeated_random_material(
+            "building relay ephemeral Noise secret",
+            ephemeral_bytes.as_ref(),
+            &[("relay nonce", nonce.as_slice())],
+        )?;
+        let ephemeral_secret = StaticSecret::from(*ephemeral_bytes);
         let ephemeral_public = X25519PublicKey::from(&ephemeral_secret).to_bytes();
-
-        let mut static_bytes = [0u8; NOISE_SECRET_LEN];
-        rng.fill_bytes(&mut static_bytes);
-        let static_secret = StaticSecret::from(static_bytes);
+        let mut static_bytes = Zeroizing::new([0u8; NOISE_SECRET_LEN]);
+        fill_random(
+            rng,
+            "building relay static Noise secret",
+            static_bytes.as_mut(),
+        )?;
+        reject_repeated_random_material(
+            "building relay static Noise secret",
+            static_bytes.as_ref(),
+            &[
+                ("relay nonce", nonce.as_slice()),
+                ("relay ephemeral Noise secret", ephemeral_bytes.as_ref()),
+            ],
+        )?;
+        let static_secret = StaticSecret::from(*static_bytes);
         let static_public = X25519PublicKey::from(&static_secret).to_bytes();
-
-        Self {
+        if static_public == ephemeral_public {
+            return Err(HarnessError::RandomBytes {
+                operation: "building relay static Noise secret",
+                message: "rng produced the same effective relay static and ephemeral Noise key"
+                    .to_owned(),
+            });
+        }
+        Ok(Self {
             nonce,
             ephemeral_secret,
             ephemeral_public,
             static_secret,
             static_public,
-        }
+        })
     }
 }
-
+/// Relay-side result of encapsulating directly to a client-provided ML-KEM key.
+///
+/// The two-flight protocol has no relay ML-KEM public-key slot: generating an
+/// unrelated key pair here would add unused protocol material.
 struct RuntimeKemArtifacts {
-    relay_public: Vec<u8>,
-    relay_secret: Zeroizing<Vec<u8>>,
     shared_secret: Zeroizing<Vec<u8>>,
     ciphertext: Vec<u8>,
 }
-
 impl RuntimeKemArtifacts {
     fn encapsulate(suite: MlKemSuite, client_public: &[u8]) -> Result<Self, HarnessError> {
         validate_mlkem_public_key(suite, client_public)
             .map_err(|err| HarnessError::Kem(err.to_string()))?;
-        let soranet_pq::MlKemKeyPair {
-            public_key: relay_public,
-            secret_key: relay_secret_raw,
-        } = generate_mlkem_keypair_from_os(suite)
-            .map_err(|err| HarnessError::Kem(err.to_string()))?;
-        let relay_secret = Zeroizing::new(relay_secret_raw.deref().clone());
         let (shared_secret, ciphertext) = encapsulate_mlkem_from_os(suite, client_public)
             .map_err(|err| HarnessError::Kem(err.to_string()))?;
         Ok(Self {
-            relay_public,
-            relay_secret,
             shared_secret: Zeroizing::new(shared_secret.as_bytes().to_vec()),
             ciphertext: ciphertext.as_bytes().to_vec(),
         })
     }
 }
-
 fn ensure_kem_profile(
     params: &RuntimeParams<'_>,
     requested: u8,
@@ -3976,7 +4855,6 @@ fn ensure_kem_profile(
     }
     kem_profile(requested)
 }
-
 fn verify_capabilities_alignment(
     kem_id: u8,
     sig_id: u8,
@@ -3990,6 +4868,34 @@ fn verify_capabilities_alignment(
         mut warnings,
     } = negotiate_handshake_suite_with_telemetry(&client_caps, &relay_caps, kem_id, sig_id)?;
     warnings.extend(diff_capabilities(&client_caps, &relay_caps));
+    push_selected_capability_warning(
+        &mut warnings,
+        "client",
+        &client_caps,
+        CAPABILITY_PQKEM,
+        kem_id,
+    );
+    push_selected_capability_warning(
+        &mut warnings,
+        "relay",
+        &relay_caps,
+        CAPABILITY_PQKEM,
+        kem_id,
+    );
+    push_selected_capability_warning(
+        &mut warnings,
+        "client",
+        &client_caps,
+        CAPABILITY_PQSIG,
+        sig_id,
+    );
+    push_selected_capability_warning(
+        &mut warnings,
+        "relay",
+        &relay_caps,
+        CAPABILITY_PQSIG,
+        sig_id,
+    );
     if warnings.is_empty() {
         Ok((selected, warnings))
     } else {
@@ -4000,13 +4906,12 @@ fn verify_capabilities_alignment(
         })
     }
 }
-
 fn compute_relay_transcript(
     parsed: &ClientHelloParsed,
     relay_nonce: &[u8; 32],
     params: &RuntimeParams<'_>,
     handshake_suite: HandshakeSuite,
-) -> [u8; 32] {
+) -> Result<[u8; 32], HarnessError> {
     TranscriptInputs {
         descriptor_commit: params.descriptor_commit,
         client_nonce: parsed.client_nonce.as_slice(),
@@ -4019,8 +4924,6 @@ fn compute_relay_transcript(
     }
     .compute_hash()
 }
-
-#[allow(dead_code)]
 fn build_hybrid_relay_response(
     client_init: &[u8],
     params: &RuntimeParams<'_>,
@@ -4028,41 +4931,33 @@ fn build_hybrid_relay_response(
     primary: &RuntimeKemArtifacts,
     confirmation: &[u8],
     transcript: &[u8; 32],
+    relay_authentication: &RelayAuthenticationSignerV1,
 ) -> Result<Vec<u8>, HarnessError> {
     let mut relay_response = Vec::new();
     relay_response.push(HYBRID_RELAY_RESPONSE_TYPE);
-    append_len_prefixed(&mut relay_response, &noise.nonce);
-    append_len_prefixed(&mut relay_response, &noise.ephemeral_public);
-    append_len_prefixed(&mut relay_response, &noise.static_public);
-    append_len_prefixed(&mut relay_response, params.relay_capabilities);
-    append_len_prefixed(&mut relay_response, params.descriptor_commit);
-    append_len_prefixed(&mut relay_response, &primary.relay_public);
-    append_len_prefixed(&mut relay_response, &primary.ciphertext);
-    append_len_prefixed(&mut relay_response, confirmation);
-    append_len_prefixed(&mut relay_response, transcript.as_ref());
-
+    append_len_prefixed(&mut relay_response, &noise.nonce)?;
+    append_len_prefixed(&mut relay_response, &noise.ephemeral_public)?;
+    append_len_prefixed(&mut relay_response, &noise.static_public)?;
+    append_len_prefixed(&mut relay_response, params.relay_capabilities)?;
+    append_len_prefixed(&mut relay_response, params.descriptor_commit)?;
+    append_len_prefixed(&mut relay_response, &primary.ciphertext)?;
+    append_len_prefixed(&mut relay_response, confirmation)?;
+    append_len_prefixed(&mut relay_response, transcript.as_ref())?;
     let relay_body = relay_response.clone();
-    let relay_dilithium = expand_material(
-        b"soranet.sig.dilithium.hybrid.relay",
-        &[
-            noise.static_secret.to_bytes().as_ref(),
-            client_init,
-            relay_body.as_slice(),
-            transcript.as_ref(),
-        ],
-        DILITHIUM3_SIGNATURE_LEN,
-    );
-    append_len_prefixed(&mut relay_response, &relay_dilithium);
-    let relay_ed = derive_ed25519_signature(
-        b"soranet.sig.ed25519.hybrid.relay",
-        noise.static_secret.to_bytes().as_ref(),
-        &[client_init, relay_body.as_slice(), transcript.as_ref()],
+    append_relay_authentication(
+        &mut relay_response,
+        HandshakeSuite::Nk2Hybrid,
+        client_init,
+        relay_body.as_slice(),
+        transcript,
+        relay_authentication,
+        params.transport_alpn,
+        params.tls_server_name,
     )?;
-    append_len_prefixed(&mut relay_response, &relay_ed);
     pad_to_noise_block(&mut relay_response);
+    validate_handshake_frame_len("NK2 relay response", relay_response.len())?;
     Ok(relay_response)
 }
-
 /// Aggregates the inputs needed to serialize a PQFS relay response.
 struct PqfsRelayResponseInputs<'ctx> {
     client_commit: &'ctx [u8],
@@ -4075,9 +4970,8 @@ struct PqfsRelayResponseInputs<'ctx> {
     transcript: &'ctx [u8; 32],
     forward_commitment: &'ctx [u8],
     dual_mix: &'ctx [u8],
+    relay_authentication: &'ctx RelayAuthenticationSignerV1,
 }
-
-#[allow(dead_code)]
 fn build_pqfs_relay_response(
     inputs: &PqfsRelayResponseInputs<'_>,
 ) -> Result<Vec<u8>, HarnessError> {
@@ -4085,153 +4979,69 @@ fn build_pqfs_relay_response(
     let params = inputs.params;
     let primary = inputs.primary;
     let forward = inputs.forward;
-
     let mut relay_response = Vec::new();
     relay_response.push(PQFS_RELAY_RESPONSE_TYPE);
-    append_len_prefixed(&mut relay_response, &noise.nonce);
-    append_len_prefixed(&mut relay_response, &noise.ephemeral_public);
-    append_len_prefixed(&mut relay_response, &noise.static_public);
-    append_len_prefixed(&mut relay_response, params.relay_capabilities);
-    append_len_prefixed(&mut relay_response, params.descriptor_commit);
-    append_len_prefixed(&mut relay_response, &primary.relay_public);
-    append_len_prefixed(&mut relay_response, &primary.ciphertext);
-    append_len_prefixed(&mut relay_response, &forward.relay_public);
-    append_len_prefixed(&mut relay_response, &forward.ciphertext);
-    append_len_prefixed(&mut relay_response, inputs.primary_confirmation);
-    append_len_prefixed(&mut relay_response, inputs.forward_confirmation);
-    append_len_prefixed(&mut relay_response, inputs.transcript.as_ref());
-    append_len_prefixed(&mut relay_response, inputs.forward_commitment);
-    append_len_prefixed(&mut relay_response, inputs.dual_mix);
-
+    append_len_prefixed(&mut relay_response, &noise.nonce)?;
+    append_len_prefixed(&mut relay_response, &noise.ephemeral_public)?;
+    append_len_prefixed(&mut relay_response, &noise.static_public)?;
+    append_len_prefixed(&mut relay_response, params.relay_capabilities)?;
+    append_len_prefixed(&mut relay_response, params.descriptor_commit)?;
+    append_len_prefixed(&mut relay_response, &primary.ciphertext)?;
+    append_len_prefixed(&mut relay_response, &forward.ciphertext)?;
+    append_len_prefixed(&mut relay_response, inputs.primary_confirmation)?;
+    append_len_prefixed(&mut relay_response, inputs.forward_confirmation)?;
+    append_len_prefixed(&mut relay_response, inputs.transcript.as_ref())?;
+    append_len_prefixed(&mut relay_response, inputs.forward_commitment)?;
+    append_len_prefixed(&mut relay_response, inputs.dual_mix)?;
     let relay_body = relay_response.clone();
-    let relay_dilithium = expand_material(
-        b"soranet.sig.dilithium.pqfs.relay",
-        &[
-            noise.static_secret.to_bytes().as_ref(),
-            inputs.client_commit,
-            relay_body.as_slice(),
-            inputs.transcript.as_ref(),
-        ],
-        DILITHIUM3_SIGNATURE_LEN,
-    );
-    append_len_prefixed(&mut relay_response, &relay_dilithium);
-    let relay_ed = derive_ed25519_signature(
-        b"soranet.sig.ed25519.pqfs.relay",
-        noise.static_secret.to_bytes().as_ref(),
-        &[
-            inputs.client_commit,
-            relay_body.as_slice(),
-            inputs.transcript.as_ref(),
-        ],
+    append_relay_authentication(
+        &mut relay_response,
+        HandshakeSuite::Nk3PqForwardSecure,
+        inputs.client_commit,
+        relay_body.as_slice(),
+        inputs.transcript,
+        inputs.relay_authentication,
+        params.transport_alpn,
+        params.tls_server_name,
     )?;
-    append_len_prefixed(&mut relay_response, &relay_ed);
     pad_to_noise_block(&mut relay_response);
+    validate_handshake_frame_len("NK3 relay response", relay_response.len())?;
     Ok(relay_response)
 }
-
-struct RelayStateInputs<'params, 'runtime> {
-    parsed: ClientHelloParsed,
-    params: &'params RuntimeParams<'runtime>,
-    noise: RelayNoiseState,
-    kem: RuntimeKemArtifacts,
-    transcript: [u8; 32],
-    handshake_suite: HandshakeSuite,
-    warnings: Vec<CapabilityWarning>,
-    relay_hello: Vec<u8>,
-}
-
-fn assemble_relay_state(inputs: RelayStateInputs<'_, '_>) -> RelayState {
-    let RelayStateInputs {
-        parsed,
-        params,
-        noise,
-        kem,
-        transcript,
-        handshake_suite,
-        warnings,
-        relay_hello,
-    } = inputs;
-
-    let ClientHelloParsed {
-        client_nonce,
-        client_static_public,
-        kem_id,
-        sig_id,
-        client_ephemeral_public,
-        client_kem_public,
-        client_capabilities,
-        resume_hash,
-        ..
-    } = parsed;
-
-    RelayState {
-        client_nonce,
-        client_ephemeral_public,
-        client_capabilities,
-        client_kem_public,
-        resume_hash,
-        client_static_public,
-        relay_nonce: noise.nonce,
-        relay_ephemeral_secret: noise.ephemeral_secret,
-        relay_ephemeral_public: noise.ephemeral_public,
-        relay_static_secret: noise.static_secret,
-        relay_static_public: noise.static_public,
-        relay_kem_secret: kem.relay_secret,
-        relay_kem_public: kem.relay_public,
-        relay_kem_shared: kem.shared_secret,
-        forward_kem_secret: None,
-        forward_kem_public: None,
-        forward_kem_shared: None,
-        forward_ciphertext: None,
-        relay_capabilities: params.relay_capabilities.to_vec(),
-        descriptor_commit: params.descriptor_commit.to_vec(),
-        kem_ciphertext: kem.ciphertext,
-        transcript_confirm_primary: None,
-        transcript_confirm_forward: None,
-        dual_mix: None,
-        transcript_hash: transcript,
-        kem_id,
-        sig_id,
-        handshake_suite,
-        warnings,
-        relay_hello,
-        pending_session: None,
-        requires_client_finish: false,
-    }
-}
-
-#[allow(dead_code)]
-fn process_nk2_client_hello<R: CryptoRng + RngCore>(
+fn process_nk2_client_hello<R: TryCryptoRng>(
     client_init: &[u8],
-    parsed: ClientHelloParsed,
+    parsed: &ClientHelloParsed,
     params: &RuntimeParams<'_>,
     rng: &mut R,
     kem_suite: MlKemSuite,
-) -> Result<(Vec<u8>, RelayState), HarnessError> {
-    if parsed.client_static_public.is_none() {
-        return Err(HarnessError::Validation(
-            "NK2 handshake requires client static key".into(),
-        ));
-    }
+    relay_authentication: &RelayAuthenticationSignerV1,
+) -> Result<(Vec<u8>, SessionSecrets), HarnessError> {
+    let client_static_public = parsed.client_static_public.ok_or_else(|| {
+        HarnessError::Validation("NK2 handshake requires client static key".into())
+    })?;
     let client_forward = parsed.forward_kem_public.clone();
     if client_forward.is_some() {
         return Err(HarnessError::Validation(
             "NK2 handshake must not include forward KEM payload".into(),
         ));
     }
-
-    let noise = RelayNoiseState::generate(rng);
+    let noise = RelayNoiseState::generate(rng)?;
+    let noise_xx_dh = derive_relay_noise_xx_dh(
+        &noise.ephemeral_secret,
+        &noise.static_secret,
+        &parsed.client_ephemeral_public,
+        &client_static_public,
+    )?;
     let primary = RuntimeKemArtifacts::encapsulate(kem_suite, &parsed.client_kem_public)?;
     let transcript =
-        compute_relay_transcript(&parsed, &noise.nonce, params, HandshakeSuite::Nk2Hybrid);
-
+        compute_relay_transcript(parsed, &noise.nonce, params, HandshakeSuite::Nk2Hybrid)?;
     let (session_key, confirmation) = derive_session_key_and_confirmation(SessionKeyInputs {
         suite: HandshakeSuite::Nk2Hybrid,
         transcript_hash: &transcript,
+        noise_xx_dh: &noise_xx_dh,
         primary_shared: primary.shared_secret.as_ref(),
         forward_shared: None,
     })?;
-
     let relay_response = build_hybrid_relay_response(
         client_init,
         params,
@@ -4239,40 +5049,26 @@ fn process_nk2_client_hello<R: CryptoRng + RngCore>(
         &primary,
         &confirmation,
         &transcript,
+        relay_authentication,
     )?;
-
-    let mut state = assemble_relay_state(RelayStateInputs {
-        parsed,
-        params,
-        noise,
-        kem: primary,
-        transcript,
-        handshake_suite: HandshakeSuite::Nk2Hybrid,
-        warnings: Vec::new(),
-        relay_hello: relay_response.clone(),
-    });
-    state.transcript_confirm_primary = Some(confirmation.clone());
-    state.pending_session = Some(SessionSecrets {
+    let session = SessionSecrets {
         session_key,
         transcript_hash: transcript,
         handshake_suite: HandshakeSuite::Nk2Hybrid,
         warnings: Vec::new(),
         telemetry_payload: None,
-    });
-    state.requires_client_finish = false;
-
-    Ok((relay_response, state))
+    };
+    Ok((relay_response, session))
 }
-
 /// Required payloads carried by the NK3 client hello message.
 struct Nk3HandshakeRequirements {
+    client_static_public: [u8; NOISE_SECRET_LEN],
     forward_public: Vec<u8>,
     forward_commitment: Vec<u8>,
 }
-
 impl Nk3HandshakeRequirements {
     fn collect(parsed: &ClientHelloParsed) -> Result<Self, HarnessError> {
-        let _client_static_public = parsed.client_static_public.ok_or_else(|| {
+        let client_static_public = parsed.client_static_public.ok_or_else(|| {
             HarnessError::Validation("NK3 handshake requires client static key".into())
         })?;
         let forward_public = parsed.forward_kem_public.clone().ok_or_else(|| {
@@ -4282,19 +5078,18 @@ impl Nk3HandshakeRequirements {
             HarnessError::Validation("NK3 handshake requires forward commitment".into())
         })?;
         Ok(Self {
+            client_static_public,
             forward_public,
             forward_commitment,
         })
     }
 }
-
 /// ML-KEM confirmation tags and dual-mix secret derived for NK3.
 struct Nk3ConfirmationBundle {
     primary: Vec<u8>,
     forward: Vec<u8>,
     dual_mix: Vec<u8>,
 }
-
 impl Nk3ConfirmationBundle {
     fn derive(
         primary_shared: &[u8],
@@ -4313,41 +5108,42 @@ impl Nk3ConfirmationBundle {
         })
     }
 }
-
-#[allow(dead_code)]
-fn process_nk3_client_hello<R: CryptoRng + RngCore>(
+fn process_nk3_client_hello<R: TryCryptoRng>(
     client_commit: &[u8],
-    parsed: ClientHelloParsed,
+    parsed: &ClientHelloParsed,
     params: &RuntimeParams<'_>,
     rng: &mut R,
     kem_suite: MlKemSuite,
-) -> Result<(Vec<u8>, RelayState), HarnessError> {
-    let requirements = Nk3HandshakeRequirements::collect(&parsed)?;
-
-    let noise = RelayNoiseState::generate(rng);
+    relay_authentication: &RelayAuthenticationSignerV1,
+) -> Result<(Vec<u8>, SessionSecrets), HarnessError> {
+    let requirements = Nk3HandshakeRequirements::collect(parsed)?;
+    let noise = RelayNoiseState::generate(rng)?;
+    let noise_xx_dh = derive_relay_noise_xx_dh(
+        &noise.ephemeral_secret,
+        &noise.static_secret,
+        &parsed.client_ephemeral_public,
+        &requirements.client_static_public,
+    )?;
     let primary = RuntimeKemArtifacts::encapsulate(kem_suite, &parsed.client_kem_public)?;
     let forward = RuntimeKemArtifacts::encapsulate(kem_suite, &requirements.forward_public)?;
-
     let transcript = compute_relay_transcript(
-        &parsed,
+        parsed,
         &noise.nonce,
         params,
         HandshakeSuite::Nk3PqForwardSecure,
-    );
-
+    )?;
     let confirmations = Nk3ConfirmationBundle::derive(
         primary.shared_secret.as_ref(),
         forward.shared_secret.as_ref(),
         &transcript,
     )?;
-
     let (session_key, _) = derive_session_key_and_confirmation(SessionKeyInputs {
         suite: HandshakeSuite::Nk3PqForwardSecure,
         transcript_hash: &transcript,
+        noise_xx_dh: &noise_xx_dh,
         primary_shared: primary.shared_secret.as_ref(),
         forward_shared: Some(forward.shared_secret.as_ref()),
     })?;
-
     let response_inputs = PqfsRelayResponseInputs {
         client_commit,
         params,
@@ -4359,59 +5155,54 @@ fn process_nk3_client_hello<R: CryptoRng + RngCore>(
         transcript: &transcript,
         forward_commitment: requirements.forward_commitment.as_slice(),
         dual_mix: confirmations.dual_mix.as_slice(),
+        relay_authentication,
     };
     let relay_response = build_pqfs_relay_response(&response_inputs)?;
-
-    let mut state = assemble_relay_state(RelayStateInputs {
-        parsed,
-        params,
-        noise,
-        kem: primary,
-        transcript,
-        handshake_suite: HandshakeSuite::Nk3PqForwardSecure,
-        warnings: Vec::new(),
-        relay_hello: relay_response.clone(),
-    });
-
-    let RuntimeKemArtifacts {
-        relay_public: forward_relay_public,
-        relay_secret: forward_relay_secret,
-        shared_secret: forward_shared_secret,
-        ciphertext: forward_ciphertext,
-    } = forward;
-
-    state.forward_kem_secret = Some(forward_relay_secret);
-    state.forward_kem_public = Some(forward_relay_public);
-    state.forward_kem_shared = Some(forward_shared_secret);
-    state.forward_ciphertext = Some(forward_ciphertext);
-    state.transcript_confirm_primary = Some(confirmations.primary.clone());
-    state.transcript_confirm_forward = Some(confirmations.forward.clone());
-    state.dual_mix = Some(confirmations.dual_mix.clone());
-    state.pending_session = Some(SessionSecrets {
+    let session = SessionSecrets {
         session_key,
         transcript_hash: transcript,
         handshake_suite: HandshakeSuite::Nk3PqForwardSecure,
         warnings: Vec::new(),
         telemetry_payload: None,
-    });
-    state.requires_client_finish = false;
-
-    Ok((relay_response, state))
+    };
+    Ok((relay_response, session))
 }
-
-/// Parse an incoming `ClientHello` and craft the `RelayHello` response.
+/// Parse an incoming `ClientHello` for bounded relay-side admission preflight.
+///
+/// The parser validates the canonical NK2/NK3 frame shape, padding, fixed-size
+/// fields, Noise public keys, and aggregate frame bound. It intentionally does
+/// not validate ML-KEM public material, which remains behind admission controls
+/// in [`process_client_hello`]. Resume-hash policy is likewise enforced by the
+/// full handshake once the relay has resolved any authenticated resume binding.
+///
+/// # Errors
+/// Returns an error when the frame is malformed or contains invalid cheap-to-
+/// validate handshake material.
+pub fn inspect_client_hello(client_hello: &[u8]) -> Result<ClientHelloMetadata, HarnessError> {
+    let parsed = parse_client_hello_unbound(client_hello)?;
+    Ok(ClientHelloMetadata {
+        handshake_suite: parsed.handshake_suite,
+        kem_id: parsed.kem_id,
+        sig_id: parsed.sig_id,
+        client_capabilities: parsed.client_capabilities,
+        resume_hash: parsed.resume_hash,
+    })
+}
+/// Parse an incoming `ClientHello`, craft the relay response, and derive the relay session.
 ///
 /// # Errors
 /// Returns an error when the client message is malformed, capabilities are
 /// incompatible, or cryptographic material fails validation.
-pub fn process_client_hello<R: CryptoRng + RngCore>(
+pub fn process_client_hello<R: TryCryptoRng>(
     client_hello: &[u8],
     params: &RuntimeParams<'_>,
-    _key_pair: &KeyPair,
+    relay_authentication: &RelayAuthenticationSignerV1,
     rng: &mut R,
-) -> Result<(Vec<u8>, RelayState), HarnessError> {
+) -> Result<(Vec<u8>, SessionSecrets), HarnessError> {
+    validate_runtime_params(params)?;
     let parsed = parse_client_hello(client_hello, params.resume_hash)?;
     let profile = ensure_kem_profile(params, parsed.kem_id)?;
+    validate_client_kem_publics(&parsed, profile.suite())?;
     let (negotiated_suite, _warnings) = verify_capabilities_alignment(
         parsed.kem_id,
         parsed.sig_id,
@@ -4432,36 +5223,78 @@ pub fn process_client_hello<R: CryptoRng + RngCore>(
             telemetry,
         });
     }
-
     match parsed.handshake_suite {
-        HandshakeSuite::Nk2Hybrid => {
-            process_nk2_client_hello(client_hello, parsed, params, rng, profile.suite())
-        }
-        HandshakeSuite::Nk3PqForwardSecure => {
-            process_nk3_client_hello(client_hello, parsed, params, rng, profile.suite())
-        }
+        HandshakeSuite::Nk2Hybrid => process_nk2_client_hello(
+            client_hello,
+            &parsed,
+            params,
+            rng,
+            profile.suite(),
+            relay_authentication,
+        ),
+        HandshakeSuite::Nk3PqForwardSecure => process_nk3_client_hello(
+            client_hello,
+            &parsed,
+            params,
+            rng,
+            profile.suite(),
+            relay_authentication,
+        ),
     }
 }
-
-/// Finalise the relay side of the handshake after the relay response is sent.
-///
-/// # Errors
-/// Returns an error if the handshake expects a client-finish message.
-pub fn relay_finalize_handshake(
-    state: RelayState,
-    _client_finish: &[u8],
-    _key_pair: &KeyPair,
-) -> Result<SessionSecrets, HarnessError> {
-    if !state.requires_client_finish {
-        return state
-            .pending_session
-            .ok_or_else(|| HarnessError::Validation("handshake already finalised".into()));
+fn validate_runtime_params(params: &RuntimeParams<'_>) -> Result<(), HarnessError> {
+    validate_transcript_field_len("descriptor commitment", params.descriptor_commit)?;
+    validate_len_prefixed_field_len("client capability vector", params.client_capabilities)?;
+    validate_len_prefixed_field_len("relay capability vector", params.relay_capabilities)?;
+    if params.transport_alpn.is_empty() || params.transport_alpn.len() > u8::MAX.into() {
+        return Err(HarnessError::Validation(
+            "transport ALPN must contain between 1 and 255 bytes".to_owned(),
+        ));
     }
-    Err(HarnessError::Validation(
-        "client-finish handshakes are no longer supported".into(),
-    ))
+    super::certificate::validate_tls_server_name(params.tls_server_name).map_err(|error| {
+        HarnessError::Validation(format!("invalid TLS server name binding: {error}"))
+    })?;
+    if let Some(resume_hash) = params.resume_hash {
+        validate_transcript_field_len("resume hash", resume_hash)?;
+    }
+    Ok(())
 }
-
+fn validate_len_prefixed_field_len(label: &str, bytes: &[u8]) -> Result<(), HarnessError> {
+    if bytes.len() > usize::from(u16::MAX) {
+        return Err(HarnessError::Validation(format!(
+            "{label} length {} exceeds u16::MAX",
+            bytes.len()
+        )));
+    }
+    Ok(())
+}
+fn validate_transcript_field_len(label: &str, bytes: &[u8]) -> Result<(), HarnessError> {
+    if bytes.len() != TRANSCRIPT_BINDING_LEN {
+        return Err(HarnessError::Validation(format!(
+            "{label} must be {TRANSCRIPT_BINDING_LEN} bytes, got {}",
+            bytes.len()
+        )));
+    }
+    Ok(())
+}
+fn validate_client_kem_publics(
+    parsed: &ClientHelloParsed,
+    kem_suite: MlKemSuite,
+) -> Result<(), HarnessError> {
+    validate_mlkem_public_key(kem_suite, &parsed.client_kem_public)
+        .map_err(|err| HarnessError::Kem(format!("client ML-KEM public key is invalid: {err}")))?;
+    if parsed.handshake_suite == HandshakeSuite::Nk3PqForwardSecure {
+        let forward = parsed.forward_kem_public.as_deref().ok_or_else(|| {
+            HarnessError::Validation("NK3 handshake requires forward ML-KEM public key".into())
+        })?;
+        validate_mlkem_public_key(kem_suite, forward).map_err(|err| {
+            HarnessError::Kem(format!(
+                "client forward ML-KEM public key is invalid: {err}"
+            ))
+        })?;
+    }
+    Ok(())
+}
 fn build_telemetry_payload(
     kem_id: u8,
     sig_id: u8,
@@ -4518,7 +5351,6 @@ fn build_telemetry_payload(
         "witness_signature".to_string(),
         option_str_to_value(report.witness_signature),
     );
-
     let mut map = Map::new();
     map.insert("event".to_string(), Value::from("soranet_handshake"));
     map.insert("kem_id".to_string(), Value::from(kem_id));
@@ -4529,1799 +5361,281 @@ fn build_telemetry_payload(
         .map(String::into_bytes)
         .map_err(HarnessError::from)
 }
+fn checked_x25519_dh(
+    contribution: &str,
+    local_secret: &StaticSecret,
+    peer_public: &[u8; NOISE_SECRET_LEN],
+) -> Result<Zeroizing<[u8; NOISE_SECRET_LEN]>, HarnessError> {
+    let peer_public = X25519PublicKey::from(*peer_public);
+    let shared = local_secret.diffie_hellman(&peer_public);
+    let mut output = Zeroizing::new([0u8; NOISE_SECRET_LEN]);
+    output.copy_from_slice(shared.as_bytes());
+    if constant_time_bytes_eq(output.as_slice(), &[0u8; NOISE_SECRET_LEN]) {
+        return Err(HarnessError::Validation(format!(
+            "Noise XX {contribution} X25519 DH output must not be all zero"
+        )));
+    }
+    Ok(output)
+}
+
+fn derive_client_noise_xx_dh(
+    client_ephemeral_secret: &StaticSecret,
+    client_static_secret: &StaticSecret,
+    relay_ephemeral_public: &[u8; NOISE_SECRET_LEN],
+    relay_static_public: &[u8; NOISE_SECRET_LEN],
+) -> Result<NoiseXxDhSecrets, HarnessError> {
+    Ok(NoiseXxDhSecrets {
+        ee: checked_x25519_dh("ee", client_ephemeral_secret, relay_ephemeral_public)?,
+        es: checked_x25519_dh("es", client_ephemeral_secret, relay_static_public)?,
+        se: checked_x25519_dh("se", client_static_secret, relay_ephemeral_public)?,
+    })
+}
+
+fn derive_relay_noise_xx_dh(
+    relay_ephemeral_secret: &StaticSecret,
+    relay_static_secret: &StaticSecret,
+    client_ephemeral_public: &[u8; NOISE_SECRET_LEN],
+    client_static_public: &[u8; NOISE_SECRET_LEN],
+) -> Result<NoiseXxDhSecrets, HarnessError> {
+    Ok(NoiseXxDhSecrets {
+        ee: checked_x25519_dh("ee", relay_ephemeral_secret, client_ephemeral_public)?,
+        es: checked_x25519_dh("es", relay_static_secret, client_ephemeral_public)?,
+        se: checked_x25519_dh("se", relay_ephemeral_secret, client_static_public)?,
+    })
+}
 
 /// Inputs required to derive session keys and confirmation tags.
 #[derive(Clone, Copy)]
 struct SessionKeyInputs<'a> {
     suite: HandshakeSuite,
     transcript_hash: &'a [u8; 32],
+    noise_xx_dh: &'a NoiseXxDhSecrets,
     primary_shared: &'a [u8],
     forward_shared: Option<&'a [u8]>,
 }
-
 fn derive_session_key_and_confirmation(
     inputs: SessionKeyInputs<'_>,
-) -> Result<(Vec<u8>, Vec<u8>), HarnessError> {
+) -> Result<(SessionKey, Vec<u8>), HarnessError> {
     let SessionKeyInputs {
         suite,
         transcript_hash,
+        noise_xx_dh,
         primary_shared,
         forward_shared,
     } = inputs;
-
-    let (session_label, confirm_label) = match suite {
-        HandshakeSuite::Nk2Hybrid => (
-            b"soranet.handshake.nk2.session",
-            b"soranet.handshake.nk2.confirm",
-        ),
+    let (session_label, confirm_label): (&[u8], &[u8]) = match suite {
+        HandshakeSuite::Nk2Hybrid => (b"soranet.handshake.nk2.session.v1", NK2_CONFIRM_LABEL),
         HandshakeSuite::Nk3PqForwardSecure => (
-            b"soranet.handshake.nk3.session",
-            b"soranet.handshake.nk3.confirm",
+            b"soranet.handshake.nk3.session.v1",
+            b"soranet.handshake.nk3.confirm.v1",
         ),
     };
-
-    let key_material = match suite {
-        HandshakeSuite::Nk2Hybrid => {
-            let mut material = Vec::with_capacity(primary_shared.len() + transcript_hash.len());
-            material.extend_from_slice(primary_shared);
-            material.extend_from_slice(transcript_hash);
-            material
-        }
+    let hk = match suite {
+        HandshakeSuite::Nk2Hybrid => hkdf_sha3_256_from_ikm_parts(
+            Some(transcript_hash),
+            &[
+                NOISE_XX_DH_IKM_DOMAIN,
+                noise_xx_dh.ee.as_slice(),
+                noise_xx_dh.es.as_slice(),
+                noise_xx_dh.se.as_slice(),
+                primary_shared,
+                transcript_hash,
+            ],
+        )?,
         HandshakeSuite::Nk3PqForwardSecure => {
-            let forward = forward_shared.ok_or(HarnessError::NotImplemented(
-                "nk3 forward-secure key schedule requires dual ML-KEM secret",
-            ))?;
-            let dual_mix = expand_material(
-                b"soranet.kem.dual.mix",
+            let forward = forward_shared.ok_or_else(|| {
+                HarnessError::Validation(
+                    "nk3 forward-secure key schedule requires dual ML-KEM secret".to_string(),
+                )
+            })?;
+            let dual_mix = Zeroizing::new(expand_material(
+                b"soranet.kem.dual.mix.v1",
                 &[primary_shared, forward, transcript_hash],
                 forward.len(),
-            );
-            let mut material = Vec::with_capacity(
-                dual_mix.len() + primary_shared.len() + forward.len() + transcript_hash.len(),
-            );
-            material.extend_from_slice(&dual_mix);
-            material.extend_from_slice(primary_shared);
-            material.extend_from_slice(forward);
-            material.extend_from_slice(transcript_hash);
-            material
+            ));
+            hkdf_sha3_256_from_ikm_parts(
+                Some(transcript_hash),
+                &[
+                    NOISE_XX_DH_IKM_DOMAIN,
+                    noise_xx_dh.ee.as_slice(),
+                    noise_xx_dh.es.as_slice(),
+                    noise_xx_dh.se.as_slice(),
+                    dual_mix.as_slice(),
+                    primary_shared,
+                    forward,
+                    transcript_hash,
+                ],
+            )?
         }
     };
-
-    let hk = Hkdf::<Sha3_256>::new(Some(transcript_hash), &key_material);
-    let mut session_key = vec![0u8; 32];
-    hk.expand(session_label, &mut session_key)
+    let mut session_key = Zeroizing::new(vec![0u8; 32]);
+    hk.expand(session_label, session_key.as_mut_slice())
         .map_err(|_| HarnessError::Kdf)?;
-
-    let confirmation = if suite == HandshakeSuite::Nk2Hybrid {
-        let mut confirm = vec![0u8; 32];
-        let hk_confirm = Hkdf::<Sha3_256>::new(Some(transcript_hash), primary_shared);
-        hk_confirm
-            .expand(NK2_CONFIRM_LABEL, &mut confirm)
-            .map_err(|_| HarnessError::Kdf)?;
-        confirm
-    } else {
-        let mut confirm = vec![0u8; 32];
-        hk.expand(confirm_label, &mut confirm)
-            .map_err(|_| HarnessError::Kdf)?;
-        confirm
-    };
-
-    Ok((session_key, confirmation))
+    let mut confirm = Zeroizing::new(vec![0u8; 32]);
+    hk.expand(confirm_label, confirm.as_mut_slice())
+        .map_err(|_| HarnessError::Kdf)?;
+    let confirmation = confirm.to_vec();
+    Ok((SessionKey::from_zeroizing_vec(session_key), confirmation))
 }
-
+fn hkdf_sha3_256_from_ikm_parts(
+    salt: Option<&[u8]>,
+    ikm_parts: &[&[u8]],
+) -> Result<SimpleHkdf<Sha3_256>, HarnessError> {
+    let mut extract = SimpleHkdfExtract::<Sha3_256>::new(salt);
+    input_len_prefixed_hkdf_component(&mut extract, SESSION_KEY_IKM_DOMAIN)?;
+    for &part in ikm_parts {
+        input_len_prefixed_hkdf_component(&mut extract, part)?;
+    }
+    Ok(extract.finalize().1)
+}
+fn input_len_prefixed_hkdf_component(
+    extract: &mut SimpleHkdfExtract<Sha3_256>,
+    component: &[u8],
+) -> Result<(), HarnessError> {
+    let len = u64::try_from(component.len()).map_err(|_| HarnessError::Kdf)?;
+    extract.input_ikm(&len.to_be_bytes());
+    extract.input_ikm(component);
+    Ok(())
+}
 fn compute_kem_confirmation(
     label: &[u8],
     shared_secret: &[u8],
     transcript_hash: &[u8; 32],
 ) -> Result<Vec<u8>, HarnessError> {
-    let hk = Hkdf::<Sha3_256>::new(Some(transcript_hash), shared_secret);
+    let hk = SimpleHkdf::<Sha3_256>::new(Some(transcript_hash), shared_secret);
     let mut confirmation = vec![0u8; shared_secret.len()];
     hk.expand(label, &mut confirmation)
         .map_err(|_| HarnessError::Kdf)?;
     Ok(confirmation)
 }
-
 fn compute_dual_mix(
     primary_shared: &[u8],
     forward_shared: &[u8],
     transcript_hash: &[u8; 32],
 ) -> Vec<u8> {
     expand_material(
-        b"soranet.kem.dual.mix",
+        b"soranet.kem.dual.mix.v1",
         &[primary_shared, forward_shared, transcript_hash],
         forward_shared.len(),
     )
 }
-
+fn constant_time_bytes_eq(left: &[u8], right: &[u8]) -> bool {
+    bool::from(left.ct_eq(right))
+}
+fn validate_exact_field_len(
+    label: &str,
+    bytes: &[u8],
+    expected: usize,
+) -> Result<(), HarnessError> {
+    if bytes.len() != expected {
+        return Err(HarnessError::Validation(format!(
+            "{label} must be {expected} bytes, got {}",
+            bytes.len()
+        )));
+    }
+    Ok(())
+}
+fn validate_handshake_frame_len(context: &str, frame_len: usize) -> Result<(), HarnessError> {
+    if frame_len > MAX_HANDSHAKE_FRAME_LEN {
+        return Err(HarnessError::Validation(format!(
+            "{context} frame length {frame_len} exceeds first-release maximum {MAX_HANDSHAKE_FRAME_LEN}"
+        )));
+    }
+    Ok(())
+}
+fn read_optional_resume_hash(
+    cursor: &mut MessageCursor<'_>,
+) -> Result<Option<Vec<u8>>, HarnessError> {
+    match cursor.read_u8()? {
+        0 => Ok(None),
+        1 => {
+            let resume_hash = cursor.read_len_prefixed()?.to_vec();
+            validate_exact_field_len("resume hash", &resume_hash, TRANSCRIPT_BINDING_LEN)?;
+            Ok(Some(resume_hash))
+        }
+        flag => Err(HarnessError::Validation(format!(
+            "resume hash presence flag must be 0 or 1, got {flag}"
+        ))),
+    }
+}
+fn decode_noise_public_key(
+    label: &str,
+    bytes: &[u8],
+) -> Result<[u8; NOISE_SECRET_LEN], HarnessError> {
+    if bytes.len() != NOISE_SECRET_LEN {
+        return Err(HarnessError::Validation(format!(
+            "{label} must be {NOISE_SECRET_LEN} bytes"
+        )));
+    }
+    let mut public = [0u8; NOISE_SECRET_LEN];
+    public.copy_from_slice(bytes);
+    if noise_public_key_is_low_order(&public) {
+        return Err(HarnessError::Validation(format!(
+            "{label} must not be low-order"
+        )));
+    }
+    Ok(public)
+}
+fn validate_distinct_noise_public_keys(
+    peer: &str,
+    ephemeral: &[u8; NOISE_SECRET_LEN],
+    static_key: &[u8; NOISE_SECRET_LEN],
+) -> Result<(), HarnessError> {
+    // RFC 7748 decodes X25519 u-coordinates modulo 2^255 - 19 and ignores the
+    // top bit. Compare effective points so alternate encodings of the same key
+    // cannot bypass the distinct Noise-key requirement.
+    let ephemeral_point = MontgomeryPoint(*ephemeral);
+    let static_point = MontgomeryPoint(*static_key);
+    if bool::from(ephemeral_point.ct_eq(&static_point)) {
+        return Err(HarnessError::Validation(format!(
+            "{peer} Noise static and ephemeral public keys must be distinct"
+        )));
+    }
+    Ok(())
+}
+fn noise_public_key_is_low_order(public: &[u8; NOISE_SECRET_LEN]) -> bool {
+    let public_key = X25519PublicKey::from(*public);
+    is_x25519_low_order_public_key(&public_key)
+}
 struct MessageCursor<'a> {
     buf: &'a [u8],
     pos: usize,
 }
-
 impl<'a> MessageCursor<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
-
     fn read_exact(&mut self, len: usize) -> Result<&'a [u8], HarnessError> {
-        if self.pos + len > self.buf.len() {
+        let end = match self.pos.checked_add(len) {
+            Some(end) if end <= self.buf.len() => end,
+            _ => {
+                let remaining = self.buf.len().saturating_sub(self.pos);
+                return Err(HarnessError::Validation(format!(
+                    "handshake message truncated (offset={}, need={}, remaining={remaining})",
+                    self.pos, len
+                )));
+            }
+        };
+        let Some(slice) = self.buf.get(self.pos..end) else {
             let remaining = self.buf.len().saturating_sub(self.pos);
             return Err(HarnessError::Validation(format!(
                 "handshake message truncated (offset={}, need={}, remaining={remaining})",
                 self.pos, len
             )));
-        }
-        let slice = &self.buf[self.pos..self.pos + len];
-        self.pos += len;
+        };
+        self.pos = end;
         Ok(slice)
     }
-
     fn read_u8(&mut self) -> Result<u8, HarnessError> {
         Ok(self.read_exact(1)?[0])
     }
-
     fn read_len_prefixed(&mut self) -> Result<&'a [u8], HarnessError> {
         let len_bytes = self.read_exact(2)?;
         let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
         self.read_exact(len)
     }
-
     fn remaining_slice(&self) -> &[u8] {
-        &self.buf[self.pos..]
+        self.buf.get(self.pos..).unwrap_or(&[])
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use rand::{SeedableRng, rngs::StdRng};
-
-    use super::*;
-    #[test]
-    fn update_suite_list_sets_required_flag() {
-        let suites = [HandshakeSuite::Nk3PqForwardSecure];
-        let vector = super::update_suite_list(&DEFAULT_CLIENT_CAPABILITIES, &suites, true).unwrap();
-        let parsed = parse_capabilities(&vector).expect("parse updated capabilities");
-        let suite_cap = parsed
-            .into_iter()
-            .find(|cap| cap.ty == CAPABILITY_SUITE_LIST)
-            .expect("suite_list capability present");
-        assert_eq!(
-            suite_cap.value,
-            vec![u8::from(HandshakeSuite::Nk3PqForwardSecure)]
-        );
-        assert!(suite_cap.required, "required flag propagated");
-    }
-
-    #[test]
-    fn parse_suite_list_ignores_unknown_ids() {
-        let cap = CapabilityTlv {
-            ty: CAPABILITY_SUITE_LIST,
-            value: vec![
-                u8::from(HandshakeSuite::Nk2Hybrid),
-                0x01,
-                u8::from(HandshakeSuite::Nk3PqForwardSecure),
-                0x01,
-            ],
-            required: false,
-        };
-        let list = parse_suite_list(&cap).expect("parse suite list");
-        assert_eq!(
-            list.suites,
-            vec![
-                HandshakeSuite::Nk2Hybrid,
-                HandshakeSuite::Nk3PqForwardSecure
-            ]
-        );
-        assert!(!list.required);
-    }
-
-    #[test]
-    fn parse_capabilities_rejects_unknown_type() {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&0x0301u16.to_be_bytes());
-        buf.extend_from_slice(&1u16.to_be_bytes());
-        buf.push(0);
-        let err = parse_capabilities(&buf).expect_err("unknown capability should fail");
-        assert!(matches!(err, HarnessError::CapabilityType(_)));
-    }
-
-    #[test]
-    fn parse_capabilities_rejects_duplicate_singleton() {
-        let entries = vec![
-            CapabilityTlv {
-                ty: CAPABILITY_ROLE,
-                value: vec![0x01],
-                required: false,
-            },
-            CapabilityTlv {
-                ty: CAPABILITY_ROLE,
-                value: vec![0x02],
-                required: false,
-            },
-        ];
-        let buf = encode_tlvs(&entries);
-        let err = parse_capabilities(&buf).expect_err("duplicate role should fail");
-        assert!(matches!(err, HarnessError::DuplicateCapability(_)));
-    }
-
-    #[test]
-    fn parse_capabilities_allows_duplicate_pqsig() {
-        let entries = vec![
-            CapabilityTlv {
-                ty: CAPABILITY_PQSIG,
-                value: vec![0x01, 0x00],
-                required: false,
-            },
-            CapabilityTlv {
-                ty: CAPABILITY_PQSIG,
-                value: vec![0x02, 0x00],
-                required: false,
-            },
-        ];
-        let buf = encode_tlvs(&entries);
-        let parsed = parse_capabilities(&buf).expect("pqsig duplicates allowed");
-        let pqsigs: Vec<_> = parsed
-            .iter()
-            .filter(|cap| cap.ty == CAPABILITY_PQSIG)
-            .collect();
-        assert_eq!(pqsigs.len(), 2);
-        assert_eq!(pqsigs[0].value, vec![0x01, 0x00]);
-        assert_eq!(pqsigs[1].value, vec![0x02, 0x00]);
-    }
-
-    #[test]
-    fn build_interop_value_exposes_session_key() {
-        for spec in super::INTEROP_SPECS {
-            let value = super::build_interop_value(spec).expect("interop vector");
-            let root = value
-                .as_object()
-                .expect("interop value should be a JSON object");
-            assert_eq!(
-                root.get("suite").and_then(Value::as_str),
-                Some(spec.suite.label())
-            );
-            let outputs = root
-                .get("outputs")
-                .and_then(Value::as_object)
-                .expect("outputs object present");
-            let session_key = outputs
-                .get("session_key_hex")
-                .and_then(Value::as_str)
-                .expect("session key present");
-            assert_eq!(
-                session_key.len(),
-                64,
-                "session key hex should be 32 bytes (64 hex chars)"
-            );
-        }
-    }
-
-    #[test]
-    fn prepare_capability_context_matches_defaults() {
-        let spec = &super::INTEROP_SPECS[0];
-        let ctx = super::prepare_capability_context(spec).expect("capability context");
-        assert_eq!(
-            ctx.client_caps.len(),
-            super::DEFAULT_CLIENT_CAPABILITIES.len()
-        );
-        assert_eq!(
-            ctx.relay_caps.len(),
-            super::DEFAULT_RELAY_CAPABILITIES.len()
-        );
-        assert!(ctx.warnings.is_empty(), "expected no negotiation warnings");
-        assert!(
-            !ctx.client_tlvs.is_empty() && !ctx.relay_tlvs.is_empty(),
-            "parsed TLVs should not be empty"
-        );
-    }
-
-    #[test]
-    fn decode_handshake_inputs_handles_resume_hash() {
-        let base = &super::INTEROP_SPECS[0];
-        let resume_hex = "aabbccddeeff00112233445566778899";
-        let spec = super::InteropSpec {
-            id: "resume-test",
-            description: "spec exercising resume hash decoding",
-            suite: base.suite,
-            client_suites: base.client_suites,
-            client_required: base.client_required,
-            relay_suites: base.relay_suites,
-            relay_required: base.relay_required,
-            client_static_sk_hex: base.client_static_sk_hex,
-            relay_static_sk_hex: base.relay_static_sk_hex,
-            client_nonce_hex: base.client_nonce_hex,
-            relay_nonce_hex: base.relay_nonce_hex,
-            resume_hash_hex: Some(resume_hex),
-            kem_id: base.kem_id,
-            sig_id: base.sig_id,
-        };
-
-        let inputs = super::decode_handshake_inputs(&spec).expect("decoded inputs");
-        assert_eq!(
-            inputs.client_static.to_vec(),
-            super::decode_hex(base.client_static_sk_hex)
-                .expect("decode baseline client static key")
-        );
-        let resume = inputs.resume_hash.expect("resume hash decoded");
-        assert_eq!(
-            resume,
-            super::decode_hex(resume_hex).expect("decode resume hex")
-        );
-    }
-
-    #[test]
-    fn build_session_artifacts_emits_forward_shared_for_nk3() {
-        let spec = &super::INTEROP_SPECS[1];
-        let ctx = super::prepare_capability_context(spec).expect("capability context");
-        let inputs = super::decode_handshake_inputs(spec).expect("decoded inputs");
-        let params = super::build_simulation_params(spec, &ctx, &inputs);
-        let transcript = super::compute_transcript_hash(&params, spec.suite);
-        let material =
-            super::derive_handshake_material(&params, &inputs.client_static, &inputs.relay_static)
-                .expect("handshake material");
-
-        let session =
-            super::build_session_artifacts(spec, &params, &transcript, &material, &ctx.warnings)
-                .expect("session artifacts");
-
-        assert!(
-            session.forward_shared.is_some(),
-            "NK3 should derive forward secret"
-        );
-        assert!(
-            session.dual_mix.is_some(),
-            "NK3 should derive dual mix material"
-        );
-        assert_eq!(session.session_key.len(), 32, "session key length");
-        assert!(
-            !session.handshake.steps.is_empty(),
-            "handshake steps should not be empty"
-        );
-    }
-
-    struct Nk3Fixture {
-        client_state: ClientState,
-        relay_response: PqfsRelayParsed,
-        suite: MlKemSuite,
-        client_caps: Vec<u8>,
-        relay_caps: Vec<u8>,
-        kem_id: u8,
-        sig_id: u8,
-    }
-
-    fn build_nk3_fixture() -> Nk3Fixture {
-        let defaults = RuntimeParams::soranet_defaults();
-        let client_caps = capabilities_with_suites(
-            defaults.client_capabilities,
-            &[
-                HandshakeSuite::Nk3PqForwardSecure,
-                HandshakeSuite::Nk2Hybrid,
-            ],
-            false,
-        );
-        let relay_caps = capabilities_with_suites(
-            defaults.relay_capabilities,
-            &[
-                HandshakeSuite::Nk3PqForwardSecure,
-                HandshakeSuite::Nk2Hybrid,
-            ],
-            false,
-        );
-        let (client_state, parsed, suite) = {
-            let params = RuntimeParams {
-                descriptor_commit: defaults.descriptor_commit,
-                client_capabilities: client_caps.as_slice(),
-                relay_capabilities: relay_caps.as_slice(),
-                kem_id: defaults.kem_id,
-                sig_id: defaults.sig_id,
-                resume_hash: defaults.resume_hash,
-            };
-
-            let mut rng_client = StdRng::seed_from_u64(2024);
-            let mut rng_relay = StdRng::seed_from_u64(4048);
-            let relay_keys = KeyPair::random();
-
-            let (client_hello, client_state) =
-                build_client_hello(&params, &mut rng_client).expect("nk3 client hello");
-            let (relay_hello, _relay_state) =
-                process_client_hello(&client_hello, &params, &relay_keys, &mut rng_relay)
-                    .expect("nk3 relay response");
-
-            let profile = kem_profile(params.kem_id).expect("kem profile");
-            let parsed =
-                parse_pqfs_relay_response(&relay_hello, params.descriptor_commit, profile.suite())
-                    .expect("parse nk3 response");
-
-            (client_state, parsed, profile.suite())
-        };
-
-        Nk3Fixture {
-            client_state,
-            relay_response: parsed,
-            suite,
-            client_caps,
-            relay_caps,
-            kem_id: defaults.kem_id,
-            sig_id: defaults.sig_id,
-        }
-    }
-
-    fn sample_static_keys() -> (Vec<u8>, Vec<u8>) {
-        let client_static =
-            decode_hex("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
-                .expect("client static hex");
-        let relay_static =
-            decode_hex("ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100")
-                .expect("relay static hex");
-        (client_static, relay_static)
-    }
-
-    fn suite_list_tlv(required: bool, suites: &[HandshakeSuite]) -> Vec<u8> {
-        assert!(
-            !suites.is_empty(),
-            "suite list helper expects at least one entry"
-        );
-        let mut values: Vec<u8> = suites.iter().copied().map(u8::from).collect();
-        if required {
-            values[0] |= 0x80;
-        }
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&CAPABILITY_SUITE_LIST.to_be_bytes());
-        let len = u16::try_from(values.len()).expect("suite list length fits u16");
-        buf.extend_from_slice(&len.to_be_bytes());
-        buf.extend_from_slice(&values);
-        buf
-    }
-
-    fn encode_tlvs(entries: &[CapabilityTlv]) -> Vec<u8> {
-        let mut buf = Vec::new();
-        for cap in entries {
-            let mut value = cap.value.clone();
-            apply_required_flag(cap.ty, &mut value, cap.required);
-            buf.extend_from_slice(&cap.ty.to_be_bytes());
-            let len = u16::try_from(value.len()).expect("capability value fits u16");
-            buf.extend_from_slice(&len.to_be_bytes());
-            buf.extend_from_slice(&value);
-        }
-        buf
-    }
-
-    fn capabilities_with_suites(base: &[u8], suites: &[HandshakeSuite], required: bool) -> Vec<u8> {
-        assert!(
-            !suites.is_empty(),
-            "suite list helper expects at least one entry"
-        );
-        let mut entries = parse_capabilities(base).expect("parse base capabilities");
-        let value: Vec<u8> = suites.iter().copied().map(u8::from).collect();
-        if let Some(existing) = entries
-            .iter_mut()
-            .find(|cap| cap.ty == CAPABILITY_SUITE_LIST)
-        {
-            existing.value = value;
-            existing.required = required;
-        } else {
-            entries.push(CapabilityTlv {
-                ty: CAPABILITY_SUITE_LIST,
-                value,
-                required,
-            });
-        }
-        entries.sort_by_key(|cap| cap.ty);
-        encode_tlvs(&entries)
-    }
-
-    #[test]
-    fn ensure_nk3_negotiation_accepts_forward_secure_suite() {
-        let Nk3Fixture {
-            client_caps,
-            relay_caps,
-            kem_id,
-            sig_id,
-            ..
-        } = build_nk3_fixture();
-
-        ensure_nk3_negotiation(
-            client_caps.as_slice(),
-            relay_caps.as_slice(),
-            kem_id,
-            sig_id,
-        )
-        .expect("nk3 negotiation succeeds");
-    }
-
-    #[test]
-    fn ensure_nk3_negotiation_detects_downgrade() {
-        let defaults = RuntimeParams::soranet_defaults();
-        let client_caps = capabilities_with_suites(
-            defaults.client_capabilities,
-            &[
-                HandshakeSuite::Nk3PqForwardSecure,
-                HandshakeSuite::Nk2Hybrid,
-            ],
-            false,
-        );
-        let relay_caps = capabilities_with_suites(
-            defaults.relay_capabilities,
-            &[HandshakeSuite::Nk2Hybrid],
-            false,
-        );
-
-        let err = ensure_nk3_negotiation(
-            client_caps.as_slice(),
-            relay_caps.as_slice(),
-            defaults.kem_id,
-            defaults.sig_id,
-        )
-        .expect_err("nk3 downgrade should surface");
-        assert!(matches!(err, HarnessError::Downgrade { .. }));
-    }
-
-    #[test]
-    fn compute_nk3_transcript_matches_parsed_hash() {
-        let Nk3Fixture {
-            client_state,
-            relay_response,
-            client_caps,
-            kem_id,
-            sig_id,
-            ..
-        } = build_nk3_fixture();
-
-        let transcript = compute_nk3_transcript(
-            &relay_response,
-            &client_state.client_nonce,
-            client_caps.as_slice(),
-            kem_id,
-            sig_id,
-            client_state.resume_hash.as_deref(),
-        )
-        .expect("nk3 transcript");
-        assert_eq!(transcript, relay_response.transcript_hash);
-    }
-
-    #[test]
-    fn decapsulate_nk3_secrets_validates_artifacts() {
-        let Nk3Fixture {
-            client_state,
-            relay_response,
-            suite,
-            client_caps,
-            kem_id,
-            sig_id,
-            ..
-        } = build_nk3_fixture();
-
-        let transcript = compute_nk3_transcript(
-            &relay_response,
-            &client_state.client_nonce,
-            client_caps.as_slice(),
-            kem_id,
-            sig_id,
-            client_state.resume_hash.as_deref(),
-        )
-        .expect("nk3 transcript");
-
-        let forward_secret = client_state
-            .forward_kem_secret
-            .as_ref()
-            .expect("forward secret present");
-        let forward_public = client_state
-            .forward_kem_public
-            .as_ref()
-            .expect("forward public present");
-
-        let (primary_shared, forward_shared) = decapsulate_nk3_secrets(
-            suite,
-            &client_state.client_kem_secret,
-            forward_secret,
-            forward_public.as_slice(),
-            &relay_response,
-            &transcript,
-        )
-        .expect("nk3 decapsulation");
-
-        let recomputed_dual_mix = compute_dual_mix(
-            primary_shared.as_bytes(),
-            forward_shared.as_bytes(),
-            &transcript,
-        );
-        assert_eq!(recomputed_dual_mix, relay_response.dual_mix);
-    }
-
-    #[test]
-    fn assemble_relay_state_populates_core_fields() {
-        let params = RuntimeParams::soranet_defaults();
-        let parsed = ClientHelloParsed {
-            client_nonce: [0x01; 32],
-            handshake_suite: HandshakeSuite::Nk2Hybrid,
-            kem_id: 5,
-            sig_id: 7,
-            client_ephemeral_public: [0x02; 32],
-            client_static_public: Some([0x03; 32]),
-            client_kem_public: vec![0x04, 0x05],
-            forward_kem_public: None,
-            forward_commitment: None,
-            client_capabilities: vec![0x06],
-            resume_hash: Some(vec![0x07]),
-        };
-
-        let ephemeral_secret = StaticSecret::from([0x22; 32]);
-        let expected_ephemeral_public = X25519PublicKey::from(&ephemeral_secret).to_bytes();
-        let static_secret = StaticSecret::from([0x33; 32]);
-        let expected_static_public = X25519PublicKey::from(&static_secret).to_bytes();
-        let noise = RelayNoiseState {
-            nonce: [0xAA; 32],
-            ephemeral_secret,
-            ephemeral_public: expected_ephemeral_public,
-            static_secret,
-            static_public: expected_static_public,
-        };
-
-        let kem = RuntimeKemArtifacts {
-            relay_public: vec![0x10, 0x11],
-            relay_secret: Zeroizing::new(vec![0x20]),
-            shared_secret: Zeroizing::new(vec![0x30]),
-            ciphertext: vec![0x40, 0x41],
-        };
-
-        let warning_message = "test warning propagated".to_owned();
-        let relay_hello = vec![0xDE, 0xAD];
-        let transcript = [0xBB; 32];
-
-        let state = assemble_relay_state(RelayStateInputs {
-            parsed,
-            params: &params,
-            noise,
-            kem,
-            transcript,
-            handshake_suite: HandshakeSuite::Nk2Hybrid,
-            warnings: vec![CapabilityWarning {
-                capability_type: 0x0101,
-                message: warning_message.clone(),
-            }],
-            relay_hello: relay_hello.clone(),
-        });
-
-        assert_eq!(state.client_nonce, [0x01; 32]);
-        assert_eq!(state.client_ephemeral_public, [0x02; 32]);
-        assert_eq!(state.client_capabilities, vec![0x06]);
-        assert_eq!(state.client_kem_public, vec![0x04, 0x05]);
-        assert_eq!(state.resume_hash.as_deref(), Some(&[0x07][..]));
-        assert_eq!(state.client_static_public, Some([0x03; 32]));
-        assert_eq!(state.relay_nonce, [0xAA; 32]);
-        assert_eq!(state.relay_ephemeral_public, expected_ephemeral_public);
-        assert_eq!(state.relay_static_public, expected_static_public);
-        assert_eq!(state.relay_capabilities, params.relay_capabilities);
-        assert_eq!(state.descriptor_commit, params.descriptor_commit);
-        assert_eq!(state.relay_hello, relay_hello);
-        assert_eq!(state.transcript_hash, transcript);
-        assert_eq!(state.kem_id, 5);
-        assert_eq!(state.sig_id, 7);
-        assert_eq!(state.handshake_suite, HandshakeSuite::Nk2Hybrid);
-        assert_eq!(state.warnings.len(), 1);
-        assert_eq!(state.warnings[0].capability_type, 0x0101);
-        assert_eq!(state.warnings[0].message, warning_message);
-        assert!(state.pending_session.is_none());
-        assert!(state.transcript_confirm_primary.is_none());
-        assert!(state.transcript_confirm_forward.is_none());
-        assert!(state.forward_kem_public.is_none());
-        assert!(!state.requires_client_finish);
-        assert_eq!(&**state.relay_kem_shared, &[0x30]);
-        assert_eq!(&**state.relay_kem_secret, &[0x20]);
-        assert_eq!(state.kem_ciphertext, vec![0x40, 0x41]);
-    }
-
-    #[test]
-    fn pqfs_relay_response_serializes_inputs_and_signatures() {
-        let params = RuntimeParams::soranet_defaults();
-
-        let noise = fixture_noise_state();
-        let primary = fixture_kem_artifacts(
-            &[0x01, 0x02, 0x03],
-            &[0x04, 0x05],
-            &[0x06, 0x07, 0x08, 0x09],
-            &[0x0A, 0x0B, 0x0C, 0x0D],
-        );
-        let forward = fixture_kem_artifacts(
-            &[0x21, 0x22, 0x23],
-            &[0x24, 0x25],
-            &[0x26, 0x27, 0x28, 0x29],
-            &[0x2A, 0x2B, 0x2C, 0x2D],
-        );
-
-        let client_commit: &[u8] = b"unit-client-commit";
-        let (primary_confirmation, forward_confirmation) =
-            (vec![0x31, 0x32, 0x33, 0x34], vec![0x35, 0x36, 0x37, 0x38]);
-        let transcript = [0x40; 32];
-        let (forward_commitment, dual_mix) = (
-            vec![0x41, 0x42, 0x43, 0x44],
-            vec![0x50, 0x51, 0x52, 0x53, 0x54],
-        );
-
-        let inputs = PqfsRelayResponseInputs {
-            client_commit,
-            params: &params,
-            noise: &noise,
-            primary: &primary,
-            forward: &forward,
-            primary_confirmation: primary_confirmation.as_slice(),
-            forward_confirmation: forward_confirmation.as_slice(),
-            transcript: &transcript,
-            forward_commitment: forward_commitment.as_slice(),
-            dual_mix: dual_mix.as_slice(),
-        };
-
-        let response = build_pqfs_relay_response(&inputs).expect("build pqfs relay response");
-        assert_eq!(response.len() % NOISE_PADDING_BLOCK, 0);
-
-        let mut cursor = MessageCursor::new(&response);
-        assert_eq!(
-            cursor.read_u8().expect("response type"),
-            PQFS_RELAY_RESPONSE_TYPE
-        );
-        let expected_segments: [(&str, &[u8]); 14] = [
-            ("nonce segment", noise.nonce.as_ref()),
-            ("ephemeral public", noise.ephemeral_public.as_ref()),
-            ("static public", noise.static_public.as_ref()),
-            ("relay capabilities", params.relay_capabilities),
-            ("descriptor commit", params.descriptor_commit),
-            ("primary relay public", primary.relay_public.as_slice()),
-            ("primary ciphertext", primary.ciphertext.as_slice()),
-            ("forward relay public", forward.relay_public.as_slice()),
-            ("forward ciphertext", forward.ciphertext.as_slice()),
-            ("primary confirmation", primary_confirmation.as_slice()),
-            ("forward confirmation", forward_confirmation.as_slice()),
-            ("transcript hash", transcript.as_ref()),
-            ("forward commitment", forward_commitment.as_slice()),
-            ("dual mix", dual_mix.as_slice()),
-        ];
-
-        for (label, expected) in expected_segments {
-            assert_eq!(
-                cursor.read_len_prefixed().expect(label),
-                expected,
-                "{label} mismatch"
-            );
-        }
-
-        let body_len = response.len() - cursor.remaining_slice().len();
-        let relay_body = &response[..body_len];
-
-        let dilithium = cursor.read_len_prefixed().expect("dilithium signature");
-        let expected_dilithium = expand_material(
-            b"soranet.sig.dilithium.pqfs.relay",
-            &[
-                noise.static_secret.to_bytes().as_ref(),
-                client_commit,
-                relay_body,
-                transcript.as_ref(),
-            ],
-            DILITHIUM3_SIGNATURE_LEN,
-        );
-        assert_eq!(dilithium, expected_dilithium.as_slice());
-
-        let ed_signature = cursor.read_len_prefixed().expect("ed25519 signature");
-        let expected_ed = derive_ed25519_signature(
-            b"soranet.sig.ed25519.pqfs.relay",
-            noise.static_secret.to_bytes().as_ref(),
-            &[client_commit, relay_body, transcript.as_ref()],
-        )
-        .expect("derive ed25519 signature");
-        assert_eq!(ed_signature, expected_ed.as_ref());
-
-        let padding = cursor.remaining_slice();
-        assert!(
-            !padding.is_empty(),
-            "noise padding should extend the response to the block size"
-        );
-        assert!(
-            padding.iter().all(|&byte| byte == 0),
-            "noise padding must be zeroed"
-        );
-    }
-
-    #[test]
-    fn parse_and_diff_capabilities_handles_required_flag() {
-        let client = decode_hex("010100020101") // type 0x0101, required flag set, value 0x01
-            .expect("client hex");
-        let relay = Vec::new(); // relay omits the required capability
-        let client_caps = parse_capabilities(&client).expect("parse client");
-        let relay_caps = parse_capabilities(&relay).expect("parse relay");
-        assert!(client_caps[0].required);
-        let warnings = diff_capabilities(&client_caps, &relay_caps);
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].capability_type, 0x0101);
-        assert!(warnings[0].message.contains("0x0101"));
-    }
-
-    #[test]
-    fn encode_capabilities_sets_required_flag_in_flags_byte() {
-        let entries = vec![CapabilityTlv {
-            ty: CAPABILITY_PQKEM,
-            value: vec![0x01, 0x00],
-            required: true,
-        }];
-        let encoded = encode_capabilities(&entries);
-        let expected = decode_hex("010100020101").expect("expected hex");
-        assert_eq!(encoded, expected);
-    }
-
-    #[test]
-    fn transcript_hash_matches_reference() {
-        let descriptor_commit = [0x11u8; 32];
-        let client_nonce = [0x22u8; 32];
-        let relay_nonce = [0x33u8; 32];
-        let caps = [0u8; 8];
-        let inputs = TranscriptInputs {
-            descriptor_commit: &descriptor_commit,
-            client_nonce: &client_nonce,
-            relay_nonce: &relay_nonce,
-            capability_bytes: &caps,
-            kem_id: 1,
-            sig_id: 1,
-            handshake_suite: HandshakeSuite::Nk2Hybrid,
-            resume_hash: None,
-        };
-        let hash = inputs.compute_hash();
-        assert_eq!(hash.len(), 32);
-    }
-
-    #[test]
-    fn suite_negotiation_prefers_highest_common_suite() {
-        let client = suite_list_tlv(
-            false,
-            &[
-                HandshakeSuite::Nk3PqForwardSecure,
-                HandshakeSuite::Nk2Hybrid,
-            ],
-        );
-        let relay = suite_list_tlv(false, &[HandshakeSuite::Nk3PqForwardSecure]);
-        let client_caps = parse_capabilities(&client).expect("client");
-        let relay_caps = parse_capabilities(&relay).expect("relay");
-        let negotiation = negotiate_handshake_suite(&client_caps, &relay_caps).expect("negotiate");
-        assert_eq!(negotiation.selected, HandshakeSuite::Nk3PqForwardSecure);
-        assert!(negotiation.warnings.is_empty());
-    }
-
-    #[test]
-    fn suite_negotiation_warns_on_downgrade() {
-        let client = suite_list_tlv(
-            true,
-            &[
-                HandshakeSuite::Nk3PqForwardSecure,
-                HandshakeSuite::Nk2Hybrid,
-            ],
-        );
-        let relay = suite_list_tlv(false, &[HandshakeSuite::Nk2Hybrid]);
-        let client_caps = parse_capabilities(&client).expect("client");
-        let relay_caps = parse_capabilities(&relay).expect("relay");
-        let negotiation = negotiate_handshake_suite(&client_caps, &relay_caps).expect("negotiate");
-        assert_eq!(negotiation.selected, HandshakeSuite::Nk2Hybrid);
-        assert!(
-            negotiation
-                .warnings
-                .iter()
-                .any(|warn| warn.message.contains("client preferred")),
-            "expected downgrade warning when preference not met"
-        );
-    }
-
-    #[test]
-    fn suite_negotiation_errors_without_overlap() {
-        let client = suite_list_tlv(false, &[HandshakeSuite::Nk3PqForwardSecure]);
-        let relay = suite_list_tlv(false, &[HandshakeSuite::Nk2Hybrid]);
-        let client_caps = parse_capabilities(&client).expect("client");
-        let relay_caps = parse_capabilities(&relay).expect("relay");
-        let err = negotiate_handshake_suite(&client_caps, &relay_caps)
-            .expect_err("expected downgrade error when suites do not overlap");
-        match err {
-            HarnessError::Downgrade { warnings, .. } => {
-                assert!(
-                    warnings
-                        .iter()
-                        .any(|warn| warn.message.contains("no overlapping handshake suite")),
-                    "expected warning describing missing overlap"
-                );
-            }
-            other => panic!("expected downgrade error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn suite_negotiation_errors_when_relay_omits_capability() {
-        let client = suite_list_tlv(
-            false,
-            &[
-                HandshakeSuite::Nk3PqForwardSecure,
-                HandshakeSuite::Nk2Hybrid,
-            ],
-        );
-        let client_caps = parse_capabilities(&client).expect("client");
-        let relay_caps = parse_capabilities(&[]).expect("relay");
-        let err = negotiate_handshake_suite(&client_caps, &relay_caps)
-            .expect_err("expected downgrade error when relay omits suite list");
-        assert!(matches!(err, HarnessError::Downgrade { .. }));
-    }
-
-    #[test]
-    fn salt_announcement_roundtrip() {
-        let salt = [0x55u8; 32];
-        let json = salt_announcement_json(&SaltAnnouncementParams {
-            epoch_id: 7,
-            previous_epoch: Some(6),
-            valid_after: "2026-01-01T00:00:00Z",
-            valid_until: "2026-01-02T00:00:00Z",
-            blinded_cid_salt: &salt,
-            emergency_rotation: false,
-            notes: Some("test"),
-            signature: None,
-        })
-        .expect("json");
-        let value: Value = norito::json::from_str(&json).expect("json parse");
-        assert_eq!(value["epoch_id"].as_u64(), Some(7));
-        assert_eq!(value["previous_epoch"].as_u64(), Some(6));
-        assert_eq!(
-            value["blinded_cid_salt_hex"],
-            Value::from(hex::encode(salt))
-        );
-        assert_eq!(value["signature"], Value::Null);
-    }
-
-    #[test]
-    fn alarm_report_renders_expected_fields() {
-        let json = alarm_report_json(&AlarmReport {
-            relay_id: "relay",
-            relay_role: 1,
-            capability_type: 0x0101,
-            reason_code: "MissingRequiredKEM",
-            transcript_hash_hex: "deadbeef",
-            observed_at_unix_ms: 1_785_120_000_000,
-            circuit_id: 42,
-            counter: 2,
-            capability_value_hex: None,
-            signature: Some("dilithium3:base64signature"),
-            witness_signature: Some("ed25519:base64signature"),
-        })
-        .expect("alarm json");
-        assert!(json.contains(r#""relay_id": "relay""#));
-        assert!(json.contains("MissingRequiredKEM"));
-        assert!(json.contains("dilithium3"));
-        assert!(json.contains("ed25519"));
-    }
-
-    #[test]
-    fn runtime_handshake_roundtrip_produces_matching_session_keys() {
-        let params = RuntimeParams::soranet_defaults();
-        let mut rng_client = StdRng::seed_from_u64(1);
-        let mut rng_relay = StdRng::seed_from_u64(2);
-        let client_keys = KeyPair::random();
-        let relay_keys = KeyPair::random();
-
-        let (client_hello, client_state) =
-            build_client_hello(&params, &mut rng_client).expect("client hello");
-        let (relay_hello, relay_state) =
-            process_client_hello(&client_hello, &params, &relay_keys, &mut rng_relay)
-                .expect("relay hello");
-        let (client_finish, client_secrets) = client_handle_relay_hello(
-            client_state,
-            &relay_hello,
-            &client_keys,
-            &params,
-            &mut rng_client,
-        )
-        .expect("client finish");
-        let relay_secrets = match client_finish {
-            Some(frame) => {
-                relay_finalize_handshake(relay_state, &frame, &relay_keys).expect("relay finish")
-            }
-            None => relay_finalize_handshake(relay_state, &[], &relay_keys).expect("relay finish"),
-        };
-
-        assert_eq!(
-            client_secrets.handshake_suite,
-            relay_secrets.handshake_suite
-        );
-        assert_eq!(client_secrets.session_key, relay_secrets.session_key);
-        assert_eq!(
-            client_secrets.transcript_hash,
-            relay_secrets.transcript_hash
-        );
-    }
-
-    #[test]
-    fn build_client_hello_supports_nk2_preference() {
-        let defaults = RuntimeParams::soranet_defaults();
-        let client_caps = capabilities_with_suites(
-            defaults.client_capabilities,
-            &[HandshakeSuite::Nk2Hybrid],
-            false,
-        );
-        let relay_caps = capabilities_with_suites(
-            defaults.relay_capabilities,
-            &[HandshakeSuite::Nk2Hybrid],
-            false,
-        );
-        let params = RuntimeParams {
-            descriptor_commit: defaults.descriptor_commit,
-            client_capabilities: client_caps.as_slice(),
-            relay_capabilities: relay_caps.as_slice(),
-            kem_id: defaults.kem_id,
-            sig_id: defaults.sig_id,
-            resume_hash: defaults.resume_hash,
-        };
-        let mut rng = StdRng::seed_from_u64(99);
-        let (client_hello, client_state) =
-            build_client_hello(&params, &mut rng).expect("nk2 client init");
-        assert_eq!(
-            client_hello.first().copied(),
-            Some(HYBRID_CLIENT_HELLO_TYPE)
-        );
-        assert_eq!(client_state.handshake_suite, HandshakeSuite::Nk2Hybrid);
-        assert!(client_state.forward_kem_public.is_none());
-        assert!(client_state.forward_kem_secret.is_none());
-    }
-
-    #[test]
-    fn process_client_hello_handles_nk2_suite() {
-        let defaults = RuntimeParams::soranet_defaults();
-        let client_caps = capabilities_with_suites(
-            defaults.client_capabilities,
-            &[HandshakeSuite::Nk2Hybrid],
-            false,
-        );
-        let relay_caps = capabilities_with_suites(
-            defaults.relay_capabilities,
-            &[HandshakeSuite::Nk2Hybrid],
-            false,
-        );
-        let params = RuntimeParams {
-            descriptor_commit: defaults.descriptor_commit,
-            client_capabilities: client_caps.as_slice(),
-            relay_capabilities: relay_caps.as_slice(),
-            kem_id: defaults.kem_id,
-            sig_id: defaults.sig_id,
-            resume_hash: defaults.resume_hash,
-        };
-
-        let client_keys = KeyPair::random();
-        let relay_keys = KeyPair::random();
-        let mut rng_client = StdRng::seed_from_u64(100);
-        let mut rng_relay = StdRng::seed_from_u64(200);
-
-        let (client_hello, client_state) =
-            build_client_hello(&params, &mut rng_client).expect("nk2 client");
-        let (relay_hello, relay_state) =
-            process_client_hello(&client_hello, &params, &relay_keys, &mut rng_relay)
-                .expect("nk2 relay");
-
-        assert_eq!(relay_state.handshake_suite, HandshakeSuite::Nk2Hybrid);
-        assert!(!relay_state.requires_client_finish);
-        assert_eq!(
-            relay_hello.first().copied(),
-            Some(HYBRID_RELAY_RESPONSE_TYPE)
-        );
-
-        let (client_finish, client_secrets) = client_handle_relay_hello(
-            client_state,
-            &relay_hello,
-            &client_keys,
-            &params,
-            &mut rng_client,
-        )
-        .expect("nk2 client handle");
-        assert!(
-            client_finish.is_none(),
-            "nk2 handshake must not emit client finish"
-        );
-        let relay_secrets =
-            relay_finalize_handshake(relay_state, &[], &relay_keys).expect("nk2 relay finalize");
-
-        assert_eq!(client_secrets.handshake_suite, HandshakeSuite::Nk2Hybrid);
-        assert_eq!(relay_secrets.handshake_suite, HandshakeSuite::Nk2Hybrid);
-        assert_eq!(client_secrets.session_key, relay_secrets.session_key);
-        assert_eq!(
-            client_secrets.transcript_hash,
-            relay_secrets.transcript_hash
-        );
-    }
-
-    #[test]
-    fn build_client_hello_supports_nk3_preference() {
-        let defaults = RuntimeParams::soranet_defaults();
-        let client_caps = capabilities_with_suites(
-            defaults.client_capabilities,
-            &[
-                HandshakeSuite::Nk3PqForwardSecure,
-                HandshakeSuite::Nk2Hybrid,
-            ],
-            false,
-        );
-        let relay_caps = capabilities_with_suites(
-            defaults.relay_capabilities,
-            &[
-                HandshakeSuite::Nk3PqForwardSecure,
-                HandshakeSuite::Nk2Hybrid,
-            ],
-            false,
-        );
-        let params = RuntimeParams {
-            descriptor_commit: defaults.descriptor_commit,
-            client_capabilities: client_caps.as_slice(),
-            relay_capabilities: relay_caps.as_slice(),
-            kem_id: defaults.kem_id,
-            sig_id: defaults.sig_id,
-            resume_hash: defaults.resume_hash,
-        };
-        let mut rng = StdRng::seed_from_u64(1234);
-        let (client_hello, client_state) =
-            build_client_hello(&params, &mut rng).expect("nk3 client init");
-        assert_eq!(client_hello.first().copied(), Some(PQFS_CLIENT_COMMIT_TYPE));
-        assert_eq!(
-            client_state.handshake_suite,
-            HandshakeSuite::Nk3PqForwardSecure
-        );
-        assert!(client_state.forward_kem_public.is_some());
-        assert!(client_state.forward_kem_secret.is_some());
-    }
-
-    #[test]
-    fn process_client_hello_handles_nk3_suite() {
-        let defaults = RuntimeParams::soranet_defaults();
-        let client_caps = capabilities_with_suites(
-            defaults.client_capabilities,
-            &[
-                HandshakeSuite::Nk3PqForwardSecure,
-                HandshakeSuite::Nk2Hybrid,
-            ],
-            false,
-        );
-        let relay_caps = capabilities_with_suites(
-            defaults.relay_capabilities,
-            &[
-                HandshakeSuite::Nk3PqForwardSecure,
-                HandshakeSuite::Nk2Hybrid,
-            ],
-            false,
-        );
-        let params = RuntimeParams {
-            descriptor_commit: defaults.descriptor_commit,
-            client_capabilities: client_caps.as_slice(),
-            relay_capabilities: relay_caps.as_slice(),
-            kem_id: defaults.kem_id,
-            sig_id: defaults.sig_id,
-            resume_hash: defaults.resume_hash,
-        };
-
-        let client_keys = KeyPair::random();
-        let relay_keys = KeyPair::random();
-        let mut rng_client = StdRng::seed_from_u64(2024);
-        let mut rng_relay = StdRng::seed_from_u64(4048);
-
-        let (client_hello, client_state) =
-            build_client_hello(&params, &mut rng_client).expect("nk3 client");
-        let (relay_hello, relay_state) =
-            process_client_hello(&client_hello, &params, &relay_keys, &mut rng_relay)
-                .expect("nk3 relay");
-
-        assert_eq!(
-            relay_state.handshake_suite,
-            HandshakeSuite::Nk3PqForwardSecure
-        );
-        assert!(!relay_state.requires_client_finish);
-        assert_eq!(relay_hello.first().copied(), Some(PQFS_RELAY_RESPONSE_TYPE));
-
-        let profile = kem_profile(params.kem_id).expect("kem profile");
-        parse_pqfs_relay_response(&relay_hello, params.descriptor_commit, profile.suite())
-            .expect("parse nk3 response");
-
-        let (client_finish, client_secrets) = client_handle_relay_hello(
-            client_state,
-            &relay_hello,
-            &client_keys,
-            &params,
-            &mut rng_client,
-        )
-        .expect("nk3 client handle");
-        assert!(
-            client_finish.is_none(),
-            "nk3 handshake must not emit client finish"
-        );
-        let relay_secrets =
-            relay_finalize_handshake(relay_state, &[], &relay_keys).expect("nk3 relay finalize");
-
-        assert_eq!(
-            client_secrets.handshake_suite,
-            HandshakeSuite::Nk3PqForwardSecure
-        );
-        assert_eq!(
-            relay_secrets.handshake_suite,
-            HandshakeSuite::Nk3PqForwardSecure
-        );
-        assert_eq!(client_secrets.session_key, relay_secrets.session_key);
-        assert_eq!(
-            client_secrets.transcript_hash,
-            relay_secrets.transcript_hash
-        );
-    }
-
-    #[test]
-    fn runtime_handshake_roundtrip_supports_mlkem1024() {
-        let mut params = RuntimeParams::soranet_defaults();
-        params.kem_id = 2;
-        let mut rng_client = StdRng::seed_from_u64(11);
-        let mut rng_relay = StdRng::seed_from_u64(12);
-        let client_keys = KeyPair::random();
-        let relay_keys = KeyPair::random();
-
-        let (client_hello, client_state) =
-            build_client_hello(&params, &mut rng_client).expect("client hello");
-        let (relay_hello, relay_state) =
-            process_client_hello(&client_hello, &params, &relay_keys, &mut rng_relay)
-                .expect("relay hello");
-        let (client_finish, client_secrets) = client_handle_relay_hello(
-            client_state,
-            &relay_hello,
-            &client_keys,
-            &params,
-            &mut rng_client,
-        )
-        .expect("client finish");
-        let relay_secrets = match client_finish {
-            Some(frame) => {
-                relay_finalize_handshake(relay_state, &frame, &relay_keys).expect("relay")
-            }
-            None => relay_finalize_handshake(relay_state, &[], &relay_keys).expect("relay"),
-        };
-
-        assert_eq!(
-            client_secrets.handshake_suite,
-            relay_secrets.handshake_suite
-        );
-        assert_eq!(client_secrets.session_key, relay_secrets.session_key);
-        assert_eq!(
-            client_secrets.transcript_hash,
-            relay_secrets.transcript_hash
-        );
-    }
-
-    #[test]
-    fn build_client_hello_rejects_unknown_kem() {
-        let mut params = RuntimeParams::soranet_defaults();
-        params.kem_id = 0xFF;
-        let mut rng = StdRng::seed_from_u64(21);
-        let err = match build_client_hello(&params, &mut rng) {
-            Ok(_) => panic!("expected invalid KEM id to produce error"),
-            Err(err) => err,
-        };
-        match err {
-            HarnessError::Validation(message) => {
-                assert!(message.contains("ML-KEM"), "unexpected message: {message}");
-            }
-            other => panic!("expected validation error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn process_client_hello_errors_on_missing_capability() {
-        let defaults = RuntimeParams::soranet_defaults();
-        let bad_relay_caps = hex_literal::hex!(
-            "0102000201010103002076d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f02010001010202000200047f12000412345678"
-        );
-        let params = RuntimeParams {
-            descriptor_commit: defaults.descriptor_commit,
-            client_capabilities: defaults.client_capabilities,
-            relay_capabilities: &bad_relay_caps,
-            kem_id: defaults.kem_id,
-            sig_id: defaults.sig_id,
-            resume_hash: defaults.resume_hash,
-        };
-
-        let mut rng_client = StdRng::seed_from_u64(3);
-        let (client_hello, _client_state) =
-            build_client_hello(&defaults, &mut rng_client).expect("client hello");
-        let relay_keys = KeyPair::random();
-        let mut rng_relay = StdRng::seed_from_u64(4);
-
-        match process_client_hello(&client_hello, &params, &relay_keys, &mut rng_relay) {
-            Err(HarnessError::Downgrade {
-                warnings,
-                telemetry,
-            }) => {
-                assert!(!warnings.is_empty(), "expected downgrade warnings");
-                assert!(
-                    telemetry.is_some(),
-                    "downgrade should emit telemetry payload"
-                );
-            }
-            Err(err) => panic!("expected downgrade error, got {err:?}"),
-            Ok(_) => panic!("expected downgrade error, got Ok"),
-        }
-    }
-
-    #[test]
-    fn process_client_hello_reports_constant_rate_warning() {
-        let mut client_params = RuntimeParams::soranet_defaults();
-        let mut client_entries =
-            parse_capabilities(client_params.client_capabilities).expect("parse defaults");
-        client_entries.push(CapabilityTlv {
-            ty: CAPABILITY_CONSTANT_RATE,
-            value: vec![0x01, 0x01],
-            required: true,
-        });
-        client_entries.sort_by_key(|cap| cap.ty);
-        let client_cap_bytes = encode_capabilities(&client_entries);
-        client_params.client_capabilities = &client_cap_bytes;
-        let mut expected_relay_entries =
-            parse_capabilities(client_params.relay_capabilities).expect("parse relay defaults");
-        expected_relay_entries.push(CapabilityTlv {
-            ty: CAPABILITY_CONSTANT_RATE,
-            value: vec![0x01, 0x01],
-            required: true,
-        });
-        expected_relay_entries.sort_by_key(|cap| cap.ty);
-        let expected_relay_caps = encode_capabilities(&expected_relay_entries);
-        client_params.relay_capabilities = &expected_relay_caps;
-
-        let mut rng_client = StdRng::seed_from_u64(31);
-        let (client_hello, _client_state) =
-            build_client_hello(&client_params, &mut rng_client).expect("client hello");
-
-        let relay_keys = KeyPair::random();
-        let mut rng_relay = StdRng::seed_from_u64(32);
-        let relay_params = RuntimeParams::soranet_defaults();
-
-        match process_client_hello(&client_hello, &relay_params, &relay_keys, &mut rng_relay) {
-            Err(HarnessError::Downgrade { warnings, .. }) => {
-                assert!(
-                    warnings
-                        .iter()
-                        .any(|warn| warn.capability_type == CAPABILITY_CONSTANT_RATE
-                            && warn.message.contains("snnet.constant_rate")),
-                    "expected downgrade warning mentioning snnet.constant_rate: {warnings:?}"
-                );
-            }
-            Err(err) => panic!("expected downgrade error, got {err:?}"),
-            Ok(_) => panic!("expected downgrade when constant-rate is missing"),
-        }
-    }
-
-    #[test]
-    fn client_handle_relay_hello_rejects_descriptor_commit_mismatch() {
-        let defaults = RuntimeParams::soranet_defaults();
-        let mut rng_client = StdRng::seed_from_u64(5);
-        let (client_hello, client_state) =
-            build_client_hello(&defaults, &mut rng_client).expect("client hello");
-
-        let mut altered_descriptor = *defaults
-            .descriptor_commit
-            .first()
-            .expect("non-empty descriptor");
-        altered_descriptor ^= 0xFF;
-        let mut bad_descriptor = defaults.descriptor_commit.to_vec();
-        bad_descriptor[0] = altered_descriptor;
-
-        let bad_params = RuntimeParams {
-            descriptor_commit: &bad_descriptor,
-            client_capabilities: defaults.client_capabilities,
-            relay_capabilities: defaults.relay_capabilities,
-            kem_id: defaults.kem_id,
-            sig_id: defaults.sig_id,
-            resume_hash: defaults.resume_hash,
-        };
-
-        let relay_keys = KeyPair::random();
-        let mut rng_relay = StdRng::seed_from_u64(6);
-        let (relay_hello, _relay_state) =
-            process_client_hello(&client_hello, &bad_params, &relay_keys, &mut rng_relay)
-                .expect("relay hello");
-
-        let client_keys = KeyPair::random();
-
-        match client_handle_relay_hello(
-            client_state,
-            &relay_hello,
-            &client_keys,
-            &defaults,
-            &mut rng_client,
-        ) {
-            Err(HarnessError::Validation(message)) => {
-                assert!(
-                    message.contains("descriptor"),
-                    "expected descriptor mismatch message, got {message}"
-                );
-            }
-            Err(err) => panic!("expected descriptor mismatch, got {err:?}"),
-            Ok(_) => panic!("expected descriptor mismatch, got Ok"),
-        }
-    }
-
-    #[test]
-    fn process_client_hello_rejects_resume_hash_mismatch() {
-        let defaults = RuntimeParams::soranet_defaults();
-        let resume_a =
-            hex_literal::hex!("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff");
-        let resume_b =
-            hex_literal::hex!("ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100");
-
-        let client_params = RuntimeParams {
-            descriptor_commit: defaults.descriptor_commit,
-            client_capabilities: defaults.client_capabilities,
-            relay_capabilities: defaults.relay_capabilities,
-            kem_id: defaults.kem_id,
-            sig_id: defaults.sig_id,
-            resume_hash: Some(&resume_a),
-        };
-        let mismatched_params = RuntimeParams {
-            descriptor_commit: defaults.descriptor_commit,
-            client_capabilities: defaults.client_capabilities,
-            relay_capabilities: defaults.relay_capabilities,
-            kem_id: defaults.kem_id,
-            sig_id: defaults.sig_id,
-            resume_hash: Some(&resume_b),
-        };
-        let absent_params = RuntimeParams {
-            descriptor_commit: defaults.descriptor_commit,
-            client_capabilities: defaults.client_capabilities,
-            relay_capabilities: defaults.relay_capabilities,
-            kem_id: defaults.kem_id,
-            sig_id: defaults.sig_id,
-            resume_hash: None,
-        };
-
-        let mut rng_client = StdRng::seed_from_u64(7);
-        let (client_hello, _client_state) =
-            build_client_hello(&client_params, &mut rng_client).expect("client hello");
-        let relay_keys = KeyPair::random();
-
-        let mut rng_relay = StdRng::seed_from_u64(8);
-        match process_client_hello(
-            &client_hello,
-            &mismatched_params,
-            &relay_keys,
-            &mut rng_relay,
-        ) {
-            Err(HarnessError::Validation(message)) => {
-                assert!(
-                    message.contains("resume hash mismatch"),
-                    "unexpected message: {message}"
-                );
-            }
-            Err(err) => panic!("expected resume mismatch, got {err:?}"),
-            Ok(_) => panic!("expected resume mismatch, got Ok"),
-        }
-
-        let mut rng_relay = StdRng::seed_from_u64(9);
-        match process_client_hello(&client_hello, &absent_params, &relay_keys, &mut rng_relay) {
-            Err(HarnessError::Validation(message)) => {
-                assert!(
-                    message.contains("unexpected resume hash"),
-                    "unexpected message: {message}"
-                );
-            }
-            Err(err) => panic!("expected unexpected resume hash error, got {err:?}"),
-            Ok(_) => panic!("expected unexpected resume hash error, got Ok"),
-        }
-    }
-
-    #[test]
-    fn simulate_handshake_produces_transcript_hash() {
-        let client_caps = DEFAULT_CLIENT_CAPABILITIES.to_vec();
-        let relay_caps = DEFAULT_RELAY_CAPABILITIES.to_vec();
-        let descriptor_commit =
-            decode_hex("76d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f")
-                .expect("descriptor");
-        let client_nonce =
-            decode_hex("2c1f64028dbe42410d1921cd9a316bed4f8f5b52ffb62b4dcaf149048393ca8a")
-                .expect("client nonce");
-        let relay_nonce =
-            decode_hex("d5f4f2f9c2b1a39e88bbd3c0a4f9e178d93e7bfacaf0c3e872b712f4a341c9de")
-                .expect("relay nonce");
-        let (client_static_sk, relay_static_sk) = sample_static_keys();
-
-        let result = simulate_handshake(&SimulationParams {
-            client_capabilities: &client_caps,
-            relay_capabilities: &relay_caps,
-            client_static_sk: &client_static_sk,
-            relay_static_sk: &relay_static_sk,
-            resume_hash: None,
-            descriptor_commit: &descriptor_commit,
-            client_nonce: &client_nonce,
-            relay_nonce: &relay_nonce,
-            kem_id: 1,
-            sig_id: 1,
-        })
-        .expect("simulate");
-
-        let expected = TranscriptInputs {
-            descriptor_commit: &descriptor_commit,
-            client_nonce: &client_nonce,
-            relay_nonce: &relay_nonce,
-            capability_bytes: &client_caps,
-            kem_id: 1,
-            sig_id: 1,
-            handshake_suite: HandshakeSuite::Nk2Hybrid,
-            resume_hash: None,
-        }
-        .compute_hash();
-        assert_eq!(result.transcript_hash, expected);
-        assert_eq!(result.handshake_suite, HandshakeSuite::Nk2Hybrid);
-        assert!(result.warnings.is_empty());
-        assert_eq!(result.telemetry_payloads.len(), 1);
-        assert_eq!(result.handshake_steps.len(), 2);
-        assert_eq!(result.handshake_steps[0].note, STEP_NOTE_HYBRID_INIT);
-        assert_eq!(result.handshake_steps[1].note, STEP_NOTE_HYBRID_RESPONSE);
-    }
-
-    #[test]
-    fn simulate_handshake_negotiates_nk2_hybrid_suite() {
-        let client_caps = capabilities_with_suites(
-            &DEFAULT_CLIENT_CAPABILITIES,
-            &[HandshakeSuite::Nk2Hybrid],
-            false,
-        );
-        let relay_caps = capabilities_with_suites(
-            &DEFAULT_RELAY_CAPABILITIES,
-            &[HandshakeSuite::Nk2Hybrid],
-            false,
-        );
-        let descriptor_commit = DEFAULT_DESCRIPTOR_COMMIT.to_vec();
-        let client_nonce =
-            decode_hex("1f2e3d4c5b6a79888796a5b4c3d2e1f00112233445566778899aabbccddeeff0")
-                .expect("client nonce");
-        let relay_nonce =
-            decode_hex("2b64a7e5c1d3f4b2a9c8d7e6f5a4132233445566778899aabbccddeeff001122")
-                .expect("relay nonce");
-        let (client_static_sk, relay_static_sk) = sample_static_keys();
-
-        let result = simulate_handshake(&SimulationParams {
-            client_capabilities: &client_caps,
-            relay_capabilities: &relay_caps,
-            client_static_sk: &client_static_sk,
-            relay_static_sk: &relay_static_sk,
-            resume_hash: None,
-            descriptor_commit: &descriptor_commit,
-            client_nonce: &client_nonce,
-            relay_nonce: &relay_nonce,
-            kem_id: 1,
-            sig_id: 1,
-        })
-        .expect("simulate");
-
-        assert_eq!(result.handshake_suite, HandshakeSuite::Nk2Hybrid);
-        assert!(result.warnings.is_empty());
-        assert_eq!(result.handshake_steps.len(), 2);
-        assert_eq!(result.handshake_steps[0].note, STEP_NOTE_HYBRID_INIT);
-        assert_eq!(result.handshake_steps[1].note, STEP_NOTE_HYBRID_RESPONSE);
-        assert_eq!(result.telemetry_payloads.len(), 1);
-    }
-
-    #[test]
-    fn simulate_handshake_negotiates_nk3_forward_secure_suite() {
-        let client_caps = capabilities_with_suites(
-            &DEFAULT_CLIENT_CAPABILITIES,
-            &[
-                HandshakeSuite::Nk3PqForwardSecure,
-                HandshakeSuite::Nk2Hybrid,
-            ],
-            false,
-        );
-        let relay_caps = capabilities_with_suites(
-            &DEFAULT_RELAY_CAPABILITIES,
-            &[
-                HandshakeSuite::Nk3PqForwardSecure,
-                HandshakeSuite::Nk2Hybrid,
-            ],
-            false,
-        );
-        let descriptor_commit = DEFAULT_DESCRIPTOR_COMMIT.to_vec();
-        let client_nonce =
-            decode_hex("3c2b1a09180706050403020100112233445566778899aabbccddeeff00112233")
-                .expect("client nonce");
-        let relay_nonce =
-            decode_hex("445566778899aabbccddeeff00112233445566778899aabbccddeeff10213254")
-                .expect("relay nonce");
-        let (client_static_sk, relay_static_sk) = sample_static_keys();
-
-        let result = simulate_handshake(&SimulationParams {
-            client_capabilities: &client_caps,
-            relay_capabilities: &relay_caps,
-            client_static_sk: &client_static_sk,
-            relay_static_sk: &relay_static_sk,
-            resume_hash: None,
-            descriptor_commit: &descriptor_commit,
-            client_nonce: &client_nonce,
-            relay_nonce: &relay_nonce,
-            kem_id: 1,
-            sig_id: 1,
-        })
-        .expect("simulate");
-
-        assert_eq!(result.handshake_suite, HandshakeSuite::Nk3PqForwardSecure);
-        assert!(result.warnings.is_empty());
-        assert_eq!(result.handshake_steps.len(), 2);
-        assert_eq!(result.handshake_steps[0].note, STEP_NOTE_PQFS_COMMIT);
-        assert_eq!(result.handshake_steps[1].note, STEP_NOTE_PQFS_RESPONSE);
-        assert_eq!(result.telemetry_payloads.len(), 1);
-    }
-
-    #[test]
-    fn simulate_handshake_surfaces_warnings() {
-        let client_caps = decode_hex(
-            "0101000201010102000201010104000282030202000200047f100004deadbeef7f110004cafebabe",
-        )
-        .expect("client hex");
-        let relay_caps = decode_hex(
-            "0102000201010103002076d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f01040002820302010001010202000200047f1300040badc0de",
-        )
-        .expect("relay hex");
-        let descriptor_commit =
-            decode_hex("76d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f")
-                .expect("descriptor");
-        let client_nonce =
-            decode_hex("1f2e3d4c5b6a79888796a5b4c3d2e1f00112233445566778899aabbccddeeff0")
-                .expect("client nonce");
-        let relay_nonce =
-            decode_hex("2b64a7e5c1d3f4b2a9c8d7e6f5a4132233445566778899aabbccddeeff001122")
-                .expect("relay nonce");
-        let (client_static_sk, relay_static_sk) = sample_static_keys();
-
-        let result = simulate_handshake(&SimulationParams {
-            client_capabilities: &client_caps,
-            relay_capabilities: &relay_caps,
-            client_static_sk: &client_static_sk,
-            relay_static_sk: &relay_static_sk,
-            resume_hash: None,
-            descriptor_commit: &descriptor_commit,
-            client_nonce: &client_nonce,
-            relay_nonce: &relay_nonce,
-            kem_id: 1,
-            sig_id: 1,
-        })
-        .expect("simulate");
-
-        assert_eq!(result.warnings.len(), 1);
-        assert_eq!(result.warnings[0].capability_type, 0x0101);
-        assert!(result.warnings[0].message.contains("snnet.pqkem"));
-        assert_eq!(result.telemetry_payloads.len(), 1);
-    }
-
-    #[test]
-    fn simulation_report_json_renders_expected_fields() {
-        let client_caps = decode_hex(
-            "0101000201010102000201010104000282030202000200047f100004deadbeef7f110004cafebabe",
-        )
-        .expect("client hex");
-        let relay_caps = decode_hex(
-            "0101000201010102000201010103002076d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f01040002820302010001010202000200047f12000412345678",
-        )
-        .expect("relay hex");
-        let descriptor_commit =
-            decode_hex("76d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f")
-                .expect("descriptor");
-        let client_nonce =
-            decode_hex("2c1f64028dbe42410d1921cd9a316bed4f8f5b52ffb62b4dcaf149048393ca8a")
-                .expect("client nonce");
-        let relay_nonce =
-            decode_hex("d5f4f2f9c2b1a39e88bbd3c0a4f9e178d93e7bfacaf0c3e872b712f4a341c9de")
-                .expect("relay nonce");
-        let (client_static_sk, relay_static_sk) = sample_static_keys();
-
-        let result = simulate_handshake(&SimulationParams {
-            client_capabilities: &client_caps,
-            relay_capabilities: &relay_caps,
-            client_static_sk: &client_static_sk,
-            relay_static_sk: &relay_static_sk,
-            resume_hash: None,
-            descriptor_commit: &descriptor_commit,
-            client_nonce: &client_nonce,
-            relay_nonce: &relay_nonce,
-            kem_id: 1,
-            sig_id: 1,
-        })
-        .expect("simulate");
-
-        let json = simulation_report_json(&result, None).expect("json");
-        let value: Value = norito::json::from_str(&json).expect("json parse");
-        let transcript_hash = value
-            .get("transcript_hash_hex")
-            .and_then(Value::as_str)
-            .expect("transcript hash");
-        assert!(transcript_hash.starts_with("fd92a86d"));
-        assert_eq!(
-            value.get("handshake_suite").and_then(Value::as_str),
-            Some("nk2.hybrid")
-        );
-        assert!(value.get("client_capabilities").is_some());
-        assert!(value.get("relay_capabilities").is_some());
-        assert!(value.get("handshake_steps").is_some());
-    }
-
-    #[test]
-    fn simulation_report_json_filters_warnings() {
-        let client_caps = decode_hex(
-            "0101000201010102000201010104000282030202000200047f100004deadbeef7f110004cafebabe",
-        )
-        .expect("client hex");
-        let relay_caps = decode_hex(
-            "0102000201010103002076d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f01040002820302010001010202000200047f1300040badc0de",
-        )
-        .expect("relay hex");
-        let descriptor_commit =
-            decode_hex("76d0f4f511391e6548e6f9c80f30ed61c4cbbb98b5ecec922d8af67233f21f1f")
-                .expect("descriptor");
-        let client_nonce =
-            decode_hex("1f2e3d4c5b6a79888796a5b4c3d2e1f00112233445566778899aabbccddeeff0")
-                .expect("client nonce");
-        let relay_nonce =
-            decode_hex("2b64a7e5c1d3f4b2a9c8d7e6f5a4132233445566778899aabbccddeeff001122")
-                .expect("relay nonce");
-        let (client_static_sk, relay_static_sk) = sample_static_keys();
-
-        let result = simulate_handshake(&SimulationParams {
-            client_capabilities: &client_caps,
-            relay_capabilities: &relay_caps,
-            client_static_sk: &client_static_sk,
-            relay_static_sk: &relay_static_sk,
-            resume_hash: None,
-            descriptor_commit: &descriptor_commit,
-            client_nonce: &client_nonce,
-            relay_nonce: &relay_nonce,
-            kem_id: 1,
-            sig_id: 1,
-        })
-        .expect("simulate");
-
-        let json = simulation_report_json(&result, Some(&[0x0202])).expect("json");
-        let value: Value = norito::json::from_str(&json).expect("json parse");
-        assert!(value["warnings"].as_array().unwrap().is_empty());
-    }
-
-    #[test]
-    fn suite_key_schedule_uses_distinct_domains() {
-        let transcript = [0xAA; 32];
-        let primary = [0x11; 32];
-        let forward = [0x22; 32];
-        let (nk2_session, nk2_confirm) = derive_session_key_and_confirmation(SessionKeyInputs {
-            suite: HandshakeSuite::Nk2Hybrid,
-            transcript_hash: &transcript,
-            primary_shared: &primary,
-            forward_shared: None,
-        })
-        .expect("nk2 schedule");
-
-        let (nk3_session, nk3_confirm) = derive_session_key_and_confirmation(SessionKeyInputs {
-            suite: HandshakeSuite::Nk3PqForwardSecure,
-            transcript_hash: &transcript,
-            primary_shared: &primary,
-            forward_shared: Some(&forward),
-        })
-        .expect("nk3 schedule");
-
-        assert_ne!(nk2_session, nk3_session);
-        assert_ne!(nk2_confirm, nk3_confirm);
-    }
-
-    #[test]
-    fn nk3_key_schedule_requires_forward_secret() {
-        let transcript = [0xAB; 32];
-        let primary = [0xCD; 32];
-
-        let err = derive_session_key_and_confirmation(SessionKeyInputs {
-            suite: HandshakeSuite::Nk3PqForwardSecure,
-            transcript_hash: &transcript,
-            primary_shared: &primary,
-            forward_shared: None,
-        })
-        .expect_err("nk3 schedule without forward secret must error");
-
-        match err {
-            HarnessError::NotImplemented(message) => {
-                assert!(
-                    message.contains("forward-secure"),
-                    "unexpected error message: {message}"
-                );
-            }
-            other => panic!("unexpected error {other:?}"),
-        }
-    }
-}
+include!("handshake_tests.rs");

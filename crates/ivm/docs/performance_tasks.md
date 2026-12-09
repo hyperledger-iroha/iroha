@@ -2,11 +2,13 @@
 
 This document lists potential optimizations that could speed up the IVM
 implementation. Each bullet can be turned into an issue or a future pull
-request.
+request. The vector, hashing, AES and Poseidon functions named below are
+host-side helpers; the baseline engine that ABI V1 selects reaches them through
+its vector and cryptographic opcodes, and the C10 instruction set has none.
 
 ## SIMD and Vector Optimizations
 
-- **Complete vectorized Poseidon** – **done.** `src/poseidon.rs` now uses the SIMD field backends so `POSEIDON2` and `POSEIDON6` are accelerated automatically.
+- **Complete vectorized Poseidon** – **done.** `src/poseidon.rs` now uses the SIMD field backends so the `poseidon2` and `poseidon6` helpers are accelerated automatically.
 
 - **SSE/AVX intrinsics for vector helpers** – **done.** The helper
   functions in `src/vector.rs` now include SSE2 and AVX2 implementations
@@ -19,8 +21,10 @@ request.
 
 - **AES‑NI/CPU AES round acceleration** – **done.** `aesenc`/`aesdec` now use
   AES‑NI on x86/x86_64 and ARMv8 AESE/AESD on AArch64 when available
-  (runtime‑detected), with scalar and CUDA fallbacks. Results are bit‑exact with
-  the reference round implementation.
+  (runtime‑detected and subject to the file-configured SIMD policy), with the
+  scalar fallback. One round stays on the CPU; eligible large batches can use
+  qualified Metal/CUDA kernels. Results are bit‑exact with the reference round
+  implementation.
 
 - **AArch64 SHA‑256 (ARMv8 SHA2)** – **done.** `sha256_compress` uses ARMv8
   SHA2 intrinsics on AArch64 when available (runtime‑detected with a golden
@@ -39,26 +43,19 @@ request.
   reducing commit time on large memories.
 - **Incremental hashing** – *done.* `commit()` re-hashes only subtrees for
   chunks marked dirty since the last commit.
+- **Lazy Merkle storage** – *done.* Leaf digests and canonical nodes are
+  allocated by the first root or path request, so an ordinary (non-ZK)
+  invocation allocates and hashes none. Funded images reserve the tree's
+  storage from their original pool at that first request.
 - **CPU-accelerated leaf hashing** – *done.* Merkle leaf digests for 32‑byte
   chunks use the VM’s accelerated `sha256_compress` (Metal/CUDA/ARMv8 SHA2/x86
   SHA‑NI/scalar fallback) via a single padded block, speeding up CPU paths and
   reducing the need to offload medium trees to GPU.
 
-## Scheduling and Parallel Execution
-
-- **Dynamic thread pool sizing** – the scheduler now tracks the average number
-  of tasks over the last few blocks. If the workload exceeds four times the
-  current pool size it doubles the number of threads up to a configurable
-  maximum. When the workload drops below half the pool size it scales back down
-  but never below the configured minimum.
-- **Profile HTM paths** – the instruction-level scheduler has optional hardware
-  transactional memory support. Gathering benchmarks on real hardware will help
-  decide whether maintaining this code is worthwhile.
-
 ## Benchmarking
 
-- Extend the Criterion benchmarks under `benches/` to cover vector helpers,
-  memory commits and scheduler throughput.
+- Extend the Criterion benchmarks under `benches/` to cover vector helpers
+  and memory commits.
 - Automate benchmark execution in CI and track results over time.
 
 ## Field Arithmetic Backends

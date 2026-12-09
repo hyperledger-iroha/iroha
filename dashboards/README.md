@@ -21,11 +21,53 @@ parity/CI dashboards that feed the roadmap and `status.md`.
   reference.
 - `grafana/settlement_router_overview.json` — Grafana board for the Nexus settlement
   router metrics (buffer health, swap-line utilisation, oracle feeds, DA quorum).
+- `grafana/sorafs_provider_admission.json` — Grafana board for SoraFS provider
+  admission outcomes, stale refresh debt, missing envelopes, and downgrade
+  warning reasons.
+- `grafana/sorafs_appeal_finance.json` — Grafana board for SoraFS appeal finance
+  report/weekly-rollup/settlement-receipt publication freshness, failures,
+  payload bytes, and DAG backlog using the Governance DAG publication metrics.
+- `grafana/sorafs_gateway_compliance.json` — Grafana board for bounded SoraFS
+  gateway-compliance control outcomes, serving decisions, catalog
+  sequence/expiry, and fail-closed readiness.
+- `grafana/musubi_registry.json` — Grafana board for the Musubi V1 publication
+  phases, replica quorum, integrity/cache/cursor/governance failures, and
+  archive/cache storage pressure.
+- `grafana/sumeragi_consensus.json` — Grafana board for the node's Sumeragi
+  instances (global and lanes, `lane` label): halts, committed/applied heights,
+  commit and apply latency, views, timeouts, pacemaker levels, fetches, driver
+  drops, signing role and transaction-queue depth (`specs/telemetry.md`,
+  "Sumeragi consensus metrics").
 - `alerts/fastpq_acceleration_rules.yml` + `alerts/tests/fastpq_acceleration_rules.test.yml`
   — Alerting pack and promtool coverage for Metal downgrades/fallback bursts.
+- `alerts/sorafs_provider_admission_rules.yml` +
+  `alerts/tests/sorafs_provider_admission_rules.test.yml` — Alerting pack and
+  promtool coverage for missing provider admission envelopes, stale admission
+  material, policy reject spikes, and downgrade-warning bursts.
+- `alerts/sorafs_appeal_finance_rules.yml` +
+  `alerts/tests/sorafs_appeal_finance_rules.test.yml` — Alerting pack and
+  promtool coverage for appeal finance report/weekly-rollup/settlement-receipt
+  publication failures, stale finance reports, stale weekly rollups, stale
+  settlement receipts, lagging rollups, and receipt/report lag.
+- `alerts/sorafs_gateway_compliance_rules.yml` +
+  `alerts/tests/sorafs_gateway_compliance_rules.test.yml` — Alerting pack and
+  promtool coverage for controller error burn, serving failures, catalog
+  sequence skew, impending expiry, and unavailable serving policy.
+- `alerts/sorafs_gateway_rules.yml` +
+  `alerts/tests/sorafs_gateway_rules.test.yml` — Alerting pack and promtool
+  coverage for gateway availability, TTFB P95, and proof-failure spikes.
+- `alerts/musubi_registry_rules.yml` +
+  `alerts/tests/musubi_registry_rules.test.yml` — Alerting pack and promtool
+  coverage for stalled publication, replication shortfall, ingest
+  deadletters, integrity/cache/cursor/governance failures, and storage
+  pressure.
+- `alerts/sumeragi_rules.yml` + `alerts/tests/sumeragi_rules.test.yml` —
+  Alerting pack and promtool coverage for halted Sumeragi instances, global
+  commits stalled while transactions are queued, instances waiting for block
+  application, and unanchored signing keys.
 
 The JSON structure for these dashboards is documented in
-`docs/source/references/ios_metrics.md`. Exporters should populate real feeds in
+`specs/references/ios_metrics.md`. Exporters should populate real feeds in
 `dashboards/data/` (see `.gitignore` for the ignore rules) and re-use the scripts
 to emit summaries for weekly reports or ad-hoc checks.
 
@@ -67,8 +109,8 @@ make swift-dashboards
 # CI pipelines can call `ci/check_swift_dashboards.sh` to reuse the same steps.
 
 # Validate against the JSON schema explicitly (optional):
-python3 -m jsonschema --output pretty docs/source/references/ios_metrics.schema.json dashboards/data/mobile_parity.sample.json
-python3 -m jsonschema --output pretty docs/source/references/ios_metrics.schema.json dashboards/data/mobile_ci.sample.json
+python3 -m jsonschema --output pretty specs/references/ios_metrics.schema.json dashboards/data/mobile_parity.sample.json
+python3 -m jsonschema --output pretty specs/references/ios_metrics.schema.json dashboards/data/mobile_ci.sample.json
 ```
 
 ### Shared Pipeline Metadata Feed

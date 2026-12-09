@@ -1,0 +1,5 @@
+extends = "base.toml"
+
+[nexus.atomic_private_settlement]
+sidecar_max_records = 512
+sidecar_max_total_bytes = 6_442_450_944

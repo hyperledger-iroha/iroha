@@ -8,17 +8,12 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const repoRoot = path.resolve(__dirname, "..", "..", "..");
 
-const RUN_HEAVY = process.env.SORAFS_HEAVY === "1";
-
 test(
   "SoraFS 1GiB digest parity via CLI",
-  {
-    skip: !RUN_HEAVY,
-  },
   () => {
     const result = spawnSync(
       "cargo",
-      ["run", "--quiet", "-p", "sorafs_chunker", "--bin", "sorafs_chunk_digest"],
+      ["run", "--locked", "--quiet", "-p", "sorafs_chunker", "--features", "dev-tools", "--bin", "sorafs_chunk_digest"],
       {
         cwd: repoRoot,
         encoding: "utf8",

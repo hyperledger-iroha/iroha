@@ -1,12 +1,11 @@
 //! Asset-definition alias binding instructions.
-
 use super::*;
-
 isi! {
     /// Bind, update, or clear an alias for an existing asset definition.
     ///
     /// `alias = None` clears the current binding.
     /// `alias = Some(...)` sets/updates the binding and optionally refreshes lease metadata.
+    #[norito_schema(name = "iroha_data_model::isi::asset_alias::SetAssetDefinitionAlias")]
     pub struct SetAssetDefinitionAlias {
         /// Asset definition that should be updated.
         pub asset_definition_id: AssetDefinitionId,
@@ -19,28 +18,9 @@ isi! {
         pub lease_expiry_ms: Option<u64>,
     }
 }
-
-isi! {
-    /// Change the balance partition policy for an existing asset definition.
-    ///
-    /// Transitioning from `Global` to `DataspaceRestricted` may migrate existing global balance
-    /// buckets into one dataspace-scoped bucket. Transitioning from `DataspaceRestricted` back to
-    /// `Global` is intentionally rejected by the executor.
-    pub struct SetAssetDefinitionBalancePolicy {
-        /// Asset definition that should be updated.
-        pub asset_definition_id: AssetDefinitionId,
-        /// New balance partition policy.
-        pub balance_scope_policy: crate::asset::AssetBalancePolicy,
-        /// Dataspace that should receive existing global buckets when restricting a legacy asset.
-        #[norito(default)]
-        pub migrate_global_balances_to_dataspace: Option<crate::nexus::DataSpaceId>,
-    }
-}
-
 impl SetAssetDefinitionAlias {
     /// Stable wire identifier for this instruction.
     pub const WIRE_ID: &'static str = "iroha.asset_definition.alias.set";
-
     /// Create a binding/update instruction.
     #[must_use]
     pub fn bind(
@@ -54,7 +34,6 @@ impl SetAssetDefinitionAlias {
             lease_expiry_ms,
         }
     }
-
     /// Create an instruction that clears the current alias binding.
     #[must_use]
     pub fn clear(asset_definition_id: AssetDefinitionId) -> Self {
@@ -65,26 +44,82 @@ impl SetAssetDefinitionAlias {
         }
     }
 }
-
 impl crate::seal::Instruction for SetAssetDefinitionAlias {}
-
-impl SetAssetDefinitionBalancePolicy {
-    /// Stable wire identifier for this instruction.
-    pub const WIRE_ID: &'static str = "iroha.asset_definition.balance_policy.set";
-
-    /// Build a policy update instruction.
-    #[must_use]
-    pub const fn new(
-        asset_definition_id: AssetDefinitionId,
-        balance_scope_policy: crate::asset::AssetBalancePolicy,
-        migrate_global_balances_to_dataspace: Option<crate::nexus::DataSpaceId>,
-    ) -> Self {
-        Self {
-            asset_definition_id,
-            balance_scope_policy,
-            migrate_global_balances_to_dataspace,
+impl<'a> norito::core::DecodeFromSlice<'a> for SetAssetDefinitionAlias {
+    fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
+        let flags = norito::core::effective_decode_flags()
+            .unwrap_or_else(norito::core::default_encode_flags);
+        let mut offset = 0usize;
+        let asset_definition_id = super::decode_aos_canonical_field::<AssetDefinitionId>(
+            super::read_aos_field(bytes, &mut offset, flags)?,
+            flags,
+        )?;
+        let alias = if offset < bytes.len() {
+            super::decode_aos_canonical_field::<Option<AssetDefinitionAlias>>(
+                super::read_aos_field(bytes, &mut offset, flags)?,
+                flags,
+            )?
+        } else {
+            None
+        };
+        let lease_expiry_ms = if offset < bytes.len() {
+            super::decode_aos_canonical_field::<Option<u64>>(
+                super::read_aos_field(bytes, &mut offset, flags)?,
+                flags,
+            )?
+        } else {
+            None
+        };
+        if offset != bytes.len() {
+            return Err(norito::core::Error::LengthMismatch);
         }
+        norito::core::note_payload_access(bytes, offset);
+        Ok((
+            Self {
+                asset_definition_id,
+                alias,
+                lease_expiry_ms,
+            },
+            offset,
+        ))
     }
 }
-
-impl crate::seal::Instruction for SetAssetDefinitionBalancePolicy {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asset::AssetDefinitionAlias;
+    use crate::isi::test_support::{assert_registry_decodes, assert_slice_roundtrip};
+    use iroha_model_base::domain::DomainId;
+    fn asset_definition() -> AssetDefinitionId {
+        AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal").expect("domain id"),
+            "rose".parse().expect("asset name"),
+        )
+    }
+    fn asset_alias() -> AssetDefinitionAlias {
+        AssetDefinitionAlias::from_components("rose", Some("wonderland"), "universal")
+            .expect("asset alias")
+    }
+    #[test]
+    fn asset_alias_decode_from_slice_roundtrips() {
+        let definition = asset_definition();
+        assert_slice_roundtrip(SetAssetDefinitionAlias::bind(
+            definition.clone(),
+            asset_alias(),
+            Some(42),
+        ));
+        assert_slice_roundtrip(SetAssetDefinitionAlias::clear(definition.clone()));
+        let _ = definition;
+    }
+    #[test]
+    fn asset_alias_registry_decodes_stable_ids() {
+        let registry = crate::isi::InstructionRegistry::new()
+            .register_with_id_slice::<SetAssetDefinitionAlias>(SetAssetDefinitionAlias::WIRE_ID);
+        let definition = asset_definition();
+        assert_registry_decodes(
+            &registry,
+            SetAssetDefinitionAlias::WIRE_ID,
+            SetAssetDefinitionAlias::bind(definition.clone(), asset_alias(), Some(7)),
+        );
+    }
+}

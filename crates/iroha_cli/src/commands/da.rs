@@ -1,65 +1,61 @@
 //! Generic data-availability CLI helpers (DA-8 roadmap workstream).
-
 use super::{
     da_common::{
-        DaManifestFetchBundle, DaManifestFetcher, DaPublisher, DaPublisherReceipt,
-        load_metadata_from_path, parse_blob_class, parse_fec_scheme, parse_storage_class,
+        DaManifestFetcher, DaPublisher, load_metadata_from_path, parse_blob_class,
+        parse_fec_scheme, parse_storage_class, read_da_input,
     },
     sorafs::FetchArgs,
 };
 use crate::cli_output::print_with_optional_text;
 use crate::{CliOutputFormat, Run, RunContext};
-use base64::{Engine, engine::general_purpose::STANDARD as Base64Standard};
-#[cfg(test)]
-use blake3::hash as blake3_hash;
 use clap::{Args, Subcommand};
 use eyre::{Result, WrapErr, eyre};
 use iroha::da::{
-    self, DaCommitmentProofRequest, DaIngestParams, DaPinIntentQueryRequest, DaRentLedgerPlan,
+    self, DaCommitmentListCursor, DaCommitmentListRequest, DaCommitmentProofRequest,
+    DaIngestParams, DaPinIntentListCursor, DaPinIntentListRequest, DaPinIntentQueryRequest,
+    DaRentLedgerPlan,
 };
 use iroha::data_model::{
     asset::AssetDefinitionId,
     da::{
         commitment::{DaCommitmentProof, DaProofPolicyBundle},
-        ingest::DaIngestReceipt,
+        ingest::{DaIngestReceipt, DaIngestRequest, DaPinScopeProposalV1},
         manifest::DaManifestV1,
-        pin_intent::DaPinIntentWithLocation,
+        pin_intent::DaPinIntentProof,
         types::{
             BlobCodec, BlobDigest, DaRentLedgerProjection, DaRentPolicyV1, DaRentQuote,
             ErasureProfile, ExtraMetadata, GovernanceTag, RetentionPolicy, StorageTicketId,
         },
     },
-    nexus::LaneId,
-    query::parameters::Pagination,
     sorafs::pin_registry::ManifestDigest,
 };
-use iroha_crypto::Hash;
-use iroha_torii_shared::da::sampling::build_sampling_plan;
+use iroha_model_base::topology::LaneId;
+use iroha_primitives::numeric::XorQuantity;
+use iroha_storage_client::da::{
+    ProofOrigin, ProofReport, build_car_plan_from_manifest, proof_to_json,
+    validate_manifest_consistency, value_from_usize,
+};
 use norito::{
     decode_from_bytes,
     json::{self, Map, Number, Value},
     to_bytes,
 };
-#[cfg(test)]
-use sorafs_car::sorafs_chunker::ChunkProfile;
-use sorafs_car::{CarBuildPlan, ChunkStore, FilePayload, PorProof};
-use sorafs_manifest::deal::{MICRO_XOR_PER_XOR, XorAmount};
+use sorafs_car::{ChunkStore, FilePayload};
 use std::{
     collections::HashSet,
-    convert::{TryFrom, TryInto},
     fmt::Write as _,
     fs,
     num::NonZeroU64,
     path::{Path, PathBuf},
-    str::FromStr,
     time::{SystemTime, UNIX_EPOCH},
 };
-
 #[derive(Subcommand, Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum Command {
     /// Submit a raw blob to `/v1/da/ingest` and capture the signed receipt.
     Submit(SubmitArgs),
+    /// Verify a prepared DA response offline and sign its exact pin scope with the configured key.
+    AuthorizePin(AuthorizePinArgs),
     /// Fetch blobs via the multi-source orchestrator (thin wrapper over `sorafs fetch`).
     Get(FetchArgs),
     /// Download manifest + chunk plan artifacts for an existing DA storage ticket.
@@ -70,8 +66,6 @@ pub enum Command {
     ProveAvailability(ProveAvailabilityArgs),
     /// Fetch the current DA proof-policy bundle from Torii.
     ProofPolicies(ProofPoliciesArgs),
-    /// Fetch the DA proof-policy snapshot from Torii.
-    ProofPolicySnapshot(ProofPolicySnapshotArgs),
     /// List DA commitments with optional filters.
     CommitmentsList(CommitmentQueryArgs),
     /// Build a DA commitment proof with optional filters.
@@ -89,17 +83,16 @@ pub enum Command {
     /// Convert a rent quote into deterministic ledger transfer instructions.
     RentLedger(RentLedgerArgs),
 }
-
 impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
             Command::Submit(args) => args.run(context),
+            Command::AuthorizePin(args) => args.run(context),
             Command::Get(args) => args.run(context),
             Command::GetBlob(args) => args.run(context),
             Command::Prove(args) => args.run(context),
             Command::ProveAvailability(args) => args.run(context),
             Command::ProofPolicies(args) => args.run(context),
-            Command::ProofPolicySnapshot(args) => args.run(context),
             Command::CommitmentsList(args) => args.run_list(context),
             Command::CommitmentsProve(args) => args.run_prove(context),
             Command::CommitmentsVerify(args) => args.run(context),
@@ -109,6 +102,30 @@ impl Run for Command {
             Command::RentQuote(args) => args.run(context),
             Command::RentLedger(args) => args.run(context),
         }
+    }
+}
+#[derive(Args, Debug)]
+pub struct AuthorizePinArgs {
+    /// Original producer-signed JSON request, including its transmitted payload.
+    #[arg(long, value_name = "FILE")]
+    pub request: PathBuf,
+    /// Complete prepared JSON response containing the signed receipt and proposed pin scope.
+    #[arg(long, value_name = "FILE")]
+    pub response: PathBuf,
+    /// Independently trusted Torii receipt-signing public key.
+    #[arg(long, value_name = "KEY")]
+    pub operator_public_key: iroha_crypto::PublicKey,
+}
+
+impl AuthorizePinArgs {
+    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
+        let witness = super::da_common::authorize_pin_artifacts(
+            context.config(),
+            &self.request,
+            &self.response,
+            &self.operator_public_key,
+        )?;
+        context.print_data(&witness)
     }
 }
 
@@ -180,11 +197,10 @@ pub struct SubmitArgs {
     /// Skip HTTP submission and only emit the signed request artefacts.
     #[arg(long = "no-submit")]
     pub no_submit: bool,
-    /// Fixture file providing a mocked DA receipt (test-only helper; bypasses HTTP submit).
-    #[arg(long = "receipt-fixture", value_name = "PATH", hide = true)]
-    pub receipt_fixture: Option<PathBuf>,
+    /// Trusted receipt public key for the selected Torii endpoint.
+    #[arg(long, value_name = "PUBLIC_KEY", required_unless_present = "no_submit")]
+    pub operator_public_key: Option<iroha_crypto::PublicKey>,
 }
-
 #[derive(Debug, Clone, norito::json::JsonSerialize)]
 struct SubmitRequestOutput {
     client_blob_id: String,
@@ -192,48 +208,39 @@ struct SubmitRequestOutput {
     request_json_path: String,
     request_bytes: usize,
 }
-
 #[derive(Debug, Clone, norito::json::JsonSerialize)]
 struct SubmitReceiptOutput {
+    status: String,
+    duplicate: bool,
     receipt: DaIngestReceipt,
+    pin_scope: Option<DaPinScopeProposalV1>,
     receipt_path: String,
     receipt_json_path: String,
     pdp_commitment_header: Option<String>,
 }
-
 #[derive(Debug, Clone, norito::json::JsonSerialize)]
 struct SubmitOutput {
     submitted: bool,
     request: SubmitRequestOutput,
     receipt: Option<SubmitReceiptOutput>,
 }
-
 #[derive(Args, Debug)]
 pub struct GetBlobArgs {
     /// Storage ticket identifier (hex string) issued by Torii.
     #[arg(long = "storage-ticket", value_name = "HEX")]
     pub storage_ticket: String,
-    /// Optional block hash used to seed deterministic sampling in the manifest response.
-    #[arg(long = "block-hash", value_name = "HEX")]
-    pub block_hash: Option<String>,
-    /// Optional override for the Torii manifest endpoint (defaults to `$TORII/v1/da/manifests/`).
-    #[arg(long = "endpoint", value_name = "URL")]
-    pub endpoint: Option<String>,
+    /// Optional Torii base URL for manifest reads (must end with `/`).
+    #[arg(long = "torii-url", value_name = "URL")]
+    pub torii_url: Option<String>,
     /// Directory for storing the fetched manifest + chunk plan artefacts.
     #[arg(long = "output-dir", value_name = "PATH")]
     pub output_dir: Option<PathBuf>,
 }
-
 impl GetBlobArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let normalized_ticket = normalize_ticket_hex(&self.storage_ticket)?;
-        let normalized_block_hash = if let Some(block_hash) = self.block_hash {
-            Some(normalize_block_hash_hex(&block_hash)?)
-        } else {
-            None
-        };
-        let fetcher = DaManifestFetcher::new(context.config(), self.endpoint.as_deref())?;
-        let bundle = fetcher.fetch(&normalized_ticket, normalized_block_hash.as_deref())?;
+        let fetcher = DaManifestFetcher::new(context.config(), self.torii_url.as_deref())?;
+        let bundle = fetcher.fetch(&normalized_ticket)?;
         let manifest_label = bundle.manifest_hash_hex.to_ascii_lowercase();
         let persisted =
             persist_manifest_bundle(context, &bundle, self.output_dir, &manifest_label)?;
@@ -242,31 +249,20 @@ impl GetBlobArgs {
         print_with_optional_text(context, Some(text), &output)
     }
 }
-
 #[derive(Args, Debug, Default)]
 pub struct ProofPoliciesArgs {}
-
 impl ProofPoliciesArgs {
+    #[expect(
+        clippy::unused_self,
+        reason = "The parsed command participates in uniform consuming CLI dispatch."
+    )]
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let bundle = context.client_from_config().get_da_proof_policies()?;
+        let client = iroha::blocking::Client::from_client(context.client_from_config()?)?;
+        let bundle = client.da().proof_policies()?;
         let text = render_da_proof_policies_text("DA proof policies", &bundle);
         print_with_optional_text(context, Some(text), &bundle)
     }
 }
-
-#[derive(Args, Debug, Default)]
-pub struct ProofPolicySnapshotArgs {}
-
-impl ProofPolicySnapshotArgs {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let bundle = context
-            .client_from_config()
-            .get_da_proof_policy_snapshot()?;
-        let text = render_da_proof_policies_text("DA proof policy snapshot", &bundle);
-        print_with_optional_text(context, Some(text), &bundle)
-    }
-}
-
 #[derive(Args, Debug)]
 pub struct CommitmentQueryArgs {
     /// Optional manifest hash filter (32-byte hex).
@@ -284,65 +280,83 @@ pub struct CommitmentQueryArgs {
     /// Optional list limit (`>0`).
     #[arg(long = "limit", value_name = "U64")]
     pub limit: Option<u64>,
-    /// Optional list offset.
-    #[arg(long = "offset", value_name = "U64", default_value_t = 0)]
-    pub offset: u64,
+    /// Path to a JSON cursor returned by a preceding list page.
+    #[arg(long = "cursor-json", value_name = "PATH")]
+    pub cursor_json: Option<PathBuf>,
 }
-
 impl CommitmentQueryArgs {
     fn run_list<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let request = self.to_request()?;
-        let response = context.client_from_config().list_da_commitments(&request)?;
+        let request = self.to_list_request()?;
+        let client = iroha::blocking::Client::from_client(context.client_from_config()?)?;
+        let response = client.da().commitments(&request)?;
         let text = render_da_commitments_list_text(&response);
         print_with_optional_text(context, Some(text), &response)
     }
-
     fn run_prove<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let request = self.to_request()?;
-        let response = context.client_from_config().prove_da_commitment(&request)?;
-        let text = render_da_commitment_prove_text(&response);
+        let request = self.to_proof_request()?;
+        let client = iroha::blocking::AccountClient::from_client(
+            context.client_from_config()?.account_client()?,
+        )?;
+        let response = client.da().prove_commitment(&request)?;
+        let text = render_da_commitment_prove_text(response.as_ref());
         print_with_optional_text(context, Some(text), &response)
     }
-
-    fn to_request(&self) -> Result<DaCommitmentProofRequest> {
-        let manifest_hash = self
-            .manifest_hash
-            .as_deref()
-            .map(|hash| parse_fixed_hex(hash, "manifest-hash").map(ManifestDigest::new))
-            .transpose()?;
+    fn to_list_request(&self) -> Result<DaCommitmentListRequest> {
+        if self.manifest_hash.is_some()
+            || self.lane_id.is_some()
+            || self.epoch.is_some()
+            || self.sequence.is_some()
+        {
+            return Err(eyre!(
+                "commitment selectors are only valid for `commitments-prove`"
+            ));
+        }
         let limit = self
             .limit
             .map(|value| {
                 NonZeroU64::new(value).ok_or_else(|| eyre!("--limit must be greater than zero"))
             })
             .transpose()?;
-        let pagination = if limit.is_some() || self.offset > 0 {
-            Some(Pagination::new(limit, self.offset))
-        } else {
-            None
-        };
+        let cursor = self
+            .cursor_json
+            .as_deref()
+            .map(|path| load_json_payload::<DaCommitmentListCursor>(path, "DA commitment cursor"))
+            .transpose()?;
+        Ok(DaCommitmentListRequest { limit, cursor })
+    }
+    fn to_proof_request(&self) -> Result<DaCommitmentProofRequest> {
+        if self.limit.is_some() || self.cursor_json.is_some() {
+            return Err(eyre!(
+                "--limit and --cursor-json are only valid for `commitments-list`"
+            ));
+        }
+        let manifest_hash = self
+            .manifest_hash
+            .as_deref()
+            .map(|hash| parse_fixed_hex(hash, "manifest-hash").map(ManifestDigest::new))
+            .transpose()?;
         Ok(DaCommitmentProofRequest {
             manifest_hash,
             lane_id: self.lane_id,
             epoch: self.epoch,
             sequence: self.sequence,
-            pagination,
         })
     }
 }
-
 #[derive(Args, Debug)]
 pub struct CommitmentVerifyArgs {
     /// Path to a JSON-encoded `DaCommitmentProof`.
     #[arg(long = "proof-json", value_name = "PATH")]
     pub proof_json: PathBuf,
 }
-
 impl CommitmentVerifyArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let proof =
             load_json_payload::<DaCommitmentProof>(&self.proof_json, "DA commitment proof")?;
-        let response = context.client_from_config().verify_da_commitment(&proof)?;
+        let client = iroha::blocking::AccountClient::from_client(
+            context.client_from_config()?.account_client()?,
+        )?;
+        let response = client.da().verify_commitment(&proof)?;
         let text = render_da_verify_text(
             "DA commitment verification",
             response.valid,
@@ -351,7 +365,6 @@ impl CommitmentVerifyArgs {
         print_with_optional_text(context, Some(text), &response)
     }
 }
-
 #[derive(Args, Debug)]
 pub struct PinIntentQueryArgs {
     /// Optional manifest hash filter (32-byte hex).
@@ -375,27 +388,58 @@ pub struct PinIntentQueryArgs {
     /// Optional list limit (`>0`).
     #[arg(long = "limit", value_name = "U64")]
     pub limit: Option<u64>,
-    /// Optional list offset.
-    #[arg(long = "offset", value_name = "U64", default_value_t = 0)]
-    pub offset: u64,
+    /// Path to a JSON cursor returned by a preceding list page.
+    #[arg(long = "cursor-json", value_name = "PATH")]
+    pub cursor_json: Option<PathBuf>,
 }
-
 impl PinIntentQueryArgs {
     fn run_list<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let request = self.to_request()?;
-        let response = context.client_from_config().list_da_pin_intents(&request)?;
+        let request = self.to_list_request()?;
+        let client = iroha::blocking::Client::from_client(context.client_from_config()?)?;
+        let response = client.da().pin_intents(&request)?;
         let text = render_da_pin_intents_list_text(&response);
         print_with_optional_text(context, Some(text), &response)
     }
-
     fn run_prove<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let request = self.to_request()?;
-        let response = context.client_from_config().prove_da_pin_intent(&request)?;
-        let text = render_da_pin_intent_prove_text(&response);
+        let request = self.to_proof_request()?;
+        let client = iroha::blocking::AccountClient::from_client(
+            context.client_from_config()?.account_client()?,
+        )?;
+        let response = client.da().prove_pin_intent(&request)?;
+        let text = render_da_pin_intent_prove_text(response.as_ref());
         print_with_optional_text(context, Some(text), &response)
     }
-
-    fn to_request(&self) -> Result<DaPinIntentQueryRequest> {
+    fn to_list_request(&self) -> Result<DaPinIntentListRequest> {
+        if self.manifest_hash.is_some()
+            || self.storage_ticket.is_some()
+            || self.alias.is_some()
+            || self.lane_id.is_some()
+            || self.epoch.is_some()
+            || self.sequence.is_some()
+        {
+            return Err(eyre!(
+                "pin-intent selectors are only valid for `pin-intents-prove`"
+            ));
+        }
+        let limit = self
+            .limit
+            .map(|value| {
+                NonZeroU64::new(value).ok_or_else(|| eyre!("--limit must be greater than zero"))
+            })
+            .transpose()?;
+        let cursor = self
+            .cursor_json
+            .as_deref()
+            .map(|path| load_json_payload::<DaPinIntentListCursor>(path, "DA pin-intent cursor"))
+            .transpose()?;
+        Ok(DaPinIntentListRequest { limit, cursor })
+    }
+    fn to_proof_request(&self) -> Result<DaPinIntentQueryRequest> {
+        if self.limit.is_some() || self.cursor_json.is_some() {
+            return Err(eyre!(
+                "--limit and --cursor-json are only valid for `pin-intents-list`"
+            ));
+        }
         let manifest_hash = self
             .manifest_hash
             .as_deref()
@@ -406,17 +450,6 @@ impl PinIntentQueryArgs {
             .as_deref()
             .map(|ticket| parse_fixed_hex(ticket, "storage-ticket").map(StorageTicketId::new))
             .transpose()?;
-        let limit = self
-            .limit
-            .map(|value| {
-                NonZeroU64::new(value).ok_or_else(|| eyre!("--limit must be greater than zero"))
-            })
-            .transpose()?;
-        let pagination = if limit.is_some() || self.offset > 0 {
-            Some(Pagination::new(limit, self.offset))
-        } else {
-            None
-        };
         Ok(DaPinIntentQueryRequest {
             manifest_hash,
             storage_ticket,
@@ -424,55 +457,58 @@ impl PinIntentQueryArgs {
             lane_id: self.lane_id,
             epoch: self.epoch,
             sequence: self.sequence,
-            pagination,
         })
     }
 }
-
 #[derive(Args, Debug)]
 pub struct PinIntentVerifyArgs {
-    /// Path to a JSON-encoded `DaPinIntentWithLocation`.
+    /// Path to a JSON-encoded `DaPinIntentProof`.
     #[arg(long = "proof-json", value_name = "PATH")]
     pub proof_json: PathBuf,
 }
-
 impl PinIntentVerifyArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let proof =
-            load_json_payload::<DaPinIntentWithLocation>(&self.proof_json, "DA pin intent proof")?;
-        let response = context.client_from_config().verify_da_pin_intent(&proof)?;
-        let text = render_da_verify_text("DA pin intent verification", response.valid, None);
+        let proof = load_json_payload::<DaPinIntentProof>(&self.proof_json, "DA pin intent proof")?;
+        let client = iroha::blocking::AccountClient::from_client(
+            context.client_from_config()?.account_client()?,
+        )?;
+        let response = client.da().verify_pin_intent(&proof)?;
+        let text = render_da_verify_text(
+            "DA pin intent verification",
+            response.valid,
+            response.error.as_deref(),
+        );
         print_with_optional_text(context, Some(text), &response)
     }
 }
-
 impl SubmitArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        let payload_bytes = fs::read(&self.payload)
-            .wrap_err_with(|| format!("failed to read payload `{}`", self.payload.display()))?;
+        let payload_bytes = read_da_input(
+            &self.payload,
+            iroha_torii_shared::da::upload::DA_UPLOAD_MAX_BYTES,
+        )
+        .wrap_err_with(|| format!("failed to read payload `{}`", self.payload.display()))?;
         let metadata = match &self.metadata_json {
             Some(path) => load_metadata_from_path(path)?,
             None => ExtraMetadata { items: Vec::new() },
         };
         let manifest_bytes = match &self.manifest_path {
             Some(path) => Some(
-                fs::read(path)
+                read_da_input(path, DaManifestV1::MAX_ENCODED_BYTES)
                     .wrap_err_with(|| format!("failed to read manifest `{}`", path.display()))?,
             ),
             None => None,
         };
         let params = build_da_params(&self)?;
         let request = da::build_da_request(
+            context.config().network_id,
+            context.config().account.clone(),
             payload_bytes,
             &params,
             metadata,
             &context.config().key_pair,
             manifest_bytes,
-        );
-        let request_bytes = to_bytes(&request)
-            .map_err(|err| eyre!("failed to encode DA request as Norito: {err}"))?;
-        let request_json = norito::json::to_json_pretty(&request)
-            .map_err(|err| eyre!("failed to render DA request JSON: {err}"))?;
+        )?;
         let artifact_root = default_artifact_root(self.artifact_dir)?;
         fs::create_dir_all(&artifact_root).wrap_err_with(|| {
             format!(
@@ -480,28 +516,10 @@ impl SubmitArgs {
                 artifact_root.display()
             )
         })?;
-        let request_path = artifact_root.join("da_request.norito");
-        let request_json_path = artifact_root.join("da_request.json");
-        fs::write(&request_path, &request_bytes)
-            .wrap_err_with(|| format!("failed to write DA request `{}`", request_path.display()))?;
-        fs::write(&request_json_path, request_json.as_bytes()).wrap_err_with(|| {
-            format!(
-                "failed to write DA request JSON `{}`",
-                request_json_path.display()
-            )
-        })?;
-        let request_output = SubmitRequestOutput {
-            client_blob_id: hex::encode(request.client_blob_id.as_bytes()),
-            request_path: request_path.display().to_string(),
-            request_json_path: request_json_path.display().to_string(),
-            request_bytes: request_bytes.len(),
-        };
+        // Persist the producer-signed prepare request before network I/O so a failed
+        // submission still leaves a complete, replayable artifact.
+        let mut request_output = persist_submit_request(&artifact_root, &request)?;
         if self.no_submit {
-            if self.receipt_fixture.is_some() {
-                return Err(eyre!(
-                    "--receipt-fixture cannot be combined with --no-submit (fixture already skips HTTP)"
-                ));
-            }
             let output = SubmitOutput {
                 submitted: false,
                 request: request_output,
@@ -510,12 +528,18 @@ impl SubmitArgs {
             let text = render_submit_text(&output);
             return print_with_optional_text(context, Some(text), &output);
         }
-        let receipt = if let Some(path) = &self.receipt_fixture {
-            load_da_receipt_fixture(path)?
-        } else {
-            let publisher = DaPublisher::new(context.config(), self.endpoint.as_deref())?;
-            publisher.publish(&request_bytes)?
-        };
+        let operator = self
+            .operator_public_key
+            .as_ref()
+            .ok_or_else(|| eyre!("DA submission requires --operator-public-key"))?;
+        let publisher = DaPublisher::new(context.config(), self.endpoint.as_deref(), operator)?;
+        let request_bytes = to_bytes(&request)
+            .map_err(|err| eyre!("failed to encode DA request as Norito: {err}"))?;
+        let receipt = publisher.publish(&request_bytes)?;
+        // A pending prepare response causes the publisher to add the exact pin-scope
+        // witness and retry once. Replace the prepare artifact with the exact request
+        // that was submitted last so operators can inspect or gather more witnesses.
+        request_output = persist_submit_request(&artifact_root, &receipt.submitted_request)?;
         let receipt_path = artifact_root.join("da_receipt.norito");
         let receipt_json_path = artifact_root.join("da_receipt.json");
         fs::write(&receipt_path, &receipt.bytes)
@@ -531,7 +555,10 @@ impl SubmitArgs {
         }
         let receipt_record = receipt.receipt.clone();
         let receipt_output = SubmitReceiptOutput {
+            status: receipt.status,
+            duplicate: receipt.duplicate,
             receipt: receipt_record,
+            pin_scope: receipt.pin_scope,
             receipt_path: receipt_path.display().to_string(),
             receipt_json_path: receipt_json_path.display().to_string(),
             pdp_commitment_header: receipt.pdp_commitment_header.clone(),
@@ -545,7 +572,6 @@ impl SubmitArgs {
         print_with_optional_text(context, Some(text), &output)
     }
 }
-
 #[derive(Args, Debug)]
 pub struct ProveArgs {
     /// Path to the Norito-encoded manifest describing the chunk layout.
@@ -563,42 +589,37 @@ pub struct ProveArgs {
     /// Seed used for deterministic `PoR` sampling.
     #[arg(long = "sample-seed", default_value_t = 0)]
     pub sample_seed: u64,
-    /// Optional block hash used to derive deterministic sampling (overrides sample-count/seed).
-    #[arg(long = "block-hash", value_name = "HEX")]
-    pub block_hash: Option<String>,
     /// Explicit `PoR` leaf indexes to prove (0-based flattened index).
     #[arg(long = "leaf-index", value_name = "INDEX")]
     pub leaf_indexes: Vec<usize>,
 }
-
 impl ProveArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let manifest = load_manifest(&self.manifest)?;
         let plan = build_car_plan_from_manifest(&manifest)?;
         let mut chunk_store = ChunkStore::with_profile(plan.chunk_profile);
-
         let mut ingest_source = FilePayload::open(&self.payload)
             .wrap_err_with(|| format!("failed to open payload `{}`", self.payload.display()))?;
         chunk_store
             .ingest_plan_source(&plan, &mut ingest_source)
             .wrap_err("failed to ingest payload for proof generation")?;
-
         validate_manifest_consistency(&manifest, &chunk_store)?;
-
         let mut proof_source = FilePayload::open(&self.payload).wrap_err_with(|| {
             format!(
                 "failed to reopen payload `{}` for PoR sampling",
                 self.payload.display()
             )
         })?;
-        let sampling = self.resolve_sampling(&manifest)?;
+        let sampling = ProofSampling {
+            sample_count: self.sample_count,
+            sample_seed: self.sample_seed,
+        };
         let por_root = chunk_store.por_tree().root().to_owned();
         let root_hex = hex::encode(por_root);
         let leaf_total = chunk_store.por_tree().leaf_count();
         let segment_total = chunk_store.por_tree().segment_count();
         let chunk_total = chunk_store.por_tree().chunks().len();
         let proofs = self.collect_proofs(&sampling, &chunk_store, &mut proof_source, &por_root)?;
-
         let summary_inputs = ProofSummaryInputs {
             manifest: &manifest,
             manifest_path: &self.manifest,
@@ -612,9 +633,7 @@ impl ProveArgs {
         };
         let text = render_proof_summary_text(&summary_inputs, &proofs);
         let summary = build_proof_summary(summary_inputs, &proofs);
-
         print_with_optional_text(context, Some(text), &summary)?;
-
         if let Some(path) = &self.json_out {
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
@@ -632,31 +651,8 @@ impl ProveArgs {
                 format!("failed to write proof summary to `{}`", path.display())
             })?;
         }
-
         Ok(())
     }
-
-    fn resolve_sampling(&self, manifest: &DaManifestV1) -> Result<ProofSampling> {
-        if let Some(block_hash_hex) = &self.block_hash {
-            let normalized = normalize_block_hash_hex(block_hash_hex)?;
-            let block_hash =
-                Hash::from_str(&normalized).map_err(|err| eyre!("invalid block hash: {err}"))?;
-            let plan = build_sampling_plan(manifest, &block_hash);
-            if plan.samples.is_empty() {
-                return Err(eyre!("sampling plan produced no chunks for manifest"));
-            }
-            return Ok(ProofSampling {
-                sample_count: plan.samples.len(),
-                sample_seed: plan.por_seed(),
-            });
-        }
-
-        Ok(ProofSampling {
-            sample_count: self.sample_count,
-            sample_seed: self.sample_seed,
-        })
-    }
-
     fn collect_proofs(
         &self,
         sampling: &ProofSampling,
@@ -682,7 +678,6 @@ impl ProveArgs {
         }
         Ok(proofs)
     }
-
     fn sampled_proofs(
         sample_count: usize,
         sample_seed: u64,
@@ -712,7 +707,6 @@ impl ProveArgs {
         }
         Ok(proofs)
     }
-
     fn explicit_proofs(
         &self,
         chunk_store: &ChunkStore,
@@ -754,14 +748,12 @@ impl ProveArgs {
         Ok(proofs)
     }
 }
-
 impl ProveAvailabilityArgs {
     #[allow(clippy::too_many_lines)]
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         if self.gateway_provider.is_empty() {
             return Err(eyre!("at least one --gateway-provider must be supplied"));
         }
-
         let normalized_ticket = normalize_ticket_hex(&self.storage_ticket)?;
         let artifact_root = default_prove_artifact_root(self.artifact_dir.clone())?;
         fs::create_dir_all(&artifact_root).wrap_err_with(|| {
@@ -770,42 +762,18 @@ impl ProveAvailabilityArgs {
                 artifact_root.display()
             )
         })?;
-
         let manifest_target_dir = self
             .manifest_cache_dir
             .clone()
             .unwrap_or_else(|| artifact_root.clone());
-        let normalized_block_hash = if let Some(block_hash) = self.block_hash.as_ref() {
-            Some(normalize_block_hash_hex(block_hash)?)
-        } else {
-            None
-        };
-        let fetcher = DaManifestFetcher::new(context.config(), self.manifest_endpoint.as_deref())?;
-        let bundle = fetcher.fetch(&normalized_ticket, normalized_block_hash.as_deref())?;
-        let plan_sampling = if normalized_block_hash.is_none() {
-            bundle
-                .sampling_plan_typed
-                .as_ref()
-                .map(sampling_from_plan)
-                .transpose()?
-        } else {
-            None
-        };
+        let fetcher = DaManifestFetcher::new(context.config(), self.torii_url.as_deref())?;
+        let bundle = fetcher.fetch(&normalized_ticket)?;
         let persisted = persist_manifest_bundle(
             context,
             &bundle,
             Some(manifest_target_dir.clone()),
             &normalized_ticket,
         )?;
-        if matches!(context.output_format(), CliOutputFormat::Text) {
-            if let Some(path) = &persisted.sampling_plan {
-                context.println(format_args!(
-                    "sampling plan JSON saved to `{}`",
-                    path.display()
-                ))?;
-            }
-        }
-
         let payload_path = artifact_root.join("payload.car");
         let scoreboard_path = self
             .scoreboard_out
@@ -821,14 +789,13 @@ impl ProveAvailabilityArgs {
                 )
             })?;
         }
-
         let fetch_args = FetchArgs {
-            manifest: Some(persisted.manifest.clone()),
+            manifest: Some(persisted.manifest_raw.clone()),
             plan: Some(persisted.chunk_plan.clone()),
             manifest_id: Some(bundle.manifest_hash_hex.clone()),
             gateway_provider: self.gateway_provider.clone(),
             storage_ticket: None,
-            manifest_endpoint: None,
+            torii_url: None,
             manifest_cache_dir: None,
             client_id: Some(format!("prove-availability:{normalized_ticket}")),
             manifest_envelope: None,
@@ -845,8 +812,9 @@ impl ProveAvailabilityArgs {
             transport_policy_override: None,
             anonymity_policy_override: None,
             guard_cache: None,
-            guard_cache_key: None,
+            guard_cache_key_file: None,
             guard_directory: None,
+            guard_directory_digest: None,
             guard_target: None,
             guard_retention_days: None,
             output: Some(payload_path.clone()),
@@ -857,45 +825,36 @@ impl ProveAvailabilityArgs {
             telemetry_region: None,
         };
         fetch_args.run(context)?;
-
         if matches!(context.output_format(), CliOutputFormat::Text) {
             context.println(format_args!(
                 "downloaded payload to `{}`; scoreboard persisted at `{}`",
                 payload_path.display(),
                 scoreboard_path.display()
             ))?;
-            if let Some(sampling) = plan_sampling {
-                context.println(format_args!(
-                    "using Torii sampling plan: samples={} seed=0x{:016x}",
-                    sampling.sample_count, sampling.sample_seed
-                ))?;
-            }
         }
-
         let prove_args = ProveArgs {
-            manifest: persisted.manifest,
+            manifest: persisted.manifest_raw,
             payload: payload_path,
             json_out: self.json_out,
-            sample_count: plan_sampling.map_or(self.sample_count, |sampling| sampling.sample_count),
-            sample_seed: plan_sampling.map_or(self.sample_seed, |sampling| sampling.sample_seed),
-            block_hash: normalized_block_hash,
+            sample_count: self.sample_count,
+            sample_seed: self.sample_seed,
             leaf_indexes: self.leaf_indexes,
         };
         prove_args.run(context)
     }
 }
-
 #[derive(Args, Debug)]
 pub struct ProveAvailabilityArgs {
     /// Storage ticket issued by Torii (hex string).
     #[arg(long = "storage-ticket", value_name = "HEX")]
     pub storage_ticket: String,
-    /// Gateway provider descriptor reused by `sorafs fetch` (name=... , provider-id=... , base-url=... , stream-token=...).
+    /// Gateway provider descriptor `name=ALIAS,provider-id=HEX,gateway-key=HEX,base-url=URL,stream-token=BASE64`.
+    /// The gateway key is its 32-byte public key encoded in hex.
     #[arg(long = "gateway-provider", value_name = "SPEC", required = true)]
     pub gateway_provider: Vec<String>,
-    /// Optional override for Torii manifest endpoint.
-    #[arg(long = "manifest-endpoint", value_name = "URL")]
-    pub manifest_endpoint: Option<String>,
+    /// Optional Torii base URL for manifest reads (must end with `/`).
+    #[arg(long = "torii-url", value_name = "URL")]
+    pub torii_url: Option<String>,
     /// Directory where manifests and plans downloaded from Torii are cached (defaults to `artifacts/da/fetch_<ts>`).
     #[arg(long = "manifest-cache-dir", value_name = "PATH")]
     pub manifest_cache_dir: Option<PathBuf>,
@@ -914,9 +873,6 @@ pub struct ProveAvailabilityArgs {
     /// Seed used for deterministic `PoR` sampling during verification.
     #[arg(long = "sample-seed", default_value_t = 0)]
     pub sample_seed: u64,
-    /// Optional block hash used to derive deterministic sampling (overrides sample-count/seed).
-    #[arg(long = "block-hash", value_name = "HEX")]
-    pub block_hash: Option<String>,
     /// Explicit `PoR` leaf indexes to verify in addition to sampled values.
     #[arg(long = "leaf-index", value_name = "INDEX")]
     pub leaf_indexes: Vec<usize>,
@@ -924,7 +880,6 @@ pub struct ProveAvailabilityArgs {
     #[arg(long = "artifact-dir", value_name = "PATH")]
     pub artifact_dir: Option<PathBuf>,
 }
-
 #[derive(Args, Debug)]
 pub struct RentQuoteArgs {
     /// Logical GiB stored in the blob (post-chunking).
@@ -946,7 +901,6 @@ pub struct RentQuoteArgs {
     #[arg(long = "quote-out", value_name = "PATH")]
     pub quote_out: Option<PathBuf>,
 }
-
 impl RentQuoteArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         if self.gib == 0 {
@@ -971,7 +925,6 @@ impl RentQuoteArgs {
         print_with_optional_text(context, Some(text), &value)
     }
 }
-
 #[derive(clap::Args, Debug)]
 pub struct RentLedgerArgs {
     /// Path to the rent quote JSON file (output of `iroha da rent-quote`).
@@ -999,7 +952,6 @@ pub struct RentLedgerArgs {
     #[arg(long = "asset-definition", value_name = "AID")]
     pub asset_definition: String,
 }
-
 impl RentLedgerArgs {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         let quote_contents = fs::read_to_string(&self.quote_path).wrap_err_with(|| {
@@ -1033,11 +985,10 @@ impl RentLedgerArgs {
             potr_bonus: &potr_bonus,
         };
         let plan =
-            build_rent_ledger_plan(&self.quote_path, projection, accounts, &asset_definition)?;
+            build_rent_ledger_plan(&self.quote_path, &projection, accounts, &asset_definition)?;
         context.print_data(&plan)
     }
 }
-
 fn build_da_params(args: &SubmitArgs) -> Result<DaIngestParams> {
     let blob_class = parse_blob_class(&args.blob_class)?;
     let blob_codec = BlobCodec::new(args.blob_codec.clone());
@@ -1073,7 +1024,6 @@ fn build_da_params(args: &SubmitArgs) -> Result<DaIngestParams> {
         client_blob_id,
     })
 }
-
 fn default_artifact_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path);
@@ -1088,7 +1038,6 @@ fn default_artifact_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
     root.push(format!("submission_{stamp}"));
     Ok(root)
 }
-
 fn default_fetch_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path);
@@ -1103,7 +1052,6 @@ fn default_fetch_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
     root.push(format!("fetch_{stamp}"));
     Ok(root)
 }
-
 fn default_prove_artifact_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(path) = explicit {
         return Ok(path);
@@ -1118,7 +1066,6 @@ fn default_prove_artifact_root(explicit: Option<PathBuf>) -> Result<PathBuf> {
     root.push(format!("prove_availability_{stamp}"));
     Ok(root)
 }
-
 pub(super) fn normalize_ticket_hex(input: &str) -> Result<String> {
     if input.trim().is_empty() {
         return Err(eyre!("--storage-ticket must be provided"));
@@ -1136,82 +1083,18 @@ pub(super) fn normalize_ticket_hex(input: &str) -> Result<String> {
     hex::decode(trimmed).map_err(|err| eyre!("invalid storage ticket hex: {err}"))?;
     Ok(trimmed.to_ascii_lowercase())
 }
-
-fn normalize_block_hash_hex(input: &str) -> Result<String> {
-    if input.trim().is_empty() {
-        return Err(eyre!("--block-hash must be provided when set"));
-    }
-    let trimmed = input
-        .trim()
-        .trim_start_matches("0x")
-        .trim_start_matches("0X");
-    if trimmed.len() != 64 {
-        return Err(eyre!(
-            "--block-hash must contain 64 hexadecimal characters (got {})",
-            trimmed.len()
-        ));
-    }
-    hex::decode(trimmed).map_err(|err| eyre!("invalid block hash hex: {err}"))?;
-    Ok(trimmed.to_ascii_lowercase())
-}
-
-#[derive(Debug)]
-pub(super) struct PersistedManifestPaths {
-    pub(super) manifest: PathBuf,
-    pub(super) manifest_json: PathBuf,
-    pub(super) chunk_plan: PathBuf,
-    pub(super) sampling_plan: Option<PathBuf>,
-}
-
 pub(super) fn persist_manifest_bundle<C: RunContext>(
     _context: &mut C,
-    bundle: &DaManifestFetchBundle,
+    bundle: &iroha_storage_client::da::DaManifestBundle,
     output_dir: Option<PathBuf>,
     ticket_label: &str,
-) -> Result<PersistedManifestPaths> {
-    let root = default_fetch_root(output_dir)?;
-    fs::create_dir_all(&root).wrap_err_with(|| {
-        format!(
-            "failed to create manifest fetch directory `{}`",
-            root.display()
-        )
-    })?;
-    let manifest_path = root.join(format!("manifest_{ticket_label}.norito"));
-    let manifest_json_path = root.join(format!("manifest_{ticket_label}.json"));
-    let chunk_plan_path = root.join(format!("chunk_plan_{ticket_label}.json"));
-    let sampling_plan_path = bundle
-        .sampling_plan
-        .as_ref()
-        .map(|_| root.join(format!("sampling_plan_{ticket_label}.json")));
-
-    fs::write(&manifest_path, &bundle.manifest_bytes)
-        .wrap_err_with(|| format!("failed to write `{}`", manifest_path.display()))?;
-    let manifest_json = norito::json::to_json_pretty(&bundle.manifest_json)
-        .wrap_err("failed to render manifest JSON")?;
-    fs::write(&manifest_json_path, manifest_json)
-        .wrap_err_with(|| format!("failed to write `{}`", manifest_json_path.display()))?;
-    let chunk_plan_json = norito::json::to_json_pretty(&bundle.chunk_plan)
-        .wrap_err("failed to render chunk plan JSON")?;
-    fs::write(&chunk_plan_path, chunk_plan_json)
-        .wrap_err_with(|| format!("failed to write `{}`", chunk_plan_path.display()))?;
-    if let Some(path) = sampling_plan_path.as_ref() {
-        let sampling_json =
-            norito::json::to_json_pretty(bundle.sampling_plan.as_ref().unwrap_or(&Value::Null))
-                .wrap_err("failed to render sampling plan JSON")?;
-        fs::write(path, sampling_json)
-            .wrap_err_with(|| format!("failed to write `{}`", path.display()))?;
-    }
-    Ok(PersistedManifestPaths {
-        manifest: manifest_path,
-        manifest_json: manifest_json_path,
-        chunk_plan: chunk_plan_path,
-        sampling_plan: sampling_plan_path,
-    })
+) -> Result<iroha_storage_client::da::DaManifestPersistedPaths> {
+    bundle.persist_to_dir(default_fetch_root(output_dir)?, ticket_label)
 }
 
 fn build_manifest_fetch_value(
-    bundle: &DaManifestFetchBundle,
-    persisted: &PersistedManifestPaths,
+    bundle: &iroha_storage_client::da::DaManifestBundle,
+    persisted: &iroha_storage_client::da::DaManifestPersistedPaths,
 ) -> Value {
     let mut map = Map::new();
     map.insert(
@@ -1228,7 +1111,7 @@ fn build_manifest_fetch_value(
     );
     map.insert(
         "manifest_path".into(),
-        Value::from(path_to_string(&persisted.manifest)),
+        Value::from(path_to_string(&persisted.manifest_raw)),
     );
     map.insert(
         "manifest_json_path".into(),
@@ -1238,37 +1121,24 @@ fn build_manifest_fetch_value(
         "chunk_plan_path".into(),
         Value::from(path_to_string(&persisted.chunk_plan)),
     );
-    map.insert(
-        "sampling_plan_path".into(),
-        optional_path_value(persisted.sampling_plan.as_deref()),
-    );
     map.insert("manifest".into(), bundle.manifest_json.clone());
     map.insert("chunk_plan".into(), bundle.chunk_plan.clone());
-    map.insert(
-        "sampling_plan".into(),
-        bundle.sampling_plan.clone().unwrap_or(Value::Null),
-    );
     Value::Object(map)
 }
-
 fn render_manifest_fetch_text(
-    bundle: &DaManifestFetchBundle,
-    persisted: &PersistedManifestPaths,
+    bundle: &iroha_storage_client::da::DaManifestBundle,
+    persisted: &iroha_storage_client::da::DaManifestPersistedPaths,
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "DA manifest fetched");
     let _ = writeln!(out, "storage_ticket: {}", bundle.storage_ticket_hex);
     let _ = writeln!(out, "manifest_hash: {}", bundle.manifest_hash_hex);
     let _ = writeln!(out, "blob_hash: {}", bundle.blob_hash_hex);
-    let _ = writeln!(out, "manifest: {}", persisted.manifest.display());
+    let _ = writeln!(out, "manifest: {}", persisted.manifest_raw.display());
     let _ = writeln!(out, "manifest_json: {}", persisted.manifest_json.display());
     let _ = writeln!(out, "chunk_plan: {}", persisted.chunk_plan.display());
-    if let Some(path) = persisted.sampling_plan.as_ref() {
-        let _ = writeln!(out, "sampling_plan: {}", path.display());
-    }
     out
 }
-
 fn render_submit_text(output: &SubmitOutput) -> String {
     let mut out = String::new();
     if output.submitted {
@@ -1281,44 +1151,44 @@ fn render_submit_text(output: &SubmitOutput) -> String {
     let _ = writeln!(out, "request_json: {}", output.request.request_json_path);
     let _ = writeln!(out, "request_bytes: {}", output.request.request_bytes);
     if let Some(receipt) = output.receipt.as_ref() {
+        let _ = writeln!(out, "status: {}", receipt.status);
+        let _ = writeln!(out, "duplicate: {}", receipt.duplicate);
         let _ = writeln!(out, "receipt: {}", receipt.receipt_path);
         let _ = writeln!(out, "receipt_json: {}", receipt.receipt_json_path);
         if let Some(header) = receipt.pdp_commitment_header.as_deref() {
-            let _ = writeln!(out, "pdp_commitment_header: {}", header);
+            let _ = writeln!(out, "pdp_commitment_header: {header}");
         }
     }
     out
 }
-
 fn render_da_proof_policies_text(title: &str, bundle: &DaProofPolicyBundle) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{title}");
-    let _ = writeln!(out, "version: {}", bundle.version);
+    let _ = writeln!(out, "version: {}", bundle.version());
     let _ = writeln!(
         out,
         "policy_hash: {}",
-        hex::encode(bundle.policy_hash.as_ref())
+        hex::encode(bundle.policy_hash().as_ref())
     );
-    let _ = writeln!(out, "policy_count: {}", bundle.policies.len());
+    let _ = writeln!(out, "policy_count: {}", bundle.policies().len());
     out
 }
-
 fn render_da_commitments_list_text(response: &iroha::da::DaCommitmentListResponse) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "DA commitments");
-    let _ = writeln!(out, "version: {}", response.policies.version);
+    let _ = writeln!(out, "version: {}", response.policies.version());
     let _ = writeln!(
         out,
         "policy_hash: {}",
-        hex::encode(response.policies.policy_hash.as_ref())
+        hex::encode(response.policies.policy_hash().as_ref())
     );
-    let _ = writeln!(out, "policy_count: {}", response.policies.policies.len());
+    let _ = writeln!(out, "policy_count: {}", response.policies.policies().len());
     let _ = writeln!(out, "commitment_count: {}", response.commitments.len());
+    let _ = writeln!(out, "has_next_cursor: {}", response.next_cursor.is_some());
     out
 }
-
 fn render_da_commitment_prove_text(
-    response: &Option<iroha::da::DaCommitmentProofResponse>,
+    response: Option<&iroha::da::DaCommitmentProofResponse>,
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "DA commitment proof");
@@ -1338,15 +1208,14 @@ fn render_da_commitment_prove_text(
     }
     out
 }
-
-fn render_da_pin_intents_list_text(response: &[DaPinIntentWithLocation]) -> String {
+fn render_da_pin_intents_list_text(response: &iroha::da::DaPinIntentListResponse) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "DA pin intents");
-    let _ = writeln!(out, "pin_intent_count: {}", response.len());
+    let _ = writeln!(out, "pin_intent_count: {}", response.intents.len());
+    let _ = writeln!(out, "has_next_cursor: {}", response.next_cursor.is_some());
     out
 }
-
-fn render_da_pin_intent_prove_text(response: &Option<DaPinIntentWithLocation>) -> String {
+fn render_da_pin_intent_prove_text(response: Option<&DaPinIntentProof>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "DA pin intent proof");
     match response {
@@ -1364,7 +1233,6 @@ fn render_da_pin_intent_prove_text(response: &Option<DaPinIntentWithLocation>) -
     }
     out
 }
-
 fn render_da_verify_text(title: &str, valid: bool, error: Option<&str>) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{title}");
@@ -1376,7 +1244,6 @@ fn render_da_verify_text(title: &str, valid: bool, error: Option<&str>) -> Strin
     }
     out
 }
-
 fn persist_receipt_headers(root: &Path, header_value: &str) -> Result<()> {
     let mut headers = Map::new();
     headers.insert(
@@ -1393,59 +1260,28 @@ fn persist_receipt_headers(root: &Path, header_value: &str) -> Result<()> {
         )
     })
 }
-
-fn load_da_receipt_fixture(path: &Path) -> Result<DaPublisherReceipt> {
-    let bytes = fs::read(path)
-        .wrap_err_with(|| format!("failed to read DA receipt fixture `{}`", path.display()))?;
-    let value: Value = norito::json::from_slice(&bytes).map_err(|err| {
-        eyre!(
-            "failed to parse DA receipt fixture `{}` as JSON: {err}",
-            path.display()
+fn persist_submit_request(root: &Path, request: &DaIngestRequest) -> Result<SubmitRequestOutput> {
+    let request_bytes =
+        to_bytes(request).map_err(|err| eyre!("failed to encode DA request as Norito: {err}"))?;
+    let request_json = norito::json::to_json_pretty(request)
+        .map_err(|err| eyre!("failed to render DA request JSON: {err}"))?;
+    let request_path = root.join("da_request.norito");
+    let request_json_path = root.join("da_request.json");
+    fs::write(&request_path, &request_bytes)
+        .wrap_err_with(|| format!("failed to write DA request `{}`", request_path.display()))?;
+    fs::write(&request_json_path, request_json.as_bytes()).wrap_err_with(|| {
+        format!(
+            "failed to write DA request JSON `{}`",
+            request_json_path.display()
         )
     })?;
-    let receipt_b64 = value
-        .get("receipt_base64")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            eyre!(
-                "receipt fixture `{}` is missing `receipt_base64` field",
-                path.display()
-            )
-        })?;
-    let receipt_bytes = Base64Standard
-        .decode(receipt_b64.as_bytes())
-        .map_err(|err| {
-            eyre!(
-                "receipt fixture `{}` contains invalid base64 payload: {err}",
-                path.display()
-            )
-        })?;
-    let receipt: DaIngestReceipt = decode_from_bytes(&receipt_bytes).map_err(|err| {
-        eyre!(
-            "failed to decode DA receipt from fixture `{}`: {err}",
-            path.display()
-        )
-    })?;
-    let json = norito::json::to_json_pretty(&receipt).map_err(|err| {
-        eyre!(
-            "failed to render DA receipt JSON from fixture `{}`: {err}",
-            path.display()
-        )
-    })?;
-    let header_value = value
-        .get("headers")
-        .and_then(Value::as_object)
-        .and_then(|headers| headers.get("sora-pdp-commitment"))
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-    Ok(DaPublisherReceipt {
-        bytes: receipt_bytes,
-        json,
-        receipt,
-        pdp_commitment_header: header_value,
+    Ok(SubmitRequestOutput {
+        client_blob_id: hex::encode(request.client_blob_id.as_bytes()),
+        request_path: request_path.display().to_string(),
+        request_json_path: request_json_path.display().to_string(),
+        request_bytes: request_bytes.len(),
     })
 }
-
 fn parse_fixed_hex(label: &str, field: &str) -> Result<[u8; 32]> {
     let trimmed = label.strip_prefix("0x").unwrap_or(label);
     let bytes =
@@ -1456,7 +1292,6 @@ fn parse_fixed_hex(label: &str, field: &str) -> Result<[u8; 32]> {
         .map_err(|_| eyre!("`{field}` must decode to 32 bytes, got {byte_len}"))?;
     Ok(array)
 }
-
 fn load_json_payload<T>(path: &Path, label: &str) -> Result<T>
 where
     T: norito::json::JsonDeserialize,
@@ -1470,97 +1305,17 @@ where
         )
     })
 }
-
 fn load_manifest(path: &Path) -> Result<DaManifestV1> {
     let bytes =
         fs::read(path).wrap_err_with(|| format!("failed to read manifest `{}`", path.display()))?;
     decode_from_bytes(&bytes)
         .map_err(|err| eyre!("failed to decode manifest `{}`: {err}", path.display()))
 }
-
-#[cfg(test)]
-fn chunk_profile_from_chunk_size(chunk_size: u32) -> Result<ChunkProfile> {
-    if chunk_size == 0 {
-        return Err(eyre!("manifest chunk_size must be non-zero"));
-    }
-    let size = usize::try_from(chunk_size).map_err(|_| eyre!("chunk_size exceeds host limits"))?;
-    Ok(ChunkProfile {
-        min_size: size,
-        target_size: size,
-        max_size: size,
-        break_mask: 1,
-    })
-}
-
-fn build_car_plan_from_manifest(manifest: &DaManifestV1) -> Result<CarBuildPlan> {
-    sorafs_car::build_plan_from_da_manifest(manifest).map_err(|err| eyre!(err))
-}
-
-fn validate_manifest_consistency(manifest: &DaManifestV1, store: &ChunkStore) -> Result<()> {
-    let blob_hash_bytes = manifest.blob_hash.as_ref();
-    if store.payload_digest().as_bytes() != blob_hash_bytes {
-        return Err(eyre!(
-            "payload hash mismatch: manifest={} computed={}",
-            hex::encode(blob_hash_bytes),
-            hex::encode(store.payload_digest().as_bytes())
-        ));
-    }
-    let chunk_root_bytes = manifest.chunk_root.as_ref();
-    if store.por_tree().root() != chunk_root_bytes {
-        return Err(eyre!(
-            "chunk root mismatch: manifest={} computed={}",
-            hex::encode(chunk_root_bytes),
-            hex::encode(store.por_tree().root())
-        ));
-    }
-    Ok(())
-}
-
-#[derive(Debug)]
-enum ProofOrigin {
-    Sampled,
-    Explicit,
-}
-
-impl ProofOrigin {
-    fn as_str(&self) -> &'static str {
-        match self {
-            Self::Sampled => "sampled",
-            Self::Explicit => "explicit",
-        }
-    }
-}
-
-struct ProofReport {
-    origin: ProofOrigin,
-    leaf_index: usize,
-    proof: PorProof,
-    verified: bool,
-}
-
 #[derive(Clone, Copy)]
 struct ProofSampling {
     sample_count: usize,
     sample_seed: u64,
 }
-
-fn sampling_from_plan(plan: &da::DaSamplingPlan) -> Result<ProofSampling> {
-    let seed_bytes = plan
-        .sample_seed
-        .ok_or_else(|| eyre!("sampling plan missing sample_seed"))?;
-    let seed_prefix: [u8; 8] = seed_bytes[..8]
-        .try_into()
-        .expect("sample_seed length enforced");
-    let sample_count = plan.samples.len();
-    if sample_count == 0 {
-        return Err(eyre!("sampling plan contained no samples"));
-    }
-    Ok(ProofSampling {
-        sample_count,
-        sample_seed: u64::from_le_bytes(seed_prefix),
-    })
-}
-
 struct ProofSummaryInputs<'a> {
     manifest: &'a DaManifestV1,
     manifest_path: &'a Path,
@@ -1572,7 +1327,6 @@ struct ProofSummaryInputs<'a> {
     sample_count: usize,
     sample_seed: u64,
 }
-
 fn render_proof_summary_text(inputs: &ProofSummaryInputs<'_>, proofs: &[ProofReport]) -> String {
     let verified = proofs.iter().filter(|report| report.verified).count();
     let mut out = String::new();
@@ -1598,7 +1352,6 @@ fn render_proof_summary_text(inputs: &ProofSummaryInputs<'_>, proofs: &[ProofRep
     let _ = writeln!(out, "proofs: {} (verified {})", proofs.len(), verified);
     out
 }
-
 fn build_proof_summary(inputs: ProofSummaryInputs<'_>, proofs: &[ProofReport]) -> Value {
     let mut map = Map::new();
     map.insert(
@@ -1631,98 +1384,6 @@ fn build_proof_summary(inputs: ProofSummaryInputs<'_>, proofs: &[ProofReport]) -
     map.insert("proofs".into(), Value::Array(proof_values));
     Value::Object(map)
 }
-
-fn proof_to_json(report: &ProofReport) -> Value {
-    let mut map = Map::new();
-    map.insert("origin".into(), Value::from(report.origin.as_str()));
-    map.insert("leaf_index".into(), value_from_usize(report.leaf_index));
-    map.insert(
-        "chunk_index".into(),
-        value_from_usize(report.proof.chunk_index),
-    );
-    map.insert(
-        "segment_index".into(),
-        value_from_usize(report.proof.segment_index),
-    );
-    map.insert("leaf_offset".into(), Value::from(report.proof.leaf_offset));
-    map.insert(
-        "leaf_length".into(),
-        value_from_u32(report.proof.leaf_length),
-    );
-    map.insert(
-        "segment_offset".into(),
-        Value::from(report.proof.segment_offset),
-    );
-    map.insert(
-        "segment_length".into(),
-        value_from_u32(report.proof.segment_length),
-    );
-    map.insert(
-        "chunk_offset".into(),
-        Value::from(report.proof.chunk_offset),
-    );
-    map.insert(
-        "chunk_length".into(),
-        value_from_u32(report.proof.chunk_length),
-    );
-    map.insert("payload_len".into(), Value::from(report.proof.payload_len));
-    map.insert(
-        "chunk_digest".into(),
-        Value::from(hex::encode(report.proof.chunk_digest)),
-    );
-    map.insert(
-        "chunk_root".into(),
-        Value::from(hex::encode(report.proof.chunk_root)),
-    );
-    map.insert(
-        "segment_digest".into(),
-        Value::from(hex::encode(report.proof.segment_digest)),
-    );
-    map.insert(
-        "leaf_digest".into(),
-        Value::from(hex::encode(report.proof.leaf_digest)),
-    );
-    map.insert(
-        "leaf_bytes_b64".into(),
-        Value::from(Base64Standard.encode(&report.proof.leaf_bytes)),
-    );
-    map.insert(
-        "segment_leaves".into(),
-        Value::Array(
-            report
-                .proof
-                .segment_leaves
-                .iter()
-                .map(|digest| Value::from(hex::encode(digest)))
-                .collect(),
-        ),
-    );
-    map.insert(
-        "chunk_segments".into(),
-        Value::Array(
-            report
-                .proof
-                .chunk_segments
-                .iter()
-                .map(|digest| Value::from(hex::encode(digest)))
-                .collect(),
-        ),
-    );
-    map.insert(
-        "chunk_roots".into(),
-        Value::Array(
-            report
-                .proof
-                .chunk_roots
-                .iter()
-                .map(|digest| Value::from(hex::encode(digest)))
-                .collect(),
-        ),
-    );
-    map.insert("verified".into(), Value::from(report.verified));
-    Value::Object(map)
-}
-
 fn load_rent_policy_from_paths(
     json_path: Option<&Path>,
     norito_path: Option<&Path>,
@@ -1753,7 +1414,6 @@ fn load_rent_policy_from_paths(
         )),
     }
 }
-
 fn policy_label_or_default(custom: Option<&str>, default_label: String) -> Result<String> {
     custom.map_or_else(
         || Ok(default_label),
@@ -1767,19 +1427,17 @@ fn policy_label_or_default(custom: Option<&str>, default_label: String) -> Resul
         },
     )
 }
-
 fn format_rent_quote_summary(quote: &DaRentQuote) -> String {
     format!(
         "rent_quote base={} reserve={} provider={} pdp_bonus={} potr_bonus={} egress_credit_per_gib={}",
-        format_xor_amount(quote.base_rent, "XOR", "μXOR"),
-        format_xor_amount(quote.protocol_reserve, "XOR", "μXOR"),
-        format_xor_amount(quote.provider_reward, "XOR", "μXOR"),
-        format_xor_amount(quote.pdp_bonus, "XOR", "μXOR"),
-        format_xor_amount(quote.potr_bonus, "XOR", "μXOR"),
-        format_xor_amount(quote.egress_credit_per_gib, "XOR/GiB", "μXOR/GiB"),
+        format_xor_amount(&quote.base_rent, "XOR"),
+        format_xor_amount(&quote.protocol_reserve, "XOR"),
+        format_xor_amount(&quote.provider_reward, "XOR"),
+        format_xor_amount(&quote.pdp_bonus, "XOR"),
+        format_xor_amount(&quote.potr_bonus, "XOR"),
+        format_xor_amount(&quote.egress_credit_per_gib, "XOR/GiB"),
     )
 }
-
 fn render_rent_quote_text(
     quote: &DaRentQuote,
     source_label: &str,
@@ -1787,20 +1445,15 @@ fn render_rent_quote_text(
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{}", format_rent_quote_summary(quote));
-    let _ = writeln!(out, "policy_source: {}", source_label);
+    let _ = writeln!(out, "policy_source: {source_label}");
     if let Some(path) = quote_out {
         let _ = writeln!(out, "quote_out: {}", path.display());
     }
     out
 }
-
-fn format_xor_amount(amount: XorAmount, unit: &str, micro_unit: &str) -> String {
-    let micro = amount.as_micro();
-    let whole = micro / MICRO_XOR_PER_XOR;
-    let fractional = micro % MICRO_XOR_PER_XOR;
-    format!("{whole}.{fractional:06} {unit} ({micro} {micro_unit})")
+fn format_xor_amount(amount: &XorQuantity, unit: &str) -> String {
+    format!("{amount} {unit}")
 }
-
 fn build_rent_quote_value(
     policy: &DaRentPolicyV1,
     gib: u64,
@@ -1829,7 +1482,6 @@ fn build_rent_quote_value(
     map.insert("ledger_projection".into(), projection_value);
     Ok(Value::Object(map))
 }
-
 fn extract_rent_ledger_projection(value: &Value) -> Result<DaRentLedgerProjection> {
     let root = value
         .as_object()
@@ -1840,17 +1492,15 @@ fn extract_rent_ledger_projection(value: &Value) -> Result<DaRentLedgerProjectio
     json::from_value(ledger_value.clone())
         .wrap_err("failed to decode DA rent ledger projection from quote")
 }
-
 fn build_rent_ledger_plan(
     quote_path: &Path,
-    projection: DaRentLedgerProjection,
+    projection: &DaRentLedgerProjection,
     accounts: da::DaRentLedgerAccounts<'_>,
     asset_definition: &AssetDefinitionId,
 ) -> Result<Value> {
-    let plan = da::build_da_rent_ledger_plan(&projection, &accounts, asset_definition)?;
+    let plan = da::build_da_rent_ledger_plan(projection, &accounts, asset_definition);
     render_rent_ledger_plan(quote_path, &plan)
 }
-
 fn render_rent_ledger_plan(quote_path: &Path, plan: &DaRentLedgerPlan) -> Result<Value> {
     let mut serialized_instructions = Vec::with_capacity(plan.instructions.len());
     for instruction in &plan.instructions {
@@ -1863,42 +1513,33 @@ fn render_rent_ledger_plan(quote_path: &Path, plan: &DaRentLedgerPlan) -> Result
         "quote_path".into(),
         Value::from(quote_path.display().to_string()),
     );
+    map.insert("rent_due".into(), ledger_quantity_value(&plan.rent_due));
     map.insert(
-        "rent_due_micro_xor".into(),
-        ledger_micro_value(plan.rent_due),
+        "protocol_reserve_due".into(),
+        ledger_quantity_value(&plan.protocol_reserve_due),
     );
     map.insert(
-        "protocol_reserve_due_micro_xor".into(),
-        ledger_micro_value(plan.protocol_reserve_due),
+        "provider_reward_due".into(),
+        ledger_quantity_value(&plan.provider_reward_due),
     );
     map.insert(
-        "provider_reward_due_micro_xor".into(),
-        ledger_micro_value(plan.provider_reward_due),
+        "pdp_bonus_pool".into(),
+        ledger_quantity_value(&plan.pdp_bonus_pool),
     );
     map.insert(
-        "pdp_bonus_pool_micro_xor".into(),
-        ledger_micro_value(plan.pdp_bonus_pool),
+        "potr_bonus_pool".into(),
+        ledger_quantity_value(&plan.potr_bonus_pool),
     );
     map.insert(
-        "potr_bonus_pool_micro_xor".into(),
-        ledger_micro_value(plan.potr_bonus_pool),
-    );
-    map.insert(
-        "egress_credit_per_gib_micro_xor".into(),
-        ledger_micro_value(plan.egress_credit_per_gib),
+        "egress_credit_per_gib".into(),
+        ledger_quantity_value(&plan.egress_credit_per_gib),
     );
     map.insert("instructions".into(), Value::Array(serialized_instructions));
     Ok(Value::Object(map))
 }
-
-fn ledger_micro_value(amount: XorAmount) -> Value {
-    let micro = amount.as_micro();
-    u64::try_from(micro).map_or_else(
-        |_| Value::String(micro.to_string()),
-        |value| Value::Number(Number::from(value)),
-    )
+fn ledger_quantity_value(amount: &XorQuantity) -> Value {
+    Value::String(amount.to_string())
 }
-
 fn write_rent_quote_artifact(path: &Path, value: &Value) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1914,39 +1555,26 @@ fn write_rent_quote_artifact(path: &Path, value: &Value) -> Result<()> {
     fs::write(path, rendered)
         .wrap_err_with(|| format!("failed to write rent quote artifact `{}`", path.display()))
 }
-
-fn value_from_usize(value: usize) -> Value {
-    Value::from(u64::try_from(value).unwrap_or(u64::MAX))
-}
-
-fn value_from_u32(value: u32) -> Value {
-    Value::from(u64::from(value))
-}
-
 fn path_to_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
-
-fn optional_path_value(path: Option<&Path>) -> Value {
-    path.map_or(Value::Null, |path| Value::from(path_to_string(path)))
-}
-
 #[cfg(test)]
 mod tests {
+    mod queries;
     use super::*;
     use iroha::{
         config::{self, Config},
-        crypto::KeyPair,
-        data_model::{
-            Metadata,
-            prelude::{AccountId, ChainId},
-        },
+        crypto::{Hash, HashOf, KeyPair},
+        data_model::prelude::AccountId,
     };
-    use iroha_crypto::{Algorithm, Hash};
+    use iroha_crypto::Algorithm;
     use iroha_data_model::da::{
         commitment::DaProofPolicyBundle,
+        ingest::{
+            DaIngestAuthorizationV1, DaIngestSignatureV1, DaPinScopeAuthorizationV1, DaPinScopeV1,
+        },
         manifest::{ChunkCommitment, ChunkRole},
-        pin_intent::DaPinIntent,
+        pin_intent::{DaPinIntent, DaPinIntentBundle},
         types::{
             BlobClass, BlobDigest, DaRentQuote, ErasureProfile, ExtraMetadata, FecScheme,
             GovernanceTag, MetadataEntry, MetadataVisibility, RetentionPolicy, StorageTicketId,
@@ -1954,9 +1582,10 @@ mod tests {
     };
     use iroha_data_model::sorafs::pin_registry::StorageClass;
     use iroha_i18n::{Bundle, Language, Localizer};
-    use iroha_torii_shared::da::sampling::{build_sampling_plan, sampling_plan_to_value};
+    use iroha_model_base::chain::ChainId;
+    use iroha_model_base::metadata::Metadata;
     use norito::{json::JsonSerialize, to_bytes};
-    use sorafs_manifest::deal::XorAmount;
+    use sorafs_car::PorProof;
     use std::{
         fmt::Display,
         fs,
@@ -1964,73 +1593,89 @@ mod tests {
     };
     use tempfile::{NamedTempFile, tempdir};
     use url::Url;
-
+    fn fixture_key_pair(seed: u8) -> KeyPair {
+        KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .expect("fixture seed must derive a valid keypair")
+    }
+    fn checked_da_context_key_fixture() -> KeyPair {
+        KeyPair::try_random().expect("generate checked DA command fixture key")
+    }
+    #[test]
+    fn da_context_fixture_uses_checked_default_key_generation() {
+        let key_pair = checked_da_context_key_fixture();
+        let actual = key_pair
+            .public_key()
+            .try_algorithm()
+            .expect("DA command fixture key advertises a valid algorithm");
+        assert_eq!(actual, Algorithm::default());
+    }
     struct TestContext {
         cfg: Config,
+        client_override: Option<iroha::client::Client>,
         printed: Vec<String>,
         i18n: Localizer,
         output_format: CliOutputFormat,
     }
-
     impl TestContext {
         fn new(output_format: CliOutputFormat) -> Self {
-            let key_pair = KeyPair::random();
+            let key_pair = checked_da_context_key_fixture();
             let account = AccountId::new(key_pair.public_key().clone());
             let cfg = Config {
                 chain: ChainId::from("test-chain"),
+                network_id:
+                    "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0"
+                        .parse()
+                        .expect("network id"),
                 account,
                 account_chain_discriminant:
                     iroha_config::parameters::defaults::common::chain_discriminant(),
                 key_pair,
                 basic_auth: None,
+                api_token: None,
+                http_transport_policy: iroha::config::HttpTransportPolicy::Ordinary,
                 torii_api_url: Url::parse("http://localhost/").expect("url"),
-                torii_api_version: config::default_torii_api_version(),
-                torii_api_min_proof_version: config::DEFAULT_TORII_API_MIN_PROOF_VERSION
-                    .to_string(),
                 torii_request_timeout: config::DEFAULT_TORII_REQUEST_TIMEOUT,
                 transaction_ttl: config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
                 transaction_status_timeout: config::DEFAULT_TRANSACTION_STATUS_TIMEOUT,
                 transaction_add_nonce: config::DEFAULT_TRANSACTION_NONCE,
-                connect_queue_root: config::default_connect_queue_root(),
-                soracloud_http_witness_file: None,
                 sorafs_alias_cache: crate::config_utils::default_alias_cache_policy(),
                 sorafs_anonymity_policy: crate::config_utils::default_anonymity_policy(),
                 sorafs_rollout_phase: crate::config_utils::default_rollout_phase(),
             };
             Self {
                 cfg,
+                client_override: None,
                 printed: Vec::new(),
                 i18n: Localizer::new(Bundle::Cli, Language::English),
                 output_format,
             }
         }
     }
-
     impl RunContext for TestContext {
+        fn client_from_config(&self) -> Result<iroha::client::Client> {
+            if let Some(client) = &self.client_override {
+                return Ok(client.clone());
+            }
+            Ok(iroha::client::Client::builder(self.cfg.clone()).build()?)
+        }
         fn config(&self) -> &Config {
             &self.cfg
         }
-
         fn transaction_metadata(&self) -> Option<&Metadata> {
             None
         }
-
         fn input_instructions(&self) -> bool {
             false
         }
-
         fn output_instructions(&self) -> bool {
             false
         }
-
         fn i18n(&self) -> &Localizer {
             &self.i18n
         }
-
         fn output_format(&self) -> CliOutputFormat {
             self.output_format
         }
-
         fn print_data<T>(&mut self, data: &T) -> Result<()>
         where
             T: JsonSerialize + ?Sized,
@@ -2040,13 +1685,11 @@ mod tests {
             self.printed.push(out);
             Ok(())
         }
-
         fn println(&mut self, data: impl Display) -> Result<()> {
             self.printed.push(data.to_string());
             Ok(())
         }
     }
-
     #[test]
     fn parse_fixed_hex_rejects_short_values() {
         let err = parse_fixed_hex("00ff", "demo").expect_err("expected failure");
@@ -2055,7 +1698,6 @@ mod tests {
             "{err:?}"
         );
     }
-
     #[test]
     fn default_artifact_root_builds_path() {
         let root = default_artifact_root(None).expect("root");
@@ -2065,16 +1707,6 @@ mod tests {
             "unexpected root: {root:?}"
         );
     }
-
-    #[test]
-    fn chunk_profile_from_chunk_size_rejects_zero() {
-        let err = chunk_profile_from_chunk_size(0).expect_err("expected failure");
-        assert!(
-            err.to_string().contains("chunk_size must be non-zero"),
-            "{err:?}"
-        );
-    }
-
     #[test]
     fn car_plan_matches_manifest_chunks() {
         let manifest = sample_manifest();
@@ -2083,7 +1715,6 @@ mod tests {
         assert_eq!(plan.content_length, manifest.total_size);
         assert_eq!(plan.payload_digest.as_bytes(), manifest.blob_hash.as_ref());
     }
-
     #[test]
     fn proof_summary_renders_expected_fields() {
         let manifest = sample_manifest();
@@ -2117,14 +1748,12 @@ mod tests {
             .expect("proofs array");
         assert_eq!(proofs.len(), 1);
     }
-
     #[test]
     fn prove_artifact_root_prefers_explicit_path() {
         let expected = PathBuf::from("/tmp/prove_root_custom");
         let actual = default_prove_artifact_root(Some(expected.clone())).expect("root");
         assert_eq!(actual, expected);
     }
-
     #[test]
     fn prove_artifact_root_generates_timestamped_directory() {
         let path = default_prove_artifact_root(None).expect("root");
@@ -2134,10 +1763,15 @@ mod tests {
             "unexpected prove root: {rendered}"
         );
     }
-
     #[test]
     fn rent_policy_json_source_loads() {
-        let policy = DaRentPolicyV1::from_components(500_000, 1_000, 250, 125, 2_500);
+        let policy = DaRentPolicyV1::from_components(
+            "0.5".parse().expect("canonical base rate"),
+            1_000,
+            250,
+            125,
+            "0.0025".parse().expect("canonical egress credit"),
+        );
         let tmp = NamedTempFile::new().expect("temp file");
         let rendered = norito::json::to_json_pretty(&policy).expect("render JSON for rent policy");
         fs::write(tmp.path(), rendered).expect("write JSON");
@@ -2148,10 +1782,15 @@ mod tests {
             "expected JSON label, got {label}"
         );
     }
-
     #[test]
     fn rent_policy_norito_source_loads() {
-        let policy = DaRentPolicyV1::from_components(100_000, 0, 0, 0, 1_000);
+        let policy = DaRentPolicyV1::from_components(
+            "0.1".parse().expect("canonical base rate"),
+            0,
+            0,
+            0,
+            "0.001".parse().expect("canonical egress credit"),
+        );
         let tmp = NamedTempFile::new().expect("temp file");
         let bytes = to_bytes(&policy).expect("encode policy");
         fs::write(tmp.path(), bytes).expect("write Norito");
@@ -2162,7 +1801,6 @@ mod tests {
             "expected Norito label, got {label}"
         );
     }
-
     #[test]
     fn rent_policy_rejects_dual_sources() {
         let tmp = NamedTempFile::new().expect("temp file");
@@ -2174,7 +1812,6 @@ mod tests {
             "{err:?}"
         );
     }
-
     #[test]
     fn rent_quote_value_contains_expected_fields() {
         let policy = DaRentPolicyV1::default();
@@ -2199,7 +1836,6 @@ mod tests {
             "ledger projection must expose rent_due: {ledger:?}"
         );
     }
-
     #[test]
     fn rent_quote_writer_persists_json() {
         let policy = DaRentPolicyV1::default();
@@ -2213,35 +1849,32 @@ mod tests {
         assert!(contents.contains("\"policy_source\""));
         assert!(contents.contains("embedded default policy"));
     }
-
     #[test]
-    fn format_xor_amount_renders_fixed_precision() {
-        let amount = XorAmount::from_micro(1_234_567);
-        let rendered = format_xor_amount(amount, "XOR", "μXOR");
-        assert_eq!(rendered, "1.234567 XOR (1234567 μXOR)");
+    fn format_xor_amount_renders_canonical_exact_quantity() {
+        let amount: XorQuantity = "1.234567891".parse().expect("canonical XOR quantity");
+        let rendered = format_xor_amount(&amount, "XOR");
+        assert_eq!(rendered, "1.234567891 XOR");
     }
-
     #[test]
     fn rent_quote_summary_includes_all_fields() {
         let quote = DaRentQuote {
-            base_rent: XorAmount::from_micro(250_000),
-            protocol_reserve: XorAmount::from_micro(50_000),
-            provider_reward: XorAmount::from_micro(200_000),
-            pdp_bonus: XorAmount::from_micro(10_000),
-            potr_bonus: XorAmount::from_micro(5_000),
-            egress_credit_per_gib: XorAmount::from_micro(1_500),
+            base_rent: "0.25".parse().expect("canonical quantity"),
+            protocol_reserve: "0.05".parse().expect("canonical quantity"),
+            provider_reward: "0.2".parse().expect("canonical quantity"),
+            pdp_bonus: "0.01".parse().expect("canonical quantity"),
+            potr_bonus: "0.005".parse().expect("canonical quantity"),
+            egress_credit_per_gib: "0.0015".parse().expect("canonical quantity"),
         };
         let summary = format_rent_quote_summary(&quote);
         assert!(
-            summary.contains("base=0.250000 XOR (250000 μXOR)"),
+            summary.contains("base=0.25 XOR"),
             "missing base rent text: {summary}"
         );
         assert!(
-            summary.contains("egress_credit_per_gib=0.001500 XOR/GiB (1500 μXOR/GiB)"),
+            summary.contains("egress_credit_per_gib=0.0015 XOR/GiB"),
             "missing egress credit text: {summary}"
         );
     }
-
     #[test]
     fn rent_quote_run_emits_text_in_text_mode() {
         let mut ctx = TestContext::new(CliOutputFormat::Text);
@@ -2266,7 +1899,6 @@ mod tests {
             ctx.printed[0]
         );
     }
-
     #[test]
     fn rent_quote_run_emits_json_in_json_mode() {
         let mut ctx = TestContext::new(CliOutputFormat::Json);
@@ -2288,7 +1920,6 @@ mod tests {
         assert_eq!(root.get("gib").and_then(Value::as_u64), Some(4));
         assert_eq!(root.get("months").and_then(Value::as_u64), Some(2));
     }
-
     #[test]
     fn rent_ledger_projection_extracts_values() {
         let policy = DaRentPolicyV1::default();
@@ -2300,78 +1931,76 @@ mod tests {
         assert_eq!(projection.protocol_reserve_due, quote.protocol_reserve);
         assert_eq!(projection.provider_reward_due, quote.provider_reward);
     }
-
     #[test]
-    fn persist_manifest_bundle_writes_sampling_plan() {
-        let manifest = sample_manifest();
-        let manifest_bytes = to_bytes(&manifest).expect("encode manifest");
-        let manifest_json = norito::json::to_value(&manifest).expect("manifest JSON");
-        let sampling_plan = sampling_plan_to_value(&build_sampling_plan(
-            &manifest,
-            &Hash::new(b"sampling-plan-test"),
-        ));
-        let manifest_hash_hex = hex::encode(blake3_hash(&manifest_bytes).as_bytes());
-        let bundle = DaManifestFetchBundle {
-            manifest_bytes: manifest_bytes.clone(),
-            manifest_json,
-            chunk_plan: Value::Object(Map::new()),
-            storage_ticket_hex: "feedface".repeat(8),
-            manifest_hash_hex,
-            blob_hash_hex: hex::encode(manifest.blob_hash.as_ref()),
-            sampling_plan: Some(sampling_plan.clone()),
-            sampling_plan_typed: None,
-        };
-
-        let dir = tempdir().expect("tempdir");
-        let mut ctx = TestContext::new(CliOutputFormat::Json);
-        let paths = persist_manifest_bundle(
-            &mut ctx,
-            &bundle,
-            Some(dir.path().to_path_buf()),
-            "ticket123",
-        )
-        .expect("persist manifest bundle");
-
-        let sampling_path = paths
-            .sampling_plan
-            .expect("sampling plan path should be set");
-        let saved = fs::read_to_string(sampling_path).expect("sampling plan file");
-        let saved_value: Value = norito::json::from_str(&saved).expect("parse sampling plan");
-        let expected_assignment = sampling_plan
-            .get("assignment_hash")
-            .and_then(Value::as_str)
-            .expect("assignment hash field");
-
-        assert_eq!(
-            saved_value.get("assignment_hash").and_then(Value::as_str),
-            Some(expected_assignment),
-            "persisted sampling plan should retain assignment hash"
-        );
+    fn rent_ledger_projection_rejects_non_string_and_noncanonical_quantities() {
+        let policy = DaRentPolicyV1::default();
+        let quote = policy.quote(6, 2).expect("quote");
+        let valid = build_rent_quote_value(&policy, 6, 2, &quote, "embedded default policy")
+            .expect("value");
+        for invalid in [
+            Value::Number(Number::from(1_u64)),
+            Value::String("+1".into()),
+            Value::String("01".into()),
+            Value::String("1.0".into()),
+            Value::String("-1".into()),
+            Value::String("0.0000000001".into()),
+            Value::String(
+                "6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042048"
+                    .into(),
+            ),
+        ] {
+            let mut value = valid.clone();
+            value
+                .as_object_mut()
+                .expect("quote object")
+                .get_mut("ledger_projection")
+                .expect("ledger projection")
+                .as_object_mut()
+                .expect("ledger object")
+                .insert("rent_due".into(), invalid.clone());
+            assert!(
+                extract_rent_ledger_projection(&value).is_err(),
+                "invalid exact quantity must be rejected: {invalid:?}"
+            );
+        }
     }
-
+    #[test]
+    fn ledger_quantity_value_preserves_sub_micro_and_wide_amounts() {
+        for canonical in [
+            "0.000000001",
+            "340282366920938463463374607431768211456.000000001",
+        ] {
+            let amount: XorQuantity = canonical.parse().expect("canonical wide XOR quantity");
+            assert_eq!(
+                ledger_quantity_value(&amount),
+                Value::String(canonical.into())
+            );
+        }
+    }
     #[test]
     fn manifest_fetch_value_includes_paths() {
         let manifest = sample_manifest();
         let manifest_bytes = to_bytes(&manifest).expect("encode manifest");
         let manifest_json = norito::json::to_value(&manifest).expect("manifest JSON");
         let storage_ticket = "feedface".repeat(8);
-        let bundle = DaManifestFetchBundle {
+        let bundle = iroha_storage_client::da::DaManifestBundle {
+            client_blob_id_hex: hex::encode(manifest.client_blob_id.as_bytes()),
+            chunk_root_hex: hex::encode(manifest.chunk_root.as_bytes()),
+            lane_id: u64::from(manifest.lane_id.as_u32()),
+            epoch: manifest.epoch,
+            manifest_len: to_bytes(&manifest).unwrap().len() as u64,
             manifest_bytes,
             manifest_json,
-            chunk_plan: Value::Object(Map::new()),
+            chunk_plan: sample_chunk_fetch_plan(&manifest),
             storage_ticket_hex: storage_ticket.clone(),
             manifest_hash_hex: "aa".repeat(32),
             blob_hash_hex: hex::encode(manifest.blob_hash.as_ref()),
-            sampling_plan: None,
-            sampling_plan_typed: None,
         };
-        let persisted = PersistedManifestPaths {
-            manifest: PathBuf::from("/tmp/manifest.norito"),
+        let persisted = iroha_storage_client::da::DaManifestPersistedPaths {
+            manifest_raw: PathBuf::from("/tmp/manifest.norito"),
             manifest_json: PathBuf::from("/tmp/manifest.json"),
             chunk_plan: PathBuf::from("/tmp/chunk_plan.json"),
-            sampling_plan: None,
         };
-
         let value = build_manifest_fetch_value(&bundle, &persisted);
         let obj = value.as_object().expect("manifest fetch value object");
         assert_eq!(
@@ -2391,31 +2020,31 @@ mod tests {
             Some(storage_ticket.as_str())
         );
     }
-
     #[test]
     fn manifest_fetch_text_includes_paths() {
         let manifest = sample_manifest();
-        let bundle = DaManifestFetchBundle {
+        let bundle = iroha_storage_client::da::DaManifestBundle {
+            client_blob_id_hex: hex::encode(manifest.client_blob_id.as_bytes()),
+            chunk_root_hex: hex::encode(manifest.chunk_root.as_bytes()),
+            lane_id: u64::from(manifest.lane_id.as_u32()),
+            epoch: manifest.epoch,
+            manifest_len: to_bytes(&manifest).unwrap().len() as u64,
             manifest_bytes: Vec::new(),
             manifest_json: norito::json::to_value(&manifest).expect("manifest JSON"),
-            chunk_plan: Value::Object(Map::new()),
+            chunk_plan: sample_chunk_fetch_plan(&manifest),
             storage_ticket_hex: "feedface".repeat(8),
             manifest_hash_hex: "aa".repeat(32),
             blob_hash_hex: hex::encode(manifest.blob_hash.as_ref()),
-            sampling_plan: None,
-            sampling_plan_typed: None,
         };
-        let persisted = PersistedManifestPaths {
-            manifest: PathBuf::from("/tmp/manifest.norito"),
+        let persisted = iroha_storage_client::da::DaManifestPersistedPaths {
+            manifest_raw: PathBuf::from("/tmp/manifest.norito"),
             manifest_json: PathBuf::from("/tmp/manifest.json"),
             chunk_plan: PathBuf::from("/tmp/chunk_plan.json"),
-            sampling_plan: None,
         };
         let text = render_manifest_fetch_text(&bundle, &persisted);
         assert!(text.contains("manifest: /tmp/manifest.norito"));
         assert!(text.contains("chunk_plan: /tmp/chunk_plan.json"));
     }
-
     #[test]
     fn render_submit_text_includes_request_paths() {
         let output = SubmitOutput {
@@ -2435,36 +2064,263 @@ mod tests {
     }
 
     #[test]
+    fn authorize_pin_offline_emits_one_verified_witness_and_rejects_substitutions() {
+        use iroha_data_model::da::{
+            commitment::DaProofScheme,
+            ingest::{DaPinScopeSignatureV1, DaStripeLayout},
+        };
+        use sorafs_manifest::{
+            ChunkingProfileV1,
+            pdp::{PdpCommitmentV1, PdpMerkleTreeV1},
+        };
+
+        let mut context = TestContext::new(CliOutputFormat::Json);
+        let operator = fixture_key_pair(0x61);
+        let request = da::build_da_request(
+            context.cfg.network_id,
+            context.cfg.account.clone(),
+            vec![0x57; 4096],
+            &DaIngestParams::default(),
+            ExtraMetadata {
+                items: vec![MetadataEntry::new(
+                    "da.registry.alias",
+                    b" public/blob ".to_vec(),
+                    MetadataVisibility::Public,
+                )],
+            },
+            &context.cfg.key_pair,
+            None,
+        )
+        .expect("signed producer artifact");
+        let manifest_digest = [0x52; 32];
+        let profile = sorafs_car::da_payload::chunk_profile_for_request(request.chunk_size);
+        let mut chunks = ChunkStore::with_profile(profile);
+        chunks.ingest_bytes(&request.payload).unwrap();
+        let pdp = PdpCommitmentV1::from_tree(
+            &PdpMerkleTreeV1::from_bytes(&request.payload).unwrap(),
+            manifest_digest,
+            ChunkingProfileV1::from_profile(profile, sorafs_manifest::BLAKE3_256_MULTIHASH_CODE),
+            iroha_torii_shared::da::sampling::compute_sample_window(request.total_size),
+            1234,
+        )
+        .unwrap();
+        let mut receipt = DaIngestReceipt {
+            client_blob_id: request.client_blob_id,
+            lane_id: request.lane_id,
+            epoch: request.epoch,
+            blob_hash: request.payload_hash,
+            chunk_root: BlobDigest::new(*chunks.por_tree().root()),
+            manifest_hash: BlobDigest::new(manifest_digest),
+            storage_ticket: StorageTicketId::new([0x54; 32]),
+            pdp_commitment: Some(norito::encode_canonical(&pdp).unwrap()),
+            stripe_layout: DaStripeLayout::default(),
+            queued_at_unix: pdp.sealed_at,
+            retention_policy: request.retention_policy.clone(),
+            rent_quote: DaRentQuote::default(),
+            operator_signature: DaIngestReceipt::signature_placeholder(),
+        };
+        let sign_receipt = |receipt: &mut DaIngestReceipt| {
+            receipt.operator_signature = iroha_crypto::Signature::try_new(
+                operator.private_key(),
+                &receipt.operator_signing_bytes(request.sequence).unwrap(),
+            )
+            .unwrap();
+        };
+        sign_receipt(&mut receipt);
+        let scope_for = |receipt: &DaIngestReceipt| {
+            DaPinScopeProposalV1::new(
+                DaPinScopeV1::new(
+                    &request.authorization(),
+                    receipt.storage_ticket,
+                    ManifestDigest::new(*receipt.manifest_hash.as_bytes()),
+                    Some("public/blob".into()),
+                ),
+                receipt
+                    .commitment_record(request.sequence, DaProofScheme::SorafsPorBlake3)
+                    .pin_scope_digest(),
+            )
+        };
+        let scope = scope_for(&receipt);
+        let dir = tempdir().unwrap();
+        let request_path = dir.path().join("da_request.json");
+        let response_path = dir.path().join("da_response.json");
+        fs::write(&request_path, json::to_vec(&request).unwrap()).unwrap();
+        let write_response = |receipt: &DaIngestReceipt, scope: &DaPinScopeProposalV1| {
+            let response = norito::json!({ "status": "pending_pin_authorization", "duplicate": false,
+                "receipt": receipt, "pin_scope": scope });
+            fs::write(&response_path, json::to_vec(&response).unwrap()).unwrap();
+        };
+        let args = |key: &iroha_crypto::PublicKey| AuthorizePinArgs {
+            request: request_path.clone(),
+            response: response_path.clone(),
+            operator_public_key: key.clone(),
+        };
+        write_response(&receipt, &scope);
+        args(operator.public_key()).run(&mut context).unwrap();
+        let witness: DaPinScopeSignatureV1 =
+            json::from_str(context.printed.last().unwrap()).unwrap();
+        assert_eq!(witness.signer, *context.cfg.key_pair.public_key());
+        witness
+            .signature
+            .verify(&witness.signer, &scope.signing_digest())
+            .unwrap();
+
+        assert!(
+            args(fixture_key_pair(0x62).public_key())
+                .run(&mut context)
+                .is_err()
+        );
+        let mut changed = receipt.clone();
+        changed.retention_policy.required_replicas += 1;
+        write_response(&changed, &scope_for(&changed));
+        assert!(
+            args(operator.public_key())
+                .run(&mut context)
+                .unwrap_err()
+                .to_string()
+                .contains("pinned operator")
+        );
+        let mut changed_scope = scope.clone();
+        changed_scope.alias = Some("different/blob".into());
+        write_response(&receipt, &changed_scope);
+        assert!(args(operator.public_key()).run(&mut context).is_err());
+        let mut changed_pdp = pdp.clone();
+        changed_pdp.commitment_root_segment[0] ^= 1;
+        changed.pdp_commitment = Some(norito::encode_canonical(&changed_pdp).unwrap());
+        sign_receipt(&mut changed);
+        write_response(&changed, &scope_for(&changed));
+        assert!(
+            args(operator.public_key())
+                .run(&mut context)
+                .unwrap_err()
+                .to_string()
+                .contains("original payload")
+        );
+        let mut changed_pdp = pdp;
+        changed_pdp.manifest_digest = [0x59; 32];
+        changed.pdp_commitment = Some(norito::encode_canonical(&changed_pdp).unwrap());
+        sign_receipt(&mut changed);
+        write_response(&changed, &scope_for(&changed));
+        assert!(
+            args(operator.public_key())
+                .run(&mut context)
+                .unwrap_err()
+                .to_string()
+                .contains("PDP commitment")
+        );
+        write_response(&receipt, &scope);
+        let mut changed_request = request.clone();
+        changed_request.payload[0] ^= 1;
+        fs::write(&request_path, json::to_vec(&changed_request).unwrap()).unwrap();
+        assert!(args(operator.public_key()).run(&mut context).is_err());
+        let mut changed_request = request.clone();
+        changed_request.network_id =
+            iroha_data_model::NetworkId::from_genesis_hash(HashOf::<
+                iroha_data_model::block::BlockHeader,
+            >::from_untyped_unchecked(
+                Hash::prehashed([0x73; 32])
+            ));
+        changed_request.signatures.clear();
+        changed_request
+            .try_add_signature(&context.cfg.key_pair)
+            .unwrap();
+        fs::write(&request_path, json::to_vec(&changed_request).unwrap()).unwrap();
+        assert!(
+            args(operator.public_key())
+                .run(&mut context)
+                .unwrap_err()
+                .to_string()
+                .contains("selected configuration")
+        );
+        let mut changed_request = request.clone();
+        changed_request.owner = AccountId::new(fixture_key_pair(0x74).public_key().clone());
+        changed_request.signatures.clear();
+        changed_request
+            .try_add_signature(&context.cfg.key_pair)
+            .unwrap();
+        fs::write(&request_path, json::to_vec(&changed_request).unwrap()).unwrap();
+        assert!(
+            args(operator.public_key())
+                .run(&mut context)
+                .unwrap_err()
+                .to_string()
+                .contains("selected configuration")
+        );
+        let mut changed_request = request;
+        changed_request.signatures[0].signature = witness.signature;
+        fs::write(&request_path, json::to_vec(&changed_request).unwrap()).unwrap();
+        assert!(
+            args(operator.public_key())
+                .run(&mut context)
+                .unwrap_err()
+                .to_string()
+                .contains("original DA request witnesses")
+        );
+        assert_eq!(context.printed.len(), 1);
+    }
+
+    #[test]
+    fn persist_submit_request_replaces_prepare_with_pin_scope_witness() {
+        let context = TestContext::new(CliOutputFormat::Json);
+        let request = da::build_da_request(
+            context.cfg.network_id,
+            context.cfg.account.clone(),
+            vec![0x51, 0x52, 0x53],
+            &DaIngestParams::default(),
+            ExtraMetadata::default(),
+            &context.cfg.key_pair,
+            None,
+        )
+        .expect("build DA submit persistence fixture");
+        let scope = DaPinScopeProposalV1::new(
+            DaPinScopeV1::new(
+                &request.authorization(),
+                StorageTicketId::new([0x54; 32]),
+                ManifestDigest::new([0x55; 32]),
+                None,
+            ),
+            BlobDigest::default(),
+        );
+        let mut authorized = request.clone();
+        authorized
+            .try_add_pin_scope_signature(&scope, &context.cfg.key_pair)
+            .expect("authorize exact DA pin scope");
+        let dir = tempdir().expect("artifact directory");
+
+        persist_submit_request(dir.path(), &request).expect("persist prepare request");
+        let output = persist_submit_request(dir.path(), &authorized)
+            .expect("replace prepare request with authorized request");
+
+        let raw: DaIngestRequest = decode_from_bytes(
+            &fs::read(dir.path().join("da_request.norito")).expect("read request Norito"),
+        )
+        .expect("decode persisted request Norito");
+        let rendered: DaIngestRequest = norito::json::from_slice(
+            &fs::read(dir.path().join("da_request.json")).expect("read request JSON"),
+        )
+        .expect("decode persisted request JSON");
+        assert_eq!(raw, authorized);
+        assert_eq!(rendered, authorized);
+        assert_eq!(raw.signing_digest(), request.signing_digest());
+        assert_eq!(raw.pin_scope_signatures.len(), 1);
+        assert_eq!(output.request_bytes, to_bytes(&authorized).unwrap().len());
+    }
+    #[test]
     fn commitment_query_args_build_request() {
         let args = CommitmentQueryArgs {
             manifest_hash: Some("11".repeat(32)),
             lane_id: Some(7),
             epoch: Some(9),
             sequence: Some(11),
-            limit: Some(3),
-            offset: 1,
+            limit: None,
+            cursor_json: None,
         };
-        let request = args.to_request().expect("request");
+        let request = args.to_proof_request().expect("request");
         assert_eq!(request.manifest_hash, Some(ManifestDigest::new([0x11; 32])));
         assert_eq!(request.lane_id, Some(7));
         assert_eq!(request.epoch, Some(9));
         assert_eq!(request.sequence, Some(11));
-        assert_eq!(
-            request
-                .pagination
-                .as_ref()
-                .and_then(|pagination| pagination.limit.map(NonZeroU64::get)),
-            Some(3)
-        );
-        assert_eq!(
-            request
-                .pagination
-                .as_ref()
-                .map(|pagination| pagination.offset),
-            Some(1)
-        );
     }
-
     #[test]
     fn commitment_query_args_reject_zero_limit() {
         let args = CommitmentQueryArgs {
@@ -2473,12 +2329,11 @@ mod tests {
             epoch: None,
             sequence: None,
             limit: Some(0),
-            offset: 0,
+            cursor_json: None,
         };
-        let err = args.to_request().expect_err("expected failure");
+        let err = args.to_list_request().expect_err("expected failure");
         assert!(err.to_string().contains("--limit"));
     }
-
     #[test]
     fn pin_intent_query_args_build_request() {
         let args = PinIntentQueryArgs {
@@ -2488,10 +2343,10 @@ mod tests {
             lane_id: Some(4),
             epoch: Some(8),
             sequence: Some(12),
-            limit: Some(5),
-            offset: 2,
+            limit: None,
+            cursor_json: None,
         };
-        let request = args.to_request().expect("request");
+        let request = args.to_proof_request().expect("request");
         assert_eq!(request.manifest_hash, Some(ManifestDigest::new([0x22; 32])));
         assert_eq!(
             request.storage_ticket,
@@ -2501,22 +2356,7 @@ mod tests {
         assert_eq!(request.lane_id, Some(4));
         assert_eq!(request.epoch, Some(8));
         assert_eq!(request.sequence, Some(12));
-        assert_eq!(
-            request
-                .pagination
-                .as_ref()
-                .and_then(|pagination| pagination.limit.map(NonZeroU64::get)),
-            Some(5)
-        );
-        assert_eq!(
-            request
-                .pagination
-                .as_ref()
-                .map(|pagination| pagination.offset),
-            Some(2)
-        );
     }
-
     #[test]
     fn render_da_proof_policies_text_includes_hash_and_count() {
         let bundle = DaProofPolicyBundle::new(Vec::new());
@@ -2525,7 +2365,6 @@ mod tests {
         assert!(text.contains("policy_hash:"));
         assert!(text.contains("policy_count: 0"));
     }
-
     #[test]
     fn render_da_verify_text_includes_optional_error() {
         let text = render_da_verify_text("DA verification", false, Some("invalid bundle hash"));
@@ -2533,22 +2372,55 @@ mod tests {
         assert!(text.contains("valid: false"));
         assert!(text.contains("error: invalid bundle hash"));
     }
-
     #[test]
     fn load_json_payload_decodes_pin_intent_proof() {
-        let intent = DaPinIntent::new(
-            LaneId::new(1),
-            2,
-            3,
+        let lane_id = LaneId::new(1);
+        let key_pair = fixture_key_pair(0xE9);
+        let mut authorization = DaIngestAuthorizationV1 {
+            network_id: iroha_data_model::NetworkId::from_genesis_hash(HashOf::<
+                iroha_data_model::block::BlockHeader,
+            >::from_untyped_unchecked(
+                Hash::prehashed([0xEA; 32]),
+            )),
+            owner: AccountId::new(key_pair.public_key().clone()),
+            lane_id,
+            epoch: 2,
+            sequence: 3,
+            payload_hash: BlobDigest::new([0xEB; 32]),
+            payload_bytes: 1,
+            request_content_hash: iroha_crypto::Hash::prehashed([0xEC; 32]),
+            signatures: Vec::new(),
+        };
+        authorization.signatures.push(DaIngestSignatureV1 {
+            signer: key_pair.public_key().clone(),
+            signature: iroha_crypto::Signature::try_new(
+                key_pair.private_key(),
+                &authorization.signing_digest(),
+            )
+            .expect("sign deterministic CLI DA proof authorization"),
+        });
+        let scope = DaPinScopeV1::new(
+            &authorization,
             StorageTicketId::new([0x44; 32]),
             ManifestDigest::new([0x55; 32]),
+            None,
         );
-        let proof = DaPinIntentWithLocation {
+        let scope_authorization =
+            DaPinScopeAuthorizationV1::try_sign(scope, &BlobDigest::default(), &key_pair)
+                .expect("sign deterministic CLI DA pin scope");
+        let intent = DaPinIntent::new(authorization, scope_authorization);
+        let proof = DaPinIntentProof {
             intent,
             location: iroha::data_model::da::commitment::DaCommitmentLocation {
                 block_height: 4,
                 index_in_bundle: 1,
             },
+            bundle_hash: HashOf::<DaPinIntentBundle>::from_untyped_unchecked(Hash::prehashed(
+                [0x66; Hash::LENGTH],
+            )),
+            bundle_len: 2,
+            root: Hash::prehashed([0x77; Hash::LENGTH]),
+            path: Vec::new(),
         };
         let tmp = NamedTempFile::new().expect("temp file");
         fs::write(
@@ -2556,11 +2428,10 @@ mod tests {
             norito::json::to_vec(&proof).expect("encode pin intent proof"),
         )
         .expect("write json payload");
-        let decoded: DaPinIntentWithLocation =
+        let decoded: DaPinIntentProof =
             load_json_payload(tmp.path(), "DA pin intent proof").expect("decode payload");
         assert_eq!(decoded, proof);
     }
-
     #[test]
     fn render_proof_summary_text_includes_counts() {
         let manifest = sample_manifest();
@@ -2586,59 +2457,41 @@ mod tests {
         assert!(text.contains("proofs: 1 (verified 1)"));
         assert!(text.contains("sample_seed: 0x000000000000002a"));
     }
-
     #[test]
-    fn sampling_from_plan_derives_seed_and_count() {
-        let mut sample_seed = [0u8; 32];
-        sample_seed[..8].copy_from_slice(&0x1122_3344_5566_7788_u64.to_le_bytes());
-        let plan = da::DaSamplingPlan {
-            assignment_hash: BlobDigest::new([0x11; 32]),
-            sample_window: 2,
-            sample_seed: Some(sample_seed),
-            samples: vec![
-                da::DaSampledChunk {
-                    index: 1,
-                    role: ChunkRole::Data,
-                    group: 0,
-                },
-                da::DaSampledChunk {
-                    index: 2,
-                    role: ChunkRole::GlobalParity,
-                    group: 0,
-                },
-            ],
-        };
-
-        let sampling = sampling_from_plan(&plan).expect("sampling from plan");
-        assert_eq!(sampling.sample_count, 2);
-        assert_eq!(sampling.sample_seed, 0x1122_3344_5566_7788_u64);
+    fn fixture_key_pair_uses_checked_seed_derivation() {
+        assert_eq!(fixture_key_pair(1).algorithm(), Algorithm::Ed25519);
+        assert!(
+            KeyPair::try_from_seed(vec![0; 32], Algorithm::Ed25519).is_err(),
+            "checked Ed25519 seed derivation must reject weak all-zero fixture seeds"
+        );
     }
-
     #[test]
     fn rent_ledger_plan_records_transfers() {
         let projection = DaRentLedgerProjection {
-            rent_due: XorAmount::from_micro(1_000_000),
-            protocol_reserve_due: XorAmount::from_micro(200_000),
-            provider_reward_due: XorAmount::from_micro(800_000),
-            pdp_bonus_pool: XorAmount::from_micro(50_000),
-            potr_bonus_pool: XorAmount::from_micro(25_000),
-            egress_credit_per_gib: XorAmount::from_micro(1_500),
+            rent_due: "1".parse().expect("canonical quantity"),
+            protocol_reserve_due: "0.2".parse().expect("canonical quantity"),
+            provider_reward_due: "0.8".parse().expect("canonical quantity"),
+            pdp_bonus_pool: "0.05".parse().expect("canonical quantity"),
+            potr_bonus_pool: "0.025".parse().expect("canonical quantity"),
+            egress_credit_per_gib: "0.0015".parse().expect("canonical quantity"),
         };
-        let payer_key = KeyPair::from_seed(vec![1; 32], Algorithm::Ed25519);
+        let payer_key = fixture_key_pair(1);
         let payer = AccountId::new(payer_key.public_key().clone());
-        let treasury_key = KeyPair::from_seed(vec![2; 32], Algorithm::Ed25519);
+        let treasury_key = fixture_key_pair(2);
         let treasury = AccountId::new(treasury_key.public_key().clone());
-        let reserve_key = KeyPair::from_seed(vec![3; 32], Algorithm::Ed25519);
+        let reserve_key = fixture_key_pair(3);
         let reserve = AccountId::new(reserve_key.public_key().clone());
-        let provider_key = KeyPair::from_seed(vec![4; 32], Algorithm::Ed25519);
+        let provider_key = fixture_key_pair(4);
         let provider = AccountId::new(provider_key.public_key().clone());
-        let pdp_key = KeyPair::from_seed(vec![5; 32], Algorithm::Ed25519);
+        let pdp_key = fixture_key_pair(5);
         let pdp = AccountId::new(pdp_key.public_key().clone());
-        let potr_key = KeyPair::from_seed(vec![6; 32], Algorithm::Ed25519);
+        let potr_key = fixture_key_pair(6);
         let potr = AccountId::new(potr_key.public_key().clone());
-        let asset_definition: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(iroha_data_model::domain::DomainId::try_new("sora", "universal").unwrap(),
-            "xor".parse().unwrap(),
-        );
+        let asset_definition: AssetDefinitionId =
+            iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+                iroha_model_base::domain::DomainId::try_new("sora", "universal").unwrap(),
+                "xor".parse().unwrap(),
+            );
         let accounts = da::DaRentLedgerAccounts {
             payer: &payer,
             treasury: &treasury,
@@ -2649,68 +2502,41 @@ mod tests {
         };
         let plan = build_rent_ledger_plan(
             Path::new("quote.json"),
-            projection,
+            &projection,
             accounts,
             &asset_definition,
         )
         .expect("plan");
         let map = plan.as_object().expect("ledger plan must be a JSON object");
+        assert_eq!(map.get("rent_due").and_then(Value::as_str), Some("1"));
         assert_eq!(
-            map.get("rent_due_micro_xor").and_then(Value::as_u64),
-            Some(1_000_000)
+            map.get("pdp_bonus_pool").and_then(Value::as_str),
+            Some("0.05")
         );
-        assert_eq!(
-            map.get("pdp_bonus_pool_micro_xor").and_then(Value::as_u64),
-            Some(50_000)
-        );
+        assert!(!map.contains_key("rent_due_micro_xor"));
         let instructions = map
             .get("instructions")
             .and_then(Value::as_array)
             .expect("instructions array missing");
         assert_eq!(instructions.len(), 5);
     }
-
     #[test]
     fn policy_label_override_trims_and_applies_value() {
         let label = policy_label_or_default(Some("  treasury docket 42  "), "fallback".into())
             .expect("label");
         assert_eq!(label, "treasury docket 42");
     }
-
     #[test]
     fn policy_label_override_rejects_empty_string() {
         let err = policy_label_or_default(Some("   \t"), "fallback".into())
             .expect_err("expected failure");
         assert!(err.to_string().contains("--policy-label"));
     }
-
     #[test]
     fn policy_label_defaults_when_override_missing() {
         let label = policy_label_or_default(None, "embedded".into()).expect("label");
         assert_eq!(label, "embedded");
     }
-
-    #[test]
-    fn resolve_sampling_prefers_block_hash_plan() {
-        let manifest = sample_manifest();
-        let block_hash = Hash::new(b"da-block-hash");
-        let args = ProveArgs {
-            manifest: PathBuf::new(),
-            payload: PathBuf::new(),
-            json_out: None,
-            sample_count: 99,
-            sample_seed: 777,
-            block_hash: Some(hex::encode(block_hash.as_ref())),
-            leaf_indexes: Vec::new(),
-        };
-
-        let sampling = args.resolve_sampling(&manifest).expect("sampling plan");
-        let plan = build_sampling_plan(&manifest, &block_hash);
-
-        assert_eq!(sampling.sample_count, plan.samples.len());
-        assert_eq!(sampling.sample_seed, plan.por_seed());
-    }
-
     fn sample_manifest() -> DaManifestV1 {
         let chunk = ChunkCommitment::new_with_role(
             0,
@@ -2778,10 +2604,17 @@ mod tests {
             issued_at_unix: 1,
         }
     }
-
+    fn sample_chunk_fetch_plan(manifest: &DaManifestV1) -> Value {
+        let plan =
+            sorafs_car::build_plan_from_da_manifest(manifest).expect("build sample fetch plan");
+        sorafs_car::fetch_plan::try_chunk_fetch_plan_to_json(&plan)
+            .expect("render canonical sample fetch plan")
+    }
     fn dummy_proof() -> PorProof {
         PorProof {
             payload_len: 4,
+            leaf_count: 1,
+            leaf_index_flat: 0,
             chunk_index: 0,
             chunk_offset: 0,
             chunk_length: 4,
@@ -2798,7 +2631,8 @@ mod tests {
             leaf_digest: [0xEE; 32],
             segment_leaves: vec![[0xEE; 32]],
             chunk_segments: vec![[0xCC; 32]],
-            chunk_roots: vec![[0xBB; 32]],
+            chunk_count: 1,
+            chunk_merkle_path: Vec::new(),
         }
     }
 }

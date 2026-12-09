@@ -7,8 +7,7 @@
     <string name="wallet_attestation_present">present</string>
     <string name="wallet_attestation_missing">not available</string>
     <string name="wallet_address_title">Account address preview</string>
-    <string name="wallet_address_default_note">Implicit default domain: %1$s (no suffix required when sharing I105).</string>
-    <string name="wallet_address_domain_note">Domain selector: %1$s</string>
+    <string name="wallet_address_canonical_note">Canonical universal account ID. Domain routing and aliases are handled separately.</string>
     <string name="wallet_address_i105_label">I105 address (prefix %1$d)</string>
     <string name="wallet_copy_i105">Copy I105</string>
     <string name="wallet_copy_i105_tooltip">Copy the canonical I105 account id (safe to share).</string>
@@ -18,8 +17,8 @@
     <string name="wallet_copy_success">Copied %1$s address</string>
     <string name="wallet_qr_generation_error">Unable to generate QR code for the I105 address.</string>
     <string name="wallet_revocation_title">Revocation deny-list preview</string>
-    <string name="wallet_revocation_body">Sample data served from assets to exercise OfflineToriiClient. Replace with live Torii calls once staging endpoints are available.</string>
-    <string name="wallet_revocation_loading">Loading Offline V2 readiness…</string>
+    <string name="wallet_revocation_body">Sample data served from assets to exercise the revocation preview. Replace with live Torii calls once staging endpoints are available.</string>
+    <string name="wallet_revocation_loading">Loading revocation preview…</string>
     <string name="wallet_revocation_status">Latest %1$d revocation entries</string>
     <string name="wallet_revocation_error">Revocation list unavailable: %1$s</string>
     <string name="wallet_revocation_empty">No revocations recorded for this bundle.</string>

@@ -1,0 +1,34 @@
+{
+  "versions": [
+    "current"
+  ],
+  "generatedAt": "2026-12-03T20:41:20.000Z",
+  "entries": [
+    {
+      "label": "latest",
+      "path": "torii.json",
+      "bytes": 4557804,
+      "sha256": "8f01186388f00f652ab84cbeb9c56b7187dd7e4f45ee57fef5eed5c26ddc904b",
+      "blake3": "2cd20522268f5cc79a90a86e46fa25847b9898363059e7e543286936df4abe32",
+      "signed": false,
+      "manifestPath": "manifest.json",
+      "signatureAlgorithm": null,
+      "signaturePublicKeyHex": null,
+      "signatureHex": null,
+      "updatedAt": "2026-12-03T20:41:20.000Z"
+    },
+    {
+      "label": "current",
+      "path": "versions/current/torii.json",
+      "bytes": 4557804,
+      "sha256": "8f01186388f00f652ab84cbeb9c56b7187dd7e4f45ee57fef5eed5c26ddc904b",
+      "blake3": "2cd20522268f5cc79a90a86e46fa25847b9898363059e7e543286936df4abe32",
+      "signed": false,
+      "manifestPath": "versions/current/manifest.json",
+      "signatureAlgorithm": null,
+      "signaturePublicKeyHex": null,
+      "signatureHex": null,
+      "updatedAt": "2026-12-03T20:41:20.000Z"
+    }
+  ]
+}

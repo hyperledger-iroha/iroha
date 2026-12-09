@@ -1,61 +1,209 @@
 {
-  "abi_hash": "hash:BA1786031C3D0CDBD607DEBDAE1CC611A0807BF9CF49ED349A0632855724969F#FBDF",
+  "seiyaku_name": "PredictionMarket",
+  "code_hash": "hash:FC12ADD58CF6E627E140FDA1728B9AB80E6CEB5F1ADA6CB76E574F4627C8A151#9A89",
+  "abi_hash": "hash:7531B45DD9D79AABC3A0F64AB30A053AF847DFE248078CFF839AB2E14E3261A7#6024",
+  "compiler_fingerprint": "kotodama_lang/2.0.0-rc.2.0",
+  "features_bitmap": 0,
   "access_set_hints": {
     "read_keys": [
-      "*",
-      "account:34mSYn6ySFTASoiVzNGuyBkedDcm9SLAm8D4armtHpLBJXKfftK4bMYxGesgte5bFs5JUu56R",
-      "account:34mSYn6ySFTASoiVzNGuyBkedDctAWSV9HsL6UDkU8oviFso4KrEhWrHg6Rtf91b93PRr2ygK",
-      "account:34mSYn6ySFTASoiVzNGuyBkedDdTPRMVs9yVTo92tv5Dqb1t5UL2LZBRB4A1tDAZoznFh6ESs",
-      "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYn6ySFTASoiVzNGuyBkedDcm9SLAm8D4armtHpLBJXKfftK4bMYxGesgte5bFs5JUu56R",
-      "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYn6ySFTASoiVzNGuyBkedDctAWSV9HsL6UDkU8oviFso4KrEhWrHg6Rtf91b93PRr2ygK",
-      "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYn6ySFTASoiVzNGuyBkedDdTPRMVs9yVTo92tv5Dqb1t5UL2LZBRB4A1tDAZoznFh6ESs",
+      "account:$authority",
+      "account:sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+      "account:sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+      "account:sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+      "asset:*",
+      "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+      "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+      "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+      "asset:61CtjvNd9T3THAR65GsMVHr82Bjc:$authority",
+      "asset_def:*",
       "asset_def:61CtjvNd9T3THAR65GsMVHr82Bjc",
-      "domain:sora"
+      "state:alice_staked",
+      "state:bob_staked",
+      "state:resolved"
     ],
     "write_keys": [
-      "*",
-      "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYn6ySFTASoiVzNGuyBkedDcm9SLAm8D4armtHpLBJXKfftK4bMYxGesgte5bFs5JUu56R",
-      "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYn6ySFTASoiVzNGuyBkedDctAWSV9HsL6UDkU8oviFso4KrEhWrHg6Rtf91b93PRr2ygK",
-      "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYn6ySFTASoiVzNGuyBkedDdTPRMVs9yVTo92tv5Dqb1t5UL2LZBRB4A1tDAZoznFh6ESs"
-    ]
+      "asset:*",
+      "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+      "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+      "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+      "asset:61CtjvNd9T3THAR65GsMVHr82Bjc:$authority",
+      "state:alice_staked",
+      "state:bob_staked",
+      "state:resolved"
+    ],
+    "dynamic_reads": [],
+    "dynamic_writes": []
   },
-  "code_hash": "hash:EDEA11E0A89418D1D02BC585D129FAFF9BCD7DF9FBB6DCF8E52FA84C8F72B585#0AAC",
-  "compiler_fingerprint": null,
+  "permissions": [
+    {
+      "name": "MarketUser",
+      "scope": {
+        "kind": "Instance",
+        "value": null
+      }
+    }
+  ],
+  "events": [],
   "entrypoints": [
     {
-      "access_hints_complete": true,
-      "access_hints_skipped": [
-        
-      ],
+      "name": "hajimari",
       "kind": {
-        "kind": "Public",
+        "kind": "Hajimari",
         "value": null
       },
-      "name": "main",
-      "permission": "MarketUser",
-      "read_keys": [
-        "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYn6ySFTASoiVzNGuyBkedDdTPRMVs9yVTo92tv5Dqb1t5UL2LZBRB4A1tDAZoznFh6ESs",
-        "account:34mSYn6ySFTASoiVzNGuyBkedDdTPRMVs9yVTo92tv5Dqb1t5UL2LZBRB4A1tDAZoznFh6ESs",
-        "domain:sora",
-        "asset_def:61CtjvNd9T3THAR65GsMVHr82Bjc",
-        "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYn6ySFTASoiVzNGuyBkedDcm9SLAm8D4armtHpLBJXKfftK4bMYxGesgte5bFs5JUu56R",
-        "account:34mSYn6ySFTASoiVzNGuyBkedDcm9SLAm8D4armtHpLBJXKfftK4bMYxGesgte5bFs5JUu56R",
-        "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYn6ySFTASoiVzNGuyBkedDctAWSV9HsL6UDkU8oviFso4KrEhWrHg6Rtf91b93PRr2ygK",
-        "account:34mSYn6ySFTASoiVzNGuyBkedDctAWSV9HsL6UDkU8oviFso4KrEhWrHg6Rtf91b93PRr2ygK",
-        "*"
+      "params": [],
+      "argument_schema": null,
+      "return_type": "()",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Unit",
+            "value": null
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "RuntimeLifecycle",
+        "value": null
+      },
+      "read_keys": [],
+      "write_keys": [
+        "state:alice_staked",
+        "state:bob_staked",
+        "state:resolved"
       ],
-      "triggers": [
-        
+      "access_hints_complete": true,
+      "access_hints_skipped": [],
+      "triggers": []
+    },
+    {
+      "name": "main",
+      "kind": {
+        "kind": "Kotoage",
+        "value": null
+      },
+      "params": [],
+      "argument_schema": null,
+      "return_type": "()",
+      "return_schema": {
+        "nodes": [
+          {
+            "kind": "Unit",
+            "value": null
+          }
+        ]
+      },
+      "authorization": {
+        "kind": "Permission",
+        "value": "MarketUser"
+      },
+      "read_keys": [
+        "state:resolved",
+        "state:alice_staked",
+        "state:bob_staked",
+        "asset:*",
+        "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+        "account:sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+        "asset_def:*",
+        "asset_def:61CtjvNd9T3THAR65GsMVHr82Bjc",
+        "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        "account:sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+        "account:sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+        "asset:61CtjvNd9T3THAR65GsMVHr82Bjc:$authority",
+        "account:$authority"
       ],
       "write_keys": [
-        "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYn6ySFTASoiVzNGuyBkedDdTPRMVs9yVTo92tv5Dqb1t5UL2LZBRB4A1tDAZoznFh6ESs",
-        "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYn6ySFTASoiVzNGuyBkedDcm9SLAm8D4armtHpLBJXKfftK4bMYxGesgte5bFs5JUu56R",
-        "61CtjvNd9T3THAR65GsMVHr82Bjc#34mSYn6ySFTASoiVzNGuyBkedDctAWSV9HsL6UDkU8oviFso4KrEhWrHg6Rtf91b93PRr2ygK",
-        "*"
+        "state:resolved",
+        "state:alice_staked",
+        "state:bob_staked",
+        "asset:*",
+        "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1NﾗhBUd2BﾂｦﾄiﾔﾆﾂﾇKSﾃaﾘﾒﾓQﾗrﾒoﾘﾅnｳﾘbQｳQJﾆLJ5HSE",
+        "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV",
+        "asset:61CtjvNd9T3THAR65GsMVHr82Bjc#sorauﾛ1NfｷgﾉﾓﾉBｦKﾌﾘﾒoﾇﾂﾛrG81ﾋjWﾎﾕVncwﾌSｱ3pﾘﾋﾉhUS9Q76",
+        "asset:61CtjvNd9T3THAR65GsMVHr82Bjc:$authority"
+      ],
+      "access_hints_complete": true,
+      "access_hints_skipped": [],
+      "triggers": []
+    }
+  ],
+  "states": [
+    {
+      "name": "alice_staked",
+      "type_name": "bool"
+    },
+    {
+      "name": "bob_staked",
+      "type_name": "bool"
+    },
+    {
+      "name": "resolved",
+      "type_name": "bool"
+    }
+  ],
+  "error_types": [
+    {
+      "identity": "kotodama::ListError",
+      "variants": [
+        {
+          "name": "IndexOutOfBounds",
+          "code": 1
+        },
+        {
+          "name": "CapacityExceeded",
+          "code": 2
+        }
+      ]
+    },
+    {
+      "identity": "kotodama::NumericError",
+      "variants": [
+        {
+          "name": "MantissaOverflow",
+          "code": 1
+        },
+        {
+          "name": "ScaleOverflow",
+          "code": 2
+        },
+        {
+          "name": "DivisionByZero",
+          "code": 3
+        },
+        {
+          "name": "RepeatingDecimal",
+          "code": 4
+        },
+        {
+          "name": "ExactDivisionScaleOverflow",
+          "code": 5
+        },
+        {
+          "name": "InvalidScale",
+          "code": 6
+        },
+        {
+          "name": "InexactConversion",
+          "code": 7
+        },
+        {
+          "name": "NegativeQuantity",
+          "code": 8
+        },
+        {
+          "name": "QuantityUnderflow",
+          "code": 9
+        },
+        {
+          "name": "NegativeSquareRoot",
+          "code": 13
+        }
       ]
     }
   ],
-  "features_bitmap": null,
+  "enum_types": [],
+  "error_messages": null,
   "kotoba": null,
   "provenance": null
 }

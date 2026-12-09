@@ -1,24 +1,44 @@
 //! Kotodama lending demo: a minimal borrow/mint flow on IVM.
-use std::collections::HashMap;
-
-use iroha_data_model::DomainId;
+use iroha_crypto::Hash;
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::name::Name;
+use iroha_primitives::{json::Json, numeric::Quantity};
 use ivm::{
-    AccountId, AssetDefinitionId, IVM, MockWorldStateView, PermissionToken,
-    kotodama::compiler::Compiler as KotodamaCompiler, mock_wsv::WsvHost,
+    AccountId, AssetDefinitionId, IVM, MockWorldStateView, PermissionToken, PointerType,
+    mock_wsv::WsvHost,
 };
-
+use ivm_abi::arguments::encode_argument_record_from_json;
+use kotodama_lang::compiler::{Compiler, CompilerOptions};
+use std::collections::BTreeMap;
 fn fixture_account(_domain: &str, hex_public_key: &str) -> AccountId {
     AccountId::new(hex_public_key.parse().expect("public key"))
 }
-
+fn tlv(pointer_type: PointerType, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(7 + payload.len() + Hash::LENGTH);
+    out.extend_from_slice(&(pointer_type as u16).to_be_bytes());
+    out.push(1);
+    out.extend_from_slice(
+        &u32::try_from(payload.len())
+            .expect("argument record length fits u32")
+            .to_be_bytes(),
+    );
+    out.extend_from_slice(payload);
+    out.extend_from_slice(Hash::new(payload).as_ref());
+    out
+}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1) Compile the Kotodama sample to IVM bytecode
     let src = include_str!("../../kotodama_lang/src/samples/lending_simple.ko");
-    let compiler = KotodamaCompiler::new();
+    let options = CompilerOptions::default();
+    let profile = options.target_profile()?;
+    let compiler = Compiler::new_with_options(options);
     let bytecode = compiler
         .compile_source(src)
         .expect("compile lending_simple");
-
+    let contract = ivm::prepare_contract_for_profile(bytecode.into(), profile)?;
+    let borrow = contract
+        .entrypoint_descriptor("borrow")
+        .expect("compiled entrypoint");
     // 2) Prepare a tiny world with a user, a vault account, and a debt asset
     let user = fixture_account(
         "wonderland",
@@ -28,42 +48,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "genesis",
         "ed01204164BF554923ECE1FD412D241036D863A6AE430476C898248B8237D77534CFC4",
     );
-    let debt_asset: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-        DomainId::try_new("wonderland", "universal")?,
-        "stable".parse()?,
-    );
-
-    // Initialize WSV: no balances yet; grant permissions so user can mint via host
-    let mut wsv = MockWorldStateView::new();
+    let debt_asset: AssetDefinitionId =
+        iroha_data_model::asset::AssetDefinitionId::derive_from_components(
+            DomainId::try_new("wonderland", "universal")?,
+            "stable".parse()?,
+        );
+    // Seed the canonical accounts and asset definition with zero balances, then
+    // grant permission for the user to mint through the host.
+    let mut wsv = MockWorldStateView::with_balances(&[
+        ((user.clone(), debt_asset.clone()), Quantity::zero()),
+        ((vault.clone(), debt_asset.clone()), Quantity::zero()),
+    ]);
     wsv.grant_permission(&user, PermissionToken::MintAsset(debt_asset.clone()));
     wsv.grant_permission(&user, PermissionToken::ReadAccountAssets(user.clone()));
     let user_subject = user.clone();
-    let vault_subject = vault.clone();
-
-    // 3) Map small integers to domainless account subjects used by syscalls
-    let mut account_map = HashMap::new();
-    account_map.insert(1u64, user_subject.clone());
-    account_map.insert(2u64, vault_subject);
-    let mut asset_map = HashMap::new();
-    asset_map.insert(1u64, debt_asset.clone());
-
-    let host = WsvHost::new_with_subject_map(wsv, user_subject, account_map, asset_map);
-
-    // 4) Create VM, attach host, load program
-    let mut vm = IVM::new(1_000_000);
+    // 3) Encode the Torii boundary payload as the schema-bound V1 argument record.
+    let arguments = Json::from(norito::json!({
+        "user": (user.to_string()),
+        "_vault_account": (vault.to_string()),
+        "debt_asset": (debt_asset.canonical_address()),
+        "amount": "500",
+        "collateral_value": "10000",
+        "current_debt_value": "0",
+        "min_ratio_bps": "1500",
+    }));
+    let schema = borrow
+        .argument_schema
+        .as_ref()
+        .expect("borrow entrypoint argument schema");
+    let record = encode_argument_record_from_json(schema, &arguments)
+        .expect("encode canonical borrow argument record");
+    let input_name: Name = ivm_abi::arguments::ENTRYPOINT_ARGUMENT_RECORD_PUBLIC_INPUT_KEY
+        .parse()
+        .expect("public input key is a Name");
+    let host = WsvHost::new_with_subject(wsv, user_subject).with_public_inputs(BTreeMap::from([(
+        input_name,
+        tlv(PointerType::NoritoBytes, &record),
+    )]));
+    // 4) Create the VM, attach the host, and select the public wrapper.
+    let mut vm = IVM::new(u64::MAX);
     vm.set_host(host);
-    vm.load_program(&bytecode).expect("load program");
-
-    // 5) Execute borrow(user, vault, debt_asset, amount, collateral_value, current_debt_value, min_ratio_bps)
-    // Pass args in r10..
-    vm.set_register(10, 1); // user idx
-    vm.set_register(11, 2); // vault idx
-    vm.set_register(12, 1); // debt asset idx
-    vm.set_register(13, 500); // amount to borrow
-    vm.set_register(14, 10_000); // collateral value
-    vm.set_register(15, 0); // current debt value
-    vm.set_register(16, 1500); // min_ratio_bps = 150%
-
+    vm.load_prepared(&contract)?;
+    vm.select_entrypoint("borrow")?;
     vm.run().expect("run VM");
     println!("Borrow executed. User should have 500 of {debt_asset}.");
     println!("Done.");

@@ -1,0 +1,150 @@
+import Iroha.Isi.Game.Types
+
+/-! Family tables, block context and the numeric-movement kernel interface. The asset family owns
+transfer controls, retail usage, UID and reserve tables; here they form one opaque value `A` whose
+admission and successor functions are arbitrary but fixed. Balances, specifications, accounts and
+the game-custody guards stay explicit. -/
+
+namespace Iroha.Isi.Game
+
+structure NftItem where
+  owner : AccountId
+  content : Nat
+  deriving DecidableEq
+
+inductive NftPurpose where
+  | sale | gameWager | gameResource
+  deriving DecidableEq
+
+structure NftRecord where
+  version : Nat
+  network : Nat
+  reservation : Nat
+  purpose : NftPurpose
+  nft : NftId
+  custody : AccountId
+  owner : AccountId
+  metadata : Nat
+  released : Option AccountId
+  deriving DecidableEq
+
+structure NftTables where
+  items : NftId → Option NftItem
+  byOwner : AccountId → NftId → Bool
+  records : AccountId → Option NftRecord
+  byNft : NftId → Option AccountId
+  ownerRefs : AccountId → Nat
+  domainRefs : Nat → Nat
+
+structure State (A : Type) where
+  sessions : Nat → Option Session
+  /-- `game_custody_by_account`. -/
+  custodyOf : AccountId → Option Nat
+  accountRefs : AccountId → Nat
+  assetRefs : AssetDefId → Nat
+  profiles : Nat → Option Profile
+  verifications : Nat → Option Verification
+  nft : NftTables
+  /-- `AssetDefinition::balance_scope_policy() == Global`. -/
+  globalScoped : AssetDefId → Bool
+  /-- Tables of the asset family that decide a numeric movement. -/
+  asset : A
+
+/-- `VerifiedGameMovementPurpose`. -/
+inductive Purpose where
+  | funding | settlement | claim (slot : Nat)
+  deriving DecidableEq
+
+/-- The shared numeric movement kernel below the game capability. -/
+structure Kernel (A : Type) where
+  /-- Lazy maintenance charges collected from the touched balances while legs are prepared, and
+  the resulting tables. -/
+  settle : A → Ledger → List Move → List Move × A
+  /-- Transfer controls, holding limits, UID, usage, privacy and reserve policies. -/
+  admit : Purpose → A → Ledger → List Move → Bool
+  /-- Control, retail-usage and UID successor of an applied batch. -/
+  apply : Purpose → A → List Move → A
+  /-- A transaction identity or a typed transcript purpose exists for the batch. -/
+  transcript : Purpose → A → List Move → Bool
+
+/-- Fixed cryptographic functions and compiled execution adapters. -/
+structure Crypto where
+  manifestHash : Nat → Manifest → Nat
+  rosterHash : Nat → Nat → Admission → Nat
+  disputeRoot : Nat → Nat → Nat → Option Checkpoint → List Anchor → List Batch → Nat
+  emptyHash : Nat
+  initialTranscript : Nat → Nat
+  checkpointHash : Nat → Checkpoint → Nat
+  frontierHash : Nat → Nat → Nat → Nat → Nat → List Nat → Nat
+  challengeHash : Nat → Nat → Nat → Nat → Nat
+  inputHash : Nat → Nat → Nat → Nat → Nat → Nat → Nat
+  /-- `game_input_commitment_v1` of network, session, epoch, tick, slot, payload and salt. -/
+  commitment : Nat → Nat → Nat → Nat → Nat → Bytes → Nat → Nat
+  invitationHash : Nat → Nat → AccountId → Key → Bytes → Nat
+  outcomeHash : Nat → Outcome → Nat
+  statementHash : Nat → Statement → Nat
+  receiptHash : Nat → Nat → Nat → Nat
+  proofHash : Proof → Nat
+  verify : Key → Sig → Nat → Bool
+  custody : Nat → Nat → AssetDefId → AccountId
+  nftCustody : Nat → Nat → NftPurpose → NftId → AccountId
+  metadataHash : Nat → Nat
+  sizes : Sizes
+  /-- `compiled_execution_profile_v1`. -/
+  compiled : Nat → Option Profile
+  validManifest : Manifest → Bool
+  requirements : Manifest → Bytes → Option (List Clause)
+  validInput : Manifest → Bytes → Bool
+  initialRoot : Nat → Manifest → Nat → Option Nat
+  verifyHistory : Proof → Manifest → Outcome → History → Bool
+  verifyExecution : Proof → Bool
+
+/-- Block context. -/
+structure Ctx (A : Type) where
+  height : Nat
+  network : Nat
+  crypto : Crypto
+  kernel : Kernel A
+
+/-- The custody balance key: V1 game stakes are globally scoped. -/
+def custodyKey (s : Session) : AssetKey := ⟨s.custody, s.asset, .global⟩
+def walletKey (a : AccountId) (s : Session) : AssetKey := ⟨a, s.asset, .global⟩
+
+/-- `verify_signature`. -/
+def Crypto.signed (c : Crypto) (k : Key) (s : Sig) (h : Nat) : Bool :=
+  k.ed25519 && decide (s.length = 64) && c.verify k s h
+
+/-- `verify_joint`: every original participant signs, in slot order. -/
+def Crypto.joint (c : Crypto) (players : List Participant) (sigs : List SlotSig) (h : Nat) : Bool :=
+  decide (sigs.length = players.length) && decide (0 < players.length) &&
+  (List.range players.length).all fun i =>
+    match sigs[i]?, players[i]? with
+    | some g, some p => decide (g.slot = i) && c.signed p.key g.sig h
+    | _, _ => false
+
+/-- `next_deadline`. -/
+def Ctx.deadline {A : Type} (ctx : Ctx A) (blocks : Nat) : Option Nat :=
+  if ctx.height + blocks ≤ u64Max then some (ctx.height + blocks) else none
+
+theorem Ctx.deadline_eq {A : Type} {ctx : Ctx A} {blocks d : Nat} :
+    ctx.deadline blocks = some d ↔ ctx.height + blocks ≤ u64Max ∧ d = ctx.height + blocks := by
+  unfold Ctx.deadline; split <;> simp [*, eq_comm]
+
+/-- Program of this family. -/
+abbrev P (A : Type) (α : Type) := Prog (State A) α
+
+/-- `get`. -/
+def load {A : Type} (id : Nat) : P A Session := do
+  let w ← view
+  expect (w.fam.sessions id) .notFound
+
+theorem load_ok {A : Type} {id : Nat} {w w' : World (State A)} {s : Session} :
+    (load id).run w = .ok (s, w') ↔ w.fam.sessions id = some s ∧ w' = w := by
+  isi_ok [load]
+
+theorem load_within {A : Type} {c : Effects} (id : Nat) : (load (A := A) id).Within c := by
+  unfold load; effects
+
+attribute [irreducible] load
+
+end Iroha.Isi.Game

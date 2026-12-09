@@ -1,0 +1,65 @@
+"""Check that the G3 source lowering follows production control flow and rejects unknown effects."""
+
+import importlib
+from pathlib import Path
+
+import pytest
+
+
+def test_g3_translation_tracks_transaction_order_and_failure_recovery(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
+    g3 = importlib.import_module("parliament_g3_refinement")
+    source = g3.source_items(g3.ROOT)
+    checked = g3.lower(source)
+    assert checked == g3.OUTPUT.read_text()
+
+    # Move the public mutation before a fallible call. A refused receipt now leaves
+    # the newly applied world visible in the generated failure branch.
+    admit = "results.admit(receipt).map_err(Error::Results)?;"
+    apply = "self.apply_prepared();"
+    reordered = source["physical"].replace(apply, "").replace(admit, f"{apply}\n    {admit}")
+    changes = g3.lower({**source, "physical": reordered})
+    assert changes != checked
+    assert changes.index("let world := rustStateApplyPrepared h world tx") < changes.index("if !c.admitReceipt receipt")
+
+    # Keeping the original effect child after rejection exposes arbitrary partial writes.
+    fresh = "tx = state.try_transaction().map_err(PassError::Storage)?;"
+    dirty = source["prepare"].replace("drop(tx);", "").replace("\n                " + fresh, "")
+    changes = g3.lower({**source, "prepare": dirty})
+    assert "guard h.failureChild" not in changes
+    assert "let tx := { tx with record := dirty }" in changes
+    assert "let tx := before\n        guard h.markingAllowed" not in changes
+
+    missing = source["world"].replace("self.parliament_anonymous_attempts.apply();", "")
+    changes = g3.lower({**source, "world": missing})
+    assert "let world := { world with terminal := tx.terminal }" not in changes
+
+    extra = source["physical"].replace(apply, f"unchecked_publish(); {apply}")
+    with pytest.raises(ValueError, match="outside the checked lowering grammar"):
+        g3.lower({**source, "physical": extra})
+
+
+def test_compiled_publisher_replays_in_lean(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
+    importlib.import_module("parliament_g3_publication_replay").replay()
+
+
+@pytest.mark.parametrize(("original", "changed"), [
+    ("results.admit(receipt).map_err(Error::Results)?;",
+     "let _ = results.admit(receipt).map_err(Error::Results);"),
+    ("self.ensure_execution_ready().map_err(Error::Execution)?;",
+     "self.ensure_execution_ready().map_err(|_| Error::Execution(ivm::ExecutionDeferral::LocalInvariantViolation.into()))?;"),
+])
+def test_compiled_publisher_detects_changed_refusal(monkeypatch, original, changed):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts/formal"))
+    probe = importlib.import_module("parliament_g3_publication_replay")
+    read = probe.read_body
+
+    def mutated(*args):
+        method = read(*args)
+        assert method.count(original) == 1
+        return method.replace(original, changed)
+
+    monkeypatch.setattr(probe, "read_body", mutated)
+    with pytest.raises(ValueError, match="unexpected call order or error"):
+        probe.replay()

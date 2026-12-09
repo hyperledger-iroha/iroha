@@ -1,12 +1,10 @@
 //! Kotodama structs: field access lowering via pointer-ABI to CoreHost.
-
-use std::collections::HashMap;
-
+use crate::common;
 use ivm::{
-    IVM, KotodamaCompiler,
+    IVM,
     mock_wsv::{AccountId, MockWorldStateView, WsvHost},
 };
-
+use kotodama_lang::compiler::Compiler as KotodamaCompiler;
 #[test]
 fn struct_fields_lower_to_syscall_args() {
     if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
@@ -17,14 +15,14 @@ fn struct_fields_lower_to_syscall_args() {
     }
     // Define a struct with pointer-ABI fields and use it to call a builtin.
     let src = r#"
-        seiyaku C {
-            struct TransferArgs { domain: DomainId; to: AccountId; }
-            fn main() {
-                let args = TransferArgs(
-                    domain("wonderland.universal"),
-                    account_id("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB")
-                );
-                transfer_domain(authority(), args.domain, args.to);
+        seiyaku C { permission TransferDomain;
+            struct TransferArgs { DomainId domain; AccountId to; }
+            kotoage fn main() authorize(TransferDomain) {
+                let args = TransferArgs {
+                    domain: DomainId::parse("wonderland.universal"),
+                    to: AccountId::parse("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV"),
+                };
+                ledger::domain::transfer(source: context::authority(), domain: args.domain, destination: args.to);
             }
         }
     "#;
@@ -33,17 +31,18 @@ fn struct_fields_lower_to_syscall_args() {
     let prog = compiler.compile_source(src).expect("compile kotodama");
     let mut wsv = MockWorldStateView::new();
     // Ensure the target account exists in mock WSV to pass validation in host
-    let _domain: ivm::mock_wsv::DomainId =
-        iroha_data_model::DomainId::try_new("wonderland", "universal").expect("domain id");
+    let _domain: iroha_model_base::domain::DomainId =
+        iroha_model_base::domain::DomainId::try_new("wonderland", "universal").expect("domain id");
     let bob: AccountId = AccountId::new(
         "ed0120CE7FA46C9DCE7EA4B125E2E36BDB63EA33073E7590AC92816AE1E861B7048B03"
             .parse()
             .expect("public key"),
     );
     wsv.add_account_unchecked(bob.clone());
-    let host = WsvHost::new_with_subject(wsv, bob.clone(), HashMap::new());
+    let host = WsvHost::new_with_subject(wsv, bob.clone());
     let mut vm = IVM::new(u64::MAX);
     vm.set_host(host);
     vm.load_program(&prog).expect("load");
+    common::select_kotodama_entrypoint(&mut vm, &prog, "main");
     vm.run().expect("transfer_domain via struct fields");
 }

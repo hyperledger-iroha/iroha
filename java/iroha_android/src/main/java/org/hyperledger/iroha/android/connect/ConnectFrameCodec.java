@@ -5,6 +5,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Objects;
 import java.util.Optional;
+import org.hyperledger.iroha.android.model.NetworkId;
 import org.hyperledger.iroha.norito.NoritoAdapters;
 import org.hyperledger.iroha.norito.NoritoCodec;
 import org.hyperledger.iroha.norito.NoritoDecoder;
@@ -45,15 +46,6 @@ public final class ConnectFrameCodec {
             throw new IllegalArgumentException(
                 "expected " + LENGTH + " bytes, found " + (value == null ? 0 : value.length));
           }
-          if ((encoder.flags() & NoritoHeader.PACKED_SEQ) != 0) {
-            long offset = 0L;
-            for (int i = 0; i < LENGTH; i++) {
-              offset += 1L;
-              encoder.writeUInt(offset, 64);
-            }
-            encoder.writeBytes(value);
-            return;
-          }
           final boolean compactLen = (encoder.flags() & NoritoHeader.COMPACT_LEN) != 0;
           for (byte b : value) {
             encoder.writeLength(1L, compactLen);
@@ -64,21 +56,6 @@ public final class ConnectFrameCodec {
         @Override
         public byte[] decode(final NoritoDecoder decoder) {
           final byte[] out = new byte[LENGTH];
-          if ((decoder.flags() & NoritoHeader.PACKED_SEQ) != 0) {
-            long previous = 0L;
-            for (int i = 0; i < LENGTH; i++) {
-              final long current = decoder.readUInt(64);
-              final long delta = current - previous;
-              if (delta != 1L) {
-                throw new IllegalArgumentException("Invalid packed [u8;32] offset delta: " + delta);
-              }
-              previous = current;
-            }
-            for (int i = 0; i < LENGTH; i++) {
-              out[i] = (byte) decoder.readByte();
-            }
-            return out;
-          }
           final boolean compactLen = decoder.compactLenActive();
           for (int i = 0; i < LENGTH; i++) {
             final long elemLen = decoder.readLength(compactLen);
@@ -116,19 +93,19 @@ public final class ConnectFrameCodec {
 
   public static final class OpenControl {
     private final byte[] appPublicKey;
-    private final String chainId;
+    private final NetworkId networkId;
 
-    OpenControl(final byte[] appPublicKey, final String chainId) {
+    OpenControl(final byte[] appPublicKey, final NetworkId networkId) {
       this.appPublicKey = appPublicKey.clone();
-      this.chainId = chainId;
+      this.networkId = Objects.requireNonNull(networkId, "networkId");
     }
 
     public byte[] appPublicKey() {
       return appPublicKey.clone();
     }
 
-    public String chainId() {
-      return chainId;
+    public NetworkId networkId() {
+      return networkId;
     }
   }
 
@@ -277,10 +254,10 @@ public final class ConnectFrameCodec {
   }
 
   private static final class Constraints {
-    private final String chainId;
+    private final NetworkId networkId;
 
-    Constraints(final String chainId) {
-      this.chainId = chainId;
+    Constraints(final NetworkId networkId) {
+      this.networkId = networkId;
     }
   }
 
@@ -324,14 +301,28 @@ public final class ConnectFrameCodec {
       new TypeAdapter<>() {
         @Override
         public void encode(final NoritoEncoder encoder, final Constraints value) {
-          STRING.encode(encoder, value.chainId);
+          final boolean compactLen = (encoder.flags() & NoritoHeader.COMPACT_LEN) != 0;
+          encoder.writeLength(NetworkId.BYTE_LENGTH, compactLen);
+          encoder.writeBytes(value.networkId.bytes());
         }
 
         @Override
         public Constraints decode(final NoritoDecoder decoder) {
-          return new Constraints(STRING.decode(decoder));
+          final long length = decoder.readLength(decoder.compactLenActive());
+          if (length != NetworkId.BYTE_LENGTH || decoder.remaining() != NetworkId.BYTE_LENGTH) {
+            throw new IllegalArgumentException("Connect NetworkId must contain exactly 32 bytes");
+          }
+          return new Constraints(NetworkId.fromBytes(decoder.readBytes(NetworkId.BYTE_LENGTH)));
         }
       };
+
+  /** Encodes the launch-bound, first app-to-wallet {@code Open} control frame. */
+  public static byte[] encodeOpenFrame(
+      final byte[] sessionId, final byte[] appPublicKey, final NetworkId networkId)
+      throws ConnectProtocolException {
+    return ConnectCrypto.checked(() -> org.hyperledger.iroha.sdk.connect.ConnectFrameCodec.encodeOpenFrame(
+        sessionId, appPublicKey, org.hyperledger.iroha.sdk.core.model.NetworkId.fromBytes(networkId.bytes())));
+  }
 
   private static final TypeAdapter<WalletSignature> WALLET_SIGNATURE_ADAPTER =
       new TypeAdapter<>() {
@@ -364,7 +355,7 @@ public final class ConnectFrameCodec {
           final long algorithmLength = decoder.readLength(compactLen);
           final byte[] algorithmBytes = decoder.readBytes((int) algorithmLength);
           final NoritoDecoder algorithmDecoder =
-              new NoritoDecoder(algorithmBytes, decoder.flags(), decoder.flagsHint());
+              new NoritoDecoder(algorithmBytes, decoder.flags());
           final int algorithm = UINT32.decode(algorithmDecoder).intValue();
           if (algorithmDecoder.remaining() != 0) {
             throw new IllegalArgumentException(
@@ -374,7 +365,7 @@ public final class ConnectFrameCodec {
           final long signatureLength = decoder.readLength(compactLen);
           final byte[] signatureBytes = decoder.readBytes((int) signatureLength);
           final NoritoDecoder signatureDecoder =
-              new NoritoDecoder(signatureBytes, decoder.flags(), decoder.flagsHint());
+              new NoritoDecoder(signatureBytes, decoder.flags());
           final byte[] signature = BYTE_VECTOR.decode(signatureDecoder);
           if (signatureDecoder.remaining() != 0) {
             throw new IllegalArgumentException(
@@ -415,7 +406,7 @@ public final class ConnectFrameCodec {
           final long directionLength = decoder.readLength(compactLen);
           final byte[] directionBytes = decoder.readBytes((int) directionLength);
           final NoritoDecoder directionDecoder =
-              new NoritoDecoder(directionBytes, decoder.flags(), decoder.flagsHint());
+              new NoritoDecoder(directionBytes, decoder.flags());
           final ConnectDirection direction = DIRECTION_ADAPTER.decode(directionDecoder);
           if (directionDecoder.remaining() != 0) {
             throw new IllegalArgumentException(
@@ -425,7 +416,7 @@ public final class ConnectFrameCodec {
           final long aeadLength = decoder.readLength(compactLen);
           final byte[] aeadBytes = decoder.readBytes((int) aeadLength);
           final NoritoDecoder aeadDecoder =
-              new NoritoDecoder(aeadBytes, decoder.flags(), decoder.flagsHint());
+              new NoritoDecoder(aeadBytes, decoder.flags());
           final byte[] aead = RAW_BYTES.decode(aeadDecoder);
           if (aeadDecoder.remaining() != 0) {
             throw new IllegalArgumentException(
@@ -443,6 +434,7 @@ public final class ConnectFrameCodec {
     final ConnectDirection direction =
         decodeLengthPrefixedField(frameCursor, DIRECTION_ADAPTER, "direction");
     final long sequence = decodeLengthPrefixedField(frameCursor, UINT64, "sequence");
+    requireNonNegativeSequence(sequence);
 
     final long kindLength = frameCursor.readU64();
     final byte[] kindBytes = frameCursor.readBytes(asInt(kindLength, "kind length"));
@@ -484,30 +476,12 @@ public final class ConnectFrameCodec {
   public static byte[] encodeApproveFrame(
       final byte[] sessionId,
       final long sequence,
-      final byte[] walletPublicKey,
+      final byte[] walletCiphertext,
       final String accountId,
       final byte[] walletSignature)
       throws ConnectProtocolException {
-    if (accountId == null || accountId.trim().isEmpty()) {
-      throw new ConnectProtocolException("accountId must not be blank");
-    }
-    final byte[] walletPkField = encodeField(walletPublicKey, FIXED_ARRAY_U8_32, "wallet_pk");
-    final byte[] accountField = encodeField(accountId, STRING, "account_id");
-    final byte[] permissionsField = encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "permissions");
-    final byte[] proofField = encodeField(Optional.empty(), OPTIONAL_PLACEHOLDER, "proof");
-    final WalletSignature signature = new WalletSignature(0, walletSignature);
-    final byte[] signatureField = encodeField(signature, WALLET_SIGNATURE_ADAPTER, "wallet_signature");
-
-    final ByteArrayOutputStream body = new ByteArrayOutputStream();
-    writeLengthPrefixed(body, walletPkField);
-    writeLengthPrefixed(body, accountField);
-    writeLengthPrefixed(body, permissionsField);
-    writeLengthPrefixed(body, proofField);
-    writeLengthPrefixed(body, signatureField);
-
-    final byte[] controlPayload = wrapTaggedPayload(CONTROL_APPROVE, body.toByteArray());
-    final byte[] kindPayload = wrapTaggedPayload(FRAME_KIND_CONTROL, controlPayload);
-    return encodeFrame(sessionId, ConnectDirection.WALLET_TO_APP, sequence, kindPayload);
+    return ConnectCrypto.checked(() -> org.hyperledger.iroha.sdk.connect.ConnectFrameCodec.encodeApproveFrame(
+        sessionId, sequence, walletCiphertext, accountId, walletSignature));
   }
 
   public static byte[] encodeRejectFrame(
@@ -550,13 +524,14 @@ public final class ConnectFrameCodec {
       final byte[] controlBody)
       throws ConnectProtocolException {
     final Cursor cursor = new Cursor(controlBody);
-    final byte[] appPk = decodeLengthPrefixedField(cursor, FIXED_ARRAY_U8_32, "open.app_pk");
+    if (cursor.readU64() != 1184) throw new ConnectProtocolException("invalid ML-KEM-768 app_pk length");
+    final byte[] appPk = cursor.readBytes(1184);
     skipLengthPrefixedField(cursor, "open.app_meta");
     final Constraints constraints = decodeLengthPrefixedField(cursor, CONSTRAINTS_ADAPTER, "open.constraints");
     skipLengthPrefixedField(cursor, "open.permissions");
     cursor.ensureFullyConsumed("open control");
 
-    final OpenControl open = new OpenControl(appPk, constraints.chainId);
+    final OpenControl open = new OpenControl(appPk, constraints.networkId);
     return new DecodedFrame(sid, direction, sequence, FrameType.OPEN, open, null, null, null);
   }
 
@@ -599,6 +574,7 @@ public final class ConnectFrameCodec {
       final long sequence,
       final byte[] kindPayload)
       throws ConnectProtocolException {
+    requireNonNegativeSequence(sequence);
     final byte[] sidField = encodeField(sessionId, FIXED_ARRAY_U8_32, "sid");
     final byte[] directionField = encodeField(direction, DIRECTION_ADAPTER, "direction");
     final byte[] sequenceField = encodeField(sequence, UINT64, "sequence");
@@ -609,6 +585,13 @@ public final class ConnectFrameCodec {
     writeLengthPrefixed(frame, sequenceField);
     writeLengthPrefixed(frame, kindPayload);
     return frame.toByteArray();
+  }
+
+  private static void requireNonNegativeSequence(final long sequence)
+      throws ConnectProtocolException {
+    if (sequence < 0L) {
+      throw new ConnectProtocolException("sequence must be non-negative");
+    }
   }
 
   private static byte[] wrapTaggedPayload(final int tag, final byte[] payload) {
@@ -622,7 +605,8 @@ public final class ConnectFrameCodec {
   private static <T> byte[] encodeField(
       final T value, final TypeAdapter<T> adapter, final String label) throws ConnectProtocolException {
     try {
-      final NoritoCodec.AdaptiveEncoding encoding = NoritoCodec.encodeWithHeaderFlags(value, adapter);
+      final NoritoCodec.AdaptiveEncoding encoding =
+          NoritoCodec.encodeAdaptive(value, adapter, CONNECT_LAYOUT_FLAGS);
       if (encoding.flags() != CONNECT_LAYOUT_FLAGS) {
         throw new ConnectProtocolException(
             "Unsupported Norito flags in " + label + ": " + encoding.flags());
@@ -637,8 +621,8 @@ public final class ConnectFrameCodec {
       final byte[] fieldBytes, final TypeAdapter<T> adapter, final String label)
       throws ConnectProtocolException {
     try (NoritoCodec.DecodeFlagsGuard ignored =
-        NoritoCodec.DecodeFlagsGuard.enterWithHint(CONNECT_LAYOUT_FLAGS, CONNECT_LAYOUT_FLAGS)) {
-      final NoritoDecoder decoder = new NoritoDecoder(fieldBytes, CONNECT_LAYOUT_FLAGS, CONNECT_LAYOUT_FLAGS);
+        NoritoCodec.DecodeFlagsGuard.enter(CONNECT_LAYOUT_FLAGS)) {
+      final NoritoDecoder decoder = new NoritoDecoder(fieldBytes, CONNECT_LAYOUT_FLAGS);
       final T value = adapter.decode(decoder);
       if (decoder.remaining() != 0) {
         throw new ConnectProtocolException(

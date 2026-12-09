@@ -1,23 +1,24 @@
 //! Configuration handling for the SoraNet relay daemon.
-
-use std::{
-    fmt, fs,
-    net::SocketAddr,
-    num::NonZeroU32,
-    path::{Path, PathBuf},
-    str::FromStr,
-    sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+use crate::{
+    capability::{self, ConstantRateMode, GreaseEntry},
+    checked_ed25519_verifying_key_from_bytes,
+    constant_rate::{CONSTANT_RATE_CELL_BYTES, ConstantRateProfileName},
+    incentive_log::IncentiveLogConfig,
+    token_tool::read_revocation_file,
 };
-
 use ed25519_dalek::VerifyingKey;
 use hex::FromHexError;
-use iroha_crypto::soranet::{
-    certificate::{CertificateValidationPhase, RelayCertificateBundleV2},
-    pow, puzzle,
-    token::{
-        AdmissionTokenVerifier, InMemoryTokenStore, PersistentTokenStore, TokenStore,
-        TokenStoreLimits,
+use iroha_crypto::{
+    Algorithm, PrivateKey, PublicKey,
+    soranet::{
+        certificate::{RelayCertificateBundleV2, SRC_V2_MAX_BUNDLE_BYTES},
+        handshake::{HandshakeSuite, update_suite_list},
+        pow, puzzle,
+        replay::REPLAY_LEDGER_MAX_ENTRIES_V1,
+        token::{
+            AdmissionTokenVerifier, PersistentTokenStore, TOKEN_STORE_MAX_ENTRIES_V1, TokenStore,
+            TokenStoreLimits,
+        },
     },
 };
 use iroha_data_model::soranet::{
@@ -25,30 +26,855 @@ use iroha_data_model::soranet::{
     vpn::{VPN_CELL_LEN, VpnExitClassV1, VpnRouteV1},
 };
 use norito::{
+    DecodeLimits,
     derive::{JsonDeserialize, JsonSerialize},
     json,
 };
 use soranet_pq::MlDsaSuite;
-use thiserror::Error;
-
-use crate::{
-    capability::{self, ConstantRateMode, GreaseEntry},
-    constant_rate::{CONSTANT_RATE_CELL_BYTES, ConstantRateProfileName},
-    incentive_log::IncentiveLogConfig,
-    token_tool::read_revocation_file,
+use std::{
+    collections::BTreeSet,
+    fmt,
+    fs::{self, File, Metadata as FsMetadata, OpenOptions},
+    io::{self, Read as _},
+    net::{IpAddr, SocketAddr},
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
 };
+use thiserror::Error;
+use tokio_tungstenite::tungstenite::http::Uri;
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+const ED25519_IDENTITY_SEED_LEN_V1: usize = 32;
+// First-release admission limits for operator-controlled relay artifacts. The
+// 1 MiB config corridor fits 8,192 inline 32-byte revocations (the existing
+// replay-store capacity) plus the rest of the config. Its 128 KiB field limit
+// permits syntactic admission of a u16-sized hex field; handshake validation
+// separately enforces the smaller aggregate capability-vector wire limit.
+const RELAY_CONFIG_JSON_MAX_BYTES_V1: usize = 1024 * 1024;
+const RELAY_CONFIG_JSON_MAX_FIELD_BYTES_V1: usize = 128 * 1024;
+const RELAY_CONFIG_JSON_MAX_TOTAL_STRING_BYTES_V1: usize = 768 * 1024;
+pub(crate) const RELAY_CONFIG_JSON_MAX_SEQUENCE_ELEMENTS_V1: usize = 8_192;
+const RELAY_CONFIG_JSON_MAX_TOTAL_ELEMENTS_V1: usize = 32_768;
+const RELAY_CONFIG_JSON_MAX_ALLOCATED_BYTES_V1: usize = 8 * 1024 * 1024;
+const RELAY_CONFIG_JSON_MAX_DEPTH_V1: usize = 32;
+// RelayDescriptorManifestV1 carries one exact two-signing-key identity object.
+// Its largest field is the 4,032-byte ML-DSA-65 private key encoded as 8,064
+// hex characters; the complete mandatory key material occupies 8,128 hex
+// characters before member names and JSON punctuation.
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+const DESCRIPTOR_MANIFEST_JSON_MAX_BYTES_V1: usize = 16 * 1024;
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+const DESCRIPTOR_MANIFEST_JSON_MAX_FIELD_BYTES_V1: usize = 8 * 1024;
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+const DESCRIPTOR_MANIFEST_JSON_MAX_TOTAL_STRING_BYTES_V1: usize = 12 * 1024;
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+const DESCRIPTOR_MANIFEST_JSON_MAX_SEQUENCE_ELEMENTS_V1: usize = 8;
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+const DESCRIPTOR_MANIFEST_JSON_MAX_TOTAL_ELEMENTS_V1: usize = 16;
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+const DESCRIPTOR_MANIFEST_JSON_MAX_ALLOCATED_BYTES_V1: usize = 128 * 1024;
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+const DESCRIPTOR_MANIFEST_JSON_MAX_DEPTH_V1: usize = 4;
+fn absolute_replay_state_path(path: &Path) -> io::Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    Ok(std::env::current_dir()?.join(path))
+}
+const RELAY_CONFIG_JSON_DECODE_LIMITS_V1: DecodeLimits = DecodeLimits::new(
+    RELAY_CONFIG_JSON_MAX_SEQUENCE_ELEMENTS_V1,
+    RELAY_CONFIG_JSON_MAX_FIELD_BYTES_V1,
+    RELAY_CONFIG_JSON_MAX_TOTAL_ELEMENTS_V1,
+    RELAY_CONFIG_JSON_MAX_ALLOCATED_BYTES_V1,
+    RELAY_CONFIG_JSON_MAX_DEPTH_V1,
+);
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+const DESCRIPTOR_MANIFEST_JSON_DECODE_LIMITS_V1: DecodeLimits = DecodeLimits::new(
+    DESCRIPTOR_MANIFEST_JSON_MAX_SEQUENCE_ELEMENTS_V1,
+    DESCRIPTOR_MANIFEST_JSON_MAX_FIELD_BYTES_V1,
+    DESCRIPTOR_MANIFEST_JSON_MAX_TOTAL_ELEMENTS_V1,
+    DESCRIPTOR_MANIFEST_JSON_MAX_ALLOCATED_BYTES_V1,
+    DESCRIPTOR_MANIFEST_JSON_MAX_DEPTH_V1,
+);
+const fn relay_config_json_preflight_limits_v1() -> json::JsonPreflightLimits {
+    json::JsonPreflightLimits::new(
+        RELAY_CONFIG_JSON_MAX_BYTES_V1,
+        RELAY_CONFIG_JSON_MAX_TOTAL_ELEMENTS_V1.saturating_add(1),
+        RELAY_CONFIG_JSON_MAX_BYTES_V1,
+        RELAY_CONFIG_JSON_MAX_FIELD_BYTES_V1,
+        RELAY_CONFIG_JSON_MAX_TOTAL_STRING_BYTES_V1,
+        RELAY_CONFIG_JSON_MAX_SEQUENCE_ELEMENTS_V1,
+        RELAY_CONFIG_JSON_MAX_TOTAL_ELEMENTS_V1,
+        RELAY_CONFIG_JSON_MAX_TOTAL_ELEMENTS_V1,
+        RELAY_CONFIG_JSON_MAX_TOTAL_ELEMENTS_V1,
+        RELAY_CONFIG_JSON_MAX_DEPTH_V1,
+    )
+}
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+const fn descriptor_manifest_json_preflight_limits_v1() -> json::JsonPreflightLimits {
+    json::JsonPreflightLimits::new(
+        DESCRIPTOR_MANIFEST_JSON_MAX_BYTES_V1,
+        DESCRIPTOR_MANIFEST_JSON_MAX_TOTAL_ELEMENTS_V1.saturating_add(1),
+        DESCRIPTOR_MANIFEST_JSON_MAX_BYTES_V1,
+        DESCRIPTOR_MANIFEST_JSON_MAX_FIELD_BYTES_V1,
+        DESCRIPTOR_MANIFEST_JSON_MAX_TOTAL_STRING_BYTES_V1,
+        DESCRIPTOR_MANIFEST_JSON_MAX_SEQUENCE_ELEMENTS_V1,
+        DESCRIPTOR_MANIFEST_JSON_MAX_TOTAL_ELEMENTS_V1,
+        DESCRIPTOR_MANIFEST_JSON_MAX_TOTAL_ELEMENTS_V1,
+        DESCRIPTOR_MANIFEST_JSON_MAX_TOTAL_ELEMENTS_V1,
+        DESCRIPTOR_MANIFEST_JSON_MAX_DEPTH_V1,
+    )
+}
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0x0002_0000;
+#[cfg(any(
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+pub(crate) const O_NOFOLLOW_FLAG: i32 = 0x0000_0100;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))
+))]
+compile_error!("soranet-relay requires a defined no-follow open flag on this Unix target");
+#[cfg(unix)]
+type ConfigFileIdentity = (u64, u64);
+#[cfg(windows)]
+type ConfigFileIdentity = (Option<u32>, Option<u64>);
+#[cfg(not(any(unix, windows)))]
+type ConfigFileIdentity = ();
+#[cfg(unix)]
+fn config_file_identity(metadata: &FsMetadata) -> ConfigFileIdentity {
+    use std::os::unix::fs::MetadataExt as _;
+    (metadata.dev(), metadata.ino())
+}
+#[cfg(windows)]
+fn config_file_identity(metadata: &FsMetadata) -> ConfigFileIdentity {
+    use std::os::windows::fs::MetadataExt as _;
+    (metadata.volume_serial_number(), metadata.file_index())
+}
+#[cfg(not(any(unix, windows)))]
+fn config_file_identity(_metadata: &FsMetadata) -> ConfigFileIdentity {}
+#[cfg(unix)]
+const fn config_file_identity_available(_identity: ConfigFileIdentity) -> bool {
+    true
+}
+#[cfg(windows)]
+const fn config_file_identity_available(identity: ConfigFileIdentity) -> bool {
+    identity.0.is_some() && identity.1.is_some()
+}
+#[cfg(not(any(unix, windows)))]
+const fn config_file_identity_available(_identity: ConfigFileIdentity) -> bool {
+    false
+}
+#[cfg(windows)]
+fn config_file_is_reparse_point(metadata: &FsMetadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+#[cfg(not(windows))]
+fn config_file_is_reparse_point(_metadata: &FsMetadata) -> bool {
+    false
+}
+fn validate_direct_regular_file(metadata: &FsMetadata, artifact: &str) -> io::Result<()> {
+    if metadata.file_type().is_symlink()
+        || config_file_is_reparse_point(metadata)
+        || !metadata.file_type().is_file()
+        || !config_file_identity_available(config_file_identity(metadata))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{artifact} must be a direct regular file with a stable identity"),
+        ));
+    }
+    Ok(())
+}
+#[cfg(unix)]
+fn open_direct_regular_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut options = OpenOptions::new();
+    options.read(true).custom_flags(O_NOFOLLOW_FLAG);
+    options.open(path)
+}
+#[cfg(windows)]
+fn open_direct_regular_file(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    options.open(path)
+}
+#[cfg(not(any(unix, windows)))]
+fn open_direct_regular_file(_path: &Path) -> io::Result<File> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "stable direct-file opens are unavailable on this platform",
+    ))
+}
+#[cfg(unix)]
+fn config_file_metadata_unchanged(left: &FsMetadata, right: &FsMetadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    config_file_identity(left) == config_file_identity(right)
+        && left.len() == right.len()
+        && left.mtime() == right.mtime()
+        && left.mtime_nsec() == right.mtime_nsec()
+        && left.ctime() == right.ctime()
+        && left.ctime_nsec() == right.ctime_nsec()
+        && left.mode() == right.mode()
+}
+#[cfg(windows)]
+fn config_file_metadata_unchanged(left: &FsMetadata, right: &FsMetadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    config_file_identity_available(config_file_identity(left))
+        && config_file_identity(left) == config_file_identity(right)
+        && left.file_size() == right.file_size()
+        && left.last_write_time() == right.last_write_time()
+        && left.creation_time() == right.creation_time()
+        && left.file_attributes() == right.file_attributes()
+}
+#[cfg(not(any(unix, windows)))]
+fn config_file_metadata_unchanged(_left: &FsMetadata, _right: &FsMetadata) -> bool {
+    false
+}
+#[cfg(unix)]
+fn validate_private_file_permissions(metadata: &FsMetadata, artifact: &str) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let owner = metadata.uid();
+    let effective_uid = effective_uid()?;
+    if owner != effective_uid && owner != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{artifact} must be owned by the effective user ({effective_uid}) or root, not UID {owner}"
+            ),
+        ));
+    }
+    if metadata.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{artifact} must have exactly one hard link"),
+        ));
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{artifact} must have no group or other permissions on Unix"),
+        ));
+    }
+    Ok(())
+}
+#[cfg(unix)]
+fn validate_trusted_config_file_permissions(
+    metadata: &FsMetadata,
+    artifact: &str,
+) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-const DEFAULT_SELF_SIGNED_SUBJECT: &str = "soranet-relay.local";
-const ML_KEM_768_PUBLIC_LEN: usize = 1_184;
-const ML_KEM_768_SECRET_LEN: usize = 2_400;
+    let owner = metadata.uid();
+    let effective_uid = effective_uid()?;
+    if owner != effective_uid && owner != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{artifact} must be owned by the effective user ({effective_uid}) or root, not UID {owner}"
+            ),
+        ));
+    }
+    if metadata.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{artifact} must have exactly one hard link"),
+        ));
+    }
+    if metadata.permissions().mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{artifact} must not be group- or other-writable on Unix"),
+        ));
+    }
+    Ok(())
+}
+#[cfg(unix)]
+pub(crate) fn effective_uid() -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt as _;
 
+    Ok(tempfile::tempfile()?.metadata()?.uid())
+}
+#[cfg(unix)]
+const fn trusted_private_ancestor(owner: u32, mode: u32, effective_uid: u32) -> bool {
+    let trusted_owner = owner == effective_uid || owner == 0;
+    let rejects_unsafe_writes = mode & 0o022 == 0 || (owner == 0 && mode & 0o1000 != 0);
+    trusted_owner && rejects_unsafe_writes
+}
+#[cfg(unix)]
+fn trusted_private_file_path(path: &Path, artifact: &str) -> io::Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{artifact} path must be absolute"),
+        ));
+    }
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{artifact} path must name a file"),
+        )
+    })?;
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{artifact} path must have a parent directory"),
+        )
+    })?;
+    // Resolve the parent once, then use only the canonical path. This permits
+    // system-owned aliases such as macOS `/var` while preventing later swaps of
+    // an untrusted alias from redirecting the file open.
+    let canonical_parent = fs::canonicalize(parent)?;
+    let effective_uid = effective_uid()?;
+    for ancestor in canonical_parent.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{artifact} parent {} must be a direct directory",
+                    ancestor.display()
+                ),
+            ));
+        }
+        let owner = metadata.uid();
+        if !trusted_private_ancestor(owner, metadata.permissions().mode(), effective_uid) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{artifact} parent {} must be owned by the effective user or root and must not be unsafely writable",
+                    ancestor.display()
+                ),
+            ));
+        }
+    }
+    Ok(canonical_parent.join(file_name))
+}
+#[cfg(unix)]
+fn trusted_config_file_path(path: &Path, artifact: &str) -> io::Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{artifact} path must be absolute"),
+        ));
+    }
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{artifact} path must name a file"),
+        )
+    })?;
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{artifact} path must have a parent directory"),
+        )
+    })?;
+    // Resolve the parent once and use only the resolved path for every later
+    // metadata check/open. This safely permits fixed system aliases such as
+    // macOS `/var -> /private/var` without reopening through that alias.
+    let canonical_parent = fs::canonicalize(parent)?;
+    let effective_uid = effective_uid()?;
+    for ancestor in canonical_parent.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor)?;
+        if metadata.file_type().is_symlink()
+            || !metadata.is_dir()
+            || !trusted_private_ancestor(
+                metadata.uid(),
+                metadata.permissions().mode(),
+                effective_uid,
+            )
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{artifact} parent {} must be a trusted direct directory without unsafe writes",
+                    ancestor.display()
+                ),
+            ));
+        }
+    }
+    Ok(canonical_parent.join(file_name))
+}
+#[cfg(unix)]
+pub(crate) fn trusted_vpn_backend_socket_path(
+    path: &Path,
+    expected_backend_uid: u32,
+) -> io::Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "VPN backend Unix socket path must be absolute",
+        ));
+    }
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "VPN backend Unix socket path must name a socket",
+        )
+    })?;
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "VPN backend Unix socket path must have a parent directory",
+        )
+    })?;
+    // Resolve the parent once and retain only the canonical path. The runtime
+    // repeats this custody check immediately after connecting, before sending
+    // any bootstrap bytes.
+    let canonical_parent = fs::canonicalize(parent)?;
+    let effective_uid = effective_uid()?;
+    for ancestor in canonical_parent.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "VPN backend Unix socket parent {} must be a direct directory",
+                    ancestor.display()
+                ),
+            ));
+        }
+        let owner = metadata.uid();
+        let trusted_owner = owner == 0 || owner == effective_uid || owner == expected_backend_uid;
+        let root_owned_sticky_boundary = owner == 0 && metadata.permissions().mode() & 0o1000 != 0;
+        if !trusted_owner
+            || metadata.permissions().mode() & 0o022 != 0 && !root_owned_sticky_boundary
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "VPN backend Unix socket parent {} must be owned by root, the relay user, or the pinned backend UID and must not be unsafely writable",
+                    ancestor.display()
+                ),
+            ));
+        }
+    }
+    Ok(canonical_parent.join(file_name))
+}
+#[cfg(not(unix))]
+pub(crate) fn trusted_vpn_backend_socket_path(
+    _path: &Path,
+    _expected_backend_uid: u32,
+) -> io::Result<PathBuf> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "VPN backend Unix socket custody cannot be verified on this platform",
+    ))
+}
+#[cfg(unix)]
+pub(crate) fn trusted_private_directory_path(path: &Path, artifact: &str) -> io::Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{artifact} path must be absolute"),
+        ));
+    }
+    let named = fs::symlink_metadata(path)?;
+    if named.file_type().is_symlink() || !named.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{artifact} must be an existing direct directory"),
+        ));
+    }
+    let canonical = fs::canonicalize(path)?;
+    let effective_uid = effective_uid()?;
+    for ancestor in canonical.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{artifact} ancestor {} must be a direct directory",
+                    ancestor.display()
+                ),
+            ));
+        }
+        if !trusted_private_ancestor(metadata.uid(), metadata.permissions().mode(), effective_uid) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{artifact} ancestor {} must be owned by the effective user or root and must not be unsafely writable",
+                    ancestor.display()
+                ),
+            ));
+        }
+    }
+    let leaf = fs::symlink_metadata(&canonical)?;
+    if leaf.uid() != effective_uid || leaf.permissions().mode() & 0o777 != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{artifact} {} must be owned by the effective user with mode 0700",
+                canonical.display()
+            ),
+        ));
+    }
+    Ok(canonical)
+}
+#[cfg(not(unix))]
+pub(crate) fn trusted_private_directory_path(_path: &Path, artifact: &str) -> io::Result<PathBuf> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{artifact} cannot be used securely on this platform because Unix owner/mode custody checks are unavailable"
+        ),
+    ))
+}
+#[cfg(not(unix))]
+fn trusted_private_file_path(_path: &Path, artifact: &str) -> io::Result<PathBuf> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{artifact} cannot be loaded securely on this platform because Unix owner/mode custody checks are unavailable"
+        ),
+    ))
+}
+#[cfg(not(unix))]
+fn trusted_config_file_path(_path: &Path, artifact: &str) -> io::Result<PathBuf> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{artifact} cannot be loaded securely on this platform because Unix owner/mode custody checks are unavailable"
+        ),
+    ))
+}
+#[cfg(not(unix))]
+fn validate_private_file_permissions(_metadata: &FsMetadata, artifact: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{artifact} cannot be loaded securely on this platform because Unix owner/mode custody checks are unavailable"
+        ),
+    ))
+}
+#[cfg(not(unix))]
+fn validate_trusted_config_file_permissions(
+    _metadata: &FsMetadata,
+    artifact: &str,
+) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{artifact} cannot be loaded securely on this platform because Unix owner/mode custody checks are unavailable"
+        ),
+    ))
+}
+#[derive(Clone, Copy)]
+enum DirectRegularFilePolicy {
+    Ambient,
+    Private,
+    TrustedConfig,
+}
+fn validate_direct_regular_file_policy(
+    metadata: &FsMetadata,
+    artifact: &str,
+    policy: DirectRegularFilePolicy,
+) -> io::Result<()> {
+    validate_direct_regular_file(metadata, artifact)?;
+    match policy {
+        DirectRegularFilePolicy::Ambient => {}
+        DirectRegularFilePolicy::Private => validate_private_file_permissions(metadata, artifact)?,
+        DirectRegularFilePolicy::TrustedConfig => {
+            validate_trusted_config_file_permissions(metadata, artifact)?;
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+static BOUNDED_FILE_READ_REPLACEMENT: Mutex<Option<(PathBuf, PathBuf)>> = Mutex::new(None);
+#[cfg(test)]
+fn replace_bounded_file_for_test(path: &Path) -> io::Result<()> {
+    let replacement = {
+        let mut hook = BOUNDED_FILE_READ_REPLACEMENT
+            .lock()
+            .expect("bounded file race hook lock");
+        if hook.as_ref().is_some_and(|(expected, _)| expected == path) {
+            hook.take().map(|(_, replacement)| replacement)
+        } else {
+            None
+        }
+    };
+    if let Some(replacement) = replacement {
+        fs::rename(replacement, path)?;
+    }
+    Ok(())
+}
+/// Read one immutable snapshot without trusting path metadata or allocating
+/// from a changing file length. Reading exactly the descriptor length and one
+/// growth byte supplies the max+1 probe without a collect-before-cap step.
+pub fn read_bounded_direct_regular_file(
+    path: &Path,
+    maximum: usize,
+    artifact: &str,
+) -> io::Result<Vec<u8>> {
+    read_bounded_direct_regular_file_with_policy(
+        path,
+        maximum,
+        artifact,
+        DirectRegularFilePolicy::Ambient,
+    )
+}
+/// Read one immutable private-file snapshot with the same bounds and direct
+/// identity checks as [`read_bounded_direct_regular_file`].
+///
+/// Every Unix metadata observation in the open/read chain must have no group or other permission
+/// bits. This binds the permission decision to the descriptor that supplies the returned bytes
+/// instead of trusting a separate path inspection. Other platforms fail closed until an equivalent
+/// owner/ACL and stable-path custody policy is implemented.
+pub fn read_bounded_private_regular_file(
+    path: &Path,
+    maximum: usize,
+    artifact: &str,
+) -> io::Result<PrivateFileBytes> {
+    read_bounded_direct_regular_file_with_policy(
+        path,
+        maximum,
+        artifact,
+        DirectRegularFilePolicy::Private,
+    )
+    .map(PrivateFileBytes)
+}
+/// An owner for bytes read from a private file.
+///
+/// The type is deliberately non-cloneable and redacts debug output. Its drop
+/// path overwrites the entire allocation, including spare capacity.
+pub struct PrivateFileBytes(Vec<u8>);
+impl PrivateFileBytes {
+    /// Overwrite the owned allocation immediately while retaining the owner.
+    pub fn clear(&mut self) {
+        clear_sensitive_bytes(&mut self.0);
+        self.0.clear();
+    }
+}
+impl From<Vec<u8>> for PrivateFileBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+impl AsRef<[u8]> for PrivateFileBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+impl std::ops::Deref for PrivateFileBytes {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target {
+        self.0.as_slice()
+    }
+}
+impl fmt::Debug for PrivateFileBytes {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<redacted private file bytes>")
+    }
+}
+impl Drop for PrivateFileBytes {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+/// Overwrite every byte in a sensitive vector's allocation.
+///
+/// The logical length is preserved, but spare capacity is initialized and
+/// cleared as well so previously truncated credentials cannot survive until
+/// the allocation is reused.
+pub fn clear_sensitive_bytes(bytes: &mut Vec<u8>) {
+    let initialized_len = bytes.len();
+    bytes.resize(bytes.capacity(), 0);
+    zeroize::Zeroize::zeroize(bytes.as_mut_slice());
+    bytes.truncate(initialized_len);
+}
+/// Read a trusted relay configuration snapshot.
+///
+/// The complete named parent chain must be direct and owned by root or the
+/// relay user without unsafe writes. The leaf must have the same trusted owner,
+/// exactly one link, and no group/other write bits. Read access may be broader
+/// because the configuration is not itself secret, but its pinned WSS origins
+/// are security authority.
+pub fn read_bounded_trusted_config_file(
+    path: &Path,
+    maximum: usize,
+    artifact: &str,
+) -> io::Result<Vec<u8>> {
+    read_bounded_direct_regular_file_with_policy(
+        path,
+        maximum,
+        artifact,
+        DirectRegularFilePolicy::TrustedConfig,
+    )
+}
+fn read_bounded_direct_regular_file_with_policy(
+    path: &Path,
+    maximum: usize,
+    artifact: &str,
+    policy: DirectRegularFilePolicy,
+) -> io::Result<Vec<u8>> {
+    let trusted_path = match policy {
+        DirectRegularFilePolicy::Ambient => None,
+        DirectRegularFilePolicy::Private => Some(trusted_private_file_path(path, artifact)?),
+        DirectRegularFilePolicy::TrustedConfig => Some(trusted_config_file_path(path, artifact)?),
+    };
+    let path = trusted_path.as_deref().unwrap_or(path);
+    let before = fs::symlink_metadata(path)?;
+    validate_direct_regular_file_policy(&before, artifact, policy)?;
+    let maximum_u64 = u64::try_from(maximum).unwrap_or(u64::MAX);
+    if before.len() > maximum_u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{artifact} is {} bytes; first-release limit is {maximum} bytes",
+                before.len()
+            ),
+        ));
+    }
+    #[cfg(test)]
+    replace_bounded_file_for_test(path)?;
+    let mut file = open_direct_regular_file(path)?;
+    let opened = file.metadata()?;
+    validate_direct_regular_file_policy(&opened, artifact, policy)?;
+    if !config_file_metadata_unchanged(&before, &opened) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{artifact} changed between inspection and open"),
+        ));
+    }
+    let expected_len = usize::try_from(opened.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{artifact} length is not representable on this host"),
+        )
+    })?;
+    if expected_len > maximum {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{artifact} exceeds the first-release {maximum}-byte limit"),
+        ));
+    }
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(expected_len).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("failed to reserve {expected_len} bytes for {artifact}: {error}"),
+        )
+    })?;
+    bytes.resize(expected_len, 0);
+    let mut bytes = SensitiveReadBuffer(bytes);
+    file.read_exact(&mut bytes.0).map_err(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{artifact} changed length while being read"),
+            )
+        } else {
+            error
+        }
+    })?;
+    let mut growth_probe = SensitiveReadProbe([0_u8; 1]);
+    if file.read(&mut growth_probe.0)? != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{artifact} grew while being read or exceeds its {maximum}-byte limit"),
+        ));
+    }
+    let after_file = file.metadata()?;
+    let after_path = fs::symlink_metadata(path)?;
+    validate_direct_regular_file_policy(&after_file, artifact, policy)?;
+    validate_direct_regular_file_policy(&after_path, artifact, policy)?;
+    if !config_file_metadata_unchanged(&opened, &after_file)
+        || !config_file_metadata_unchanged(&opened, &after_path)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{artifact} changed while being read"),
+        ));
+    }
+    Ok(bytes.into_vec())
+}
+struct SensitiveReadBuffer(Vec<u8>);
+impl SensitiveReadBuffer {
+    fn clear(&mut self) {
+        clear_sensitive_bytes(&mut self.0);
+    }
+    fn into_vec(mut self) -> Vec<u8> {
+        std::mem::take(&mut self.0)
+    }
+}
+impl Drop for SensitiveReadBuffer {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+struct SensitiveReadProbe([u8; 1]);
+impl SensitiveReadProbe {
+    fn clear(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+impl Drop for SensitiveReadProbe {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+fn validate_config_list_len(field: &str, length: usize) -> Result<(), String> {
+    if length > RELAY_CONFIG_JSON_MAX_SEQUENCE_ELEMENTS_V1 {
+        return Err(format!(
+            "{field} contains {length} entries; first-release limit is {RELAY_CONFIG_JSON_MAX_SEQUENCE_ELEMENTS_V1}"
+        ));
+    }
+    Ok(())
+}
 const DEFAULT_PRIVACY_BUCKET_SECS: u64 = 60;
+const DEFAULT_VPN_BACKEND_ENDPOINT: &str = "unix:/run/sora-vpn-backend.sock";
+const VPN_SHARED_SECRET_FILE_MAX_BYTES_V1: usize = 65;
 const DEFAULT_PRIVACY_MIN_HANDSHAKES: u64 = 12;
 const DEFAULT_PRIVACY_FLUSH_DELAY_BUCKETS: u64 = 1;
 const DEFAULT_PRIVACY_FORCE_FLUSH_BUCKETS: u64 = 6;
 const DEFAULT_PRIVACY_MAX_COMPLETED_BUCKETS: usize = 60;
 const DEFAULT_PRIVACY_EXPECTED_SHARES: u16 = 2;
 const DEFAULT_PRIVACY_EVENT_BUFFER_CAPACITY: usize = 4_096;
+/// Maximum first-release age, in buckets, of open privacy aggregates.
+pub const PRIVACY_MAX_OPEN_BUCKETS_V1: u64 = 256;
+/// Maximum first-release number of completed privacy buckets retained in memory.
+pub const PRIVACY_MAX_COMPLETED_BUCKETS_V1: usize = 256;
+/// Maximum first-release capacity of either in-memory privacy event queue.
+pub const PRIVACY_EVENT_BUFFER_MAX_CAPACITY_V1: usize = 16_384;
+/// Maximum first-release collector contributions retained for one privacy bucket.
+pub const PRIVACY_MAX_EXPECTED_SHARES_V1: u16 = 16;
+/// Maximum first-release entries retained by either admission quota tracker.
+pub const QUOTA_TRACKER_MAX_ENTRIES_V1: usize = 65_536;
+/// Maximum first-release number of simultaneously active relay circuits.
+pub const CONGESTION_MAX_ACTIVE_CIRCUITS_V1: usize = 65_536;
 const DEFAULT_VPN_CELL_SIZE_BYTES: u16 = 1_024;
 const DEFAULT_VPN_PACING_MILLIS: u64 = 25;
 const DEFAULT_VPN_PADDING_BUDGET_MS: u16 = 15;
@@ -56,12 +882,138 @@ const DEFAULT_VPN_COVER_TO_DATA_PER_MILLE: u16 = 250;
 const DEFAULT_VPN_HEARTBEAT_MILLIS: u16 = 500;
 const DEFAULT_VPN_COVER_BURST_CELLS: u16 = 3;
 const DEFAULT_VPN_COVER_JITTER_MILLIS: u16 = 10;
+/// Maximum cover-cell burst accepted by the first-release relay scheduler.
+pub const VPN_MAX_COVER_BURST_CELLS_V1: u16 = 64;
 const DEFAULT_VPN_EXIT_CLASS: &str = "standard";
 const DEFAULT_VPN_LEASE_SECS: u32 = 10 * 60;
 const DEFAULT_VPN_DNS_PUSH_INTERVAL_SECS: u32 = 90;
+const DEFAULT_VPN_USAGE_VOUCHER_CREDIT_WINDOW_BYTES: u64 = 1_048_576;
+const DEFAULT_VPN_USAGE_VOUCHER_MAX_AGE_MS: u64 = 5_000;
+const DEFAULT_VPN_USAGE_VOUCHER_SETUP_TIMEOUT_MS: u64 = 30_000;
+const VPN_USAGE_VOUCHER_MIN_CREDIT_WINDOW_BYTES_V1: u64 = 256 * 1_024;
+const VPN_USAGE_VOUCHER_MAX_CREDIT_WINDOW_BYTES_V1: u64 = 16 * 1_048_576;
+const VPN_USAGE_VOUCHER_MIN_AGE_MS_V1: u64 = 2_000;
+const VPN_USAGE_VOUCHER_MAX_AGE_MS_V1: u64 = 30_000;
+const VPN_USAGE_VOUCHER_MAX_SETUP_TIMEOUT_MS_V1: u64 = 120_000;
+const DEFAULT_VPN_HELPER_TICKET_REPLAY_STORE_CAPACITY: usize = 8_192;
 const DEFAULT_VPN_METER_HASH_HEX: &str =
     "0000000000000000000000000000000000000000000000000000000000000000";
+/// Maximum byte length of one canonical first-release GAR category.
+pub(crate) const GAR_CATEGORY_MAX_BYTES_V1: usize = 64;
+const WSS_ENDPOINT_MAX_BYTES_V1: usize = 2_048;
 
+/// Return whether a GAR category is in the canonical first-release form.
+pub(crate) fn is_canonical_gar_category_v1(category: &str) -> bool {
+    if category.is_empty() || category.len() > GAR_CATEGORY_MAX_BYTES_V1 {
+        return false;
+    }
+    category.split('.').all(|segment| {
+        let bytes = segment.as_bytes();
+        bytes
+            .first()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            && bytes
+                .last()
+                .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+            && bytes.iter().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+            })
+    })
+}
+
+pub(crate) fn validate_gar_category_v1(field: &str, category: &str) -> Result<(), ConfigError> {
+    if is_canonical_gar_category_v1(category) {
+        return Ok(());
+    }
+    Err(ConfigError::Routing(format!(
+        "{field} must be 1..={GAR_CATEGORY_MAX_BYTES_V1} bytes of canonical lowercase ASCII dot-separated segments"
+    )))
+}
+
+fn is_canonical_wss_host_v1(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(ipv6) = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        return ipv6
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|address| format!("[{address}]") == host);
+    }
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return matches!(address, IpAddr::V4(_)) && address.to_string() == host;
+    }
+    if host.len() > 253
+        || host != host.to_ascii_lowercase()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && label
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    })
+}
+
+pub(crate) fn validate_wss_endpoint_v1(field: &str, endpoint: &str) -> Result<(), ConfigError> {
+    if endpoint.is_empty()
+        || endpoint.len() > WSS_ENDPOINT_MAX_BYTES_V1
+        || endpoint.trim() != endpoint
+        || !endpoint.is_ascii()
+        || !endpoint.starts_with("wss://")
+        || endpoint.contains(['#', '\\'])
+    {
+        return Err(ConfigError::Routing(format!(
+            "{field} must be an exact canonical wss:// URL of at most {WSS_ENDPOINT_MAX_BYTES_V1} ASCII bytes"
+        )));
+    }
+    let uri = Uri::from_str(endpoint).map_err(|error| {
+        ConfigError::Routing(format!("{field} is not a valid wss:// URL: {error}"))
+    })?;
+    if uri.scheme_str() != Some("wss") {
+        return Err(ConfigError::Routing(format!(
+            "{field} must use the wss scheme"
+        )));
+    }
+    if uri.query().is_some() {
+        return Err(ConfigError::Routing(format!(
+            "{field} must not contain a query because adapter URLs are operational metadata"
+        )));
+    }
+    let authority = uri.authority().ok_or_else(|| {
+        ConfigError::Routing(format!("{field} must contain a WebSocket authority"))
+    })?;
+    let port_is_canonical = authority
+        .port()
+        .is_none_or(|port| port.as_str() == port.as_u16().to_string());
+    if authority.as_str().contains(['@', '%'])
+        || authority.port_u16() == Some(0)
+        || !port_is_canonical
+        || !is_canonical_wss_host_v1(authority.host())
+    {
+        return Err(ConfigError::Routing(format!(
+            "{field} must contain a canonical host with no userinfo, escapes, or zero port"
+        )));
+    }
+    Ok(())
+}
 /// Operating mode for the relay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayMode {
@@ -69,7 +1021,6 @@ pub enum RelayMode {
     Middle,
     Exit,
 }
-
 impl RelayMode {
     /// Returns the lowercase label used in logs/metrics.
     pub fn as_label(self) -> &'static str {
@@ -80,13 +1031,11 @@ impl RelayMode {
         }
     }
 }
-
 impl fmt::Display for RelayMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_label())
     }
 }
-
 impl From<RelayMode> for SoranetPrivacyModeV1 {
     fn from(mode: RelayMode) -> Self {
         match mode {
@@ -96,10 +1045,8 @@ impl From<RelayMode> for SoranetPrivacyModeV1 {
         }
     }
 }
-
 impl FromStr for RelayMode {
     type Err = String;
-
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
             "entry" => Ok(Self::Entry),
@@ -109,39 +1056,29 @@ impl FromStr for RelayMode {
         }
     }
 }
-
 impl json::JsonSerialize for RelayMode {
     fn json_serialize(&self, out: &mut String) {
         json::write_json_string(self.as_label(), out);
     }
 }
-
 impl json::JsonDeserialize for RelayMode {
     fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
         let value = parser.parse_string()?;
         RelayMode::from_str(&value).map_err(json::Error::Message)
     }
 }
-
 /// TLS configuration for the QUIC endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize, Default)]
 pub struct TlsConfig {
-    /// Path to the PEM-encoded certificate chain served by the relay. When
-    /// omitted the relay generates a self-signed leaf certificate at startup.
+    /// Path to the PEM-encoded certificate chain served by the relay.
+    ///
+    /// Production runtime construction requires this path and `private_key_path`.
+    /// Tests may omit both and use the crate-private test transport constructor.
     pub certificate_path: Option<PathBuf>,
     /// Path to the PEM-encoded private key that matches `certificate_path`.
     pub private_key_path: Option<PathBuf>,
-    /// Subject to use when the relay generates a self-signed certificate.
-    pub self_signed_subject: Option<String>,
 }
-
 impl TlsConfig {
-    pub fn subject_or_default(&self) -> &str {
-        self.self_signed_subject
-            .as_deref()
-            .unwrap_or(DEFAULT_SELF_SIGNED_SUBJECT)
-    }
-
     pub fn validate(&self) -> Result<(), ConfigError> {
         match (&self.certificate_path, &self.private_key_path) {
             (Some(_), Some(_)) | (None, None) => Ok(()),
@@ -154,35 +1091,27 @@ impl TlsConfig {
         }
     }
 }
-
 fn default_privacy_bucket_secs() -> u64 {
     DEFAULT_PRIVACY_BUCKET_SECS
 }
-
 fn default_privacy_min_handshakes() -> u64 {
     DEFAULT_PRIVACY_MIN_HANDSHAKES
 }
-
 fn default_privacy_flush_delay_buckets() -> u64 {
     DEFAULT_PRIVACY_FLUSH_DELAY_BUCKETS
 }
-
 fn default_privacy_force_flush_buckets() -> u64 {
     DEFAULT_PRIVACY_FORCE_FLUSH_BUCKETS
 }
-
 fn default_privacy_max_completed_buckets() -> usize {
     DEFAULT_PRIVACY_MAX_COMPLETED_BUCKETS
 }
-
 fn default_privacy_expected_shares() -> u16 {
     DEFAULT_PRIVACY_EXPECTED_SHARES
 }
-
 fn default_privacy_event_buffer_capacity() -> usize {
     DEFAULT_PRIVACY_EVENT_BUFFER_CAPACITY
 }
-
 /// Configuration for the privacy-preserving telemetry buckets.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
 pub struct PrivacyTelemetryConfig {
@@ -208,7 +1137,6 @@ pub struct PrivacyTelemetryConfig {
     #[norito(default = "default_privacy_event_buffer_capacity")]
     pub event_buffer_capacity: usize,
 }
-
 impl Default for PrivacyTelemetryConfig {
     fn default() -> Self {
         Self {
@@ -222,7 +1150,6 @@ impl Default for PrivacyTelemetryConfig {
         }
     }
 }
-
 impl PrivacyTelemetryConfig {
     pub fn apply_defaults(&mut self) -> Result<(), ConfigError> {
         if self.bucket_secs == 0 {
@@ -240,13 +1167,43 @@ impl PrivacyTelemetryConfig {
                 "privacy.max_completed_buckets must be greater than zero".to_string(),
             ));
         }
+        if self.max_completed_buckets > PRIVACY_MAX_COMPLETED_BUCKETS_V1 {
+            return Err(ConfigError::Privacy(format!(
+                "privacy.max_completed_buckets ({}) exceeds the first-release limit of {PRIVACY_MAX_COMPLETED_BUCKETS_V1}",
+                self.max_completed_buckets
+            )));
+        }
         if self.expected_shares == 0 {
             return Err(ConfigError::Privacy(
                 "privacy.expected_shares must be greater than zero".to_string(),
             ));
         }
+        if self.expected_shares > PRIVACY_MAX_EXPECTED_SHARES_V1 {
+            return Err(ConfigError::Privacy(format!(
+                "privacy.expected_shares ({}) exceeds the first-release limit of {PRIVACY_MAX_EXPECTED_SHARES_V1}",
+                self.expected_shares
+            )));
+        }
         if self.event_buffer_capacity == 0 {
             self.event_buffer_capacity = DEFAULT_PRIVACY_EVENT_BUFFER_CAPACITY;
+        }
+        if self.event_buffer_capacity > PRIVACY_EVENT_BUFFER_MAX_CAPACITY_V1 {
+            return Err(ConfigError::Privacy(format!(
+                "privacy.event_buffer_capacity ({}) exceeds the first-release limit of {PRIVACY_EVENT_BUFFER_MAX_CAPACITY_V1}",
+                self.event_buffer_capacity
+            )));
+        }
+        if self.force_flush_buckets == 0 {
+            return Err(ConfigError::Privacy(
+                "privacy.force_flush_buckets must be greater than zero".to_string(),
+            ));
+        }
+        if self.flush_delay_buckets > PRIVACY_MAX_OPEN_BUCKETS_V1
+            || self.force_flush_buckets > PRIVACY_MAX_OPEN_BUCKETS_V1
+        {
+            return Err(ConfigError::Privacy(format!(
+                "privacy flush windows must not exceed the first-release {PRIVACY_MAX_OPEN_BUCKETS_V1}-bucket limit"
+            )));
         }
         if self.force_flush_buckets < self.flush_delay_buckets {
             return Err(ConfigError::Privacy(format!(
@@ -257,7 +1214,6 @@ impl PrivacyTelemetryConfig {
         Ok(())
     }
 }
-
 /// Parsed admission token parameters produced from configuration.
 #[derive(Debug, Clone)]
 pub struct TokenPolicySource {
@@ -266,90 +1222,83 @@ pub struct TokenPolicySource {
     /// Revoked token identifiers (32-byte digests).
     pub revocations: Vec<[u8; 32]>,
 }
-
 const DEFAULT_NORITO_CONNECT_TIMEOUT_MILLIS: u64 = 5_000;
 const DEFAULT_NORITO_PADDING_TARGET_MILLIS: u64 = 35;
 const DEFAULT_NORITO_ROUTE_REFRESH_SECS: u64 = 5;
-
 fn default_norito_connect_timeout_millis() -> u64 {
     DEFAULT_NORITO_CONNECT_TIMEOUT_MILLIS
 }
-
 fn default_norito_padding_target_millis() -> u64 {
     DEFAULT_NORITO_PADDING_TARGET_MILLIS
 }
-
 fn default_norito_route_refresh_secs() -> u64 {
     DEFAULT_NORITO_ROUTE_REFRESH_SECS
 }
-
 const DEFAULT_KAIGI_CONNECT_TIMEOUT_MILLIS: u64 = 5_000;
 const DEFAULT_KAIGI_ROUTE_REFRESH_SECS: u64 = 5;
-
 fn default_kaigi_connect_timeout_millis() -> u64 {
     DEFAULT_KAIGI_CONNECT_TIMEOUT_MILLIS
 }
-
 fn default_kaigi_route_refresh_secs() -> u64 {
     DEFAULT_KAIGI_ROUTE_REFRESH_SECS
 }
-
 fn default_vpn_cell_size_bytes() -> u16 {
     DEFAULT_VPN_CELL_SIZE_BYTES
 }
-
 fn default_vpn_flow_label_bits() -> u8 {
     iroha_data_model::soranet::vpn::VpnFlowLabelV1::MAX_BITS
 }
-
 fn default_vpn_pacing_millis() -> u64 {
     DEFAULT_VPN_PACING_MILLIS
 }
-
 fn default_vpn_padding_budget_ms() -> u16 {
     DEFAULT_VPN_PADDING_BUDGET_MS
 }
-
 fn default_vpn_exit_class() -> String {
     DEFAULT_VPN_EXIT_CLASS.to_string()
 }
-
 fn default_vpn_lease_secs() -> u32 {
     DEFAULT_VPN_LEASE_SECS
 }
-
 fn default_vpn_dns_push_interval_secs() -> u32 {
     DEFAULT_VPN_DNS_PUSH_INTERVAL_SECS
 }
-
+fn default_vpn_usage_voucher_credit_window_bytes() -> u64 {
+    DEFAULT_VPN_USAGE_VOUCHER_CREDIT_WINDOW_BYTES
+}
+fn default_vpn_usage_voucher_max_age_ms() -> u64 {
+    DEFAULT_VPN_USAGE_VOUCHER_MAX_AGE_MS
+}
+fn default_vpn_usage_voucher_setup_timeout_ms() -> u64 {
+    DEFAULT_VPN_USAGE_VOUCHER_SETUP_TIMEOUT_MS
+}
+fn default_vpn_helper_ticket_replay_store_capacity() -> usize {
+    DEFAULT_VPN_HELPER_TICKET_REPLAY_STORE_CAPACITY
+}
+fn default_vpn_helper_ticket_replay_store_path() -> PathBuf {
+    PathBuf::from("./storage/soranet/vpn_helper_ticket_replays.norito")
+}
 fn default_vpn_cover_to_data_per_mille() -> u16 {
     DEFAULT_VPN_COVER_TO_DATA_PER_MILLE
 }
-
 fn default_vpn_heartbeat_millis() -> u16 {
     DEFAULT_VPN_HEARTBEAT_MILLIS
 }
-
 fn default_vpn_cover_burst_cells() -> u16 {
     DEFAULT_VPN_COVER_BURST_CELLS
 }
-
 fn default_vpn_cover_jitter_millis() -> u16 {
     DEFAULT_VPN_COVER_JITTER_MILLIS
 }
-
 fn default_vpn_session_meter_label() -> String {
     "vpn.session".to_string()
 }
-
 fn default_vpn_byte_meter_label() -> String {
     "vpn.egress.bytes".to_string()
 }
-
 fn default_vpn_meter_hash_hex() -> String {
     DEFAULT_VPN_METER_HASH_HEX.to_string()
 }
-
 /// Exit routing configuration for the relay's streaming services.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize, Default)]
 pub struct ExitRoutingConfig {
@@ -360,47 +1309,35 @@ pub struct ExitRoutingConfig {
     #[norito(default)]
     pub kaigi_stream: Option<KaigiStreamRoutingConfig>,
 }
-
 impl ExitRoutingConfig {
     pub fn validate(&mut self) -> Result<(), ConfigError> {
         if let Some(route) = self.norito_stream.as_mut() {
             route.apply_defaults();
-            let trimmed = route.torii_ws_url.trim();
-            if trimmed.is_empty() {
-                return Err(ConfigError::Routing(
-                    "norito_stream.torii_ws_url must not be empty".to_string(),
-                ));
+            validate_wss_endpoint_v1("norito_stream.torii_ws_url", &route.torii_ws_url)?;
+            if let Some(category) = route.gar_category_read_only.as_deref() {
+                validate_gar_category_v1("norito_stream.gar_category_read_only", category)?;
             }
-            if !trimmed.starts_with("ws://") && !trimmed.starts_with("wss://") {
-                return Err(ConfigError::Routing(format!(
-                    "norito_stream.torii_ws_url must start with ws:// or wss:// (got `{trimmed}`)"
-                )));
+            if let Some(category) = route.gar_category_authenticated.as_deref() {
+                validate_gar_category_v1("norito_stream.gar_category_authenticated", category)?;
             }
-            route.torii_ws_url = trimmed.to_owned();
         }
         if let Some(route) = self.kaigi_stream.as_mut() {
             route.apply_defaults();
-            let trimmed = route.hub_ws_url.trim();
-            if trimmed.is_empty() {
-                return Err(ConfigError::Routing(
-                    "kaigi_stream.hub_ws_url must not be empty".to_string(),
-                ));
+            validate_wss_endpoint_v1("kaigi_stream.hub_ws_url", &route.hub_ws_url)?;
+            if let Some(category) = route.gar_category_public.as_deref() {
+                validate_gar_category_v1("kaigi_stream.gar_category_public", category)?;
             }
-            if !trimmed.starts_with("ws://") && !trimmed.starts_with("wss://") {
-                return Err(ConfigError::Routing(format!(
-                    "kaigi_stream.hub_ws_url must start with ws:// or wss:// (got `{trimmed}`)"
-                )));
+            if let Some(category) = route.gar_category_authenticated.as_deref() {
+                validate_gar_category_v1("kaigi_stream.gar_category_authenticated", category)?;
             }
-            route.hub_ws_url = trimmed.to_owned();
         }
         Ok(())
     }
 }
-
 /// Connection settings for the Norito streaming endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
 pub struct NoritoStreamRoutingConfig {
-    /// Torii WebSocket endpoint (ws:// or wss://) exposed to clients.
+    /// Exact TLS WebSocket endpoint (`wss://`) exposed by Torii.
     pub torii_ws_url: String,
     /// Connection timeout when opening a Norito route.
     #[norito(default = "default_norito_connect_timeout_millis")]
@@ -421,7 +1358,6 @@ pub struct NoritoStreamRoutingConfig {
     #[norito(default = "default_norito_route_refresh_secs")]
     pub route_refresh_secs: u64,
 }
-
 impl NoritoStreamRoutingConfig {
     fn apply_defaults(&mut self) {
         if self.connect_timeout_millis == 0 {
@@ -435,11 +1371,10 @@ impl NoritoStreamRoutingConfig {
         }
     }
 }
-
 /// Connection settings for the Kaigi streaming endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
 pub struct KaigiStreamRoutingConfig {
-    /// Hub WebSocket endpoint (ws:// or wss://) used for Kaigi streams.
+    /// Exact TLS WebSocket endpoint (`wss://`) used for Kaigi streams.
     pub hub_ws_url: String,
     /// Connection timeout when opening a Kaigi route.
     #[norito(default = "default_kaigi_connect_timeout_millis")]
@@ -457,7 +1392,6 @@ pub struct KaigiStreamRoutingConfig {
     #[norito(default = "default_kaigi_route_refresh_secs")]
     pub route_refresh_secs: u64,
 }
-
 impl KaigiStreamRoutingConfig {
     fn apply_defaults(&mut self) {
         if self.connect_timeout_millis == 0 {
@@ -468,7 +1402,6 @@ impl KaigiStreamRoutingConfig {
         }
     }
 }
-
 /// VPN overlay configuration (IP-over-SoraNet tunnel).
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
 pub struct VpnConfig {
@@ -502,12 +1435,42 @@ pub struct VpnConfig {
     /// DNS resolver overrides pushed into the VPN client on connect.
     #[norito(default)]
     pub dns_overrides: Vec<String>,
-    /// Optional 32-byte shared secret (hex) used to verify helper-authenticated VPN tickets.
+    /// Owner-private file containing the pinned Ed25519 helper-ticket issuer public key as hex.
     #[norito(default)]
-    pub helper_ticket_secret_hex: Option<String>,
-    /// Optional local backend socket used to bridge helper-authenticated VPN traffic.
+    pub helper_ticket_issuer_public_key_path: Option<PathBuf>,
+    /// Maximum active helper-ticket consumptions retained durably (65,536 in v1).
+    #[norito(default = "default_vpn_helper_ticket_replay_store_capacity")]
+    pub helper_ticket_replay_store_capacity: usize,
+    /// On-disk path for the mandatory consumed helper-ticket replay ledger.
+    #[norito(default = "default_vpn_helper_ticket_replay_store_path")]
+    pub helper_ticket_replay_store_path: PathBuf,
+    /// Local backend endpoint used to bridge helper-authenticated VPN traffic.
+    ///
+    /// The endpoint must use `unix:/absolute/path` so filesystem custody and
+    /// peer credentials form the local authentication boundary.
     #[norito(default)]
-    pub backend_addr: Option<String>,
+    pub backend_endpoint: Option<String>,
+    /// Effective UID required for both the backend process and its Unix socket.
+    #[norito(default)]
+    pub backend_expected_uid: Option<u32>,
+    /// Effective GID required for both the backend process and its Unix socket.
+    #[norito(default)]
+    pub backend_expected_gid: Option<u32>,
+    /// Owner-private file containing the backend bootstrap secret as hex.
+    #[norito(default)]
+    pub backend_bootstrap_secret_path: Option<PathBuf>,
+    /// Existing canonical absolute mode-0700 directory for VPN settlement artifacts.
+    #[norito(default)]
+    pub receipt_spool_dir: Option<PathBuf>,
+    /// Maximum per-direction payload credit a voucher may authorize ahead of observed usage.
+    #[norito(default = "default_vpn_usage_voucher_credit_window_bytes")]
+    pub usage_voucher_credit_window_bytes: u64,
+    /// Maximum voucher age and active-time credit a voucher may authorize ahead of usage.
+    #[norito(default = "default_vpn_usage_voucher_max_age_ms")]
+    pub usage_voucher_max_age_ms: u64,
+    /// Maximum time allowed for authenticated client setup before the initial voucher.
+    #[norito(default = "default_vpn_usage_voucher_setup_timeout_ms")]
+    pub usage_voucher_setup_timeout_ms: u64,
     /// Cover traffic generation parameters.
     #[norito(default)]
     pub cover: VpnCoverTrafficConfig,
@@ -515,7 +1478,6 @@ pub struct VpnConfig {
     #[norito(default)]
     pub billing: VpnBillingConfig,
 }
-
 impl Default for VpnConfig {
     fn default() -> Self {
         Self {
@@ -529,14 +1491,22 @@ impl Default for VpnConfig {
             dns_push_interval_secs: default_vpn_dns_push_interval_secs(),
             route_push: Vec::new(),
             dns_overrides: Vec::new(),
-            helper_ticket_secret_hex: None,
-            backend_addr: None,
+            helper_ticket_issuer_public_key_path: None,
+            helper_ticket_replay_store_capacity: default_vpn_helper_ticket_replay_store_capacity(),
+            helper_ticket_replay_store_path: default_vpn_helper_ticket_replay_store_path(),
+            backend_endpoint: None,
+            backend_expected_uid: None,
+            backend_expected_gid: None,
+            backend_bootstrap_secret_path: None,
+            receipt_spool_dir: None,
+            usage_voucher_credit_window_bytes: default_vpn_usage_voucher_credit_window_bytes(),
+            usage_voucher_max_age_ms: default_vpn_usage_voucher_max_age_ms(),
+            usage_voucher_setup_timeout_ms: default_vpn_usage_voucher_setup_timeout_ms(),
             cover: VpnCoverTrafficConfig::default(),
             billing: VpnBillingConfig::default(),
         }
     }
 }
-
 impl VpnConfig {
     fn apply_defaults(&mut self) {
         if self.cell_size_bytes == 0 {
@@ -554,18 +1524,66 @@ impl VpnConfig {
         if self.dns_push_interval_secs == 0 {
             self.dns_push_interval_secs = default_vpn_dns_push_interval_secs();
         }
+        if self.usage_voucher_credit_window_bytes == 0 {
+            self.usage_voucher_credit_window_bytes =
+                default_vpn_usage_voucher_credit_window_bytes();
+        }
+        if self.usage_voucher_max_age_ms == 0 {
+            self.usage_voucher_max_age_ms = default_vpn_usage_voucher_max_age_ms();
+        }
+        if self.usage_voucher_setup_timeout_ms == 0 {
+            self.usage_voucher_setup_timeout_ms = default_vpn_usage_voucher_setup_timeout_ms();
+        }
+        if self.helper_ticket_replay_store_capacity == 0 {
+            self.helper_ticket_replay_store_capacity =
+                default_vpn_helper_ticket_replay_store_capacity();
+        }
+        if self.helper_ticket_replay_store_path.as_os_str().is_empty() {
+            self.helper_ticket_replay_store_path = default_vpn_helper_ticket_replay_store_path();
+        }
         self.cover.apply_defaults();
         self.billing.apply_defaults();
     }
-
     pub fn validate(&mut self) -> Result<(), ConfigError> {
         self.apply_defaults();
         self.cover.validate()?;
         self.billing.validate()?;
-        if self.flow_label_bits == 0 || self.flow_label_bits > 24 {
+        validate_config_list_len("vpn.route_push", self.route_push.len())
+            .map_err(ConfigError::Vpn)?;
+        validate_config_list_len("vpn.dns_overrides", self.dns_overrides.len())
+            .map_err(ConfigError::Vpn)?;
+        if self.helper_ticket_replay_store_capacity > REPLAY_LEDGER_MAX_ENTRIES_V1 {
+            return Err(ConfigError::Vpn(format!(
+                "vpn.helper_ticket_replay_store_capacity must not exceed the first-release limit of {REPLAY_LEDGER_MAX_ENTRIES_V1}"
+            )));
+        }
+        if self.flow_label_bits != 24 {
             return Err(ConfigError::Vpn(
-                "vpn.flow_label_bits must be between 1 and 24".to_string(),
+                "vpn.flow_label_bits must be 24 for the v1 helper/relay flow-label derivation"
+                    .to_string(),
             ));
+        }
+        if !(VPN_USAGE_VOUCHER_MIN_AGE_MS_V1..=VPN_USAGE_VOUCHER_MAX_AGE_MS_V1)
+            .contains(&self.usage_voucher_max_age_ms)
+        {
+            return Err(ConfigError::Vpn(format!(
+                "vpn.usage_voucher_max_age_ms must be between {VPN_USAGE_VOUCHER_MIN_AGE_MS_V1} and {VPN_USAGE_VOUCHER_MAX_AGE_MS_V1} milliseconds"
+            )));
+        }
+        if !(VPN_USAGE_VOUCHER_MIN_CREDIT_WINDOW_BYTES_V1
+            ..=VPN_USAGE_VOUCHER_MAX_CREDIT_WINDOW_BYTES_V1)
+            .contains(&self.usage_voucher_credit_window_bytes)
+        {
+            return Err(ConfigError::Vpn(format!(
+                "vpn.usage_voucher_credit_window_bytes must be between {VPN_USAGE_VOUCHER_MIN_CREDIT_WINDOW_BYTES_V1} and {VPN_USAGE_VOUCHER_MAX_CREDIT_WINDOW_BYTES_V1} bytes"
+            )));
+        }
+        if self.usage_voucher_setup_timeout_ms < self.usage_voucher_max_age_ms
+            || self.usage_voucher_setup_timeout_ms > VPN_USAGE_VOUCHER_MAX_SETUP_TIMEOUT_MS_V1
+        {
+            return Err(ConfigError::Vpn(format!(
+                "vpn.usage_voucher_setup_timeout_ms must be at least usage_voucher_max_age_ms and at most {VPN_USAGE_VOUCHER_MAX_SETUP_TIMEOUT_MS_V1} milliseconds"
+            )));
         }
         if !self.enabled {
             return Ok(());
@@ -592,8 +1610,50 @@ impl VpnConfig {
         }
         let routes = self.parse_route_push()?;
         let dns_overrides = self.parse_dns_overrides()?;
-        let helper_ticket_secret_hex = self.parse_helper_ticket_secret_hex()?;
-        let backend_addr = self.parse_backend_addr()?;
+        self.receipt_spool_dir = self.parse_receipt_spool_dir()?;
+        if self
+            .helper_ticket_issuer_public_key_path
+            .as_ref()
+            .is_none_or(|path| path.as_os_str().is_empty())
+        {
+            return Err(ConfigError::Vpn(
+                "vpn.helper_ticket_issuer_public_key_path must be set when vpn.enabled is true"
+                    .to_string(),
+            ));
+        }
+        if self.helper_ticket_replay_store_capacity == 0 {
+            return Err(ConfigError::Vpn(
+                "vpn.helper_ticket_replay_store_capacity must be greater than zero".to_string(),
+            ));
+        }
+        if self.helper_ticket_replay_store_path.as_os_str().is_empty() {
+            return Err(ConfigError::Vpn(
+                "vpn.helper_ticket_replay_store_path must not be empty".to_string(),
+            ));
+        }
+        if self.backend_expected_uid.is_none() {
+            return Err(ConfigError::Vpn(
+                "vpn.backend_expected_uid must explicitly pin the backend process when vpn.enabled is true"
+                    .to_owned(),
+            ));
+        }
+        if self.backend_expected_gid.is_none() {
+            return Err(ConfigError::Vpn(
+                "vpn.backend_expected_gid must explicitly pin the backend process when vpn.enabled is true"
+                    .to_owned(),
+            ));
+        }
+        let backend_endpoint = self.parse_backend_endpoint()?;
+        if self
+            .backend_bootstrap_secret_path
+            .as_ref()
+            .is_none_or(|path| path.as_os_str().is_empty())
+        {
+            return Err(ConfigError::Vpn(
+                "vpn.backend_bootstrap_secret_path must be set when vpn.enabled is true"
+                    .to_string(),
+            ));
+        }
         self.exit_class = self.exit_class.trim().to_owned();
         if let Err(error) = VpnExitClassV1::try_from_label(&self.exit_class) {
             return Err(ConfigError::Vpn(format!(
@@ -602,20 +1662,31 @@ impl VpnConfig {
         }
         self.route_push = routes.into_iter().map(|route| route.cidr.clone()).collect();
         self.dns_overrides = dns_overrides;
-        self.helper_ticket_secret_hex = helper_ticket_secret_hex;
-        self.backend_addr = backend_addr;
+        self.backend_endpoint = backend_endpoint;
+        if self.receipt_spool_dir.is_none() {
+            return Err(ConfigError::Vpn(
+                "vpn.receipt_spool_dir must be set to a secure durable directory when vpn.enabled is true"
+                    .to_owned(),
+            ));
+        }
         Ok(())
     }
-
-    /// Return the configured meter hash as raw bytes. Only safe to call after `validate`.
-    pub fn meter_hash_bytes(&self) -> [u8; 32] {
+    /// Return the configured meter hash as raw bytes.
+    pub fn try_meter_hash_bytes(&self) -> Result<[u8; 32], ConfigError> {
+        let decoded = hex::decode(&self.billing.meter_hash_hex).map_err(|err| {
+            ConfigError::Vpn(format!(
+                "vpn.billing.meter_hash_hex must be valid hex: {err}"
+            ))
+        })?;
+        if decoded.len() != 32 {
+            return Err(ConfigError::Vpn(
+                "vpn.billing.meter_hash_hex must decode to 32 bytes".to_string(),
+            ));
+        }
         let mut meter_hash = [0u8; 32];
-        let decoded =
-            hex::decode(&self.billing.meter_hash_hex).expect("validated meter hash to decode");
         meter_hash.copy_from_slice(&decoded);
-        meter_hash
+        Ok(meter_hash)
     }
-
     /// Guard ensuring the VPN overlay is compiled in when enabled.
     pub fn require_runtime_available(&self) -> Result<(), ConfigError> {
         if self.enabled && !vpn_runtime_available() {
@@ -626,10 +1697,10 @@ impl VpnConfig {
         }
         Ok(())
     }
-
     pub(crate) fn parse_route_push(&self) -> Result<Vec<VpnRouteV1>, ConfigError> {
         let mut parsed = Vec::with_capacity(self.route_push.len());
-        for route in &self.route_push {
+        let mut seen = BTreeSet::new();
+        for (index, route) in self.route_push.iter().enumerate() {
             let trimmed = route.trim();
             if trimmed.is_empty() {
                 return Err(ConfigError::Vpn(
@@ -658,6 +1729,34 @@ impl VpnConfig {
                     "vpn.route_push CIDR prefix `{prefix}` exceeds maximum {max_prefix} for `{addr}`"
                 )));
             }
+            let network = match addr {
+                IpAddr::V4(addr) => {
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u32::MAX << (32 - prefix)
+                    };
+                    IpAddr::V4((u32::from(addr) & mask).into())
+                }
+                IpAddr::V6(addr) => {
+                    let mask = if prefix == 0 {
+                        0
+                    } else {
+                        u128::MAX << (128 - prefix)
+                    };
+                    IpAddr::V6((u128::from(addr) & mask).into())
+                }
+            };
+            if addr != network {
+                return Err(ConfigError::Vpn(format!(
+                    "vpn.route_push[{index}] must clear all host bits; canonical network prefix is {network}/{prefix}"
+                )));
+            }
+            if !seen.insert((network, prefix)) {
+                return Err(ConfigError::Vpn(
+                    "vpn.route_push must not contain semantically duplicate entries".to_string(),
+                ));
+            }
             parsed.push(VpnRouteV1 {
                 cidr: format!("{addr}/{prefix}"),
                 via: None,
@@ -666,10 +1765,10 @@ impl VpnConfig {
         }
         Ok(parsed)
     }
-
     pub(crate) fn parse_dns_overrides(&self) -> Result<Vec<String>, ConfigError> {
         let mut parsed = Vec::with_capacity(self.dns_overrides.len());
-        for dns in &self.dns_overrides {
+        let mut seen = BTreeSet::new();
+        for (index, dns) in self.dns_overrides.iter().enumerate() {
             let trimmed = dns.trim();
             if trimmed.is_empty() {
                 return Err(ConfigError::Vpn(
@@ -681,67 +1780,180 @@ impl VpnConfig {
                     "vpn.dns_overrides entry `{trimmed}` is not a valid IP address: {err}"
                 ))
             })?;
+            let normalized = match addr {
+                IpAddr::V6(addr) => addr.to_ipv4_mapped().map_or(IpAddr::V6(addr), IpAddr::V4),
+                IpAddr::V4(_) => addr,
+            };
+            let limited_broadcast =
+                matches!(normalized, IpAddr::V4(addr) if addr == std::net::Ipv4Addr::BROADCAST);
+            if normalized.is_unspecified() || normalized.is_multicast() || limited_broadcast {
+                return Err(ConfigError::Vpn(format!(
+                    "vpn.dns_overrides[{index}] must be a unicast IP address"
+                )));
+            }
+            if !seen.insert(normalized) {
+                return Err(ConfigError::Vpn(
+                    "vpn.dns_overrides must not contain semantically duplicate entries".to_string(),
+                ));
+            }
             parsed.push(addr.to_string());
         }
         Ok(parsed)
     }
-
-    pub(crate) fn parse_helper_ticket_secret_hex(&self) -> Result<Option<String>, ConfigError> {
-        let Some(secret) = self.helper_ticket_secret_hex.as_ref() else {
-            return Ok(None);
-        };
-        let trimmed = secret
-            .trim()
-            .trim_start_matches("0x")
-            .trim_start_matches("0X");
-        if trimmed.is_empty() {
-            return Ok(None);
+    pub(crate) fn parse_backend_endpoint(&self) -> Result<Option<String>, ConfigError> {
+        let trimmed = self
+            .backend_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|endpoint| !endpoint.is_empty())
+            .unwrap_or(DEFAULT_VPN_BACKEND_ENDPOINT);
+        let mut endpoint = parse_vpn_backend_endpoint(trimmed)?;
+        if self.enabled {
+            let expected_uid = self.backend_expected_uid.ok_or_else(|| {
+                ConfigError::Vpn(
+                    "vpn.backend_expected_uid must be set before validating backend_endpoint"
+                        .to_owned(),
+                )
+            })?;
+            endpoint.path =
+                trusted_vpn_backend_socket_path(&endpoint.path, expected_uid).map_err(|error| {
+                    ConfigError::Vpn(format!(
+                        "vpn.backend_endpoint `{}` does not have trusted Unix custody: {error}",
+                        endpoint.path.display()
+                    ))
+                })?;
         }
-        let decoded = hex::decode(trimmed).map_err(|err| {
-            ConfigError::Vpn(format!(
-                "vpn.helper_ticket_secret_hex must be valid hex: {err}"
-            ))
-        })?;
-        if decoded.len() != 32 {
-            return Err(ConfigError::Vpn(
-                "vpn.helper_ticket_secret_hex must decode to 32 bytes".to_string(),
-            ));
-        }
-        Ok(Some(trimmed.to_ascii_lowercase()))
+        Ok(Some(endpoint.to_string()))
     }
-
-    pub(crate) fn parse_backend_addr(&self) -> Result<Option<String>, ConfigError> {
-        let Some(addr) = self.backend_addr.as_ref() else {
-            return Ok(None);
-        };
-        let trimmed = addr.trim();
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        let parsed = trimmed.parse::<SocketAddr>().map_err(|err| {
-            ConfigError::Vpn(format!(
-                "vpn.backend_addr must be a valid socket address: {err}"
-            ))
-        })?;
-        Ok(Some(parsed.to_string()))
-    }
-
-    pub fn helper_ticket_secret_bytes(&self) -> Option<[u8; 32]> {
-        let secret = self.helper_ticket_secret_hex.as_ref()?;
-        let decoded =
-            hex::decode(secret).expect("validated vpn.helper_ticket_secret_hex to decode");
-        let mut bytes = [0u8; 32];
-        bytes.copy_from_slice(&decoded);
-        Some(bytes)
-    }
-
-    pub fn backend_socket_addr(&self) -> Option<SocketAddr> {
-        self.backend_addr
+    pub(crate) fn parse_receipt_spool_dir(&self) -> Result<Option<PathBuf>, ConfigError> {
+        let Some(path) = self
+            .receipt_spool_dir
             .as_ref()
-            .map(|addr| addr.parse().expect("validated vpn.backend_addr to parse"))
+            .filter(|path| !path.as_os_str().is_empty())
+        else {
+            return Ok(None);
+        };
+        trusted_private_directory_path(path, "VPN receipt spool directory")
+            .map(Some)
+            .map_err(|error| {
+                ConfigError::Vpn(format!(
+                    "vpn.receipt_spool_dir `{}` is not secure: {error}",
+                    path.display()
+                ))
+            })
+    }
+    pub fn try_helper_ticket_issuer_public_key(&self) -> Result<Option<PublicKey>, ConfigError> {
+        let Some(path) = self.helper_ticket_issuer_public_key_path.as_ref() else {
+            return Ok(None);
+        };
+        let bytes = read_vpn_shared_secret(path, "VPN helper-ticket issuer public key")?;
+        PublicKey::from_bytes(Algorithm::Ed25519, &bytes)
+            .map(Some)
+            .map_err(|error| {
+                ConfigError::Vpn(format!(
+                    "VPN helper-ticket issuer public key must be canonical Ed25519: {error}"
+                ))
+            })
+    }
+    pub fn try_backend_endpoint(&self) -> Result<Option<VpnBackendEndpoint>, ConfigError> {
+        self.parse_backend_endpoint()?
+            .as_deref()
+            .map(parse_vpn_backend_endpoint)
+            .transpose()
+    }
+    pub fn backend_endpoint(&self) -> Option<VpnBackendEndpoint> {
+        self.try_backend_endpoint()
+            .expect("validated vpn.backend_endpoint to parse")
+    }
+    /// Return the explicitly pinned backend process UID and GID.
+    pub const fn backend_expected_peer_ids(&self) -> Option<(u32, u32)> {
+        match (self.backend_expected_uid, self.backend_expected_gid) {
+            (Some(uid), Some(gid)) => Some((uid, gid)),
+            _ => None,
+        }
+    }
+    pub fn try_backend_bootstrap_secret_bytes(&self) -> Result<Option<[u8; 32]>, ConfigError> {
+        let Some(path) = self.backend_bootstrap_secret_path.as_ref() else {
+            return Ok(None);
+        };
+        read_vpn_shared_secret(path, "VPN backend bootstrap secret").map(Some)
     }
 }
-
+fn read_vpn_shared_secret(path: &Path, artifact: &str) -> Result<[u8; 32], ConfigError> {
+    let mut raw =
+        read_bounded_private_regular_file(path, VPN_SHARED_SECRET_FILE_MAX_BYTES_V1, artifact)
+            .map_err(|error| {
+                ConfigError::Vpn(format!(
+                    "failed to read {artifact} at {}: {error}",
+                    path.display()
+                ))
+            })?;
+    let mut bytes = [0u8; 32];
+    let decoded = (|| {
+        if raw.len() != 64
+            || !raw
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        {
+            return Err(ConfigError::Vpn(format!(
+                "{artifact} must contain exactly 64 lowercase hexadecimal bytes with no newline"
+            )));
+        }
+        hex::decode_to_slice(&raw, &mut bytes)
+            .map_err(|error| ConfigError::Vpn(format!("{artifact} must be valid hex: {error}")))?;
+        if bytes.iter().all(|byte| *byte == 0) {
+            return Err(ConfigError::Vpn(format!(
+                "{artifact} must not be the all-zero key"
+            )));
+        }
+        Ok(())
+    })();
+    raw.clear();
+    match decoded {
+        Ok(()) => {
+            let result = bytes;
+            zeroize::Zeroize::zeroize(&mut bytes);
+            Ok(result)
+        }
+        Err(error) => {
+            zeroize::Zeroize::zeroize(&mut bytes);
+            Err(error)
+        }
+    }
+}
+/// Parsed local VPN backend endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VpnBackendEndpoint {
+    path: PathBuf,
+}
+impl VpnBackendEndpoint {
+    /// Returns the absolute path of the permissioned Unix-domain socket.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+impl fmt::Display for VpnBackendEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "unix:{}", self.path.display())
+    }
+}
+fn parse_vpn_backend_endpoint(endpoint: &str) -> Result<VpnBackendEndpoint, ConfigError> {
+    if let Some(path) = endpoint.strip_prefix("unix:") {
+        let path = path.trim();
+        if path.is_empty() || !path.starts_with('/') {
+            return Err(ConfigError::Vpn(
+                "vpn.backend_endpoint unix endpoints must use unix:/absolute/path".to_string(),
+            ));
+        }
+        return Ok(VpnBackendEndpoint {
+            path: PathBuf::from(path),
+        });
+    }
+    Err(ConfigError::Vpn(
+        "vpn.backend_endpoint must use unix:/absolute/path; TCP is not an authenticated local peer boundary"
+            .to_string(),
+    ))
+}
 /// Billing/telemetry settings for VPN sessions.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
 pub struct VpnBillingConfig {
@@ -758,7 +1970,6 @@ pub struct VpnBillingConfig {
     #[norito(default = "default_vpn_meter_hash_hex")]
     pub meter_hash_hex: String,
 }
-
 impl VpnBillingConfig {
     fn apply_defaults(&mut self) {
         if self.session_meter_label.trim().is_empty() {
@@ -777,7 +1988,6 @@ impl VpnBillingConfig {
             self.meter_hash_hex = self.meter_hash_hex.trim().to_owned();
         }
     }
-
     fn validate(&mut self) -> Result<(), ConfigError> {
         self.apply_defaults();
         if self.meter_hash_hex.len() != 64
@@ -794,7 +2004,6 @@ impl VpnBillingConfig {
         Ok(())
     }
 }
-
 impl Default for VpnBillingConfig {
     fn default() -> Self {
         Self {
@@ -805,7 +2014,6 @@ impl Default for VpnBillingConfig {
         }
     }
 }
-
 /// Cover-traffic configuration for the VPN overlay.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize, Default)]
 pub struct VpnCoverTrafficConfig {
@@ -825,7 +2033,6 @@ pub struct VpnCoverTrafficConfig {
     #[norito(default = "default_vpn_cover_jitter_millis")]
     pub max_jitter_millis: u16,
 }
-
 impl VpnCoverTrafficConfig {
     fn apply_defaults(&mut self) {
         if self.cover_to_data_per_mille == 0 && !self.enabled {
@@ -841,12 +2048,16 @@ impl VpnCoverTrafficConfig {
             self.max_jitter_millis = default_vpn_cover_jitter_millis();
         }
     }
-
     fn validate(&self) -> Result<(), ConfigError> {
         if self.heartbeat_ms == 0 || self.max_cover_burst == 0 {
             return Err(ConfigError::Vpn(
                 "vpn.cover.heartbeat_ms and vpn.cover.max_cover_burst must be non-zero".to_string(),
             ));
+        }
+        if self.max_cover_burst > VPN_MAX_COVER_BURST_CELLS_V1 {
+            return Err(ConfigError::Vpn(format!(
+                "vpn.cover.max_cover_burst must not exceed {VPN_MAX_COVER_BURST_CELLS_V1}"
+            )));
         }
         if self.cover_to_data_per_mille > 1_000 {
             return Err(ConfigError::Vpn(
@@ -861,18 +2072,16 @@ impl VpnCoverTrafficConfig {
         Ok(())
     }
 }
-
 /// Returns whether the VPN tunnel runtime is available.
 pub const fn vpn_runtime_available() -> bool {
     true
 }
-
 /// Proof-of-work policy.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct PowConfig {
-    /// Whether PoW is required for admission tokens.
-    pub required: bool,
     /// Baseline difficulty (shifted into the PoW challenge).
+    #[norito(default = "PowConfig::default_difficulty")]
     pub difficulty: u32,
     /// Maximum clock skew accepted when verifying PoW tickets.
     #[norito(default)]
@@ -880,7 +2089,7 @@ pub struct PowConfig {
     /// Minimum time-to-live accepted for PoW tickets.
     #[norito(default)]
     pub min_ticket_ttl_secs: u64,
-    /// Capacity of the in-memory revocation store for spent tickets.
+    /// Capacity of the persistent replay store for spent tickets (at most 65,536 in v1).
     #[norito(default = "PowConfig::default_revocation_store_capacity")]
     pub revocation_store_capacity: u64,
     /// TTL (seconds) for PoW ticket revocations.
@@ -889,12 +2098,9 @@ pub struct PowConfig {
     /// On-disk path where revocations are persisted.
     #[norito(default = "PowConfig::default_revocation_store_path")]
     pub revocation_store_path: PathBuf,
-    /// Optional verifying key used for signed PoW tickets.
+    /// Optional ML-DSA-44 key used for signed Argon2 ticket envelopes.
     #[norito(default)]
     pub signed_ticket_public_key_hex: Option<String>,
-    /// Adaptive difficulty tuning parameters.
-    #[norito(default)]
-    pub adaptive: AdaptiveDifficultyConfig,
     /// Global rate limits applied to handshake traffic.
     #[norito(default)]
     pub quotas: QuotaConfig,
@@ -904,62 +2110,61 @@ pub struct PowConfig {
     /// Slowloris mitigation thresholds applied to client hellos.
     #[norito(default)]
     pub slowloris: SlowlorisConfig,
-    /// Optional Argon2 puzzle applied to inbound connections.
+    /// Argon2 puzzle applied to every inbound connection without a signed admission credential.
     #[norito(default)]
-    pub puzzle: Option<PuzzleConfig>,
+    pub puzzle: PuzzleConfig,
     /// Optional signed token authentication layer.
     #[norito(default)]
     pub token: Option<TokenConfig>,
-    /// Replay filter enforcing nonce uniqueness for admission.
-    #[norito(default)]
-    pub replay_filter: ReplayFilterConfig,
     /// Emergency throttle applied when the relay is degraded.
     #[norito(default)]
     pub emergency: Option<EmergencyThrottleConfig>,
 }
-
 impl Default for PowConfig {
     fn default() -> Self {
         Self {
-            required: false,
-            difficulty: 0,
+            difficulty: u32::from(puzzle::DEFAULT_DIFFICULTY),
             max_future_skew_secs: 300,
             min_ticket_ttl_secs: 30,
             revocation_store_capacity: Self::default_revocation_store_capacity(),
             revocation_store_ttl_secs: Self::default_revocation_store_ttl(),
             revocation_store_path: Self::default_revocation_store_path(),
             signed_ticket_public_key_hex: None,
-            adaptive: AdaptiveDifficultyConfig::default(),
             quotas: QuotaConfig::default(),
             quotas_per_mode: None,
             slowloris: SlowlorisConfig::default(),
-            puzzle: Some(PuzzleConfig {
-                enabled: true,
-                memory_kib: PuzzleConfig::default_memory_kib(),
-                time_cost: PuzzleConfig::default_time_cost(),
-                lanes: PuzzleConfig::default_lanes(),
-            }),
+            puzzle: PuzzleConfig::default(),
             token: None,
-            replay_filter: ReplayFilterConfig::default(),
             emergency: None,
         }
     }
 }
-
 impl PowConfig {
+    const fn default_difficulty() -> u32 {
+        puzzle::DEFAULT_DIFFICULTY as u32
+    }
     const fn default_revocation_store_capacity() -> u64 {
         8_192
     }
-
     const fn default_revocation_store_ttl() -> u64 {
         900
     }
-
     fn default_revocation_store_path() -> PathBuf {
         PathBuf::from("./storage/soranet/ticket_revocations.norito")
     }
-
     pub fn apply_defaults(&mut self) -> Result<(), ConfigError> {
+        if self.difficulty == 0 {
+            return Err(ConfigError::Puzzle(
+                "pow.difficulty must be greater than zero under the first-release admission policy"
+                    .to_owned(),
+            ));
+        }
+        if self.difficulty > u32::from(puzzle::MAX_DIFFICULTY) {
+            return Err(ConfigError::Puzzle(format!(
+                "pow.difficulty must not exceed {}",
+                puzzle::MAX_DIFFICULTY
+            )));
+        }
         if self.max_future_skew_secs == 0 {
             self.max_future_skew_secs = 300;
         }
@@ -969,33 +2174,55 @@ impl PowConfig {
         if self.revocation_store_capacity == 0 {
             self.revocation_store_capacity = Self::default_revocation_store_capacity();
         }
+        if self.revocation_store_capacity
+            > u64::try_from(pow::TICKET_REVOCATION_STORE_MAX_ENTRIES_V1)
+                .expect("fixed first-release revocation limit fits u64")
+        {
+            return Err(ConfigError::TicketReplayStore(format!(
+                "pow.revocation_store_capacity must not exceed the first-release limit of {}",
+                pow::TICKET_REVOCATION_STORE_MAX_ENTRIES_V1
+            )));
+        }
         if self.revocation_store_ttl_secs == 0 {
             self.revocation_store_ttl_secs = Self::default_revocation_store_ttl();
         }
         if self.revocation_store_path.as_os_str().is_empty() {
             self.revocation_store_path = Self::default_revocation_store_path();
         }
-        self.adaptive.apply_defaults();
         self.quotas.apply_defaults();
+        self.quotas.validate_named("quotas")?;
         if let Some(overrides) = self.quotas_per_mode.as_mut() {
             overrides.apply_defaults();
+            overrides.validate()?;
         }
         self.slowloris.apply_defaults();
-        if let Some(puzzle) = self.puzzle.as_mut() {
-            puzzle.apply_defaults();
-            puzzle.validate()?;
-        }
+        self.puzzle.apply_defaults();
+        self.puzzle.validate()?;
+        let _ = self.signed_ticket_public_key()?;
         if let Some(token) = self.token.as_mut() {
             token.apply_defaults();
             token.validate()?;
         }
-        self.replay_filter.apply_defaults()?;
         if let Some(emergency) = self.emergency.as_mut() {
             emergency.apply_defaults()?;
         }
+        let _ = self.puzzle_parameters()?;
         Ok(())
     }
-
+    /// Build the mandatory Argon2 puzzle parameters from config.
+    pub fn puzzle_parameters(&self) -> Result<puzzle::Parameters, ConfigError> {
+        let difficulty = u8::try_from(self.difficulty).map_err(|_| {
+            ConfigError::Puzzle(format!(
+                "pow.difficulty {} exceeds the u8 representation",
+                self.difficulty
+            ))
+        })?;
+        self.puzzle.parameters(
+            difficulty,
+            Duration::from_secs(self.max_future_skew_secs),
+            Duration::from_secs(self.min_ticket_ttl_secs),
+        )
+    }
     /// Build the admission token verifier if configured.
     pub fn token_policy(&self) -> Result<Option<TokenPolicySource>, ConfigError> {
         match &self.token {
@@ -1003,7 +2230,6 @@ impl PowConfig {
             None => Ok(None),
         }
     }
-
     pub fn quotas_for_mode(&self, mode: RelayMode) -> QuotaConfig {
         let mut effective = if let Some(overrides) = &self.quotas_per_mode {
             overrides
@@ -1015,131 +2241,37 @@ impl PowConfig {
         effective.apply_defaults();
         effective
     }
-
-    pub fn puzzle_parameters(
-        &self,
-        base: &pow::Parameters,
-    ) -> Result<Option<puzzle::Parameters>, ConfigError> {
-        match &self.puzzle {
-            Some(cfg) => cfg.parameters(base),
-            None => Ok(None),
+    /// Decode and validate the optional ML-DSA-44 signed-puzzle verifier key.
+    pub fn signed_ticket_public_key(&self) -> Result<Option<Vec<u8>>, ConfigError> {
+        let Some(encoded) = self.signed_ticket_public_key_hex.as_deref() else {
+            return Ok(None);
+        };
+        let public_key = hex::decode(encoded).map_err(|kind| ConfigError::Hex {
+            field: "pow.signed_ticket_public_key_hex".to_owned(),
+            kind,
+        })?;
+        if hex::encode(&public_key) != encoded {
+            return Err(ConfigError::Puzzle(
+                "pow.signed_ticket_public_key_hex must use canonical lowercase hex".to_owned(),
+            ));
         }
+        MlDsaSuite::MlDsa44
+            .validate_public_key(&public_key)
+            .map_err(|error| {
+                ConfigError::Puzzle(format!(
+                    "pow.signed_ticket_public_key_hex is not a valid ML-DSA-44 key: {error}"
+                ))
+            })?;
+        Ok(Some(public_key))
     }
-
-    pub fn replay_filter(&self) -> &ReplayFilterConfig {
-        &self.replay_filter
-    }
-
     pub fn emergency_throttle(&self) -> Option<&EmergencyThrottleConfig> {
         self.emergency.as_ref()
     }
 }
-
-/// Adaptive difficulty tuning knobs for the relay PoW verifier.
-#[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
-pub struct AdaptiveDifficultyConfig {
-    /// Whether adaptive difficulty tuning is enabled.
-    #[norito(default = "AdaptiveDifficultyConfig::default_enabled")]
-    pub enabled: bool,
-    /// Minimum difficulty the tuner may select.
-    #[norito(default = "AdaptiveDifficultyConfig::default_min_difficulty")]
-    pub min_difficulty: u8,
-    /// Maximum difficulty the tuner may select.
-    #[norito(default = "AdaptiveDifficultyConfig::default_max_difficulty")]
-    pub max_difficulty: u8,
-    /// Consecutive failures required before increasing difficulty.
-    #[norito(default = "AdaptiveDifficultyConfig::default_pow_failure_threshold")]
-    pub pow_failure_threshold: u32,
-    /// Consecutive successes required before decreasing difficulty.
-    #[norito(default = "AdaptiveDifficultyConfig::default_success_threshold")]
-    pub success_threshold: u32,
-    /// Sliding window used when counting successes/failures.
-    #[norito(default = "AdaptiveDifficultyConfig::default_window_secs")]
-    pub window_secs: u64,
-    /// Step applied when increasing difficulty.
-    #[norito(default = "AdaptiveDifficultyConfig::default_increase_step")]
-    pub increase_step: u8,
-    /// Step applied when decreasing difficulty.
-    #[norito(default = "AdaptiveDifficultyConfig::default_decrease_step")]
-    pub decrease_step: u8,
-}
-
-impl Default for AdaptiveDifficultyConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            min_difficulty: Self::default_min_difficulty(),
-            max_difficulty: Self::default_max_difficulty(),
-            pow_failure_threshold: Self::default_pow_failure_threshold(),
-            success_threshold: Self::default_success_threshold(),
-            window_secs: Self::default_window_secs(),
-            increase_step: Self::default_increase_step(),
-            decrease_step: Self::default_decrease_step(),
-        }
-    }
-}
-
-impl AdaptiveDifficultyConfig {
-    const fn default_enabled() -> bool {
-        true
-    }
-
-    const fn default_min_difficulty() -> u8 {
-        6
-    }
-
-    const fn default_max_difficulty() -> u8 {
-        28
-    }
-
-    const fn default_pow_failure_threshold() -> u32 {
-        24
-    }
-
-    const fn default_success_threshold() -> u32 {
-        480
-    }
-
-    const fn default_window_secs() -> u64 {
-        60
-    }
-
-    const fn default_increase_step() -> u8 {
-        1
-    }
-
-    const fn default_decrease_step() -> u8 {
-        1
-    }
-
-    pub fn apply_defaults(&mut self) {
-        if self.max_difficulty < self.min_difficulty {
-            self.max_difficulty = self.min_difficulty;
-        }
-        if self.pow_failure_threshold == 0 {
-            self.pow_failure_threshold = Self::default_pow_failure_threshold();
-        }
-        if self.success_threshold == 0 {
-            self.success_threshold = Self::default_success_threshold();
-        }
-        if self.window_secs == 0 {
-            self.window_secs = Self::default_window_secs();
-        }
-        if self.increase_step == 0 {
-            self.increase_step = Self::default_increase_step();
-        }
-        if self.decrease_step == 0 {
-            self.decrease_step = Self::default_decrease_step();
-        }
-    }
-}
-
 /// Argon2 puzzle configuration applied to inbound handshakes.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct PuzzleConfig {
-    /// Whether the Argon2 puzzle is enforced.
-    #[norito(default)]
-    pub enabled: bool,
     /// Memory cost (KiB) for the Argon2 puzzle.
     #[norito(default = "PuzzleConfig::default_memory_kib")]
     pub memory_kib: u32,
@@ -1150,20 +2282,25 @@ pub struct PuzzleConfig {
     #[norito(default = "PuzzleConfig::default_lanes")]
     pub lanes: u32,
 }
-
+impl Default for PuzzleConfig {
+    fn default() -> Self {
+        Self {
+            memory_kib: Self::default_memory_kib(),
+            time_cost: Self::default_time_cost(),
+            lanes: Self::default_lanes(),
+        }
+    }
+}
 impl PuzzleConfig {
     const fn default_memory_kib() -> u32 {
         64 * 1024
     }
-
     const fn default_time_cost() -> u32 {
         2
     }
-
     const fn default_lanes() -> u32 {
         1
     }
-
     fn apply_defaults(&mut self) {
         if self.memory_kib == 0 {
             self.memory_kib = Self::default_memory_kib();
@@ -1175,11 +2312,7 @@ impl PuzzleConfig {
             self.lanes = Self::default_lanes();
         }
     }
-
     fn validate(&self) -> Result<(), ConfigError> {
-        if !self.enabled {
-            return Ok(());
-        }
         if self.memory_kib < 4096 {
             return Err(ConfigError::Puzzle(
                 "pow.puzzle.memory_kib must be at least 4096".to_string(),
@@ -1197,14 +2330,12 @@ impl PuzzleConfig {
         }
         Ok(())
     }
-
     fn parameters(
         &self,
-        base: &pow::Parameters,
-    ) -> Result<Option<puzzle::Parameters>, ConfigError> {
-        if !self.enabled {
-            return Ok(None);
-        }
+        difficulty: u8,
+        max_future_skew: Duration,
+        min_ticket_ttl: Duration,
+    ) -> Result<puzzle::Parameters, ConfigError> {
         let memory = NonZeroU32::new(self.memory_kib).ok_or_else(|| {
             ConfigError::Puzzle("pow.puzzle.memory_kib must be non-zero".to_string())
         })?;
@@ -1213,17 +2344,17 @@ impl PuzzleConfig {
         })?;
         let lanes = NonZeroU32::new(self.lanes)
             .ok_or_else(|| ConfigError::Puzzle("pow.puzzle.lanes must be non-zero".to_string()))?;
-        Ok(Some(puzzle::Parameters::new(
+        puzzle::Parameters::try_new(
             memory,
             time,
             lanes,
-            base.difficulty(),
-            base.max_future_skew(),
-            base.min_ticket_ttl(),
-        )))
+            difficulty,
+            max_future_skew,
+            min_ticket_ttl,
+        )
+        .map_err(|err| ConfigError::Puzzle(format!("invalid pow.puzzle timing parameters: {err}")))
     }
 }
-
 /// Admission token configuration for bypassing puzzles.
 #[derive(Debug, Clone, Default, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
 pub struct TokenConfig {
@@ -1233,27 +2364,18 @@ pub struct TokenConfig {
     /// Hex-encoded verifier key for validating admission tokens.
     #[norito(default)]
     pub issuer_public_key_hex: Option<String>,
-    /// Hex-encoded issuer secret key used to mint admission tokens (test only).
-    #[norito(default)]
-    pub issuer_secret_key_hex: Option<String>,
-    /// Path to a file containing the issuer secret key (test only).
-    #[norito(default)]
-    pub issuer_secret_key_path: Option<PathBuf>,
     /// Maximum TTL for admission tokens accepted by the relay.
     #[norito(default = "TokenConfig::default_max_ttl_secs")]
     pub max_ttl_secs: u64,
     /// Allowed clock skew when validating token timestamps.
     #[norito(default = "TokenConfig::default_clock_skew_secs")]
     pub clock_skew_secs: u64,
-    /// Capacity of the replay filter used to reject reused tokens.
+    /// Capacity of the replay filter used to reject reused tokens (at most 65,536 in v1).
     #[norito(default = "TokenConfig::default_replay_store_capacity")]
     pub replay_store_capacity: usize,
-    /// TTL (seconds) for entries in the token replay filter.
-    #[norito(default = "TokenConfig::default_replay_store_ttl_secs")]
-    pub replay_store_ttl_secs: u64,
-    /// On-disk path for persisting replay filter state.
-    #[norito(default)]
-    pub replay_store_path: Option<PathBuf>,
+    /// On-disk path for the mandatory consumed-token replay ledger.
+    #[norito(default = "TokenConfig::default_replay_store_path")]
+    pub replay_store_path: PathBuf,
     /// Hex-encoded list of revoked token identifiers.
     #[norito(default)]
     pub revocation_list_hex: Vec<String>,
@@ -1264,24 +2386,19 @@ pub struct TokenConfig {
     #[norito(default)]
     pub revocation_refresh_secs: Option<u64>,
 }
-
 impl TokenConfig {
     const fn default_max_ttl_secs() -> u64 {
         900
     }
-
     const fn default_clock_skew_secs() -> u64 {
         5
     }
-
     const fn default_replay_store_capacity() -> usize {
         8_192
     }
-
-    const fn default_replay_store_ttl_secs() -> u64 {
-        900
+    fn default_replay_store_path() -> PathBuf {
+        PathBuf::from("./storage/soranet/token_replays.norito")
     }
-
     fn apply_defaults(&mut self) {
         if self.max_ttl_secs == 0 {
             self.max_ttl_secs = Self::default_max_ttl_secs();
@@ -1292,8 +2409,8 @@ impl TokenConfig {
         if self.replay_store_capacity == 0 {
             self.replay_store_capacity = Self::default_replay_store_capacity();
         }
-        if self.replay_store_ttl_secs == 0 {
-            self.replay_store_ttl_secs = Self::default_replay_store_ttl_secs();
+        if self.replay_store_path.as_os_str().is_empty() {
+            self.replay_store_path = Self::default_replay_store_path();
         }
         if let Some(refresh) = self.revocation_refresh_secs.as_mut()
             && *refresh == 0
@@ -1301,8 +2418,17 @@ impl TokenConfig {
             *refresh = 30;
         }
     }
-
     fn validate(&self) -> Result<(), ConfigError> {
+        validate_config_list_len(
+            "pow.token.revocation_list_hex",
+            self.revocation_list_hex.len(),
+        )
+        .map_err(ConfigError::Token)?;
+        if self.replay_store_capacity > TOKEN_STORE_MAX_ENTRIES_V1 {
+            return Err(ConfigError::Token(format!(
+                "pow.token.replay_store_capacity must not exceed the first-release limit of {TOKEN_STORE_MAX_ENTRIES_V1}"
+            )));
+        }
         if !self.enabled {
             return Ok(());
         }
@@ -1318,6 +2444,11 @@ impl TokenConfig {
             ));
         }
         for (idx, value) in self.revocation_list_hex.iter().enumerate() {
+            if value.len() != 64 {
+                return Err(ConfigError::Token(format!(
+                    "pow.token.revocation_list_hex[{idx}] must contain exactly 64 hex characters"
+                )));
+            }
             match hex::decode(value) {
                 Ok(bytes) if bytes.len() == 32 => {}
                 Ok(_) => {
@@ -1340,74 +2471,83 @@ impl TokenConfig {
                 "pow.token.revocation_list_path must not be empty".to_string(),
             ));
         }
-        if let Some(path) = &self.replay_store_path
-            && path.as_os_str().is_empty()
-        {
-            return Err(ConfigError::Token(
-                "pow.token.replay_store_path must not be empty".to_string(),
-            ));
-        }
         if self.replay_store_capacity == 0 {
             return Err(ConfigError::Token(
                 "pow.token.replay_store_capacity must be greater than zero".to_string(),
             ));
         }
-        if self.replay_store_ttl_secs == 0 {
+        if self.replay_store_path.as_os_str().is_empty() {
             return Err(ConfigError::Token(
-                "pow.token.replay_store_ttl_secs must be greater than zero".to_string(),
+                "pow.token.replay_store_path must not be empty".to_string(),
             ));
         }
-        if let Some(path) = &self.replay_store_path
-            && path.as_os_str().is_empty()
-        {
-            return Err(ConfigError::Token(
-                "pow.token.replay_store_path must not be empty when set".to_string(),
-            ));
-        }
+        self.replay_retention_secs()?;
         Ok(())
     }
-
+    fn replay_retention_secs(&self) -> Result<u64, ConfigError> {
+        let skew_allowance = self.clock_skew_secs.checked_mul(2).ok_or_else(|| {
+            ConfigError::Token(
+                "2 * pow.token.clock_skew_secs overflows the replay retention window".to_string(),
+            )
+        })?;
+        self.max_ttl_secs
+            .checked_add(skew_allowance)
+            .ok_or_else(|| {
+                ConfigError::Token(
+                    "pow.token max_ttl_secs + 2 * clock_skew_secs must not overflow".to_string(),
+                )
+            })
+    }
     fn build_policy(&self) -> Result<Option<TokenPolicySource>, ConfigError> {
         if !self.enabled {
             return Ok(None);
         }
-        let public_hex = self
-            .issuer_public_key_hex
-            .as_ref()
-            .expect("validated issuer public key");
+        let public_hex = self.issuer_public_key_hex.as_ref().ok_or_else(|| {
+            ConfigError::Token(
+                "pow.token.issuer_public_key_hex must be set when pow.token.enabled = true"
+                    .to_string(),
+            )
+        })?;
         let public_key = hex::decode(public_hex).map_err(|kind| ConfigError::Hex {
             field: "pow.token.issuer_public_key_hex".to_string(),
             kind,
         })?;
-
+        let replay_ttl_secs = self.replay_retention_secs()?;
         let store_limits = TokenStoreLimits::new(
             self.replay_store_capacity,
-            Duration::from_secs(self.replay_store_ttl_secs.min(self.max_ttl_secs)),
+            Duration::from_secs(replay_ttl_secs),
         )
         .map_err(|err| {
             ConfigError::Token(format!("invalid pow.token replay store settings: {err}"))
         })?;
-        let store: Arc<Mutex<dyn TokenStore + Send>> = if let Some(path) = &self.replay_store_path {
-            let persistent = PersistentTokenStore::load(path, store_limits, SystemTime::now())
+        let replay_store_path =
+            absolute_replay_state_path(&self.replay_store_path).map_err(|err| {
+                ConfigError::Token(format!(
+                    "failed to resolve pow.token replay store path ({}): {err}",
+                    self.replay_store_path.display()
+                ))
+            })?;
+        let persistent =
+            PersistentTokenStore::load(&replay_store_path, store_limits, SystemTime::now())
                 .map_err(|err| {
                     ConfigError::Token(format!(
                         "failed to load pow.token replay store ({}): {err}",
-                        path.display()
+                        replay_store_path.display()
                     ))
                 })?;
-            Arc::new(Mutex::new(persistent))
-        } else {
-            Arc::new(Mutex::new(InMemoryTokenStore::new(store_limits)))
-        };
-
-        let verifier = AdmissionTokenVerifier::new(
+        let store: Arc<Mutex<dyn TokenStore + Send>> = Arc::new(Mutex::new(persistent));
+        let verifier = AdmissionTokenVerifier::try_new(
             MlDsaSuite::MlDsa44,
             public_key,
             Duration::from_secs(self.max_ttl_secs),
             Duration::from_secs(self.clock_skew_secs),
+            store,
         )
-        .with_replay_store(store);
-
+        .map_err(|err| {
+            ConfigError::Token(format!(
+                "invalid pow.token.issuer_public_key_hex verifier key: {err}"
+            ))
+        })?;
         let mut revocations = Vec::with_capacity(self.revocation_list_hex.len());
         for (idx, value) in self.revocation_list_hex.iter().enumerate() {
             let bytes = hex::decode(value).map_err(|kind| ConfigError::Hex {
@@ -1423,7 +2563,6 @@ impl TokenConfig {
             id.copy_from_slice(&bytes);
             revocations.push(id);
         }
-
         if let Some(path) = &self.revocation_list_path {
             let ids = read_revocation_file(path).map_err(|err| {
                 ConfigError::Token(format!(
@@ -1433,14 +2572,12 @@ impl TokenConfig {
             })?;
             revocations.extend(ids);
         }
-
         Ok(Some(TokenPolicySource {
             verifier,
             revocations,
         }))
     }
 }
-
 /// Emergency throttle configuration sourced from directory consensus.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
 pub struct EmergencyThrottleConfig {
@@ -1457,16 +2594,13 @@ pub struct EmergencyThrottleConfig {
     #[norito(default = "EmergencyThrottleConfig::default_refresh_secs")]
     pub refresh_secs: u64,
 }
-
 impl EmergencyThrottleConfig {
     const fn default_cooldown_secs() -> u64 {
         300
     }
-
     const fn default_refresh_secs() -> u64 {
         30
     }
-
     pub fn apply_defaults(&mut self) -> Result<(), ConfigError> {
         if self.cooldown_secs == 0 {
             self.cooldown_secs = Self::default_cooldown_secs();
@@ -1474,7 +2608,17 @@ impl EmergencyThrottleConfig {
         if self.refresh_secs == 0 {
             self.refresh_secs = Self::default_refresh_secs();
         }
+        validate_config_list_len(
+            "pow.emergency_throttle.descriptor_commit_hex",
+            self.descriptor_commit_hex.len(),
+        )
+        .map_err(ConfigError::EmergencyThrottle)?;
         for (idx, hex_value) in self.descriptor_commit_hex.iter().enumerate() {
+            if hex_value.len() != 64 {
+                return Err(ConfigError::EmergencyThrottle(format!(
+                    "descriptor_commit_hex[{idx}] must contain exactly 64 hex characters"
+                )));
+            }
             capability::parse_descriptor_commit_hex(hex_value).map_err(|_| {
                 ConfigError::EmergencyThrottle(format!(
                     "descriptor_commit_hex[{idx}] must decode to 32 bytes"
@@ -1484,160 +2628,73 @@ impl EmergencyThrottleConfig {
         Ok(())
     }
 }
-
 /// Guard directory snapshot validation configuration.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
 pub struct GuardDirectoryConfig {
     /// Path to the guard directory snapshot.
     pub snapshot_path: PathBuf,
-    /// Optional expected hash of the snapshot file for integrity checks.
-    #[norito(default)]
-    pub expected_directory_hash_hex: Option<String>,
-    /// Whether to tolerate missing entries when verifying a snapshot.
-    #[norito(default)]
-    pub allow_missing_entry: bool,
+    /// Required domain-separated BLAKE3 digest of the exact snapshot bytes.
+    ///
+    /// This value must be obtained through a trust path independent of `snapshot_path`; the
+    /// snapshot's embedded `directory_hash` does not authenticate its embedded issuer records.
+    pub expected_snapshot_digest_hex: String,
     /// Optional path to a pinning proof associated with the snapshot.
     #[norito(default)]
     pub pinning_proof_path: Option<PathBuf>,
 }
-
 impl GuardDirectoryConfig {
     pub fn apply_defaults(&mut self) -> Result<(), ConfigError> {
-        if let Some(hex_value) = &self.expected_directory_hash_hex {
-            if hex_value.len() != 64 {
-                return Err(ConfigError::GuardDirectory(
-                    "expected_directory_hash_hex must be 64 hex characters".to_string(),
-                ));
-            }
-            hex::decode(hex_value).map_err(|_| {
-                ConfigError::GuardDirectory(
-                    "expected_directory_hash_hex must decode to 32 bytes".to_string(),
-                )
-            })?;
+        if self.expected_snapshot_digest_hex.len() != 64
+            || !self
+                .expected_snapshot_digest_hex
+                .as_bytes()
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+        {
+            return Err(ConfigError::GuardDirectory(
+                "expected_snapshot_digest_hex must be exactly 64 lowercase hexadecimal characters"
+                    .to_string(),
+            ));
         }
+        self.expected_snapshot_digest()?;
         Ok(())
     }
-
     #[must_use]
     pub fn snapshot_path(&self) -> &Path {
         &self.snapshot_path
     }
-
-    #[must_use]
-    pub fn expected_directory_hash(&self) -> Option<[u8; 32]> {
-        self.expected_directory_hash_hex.as_ref().map(|hex_value| {
-            let raw = hex::decode(hex_value).expect("hex validated in apply_defaults");
-            let mut bytes = [0u8; 32];
-            bytes.copy_from_slice(&raw);
-            bytes
-        })
+    /// Decode the externally provisioned exact snapshot digest.
+    ///
+    /// # Errors
+    /// Returns an error unless the configured value is exactly 32 hex-encoded bytes.
+    pub fn expected_snapshot_digest(&self) -> Result<[u8; 32], ConfigError> {
+        let raw = hex::decode(&self.expected_snapshot_digest_hex).map_err(|_| {
+            ConfigError::GuardDirectory(
+                "expected_snapshot_digest_hex must decode to 32 bytes".to_string(),
+            )
+        })?;
+        if raw.len() != 32 {
+            return Err(ConfigError::GuardDirectory(
+                "expected_snapshot_digest_hex must decode to 32 bytes".to_string(),
+            ));
+        }
+        let mut bytes = [0u8; 32];
+        bytes.copy_from_slice(&raw);
+        if bytes.iter().all(|byte| *byte == 0) {
+            return Err(ConfigError::GuardDirectory(
+                "expected_snapshot_digest_hex must not be all zero".to_string(),
+            ));
+        }
+        Ok(bytes)
     }
-
-    #[must_use]
-    pub fn allow_missing_entry(&self) -> bool {
-        self.allow_missing_entry
-    }
-
     #[must_use]
     pub fn pinning_proof_path(&self) -> Option<&Path> {
         self.pinning_proof_path.as_deref()
     }
 }
-
-/// Configuration for the blinded descriptor replay filter.
-#[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
-pub struct ReplayFilterConfig {
-    /// Whether the replay filter is enforced during handshakes.
-    #[norito(default)]
-    pub enabled: bool,
-    /// Number of counters in the bloom filter (rounded up to the next power of two).
-    #[norito(default = "ReplayFilterConfig::default_bits")]
-    pub bits: u32,
-    /// Number of independent hash probes used when inserting into the filter.
-    #[norito(default = "ReplayFilterConfig::default_hash_functions")]
-    pub hash_functions: u8,
-    /// Time-to-live for entries retained inside the filter, in seconds.
-    #[norito(default = "ReplayFilterConfig::default_ttl_secs")]
-    pub ttl_secs: u64,
-}
-
-impl Default for ReplayFilterConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            bits: Self::default_bits(),
-            hash_functions: Self::default_hash_functions(),
-            ttl_secs: Self::default_ttl_secs(),
-        }
-    }
-}
-
-impl ReplayFilterConfig {
-    const fn default_bits() -> u32 {
-        1 << 18 // 262,144 counters
-    }
-
-    const fn default_hash_functions() -> u8 {
-        4
-    }
-
-    const fn default_ttl_secs() -> u64 {
-        30
-    }
-
-    pub fn apply_defaults(&mut self) -> Result<(), ConfigError> {
-        const MAX_BITS: u32 = 1 << 24; // 16,777,216 counters
-
-        if self.hash_functions == 0 {
-            self.hash_functions = Self::default_hash_functions();
-        }
-        if self.hash_functions > 16 {
-            return Err(ConfigError::ReplayFilter(
-                "replay_filter.hash_functions must be between 1 and 16".to_string(),
-            ));
-        }
-
-        if self.bits == 0 {
-            self.bits = Self::default_bits();
-        }
-        let clamped = self.bits.max(64);
-        let next_power = clamped.next_power_of_two();
-        if next_power > MAX_BITS {
-            return Err(ConfigError::ReplayFilter(
-                "replay_filter.bits must not exceed 16,777,216".to_string(),
-            ));
-        }
-        self.bits = next_power;
-
-        if self.ttl_secs == 0 {
-            self.ttl_secs = Self::default_ttl_secs();
-        }
-        Ok(())
-    }
-
-    #[must_use]
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    #[must_use]
-    pub fn ttl(&self) -> Duration {
-        Duration::from_secs(self.ttl_secs.max(1))
-    }
-
-    #[must_use]
-    pub fn bits_usize(&self) -> usize {
-        self.bits as usize
-    }
-
-    #[must_use]
-    pub fn hash_count(&self) -> u8 {
-        self.hash_functions
-    }
-}
-
 /// Admission quotas applied to inbound circuits.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[norito(deny_unknown_fields)]
 pub struct QuotaConfig {
     /// Burst of circuits permitted from a single remote before throttling.
     #[norito(default = "QuotaConfig::default_per_remote_burst")]
@@ -1645,12 +2702,6 @@ pub struct QuotaConfig {
     /// Window (seconds) over which `per_remote_burst` is measured.
     #[norito(default = "QuotaConfig::default_per_remote_window_secs")]
     pub per_remote_window_secs: u64,
-    /// Burst of circuits permitted per blinded descriptor.
-    #[norito(default = "QuotaConfig::default_per_descriptor_burst")]
-    pub per_descriptor_burst: u32,
-    /// Window (seconds) over which `per_descriptor_burst` is measured.
-    #[norito(default = "QuotaConfig::default_per_descriptor_window_secs")]
-    pub per_descriptor_window_secs: u64,
     /// Cooldown applied after exceeding a quota window.
     #[norito(default = "QuotaConfig::default_cooldown_secs")]
     pub cooldown_secs: u64,
@@ -1658,51 +2709,32 @@ pub struct QuotaConfig {
     #[norito(default = "QuotaConfig::default_max_entries")]
     pub max_entries: usize,
 }
-
 impl Default for QuotaConfig {
     fn default() -> Self {
         Self {
             per_remote_burst: Self::default_per_remote_burst(),
             per_remote_window_secs: Self::default_per_remote_window_secs(),
-            per_descriptor_burst: Self::default_per_descriptor_burst(),
-            per_descriptor_window_secs: Self::default_per_descriptor_window_secs(),
             cooldown_secs: Self::default_cooldown_secs(),
             max_entries: Self::default_max_entries(),
         }
     }
 }
-
 impl QuotaConfig {
     const fn default_per_remote_burst() -> u32 {
         40
     }
-
     const fn default_per_remote_window_secs() -> u64 {
         60
     }
-
-    const fn default_per_descriptor_burst() -> u32 {
-        160
-    }
-
-    const fn default_per_descriptor_window_secs() -> u64 {
-        60
-    }
-
     const fn default_cooldown_secs() -> u64 {
         20
     }
-
     const fn default_max_entries() -> usize {
         4_096
     }
-
     pub fn apply_defaults(&mut self) {
         if self.per_remote_window_secs == 0 {
             self.per_remote_window_secs = Self::default_per_remote_window_secs();
-        }
-        if self.per_descriptor_window_secs == 0 {
-            self.per_descriptor_window_secs = Self::default_per_descriptor_window_secs();
         }
         if self.cooldown_secs == 0 {
             self.cooldown_secs = Self::default_cooldown_secs();
@@ -1711,8 +2743,29 @@ impl QuotaConfig {
             self.max_entries = Self::default_max_entries();
         }
     }
+    /// Validate the first-release quota-tracker memory corridor.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_named("quotas")
+    }
+    fn validate_named(&self, path: &str) -> Result<(), ConfigError> {
+        if self
+            .per_remote_window_secs
+            .checked_add(self.cooldown_secs)
+            .is_none()
+        {
+            return Err(ConfigError::Quota(format!(
+                "{path}.per_remote_window_secs + cooldown_secs must not overflow u64 seconds"
+            )));
+        }
+        if self.max_entries > QUOTA_TRACKER_MAX_ENTRIES_V1 {
+            return Err(ConfigError::Quota(format!(
+                "{path}.max_entries ({}) exceeds the first-release limit of {QUOTA_TRACKER_MAX_ENTRIES_V1}",
+                self.max_entries
+            )));
+        }
+        Ok(())
+    }
 }
-
 /// Optional overrides for quota configuration per relay hop.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize, Default)]
 pub struct HopQuotaOverrides {
@@ -1726,7 +2779,6 @@ pub struct HopQuotaOverrides {
     #[norito(default)]
     pub exit: Option<QuotaConfig>,
 }
-
 impl HopQuotaOverrides {
     fn apply_defaults(&mut self) {
         if let Some(entry) = self.entry.as_mut() {
@@ -1739,7 +2791,18 @@ impl HopQuotaOverrides {
             exit.apply_defaults();
         }
     }
-
+    fn validate(&self) -> Result<(), ConfigError> {
+        for (path, quota) in [
+            ("quotas_per_mode.entry", self.entry.as_ref()),
+            ("quotas_per_mode.middle", self.middle.as_ref()),
+            ("quotas_per_mode.exit", self.exit.as_ref()),
+        ] {
+            if let Some(quota) = quota {
+                quota.validate_named(path)?;
+            }
+        }
+        Ok(())
+    }
     fn for_mode(&self, mode: RelayMode) -> Option<QuotaConfig> {
         match mode {
             RelayMode::Entry => self.entry.clone(),
@@ -1748,7 +2811,6 @@ impl HopQuotaOverrides {
         }
     }
 }
-
 /// Slowloris-style connection detection thresholds.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
 pub struct SlowlorisConfig {
@@ -1768,7 +2830,6 @@ pub struct SlowlorisConfig {
     #[norito(default = "SlowlorisConfig::default_penalty_secs")]
     pub penalty_secs: u64,
 }
-
 impl Default for SlowlorisConfig {
     fn default() -> Self {
         Self {
@@ -1780,28 +2841,22 @@ impl Default for SlowlorisConfig {
         }
     }
 }
-
 impl SlowlorisConfig {
     const fn default_enabled() -> bool {
         true
     }
-
     const fn default_max_handshake_millis() -> u64 {
         1500
     }
-
     const fn default_timeout_threshold() -> u32 {
         3
     }
-
     const fn default_window_secs() -> u64 {
         60
     }
-
     const fn default_penalty_secs() -> u64 {
         45
     }
-
     pub fn apply_defaults(&mut self) {
         if self.max_handshake_millis == 0 {
             self.max_handshake_millis = Self::default_max_handshake_millis();
@@ -1817,7 +2872,6 @@ impl SlowlorisConfig {
         }
     }
 }
-
 /// Stream padding parameters.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
 pub struct PaddingConfig {
@@ -1832,29 +2886,23 @@ pub struct PaddingConfig {
     #[norito(default = "PaddingConfig::default_burst_bytes")]
     pub burst_bytes: u64,
 }
-
 impl PaddingConfig {
     const IPV6_MIN_MTU_BYTES: u16 = 1_280;
     const UDP_IPV6_OVERHEAD_BYTES: u16 = 48;
     const MIN_NOISE_FRAMING_BYTES: u16 = 96;
-
     const fn default_global_rate_limit_bytes_per_sec() -> u64 {
         0
     }
-
     const fn default_burst_bytes() -> u64 {
         0
     }
-
     const fn mtu_guard_bytes() -> u16 {
         Self::UDP_IPV6_OVERHEAD_BYTES + Self::MIN_NOISE_FRAMING_BYTES
     }
-
     /// Maximum padding cell payload that still fits below the IPv6 minimum MTU once UDP/Noise framing is applied.
     pub const fn max_cell_size_bytes() -> u16 {
         Self::IPV6_MIN_MTU_BYTES - Self::mtu_guard_bytes()
     }
-
     /// Clamp a padding cell size to the MTU-safe envelope.
     pub const fn clamp_cell_size(cell_size: u16) -> u16 {
         if cell_size <= Self::max_cell_size_bytes() {
@@ -1863,7 +2911,6 @@ impl PaddingConfig {
             Self::max_cell_size_bytes()
         }
     }
-
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.cell_size == 0 {
             return Err(ConfigError::Padding(
@@ -1882,7 +2929,6 @@ impl PaddingConfig {
         Ok(())
     }
 }
-
 impl Default for PaddingConfig {
     fn default() -> Self {
         Self {
@@ -1893,34 +2939,29 @@ impl Default for PaddingConfig {
         }
     }
 }
-
-/// Capability advertisement for constant-rate transport lanes.
+/// Capability advertisement for authenticated constant-rate transport lanes.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
 pub struct ConstantRateCapabilityConfig {
-    /// Whether constant-rate support is advertised.
+    /// Whether constant-rate transport support is advertised.
     #[norito(default = "ConstantRateCapabilityConfig::default_enabled")]
     pub enabled: bool,
     /// Protocol version for the capability handshake.
     #[norito(default = "ConstantRateCapabilityConfig::default_version")]
     pub version: u8,
-    /// Whether to require peers to honour constant-rate strictly.
+    /// Whether to require peers to use the authenticated fixed-rate DATAGRAM mux.
     #[norito(default = "ConstantRateCapabilityConfig::default_strict")]
     pub strict: bool,
 }
-
 impl ConstantRateCapabilityConfig {
     const fn default_enabled() -> bool {
         false
     }
-
     const fn default_version() -> u8 {
         1
     }
-
     const fn default_strict() -> bool {
         false
     }
-
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.enabled && self.version != 1 {
             return Err(ConfigError::ConstantRateCapability(format!(
@@ -1928,9 +2969,14 @@ impl ConstantRateCapabilityConfig {
                 self.version
             )));
         }
+        if self.enabled && self.strict {
+            return Err(ConfigError::ConstantRateCapability(
+                "strict constant-rate mode is unavailable pending end-to-end transport requalification with locked Quinn 0.11.12 / quinn-proto 0.11.18"
+                    .to_owned(),
+            ));
+        }
         Ok(())
     }
-
     pub fn capability(&self) -> capability::ConstantRateCapability {
         capability::ConstantRateCapability {
             version: self.version,
@@ -1943,48 +2989,69 @@ impl ConstantRateCapabilityConfig {
         }
     }
 }
-
 /// Per-client congestion control parameters.
 #[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
 pub struct CongestionConfig {
     /// Maximum concurrent circuits permitted from a single client.
     #[norito(default = "CongestionConfig::default_max_circuits")]
     pub max_circuits_per_client: u32,
+    /// Maximum concurrent circuits retained across all clients.
+    #[norito(default = "CongestionConfig::default_max_active_circuits")]
+    pub max_active_circuits: usize,
     /// Cooldown applied between circuit creations to avoid bursts.
     #[norito(default = "CongestionConfig::default_handshake_cooldown_millis")]
     pub handshake_cooldown_millis: u64,
 }
-
 impl Default for CongestionConfig {
     fn default() -> Self {
         Self {
             max_circuits_per_client: Self::default_max_circuits(),
+            max_active_circuits: Self::default_max_active_circuits(),
             handshake_cooldown_millis: Self::default_handshake_cooldown_millis(),
         }
     }
 }
-
 impl CongestionConfig {
     const fn default_max_circuits() -> u32 {
         8
     }
-
+    const fn default_max_active_circuits() -> usize {
+        4_096
+    }
     const fn default_handshake_cooldown_millis() -> u64 {
         200
     }
-
     pub fn apply_defaults(&mut self) {
         if self.max_circuits_per_client == 0 {
             self.max_circuits_per_client = Self::default_max_circuits();
+        }
+        if self.max_active_circuits == 0 {
+            self.max_active_circuits = Self::default_max_active_circuits();
         }
         if self.handshake_cooldown_millis == 0 {
             self.handshake_cooldown_millis = Self::default_handshake_cooldown_millis();
         }
     }
+    fn validate(&mut self) -> Result<(), ConfigError> {
+        self.apply_defaults();
+        if self.max_active_circuits > CONGESTION_MAX_ACTIVE_CIRCUITS_V1 {
+            return Err(ConfigError::Congestion(format!(
+                "congestion.max_active_circuits ({}) exceeds the first-release limit of {CONGESTION_MAX_ACTIVE_CIRCUITS_V1}",
+                self.max_active_circuits
+            )));
+        }
+        let per_client = usize::try_from(self.max_circuits_per_client).unwrap_or(usize::MAX);
+        if per_client > self.max_active_circuits {
+            return Err(ConfigError::Congestion(format!(
+                "congestion.max_circuits_per_client ({}) must not exceed congestion.max_active_circuits ({})",
+                self.max_circuits_per_client, self.max_active_circuits
+            )));
+        }
+        Ok(())
+    }
 }
-
 /// Compliance logging settings.
-#[derive(Debug, Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
+#[derive(Clone, PartialEq, Eq, JsonDeserialize, JsonSerialize)]
 pub struct ComplianceConfig {
     /// Whether compliance logging is enabled.
     #[norito(default)]
@@ -1992,9 +3059,9 @@ pub struct ComplianceConfig {
     /// Path to the compliance log file.
     #[norito(default)]
     pub log_path: Option<PathBuf>,
-    /// Optional hex-encoded salt mixed into anonymised hashes.
+    /// Owner-private file containing the 32-byte anonymisation key as lowercase hex.
     #[norito(default)]
-    pub hash_salt_hex: Option<String>,
+    pub hash_salt_path: Option<PathBuf>,
     /// Maximum size of the compliance log before rotation.
     #[norito(default = "ComplianceConfig::default_max_log_bytes")]
     pub max_log_bytes: u64,
@@ -2005,33 +3072,40 @@ pub struct ComplianceConfig {
     #[norito(default)]
     pub pipeline_spool_dir: Option<PathBuf>,
 }
-
 impl Default for ComplianceConfig {
     fn default() -> Self {
         Self {
             enable: false,
             log_path: None,
-            hash_salt_hex: None,
+            hash_salt_path: None,
             max_log_bytes: Self::default_max_log_bytes(),
             max_backup_files: Self::default_max_backup_files(),
             pipeline_spool_dir: None,
         }
     }
 }
-
 impl ComplianceConfig {
     const fn default_max_log_bytes() -> u64 {
         64 * 1024 * 1024
     }
-
     const fn default_max_backup_files() -> u8 {
         5
     }
-
     pub fn apply_defaults(&mut self) -> Result<(), ConfigError> {
         if self.enable && self.log_path.is_none() {
             return Err(ConfigError::Compliance(
                 "compliance logging enabled but `log_path` not provided".to_string(),
+            ));
+        }
+        if self.enable
+            && self
+                .hash_salt_path
+                .as_ref()
+                .is_none_or(|path| path.as_os_str().is_empty())
+        {
+            return Err(ConfigError::Compliance(
+                "compliance logging enabled but owner-private `hash_salt_path` not provided"
+                    .to_string(),
             ));
         }
         if self.max_log_bytes == 0 {
@@ -2042,56 +3116,94 @@ impl ComplianceConfig {
         }
         Ok(())
     }
-
     pub fn log_path(&self) -> Option<&Path> {
         self.log_path.as_deref()
     }
-
     pub fn hash_salt_bytes(&self) -> Result<Option<[u8; 32]>, ConfigError> {
-        self.hash_salt_hex
-            .as_ref()
-            .map(|hex_value| {
-                let decoded = hex::decode(hex_value).map_err(|err| ConfigError::Hex {
-                    field: "compliance.hash_salt_hex".to_string(),
-                    kind: err,
-                })?;
-                if decoded.len() != 32 {
-                    return Err(ConfigError::Compliance(
-                        "compliance.hash_salt_hex must decode to 32 bytes".to_string(),
-                    ));
-                }
-                let mut salt = [0u8; 32];
-                salt.copy_from_slice(&decoded);
-                Ok(salt)
-            })
-            .transpose()
+        let Some(path) = self.hash_salt_path.as_ref() else {
+            return Ok(None);
+        };
+        let mut encoded = read_bounded_private_regular_file(path, 64, "compliance hash salt")
+            .map_err(|error| {
+                ConfigError::Compliance(format!(
+                    "failed to read compliance.hash_salt_path {}: {error}",
+                    path.display()
+                ))
+            })?;
+        let mut salt = [0u8; 32];
+        let decoded = (|| {
+            if encoded.len() != 64
+                || !encoded
+                    .iter()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+            {
+                return Err(ConfigError::Compliance(
+                    "compliance hash salt file must contain exactly 64 lowercase hexadecimal bytes with no newline"
+                        .to_string(),
+                ));
+            }
+            hex::decode_to_slice(&encoded, &mut salt).map_err(|error| {
+                ConfigError::Compliance(format!("invalid compliance hash salt: {error}"))
+            })?;
+            if salt.iter().all(|byte| *byte == salt[0]) {
+                return Err(ConfigError::Compliance(
+                    "compliance hash salt must not be an all-zero or repeated-byte degenerate key"
+                        .to_string(),
+                ));
+            }
+            Ok(())
+        })();
+        encoded.clear();
+        match decoded {
+            Ok(()) => {
+                let result = salt;
+                zeroize::Zeroize::zeroize(&mut salt);
+                Ok(Some(result))
+            }
+            Err(error) => {
+                zeroize::Zeroize::zeroize(&mut salt);
+                Err(error)
+            }
+        }
     }
-
     pub fn pipeline_spool_dir(&self) -> Option<&Path> {
         self.pipeline_spool_dir.as_deref()
     }
 }
-
+impl std::fmt::Debug for ComplianceConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ComplianceConfig")
+            .field("enable", &self.enable)
+            .field("log_path", &self.log_path)
+            .field(
+                "hash_salt_path",
+                &self.hash_salt_path.as_ref().map(|_| "<redacted>"),
+            )
+            .field("max_log_bytes", &self.max_log_bytes)
+            .field("max_backup_files", &self.max_backup_files)
+            .field("pipeline_spool_dir", &self.pipeline_spool_dir)
+            .finish()
+    }
+}
 /// Advertised KEM capability in the handshake policy.
 #[derive(Debug, Clone, JsonDeserialize, JsonSerialize)]
 pub struct KemPolicyEntry {
-    /// Identifier of the KEM suite (e.g., `ml-kem-768`).
+    /// Identifier of the KEM suite (`ml-kem-512`, `ml-kem-768`, or `ml-kem-1024`).
     pub id: String,
     /// Whether this KEM must be supported by peers.
     #[norito(default)]
     pub required: bool,
 }
-
 /// Advertised signature capability in the handshake policy.
 #[derive(Debug, Clone, JsonDeserialize, JsonSerialize)]
 pub struct SignaturePolicyEntry {
-    /// Identifier of the signature suite (e.g., `dilithium3`).
+    /// Identifier of the v1 transcript signature suite (`dilithium3`).
     pub id: String,
     /// Whether this signature suite must be supported by peers.
     #[norito(default)]
     pub required: bool,
 }
-
 /// GREASE TLV entry that the relay appends to handshake responses.
 #[derive(Debug, Clone, JsonDeserialize, JsonSerialize)]
 pub struct GreasePolicyEntry {
@@ -2100,7 +3212,6 @@ pub struct GreasePolicyEntry {
     /// Hex-encoded GREASE payload value.
     pub value_hex: String,
 }
-
 /// Handshake policy describing relay capabilities.
 #[derive(Debug, Clone, JsonDeserialize, JsonSerialize)]
 pub struct HandshakePolicy {
@@ -2116,9 +3227,6 @@ pub struct HandshakePolicy {
     /// Extra GREASE TLVs appended to handshake responses.
     #[norito(default)]
     pub grease: Vec<GreasePolicyEntry>,
-    /// Optional Ed25519 private key to override the manifest identity.
-    #[norito(default)]
-    pub identity_private_key_hex: Option<String>,
     /// Optional path to a descriptor manifest for key extraction.
     #[norito(default)]
     pub descriptor_manifest_path: Option<PathBuf>,
@@ -2126,103 +3234,64 @@ pub struct HandshakePolicy {
     #[norito(default)]
     pub certificate: Option<CertificateConfig>,
 }
-
-/// Validation phase setting accepted from configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CertificateValidationPhaseSetting {
-    Phase1AllowSingle,
-    Phase2PreferDual,
-    Phase3RequireDual,
-}
-
-impl CertificateValidationPhaseSetting {
-    const fn default_phase() -> Self {
-        Self::Phase2PreferDual
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Phase1AllowSingle => "phase1_allow_single",
-            Self::Phase2PreferDual => "phase2_prefer_dual",
-            Self::Phase3RequireDual => "phase3_require_dual",
-        }
-    }
-
-    fn into_runtime(self) -> CertificateValidationPhase {
-        match self {
-            Self::Phase1AllowSingle => CertificateValidationPhase::Phase1AllowSingle,
-            Self::Phase2PreferDual => CertificateValidationPhase::Phase2PreferDual,
-            Self::Phase3RequireDual => CertificateValidationPhase::Phase3RequireDual,
-        }
-    }
-}
-
-impl Default for CertificateValidationPhaseSetting {
-    fn default() -> Self {
-        Self::default_phase()
-    }
-}
-
-impl FromStr for CertificateValidationPhaseSetting {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_ascii_lowercase().as_str() {
-            "phase1_allow_single" | "phase1" | "allow_single" => Ok(Self::Phase1AllowSingle),
-            "phase2_prefer_dual" | "phase2" | "prefer_dual" => Ok(Self::Phase2PreferDual),
-            "phase3_require_dual" | "phase3" | "require_dual" => Ok(Self::Phase3RequireDual),
-            other => Err(format!(
-                "unknown certificate validation phase `{other}` (expected phase1_allow_single, phase2_prefer_dual, or phase3_require_dual)"
-            )),
-        }
-    }
-}
-
-impl json::JsonSerialize for CertificateValidationPhaseSetting {
-    fn json_serialize(&self, out: &mut String) {
-        json::write_json_string(self.as_str(), out);
-    }
-}
-
-impl json::JsonDeserialize for CertificateValidationPhaseSetting {
-    fn json_deserialize(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
-        let value = parser.parse_string()?;
-        CertificateValidationPhaseSetting::from_str(&value).map_err(json::Error::Message)
-    }
-}
-
 /// Certificate verification configuration.
 #[derive(Debug, Clone, JsonDeserialize, JsonSerialize)]
 pub struct CertificateConfig {
-    /// Path to the Norito-encoded certificate bundle.
+    /// Path to the canonical SRCv2 CBOR certificate bundle.
     pub bundle_path: PathBuf,
     /// Hex-encoded Ed25519 issuer public key expected in the bundle.
     pub issuer_ed25519_hex: String,
-    /// Optional hex-encoded ML-DSA issuer public key expected in the bundle.
+    /// Hex-encoded ML-DSA-65 issuer public key expected in the bundle.
+    ///
+    /// First-release certificate admission always requires both the Ed25519
+    /// witness signature and the ML-DSA-65 signature.
     #[norito(default)]
-    pub issuer_mldsa_hex: Option<String>,
-    /// Certificate validation phase enforced by the relay.
-    #[norito(default = "CertificateValidationPhaseSetting::default_phase")]
-    pub validation_phase: CertificateValidationPhaseSetting,
+    pub issuer_mldsa_hex: String,
 }
-
 impl CertificateConfig {
     fn validate(&self) -> Result<(), ConfigError> {
+        let expected_ed25519_hex_len = 32 * 2;
+        if self.issuer_ed25519_hex.len() != expected_ed25519_hex_len {
+            return Err(ConfigError::Handshake(format!(
+                "handshake.certificate.issuer_ed25519_hex must contain exactly {expected_ed25519_hex_len} hex characters"
+            )));
+        }
         let _ = hex::decode(&self.issuer_ed25519_hex).map_err(|kind| ConfigError::Hex {
             field: "handshake.certificate.issuer_ed25519_hex".to_string(),
             kind,
         })?;
-        if let Some(hex) = &self.issuer_mldsa_hex {
-            let _ = hex::decode(hex).map_err(|kind| ConfigError::Hex {
+        if self.issuer_mldsa_hex.is_empty() {
+            return Err(ConfigError::Handshake(
+                "handshake.certificate.issuer_mldsa_hex is required by the first-release dual-signature policy"
+                    .to_string(),
+            ));
+        }
+        let expected_mldsa_len = MlDsaSuite::MlDsa65.public_key_len();
+        let expected_mldsa_hex_len = expected_mldsa_len * 2;
+        if self.issuer_mldsa_hex.len() != expected_mldsa_hex_len {
+            return Err(ConfigError::Handshake(format!(
+                "handshake.certificate.issuer_mldsa_hex must contain exactly {expected_mldsa_hex_len} hex characters"
+            )));
+        }
+        let issuer_mldsa =
+            hex::decode(&self.issuer_mldsa_hex).map_err(|kind| ConfigError::Hex {
                 field: "handshake.certificate.issuer_mldsa_hex".to_string(),
                 kind,
             })?;
+        if issuer_mldsa.len() != expected_mldsa_len {
+            return Err(ConfigError::Handshake(format!(
+                "handshake.certificate.issuer_mldsa_hex must decode to an ML-DSA-65 public key ({expected_mldsa_len} bytes)"
+            )));
         }
         Ok(())
     }
-
     fn load_bundle(&self) -> Result<RelayCertificateBundleV2, ConfigError> {
-        let bytes = fs::read(&self.bundle_path).map_err(|err| ConfigError::Certificate {
+        let bytes = read_bounded_direct_regular_file(
+            &self.bundle_path,
+            SRC_V2_MAX_BUNDLE_BYTES,
+            "SRCv2 certificate bundle",
+        )
+        .map_err(|err| ConfigError::Certificate {
             path: self.bundle_path.clone(),
             message: format!("failed to read certificate bundle: {err}"),
         })?;
@@ -2231,7 +3300,6 @@ impl CertificateConfig {
             message: format!("failed to parse certificate bundle: {err}"),
         })
     }
-
     fn parse_issuer_ed25519(&self) -> Result<VerifyingKey, ConfigError> {
         let bytes = hex::decode(&self.issuer_ed25519_hex).map_err(|kind| ConfigError::Hex {
             field: "handshake.certificate.issuer_ed25519_hex".to_string(),
@@ -2245,42 +3313,55 @@ impl CertificateConfig {
                     path: self.bundle_path.clone(),
                     message: "issuer_ed25519_hex must decode to 32 bytes".to_string(),
                 })?;
-        VerifyingKey::from_bytes(&array).map_err(|err| ConfigError::Certificate {
+        checked_ed25519_verifying_key_from_bytes(&array).map_err(|err| ConfigError::Certificate {
             path: self.bundle_path.clone(),
             message: format!("failed to parse issuer Ed25519 key: {err}"),
         })
     }
-
-    fn parse_issuer_mldsa(&self) -> Result<Option<Vec<u8>>, ConfigError> {
-        match &self.issuer_mldsa_hex {
-            Some(hex) => {
-                let bytes = hex::decode(hex).map_err(|kind| ConfigError::Hex {
-                    field: "handshake.certificate.issuer_mldsa_hex".to_string(),
-                    kind,
-                })?;
-                Ok(Some(bytes))
-            }
-            None => Ok(None),
-        }
+    fn parse_issuer_mldsa(&self) -> Result<Vec<u8>, ConfigError> {
+        hex::decode(&self.issuer_mldsa_hex).map_err(|kind| ConfigError::Hex {
+            field: "handshake.certificate.issuer_mldsa_hex".to_string(),
+            kind,
+        })
     }
 }
-
-/// ML-KEM keypair decoded from the descriptor manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MlKemKeys {
-    /// ML-KEM-768 public key bytes.
-    pub public: Vec<u8>,
-    /// ML-KEM-768 secret key bytes.
-    pub private: Vec<u8>,
-}
-
-#[derive(Debug, Clone)]
+/// Private relay identity material decoded from the exact v1 descriptor manifest.
+///
+/// This owner is deliberately non-cloneable. Callers consume the two signing
+/// identities from one immutable manifest snapshot.
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
 pub(crate) struct ManifestSecrets {
-    pub(crate) identity_private_key: Option<[u8; 32]>,
-    pub(crate) ml_kem_private_key: Option<Vec<u8>>,
-    pub(crate) ml_kem_public_key: Option<Vec<u8>>,
+    ed25519_private_key: [u8; ED25519_IDENTITY_SEED_LEN_V1],
+    mldsa65_private_key: Vec<u8>,
 }
+impl ManifestSecrets {
+    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+    pub(crate) fn into_private_keys(mut self) -> ([u8; ED25519_IDENTITY_SEED_LEN_V1], Vec<u8>) {
+        let ed25519 = std::mem::take(&mut self.ed25519_private_key);
+        let mldsa65 = std::mem::take(&mut self.mldsa65_private_key);
+        (ed25519, mldsa65)
+    }
 
+    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+    fn clear_private_material(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.ed25519_private_key);
+        clear_sensitive_bytes(&mut self.mldsa65_private_key);
+    }
+}
+impl fmt::Debug for ManifestSecrets {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ManifestSecrets")
+            .field("ed25519_private_key", &"<redacted>")
+            .field("mldsa65_private_key", &"<redacted>")
+            .finish()
+    }
+}
+impl Drop for ManifestSecrets {
+    fn drop(&mut self) {
+        self.clear_private_material();
+    }
+}
 impl Default for HandshakePolicy {
     fn default() -> Self {
         Self {
@@ -2303,13 +3384,11 @@ impl Default for HandshakePolicy {
                     value_hex: "cafebabe".to_string(),
                 },
             ],
-            identity_private_key_hex: None,
             descriptor_manifest_path: None,
             certificate: None,
         }
     }
 }
-
 impl HandshakePolicy {
     pub fn apply_defaults(&mut self) {
         if self.kem.is_empty() {
@@ -2322,8 +3401,13 @@ impl HandshakePolicy {
             self.grease = HandshakePolicy::default().grease;
         }
     }
-
     pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_config_list_len("handshake.kem", self.kem.len())
+            .map_err(ConfigError::Handshake)?;
+        validate_config_list_len("handshake.signatures", self.signatures.len())
+            .map_err(ConfigError::Handshake)?;
+        validate_config_list_len("handshake.grease", self.grease.len())
+            .map_err(ConfigError::Handshake)?;
         if self.kem.is_empty() {
             return Err(ConfigError::Handshake(
                 "handshake.kem list cannot be empty".to_string(),
@@ -2334,27 +3418,51 @@ impl HandshakePolicy {
                 "handshake.signatures list cannot be empty".to_string(),
             ));
         }
+        let mut seen_kem = [false; 256];
         for entry in &self.kem {
-            if parse_kem_id(&entry.id).is_none() {
+            let Some(id) = parse_kem_id(&entry.id) else {
                 return Err(ConfigError::Handshake(format!(
                     "unknown KEM identifier `{}`",
                     entry.id
                 )));
+            };
+            let slot = &mut seen_kem[usize::from(id.code())];
+            if *slot {
+                return Err(ConfigError::Handshake(format!(
+                    "duplicate KEM identifier `{}`",
+                    entry.id
+                )));
             }
+            *slot = true;
         }
+        let mut seen_signature = [false; 256];
         for entry in &self.signatures {
-            if parse_signature_id(&entry.id).is_none() {
+            let Some(id) = parse_signature_id(&entry.id) else {
                 return Err(ConfigError::Handshake(format!(
                     "unknown signature identifier `{}`",
                     entry.id
                 )));
+            };
+            let slot = &mut seen_signature[usize::from(id.code())];
+            if *slot {
+                return Err(ConfigError::Handshake(format!(
+                    "duplicate signature identifier `{}`",
+                    entry.id
+                )));
             }
+            *slot = true;
         }
         if let Some(hex) = &self.descriptor_commit_hex {
+            if hex.len() != 64 {
+                return Err(ConfigError::Handshake(
+                    "descriptor_commit_hex must contain exactly 64 hex characters".to_string(),
+                ));
+            }
             let _ = capability::parse_descriptor_commit_hex(hex).map_err(|_| {
                 ConfigError::Handshake("descriptor_commit_hex must decode to 32 bytes".to_string())
             })?;
         }
+        let mut configured_grease = Vec::with_capacity(self.grease.len());
         for grease in &self.grease {
             if !(0x7F00..=0x7FFF).contains(&grease.typ) {
                 return Err(ConfigError::Handshake(format!(
@@ -2362,28 +3470,104 @@ impl HandshakePolicy {
                     grease.typ
                 )));
             }
-            hex::decode(&grease.value_hex).map_err(|err| ConfigError::Hex {
-                field: format!("handshake.grease[{:#06x}]", grease.typ),
-                kind: err,
-            })?;
-        }
-        if let Some(identity_hex) = &self.identity_private_key_hex {
-            let decoded = hex::decode(identity_hex).map_err(|err| ConfigError::Hex {
-                field: "handshake.identity_private_key_hex".to_string(),
-                kind: err,
-            })?;
-            if decoded.len() != 32 {
-                return Err(ConfigError::Handshake(
-                    "identity_private_key_hex must decode to 32 bytes".to_string(),
-                ));
+            let maximum_hex_len = usize::from(u16::MAX) * 2;
+            if grease.value_hex.len() > maximum_hex_len {
+                return Err(ConfigError::Handshake(format!(
+                    "GREASE type {:04x} encoded value length {} exceeds u16::MAX decoded bytes ({maximum_hex_len} hex characters)",
+                    grease.typ,
+                    grease.value_hex.len()
+                )));
             }
+            let value = hex::decode(&grease.value_hex)
+                .map_err(|err| ConfigError::Hex {
+                    field: format!("handshake.grease[{:#06x}]", grease.typ),
+                    kind: err,
+                })
+                .and_then(|value| {
+                    validate_grease_value_len(grease.typ, value.len())?;
+                    Ok(value)
+                })?;
+            configured_grease.push(GreaseEntry {
+                ty: grease.typ,
+                value,
+            });
+        }
+        // Reserve every optional first-release relay capability here. Runtime
+        // negotiation can add a certificate descriptor, constant-rate mode,
+        // and both handshake suites even when they are absent from this policy.
+        // Computing the base through the production encoders keeps admission
+        // aligned with the canonical wire grammar rather than duplicating its
+        // TLV sizes in configuration code.
+        let worst_case_kem = parse_kem_id(&self.kem[0].id).ok_or_else(|| {
+            ConfigError::Handshake("validated KEM identifier became unavailable".to_string())
+        })?;
+        let worst_case_signatures = self
+            .signatures
+            .iter()
+            .map(|entry| {
+                parse_signature_id(&entry.id)
+                    .map(|id| capability::SignatureAdvertisement {
+                        id,
+                        required: entry.required,
+                    })
+                    .ok_or_else(|| {
+                        ConfigError::Handshake(
+                            "validated signature identifier became unavailable".to_string(),
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let constant_rate_cell_bytes = u16::try_from(CONSTANT_RATE_CELL_BYTES).map_err(|_| {
+            ConfigError::Handshake("first-release constant-rate cell size exceeds u16".to_string())
+        })?;
+        let relay_capabilities = capability::encode_relay_advertisement(
+            &capability::NegotiatedCapabilities {
+                kem: capability::KemAdvertisement {
+                    id: worst_case_kem,
+                    required: self.kem[0].required,
+                },
+                signatures: worst_case_signatures,
+                padding: u16::MAX,
+                descriptor_commit: Some([0_u8; 32]),
+                grease: configured_grease,
+                constant_rate: Some(capability::ConstantRateCapability {
+                    version: 1,
+                    mode: ConstantRateMode::Strict,
+                    cell_bytes: constant_rate_cell_bytes,
+                }),
+            },
+            0x07,
+        )
+        .map_err(|error| {
+            ConfigError::Handshake(format!(
+                "failed to encode the worst-case relay capability vector: {error}"
+            ))
+        })?;
+        let relay_capabilities = update_suite_list(
+            &relay_capabilities,
+            &[
+                HandshakeSuite::Nk2Hybrid,
+                HandshakeSuite::Nk3PqForwardSecure,
+            ],
+            true,
+        )
+        .map_err(|error| {
+            ConfigError::Handshake(format!(
+                "failed to encode the worst-case relay handshake suite list: {error}"
+            ))
+        })?;
+        if relay_capabilities.len() > capability::MAX_CAP_VECTOR_LEN {
+            return Err(ConfigError::Handshake(format!(
+                "worst-case relay capability vector is {} bytes; first-release maximum is {} bytes",
+                relay_capabilities.len(),
+                capability::MAX_CAP_VECTOR_LEN
+            )));
         }
         if let Some(certificate) = &self.certificate {
             certificate.validate()?;
         }
         Ok(())
     }
-
     pub fn descriptor_commit_bytes(&self) -> Result<Option<[u8; 32]>, ConfigError> {
         self.descriptor_commit_hex
             .as_ref()
@@ -2396,7 +3580,6 @@ impl HandshakePolicy {
             })
             .transpose()
     }
-
     pub fn grease_entries(&self) -> Result<Vec<GreaseEntry>, ConfigError> {
         let mut entries = Vec::with_capacity(self.grease.len());
         for g in &self.grease {
@@ -2404,274 +3587,237 @@ impl HandshakePolicy {
                 field: format!("handshake.grease[{:#06x}]", g.typ),
                 kind: err,
             })?;
+            validate_grease_value_len(g.typ, value.len())?;
             entries.push(GreaseEntry { ty: g.typ, value });
         }
         Ok(entries)
     }
-
-    pub fn identity_private_key_bytes(&self) -> Result<Option<[u8; 32]>, ConfigError> {
-        self.identity_private_key_hex
-            .as_ref()
-            .map(|hex| {
-                let decoded = hex::decode(hex).map_err(|err| ConfigError::Hex {
-                    field: "handshake.identity_private_key_hex".to_string(),
-                    kind: err,
-                })?;
-                if decoded.len() != 32 {
-                    return Err(ConfigError::Handshake(
-                        "identity_private_key_hex must decode to 32 bytes".to_string(),
-                    ));
-                }
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&decoded);
-                Ok(key)
-            })
-            .transpose()
-    }
-
-    pub fn load_certificate_bundle(&self) -> Result<Option<RelayCertificateBundleV2>, ConfigError> {
-        let Some(certificate) = &self.certificate else {
-            return Ok(None);
-        };
-
+    /// Load and verify the configured certificate at an explicit Unix second.
+    ///
+    /// Supplying time keeps configuration parsing deterministic and prevents a
+    /// structurally valid but expired certificate from reaching the runtime.
+    pub fn load_certificate_bundle_at(
+        &self,
+        at_unix: i64,
+    ) -> Result<RelayCertificateBundleV2, ConfigError> {
+        let certificate = self.certificate.as_ref().ok_or_else(|| {
+            ConfigError::Handshake(
+                "first-release relay authentication requires handshake.certificate".to_owned(),
+            )
+        })?;
         let bundle = certificate.load_bundle()?;
         let issuer_ed25519 = certificate.parse_issuer_ed25519()?;
         let issuer_mldsa = certificate.parse_issuer_mldsa()?;
-        let validation_phase = certificate.validation_phase.into_runtime();
-
-        let mldsa_bytes = match (issuer_mldsa, validation_phase) {
-            (Some(bytes), _) => bytes,
-            (None, CertificateValidationPhase::Phase1AllowSingle) => Vec::new(),
-            (None, CertificateValidationPhase::Phase2PreferDual)
-            | (None, CertificateValidationPhase::Phase3RequireDual) => {
-                return Err(ConfigError::Handshake(
-                    "handshake.certificate.issuer_mldsa_hex must be provided for dual-signature validation phases"
-                        .to_string(),
-                ));
-            }
-        };
-
         bundle
-            .verify(&issuer_ed25519, mldsa_bytes.as_slice(), validation_phase)
+            .verify_at(&issuer_ed25519, issuer_mldsa.as_slice(), at_unix)
             .map_err(|err| ConfigError::Certificate {
                 path: certificate.bundle_path.clone(),
                 message: format!("certificate verification failed: {err}"),
             })?;
-
-        Ok(Some(bundle))
+        Ok(bundle)
     }
-
     pub fn descriptor_manifest_path(&self) -> Option<&Path> {
         self.descriptor_manifest_path.as_deref()
     }
-
-    pub(crate) fn manifest_secrets(&self) -> Result<Option<ManifestSecrets>, ConfigError> {
-        let Some(path) = self.descriptor_manifest_path() else {
-            return Ok(None);
-        };
-
-        let bytes = fs::read(path).map_err(|err| {
-            manifest_error(path, format!("failed to read descriptor manifest: {err}"))
-        })?;
-
-        let value: norito::json::Value = norito::json::from_slice(&bytes).map_err(|err| {
-            manifest_error(
-                path,
-                format!("failed to parse descriptor manifest JSON: {err}"),
+    #[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+    pub(crate) fn manifest_secrets(&self) -> Result<ManifestSecrets, ConfigError> {
+        let path = self.descriptor_manifest_path().ok_or_else(|| {
+            ConfigError::Handshake(
+                "first-release relay authentication requires handshake.descriptor_manifest_path"
+                    .to_owned(),
             )
         })?;
-
-        let identity_private_key = extract_manifest_identity_private_key(&value)
-            .map(|hex| {
-                decode_manifest_identity_seed(hex).map_err(|message| manifest_error(path, message))
-            })
-            .transpose()?;
-
-        let (private_hex, public_hex) = extract_manifest_ml_kem_hex(&value);
-        let private_hex = private_hex.map(str::trim).filter(|value| !value.is_empty());
-        let public_hex = public_hex.map(str::trim).filter(|value| !value.is_empty());
-
-        let (ml_kem_private_key, ml_kem_public_key) = match (private_hex, public_hex) {
-            (None, None) => (None, None),
-            (Some(private), Some(public)) => {
-                let private = decode_manifest_ml_kem_key(
-                    private,
-                    ML_KEM_768_SECRET_LEN,
-                    "ml_kem_private_key_hex",
+        let mut bytes = read_bounded_private_regular_file(
+            path,
+            DESCRIPTOR_MANIFEST_JSON_MAX_BYTES_V1,
+            "RelayDescriptorManifestV1 JSON",
+        )
+        .map_err(|err| {
+            manifest_error(path, format!("failed to read descriptor manifest: {err}"))
+        })?;
+        let value = (|| {
+            norito::json::preflight_slice(&bytes, descriptor_manifest_json_preflight_limits_v1())
+                .map_err(|err| {
+                manifest_error(
+                    path,
+                    format!("descriptor manifest JSON admission failed: {err}"),
                 )
-                .map_err(|message| manifest_error(path, message))?;
-                let public =
-                    decode_manifest_ml_kem_key(public, ML_KEM_768_PUBLIC_LEN, "ml_kem_public_hex")
-                        .map_err(|message| manifest_error(path, message))?;
-                (Some(private), Some(public))
-            }
-            _ => {
-                return Err(manifest_error(
+            })?;
+            norito::with_decode_limits_scope(DESCRIPTOR_MANIFEST_JSON_DECODE_LIMITS_V1, || {
+                norito::json::from_slice(&bytes)
+            })
+            .map_err(|err| {
+                manifest_error(
                     path,
-                    "descriptor manifest must provide both ml_kem_private_key_hex and ml_kem_public_hex when configuring ML-KEM identity material",
-                ));
-            }
-        };
-
-        Ok(Some(ManifestSecrets {
-            identity_private_key,
-            ml_kem_private_key,
-            ml_kem_public_key,
-        }))
-    }
-
-    pub fn ml_kem_keys_from_manifest(&self) -> Result<Option<MlKemKeys>, ConfigError> {
-        Ok(self.manifest_secrets()?.and_then(|secrets| {
-            match (secrets.ml_kem_public_key, secrets.ml_kem_private_key) {
-                (Some(public), Some(private)) => Some(MlKemKeys { public, private }),
-                _ => None,
-            }
-        }))
-    }
-
-    pub fn identity_private_key_from_manifest(&self) -> Result<Option<[u8; 32]>, ConfigError> {
-        match self.manifest_secrets()? {
-            Some(ManifestSecrets {
-                identity_private_key: Some(seed),
-                ..
-            }) => Ok(Some(seed)),
-            Some(_) => {
-                let path = self
-                    .descriptor_manifest_path()
-                    .expect("descriptor manifest path available when secrets loaded");
-                Err(manifest_error(
-                    path,
-                    "descriptor manifest missing identity private key",
-                ))
-            }
-            None => Ok(None),
-        }
+                    format!("failed to parse descriptor manifest JSON: {err}"),
+                )
+            })
+        })();
+        bytes.clear();
+        let value = SensitiveManifestJson(value?);
+        parse_manifest_secrets_v1(&value.0).map_err(|message| manifest_error(path, message))
     }
 }
-
+struct SensitiveManifestJson(norito::json::Value);
+impl Drop for SensitiveManifestJson {
+    fn drop(&mut self) {
+        clear_manifest_json_strings(&mut self.0);
+    }
+}
+fn clear_manifest_json_strings(value: &mut norito::json::Value) {
+    use norito::json::Value;
+    match value {
+        Value::String(string) => {
+            let len = string.len();
+            let mut bytes = std::mem::take(string).into_bytes();
+            bytes.resize(bytes.capacity(), 0);
+            zeroize::Zeroize::zeroize(bytes.as_mut_slice());
+            bytes.truncate(len);
+            *string = String::from_utf8(bytes).expect("zeroized string bytes are valid UTF-8");
+        }
+        Value::Array(values) => {
+            for value in values {
+                clear_manifest_json_strings(value);
+            }
+        }
+        Value::Object(values) => {
+            for value in values.values_mut() {
+                clear_manifest_json_strings(value);
+            }
+        }
+        _ => {}
+    }
+}
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
 fn manifest_error(path: &Path, message: impl Into<String>) -> ConfigError {
     ConfigError::DescriptorManifest {
         path: path.to_path_buf(),
         message: message.into(),
     }
 }
-
-fn decode_manifest_identity_seed(hex_value: &str) -> Result<[u8; 32], String> {
-    let decoded =
-        hex::decode(hex_value).map_err(|err| format!("identity private key hex invalid: {err}"))?;
-    if decoded.len() != 32 {
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+fn require_exact_manifest_fields(
+    object: &norito::json::Map,
+    object_name: &str,
+    required: &[&str],
+) -> Result<(), String> {
+    if let Some(field) = object
+        .keys()
+        .find(|field| !required.contains(&field.as_str()))
+    {
         return Err(format!(
-            "identity private key hex must decode to 32 bytes (got {})",
-            decoded.len()
+            "descriptor manifest {object_name} contains unknown field `{field}`"
         ));
     }
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&decoded);
+    if let Some(field) = required.iter().find(|field| !object.contains_key(**field)) {
+        return Err(format!(
+            "descriptor manifest {object_name} is missing required field `{field}`"
+        ));
+    }
+    Ok(())
+}
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+fn parse_manifest_secrets_v1(value: &norito::json::Value) -> Result<ManifestSecrets, String> {
+    let root = value
+        .as_object()
+        .ok_or_else(|| "descriptor manifest root must be a JSON object".to_owned())?;
+    require_exact_manifest_fields(root, "root", &["version", "identity"])?;
+    if root.get("version").and_then(norito::json::Value::as_u64) != Some(1) {
+        return Err("descriptor manifest `version` must be the integer 1".to_owned());
+    }
+    let identity = root
+        .get("identity")
+        .and_then(norito::json::Value::as_object)
+        .ok_or_else(|| "descriptor manifest `identity` must be a JSON object".to_owned())?;
+    require_exact_manifest_fields(
+        identity,
+        "identity",
+        &["ed25519_private_key_hex", "mldsa65_private_key_hex"],
+    )?;
+    let ed25519_hex = identity
+        .get("ed25519_private_key_hex")
+        .and_then(norito::json::Value::as_str)
+        .ok_or_else(|| {
+            "descriptor manifest `identity.ed25519_private_key_hex` must be a string".to_owned()
+        })?;
+    let mldsa65_hex = identity
+        .get("mldsa65_private_key_hex")
+        .and_then(norito::json::Value::as_str)
+        .ok_or_else(|| {
+            "descriptor manifest `identity.mldsa65_private_key_hex` must be a string".to_owned()
+        })?;
+    let mut secrets = ManifestSecrets {
+        ed25519_private_key: decode_manifest_identity_seed(ed25519_hex)?,
+        mldsa65_private_key: Vec::new(),
+    };
+    // Install the Ed25519 seed in its drop-scrubbing owner before the second
+    // fallible decode so an invalid ML-DSA key cannot leave the seed in an
+    // ordinary partially initialized stack value.
+    secrets.mldsa65_private_key = decode_manifest_mldsa65_private_key(mldsa65_hex)?;
+    Ok(secrets)
+}
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+fn require_canonical_lowercase_hex(hex_value: &str, field: &str) -> Result<(), String> {
+    if !hex_value
+        .as_bytes()
+        .iter()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+    {
+        return Err(format!(
+            "{field} must use canonical lowercase hexadecimal without whitespace or prefixes"
+        ));
+    }
+    Ok(())
+}
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+fn decode_manifest_identity_seed(
+    hex_value: &str,
+) -> Result<[u8; ED25519_IDENTITY_SEED_LEN_V1], String> {
+    let expected_hex_len = ED25519_IDENTITY_SEED_LEN_V1 * 2;
+    if hex_value.len() != expected_hex_len {
+        return Err(format!(
+            "identity.ed25519_private_key_hex must contain exactly {expected_hex_len} hex characters (got {})",
+            hex_value.len()
+        ));
+    }
+    require_canonical_lowercase_hex(hex_value, "identity.ed25519_private_key_hex")?;
+    let mut seed = [0u8; ED25519_IDENTITY_SEED_LEN_V1];
+    if let Err(err) = hex::decode_to_slice(hex_value, &mut seed) {
+        zeroize::Zeroize::zeroize(&mut seed);
+        return Err(format!(
+            "identity.ed25519_private_key_hex is invalid: {err}"
+        ));
+    }
+    if seed.iter().all(|byte| *byte == 0) {
+        zeroize::Zeroize::zeroize(&mut seed);
+        return Err("identity.ed25519_private_key_hex must not be all zero".to_owned());
+    }
     Ok(seed)
 }
-
-fn decode_manifest_ml_kem_key(
-    hex_value: &str,
-    expected_len: usize,
-    field: &str,
-) -> Result<Vec<u8>, String> {
-    let decoded = hex::decode(hex_value).map_err(|err| format!("{field} invalid: {err}"))?;
-    if decoded.len() != expected_len {
+#[cfg_attr(not(feature = "runtime"), allow(dead_code, reason = "TODO: runtime"))]
+fn decode_manifest_mldsa65_private_key(hex_value: &str) -> Result<Vec<u8>, String> {
+    let field = "identity.mldsa65_private_key_hex";
+    let expected_len = MlDsaSuite::MlDsa65.secret_key_len();
+    let expected_hex_len = expected_len
+        .checked_mul(2)
+        .expect("ML-DSA-65 private-key length fits usize");
+    if hex_value.len() != expected_hex_len {
         return Err(format!(
-            "{field} must decode to {expected_len} bytes (got {})",
-            decoded.len()
+            "{field} must contain exactly {expected_hex_len} hex characters (got {})",
+            hex_value.len()
         ));
     }
-    Ok(decoded)
-}
-
-fn extract_manifest_identity_private_key(value: &norito::json::Value) -> Option<&str> {
-    use norito::json::Value;
-
-    match value {
-        Value::Object(map) => {
-            if let Some(hex) = map.get("identity_private_key_hex").and_then(Value::as_str) {
-                return Some(hex);
-            }
-            if let Some(identity) = map.get("identity").and_then(Value::as_object) {
-                if let Some(hex) = identity
-                    .get("ed25519_private_key_hex")
-                    .and_then(Value::as_str)
-                {
-                    return Some(hex);
-                }
-                if let Some(hex) = identity.get("private_key_hex").and_then(Value::as_str) {
-                    return Some(hex);
-                }
-            }
-            if let Some(relay) = map.get("relay").and_then(Value::as_object)
-                && let Some(identity) = relay.get("identity").and_then(Value::as_object)
-            {
-                if let Some(hex) = identity
-                    .get("ed25519_private_key_hex")
-                    .and_then(Value::as_str)
-                {
-                    return Some(hex);
-                }
-                if let Some(hex) = identity.get("private_key_hex").and_then(Value::as_str) {
-                    return Some(hex);
-                }
-            }
-            for child in map.values() {
-                if let Some(hex) = extract_manifest_identity_private_key(child) {
-                    return Some(hex);
-                }
-            }
-            None
-        }
-        Value::Array(array) => array
-            .iter()
-            .find_map(|item| extract_manifest_identity_private_key(item)),
-        _ => None,
+    require_canonical_lowercase_hex(hex_value, field)?;
+    let mut decoded = SensitiveReadBuffer(vec![0; expected_len]);
+    hex::decode_to_slice(hex_value, &mut decoded.0)
+        .map_err(|err| format!("{field} is invalid: {err}"))?;
+    if decoded.0.iter().all(|byte| *byte == 0) {
+        return Err(format!("{field} must not be all zero"));
     }
+    PrivateKey::from_bytes(Algorithm::MlDsa, &decoded.0)
+        .map_err(|err| format!("{field} does not encode a valid ML-DSA-65 private key: {err}"))?;
+    Ok(decoded.into_vec())
 }
-
-fn extract_manifest_ml_kem_hex(value: &norito::json::Value) -> (Option<&str>, Option<&str>) {
-    use norito::json::Value;
-
-    match value {
-        Value::Object(map) => {
-            let mut private = map.get("ml_kem_private_key_hex").and_then(Value::as_str);
-            let mut public = map.get("ml_kem_public_hex").and_then(Value::as_str);
-            if let Some(identity) = map.get("identity").and_then(Value::as_object) {
-                if private.is_none() {
-                    private = identity
-                        .get("ml_kem_private_key_hex")
-                        .and_then(Value::as_str);
-                }
-                if public.is_none() {
-                    public = identity.get("ml_kem_public_hex").and_then(Value::as_str);
-                }
-            }
-            if private.is_some() || public.is_some() {
-                return (private, public);
-            }
-            for child in map.values() {
-                let (child_private, child_public) = extract_manifest_ml_kem_hex(child);
-                if child_private.is_some() || child_public.is_some() {
-                    return (child_private, child_public);
-                }
-            }
-            (None, None)
-        }
-        Value::Array(array) => {
-            for item in array {
-                let (child_private, child_public) = extract_manifest_ml_kem_hex(item);
-                if child_private.is_some() || child_public.is_some() {
-                    return (child_private, child_public);
-                }
-            }
-            (None, None)
-        }
-        _ => (None, None),
-    }
-}
-
 /// Relay configuration structure loaded from a JSON file.
 #[derive(Debug, Clone, JsonDeserialize, JsonSerialize)]
 pub struct RelayConfig {
@@ -2681,6 +3827,12 @@ pub struct RelayConfig {
     pub listen: String,
     /// Optional admin HTTP interface address.
     pub admin_listen: Option<String>,
+    /// File containing the bearer token for protected admin routes.
+    ///
+    /// Every enabled admin listener requires this file and must bind to a loopback address. Remote
+    /// observability must use a separately secured proxy or sidecar.
+    #[norito(default)]
+    pub admin_auth_token_path: Option<PathBuf>,
     /// TLS settings for the QUIC endpoint.
     pub tls: Option<TlsConfig>,
     /// Proof-of-work admission configuration.
@@ -2714,23 +3866,117 @@ pub struct RelayConfig {
     pub constant_rate_profile: ConstantRateProfileName,
 }
 
+fn reject_retired_config_fields(value: &norito::json::Value) -> Result<(), ConfigError> {
+    if value
+        .as_object()
+        .and_then(|root| root.get("guard_directory"))
+        .and_then(norito::json::Value::as_object)
+        .is_some_and(|guard| guard.contains_key("allow_missing_entry"))
+    {
+        return Err(ConfigError::JsonAdmission(
+            "retired configuration field `guard_directory.allow_missing_entry` is not accepted; a configured directory always requires exact authenticated relay membership"
+                .to_owned(),
+        ));
+    }
+    if value
+        .as_object()
+        .and_then(|root| root.get("tls"))
+        .and_then(norito::json::Value::as_object)
+        .is_some_and(|tls| tls.contains_key("self_signed_subject"))
+    {
+        return Err(ConfigError::JsonAdmission(
+            "retired configuration field `tls.self_signed_subject` is not accepted; production relays require a pinned operator certificate and the self-signed path is test-only"
+                .to_owned(),
+        ));
+    }
+    const RETIRED_FIELDS: &[(&[&str], &str)] = &[
+        (&["handshake"], "identity_private_key_hex"),
+        (&["vpn"], "helper_ticket_secret_hex"),
+        (&["vpn"], "backend_bootstrap_secret_hex"),
+        (&["compliance"], "hash_salt_hex"),
+        (&["pow", "token"], "issuer_secret_key_hex"),
+        (&["pow", "token"], "issuer_secret_key_path"),
+    ];
+
+    for &(object_path, field) in RETIRED_FIELDS {
+        let mut current = value;
+        let mut present = true;
+        for segment in object_path {
+            let Some(next) = current.as_object().and_then(|object| object.get(*segment)) else {
+                present = false;
+                break;
+            };
+            current = next;
+        }
+        if present
+            && current
+                .as_object()
+                .is_some_and(|object| object.contains_key(field))
+        {
+            return Err(ConfigError::JsonAdmission(format!(
+                "retired secret-bearing configuration field `{}.{field}` is not accepted",
+                object_path.join(".")
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl RelayConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        let data = fs::read(path.as_ref())?;
-        let mut config: RelayConfig = json::from_slice(&data)?;
-        config.validate()?;
-        Ok(config)
+        let mut data = read_bounded_trusted_config_file(
+            path.as_ref(),
+            RELAY_CONFIG_JSON_MAX_BYTES_V1,
+            "relay configuration JSON",
+        )?;
+        let result = (|| {
+            json::preflight_slice(&data, relay_config_json_preflight_limits_v1())
+                .map_err(|error| ConfigError::JsonAdmission(error.to_string()))?;
+            let value =
+                norito::with_decode_limits_scope(RELAY_CONFIG_JSON_DECODE_LIMITS_V1, || {
+                    json::from_slice(&data)
+                })?;
+            let value = SensitiveManifestJson(value);
+            reject_retired_config_fields(&value.0)?;
+            let mut config: RelayConfig =
+                norito::with_decode_limits_scope(RELAY_CONFIG_JSON_DECODE_LIMITS_V1, || {
+                    json::from_slice(&data)
+                })?;
+            config.validate()?;
+            Ok(config)
+        })();
+        data.fill(0);
+        std::hint::black_box(data.as_mut_slice());
+        result
     }
-
     pub fn validate(&mut self) -> Result<(), ConfigError> {
         let tls = self.tls.get_or_insert_with(TlsConfig::default);
         tls.validate()?;
-
         self.listen_addr()?;
-        if self.admin_listen.is_some() {
-            self.admin_addr()?;
+        let admin_addr = self.admin_addr()?;
+        match (admin_addr, self.admin_auth_token_path.as_ref()) {
+            (None, Some(_)) => {
+                return Err(ConfigError::Admin(
+                    "admin_auth_token_path requires admin_listen".to_string(),
+                ));
+            }
+            (Some(addr), _) if !addr.ip().is_loopback() => {
+                return Err(ConfigError::Admin(
+                    "admin_listen must use a loopback address; expose observability through a separately authenticated and encrypted proxy".to_string(),
+                ));
+            }
+            (Some(_), None) => {
+                return Err(ConfigError::Admin(
+                    "admin_listen requires admin_auth_token_path".to_string(),
+                ));
+            }
+            (_, Some(path)) if path.as_os_str().is_empty() => {
+                return Err(ConfigError::Admin(
+                    "admin_auth_token_path must not be empty".to_string(),
+                ));
+            }
+            _ => {}
         }
-
         if self.pow.is_none() {
             self.pow = Some(PowConfig::default());
         }
@@ -2747,7 +3993,7 @@ impl RelayConfig {
             self.congestion = Some(CongestionConfig::default());
         }
         if let Some(congestion) = self.congestion.as_mut() {
-            congestion.apply_defaults();
+            congestion.validate()?;
         }
         if self.compliance.is_none() {
             self.compliance = Some(ComplianceConfig::default());
@@ -2759,7 +4005,9 @@ impl RelayConfig {
             self.incentives = Some(IncentiveLogConfig::default());
         }
         if let Some(incentives) = self.incentives.as_mut() {
-            incentives.apply_defaults();
+            incentives
+                .validate()
+                .map_err(|error| ConfigError::Incentive(error.to_string()))?;
         }
         if self.handshake.is_none() {
             self.handshake = Some(HandshakePolicy::default());
@@ -2778,21 +4026,98 @@ impl RelayConfig {
             guard.apply_defaults()?;
         }
         if let Some(constant_rate) = self.constant_rate_capability.as_ref() {
+            if constant_rate.enabled
+                && constant_rate.strict
+                && self.constant_rate_profile != ConstantRateProfileName::Core
+            {
+                return Err(ConfigError::ConstantRateCapability(format!(
+                    "strict constant-rate mode requires constant_rate_profile `core` (5 ms); configured profile `{}` is not compatible",
+                    self.constant_rate_profile
+                )));
+            }
             constant_rate.validate()?;
         }
         self.exit_routing.validate()?;
         if let Some(vpn) = self.vpn.as_mut() {
             vpn.validate()?;
         }
-
+        if self.vpn.as_ref().is_some_and(|vpn| vpn.enabled) {
+            if self.mode != RelayMode::Exit {
+                return Err(ConfigError::Vpn(
+                    "vpn.enabled requires relay mode Exit".to_owned(),
+                ));
+            }
+            let tls = self
+                .tls
+                .as_ref()
+                .expect("TLS defaults applied before VPN validation");
+            if tls.certificate_path.is_none() || tls.private_key_path.is_none() {
+                return Err(ConfigError::Vpn(
+                    "vpn.enabled requires persistent tls.certificate_path and tls.private_key_path"
+                        .to_owned(),
+                ));
+            }
+            let policy = self
+                .handshake
+                .as_ref()
+                .expect("handshake defaults applied before VPN validation");
+            if policy.certificate.is_none() {
+                return Err(ConfigError::Vpn(
+                    "vpn.enabled requires a verified handshake.certificate bundle".to_owned(),
+                ));
+            }
+            if policy.descriptor_manifest_path.is_none() {
+                return Err(ConfigError::Vpn(
+                    "vpn.enabled requires a persistent relay identity key".to_owned(),
+                ));
+            }
+            self.guard_directory.as_ref().ok_or_else(|| {
+                ConfigError::Vpn(
+                    "vpn.enabled requires an authenticated guard_directory snapshot".to_owned(),
+                )
+            })?;
+        }
+        #[cfg(not(test))]
+        self.validate_production_transport()?;
         Ok(())
     }
-
+    fn validate_production_transport(&self) -> Result<(), ConfigError> {
+        let tls = self
+            .tls
+            .as_ref()
+            .expect("TLS defaults are applied before production validation");
+        if tls.certificate_path.is_none() || tls.private_key_path.is_none() {
+            return Err(ConfigError::TlsPaths(
+                "production relays require tls.certificate_path and tls.private_key_path"
+                    .to_owned(),
+            ));
+        }
+        let handshake = self
+            .handshake
+            .as_ref()
+            .expect("handshake defaults are applied before production validation");
+        if handshake.certificate.is_none() {
+            return Err(ConfigError::Handshake(
+                "production relays require a dual-signed handshake.certificate bundle".to_owned(),
+            ));
+        }
+        if handshake.descriptor_manifest_path.is_none() {
+            return Err(ConfigError::Handshake(
+                "production relays require a private handshake.descriptor_manifest_path".to_owned(),
+            ));
+        }
+        if self.guard_directory.is_none() {
+            return Err(ConfigError::GuardDirectory(
+                "production relays require an authenticated guard_directory snapshot and exact relay membership"
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    }
     pub fn listen_addr(&self) -> Result<SocketAddr, ConfigError> {
         SocketAddr::from_str(&self.listen)
             .map_err(|_| ConfigError::InvalidAddress("listen".to_string(), self.listen.clone()))
     }
-
     pub fn admin_addr(&self) -> Result<Option<SocketAddr>, ConfigError> {
         match &self.admin_listen {
             Some(value) => SocketAddr::from_str(value).map(Some).map_err(|_| {
@@ -2801,85 +4126,66 @@ impl RelayConfig {
             None => Ok(None),
         }
     }
-
+    pub fn admin_auth_token_path(&self) -> Option<&Path> {
+        self.admin_auth_token_path.as_deref()
+    }
     pub fn certificate_path(&self) -> Option<&Path> {
         self.tls
             .as_ref()
             .and_then(|tls| tls.certificate_path.as_deref())
     }
-
     pub fn private_key_path(&self) -> Option<&Path> {
         self.tls
             .as_ref()
             .and_then(|tls| tls.private_key_path.as_deref())
     }
-
     pub fn guard_directory_config(&self) -> Option<&GuardDirectoryConfig> {
         self.guard_directory.as_ref()
     }
-
-    pub fn self_signed_subject(&self) -> &str {
-        self.tls
-            .as_ref()
-            .map(TlsConfig::subject_or_default)
-            .unwrap_or(DEFAULT_SELF_SIGNED_SUBJECT)
-    }
-
     pub fn pow_config(&self) -> &PowConfig {
         self.pow
             .as_ref()
             .expect("pow defaults applied during validation")
     }
-
     pub fn padding_config(&self) -> &PaddingConfig {
         self.padding
             .as_ref()
             .expect("padding defaults applied during validation")
     }
-
-    #[allow(dead_code)]
     pub fn congestion_config(&self) -> &CongestionConfig {
         self.congestion
             .as_ref()
             .expect("congestion defaults applied during validation")
     }
-
     pub fn compliance_config(&self) -> &ComplianceConfig {
         self.compliance
             .as_ref()
             .expect("compliance defaults applied during validation")
     }
-
     pub fn handshake_policy(&self) -> &HandshakePolicy {
         self.handshake
             .as_ref()
             .expect("handshake defaults applied during validation")
     }
-
     pub fn incentive_log_config(&self) -> &IncentiveLogConfig {
         self.incentives
             .as_ref()
             .expect("incentive defaults applied during validation")
     }
-
     pub fn exit_routing_config(&self) -> &ExitRoutingConfig {
         &self.exit_routing
     }
-
     pub fn vpn_config(&self) -> Option<&VpnConfig> {
         self.vpn.as_ref()
     }
-
     pub fn privacy_config(&self) -> &PrivacyTelemetryConfig {
         self.privacy
             .as_ref()
             .expect("privacy defaults applied during validation")
     }
-
     pub fn constant_rate_profile(&self) -> ConstantRateProfileName {
         self.constant_rate_profile
     }
-
     pub fn constant_rate_capability(&self) -> Option<capability::ConstantRateCapability> {
         self.constant_rate_capability
             .as_ref()
@@ -2887,7 +4193,14 @@ impl RelayConfig {
             .map(ConstantRateCapabilityConfig::capability)
     }
 }
-
+fn validate_grease_value_len(typ: u16, len: usize) -> Result<(), ConfigError> {
+    if len > usize::from(u16::MAX) {
+        return Err(ConfigError::Handshake(format!(
+            "GREASE type {typ:04x} value length {len} exceeds u16::MAX"
+        )));
+    }
+    Ok(())
+}
 /// Errors surfaced while parsing or validating configuration.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -2895,8 +4208,12 @@ pub enum ConfigError {
     Io(#[from] std::io::Error),
     #[error("failed to parse configuration JSON: {0}")]
     Json(#[from] json::Error),
+    #[error("configuration JSON admission failed: {0}")]
+    JsonAdmission(String),
     #[error("invalid socket address for `{0}`: `{1}`")]
     InvalidAddress(String, String),
+    #[error("invalid admin listener configuration: {0}")]
+    Admin(String),
     #[error("invalid TLS configuration: {0}")]
     TlsPaths(String),
     #[error("invalid hex value for `{field}`: {kind}")]
@@ -2911,12 +4228,14 @@ pub enum ConfigError {
     Compliance(String),
     #[error("puzzle configuration error: {0}")]
     Puzzle(String),
+    #[error("admission quota configuration error: {0}")]
+    Quota(String),
     #[error("token configuration error: {0}")]
     Token(String),
     #[error("exit routing configuration error: {0}")]
     Routing(String),
-    #[error("replay filter configuration error: {0}")]
-    ReplayFilter(String),
+    #[error("ticket replay store error: {0}")]
+    TicketReplayStore(String),
     #[error("emergency throttle configuration error: {0}")]
     EmergencyThrottle(String),
     #[error("privacy telemetry configuration error: {0}")]
@@ -2925,1140 +4244,30 @@ pub enum ConfigError {
     Padding(String),
     #[error("constant-rate capability configuration error: {0}")]
     ConstantRateCapability(String),
+    #[error("congestion configuration error: {0}")]
+    Congestion(String),
+    #[error("incentive configuration error: {0}")]
+    Incentive(String),
     #[error("guard directory configuration error: {0}")]
     GuardDirectory(String),
     #[error("vpn configuration error: {0}")]
     Vpn(String),
 }
-
 pub(crate) fn parse_kem_id(id: &str) -> Option<capability::KemId> {
     match id {
-        "classic" => Some(capability::KemId::Classic),
+        "ml-kem-512" => Some(capability::KemId::MlKem512),
         "ml-kem-768" => Some(capability::KemId::MlKem768),
         "ml-kem-1024" => Some(capability::KemId::MlKem1024),
         _ => None,
     }
 }
-
 pub(crate) fn parse_signature_id(id: &str) -> Option<capability::SignatureId> {
     match id {
-        "ed25519" => Some(capability::SignatureId::Ed25519),
         "dilithium3" => Some(capability::SignatureId::Dilithium3),
-        "falcon512" => Some(capability::SignatureId::Falcon512),
         _ => None,
     }
 }
-
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use hex::FromHex;
-    use tempfile::NamedTempFile;
-
-    use super::*;
-    use crate::vpn::VpnOverlay;
-
-    fn write_config(json: &str) -> PathBuf {
-        let file = NamedTempFile::new().expect("create temp file");
-        std::fs::write(file.path(), json).expect("write config");
-        file.into_temp_path().keep().expect("persist temp file")
-    }
-
-    fn write_manifest(json: &str) -> NamedTempFile {
-        let file = NamedTempFile::new().expect("create manifest file");
-        std::fs::write(file.path(), json).expect("write manifest");
-        file
-    }
-
-    #[test]
-    fn manifest_with_ml_kem_keys_loads() {
-        let private_hex = "aa".repeat(ML_KEM_768_SECRET_LEN);
-        let public_hex = "bb".repeat(ML_KEM_768_PUBLIC_LEN);
-        let manifest_json = format!(
-            r#"{{
-                "version": 1,
-                "identity": {{
-                    "ed25519_private_key_hex": "{seed}",
-                    "ml_kem_private_key_hex": "{private_hex}",
-                    "ml_kem_public_hex": "{public_hex}"
-                }}
-            }}"#,
-            seed = "11".repeat(32),
-            private_hex = private_hex,
-            public_hex = public_hex,
-        );
-        let manifest = write_manifest(&manifest_json);
-        let manifest_path = manifest.path().display().to_string();
-        let manifest_json_path = format!("{manifest_path:?}");
-        let config_json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {{ "descriptor_manifest_path": {manifest_json_path} }}
-            }}"#
-        );
-        let config_path = write_config(&config_json);
-        let cfg = RelayConfig::load(config_path).expect("load config");
-        let policy = cfg.handshake_policy();
-
-        let secrets = policy
-            .manifest_secrets()
-            .expect("manifest secrets")
-            .expect("secrets expected");
-        assert!(secrets.identity_private_key.is_some());
-        assert_eq!(
-            secrets.ml_kem_private_key.as_ref().map(Vec::len),
-            Some(ML_KEM_768_SECRET_LEN)
-        );
-        assert_eq!(
-            secrets.ml_kem_public_key.as_ref().map(Vec::len),
-            Some(ML_KEM_768_PUBLIC_LEN)
-        );
-
-        let ml_kem = policy
-            .ml_kem_keys_from_manifest()
-            .expect("ml-kem keys")
-            .expect("ml-kem keypair expected");
-        assert_eq!(ml_kem.private.len(), ML_KEM_768_SECRET_LEN);
-        assert_eq!(ml_kem.public.len(), ML_KEM_768_PUBLIC_LEN);
-    }
-
-    #[test]
-    fn manifest_requires_complete_ml_kem_pair() {
-        let manifest_json = format!(
-            r#"{{
-                "version": 1,
-                "identity": {{
-                    "ed25519_private_key_hex": "{seed}",
-                    "ml_kem_public_hex": "{public_hex}"
-                }}
-            }}"#,
-            seed = "22".repeat(32),
-            public_hex = "cc".repeat(ML_KEM_768_PUBLIC_LEN),
-        );
-        let manifest = write_manifest(&manifest_json);
-        let manifest_path = manifest.path().display().to_string();
-        let manifest_json_path = format!("{manifest_path:?}");
-        let config_json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {{ "descriptor_manifest_path": {manifest_json_path} }}
-            }}"#
-        );
-        let config_path = write_config(&config_json);
-        let cfg = RelayConfig::load(config_path).expect("load config");
-        let policy = cfg.handshake_policy();
-
-        let err = policy
-            .ml_kem_keys_from_manifest()
-            .expect_err("expected manifest error");
-        match err {
-            ConfigError::DescriptorManifest { message, .. } => {
-                assert!(
-                    message.contains("ml_kem_private_key_hex")
-                        && message.contains("ml_kem_public_hex"),
-                    "unexpected error message: {message}"
-                );
-            }
-            other => panic!("unexpected error {other:?}"),
-        }
-    }
-
-    #[test]
-    fn load_self_signed_config() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "admin_listen": "127.0.0.1:0",
-                "tls": {},
-                "pow": { "required": true, "difficulty": 18 },
-                "padding": { "cell_size": 1024, "max_idle_millis": 150 }
-            }
-        "#;
-        let path = write_config(json);
-        let cfg = RelayConfig::load(path).expect("load config");
-
-        assert_eq!(cfg.mode, RelayMode::Entry);
-        assert_eq!(cfg.listen_addr().unwrap().port(), 0);
-        assert!(cfg.pow_config().required);
-        assert_eq!(cfg.pow_config().difficulty, 18);
-        assert_eq!(cfg.pow_config().max_future_skew_secs, 300);
-        assert_eq!(cfg.pow_config().min_ticket_ttl_secs, 30);
-        assert_eq!(cfg.self_signed_subject(), DEFAULT_SELF_SIGNED_SUBJECT);
-        assert_eq!(cfg.padding_config().cell_size, 1024);
-        assert_eq!(cfg.padding_config().max_idle_millis, 150);
-        assert_eq!(
-            cfg.padding_config().global_rate_limit_bytes_per_sec,
-            PaddingConfig::default_global_rate_limit_bytes_per_sec()
-        );
-        assert_eq!(
-            cfg.padding_config().burst_bytes,
-            PaddingConfig::default_burst_bytes()
-        );
-        assert_eq!(cfg.congestion_config().max_circuits_per_client, 8);
-        assert_eq!(cfg.congestion_config().handshake_cooldown_millis, 200);
-        assert!(!cfg.compliance_config().enable);
-        assert_eq!(cfg.compliance_config().max_log_bytes, 64 * 1024 * 1024);
-        assert_eq!(cfg.compliance_config().max_backup_files, 5);
-        assert!(cfg.compliance_config().pipeline_spool_dir().is_none());
-        assert!(!cfg.incentive_log_config().enable);
-        assert!(cfg.incentive_log_config().spool_dir.is_none());
-    }
-
-    #[test]
-    fn padding_cell_size_must_be_non_zero() {
-        let json = r#"
-            {
-                "mode": "Middle",
-                "listen": "127.0.0.1:0",
-                "pow": { "required": true, "difficulty": 18 },
-                "padding": { "cell_size": 0, "max_idle_millis": 200 }
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("validation must fail");
-        match err {
-            ConfigError::Padding(message) => {
-                assert!(
-                    message.contains("non-zero"),
-                    "unexpected padding error: {message}"
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn padding_cell_size_must_fit_ipv6_mtu() {
-        let max = PaddingConfig::max_cell_size_bytes();
-        let invalid = u32::from(max) + 1;
-        let json = format!(
-            r#"{{
-                "mode": "Middle",
-                "listen": "127.0.0.1:0",
-                "pow": {{ "required": true, "difficulty": 18 }},
-                "padding": {{ "cell_size": {invalid}, "max_idle_millis": 200 }}
-            }}"#
-        );
-        let path = write_config(&json);
-        let err = RelayConfig::load(path).expect_err("validation must fail");
-        match err {
-            ConfigError::Padding(message) => {
-                assert!(
-                    message.contains("MTU-safe"),
-                    "unexpected padding error: {message}"
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn padding_cell_size_clamps_to_limit() {
-        let max = PaddingConfig::max_cell_size_bytes();
-        assert_eq!(PaddingConfig::clamp_cell_size(max), max);
-        let invalid = max.saturating_add(1);
-        assert_eq!(PaddingConfig::clamp_cell_size(invalid), max);
-        assert_eq!(PaddingConfig::clamp_cell_size(0), 0);
-    }
-
-    #[test]
-    fn constant_rate_capability_rejects_future_versions() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "pow": { "required": true, "difficulty": 18 },
-                "constant_rate_capability": { "enabled": true, "version": 2, "strict": true }
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("validation must fail");
-        match err {
-            ConfigError::ConstantRateCapability(message) => {
-                assert!(
-                    message.contains("version"),
-                    "unexpected constant-rate capability error: {message}"
-                );
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn constant_rate_capability_returns_none_when_disabled() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "pow": { "required": true, "difficulty": 18 },
-                "constant_rate_capability": { "enabled": false, "strict": true }
-            }
-        "#;
-        let path = write_config(json);
-        let cfg = RelayConfig::load(path).expect("load config");
-        assert!(cfg.constant_rate_capability().is_none());
-    }
-
-    #[test]
-    fn incentive_log_defaults_when_enabled() {
-        let mut cfg = RelayConfig {
-            mode: RelayMode::Entry,
-            listen: "127.0.0.1:0".to_owned(),
-            admin_listen: None,
-            tls: None,
-            pow: None,
-            padding: None,
-            handshake: None,
-            congestion: None,
-            compliance: None,
-            incentives: Some(IncentiveLogConfig {
-                enable: true,
-                spool_dir: None,
-            }),
-            exit_routing: ExitRoutingConfig::default(),
-            vpn: None,
-            privacy: None,
-            guard_directory: None,
-            constant_rate_capability: None,
-            constant_rate_profile: ConstantRateProfileName::Core,
-        };
-        cfg.validate().expect("validate config");
-        let incentives = cfg.incentive_log_config();
-        assert!(incentives.enable);
-        assert!(incentives.spool_dir.is_some());
-    }
-
-    #[test]
-    fn exit_routing_validation_rejects_plain_http() {
-        let mut routing = ExitRoutingConfig {
-            norito_stream: Some(NoritoStreamRoutingConfig {
-                torii_ws_url: "http://localhost:8080/ws".into(),
-                connect_timeout_millis: 0,
-                padding_target_millis: 0,
-                gar_category_read_only: None,
-                gar_category_authenticated: None,
-                spool_dir: None,
-                route_refresh_secs: 0,
-            }),
-            ..ExitRoutingConfig::default()
-        };
-        let err = routing.validate().expect_err("validation must fail");
-        match err {
-            ConfigError::Routing(message) => {
-                assert!(
-                    message.contains("ws://"),
-                    "unexpected routing error message: {message}"
-                );
-            }
-            other => panic!("unexpected error {other:?}"),
-        }
-    }
-
-    #[test]
-    fn exit_routing_validation_rejects_kaigi_plain_http() {
-        let mut routing = ExitRoutingConfig {
-            kaigi_stream: Some(KaigiStreamRoutingConfig {
-                hub_ws_url: "http://localhost:9090/ws".into(),
-                connect_timeout_millis: 0,
-                gar_category_public: None,
-                gar_category_authenticated: None,
-                spool_dir: None,
-                route_refresh_secs: 0,
-            }),
-            ..ExitRoutingConfig::default()
-        };
-        let err = routing.validate().expect_err("validation must fail");
-        match err {
-            ConfigError::Routing(message) => {
-                assert!(
-                    message.contains("ws://"),
-                    "unexpected routing error message: {message}"
-                );
-            }
-            other => panic!("unexpected error {other:?}"),
-        }
-    }
-
-    #[test]
-    fn puzzle_config_disabled_returns_none() {
-        let mut pow = PowConfig {
-            puzzle: Some(PuzzleConfig {
-                enabled: false,
-                memory_kib: 0,
-                time_cost: 0,
-                lanes: 0,
-            }),
-            ..PowConfig::default()
-        };
-        pow.apply_defaults().expect("defaults");
-        let base = pow::Parameters::new(16, Duration::from_secs(60), Duration::from_secs(10));
-        assert!(pow.puzzle_parameters(&base).expect("parameters").is_none());
-    }
-
-    #[test]
-    fn quotas_for_mode_honours_overrides() {
-        let mut pow = PowConfig {
-            quotas: QuotaConfig {
-                per_remote_burst: 100,
-                per_remote_window_secs: 45,
-                per_descriptor_burst: 80,
-                per_descriptor_window_secs: 35,
-                cooldown_secs: 15,
-                max_entries: 2048,
-            },
-            quotas_per_mode: Some(HopQuotaOverrides {
-                entry: Some(QuotaConfig {
-                    per_remote_burst: 5,
-                    per_remote_window_secs: 30,
-                    per_descriptor_burst: 0,
-                    per_descriptor_window_secs: 0,
-                    cooldown_secs: 9,
-                    max_entries: 1024,
-                }),
-                middle: None,
-                exit: Some(QuotaConfig {
-                    per_remote_burst: 70,
-                    per_remote_window_secs: 0,
-                    per_descriptor_burst: 20,
-                    per_descriptor_window_secs: 0,
-                    cooldown_secs: 0,
-                    max_entries: 0,
-                }),
-            }),
-            ..PowConfig::default()
-        };
-        pow.apply_defaults().expect("pow defaults");
-
-        let entry = pow.quotas_for_mode(RelayMode::Entry);
-        assert_eq!(entry.per_remote_burst, 5);
-        assert_eq!(entry.per_remote_window_secs, 30);
-        assert_eq!(entry.per_descriptor_burst, 0);
-        assert_eq!(entry.cooldown_secs, 9);
-        assert_eq!(entry.max_entries, 1024);
-
-        let middle = pow.quotas_for_mode(RelayMode::Middle);
-        assert_eq!(middle.per_remote_burst, 100);
-        assert_eq!(middle.per_remote_window_secs, 45);
-        assert_eq!(middle.cooldown_secs, 15);
-        assert_eq!(middle.max_entries, 2048);
-
-        let exit = pow.quotas_for_mode(RelayMode::Exit);
-        assert_eq!(exit.per_remote_burst, 70);
-        assert_eq!(
-            exit.per_remote_window_secs,
-            QuotaConfig::default_per_remote_window_secs()
-        );
-        assert_eq!(
-            exit.per_descriptor_window_secs,
-            QuotaConfig::default_per_descriptor_window_secs()
-        );
-        assert_eq!(exit.cooldown_secs, QuotaConfig::default_cooldown_secs());
-        assert_eq!(exit.max_entries, QuotaConfig::default_max_entries());
-        assert_eq!(exit.per_descriptor_burst, 20);
-    }
-
-    #[test]
-    fn puzzle_config_rejects_invalid_values() {
-        let mut pow = PowConfig {
-            puzzle: Some(PuzzleConfig {
-                enabled: true,
-                memory_kib: 1024,
-                time_cost: 0,
-                lanes: 0,
-            }),
-            ..PowConfig::default()
-        };
-        let err = pow.apply_defaults().expect_err("invalid puzzle config");
-        match err {
-            ConfigError::Puzzle(message) => {
-                assert!(message.contains("memory_kib"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn puzzle_config_builds_parameters() {
-        let mut pow = PowConfig {
-            difficulty: 12,
-            max_future_skew_secs: 45,
-            min_ticket_ttl_secs: 15,
-            puzzle: Some(PuzzleConfig {
-                enabled: true,
-                memory_kib: 32 * 1024,
-                time_cost: 3,
-                lanes: 2,
-            }),
-            ..PowConfig::default()
-        };
-        pow.apply_defaults().expect("defaults");
-        let base = pow::Parameters::new(12, Duration::from_secs(45), Duration::from_secs(15));
-        let params = pow
-            .puzzle_parameters(&base)
-            .expect("parameters")
-            .expect("enabled puzzle");
-        assert_eq!(params.memory_kib().get(), 32 * 1024);
-        assert_eq!(params.time_cost().get(), 3);
-        assert_eq!(params.lanes().get(), 2);
-        assert_eq!(params.difficulty(), 12);
-    }
-
-    #[test]
-    fn replay_filter_defaults_and_rounds_parameters() {
-        let mut cfg = ReplayFilterConfig {
-            enabled: true,
-            bits: 1_000,
-            hash_functions: 0,
-            ttl_secs: 0,
-        };
-        cfg.apply_defaults().expect("defaults");
-        assert_eq!(cfg.bits, 1_024);
-        assert_eq!(
-            cfg.hash_functions,
-            ReplayFilterConfig::default_hash_functions()
-        );
-        assert_eq!(cfg.ttl_secs, ReplayFilterConfig::default_ttl_secs());
-    }
-
-    #[test]
-    fn replay_filter_rejects_invalid_parameters() {
-        let mut too_many_bits = ReplayFilterConfig {
-            enabled: true,
-            bits: (1 << 24) + 1,
-            hash_functions: 4,
-            ttl_secs: 10,
-        };
-        let err = too_many_bits
-            .apply_defaults()
-            .expect_err("bits exceeding limit should fail");
-        assert!(
-            matches!(err, ConfigError::ReplayFilter(ref message) if message.contains("bits")),
-            "unexpected error: {err:?}"
-        );
-
-        let mut too_many_hashes = ReplayFilterConfig {
-            enabled: true,
-            bits: 256,
-            hash_functions: 17,
-            ttl_secs: 10,
-        };
-        let err = too_many_hashes
-            .apply_defaults()
-            .expect_err("hash functions exceeding limit should fail");
-        assert!(
-            matches!(err, ConfigError::ReplayFilter(ref message) if message.contains("hash_functions")),
-            "unexpected error: {err:?}"
-        );
-    }
-
-    #[test]
-    fn relay_config_loads_replay_filter_settings() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "pow": {
-                    "required": true,
-                    "difficulty": 14,
-                    "replay_filter": {
-                        "enabled": true,
-                        "bits": 4096,
-                        "hash_functions": 3,
-                        "ttl_secs": 45
-                    }
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let cfg = RelayConfig::load(path).expect("load config");
-        let filter = cfg.pow_config().replay_filter();
-        assert!(filter.is_enabled());
-        assert_eq!(filter.bits_usize(), 4_096);
-        assert_eq!(filter.hash_count(), 3);
-        assert_eq!(filter.ttl().as_secs(), 45);
-    }
-
-    #[test]
-    fn rejects_partial_tls_paths() {
-        let json = r#"
-            {
-                "mode": "Exit",
-                "listen": "127.0.0.1:0",
-                "tls": { "certificate_path": "/tmp/server.crt" }
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("config should fail");
-        match err {
-            ConfigError::TlsPaths(message) => assert!(message.contains("private key path")),
-            other => panic!("unexpected error variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn rejects_bad_address() {
-        let json = r#"
-            {
-                "mode": "Middle",
-                "listen": "invalid:address",
-                "tls": {}
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("config should fail");
-        match err {
-            ConfigError::InvalidAddress(field, value) => {
-                assert_eq!(field, "listen");
-                assert_eq!(value, "invalid:address");
-            }
-            other => panic!("unexpected error variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn handshake_descriptor_commit_is_decoded() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {
-                    "descriptor_commit_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let cfg = RelayConfig::load(path).expect("load config");
-        let commit = cfg
-            .handshake_policy()
-            .descriptor_commit_bytes()
-            .expect("decode commit")
-            .expect("commit present");
-        assert_eq!(
-            commit,
-            [
-                0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
-                0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B,
-                0x1C, 0x1D, 0x1E, 0x1F
-            ]
-        );
-    }
-
-    #[test]
-    fn rejects_unknown_kem_identifier() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {
-                    "kem": [
-                        { "id": "unknown-kem", "required": true }
-                    ],
-                    "signatures": [
-                        { "id": "dilithium3", "required": true }
-                    ],
-                    "grease": []
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("config should fail");
-        match err {
-            ConfigError::Handshake(message) => {
-                assert!(message.contains("unknown KEM identifier"));
-            }
-            other => panic!("unexpected error variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn pow_defaults_populate_missing_fields() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "pow": {
-                    "required": true,
-                    "difficulty": 5,
-                    "max_future_skew_secs": 0,
-                    "min_ticket_ttl_secs": 0
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let cfg = RelayConfig::load(path).expect("load config");
-        assert_eq!(cfg.pow_config().max_future_skew_secs, 300);
-        assert_eq!(cfg.pow_config().min_ticket_ttl_secs, 30);
-    }
-
-    #[test]
-    fn rejects_identity_private_key_with_wrong_length() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {
-                    "identity_private_key_hex": "0011"
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("config should fail");
-        match err {
-            ConfigError::Handshake(message) => {
-                assert!(message.contains("identity_private_key_hex"));
-            }
-            other => panic!("unexpected error variant: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn custom_congestion_config_validates() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "congestion": {
-                    "max_circuits_per_client": 4,
-                    "handshake_cooldown_millis": 750
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let cfg = RelayConfig::load(path).expect("load config");
-        assert_eq!(cfg.congestion_config().max_circuits_per_client, 4);
-        assert_eq!(cfg.congestion_config().handshake_cooldown_millis, 750);
-    }
-
-    #[test]
-    fn compliance_requires_log_path_when_enabled() {
-        let json = r#"
-            {
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "compliance": {
-                    "enable": true
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("config should fail");
-        match err {
-            ConfigError::Compliance(message) => {
-                assert!(message.contains("log_path"));
-            }
-            other => panic!("expected compliance error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn compliance_salt_decodes() {
-        let salt_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
-        let json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "compliance": {{
-                    "enable": true,
-                    "log_path": "/tmp/logger.jsonl",
-                    "hash_salt_hex": "{salt_hex}",
-                    "max_log_bytes": 123456,
-                    "max_backup_files": 3,
-                    "pipeline_spool_dir": "/tmp/spool"
-                }}
-            }}"#
-        );
-        let path = write_config(&json);
-        let cfg = RelayConfig::load(path).expect("load config");
-        let salt = cfg
-            .compliance_config()
-            .hash_salt_bytes()
-            .expect("salt decode")
-            .expect("salt present");
-        assert_eq!(salt, <[u8; 32]>::from_hex(salt_hex).expect("hex to bytes"));
-        assert_eq!(cfg.compliance_config().max_log_bytes, 123456);
-        assert_eq!(cfg.compliance_config().max_backup_files, 3);
-        assert_eq!(
-            cfg.compliance_config()
-                .pipeline_spool_dir()
-                .expect("spool dir")
-                .display()
-                .to_string(),
-            "/tmp/spool"
-        );
-    }
-
-    #[test]
-    fn identity_manifest_is_loaded() {
-        let seed_hex = "abf17b54402f71fbb8ce1b716e2fdd9e7e1825cfb64fe0d4a1cfae3d6458f207";
-        let manifest = write_manifest(&format!(
-            r#"{{
-                "version": 1,
-                "identity": {{
-                    "ed25519_private_key_hex": "{seed_hex}"
-                }}
-            }}"#
-        ));
-        let manifest_path = manifest.path().to_str().expect("manifest path utf-8");
-
-        let json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {{
-                    "descriptor_manifest_path": "{manifest_path}"
-                }}
-            }}"#
-        );
-        let config_path = write_config(&json);
-        let config = RelayConfig::load(config_path).expect("load config");
-        let seed = config
-            .handshake_policy()
-            .identity_private_key_from_manifest()
-            .expect("manifest parsing")
-            .expect("seed present");
-        let expected_bytes = hex::decode(seed_hex).expect("valid hex");
-        let mut expected = [0u8; 32];
-        expected.copy_from_slice(&expected_bytes);
-        assert_eq!(seed, expected);
-    }
-
-    #[test]
-    fn identity_manifest_missing_key_errors() {
-        let manifest =
-            write_manifest(r#"{ "version": 1, "identity": { "metadata": "placeholder" } }"#);
-        let manifest_path = manifest.path().to_str().expect("manifest path utf-8");
-
-        let json = format!(
-            r#"{{
-                "mode": "Entry",
-                "listen": "127.0.0.1:0",
-                "handshake": {{
-                    "descriptor_manifest_path": "{manifest_path}"
-                }}
-            }}"#
-        );
-        let config_path = write_config(&json);
-        let config = RelayConfig::load(config_path).expect("load config");
-        match config
-            .handshake_policy()
-            .identity_private_key_from_manifest()
-        {
-            Err(ConfigError::DescriptorManifest { message, .. }) => {
-                assert!(message.contains("missing"), "unexpected message: {message}");
-            }
-            other => panic!("expected manifest error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn deploy_sample_config_validates() {
-        let json = include_str!("../deploy/config/relay.entry.json");
-        let mut cfg: RelayConfig = norito::json::from_str(json).expect("parse sample config");
-        cfg.validate().expect("sample config validates");
-        assert_eq!(cfg.mode, RelayMode::Entry);
-        assert_eq!(
-            cfg.handshake_policy()
-                .descriptor_manifest_path()
-                .expect("manifest path set")
-                .display()
-                .to_string(),
-            "/etc/soranet/relay/secrets/relay-descriptor-manifest.json"
-        );
-        assert!(cfg.compliance_config().enable);
-        assert_eq!(
-            cfg.compliance_config()
-                .log_path()
-                .expect("log path")
-                .display()
-                .to_string(),
-            "/var/log/soranet/relay_compliance.jsonl"
-        );
-        assert!(
-            cfg.compliance_config()
-                .hash_salt_bytes()
-                .expect("salt bytes")
-                .is_some()
-        );
-        assert_eq!(cfg.compliance_config().max_log_bytes, 67_108_864);
-        assert_eq!(cfg.compliance_config().max_backup_files, 7);
-        assert_eq!(
-            cfg.compliance_config()
-                .pipeline_spool_dir()
-                .expect("spool dir")
-                .display()
-                .to_string(),
-            "/var/spool/soranet/audit"
-        );
-        assert_eq!(cfg.constant_rate_profile(), ConstantRateProfileName::Core);
-        assert_eq!(
-            cfg.privacy_config().bucket_secs,
-            DEFAULT_PRIVACY_BUCKET_SECS
-        );
-        assert_eq!(
-            cfg.privacy_config().min_handshakes,
-            DEFAULT_PRIVACY_MIN_HANDSHAKES
-        );
-        assert_eq!(
-            cfg.privacy_config().flush_delay_buckets,
-            DEFAULT_PRIVACY_FLUSH_DELAY_BUCKETS
-        );
-        assert_eq!(
-            cfg.privacy_config().force_flush_buckets,
-            DEFAULT_PRIVACY_FORCE_FLUSH_BUCKETS
-        );
-        assert_eq!(
-            cfg.privacy_config().max_completed_buckets,
-            DEFAULT_PRIVACY_MAX_COMPLETED_BUCKETS
-        );
-    }
-
-    #[test]
-    fn token_config_merges_inline_and_file_revocations() {
-        use iroha_crypto::soranet::token::compute_issuer_fingerprint;
-        use soranet_pq::{MlDsaSuite, generate_mldsa_keypair_from_os as generate_mldsa_keypair};
-
-        let keypair = generate_mldsa_keypair(MlDsaSuite::MlDsa44).expect("generate keypair");
-        let issuer_hex = hex::encode(keypair.public_key());
-
-        let file_ids = [hex::encode([0x11; 32]), hex::encode([0x22; 32])];
-        let json_value = norito::json::Value::Array(
-            file_ids
-                .iter()
-                .cloned()
-                .map(norito::json::Value::String)
-                .collect(),
-        );
-        let json = norito::json::to_string_pretty(&json_value).expect("serialise revocations");
-        let file = NamedTempFile::new().expect("revocation file");
-        std::fs::write(file.path(), format!("{json}\n")).expect("write revocation file");
-
-        let mut cfg = TokenConfig {
-            enabled: true,
-            issuer_public_key_hex: Some(issuer_hex),
-            max_ttl_secs: 300,
-            clock_skew_secs: 5,
-            revocation_list_hex: vec![hex::encode([0x33; 32])],
-            revocation_list_path: Some(file.path().to_path_buf()),
-            ..TokenConfig::default()
-        };
-
-        cfg.apply_defaults();
-        cfg.validate().expect("token config validates");
-        let policy = cfg
-            .build_policy()
-            .expect("build policy")
-            .expect("policy enabled");
-        assert_eq!(policy.revocations.len(), 3);
-        let expected_fp = compute_issuer_fingerprint(keypair.public_key());
-        assert_eq!(policy.verifier.issuer_fingerprint(), &expected_fp);
-    }
-
-    #[test]
-    fn privacy_config_overrides_are_applied() {
-        let json = r#"
-            {
-                "mode": "Middle",
-                "listen": "127.0.0.1:0",
-                "privacy": {
-                    "bucket_secs": 90,
-                    "min_handshakes": 8,
-                    "flush_delay_buckets": 2,
-                    "force_flush_buckets": 4,
-                    "max_completed_buckets": 12,
-                    "expected_shares": 3,
-                    "event_buffer_capacity": 2048
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let cfg = RelayConfig::load(path).expect("load config");
-        let privacy = cfg.privacy_config();
-        assert_eq!(privacy.bucket_secs, 90);
-        assert_eq!(privacy.min_handshakes, 8);
-        assert_eq!(privacy.flush_delay_buckets, 2);
-        assert_eq!(privacy.force_flush_buckets, 4);
-        assert_eq!(privacy.max_completed_buckets, 12);
-        assert_eq!(privacy.expected_shares, 3);
-        assert_eq!(privacy.event_buffer_capacity, 2_048);
-    }
-
-    #[test]
-    fn privacy_config_validates_force_flush_ordering() {
-        let json = r#"
-            {
-                "mode": "Exit",
-                "listen": "127.0.0.1:0",
-                "privacy": {
-                    "flush_delay_buckets": 3,
-                    "force_flush_buckets": 2
-                }
-            }
-        "#;
-        let path = write_config(json);
-        let err = RelayConfig::load(path).expect_err("expected privacy validation error");
-        match err {
-            ConfigError::Privacy(message) => {
-                assert!(
-                    message.contains("force_flush_buckets"),
-                    "unexpected privacy error: {message}"
-                );
-            }
-            other => panic!("unexpected error {other:?}"),
-        }
-    }
-
-    #[test]
-    fn vpn_route_push_rejects_invalid_cidr() {
-        let mut cfg = VpnConfig {
-            enabled: true,
-            route_push: vec!["not-a-cidr".to_string()],
-            ..VpnConfig::default()
-        };
-        let err = cfg
-            .validate()
-            .expect_err("expected CIDR validation failure");
-        match err {
-            ConfigError::Vpn(message) => {
-                assert!(
-                    message.contains("CIDR"),
-                    "unexpected vpn route error: {message}"
-                );
-            }
-            other => panic!("unexpected error {other:?}"),
-        }
-    }
-
-    #[test]
-    fn vpn_dns_override_rejects_non_ip() {
-        let mut cfg = VpnConfig {
-            enabled: true,
-            dns_overrides: vec!["example.com".to_string()],
-            ..VpnConfig::default()
-        };
-        let err = cfg.validate().expect_err("expected dns validation failure");
-        match err {
-            ConfigError::Vpn(message) => {
-                assert!(
-                    message.contains("dns_overrides"),
-                    "unexpected vpn dns error: {message}"
-                );
-            }
-            other => panic!("unexpected error {other:?}"),
-        }
-    }
-
-    #[test]
-    fn vpn_cover_ratio_allows_zero_when_enabled() {
-        let mut cfg = VpnConfig {
-            enabled: true,
-            cover: VpnCoverTrafficConfig {
-                enabled: true,
-                cover_to_data_per_mille: 0,
-                heartbeat_ms: 10,
-                max_cover_burst: 1,
-                max_jitter_millis: 1,
-            },
-            ..VpnConfig::default()
-        };
-
-        cfg.validate().expect("vpn config should validate");
-        assert_eq!(cfg.cover.cover_to_data_per_mille, 0);
-    }
-
-    #[test]
-    fn vpn_helper_ticket_secret_normalizes_hex() {
-        let mut cfg = VpnConfig {
-            enabled: true,
-            helper_ticket_secret_hex: Some(format!("0X{}", "AB".repeat(32))),
-            ..VpnConfig::default()
-        };
-        cfg.validate().expect("vpn config should validate");
-        assert_eq!(cfg.helper_ticket_secret_hex, Some("ab".repeat(32)));
-        assert_eq!(cfg.helper_ticket_secret_bytes(), Some([0xAB; 32]));
-    }
-
-    #[test]
-    fn vpn_helper_ticket_secret_rejects_short_hex() {
-        let mut cfg = VpnConfig {
-            enabled: true,
-            helper_ticket_secret_hex: Some("ab".repeat(16)),
-            ..VpnConfig::default()
-        };
-        let err = cfg
-            .validate()
-            .expect_err("expected helper ticket secret validation failure");
-        match err {
-            ConfigError::Vpn(message) => {
-                assert!(
-                    message.contains("helper_ticket_secret_hex"),
-                    "unexpected vpn helper ticket error: {message}"
-                );
-            }
-            other => panic!("unexpected error {other:?}"),
-        }
-    }
-
-    #[test]
-    fn vpn_backend_addr_normalizes_socket_addr() {
-        let mut cfg = VpnConfig {
-            enabled: true,
-            backend_addr: Some(" 127.0.0.1:19090 ".to_string()),
-            ..VpnConfig::default()
-        };
-        cfg.validate().expect("vpn config should validate");
-        assert_eq!(cfg.backend_addr, Some("127.0.0.1:19090".to_string()));
-        assert_eq!(
-            cfg.backend_socket_addr(),
-            Some("127.0.0.1:19090".parse().expect("socket addr"))
-        );
-    }
-
-    #[test]
-    fn vpn_backend_addr_rejects_invalid_socket_addr() {
-        let mut cfg = VpnConfig {
-            enabled: true,
-            backend_addr: Some("not-a-socket".to_string()),
-            ..VpnConfig::default()
-        };
-        let err = cfg
-            .validate()
-            .expect_err("expected backend addr validation failure");
-        match err {
-            ConfigError::Vpn(message) => {
-                assert!(
-                    message.contains("backend_addr"),
-                    "unexpected vpn backend addr error: {message}"
-                );
-            }
-            other => panic!("unexpected error {other:?}"),
-        }
-    }
-
-    #[test]
-    fn vpn_control_plane_threads_routes_and_dns() {
-        let mut cfg = VpnConfig {
-            enabled: true,
-            lease_secs: 45,
-            route_push: vec!["10.0.0.0/24".to_string()],
-            dns_overrides: vec!["1.1.1.1".to_string()],
-            ..VpnConfig::default()
-        };
-        cfg.validate().expect("vpn config validates");
-        let overlay = VpnOverlay::from_config(cfg);
-        let entry_guard = [0xAA; 32];
-        let exit_guard = [0xBB; 32];
-        let envelope = overlay.control_plane_envelope(entry_guard, exit_guard);
-
-        assert_eq!(envelope.entry_guard, entry_guard);
-        assert_eq!(envelope.exit_guard, exit_guard);
-        assert_eq!(envelope.lease_seconds, 45);
-        assert_eq!(envelope.exit_class, VpnExitClassV1::Standard);
-        assert_eq!(envelope.dns_servers, vec!["1.1.1.1".to_string()]);
-        assert_eq!(envelope.routes.len(), 1);
-        assert_eq!(envelope.routes[0].cidr, "10.0.0.0/24");
-    }
+    include!("config_tests.rs");
 }

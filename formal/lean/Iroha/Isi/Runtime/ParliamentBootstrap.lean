@@ -1,0 +1,118 @@
+import Iroha.Isi.Runtime.TairaActivation
+
+/-! The one Taira SORA Parliament bootstrap certificate. The signed boundary authenticates
+the deployment, four plan signatures, ordered roster, registered proposer and exact release
+addition. The handler consumes the matching kind/plan marker and stores the complete frame. -/
+
+namespace Iroha.Isi.Runtime.ChangeSets
+
+def scheduleBootstrap (c : Crypto) (index : List Nat) (who : AccountId) (cert : Certificate) :=
+  taira c index .parliamentBootstrap who cert
+
+theorem bootstrap_ok (c index who cert) (w w' : World State) :
+    (scheduleBootstrap c index who cert).run w = .ok ((), w') ↔
+      w.fam.boundary = some (.parliamentBootstrap, cert.plan) ∧ Enactable c index cert.changeSet w.fam ∧
+      c.framed cert = true ∧ w' = { w with fam := tairaAfter .parliamentBootstrap cert w.fam } :=
+  taira_ok ..
+
+theorem bootstrap_within (c index who cert) : (scheduleBootstrap c index who cert).Within Effects.tables :=
+  taira_within c index .parliamentBootstrap who cert
+
+theorem bootstrap_authority {c index who cert} {w w' : World State}
+    (h : (scheduleBootstrap c index who cert).run w = .ok ((), w')) :
+    w.fam.boundary = some (.parliamentBootstrap, cert.plan) := taira_authority h
+
+/-- No second plan can be authorized on a fresh transaction, even after cancellation or lapse. -/
+theorem bootstrap_spent {s : State} {old : Certificate} (stored : s.receipts .parliamentBootstrap = some old)
+    (c cert) : arm c .parliamentBootstrap cert s = s := by
+  simp [arm, boundaryOk, reusable, stored]
+
+theorem bootstrap_records {c index who cert} {w w' : World State}
+    (h : (scheduleBootstrap c index who cert).run w = .ok ((), w')) :
+    w.fam.records cert.changeSet.id = none ∧ w'.fam.receipts .parliamentBootstrap = some cert ∧
+      ∃ r, w'.fam.records cert.changeSet.id = some r ∧ r.status = .scheduled ∧ r.changeSet = cert.changeSet :=
+  taira_records h
+
+theorem bootstrap_boundary {s : State} {c cert} (fresh : s.boundary = none)
+    (armed : (arm c .parliamentBootstrap cert s).boundary ≠ none) :
+    s.globalScope = true ∧ s.taira = true ∧ c.certified .parliamentBootstrap cert = true ∧
+    s.registeredAccount cert.runtimeProposer = true ∧ cert.committee = s.roster ∧
+    s.receipts .parliamentBootstrap = none ∧ c.authorized .parliamentBootstrap s cert.changeSet = true := by
+  have h := (arm_authority fresh armed).1
+  simp only [boundaryOk, reusable, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
+  simp_all
+
+/-- The handler's success on an originally unarmed overlay has the exact boundary's
+authority and consumes the bootstrap permanently. -/
+theorem bootstrap_from_signed {c index who cert} {w after : World State} (fresh : w.fam.boundary = none)
+    (ran : (scheduleBootstrap c index who cert).run
+      { w with fam := arm c .parliamentBootstrap cert w.fam } = .ok ((), after)) :
+    w.fam.globalScope = true ∧ w.fam.registeredAccount cert.runtimeProposer = true ∧
+    c.certified .parliamentBootstrap cert = true ∧
+    ∀ later, arm c .parliamentBootstrap later { after.fam with boundary := none } =
+      { after.fam with boundary := none } := by
+  have authorized := bootstrap_authority ran
+  have set : (arm c .parliamentBootstrap cert w.fam).boundary ≠ none := by
+    change (arm c .parliamentBootstrap cert w.fam).boundary = some _ at authorized
+    simp [authorized]
+  obtain ⟨global, _, certified, account, _, _, _⟩ := bootstrap_boundary fresh set
+  exact ⟨global, account, certified, fun later => bootstrap_spent (s := { after.fam with boundary := none })
+    (bootstrap_records ran).2.1 c later⟩
+
+/-- The authority read by a later transaction from the retained canonical certificate
+and the activated row. Its proposal identity and notice must still match that certificate. -/
+def activeBootstrap (c : Crypto) (s : State) : Option Certificate := do
+  let cert ← s.receipts .parliamentBootstrap
+  let r ← s.records cert.changeSet.id
+  if s.taira && s.globalScope && c.certified .parliamentBootstrap cert &&
+      cert.chain == s.chain && cert.network == s.network && decide (cert.changeSet.effective ≤ s.height) &&
+      r.changeSet == cert.changeSet && r.notice == cert.notice && r.status == .activated cert.changeSet.effective then
+    some cert
+  else none
+
+theorem active_bootstrap_iff {c s cert} :
+    activeBootstrap c s = some cert ↔
+      s.receipts .parliamentBootstrap = some cert ∧ s.taira = true ∧ s.globalScope = true ∧
+      c.certified .parliamentBootstrap cert = true ∧ cert.chain = s.chain ∧ cert.network = s.network ∧
+      cert.changeSet.effective ≤ s.height ∧ ∃ r, s.records cert.changeSet.id = some r ∧
+        r.changeSet = cert.changeSet ∧ r.notice = cert.notice ∧ r.status = .activated cert.changeSet.effective := by
+  cases receipt : s.receipts .parliamentBootstrap with
+  | none => simp [activeBootstrap, receipt]
+  | some held =>
+    cases row : s.records held.changeSet.id with
+    | none => simp [activeBootstrap, receipt, row]; rintro rfl; simp [row]
+    | some r =>
+      simp only [activeBootstrap, receipt, row, bind, Option.bind, Option.some.injEq]
+      constructor
+      · intro h
+        split at h
+        · cases h
+          rename_i validated
+          simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at validated
+          obtain ⟨⟨⟨⟨⟨⟨⟨⟨t, g⟩, ok⟩, ch⟩, net⟩, due⟩, cs⟩, notice⟩, status⟩ := validated
+          exact ⟨rfl, t, g, ok, ch, net, due, r, row, cs, notice, status⟩
+        · cases h
+      · rintro ⟨rfl, t, g, ok, ch, net, due, q, lookup, cs, notice, status⟩
+        rw [row] at lookup
+        cases lookup
+        simp [t, g, ok, ch, net, due, cs, notice, status]
+
+isi "iroha.runtime.taira_parliament_bootstrap.schedule.v1" where
+  rust := ["crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::impl Execute for ScheduleTairaParliamentBootstrapV1",
+    "crates/iroha_core/src/runtime/taira_activation.rs::pub(crate) fn prepare_signed_boundary(",
+    "crates/iroha_core/src/runtime/taira_activation.rs::impl<'a> Schedule<'a> {",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::pub(super) fn validate_context(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn scoped_plan(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn plan_record_matches(",
+    "crates/iroha_core/src/runtime/taira_parliament_bootstrap.rs::fn activated(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn verify(",
+    "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs::pub fn validate(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub fn enact(",
+    "crates/iroha_core/src/runtime/change_set.rs::pub fn admit<S>("]
+  model := scheduleBootstrap
+  characterization := [bootstrap_ok]
+  effects := [bootstrap_within]
+  authority := [bootstrap_authority, bootstrap_from_signed]
+  invariant := [bootstrap_records]
+
+end Iroha.Isi.Runtime.ChangeSets

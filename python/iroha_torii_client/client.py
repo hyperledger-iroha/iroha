@@ -1,28 +1,4 @@
-"""Torii client helpers for configuration, contracts, subscriptions, attachments, and prover reports.
-
-The API mirrors the app-facing endpoints exposed by Torii:
-
-* `/v1/subscriptions` and `/v1/subscriptions/plans` for subscription
-  management and billing triggers.
-* `/v1/configuration` for configuration snapshots and updates.
-* `/v1/contracts/*` for contract deploy/call helpers and governance bindings.
-* `/v1/zk/attachments` for uploading, listing, fetching, and deleting
-  proof attachments stored on the node.
-* `/v1/zk/prover/reports` for querying background prover results.
-* `/v1/telemetry/peers-info` for peer telemetry snapshots (connectivity,
-  config, and connected peers).
-
-Example
--------
->>> client = ToriiClient("http://localhost:8080")
->>> meta = client.upload_attachment(b"{}", content_type="application/json")
->>> meta["id"]
-'ab01cdf...'
->>> client.delete_attachment(meta["id"])
-
-The helper keeps dependencies minimal (``requests`` only) so it can be reused
-from tests or scripts without pulling the full CLI.
-"""
+"""Low-level Torii client for authenticated app APIs and authoritative evidence."""
 
 from __future__ import annotations
 
@@ -31,206 +7,703 @@ import binascii
 import hashlib
 import json
 import math
+import re
+import secrets
 import time
+import unicodedata
 from dataclasses import dataclass
+from decimal import Decimal
+from itertools import pairwise
 from typing import (
     Any,
+    Callable,
     Dict,
     Iterable,
     List,
+    Literal,
     Mapping,
     MutableMapping,
     Optional,
     Sequence,
     Tuple,
     Union,
+    cast,
 )
-from urllib.parse import quote
+from urllib.parse import quote, urlencode, urlsplit
 
 import requests
+from blake3 import blake3
 
-BASE58_ALPHABET = tuple("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
-IROHA_POEM_KANA_HALFWIDTH = (
-    "ｲ", "ﾛ", "ﾊ", "ﾆ", "ﾎ", "ﾍ", "ﾄ", "ﾁ", "ﾘ", "ﾇ", "ﾙ", "ｦ", "ﾜ", "ｶ", "ﾖ", "ﾀ",
-    "ﾚ", "ｿ", "ﾂ", "ﾈ", "ﾅ", "ﾗ", "ﾑ", "ｳ", "ヰ", "ﾉ", "ｵ", "ｸ", "ﾔ", "ﾏ", "ｹ", "ﾌ",
-    "ｺ", "ｴ", "ﾃ", "ｱ", "ｻ", "ｷ", "ﾕ", "ﾒ", "ﾐ", "ｼ", "ヱ", "ﾋ", "ﾓ", "ｾ", "ｽ",
+from . import (
+    _account_id as _account_id_codec,
 )
-I105_ALPHABET = BASE58_ALPHABET + IROHA_POEM_KANA_HALFWIDTH
-I105_INDEX = {symbol: idx for idx, symbol in enumerate(I105_ALPHABET)}
-I105_BASE = len(I105_ALPHABET)
-I105_CHECKSUM_LEN = 6
-I105_BECH32M_CONST = 0x2BC830A3
-I105_SENTINELS = ("sora", "test", "dev")
-I105_NUMERIC_SENTINEL_PREFIX = "n"
-I105_DISCRIMINANT_MAX = 0xFFFF
-SCCP_FINALITY_MODEL_VALUES = {
-    "EthereumBeaconExecution",
-    "BscValidatorSet",
-    "SolanaFinalizedSlot",
-    "TonMasterchain",
-    "TronDpos",
-    "SubstrateGrandpa",
+from . import (
+    connect_session as _connect_session,
+)
+from . import (
+    identifier_receipts as _identifier_receipts,
+)
+from ._canonical_values import (
+    _QUANTITY_MAX_MANTISSA,
+    BASE58_ALPHABET,
+    BASE58_INDEX,
+    _canonical_quantity,
+    _decode_base_n,
+    _offline_canonical_asset_definition_id,
+    _offline_exact_string,
+)
+from ._public_key_multihash import decode_canonical_public_key_multihash
+from .attachment_client import authenticated_attachment_request
+from .canonical_request_v1 import (
+    CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1,
+    CANONICAL_REQUEST_MAX_METHOD_BYTES_V1,
+    CANONICAL_REQUEST_MAX_PATH_BYTES_V1,
+    CANONICAL_REQUEST_MAX_QUERY_PAIRS_V1,
+    CANONICAL_REQUEST_MAX_RAW_QUERY_BYTES_V1,
+    canonical_query_string,
+)
+from .canonical_request_v1 import (
+    account_header_value as _canonical_account_header_value,
+)
+from .canonical_request_v1 import (
+    require_account_literal as _require_canonical_account_literal,
+)
+from .canonical_request_v1 import (
+    require_nonce as _require_canonical_nonce,
+)
+from .canonical_request_v1 import (
+    require_signature_bytes as _require_canonical_signature_bytes,
+)
+from .canonical_request_v1 import (
+    split_path_query as _split_path_query,
+)
+from .canonical_request_v1 import (
+    validate_forwarded_witness_header as _validate_forwarded_witness_header,
+)
+from .canonical_request_v1 import (
+    validate_target as _validate_canonical_request_target,
+)
+from .canonical_transport import (
+    OPERATOR_FORBIDDEN_AUTH_HEADERS as _OPERATOR_FORBIDDEN_AUTH_HEADERS,
+)
+from .canonical_transport import (
+    CanonicalRequestHeaderPlan as _CanonicalRequestHeaderPlan,
+)
+from .canonical_transport import (
+    OperatorRequestHeaderPlan as _OperatorRequestHeaderPlan,
+)
+from .canonical_transport import (
+    send_request as _send_request,
+)
+from .client_evidence import parse_sumeragi_evidence_record as _parse_sumeragi_evidence_record
+from .client_status_models import (
+    _KAIGI_HEALTH_STATUSES,
+    SUMERAGI_EVIDENCE_KINDS,
+    ConfidentialGasSchedule,
+    ConfigurationSnapshot,
+    ConnectAdmissionManifest,
+    ConnectAdmissionManifestEntry,
+    ConnectAppPolicyControls,
+    ConnectAppRecord,
+    ConnectAppRegistryPage,
+    ConnectPerIpSessions,
+    ConnectSessionInfo,
+    ConnectStatusPolicy,
+    ConnectStatusSnapshot,
+    KaigiRelayDetail,
+    KaigiRelayDomainMetrics,
+    KaigiRelayHealthSnapshot,
+    KaigiRelayReportedCall,
+    KaigiRelaySummary,
+    KaigiRelaySummaryList,
+    LoggerConfig,
+    NetworkConfig,
+    PeerInfo,
+    PeerTelemetryConfig,
+    PeerTelemetryInfo,
+    PeerTelemetryLocation,
+    QueueConfig,
+    SumeragiEvidenceAppliedPenaltyStatus,
+    SumeragiEvidenceListPage,
+    SumeragiEvidenceOffender,
+    SumeragiEvidencePenaltyDetails,
+    SumeragiEvidencePenaltyStatus,
+    SumeragiEvidencePendingPenaltyStatus,
+    SumeragiEvidenceRecord,
+    SumeragiNativeEvidenceRecord,
+    SumeragiEvidenceScope,
+    SumeragiLaneEvidenceScope,
+    SccpGenerationEvidenceScope,
+    SccpForgeryAnchor,
+    SccpForgerySubmission,
+    SccpForgeryRule,
+    SccpForgeryOffender,
+    SccpForgeryRecord,
+    SccpEvidenceOffender,
+    SccpEvidenceAttribution,
+    SccpForgeryEvidenceRecord,
+    SumeragiParamsSnapshot,
+    parse_sumeragi_json_object,
+)
+from .collection import Collection, CollectionsMixin
+from .election_tally import ElectionTally
+from .errors import ERROR_BODY_PREVIEW_BYTES, error_for_response
+from .errors import _read_preview as _read_error_preview
+from .governance_ballot_client import create_governance_ballot_client_mixin
+from .governance_proposals import GovernanceProposalResult
+from .governance_proposals import _contract_address as _canonical_contract_address
+from .governance_tally import GovernanceTally
+from .iroha_hash import iroha_hash_bytes as _iroha_hash_bytes
+from .kaigi_relay_client import create_kaigi_relay_client_mixin
+from .native_sumeragi import (
+    SumeragiBeaconHorizon,
+    SumeragiDataAvailabilityLayout,
+    SumeragiFootprint,
+    SumeragiHaltReason,
+    SumeragiLaneFrontier,
+    SumeragiLaneMember,
+    SumeragiLaneRecord,
+    SumeragiLaneStatus,
+    SumeragiParameters,
+    SumeragiStatus,
+    parse_native_lanes_json,
+    parse_native_status_json,
+)
+from .orderbook_submission import (
+    SorafsOrderbookSubmissionAmbiguousError,
+    SorafsOrderbookSubmissionIdentity,
+    SorafsOrderbookSubmissionMixin,
+    SorafsOrderbookSubmissionReceipt,
+    SorafsOrderbookSubmissionReceiptPayload,
+    require_orderbook_chain_discriminant,
+)
+from .parliament_api import ParliamentApiV1Mixin
+from .private_settlement_client import create_atomic_private_settlement_client_mixin
+from .runtime_governance_auth import RuntimeGovernanceAuthMixin
+from .space_directory_client import ToriiLocalSigningContext, create_space_directory_client_mixin
+from .status_metrics import compute_status_metric_values as _compute_status_metric_values
+from .subscription_auth import signed_subscription_post
+from .subscription_models import SubscriptionActionResult, SubscriptionCreateResult
+from .vpn_validation import (
+    normalize_vpn_canonical_hex_input as _vpn_normalize_canonical_hex_input,
+)
+from .vpn_validation import (
+    parse_vpn_trust_fields as _vpn_parse_trust_fields,
+)
+from .vpn_validation import (
+    require_vpn_relay_endpoint as _vpn_require_relay_endpoint,
+)
+from .vpn_validation import (
+    require_vpn_relay_id as _vpn_require_relay_id,
+)
+from .vpn_validation import (
+    require_vpn_tls_server_name as _vpn_require_tls_server_name,
+)
+from .vpn_validation import (
+    require_vpn_trust_digest as _vpn_require_trust_digest,
+)
+
+# Bounded response reads count the bytes yielded by Requests after transfer
+# decoding. Content-Length remains an early rejection hint, never the sole
+# authority, because it may be missing, dishonest, or describe encoded bytes.
+_KAIGI_RELAY_RESPONSE_MAX_BYTES = 64 * 1024 * 1024
+
+IROHA_POEM_KANA_HALFWIDTH = _account_id_codec.IROHA_POEM_KANA_HALFWIDTH
+I105_ALPHABET = _account_id_codec.I105_ALPHABET
+I105_INDEX = _account_id_codec.I105_INDEX
+I105_BASE = _account_id_codec.I105_BASE
+I105_CHECKSUM_LEN = _account_id_codec.I105_CHECKSUM_LEN
+I105_BECH32M_CONST = _account_id_codec.I105_BECH32M_CONST
+I105_SENTINELS = _account_id_codec.I105_SENTINELS
+I105_NUMERIC_SENTINEL_PREFIX = _account_id_codec.I105_NUMERIC_SENTINEL_PREFIX
+I105_DISCRIMINANT_MAX = _account_id_codec.I105_DISCRIMINANT_MAX
+I105_SENTINEL_DISCRIMINANTS = _account_id_codec.I105_SENTINEL_DISCRIMINANTS
+I105_PROFILE_NAMES = {0x02F1: "minamoto", 0x0171: "taira", 0: "dev"}
+
+
+@dataclass(frozen=True)
+class TairaTestnetProfile:
+    """Stable, non-secret public metadata for the SORA Taira testnet."""
+
+    torii_base_url: str = "https://taira.sora.org"
+    chain_id: str = "fc56984b-2be7-431d-840e-21514d1883f0"
+    i105_discriminant: int = 369
+    ds_asset_definition_id: str = "7ZepsJTHCVLKsrFFNZGSRGZgvBhv"
+    ds_asset_alias: str = "ds#boi.is"
+    ds_asset_scale: int = 2
+    xor_asset_definition_id: str = "6TEAJqbb8oEPmLncoNiMRbLEK6tw"
+    xor_asset_alias: str = "xor#universal"
+    xor_asset_scale: int = 9
+
+
+TAIRA_TESTNET_PROFILE = TairaTestnetProfile()
+_SORAFS_ORDERBOOK_QUERY_MAX_ITEMS = 500
+_SORAFS_ORDERBOOK_ORDER_STATUS_VALUES = {
+    "open",
+    "partially_filled",
+    "filled",
+    "cancelled",
+    "expired",
 }
-SCCP_VERIFIER_TARGET_VALUES = {
-    "EvmContract",
-    "SolanaProgram",
-    "TonContract",
-    "TronContract",
-    "SubstrateRuntime",
+_SORAFS_ORDERBOOK_CHANNEL_STATUS_VALUES = {"open", "closed", "expired"}
+_SORAFS_ORDERBOOK_EVENT_KIND_VALUES = {
+    "policy_activated",
+    "order_admitted",
+    "order_cancelled",
+    "trade_matched",
+    "order_expired",
+    "channel_expired",
+    "receipt_recorded",
 }
-SCCP_HUB_MESSAGE_KIND_VALUES = {
-    "Burn",
-    "TokenAdd",
-    "TokenPause",
-    "TokenResume",
-    "AssetRegister",
-    "RouteActivate",
-    "Transfer",
-}
-SCCP_CHAIN_FAMILY_VALUES = {"Evm", "Solana", "Ton", "Tron", "Substrate"}
-SCCP_MESSAGE_PAYLOAD_KIND_VALUES = {
-    "AssetRegister",
-    "RouteActivate",
-    "Transfer",
-}
+_SORAFS_XOR_QUANTITY_MAX_TEXT_LENGTH = 155
+_FEE_QUOTE_U64_MAX = (1 << 64) - 1
+_FEE_QUOTE_RESPONSE_MAX_BYTES = 64 * 1024
+_FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES = 64 * 1024
+_FEE_SPONSOR_PROGRAM_NAME_MAX_BYTES = 255
+_APPLICATION_JSON_TOKEN_PATTERN = r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
+_APPLICATION_JSON_QUOTED_STRING_PATTERN = (
+    r'"(?:[ \t!#-\[\]-~\x80-\xff]|\\[ \t!-~\x80-\xff])*"'
+)
+_APPLICATION_JSON_MEDIA_TYPE_PATTERN = re.compile(
+    rf"[ \t]*application/json"
+    rf"(?:[ \t]*;[ \t]*{_APPLICATION_JSON_TOKEN_PATTERN}="
+    rf"(?:{_APPLICATION_JSON_TOKEN_PATTERN}|"
+    rf"{_APPLICATION_JSON_QUOTED_STRING_PATTERN}))*"
+    rf"[ \t]*",
+    re.IGNORECASE | re.ASCII,
+)
+_VPN_SESSION_ID_HEX_LENGTH = 16 * 2
+_VPN_HELPER_TICKET_BYTES = 788
+_VPN_HELPER_TICKET_HEX_LENGTH = _VPN_HELPER_TICKET_BYTES * 2
+_VPN_EXIT_CLASSES = frozenset({"standard", "low-latency", "high-security"})
+_VPN_SESSION_STATUSES = frozenset({"active"})
+_VPN_RECEIPT_STATUSES = frozenset(
+    {"disconnected", "expired", "replaced", "settlement_pending", "settled"}
+)
+_VPN_RECEIPT_SOURCES = frozenset({"torii", "relay", "wsv"})
+_VPN_LEASE_SECONDS_MAX = (1 << 32) - 1
+_VPN_UINT64_MAX = (1 << 64) - 1
+_VPN_QUOTE_REQUEST_FIELDS = frozenset(
+    {"exit_class", "exitClass", "metering_public_key_hex", "meteringPublicKeyHex"}
+)
+_VPN_SESSION_REQUEST_FIELDS = frozenset(
+    {
+        "exit_class",
+        "exitClass",
+        "quote_id",
+        "quoteId",
+        "payment_tx_hash",
+        "paymentTxHash",
+        "metering_public_key_hex",
+        "meteringPublicKeyHex",
+    }
+)
+_VPN_RECEIPT_REQUEST_FIELDS = frozenset(
+    {
+        "relay_receipt_hex",
+        "relayReceiptHex",
+        "client_voucher_hex",
+        "clientVoucherHex",
+        "lease_id_hex",
+        "leaseIdHex",
+    }
+)
+_VPN_TX_INSTRUCTION_FIELDS = frozenset({"wire_id", "payload_hex"})
+_VPN_PROFILE_RESPONSE_FIELDS = frozenset(
+    {
+        "available",
+        "relay_endpoint",
+        "supported_exit_classes",
+        "default_exit_class",
+        "lease_secs",
+        "dns_push_interval_secs",
+        "meter_family",
+        "route_pushes",
+        "excluded_routes",
+        "dns_servers",
+        "tunnel_addresses",
+        "mtu_bytes",
+        "display_billing_label",
+        "operator_account_id",
+        "lease_fee",
+        "settlement_grace_secs",
+        "flow_label_bits",
+        "padding_budget_ms",
+        "relay_id_hex",
+        "relay_mldsa65_public_key_hex",
+        "descriptor_commit_hex",
+        "tls_server_name",
+        "relay_tls_spki_sha256_hex",
+        "relay_certificate_sha256_hex",
+        "directory_snapshot_digest_hex",
+    }
+)
+_VPN_QUOTE_RESPONSE_FIELDS = frozenset(
+    {
+        "quote_id",
+        "lease_id_hex",
+        "session_id_hex",
+        "payment_reference",
+        "account_id",
+        "exit_class",
+        "relay_endpoint",
+        "lease_secs",
+        "quote_expires_at_ms",
+        "fee_asset_id",
+        "escrow_account_id",
+        "operator_account_id",
+        "lease_fee",
+        "route_pushes",
+        "excluded_routes",
+        "dns_servers",
+        "tunnel_addresses",
+        "mtu_bytes",
+        "meter_family",
+        "flow_label_bits",
+        "padding_budget_ms",
+        "relay_id_hex",
+        "relay_mldsa65_public_key_hex",
+        "descriptor_commit_hex",
+        "tls_server_name",
+        "relay_tls_spki_sha256_hex",
+        "relay_certificate_sha256_hex",
+        "directory_snapshot_digest_hex",
+        "metering_public_key_hex",
+        "open_lease_instruction",
+    }
+)
+_VPN_SESSION_RESPONSE_FIELDS = frozenset(
+    {
+        "session_id",
+        "account_id",
+        "exit_class",
+        "relay_endpoint",
+        "lease_secs",
+        "expires_at_ms",
+        "connected_at_ms",
+        "meter_family",
+        "quote_id",
+        "payment_reference",
+        "payment_tx_hash",
+        "fee_asset_id",
+        "escrow_account_id",
+        "operator_account_id",
+        "lease_fee",
+        "flow_label_bits",
+        "padding_budget_ms",
+        "relay_id_hex",
+        "relay_mldsa65_public_key_hex",
+        "descriptor_commit_hex",
+        "tls_server_name",
+        "relay_tls_spki_sha256_hex",
+        "relay_certificate_sha256_hex",
+        "directory_snapshot_digest_hex",
+        "route_pushes",
+        "excluded_routes",
+        "dns_servers",
+        "tunnel_addresses",
+        "mtu_bytes",
+        "helper_ticket_hex",
+        "bytes_in",
+        "bytes_out",
+        "status",
+    }
+)
+_VPN_RECEIPT_RESPONSE_FIELDS = frozenset(
+    {
+        "session_id",
+        "account_id",
+        "exit_class",
+        "relay_endpoint",
+        "meter_family",
+        "connected_at_ms",
+        "disconnected_at_ms",
+        "duration_ms",
+        "bytes_in",
+        "bytes_out",
+        "status",
+        "receipt_source",
+        "quote_id",
+        "payment_tx_hash",
+        "fee_asset_id",
+        "escrow_account_id",
+        "operator_account_id",
+        "lease_fee",
+        "earned_fee",
+        "refunded_fee",
+        "lease_id_hex",
+        "settle_lease_instruction",
+    }
+)
+_VPN_RECEIPT_LIST_RESPONSE_FIELDS = frozenset({"items", "total"})
 
 
-def _decode_base_n(digits: Sequence[int], base: int) -> bytes:
-    value = 0
-    for digit in digits:
-        value = value * base + digit
-    if value == 0:
-        decoded = b""
-    else:
-        pieces = bytearray()
-        while value:
-            pieces.append(value & 0xFF)
-            value >>= 8
-        decoded = bytes(reversed(pieces))
-    pad = 0
-    for digit in digits:
-        if digit == 0:
-            pad += 1
-        else:
-            break
-    return b"\x00" * pad + decoded
 
 
-def _convert_to_base32(data: bytes) -> List[int]:
-    acc = 0
-    bits = 0
-    out: List[int] = []
-    for byte in data:
-        acc = (acc << 8) | byte
-        bits += 8
-        while bits >= 5:
-            bits -= 5
-            out.append((acc >> bits) & 0x1F)
-    if bits:
-        out.append((acc << (5 - bits)) & 0x1F)
-    return out
+def _canonical_numeric(value: Any, context: str) -> str:
+    """Require the exact signed Numeric JSON spelling before integer allocation."""
+
+    if not isinstance(value, str) or len(value) > 156:
+        raise RuntimeError(f"{context} must be a bounded canonical Numeric string")
+    matched = re.fullmatch(r"(-?)(0|[1-9][0-9]*)(?:\.([0-9]{0,27}[1-9]))?", value)
+    if matched is None or value == "-0":
+        raise RuntimeError(f"{context} must be a canonical signed Numeric")
+    fraction = matched.group(3) or ""
+    mantissa = int(matched.group(1) + matched.group(2) + fraction)
+    if not -(1 << 511) <= mantissa <= _QUANTITY_MAX_MANTISSA:
+        raise RuntimeError(f"{context} Numeric exceeds the signed 512-bit domain")
+    return value
 
 
-def _bech32_polymod(values: Iterable[int]) -> int:
-    generators = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
-    chk = 1
-    for value in values:
-        top = chk >> 25
-        chk = ((chk & 0x1FF_FFFF) << 5) ^ value
-        for idx, generator in enumerate(generators):
-            if (top >> idx) & 1:
-                chk ^= generator
-    return chk
+def _fee_quote_quantity_parts(value: str) -> Tuple[int, int]:
+    """Return one already-canonical Quantity as an exact mantissa/scale pair."""
+
+    whole, separator, fraction = value.partition(".")
+    if not separator:
+        return int(whole), 0
+    return int(whole + fraction), len(fraction)
 
 
-def _expand_hrp(hrp: str) -> List[int]:
-    out: List[int] = []
-    for ch in hrp:
-        value = ord(ch)
-        out.append(value >> 5)
-    out.append(0)
-    out.extend(ord(ch) & 0x1F for ch in hrp)
-    return out
+def _fee_quote_add_quantity_parts(
+    left: Tuple[int, int],
+    right: Tuple[int, int],
+    context: str,
+) -> Tuple[int, int]:
+    """Add canonical quantities with the same exact bounded arithmetic as Rust."""
+
+    scale = max(left[1], right[1])
+    mantissa = left[0] * 10 ** (scale - left[1])
+    mantissa += right[0] * 10 ** (scale - right[1])
+    while scale and mantissa % 10 == 0:
+        mantissa //= 10
+        scale -= 1
+    if mantissa > _QUANTITY_MAX_MANTISSA:
+        raise RuntimeError(f"{context} exceeds the signed 512-bit quantity domain")
+    return mantissa, scale
 
 
-def _bech32m_checksum(data: Sequence[int]) -> List[int]:
-    values = _expand_hrp("snx")
-    values.extend(data)
-    values.extend([0] * I105_CHECKSUM_LEN)
-    polymod = _bech32_polymod(values) ^ I105_BECH32M_CONST
-    return [(polymod >> (5 * (I105_CHECKSUM_LEN - 1 - i))) & 0x1F for i in range(I105_CHECKSUM_LEN)]
+def _fee_quote_quantity_at_least(
+    available: Tuple[int, int], required: Tuple[int, int]
+) -> bool:
+    """Compare two exact Quantity pairs without decimal-context rounding."""
+
+    scale = max(available[1], required[1])
+    available_mantissa = available[0] * 10 ** (scale - available[1])
+    required_mantissa = required[0] * 10 ** (scale - required[1])
+    return available_mantissa >= required_mantissa
 
 
-def _i105_checksum_digits(canonical: bytes) -> List[int]:
-    return _bech32m_checksum(_convert_to_base32(canonical))
+_SORAFS_ORDERBOOK_STATUS_FIELDS = frozenset(
+    {
+        "open_orders",
+        "partially_filled_orders",
+        "filled_orders",
+        "cancelled_orders",
+        "expired_orders",
+        "trades",
+        "settlement_receipts",
+        "settlement_channels",
+        "open_settlement_channels",
+        "book_revision",
+        "next_admission_sequence",
+        "next_trade_sequence",
+        "updated_at_unix",
+    }
+)
+_SORAFS_ORDERBOOK_FINALIZED_CURSOR_FIELDS = frozenset({"height", "block_hash"})
+_SORAFS_ORDERBOOK_ORDER_PAGE_FIELDS = frozenset(
+    {"finalized_cursor", "orders", "has_more", "next_after_order_id"}
+)
+_SORAFS_ORDERBOOK_ORDER_RECORD_FIELDS = frozenset(
+    {
+        "order_id",
+        "owner",
+        "canonical_order",
+        "admitted_policy_digest",
+        "admitted_at_unix",
+        "admission_sequence",
+        "remaining_gib",
+        "status",
+        "updated_at_unix",
+        "canonical_cancel",
+        "cancelled_at_unix",
+        "cancelled_policy_digest",
+    }
+)
+_SORAFS_ORDERBOOK_TRADE_PAGE_FIELDS = frozenset(
+    {"finalized_cursor", "trades", "has_more", "next_after_trade_id"}
+)
+_SORAFS_ORDERBOOK_TRADE_RECORD_FIELDS = frozenset(
+    {
+        "trade_id",
+        "maker_order_id",
+        "taker_order_id",
+        "trade_sequence",
+        "canonical_trade",
+        "channel_id",
+        "book_revision",
+        "recorded_at_unix",
+    }
+)
+_SORAFS_ORDERBOOK_CHANNEL_PAGE_FIELDS = frozenset(
+    {"finalized_cursor", "channels", "has_more", "next_after_channel_id"}
+)
+_SORAFS_ORDERBOOK_CHANNEL_RECORD_FIELDS = frozenset(
+    {
+        "channel_id",
+        "trade_id",
+        "buyer",
+        "provider",
+        "provider_id",
+        "settlement_authority",
+        "total_bytes",
+        "remaining_bytes",
+        "initial_xor_locked",
+        "remaining_xor_locked",
+        "status",
+        "opened_at_unix",
+        "expires_at_unix",
+        "updated_at_unix",
+    }
+)
+_SORAFS_ORDERBOOK_RECEIPT_PAGE_FIELDS = frozenset(
+    {"finalized_cursor", "receipts", "has_more", "next_after_receipt_id"}
+)
+_SORAFS_ORDERBOOK_RECEIPT_RECORD_FIELDS = frozenset(
+    {
+        "receipt_id",
+        "channel_id",
+        "trade_id",
+        "canonical_receipt",
+        "admitted_policy_digest",
+        "admitted_at_unix",
+        "recorded_by",
+    }
+)
+_SORAFS_ORDERBOOK_EVENT_CURSOR_FIELDS = frozenset(
+    {"sequence", "block_height", "block_hash", "event_index"}
+)
+_SORAFS_ORDERBOOK_EVENT_PAGE_FIELDS = frozenset(
+    {"finalized_cursor", "events", "has_more", "next_after"}
+)
+_SORAFS_ORDERBOOK_FINALIZED_EVENT_FIELDS = frozenset(
+    {"sequence", "block_height", "block_hash", "event_index", "event"}
+)
+_SORAFS_ORDERBOOK_LEDGER_EVENT_FIELDS = frozenset(
+    {
+        "kind",
+        "order_id",
+        "trade_id",
+        "channel_id",
+        "receipt_id",
+        "provider_id",
+        "book_revision",
+        "authority",
+        "occurred_at_unix_ms",
+    }
+)
 
 
-def _strip_i105_sentinel(encoded: str) -> str:
-    for sentinel in I105_SENTINELS:
-        if encoded.startswith(sentinel):
-            return encoded[len(sentinel) :]
-    if encoded.startswith(I105_NUMERIC_SENTINEL_PREFIX):
-        index = len(I105_NUMERIC_SENTINEL_PREFIX)
-        while index < len(encoded) and "0" <= encoded[index] <= "9":
-            index += 1
-        if index > len(I105_NUMERIC_SENTINEL_PREFIX):
-            discriminant = int(encoded[len(I105_NUMERIC_SENTINEL_PREFIX):index])
-            if discriminant > I105_DISCRIMINANT_MAX:
-                raise ValueError(
-                    "i105 chain discriminant must fit in an unsigned 16-bit integer"
-                )
-            return encoded[index:]
-    raise ValueError("i105 address is missing the expected chain-discriminant sentinel")
+def _parse_i105_sentinel_and_payload(encoded: str) -> Tuple[str, int, str]:
+    return _account_id_codec.parse_i105_sentinel_and_payload(encoded)
 
 
 def _decode_i105_string(encoded: str) -> bytes:
-    payload = _strip_i105_sentinel(encoded)
-    digits: List[int] = []
-    for symbol in payload:
-        try:
-            digits.append(I105_INDEX[symbol])
-        except KeyError as exc:
-            raise ValueError("invalid character in i105 address") from exc
-    if len(digits) <= I105_CHECKSUM_LEN:
-        raise ValueError("i105 address too short")
-    data_digits = digits[:-I105_CHECKSUM_LEN]
-    checksum_digits = digits[-I105_CHECKSUM_LEN:]
-    canonical = _decode_base_n(data_digits, I105_BASE)
-    if checksum_digits != _i105_checksum_digits(canonical):
-        raise ValueError("i105 checksum mismatch")
-    return canonical
+    return _account_id_codec.decode_canonical_i105_account_id(encoded)
+
+
+def _decode_canonical_i105_string(encoded: str) -> bytes:
+    """Parse an I105 literal and reject every non-canonical re-rendering."""
+
+    return _account_id_codec.decode_canonical_i105_account_id(encoded)
+
+
+def _fee_quote_account_ids_have_same_identity(left: str, right: str) -> bool:
+    """Compare exact I105 displays by their universal account-controller bytes."""
+
+    try:
+        return secrets.compare_digest(
+            _decode_canonical_i105_string(left),
+            _decode_canonical_i105_string(right),
+        )
+    except ValueError:
+        return False
+
+
+@dataclass(frozen=True)
+class I105NetworkPrefix:
+    """Network prefix decoded from a canonical I105 account/address literal."""
+
+    sentinel: str
+    chain_discriminant: int
+    profile: Optional[str]
+
+
+def inspect_i105_network_prefix(
+    encoded: str,
+    *,
+    expected_chain_discriminant: Optional[int] = None,
+) -> I105NetworkPrefix:
+    """Validate an I105 literal and report its strict network prefix.
+
+    This helper intentionally does not convert between network prefixes. Account
+    and address prefixes identify separate networks, so callers can inspect or
+    enforce a prefix but must not silently rewrite it.
+    """
+
+    sentinel, discriminant, _ = _parse_i105_sentinel_and_payload(encoded)
+    _decode_i105_string(encoded)
+    if (
+        expected_chain_discriminant is not None
+        and discriminant != int(expected_chain_discriminant)
+    ):
+        raise ValueError(
+            "i105 chain discriminant mismatch: "
+            f"expected {int(expected_chain_discriminant)}, got {discriminant}"
+        )
+    return I105NetworkPrefix(
+        sentinel=sentinel,
+        chain_discriminant=discriminant,
+        profile=I105_PROFILE_NAMES.get(discriminant),
+    )
 
 __all__ = [
+    "SumeragiStatus", "SumeragiFootprint", "SumeragiBeaconHorizon", "SumeragiHaltReason",
+    "SumeragiLaneStatus", "SumeragiLaneRecord", "SumeragiLaneMember", "SumeragiLaneFrontier", "SumeragiParameters", "SumeragiDataAvailabilityLayout",
     "ToriiClient",
+    "TairaTestnetProfile",
+    "TAIRA_TESTNET_PROFILE",
+    "taira_local_signing_context",
+    "contract_payload_digest_hex",
+    "validate_fee_quote_response_for_draft",
+    "SorafsOrderbookSubmissionAmbiguousError", "SorafsOrderbookSubmissionIdentity", "SorafsOrderbookSubmissionReceipt", "SorafsOrderbookSubmissionReceiptPayload",
     "decode_pdp_commitment_header",
-    "CouncilMember",
-    "CouncilCurrentStatus",
-    "CouncilAuditMetadata",
-    "GovernanceProposalStatus",
+    "inspect_i105_network_prefix",
+    "I105NetworkPrefix",
+    "GovernanceLockCustody",
+    "GovernanceLockRecord",
     "GovernanceLocksOverview",
     "GovernanceReferendumStatus",
-    "GovernanceTallySummary",
+    "ElectionTally",
+    "GovernanceTally",
     "GovernanceUnlockStats",
     "TransactionInstruction",
-    "GovernanceInstructionDraft",
     "GovernanceProposalDraft",
-    "ContractDeployContractReceipt",
-    "ContractDeployCallReceipt",
-    "ContractDeployAssertionReceipt",
-    "ContractDeployResponse",
+    "ContractOperationReceipt",
+    "ContractCallDraftIntent",
     "ContractCallResponse",
+    "PipelineTransactionStatus",
+    "PipelineTransactionStatusResponse",
+    "GovernanceContractEmergencyHold",
+    "GovernanceContractLifecycle",
     "GovernanceContractResponse",
-    "BallotSubmitResult",
+    "BallotDraftResult",
     "ProtectedNamespacesApplyResult",
     "ProtectedNamespacesStatus",
-    "VrfCandidate",
-    "CouncilPersistResult",
     "PeerInfo",
     "PeerTelemetryConfig",
     "PeerTelemetryLocation",
     "PeerTelemetryInfo",
-    "TriggerRecord",
-    "TriggerListPage",
     "LoggerConfig",
     "NetworkConfig",
     "QueueConfig",
@@ -246,35 +719,18 @@ __all__ = [
     "NodeCurveCapabilities",
     "NodeCryptoCapabilities",
     "NodeCapabilities",
-    "SccpCodecCapability",
-    "SccpCounterpartyCapability",
-    "SccpCapabilities",
-    "SccpProofManifest",
-    "SccpProofManifestSet",
-    "SccpHubCommitment",
-    "SccpMerkleStep",
-    "SccpMerkleProof",
-    "SccpPayloadEnvelope",
-    "SccpMessageProofBundle",
-    "SccpMessageTransparentPublicInputs",
-    "SccpMessageTransparentProofArtifact",
-    "SccpSubmissionArgument",
-    "SccpSubmissionArgumentValue",
-    "SccpCounterpartySubmissionTemplate",
-    "SccpPlatformSubmissionPayload",
-    "SccpCounterpartySubmissionPackage",
-    "SccpNormalizedCodecValue",
-    "SccpPayloadProjection",
-    "SccpCounterpartyProofJob",
     "RuntimeAbiActive",
     "RuntimeAbiHash",
     "RuntimeUpgradeEventCounters",
     "RuntimeMetricsSnapshot",
-    "RuntimeUpgradeManifest",
-    "RuntimeUpgradeStatus",
-    "RuntimeUpgradeRecord",
+    "RuntimeNotice",
+    "RuntimeChangeSetStatus",
     "RuntimeUpgradeListItem",
+    "RuntimeUpgradesSnapshot",
     "RuntimeUpgradeTxResponse",
+    "RuntimeSelectionSupport",
+    "RuntimeChangeSetSupport",
+    "RuntimeReleaseSupport",
     "ConnectPerIpSessions",
     "ConnectStatusPolicy",
     "ConnectStatusSnapshot",
@@ -284,8 +740,6 @@ __all__ = [
     "ConnectAppPolicyControls",
     "ConnectAdmissionManifestEntry",
     "ConnectAdmissionManifest",
-    "LaneCommitmentSnapshot",
-    "DataspaceCommitmentSnapshot",
     "UaidPortfolioTotals",
     "UaidPortfolioAsset",
     "UaidPortfolioAccount",
@@ -298,9 +752,9 @@ __all__ = [
     "UaidManifestEntry",
     "UaidManifest",
     "UaidManifestRecord",
-    "UaidManifestsResponse",
     "LaneRuntimeUpgradeHook",
     "LaneGovernanceSnapshot",
+    "DataspaceCatalogEntry",
     "GovernanceProposalCounters",
     "GovernanceProtectedNamespaceStats",
     "GovernanceManifestAdmissionStats",
@@ -311,11 +765,32 @@ __all__ = [
     "StatusPayload",
     "SumeragiConsensusCaps",
     "StatusSnapshot",
-    "SumeragiRbcSnapshot",
-    "SumeragiRbcSessionsSnapshot",
-    "SumeragiRbcSession",
-    "SumeragiRbcDeliveryStatus",
+    "PIPELINE_STALL_BLOCK_CADENCES",
+    "PipelinePreflightSumeragi",
+    "PipelinePreflightAdmission",
+    "PipelinePreflightBlock",
+    "PipelinePreflightPipeline",
+    "PipelinePreflightQueue",
+    "PipelinePreflightFees",
+    "PipelinePreflight",
+    "SumeragiEvidencePenaltyDetails",
+    "SumeragiEvidencePenaltyStatus",
+    "SumeragiEvidencePendingPenaltyStatus",
+    "SumeragiEvidenceAppliedPenaltyStatus",
+    "SumeragiEvidenceOffender",
     "SumeragiEvidenceRecord",
+    "SumeragiNativeEvidenceRecord",
+    "SumeragiEvidenceScope",
+    "SumeragiLaneEvidenceScope",
+    "SccpGenerationEvidenceScope",
+    "SccpForgeryAnchor",
+    "SccpForgerySubmission",
+    "SccpForgeryRule",
+    "SccpForgeryOffender",
+    "SccpForgeryRecord",
+    "SccpEvidenceOffender",
+    "SccpEvidenceAttribution",
+    "SccpForgeryEvidenceRecord",
     "SumeragiEvidenceListPage",
     "KaigiRelaySummary",
     "KaigiRelaySummaryList",
@@ -323,30 +798,81 @@ __all__ = [
     "KaigiRelayDomainMetrics",
     "KaigiRelayDetail",
     "KaigiRelayHealthSnapshot",
-    "SumeragiQcEntry",
-    "OfflineV2Readiness",
+    "AppApiTransactionDraft",
     "SubscriptionPlanCreateResult",
-    "SubscriptionPlanListItem",
-    "SubscriptionPlanListPage",
     "SubscriptionCreateResult",
-    "SubscriptionListItem",
-    "SubscriptionListPage",
+    "SubscriptionGetResponse",
     "SubscriptionActionResult",
-    "SumeragiQcSnapshot",
-    "SumeragiPacemakerSnapshot",
-    "SumeragiPhasesSnapshot",
-    "SumeragiPhasesEma",
-    "SumeragiPrfContext",
-    "SumeragiLeaderSnapshot",
-    "SumeragiCollectorEntry",
-    "SumeragiCollectorsSnapshot",
+    "SubscriptionUsageDraft",
     "SumeragiParamsSnapshot",
-    "RbcSample",
-    "RbcChunkSample",
-    "RbcMerkleProof",
+    "ToriiCanonicalRequestAuth",
+    "ToriiOperatorSigningContext",
+    "ToriiLocalSigningContext",
+    "CANONICAL_REQUEST_MAX_QUERY_PAIRS_V1",
+    "CANONICAL_REQUEST_MAX_RAW_QUERY_BYTES_V1",
+    "CANONICAL_REQUEST_MAX_METHOD_BYTES_V1",
+    "CANONICAL_REQUEST_MAX_PATH_BYTES_V1",
+    "CANONICAL_REQUEST_MAX_ACCOUNT_LITERAL_BYTES_V1",
+    "canonical_query_string",
+    "canonical_request_message",
+    "canonical_network_request_signature_message",
+    "operator_network_request_signature_message",
+    "build_canonical_request_headers",
+    "build_operator_request_headers",
+    "encode_identifier_resolution_receipt_payload",
+    "encode_identifier_resolution_receipt_attestation",
+    "verify_identifier_resolution_receipt",
+    "VpnQuoteCreateRequest",
+    "VpnSessionCreateRequest",
+    "VpnReceiptSubmitRequest",
+    "VpnProfile",
+    "VpnQuote",
+    "VpnSession",
+    "VpnReceipt",
+    "VpnReceiptListResponse",
 ]
 
 PDP_COMMITMENT_HEADER = "sora-pdp-commitment"
+HEADER_ACCOUNT = "X-Iroha-Account"
+HEADER_SIGNATURE = "X-Iroha-Signature"
+HEADER_TIMESTAMP_MS = "X-Iroha-Timestamp-Ms"
+HEADER_NONCE = "X-Iroha-Nonce"
+HEADER_OPERATOR_PUBLIC_KEY = "X-Iroha-Operator-Public-Key"
+HEADER_OPERATOR_TIMESTAMP_MS = "X-Iroha-Operator-Timestamp-Ms"
+HEADER_OPERATOR_NONCE = "X-Iroha-Operator-Nonce"
+HEADER_OPERATOR_SIGNATURE = "X-Iroha-Operator-Signature"
+KAIGI_RELAY_DIAGNOSTIC_MAX_RELAYS = 500
+KAIGI_U64_MAX = (1 << 64) - 1
+_KAIGI_RELAY_SUMMARY_REQUIRED_FIELDS = frozenset(
+    {"relay_id", "domain", "bandwidth_class", "hpke_fingerprint_hex"}
+)
+_KAIGI_RELAY_SUMMARY_OPTIONAL_FIELDS = frozenset({"status", "reported_at_ms"})
+def encode_identifier_resolution_receipt_payload(payload: Mapping[str, Any]) -> bytes:
+    """Encode an identifier-resolution receipt payload with the shared canonical layout."""
+
+    return _identifier_receipts.encode_identifier_resolution_receipt_payload(
+        payload,
+        decode_i105=_decode_i105_string,
+    )
+
+
+def encode_identifier_resolution_receipt_attestation(attestation: Mapping[str, Any]) -> bytes:
+    """Encode an identifier-resolution receipt attestation with the shared canonical layout."""
+
+    return _identifier_receipts.encode_identifier_resolution_receipt_attestation(attestation)
+
+
+def verify_identifier_resolution_receipt(
+    receipt: Mapping[str, Any],
+    policy_summary: Mapping[str, Any],
+) -> bool:
+    """Verify a signed identifier-resolution receipt against a policy summary."""
+
+    return _identifier_receipts.verify_identifier_resolution_receipt(
+        receipt,
+        policy_summary,
+        decode_i105=_decode_i105_string,
+    )
 
 
 def decode_pdp_commitment_header(headers: Optional[Mapping[str, str]]) -> Optional[bytes]:
@@ -392,376 +918,602 @@ def _read_header_value(
             return value
     return None
 
-@dataclass(frozen=True)
-class PeerInfo:
-    """Online peer descriptor returned by ``GET /v1/peers``."""
 
-    address: str
-    public_key_hex: str
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "PeerInfo":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("peer payload must be an object")
-        address = payload.get("address")
-        if not isinstance(address, str) or not address:
-            raise RuntimeError("peer payload missing `address`")
-        identity = payload.get("id")
-        if not isinstance(identity, Mapping):
-            raise RuntimeError("peer payload missing `id` object")
-        public_key = identity.get("public_key")
-        if not isinstance(public_key, str) or not public_key:
-            raise RuntimeError("peer payload missing `id.public_key`")
-        return cls(address=address, public_key_hex=public_key)
+def _canonical_body_bytes(body: Optional[Union[str, bytes, bytearray, memoryview]]) -> bytes:
+    if body is None:
+        return b""
+    if isinstance(body, str):
+        return body.encode("utf-8")
+    if isinstance(body, (bytes, bytearray, memoryview)):
+        return bytes(body)
+    raise TypeError("canonical request body must be bytes-like or a string")
 
 
-@dataclass(frozen=True)
-class PeerTelemetryConfig:
-    """Configuration snapshot attached to a telemetry peer entry."""
-
-    public_key_hex: str
-    queue_capacity: Optional[int]
-    network_block_gossip_size: Optional[int]
-    network_block_gossip_period_ms: Optional[int]
-    network_tx_gossip_size: Optional[int]
-    network_tx_gossip_period_ms: Optional[int]
+def _non_empty_string(value: Any) -> Optional[str]:
+    if isinstance(value, str):
+        trimmed = value.strip()
+        return trimmed or None
+    return None
 
 
-@dataclass(frozen=True)
-class PeerTelemetryLocation:
-    """Geolocation metadata for a telemetry peer."""
-
-    lat: float
-    lon: float
-    country: str
-    city: str
-
-
-@dataclass(frozen=True)
-class PeerTelemetryInfo:
-    """Entry returned by ``GET /v1/telemetry/peers-info``."""
-
-    url: str
-    connected: bool
-    telemetry_unsupported: bool
-    config: Optional[PeerTelemetryConfig]
-    location: Optional[PeerTelemetryLocation]
-    connected_peers: Optional[List[str]]
-
-
-@dataclass(frozen=True)
-class LoggerConfig:
-    """Logger configuration fragment exposed via ``/v1/configuration``."""
-
-    level: str
-    filter: Optional[str]
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "LoggerConfig":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("logger section must be an object")
-        level = payload.get("level")
-        if not isinstance(level, str) or not level:
-            raise RuntimeError("logger section missing `level`")
-        filter_value = payload.get("filter")
-        if filter_value is None:
-            filter_str = None
-        elif isinstance(filter_value, str):
-            filter_str = filter_value
-        else:
-            raise RuntimeError("logger section `filter` must be a string when present")
-        return cls(level=level, filter=filter_str)
-
-    def to_payload(self) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {"level": self.level}
-        payload["filter"] = self.filter
-        return payload
+def _error_body_message(value: Any) -> Optional[str]:
+    if isinstance(value, str):
+        return _non_empty_string(value)
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray, str)):
+        for entry in value:
+            nested = _error_body_message(entry)
+            if nested:
+                return nested
+        return None
+    if not isinstance(value, Mapping):
+        return None
+    for key in (
+        "message",
+        "error",
+        "errors",
+        "detail",
+        "details",
+        "reason",
+        "rejection_reason",
+        "description",
+    ):
+        for raw_key, nested_value in value.items():
+            if isinstance(raw_key, str) and raw_key.lower() == key:
+                nested = _error_body_message(nested_value)
+                if nested:
+                    return nested
+    return None
 
 
-@dataclass(frozen=True)
-class NetworkConfig:
-    """Network gossip configuration exposed via ``/v1/configuration``."""
-
-    block_gossip_size: int
-    block_gossip_period_ms: int
-    transaction_gossip_size: int
-    transaction_gossip_period_ms: int
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "NetworkConfig":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("network section must be an object")
-        try:
-            block_gossip_size = int(payload["block_gossip_size"])
-            block_gossip_period_ms = int(payload["block_gossip_period_ms"])
-            transaction_gossip_size = int(payload["transaction_gossip_size"])
-            transaction_gossip_period_ms = int(payload["transaction_gossip_period_ms"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError("network section is missing numeric gossip fields") from exc
-        return cls(
-            block_gossip_size=block_gossip_size,
-            block_gossip_period_ms=block_gossip_period_ms,
-            transaction_gossip_size=transaction_gossip_size,
-            transaction_gossip_period_ms=transaction_gossip_period_ms,
-        )
-
-
-@dataclass(frozen=True)
-class QueueConfig:
-    """Transaction queue configuration exposed via ``/v1/configuration``."""
-
-    capacity: int
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "QueueConfig":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("queue section must be an object")
-        try:
-            capacity = int(payload["capacity"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError("queue section missing numeric `capacity`") from exc
-        return cls(capacity=capacity)
-
-
-@dataclass(frozen=True)
-class ConfidentialGasSchedule:
-    """Confidential verification gas schedule."""
-
-    proof_base: int
-    per_public_input: int
-    per_proof_byte: int
-    per_nullifier: int
-    per_commitment: int
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "ConfidentialGasSchedule":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("confidential gas section must be an object")
-        try:
-            proof_base = int(payload["proof_base"])
-            per_public_input = int(payload["per_public_input"])
-            per_proof_byte = int(payload["per_proof_byte"])
-            per_nullifier = int(payload["per_nullifier"])
-            per_commitment = int(payload["per_commitment"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError("confidential gas section missing numeric fields") from exc
-        return cls(
-            proof_base=proof_base,
-            per_public_input=per_public_input,
-            per_proof_byte=per_proof_byte,
-            per_nullifier=per_nullifier,
-            per_commitment=per_commitment,
-        )
-
-    def to_payload(self) -> Dict[str, Any]:
-        return {
-            "proof_base": self.proof_base,
-            "per_public_input": self.per_public_input,
-            "per_proof_byte": self.per_proof_byte,
-            "per_nullifier": self.per_nullifier,
-            "per_commitment": self.per_commitment,
+def _error_body_reject_code(value: Any) -> Optional[str]:
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray, str)):
+        for entry in value:
+            nested = _error_body_reject_code(entry)
+            if nested:
+                return nested
+        return None
+    if not isinstance(value, Mapping):
+        return None
+    lowered = {
+        raw_key.lower(): nested_value
+        for raw_key, nested_value in value.items()
+        if isinstance(raw_key, str)
+    }
+    direct = _non_empty_string(lowered.get("reject_code")) or _non_empty_string(
+        lowered.get("rejectcode")
+    )
+    if direct:
+        return direct
+    details = lowered.get("details")
+    if isinstance(details, Mapping):
+        detail_values = {
+            raw_key.lower(): nested_value
+            for raw_key, nested_value in details.items()
+            if isinstance(raw_key, str)
         }
+        nested = _non_empty_string(detail_values.get("reject_code")) or _non_empty_string(
+            detail_values.get("rejectcode")
+        )
+        if nested:
+            return nested
+        axt = detail_values.get("axt")
+        if isinstance(axt, Mapping):
+            for raw_key, nested_value in axt.items():
+                if isinstance(raw_key, str) and raw_key.lower() == "code":
+                    return _non_empty_string(nested_value)
+    return None
+
+
+def _format_error_body(text: str) -> str:
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    try:
+        payload = json.loads(stripped)
+    except (TypeError, ValueError):
+        return stripped
+    message = _error_body_message(payload)
+    reject_code = _error_body_reject_code(payload)
+    if message and reject_code and reject_code not in message:
+        return f"{message}; reject_code={reject_code}"
+    if message:
+        return message
+    compact = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    if reject_code:
+        return f"{compact}; reject_code={reject_code}"
+    return compact
+
+
+def _read_bounded_response_body(
+    response: requests.Response,
+    maximum_body_bytes: int,
+    context: str,
+) -> bytes:
+    """Drain one streamed response through a strict actual-byte bound and close it."""
+
+    if (
+        isinstance(maximum_body_bytes, bool)
+        or not isinstance(maximum_body_bytes, int)
+        or maximum_body_bytes < 0
+    ):
+        raise ValueError(f"{context} response byte-size bound is invalid")
+
+    try:
+        raw_content_length = response.headers.get("Content-Length")
+        if raw_content_length is not None:
+            if not isinstance(raw_content_length, str) or re.fullmatch(
+                r"(?:0|[1-9][0-9]*)", raw_content_length
+            ) is None:
+                raise ValueError(
+                    f"{context} response Content-Length must be a canonical unsigned decimal integer"
+                )
+            maximum_literal = str(maximum_body_bytes)
+            if len(raw_content_length) > len(maximum_literal) or (
+                len(raw_content_length) == len(maximum_literal)
+                and raw_content_length > maximum_literal
+            ):
+                raise ValueError(
+                    f"{context} response exceeds its {maximum_body_bytes}-byte size bound"
+                )
+
+        body = bytearray()
+        for chunk in response.iter_content(chunk_size=8192, decode_unicode=False):
+            if not chunk:
+                continue
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise TypeError(f"{context} response body yielded a non-byte chunk")
+            if len(chunk) > maximum_body_bytes - len(body):
+                raise ValueError(
+                    f"{context} response exceeds its {maximum_body_bytes}-byte size bound"
+                )
+            body.extend(chunk)
+        return bytes(body)
+    finally:
+        response.close()
+
+
+#: Upper bound for one collection page (500 full rows of the largest collection).
+_COLLECTION_PAGE_MAX_BYTES = 32 * 1024 * 1024
+
+
+def _release_response(response: requests.Response) -> None:
+    # A response without a transport (``raw is None``) holds no connection.
+    if getattr(response, "raw", None) is not None:
+        response.close()
+
+
+def _read_collection_page(response: requests.Response, context: str) -> bytes:
+    content_type = response.headers.get("Content-Type")
+    if (
+        not isinstance(content_type, str)
+        or content_type.split(";", 1)[0].strip().lower() != "application/json"
+    ):
+        _release_response(response)
+        raise ValueError(f"{context} response must be application/json")
+    buffered = getattr(response, "_content", False)
+    if isinstance(buffered, (bytes, bytearray)):
+        _release_response(response)
+        if len(buffered) > _COLLECTION_PAGE_MAX_BYTES:
+            raise ValueError(
+                f"{context} response exceeds its {_COLLECTION_PAGE_MAX_BYTES}-byte size bound"
+            )
+        return bytes(buffered)
+    return _read_bounded_response_body(response, _COLLECTION_PAGE_MAX_BYTES, context)
+
+
+def _decode_collection_json(raw: bytes, context: str) -> Any:
+    """Decode exact JSON: decimals stay ``Decimal``, duplicate keys and NaN are rejected."""
+
+    if not raw:
+        raise ValueError(f"{context} returned an empty body")
+    try:
+        text = raw.decode("utf-8", "strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{context} response must be strict UTF-8") from exc
+
+    def unique_object(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        decoded: Dict[str, Any] = {}
+        for key, value in pairs:
+            if key in decoded:
+                raise ValueError(f"{context} response repeats the JSON key {key!r}")
+            decoded[key] = value
+        return decoded
+
+    def reject_constant(name: str) -> Any:
+        raise ValueError(f"{context} response contains the non-finite number {name}")
+
+    try:
+        return json.loads(
+            text,
+            parse_float=Decimal,
+            parse_constant=reject_constant,
+            object_pairs_hook=unique_object,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{context} response is not valid JSON: {exc}") from exc
+
+
+def canonical_request_message(
+    method: str,
+    path: str,
+    body: Optional[Union[str, bytes, bytearray, memoryview]] = None,
+) -> bytes:
+    """Build the canonical request bytes accepted by Torii app endpoints.
+    V1 method, path, query-byte, and query-pair limits are enforced before hashing.
+    """
+
+    path_part, query = _split_path_query(path)
+    _validate_canonical_request_target(method, path_part)
+    canonical_query = canonical_query_string(query)
+    body_hash = hashlib.sha256(_canonical_body_bytes(body)).hexdigest()
+    rendered = "\n".join(
+        (
+            method.upper(),
+            path_part,
+            canonical_query,
+            body_hash,
+        )
+    )
+    return rendered.encode("utf-8")
+
+
+def canonical_network_request_signature_message(
+    network_id: str,
+    method: str,
+    path: str,
+    body: Optional[Union[str, bytes, bytearray, memoryview]] = None,
+    *,
+    timestamp_ms: int,
+    nonce: str,
+) -> bytes:
+    """Build canonical freshness bytes bound to one exact genesis hash."""
+
+    literal = _offline_hash_literal(network_id, "network_id")
+    checked_timestamp = _require_u64(timestamp_ms, "timestamp_ms")
+    checked_nonce = _require_canonical_nonce(nonce, "nonce")
+    network_bytes = bytes.fromhex(literal[5:69])
+    return b"".join(
+        (
+            b"iroha.app.request.network.v1\0",
+            network_bytes,
+            canonical_request_message(method, path, body),
+            b"\n",
+            str(checked_timestamp).encode("ascii"),
+            b"\n",
+            checked_nonce.encode("utf-8"),
+        )
+    )
 
 
 @dataclass(frozen=True)
-class TransportNoritoRpcConfig:
-    """Norito-RPC transport summary exposed via ``/v1/configuration``."""
+class ToriiCanonicalRequestAuth:
+    """Signer configuration for app-facing Torii endpoints."""
 
-    enabled: bool
-    stage: str
-    require_mtls: bool
-    canary_allowlist_size: int
+    network_id: str
+    account_id: str
+    signer: Callable[[bytes], Union[bytes, bytearray, memoryview]]
+    timestamp_ms: Optional[int] = None
+    nonce: Optional[str] = None
 
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "TransportNoritoRpcConfig":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("transport.norito_rpc section must be an object")
-        enabled = payload.get("enabled")
-        if not isinstance(enabled, bool):
-            raise RuntimeError("transport.norito_rpc section missing `enabled`")
-        stage = payload.get("stage")
-        if not isinstance(stage, str) or not stage:
-            raise RuntimeError("transport.norito_rpc section missing `stage`")
-        require_mtls = payload.get("require_mtls")
-        if not isinstance(require_mtls, bool):
-            raise RuntimeError("transport.norito_rpc section missing `require_mtls`")
+    def __post_init__(self) -> None:
+        _offline_hash_literal(self.network_id, "ToriiCanonicalRequestAuth.network_id")
+        _require_canonical_account_literal(
+            self.account_id,
+            "ToriiCanonicalRequestAuth.account_id",
+        )
+        if not callable(self.signer):
+            raise TypeError("ToriiCanonicalRequestAuth.signer must be callable")
+        if self.timestamp_ms is not None:
+            _require_u64(
+                self.timestamp_ms,
+                "ToriiCanonicalRequestAuth.timestamp_ms",
+            )
+        if self.nonce is not None:
+            _require_canonical_nonce(
+                self.nonce,
+                "ToriiCanonicalRequestAuth.nonce",
+            )
+
+
+@dataclass(frozen=True)
+class ToriiOperatorSigningContext:
+    """Immutable signer pinned to one exact genesis-derived NetworkId."""
+
+    network_id: str
+    public_key: str
+    signer: Callable[[bytes], Union[bytes, bytearray, memoryview]]
+
+    def __post_init__(self) -> None:
+        _offline_hash_literal(
+            self.network_id,
+            "ToriiOperatorSigningContext.network_id",
+        )
+        public_key = _require_exact_non_empty_string(
+            self.public_key,
+            "ToriiOperatorSigningContext.public_key",
+        )
+        if len(public_key) > 512 or re.fullmatch(r"[!-~]+", public_key) is None:
+            raise ValueError(
+                "ToriiOperatorSigningContext.public_key must be exact printable ASCII"
+            )
+        if not callable(self.signer):
+            raise TypeError("ToriiOperatorSigningContext.signer must be callable")
+
+
+def operator_network_request_signature_message(
+    network_id: str,
+    method: str,
+    path: str,
+    body: Optional[Union[str, bytes, bytearray, memoryview]] = None,
+    *,
+    timestamp_ms: int,
+    nonce: str,
+) -> bytes:
+    """Build the exact NetworkId-bound operator request signature message."""
+
+    literal = _offline_hash_literal(network_id, "network_id")
+    checked_timestamp = _require_u64(timestamp_ms, "timestamp_ms")
+    checked_nonce = _require_canonical_nonce(nonce, "nonce")
+    return b"".join(
+        (
+            b"iroha.operator.http-request.network.v1\0",
+            bytes.fromhex(literal[5:69]),
+            canonical_request_message(method, path, body),
+            b"\n",
+            str(checked_timestamp).encode("ascii"),
+            b"\n",
+            checked_nonce.encode("utf-8"),
+        )
+    )
+
+
+def build_operator_request_headers(
+    context: ToriiOperatorSigningContext,
+    method: str,
+    path: str,
+    body: Optional[Union[str, bytes, bytearray, memoryview]] = None,
+) -> Dict[str, str]:
+    """Build one fresh operator signature quartet for Requests' wire target."""
+
+    if not isinstance(context, ToriiOperatorSigningContext):
+        raise TypeError("operator_signing_context must be ToriiOperatorSigningContext")
+    timestamp_ms = _require_u64(int(time.time() * 1000), "timestamp_ms")
+    nonce = secrets.token_hex(16)
+    operator_network_request_signature_message(
+        context.network_id,
+        method,
+        path,
+        body,
+        timestamp_ms=timestamp_ms,
+        nonce=nonce,
+    )
+    prepared_target = requests.Request(
+        method,
+        f"https://canonical.invalid{path}",
+    ).prepare().path_url
+    message = operator_network_request_signature_message(
+        context.network_id,
+        method,
+        prepared_target,
+        body,
+        timestamp_ms=timestamp_ms,
+        nonce=nonce,
+    )
+    signature_bytes = _require_canonical_signature_bytes(
+        context.signer(message), "operator signer"
+    )
+    return {
+        HEADER_OPERATOR_PUBLIC_KEY: context.public_key,
+        HEADER_OPERATOR_TIMESTAMP_MS: str(timestamp_ms),
+        HEADER_OPERATOR_NONCE: nonce,
+        HEADER_OPERATOR_SIGNATURE: base64.b64encode(signature_bytes).decode("ascii"),
+    }
+
+
+def build_canonical_request_headers(
+    *,
+    account_id: str,
+    signer: Callable[[bytes], Union[bytes, bytearray, memoryview]],
+    method: str,
+    path: str,
+    body: Optional[Union[str, bytes, bytearray, memoryview]] = None,
+    network_id: str,
+    timestamp_ms: Optional[int] = None,
+    nonce: Optional[str] = None,
+) -> Dict[str, str]:
+    """Build exact-network headers for the target spelling Requests will send."""
+
+    account = _require_canonical_account_literal(account_id, "account_id")
+    if not callable(signer):
+        raise TypeError("signer must be callable")
+    effective_timestamp = _require_u64(
+        timestamp_ms if timestamp_ms is not None else int(time.time() * 1000),
+        "timestamp_ms",
+    )
+    effective_nonce = (
+        _require_canonical_nonce(nonce, "nonce")
+        if nonce is not None
+        else secrets.token_hex(16)
+    )
+    # Validate the caller spelling before Requests can hide an unsafe dot
+    # segment, then sign the platform-owned prepared target used on the wire.
+    canonical_request_message(method, path, body)
+    prepared_target = requests.Request(
+        method,
+        f"https://canonical.invalid{path}",
+    ).prepare().path_url
+    message = canonical_network_request_signature_message(
+        network_id,
+        method,
+        prepared_target,
+        body,
+        timestamp_ms=effective_timestamp,
+        nonce=effective_nonce,
+    )
+    signature = _require_canonical_signature_bytes(signer(message), "signer")
+    return {
+        HEADER_ACCOUNT: _canonical_account_header_value(account, _decode_canonical_i105_string),
+        HEADER_SIGNATURE: base64.b64encode(signature).decode("ascii"),
+        HEADER_TIMESTAMP_MS: str(effective_timestamp),
+        HEADER_NONCE: effective_nonce,
+    }
+
+
+def _require_exact_non_empty_string(value: Any, context: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{context} must be a string")
+    stripped = value.strip()
+    if not stripped:
+        raise ValueError(f"{context} must be a non-empty string")
+    if stripped != value:
+        raise ValueError(f"{context} must not contain surrounding whitespace")
+    return value
+
+
+_CONTRACT_PAYLOAD_MAX_CANONICAL_BYTES = 1_048_576
+_CONTRACT_PAYLOAD_MAX_DEPTH = 128
+_CONTRACT_PAYLOAD_MAX_NODES = 1_000_000
+_CONTRACT_PAYLOAD_MAX_SAFE_INTEGER = (1 << 53) - 1
+
+
+def _canonical_contract_payload_json(payload: Any) -> Optional[str]:
+    """Return Torii's compact canonical JSON payload preimage.
+
+    Python floats and integers outside the cross-SDK safe range are rejected so
+    callers cannot accidentally authorize a different numeric token on another
+    platform. Contract schemas should carry decimals and wider integers as
+    canonical strings.
+    """
+
+    if payload is None:
+        return None
+
+    ancestors: set[int] = set()
+    node_count = 0
+
+    def validate(value: Any, *, depth: int, path: str) -> None:
+        nonlocal node_count
+        node_count += 1
+        if node_count > _CONTRACT_PAYLOAD_MAX_NODES:
+            raise ValueError(
+                f"contract payload {path} exceeds the "
+                f"{_CONTRACT_PAYLOAD_MAX_NODES}-node client limit"
+            )
+        if depth > _CONTRACT_PAYLOAD_MAX_DEPTH:
+            raise ValueError(
+                f"contract payload {path} exceeds the "
+                f"{_CONTRACT_PAYLOAD_MAX_DEPTH}-level client limit"
+            )
+        if value is None or type(value) is bool:
+            return
+        if type(value) is str:
+            if any(0xD800 <= ord(character) <= 0xDFFF for character in value):
+                raise ValueError(
+                    f"contract payload {path} must contain only Unicode scalar values"
+                )
+            return
+        if type(value) is int:
+            if abs(value) > _CONTRACT_PAYLOAD_MAX_SAFE_INTEGER:
+                raise ValueError(
+                    f"contract payload {path} integers must be within the "
+                    "cross-SDK safe range; encode wider integers as strings"
+                )
+            return
+        if type(value) is float:
+            raise TypeError(
+                f"contract payload {path} floats are ambiguous; encode decimals as strings"
+            )
+        if type(value) not in (list, dict):
+            raise TypeError(
+                f"contract payload {path} contains unsupported "
+                f"{type(value).__name__} values"
+            )
+
+        identity = id(value)
+        if identity in ancestors:
+            raise ValueError(f"contract payload {path} must not contain cycles")
+        ancestors.add(identity)
         try:
-            canary_allowlist_size = int(payload["canary_allowlist_size"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError(
-                "transport.norito_rpc section missing numeric `canary_allowlist_size`"
-            ) from exc
-        return cls(
-            enabled=enabled,
-            stage=stage,
-            require_mtls=require_mtls,
-            canary_allowlist_size=canary_allowlist_size,
+            if type(value) is list:
+                for index, item in enumerate(value):
+                    validate(item, depth=depth + 1, path=f"{path}[{index}]")
+                return
+            for key, item in value.items():
+                if type(key) is not str:
+                    raise TypeError(
+                        f"contract payload {path} object keys must be strings"
+                    )
+                if any(0xD800 <= ord(character) <= 0xDFFF for character in key):
+                    raise ValueError(
+                        f"contract payload {path} keys must contain only Unicode scalar values"
+                    )
+                validate(item, depth=depth + 1, path=f"{path}.{key}")
+        finally:
+            ancestors.remove(identity)
+
+    validate(payload, depth=0, path="root")
+    canonical = json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    encoded = canonical.encode("utf-8")
+    if len(encoded) > _CONTRACT_PAYLOAD_MAX_CANONICAL_BYTES:
+        raise ValueError(
+            "canonical contract payload exceeds "
+            f"{_CONTRACT_PAYLOAD_MAX_CANONICAL_BYTES} UTF-8 bytes"
         )
+    return canonical
 
 
-@dataclass(frozen=True)
-class StreamingSoranetConfig:
-    """SoraNet streaming defaults exposed via ``/v1/configuration``."""
+def contract_payload_digest_hex(payload: Any = None) -> str:
+    """Compute Torii's lowercase BLAKE3 contract-payload receipt digest."""
 
-    enabled: bool
-    stream_tag: str
-    exit_multiaddr: str
-    padding_budget_ms: Optional[int]
-    access_kind: str
-    gar_category: str
-    channel_salt: str
-    provision_spool_dir: str
-    provision_window_segments: int
-    provision_queue_capacity: int
+    canonical = _canonical_contract_payload_json(payload)
+    return blake3((canonical or "").encode("utf-8")).hexdigest()
 
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "StreamingSoranetConfig":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("transport.streaming.soranet section must be an object")
-        enabled = payload.get("enabled")
-        if not isinstance(enabled, bool):
-            raise RuntimeError("transport.streaming.soranet section missing `enabled`")
-        stream_tag = payload.get("stream_tag")
-        if not isinstance(stream_tag, str) or not stream_tag:
-            raise RuntimeError("transport.streaming.soranet section missing `stream_tag`")
-        exit_multiaddr = payload.get("exit_multiaddr")
-        if not isinstance(exit_multiaddr, str) or not exit_multiaddr:
-            raise RuntimeError("transport.streaming.soranet section missing `exit_multiaddr`")
-        padding_value = payload.get("padding_budget_ms")
-        if padding_value is None:
-            padding_budget_ms = None
-        else:
-            try:
-                padding_budget_ms = int(padding_value)
-            except (TypeError, ValueError) as exc:
-                raise RuntimeError(
-                    "transport.streaming.soranet section `padding_budget_ms` must be numeric"
-                ) from exc
-        access_kind = payload.get("access_kind")
-        if not isinstance(access_kind, str) or not access_kind:
-            raise RuntimeError("transport.streaming.soranet section missing `access_kind`")
-        gar_category = payload.get("gar_category")
-        if not isinstance(gar_category, str) or not gar_category:
-            raise RuntimeError("transport.streaming.soranet section missing `gar_category`")
-        channel_salt = payload.get("channel_salt")
-        if not isinstance(channel_salt, str):
-            raise RuntimeError("transport.streaming.soranet section missing `channel_salt`")
-        provision_spool_dir = payload.get("provision_spool_dir")
-        if not isinstance(provision_spool_dir, str) or not provision_spool_dir:
-            raise RuntimeError("transport.streaming.soranet section missing `provision_spool_dir`")
-        try:
-            provision_window_segments = int(payload["provision_window_segments"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError(
-                "transport.streaming.soranet section missing numeric `provision_window_segments`"
-            ) from exc
-        try:
-            provision_queue_capacity = int(payload["provision_queue_capacity"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError(
-                "transport.streaming.soranet section missing numeric `provision_queue_capacity`"
-            ) from exc
-        return cls(
-            enabled=enabled,
-            stream_tag=stream_tag,
-            exit_multiaddr=exit_multiaddr,
-            padding_budget_ms=padding_budget_ms,
-            access_kind=access_kind,
-            gar_category=gar_category,
-            channel_salt=channel_salt,
-            provision_spool_dir=provision_spool_dir,
-            provision_window_segments=provision_window_segments,
-            provision_queue_capacity=provision_queue_capacity,
+
+def _contract_alias_dataspace(value: Any, context: str) -> str:
+    literal = _require_exact_non_empty_string(value, context)
+    if literal.count("::") != 1:
+        raise ValueError(
+            f"{context} must use `<name>::<domain>.<dataspace>` or "
+            "`<name>::<dataspace>` format"
         )
+    name, scope = literal.split("::", 1)
+    scope_parts = scope.split(".")
+    if (
+        not name
+        or len(scope_parts) not in (1, 2)
+        or any(not part for part in scope_parts)
+        or "@" in scope
+        or any(unicodedata.category(character) == "Cc" for character in literal)
+    ):
+        raise ValueError(f"{context} is not a canonical contract alias")
+    return scope_parts[-1]
 
 
-@dataclass(frozen=True)
-class StreamingTransportConfig:
-    """Streaming transport configuration exposed via ``/v1/configuration``."""
-
-    soranet: Optional[StreamingSoranetConfig]
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "StreamingTransportConfig":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("transport.streaming section must be an object")
-        soranet_section = payload.get("soranet")
-        soranet = (
-            StreamingSoranetConfig.from_payload(soranet_section)
-            if isinstance(soranet_section, Mapping)
-            else None
-        )
-        return cls(soranet=soranet)
+def _require_u64(value: Any, context: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{context} must be an unsigned 64-bit integer")
+    if value < 0 or value > (1 << 64) - 1:
+        raise ValueError(f"{context} must be an unsigned 64-bit integer")
+    return value
 
 
-@dataclass(frozen=True)
-class TransportConfig:
-    """Transport configuration exposed via ``/v1/configuration``."""
-
-    norito_rpc: Optional[TransportNoritoRpcConfig]
-    streaming: Optional[StreamingTransportConfig]
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "TransportConfig":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("transport section must be an object")
-        norito_section = payload.get("norito_rpc")
-        norito_rpc = (
-            TransportNoritoRpcConfig.from_payload(norito_section)
-            if isinstance(norito_section, Mapping)
-            else None
-        )
-        streaming_section = payload.get("streaming")
-        streaming = (
-            StreamingTransportConfig.from_payload(streaming_section)
-            if isinstance(streaming_section, Mapping)
-            else None
-        )
-        return cls(norito_rpc=norito_rpc, streaming=streaming)
+def _require_optional_exact_string(value: Any, context: str) -> Optional[str]:
+    if value is None:
+        return None
+    return _require_exact_non_empty_string(value, context)
 
 
-@dataclass(frozen=True)
-class ConfigurationSnapshot:
-    """Typed configuration payload returned by ``GET /v1/configuration``."""
+def _require_optional_u64(value: Any, context: str) -> Optional[int]:
+    if value is None:
+        return None
+    return _require_u64(value, context)
 
-    public_key_hex: str
-    logger: LoggerConfig
-    network: NetworkConfig
-    queue: Optional[QueueConfig]
-    confidential_gas: Optional[ConfidentialGasSchedule]
-    transport: Optional[TransportConfig]
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "ConfigurationSnapshot":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("configuration response must be an object")
-        public_key = payload.get("public_key")
-        if not isinstance(public_key, str) or not public_key:
-            raise RuntimeError("configuration response missing `public_key`")
-        logger = LoggerConfig.from_payload(payload.get("logger", {}))
-        network = NetworkConfig.from_payload(payload.get("network", {}))
-        queue_section = payload.get("queue")
-        queue = QueueConfig.from_payload(queue_section) if isinstance(queue_section, Mapping) else None
-        gas_section = payload.get("confidential_gas")
-        confidential_gas = (
-            ConfidentialGasSchedule.from_payload(gas_section)
-            if isinstance(gas_section, Mapping)
-            else None
-        )
-        transport_section = payload.get("transport")
-        transport = (
-            TransportConfig.from_payload(transport_section)
-            if isinstance(transport_section, Mapping)
-            else None
-        )
-        return cls(
-            public_key_hex=public_key,
-            logger=logger,
-            network=network,
-            queue=queue,
-            confidential_gas=confidential_gas,
-            transport=transport,
-        )
 
 
 @dataclass(frozen=True)
@@ -944,250 +1696,6 @@ class NodeCapabilities:
 
 
 @dataclass(frozen=True)
-class SccpCodecCapability:
-    """Codec entry returned by ``GET /v1/sccp/capabilities``."""
-
-    id: int
-    key: str
-    description: str
-
-
-@dataclass(frozen=True)
-class SccpCounterpartyCapability:
-    """Counterparty entry returned by ``GET /v1/sccp/capabilities``."""
-
-    domain: int
-    chain: str
-    message_backend: str
-    registry_backend: str
-    counterparty_account_codec: int
-    counterparty_account_codec_key: str
-
-
-@dataclass(frozen=True)
-class SccpCapabilities:
-    """SCCP discovery advert returned by ``GET /v1/sccp/capabilities``."""
-
-    local_domain: int
-    local_chain: str
-    proof_family: str
-    burn_bundle_path: str
-    governance_bundle_path: str
-    message_bundle_path: str
-    message_proof_path: str
-    message_job_path: str
-    proof_manifest_path: str
-    burn_registry_backend: str
-    governance_registry_backend: str
-    proof_submit_path: Optional[str]
-    message_submit_path: Optional[str]
-    message_payload_kinds: List[str]
-    codecs: List[SccpCodecCapability]
-    counterparties: List[SccpCounterpartyCapability]
-
-
-@dataclass(frozen=True)
-class SccpProofManifest:
-    """Chain-specific SCCP proof manifest returned by ``GET /v1/sccp/manifests``."""
-
-    version: int
-    local_domain: int
-    local_chain: str
-    counterparty_domain: int
-    chain: str
-    proof_family: str
-    message_backend: str
-    registry_backend: str
-    counterparty_account_codec: int
-    counterparty_account_codec_key: str
-    finality_model: str
-    verifier_target: str
-    manifest_seed: str
-    required_public_inputs: List[str]
-    message_payload_kinds: List[str]
-    submission_template: "SccpCounterpartySubmissionTemplate"
-
-
-@dataclass(frozen=True)
-class SccpProofManifestSet:
-    """SCCP proof-manifest collection returned by ``GET /v1/sccp/manifests``."""
-
-    local_domain: int
-    local_chain: str
-    proof_family: str
-    manifests: List[SccpProofManifest]
-
-
-@dataclass(frozen=True)
-class SccpHubCommitment:
-    """Canonical SCCP message commitment."""
-
-    version: int
-    kind: str
-    target_domain: int
-    message_id: str
-    payload_hash: str
-    parliament_certificate_hash: Optional[str]
-
-
-@dataclass(frozen=True)
-class SccpMerkleStep:
-    """Single SCCP Merkle-branch step."""
-
-    sibling_hash: str
-    sibling_is_left: bool
-
-
-@dataclass(frozen=True)
-class SccpMerkleProof:
-    """Merkle inclusion proof for an SCCP message commitment."""
-
-    steps: List[SccpMerkleStep]
-
-
-@dataclass(frozen=True)
-class SccpPayloadEnvelope:
-    """External-tagged SCCP payload envelope."""
-
-    kind: str
-    value: Mapping[str, Any]
-
-
-@dataclass(frozen=True)
-class SccpMessageProofBundle:
-    """Canonical SCCP message bundle embedded in transparent proof artifacts."""
-
-    version: int
-    commitment_root: str
-    commitment: SccpHubCommitment
-    merkle_proof: SccpMerkleProof
-    payload: SccpPayloadEnvelope
-    finality_proof: str
-
-
-@dataclass(frozen=True)
-class SccpMessageTransparentPublicInputs:
-    """Canonical public inputs for SCCP transparent message proofs."""
-
-    version: int
-    message_id: str
-    payload_hash: str
-    target_domain: int
-    commitment_root: str
-    finality_height: int
-    finality_block_hash: str
-
-
-@dataclass(frozen=True)
-class SccpMessageTransparentProofArtifact:
-    """Typed transparent SCCP proof artifact returned by Torii."""
-
-    version: int
-    local_domain: int
-    counterparty_domain: int
-    proof_family: str
-    message_backend: str
-    registry_backend: str
-    manifest_seed: str
-    finality_model: str
-    verifier_target: str
-    public_inputs: SccpMessageTransparentPublicInputs
-    proof_bytes: str
-    submission_package: "SccpCounterpartySubmissionPackage"
-    bundle: SccpMessageProofBundle
-
-
-@dataclass(frozen=True)
-class SccpSubmissionArgument:
-    """Submission argument required by a chain-specific SCCP verifier entrypoint."""
-
-    key: str
-    description: str
-
-
-@dataclass(frozen=True)
-class SccpCounterpartySubmissionTemplate:
-    """Chain-specific submission envelope for a counterparty SCCP verifier."""
-
-    version: int
-    encoding: str
-    submission_kind: str
-    verifier_entrypoint: str
-    required_arguments: List[SccpSubmissionArgument]
-
-
-@dataclass(frozen=True)
-class SccpSubmissionArgumentValue:
-    """Concrete argument blob emitted for a counterparty SCCP submission."""
-
-    key: str
-    encoding: str
-    bytes: str
-
-
-@dataclass(frozen=True)
-class SccpPlatformSubmissionPayload:
-    """Normalized per-platform SCCP proof payload."""
-
-    kind: str
-    value: Mapping[str, Any]
-
-
-@dataclass(frozen=True)
-class SccpCounterpartySubmissionPackage:
-    """Concrete submission package emitted for a counterparty SCCP verifier."""
-
-    version: int
-    proof_family: str
-    verifier_backend_key: str
-    envelope_encoding: str
-    submission_kind: str
-    verifier_entrypoint: str
-    platform_payload: SccpPlatformSubmissionPayload
-    arguments: List[SccpSubmissionArgumentValue]
-    envelope_bytes: str
-
-
-@dataclass(frozen=True)
-class SccpNormalizedCodecValue:
-    """Normalized chain-specific codec value collapsed from the SCCP job enum surface."""
-
-    kind: str
-    value: Union[str, Mapping[str, Any]]
-
-
-@dataclass(frozen=True)
-class SccpPayloadProjection:
-    """Normalized SCCP payload projection collapsed from the SCCP job enum surface."""
-
-    kind: str
-    value: Mapping[str, Any]
-
-
-@dataclass(frozen=True)
-class SccpCounterpartyProofJob:
-    """Normalized SCCP counterparty proof job returned by Torii."""
-
-    version: int
-    chain_family: str
-    chain: str
-    local_domain: int
-    counterparty_domain: int
-    proof_family: str
-    message_backend: str
-    registry_backend: str
-    manifest_seed: str
-    finality_model: str
-    verifier_target: str
-    public_inputs: SccpMessageTransparentPublicInputs
-    payload_kind: str
-    payload_projection: SccpPayloadProjection
-    submission_template: SccpCounterpartySubmissionTemplate
-    submission_package: SccpCounterpartySubmissionPackage
-    bundle: SccpMessageProofBundle
-
-
-@dataclass(frozen=True)
 class RuntimeAbiActive:
     """Active ABI version advertised by the runtime."""
 
@@ -1204,673 +1712,729 @@ class RuntimeAbiHash:
 
 @dataclass(frozen=True)
 class RuntimeUpgradeEventCounters:
-    """Upgrade event counters grouped by status."""
+    """Recorded runtime change sets by lifecycle status."""
 
-    proposed: int
+    scheduled: int
     activated: int
+    lapsed: int
     canceled: int
 
 
 @dataclass(frozen=True)
 class RuntimeMetricsSnapshot:
-    """Runtime upgrade metrics returned by `/v1/runtime/metrics`."""
+    """Runtime metrics returned by `/v1/runtime/metrics`."""
 
     abi_version: int
     upgrade_events_total: RuntimeUpgradeEventCounters
 
 
 @dataclass(frozen=True)
-class RuntimeUpgradeManifest:
-    """Manifest describing a runtime upgrade."""
+class RuntimeNotice:
+    """Notice frozen for a runtime change set when its proposal was admitted.
 
-    name: str
-    description: str
-    abi_version: int
-    abi_hash_hex: str
-    added_syscalls: List[int]
-    added_pointer_types: List[int]
-    start_height: int
-    end_height: int
+    ``blocks`` is the fewest blocks between approval and the effective height;
+    ``ms`` and ``approval_cushion_ms`` are the fewest committed milliseconds from
+    proposal and from approval to activation.
+    """
+
+    blocks: int
+    ms: int
+    approval_cushion_ms: int
 
 
 @dataclass(frozen=True)
-class RuntimeUpgradeStatus:
-    """Lifecycle status of a runtime upgrade record."""
+class RuntimeChangeSetStatus:
+    """Lifecycle status of a recorded runtime change set.
+
+    ``kind`` is ``Scheduled``, ``Activated``, ``Lapsed`` or ``Cancelled``.
+    ``height`` is the block height at which the change set activated, lapsed or
+    was cancelled, and ``None`` while it is scheduled.
+    """
 
     kind: str
-    activated_height: Optional[int]
-
-
-@dataclass(frozen=True)
-class RuntimeUpgradeRecord:
-    """Runtime upgrade record returned by the API."""
-
-    manifest: RuntimeUpgradeManifest
-    status: RuntimeUpgradeStatus
-    proposer: str
-    created_height: int
+    height: Optional[int]
 
 
 @dataclass(frozen=True)
 class RuntimeUpgradeListItem:
-    """Entry returned by `/v1/runtime/upgrades`."""
+    """One recorded change set returned by `/v1/runtime/upgrades`.
+
+    The typed fields are the ones a client acts on. ``record`` keeps the complete
+    ``ChangeSetRecordV1`` object as Torii returned it: the change set with its
+    published definitions and transitions, the approval times and the validator
+    attestations.
+    """
 
     id_hex: str
-    record: RuntimeUpgradeRecord
+    effective_height: int
+    predecessor_hex: str
+    successor_hex: str
+    status: RuntimeChangeSetStatus
+    notice: RuntimeNotice
+    record: Dict[str, Any]
+
+
+@dataclass(frozen=True)
+class RuntimeUpgradesSnapshot:
+    """Committed runtime selection and recorded change sets (`GET /v1/runtime/upgrades`).
+
+    ``selection_id_hex`` is the identity a new change set names as its
+    predecessor and ``selection`` the committed ``RootSelectionV1`` object.
+    ``committee`` lists the validator public keys that attest a change set
+    before it activates, and ``committee_digest_hex`` is the digest each
+    attestation binds. ``items`` are ordered by effective height, then identity.
+    """
+
+    selection_id_hex: str
+    selection: Dict[str, Any]
+    committee: List[str]
+    committee_digest_hex: str
+    items: List[RuntimeUpgradeListItem]
 
 
 @dataclass(frozen=True)
 class RuntimeUpgradeTxResponse:
-    """Instruction bundle returned by runtime upgrade helpers."""
+    """Drafted instruction returned by the runtime change-set helpers: the SORA Parliament
+    proposal of a propose or cancel draft, or the node-signed support attestation of an attest
+    draft."""
 
     ok: bool
     tx_instructions: List[TransactionInstruction]
 
 
 @dataclass(frozen=True)
-class ConnectPerIpSessions:
-    """Per-IP session counter inside a Connect status snapshot."""
+class RuntimeSelectionSupport:
+    """Whether the node's release executes one runtime selection.
 
-    ip: str
-    sessions: int
+    ``missing_definition_hex`` is the first definition the selection relies on that the release
+    lacks, and ``None`` exactly when ``supported`` is true.
+    """
 
-
-@dataclass(frozen=True)
-class ConnectStatusPolicy:
-    """Policy knobs currently enforced by the Connect service."""
-
-    relay_enabled: Optional[bool]
-    ws_max_sessions: Optional[int]
-    ws_per_ip_max_sessions: Optional[int]
-    ws_rate_per_ip_per_min: Optional[int]
-    session_ttl_ms: Optional[int]
-    frame_max_bytes: Optional[int]
-    session_buffer_max_bytes: Optional[int]
-    relay_strategy: Optional[str]
-    relay_effective_strategy: Optional[str]
-    relay_p2p_attached: Optional[bool]
-    p2p_ttl_hops: Optional[int]
-    heartbeat_interval_ms: Optional[int]
-    heartbeat_miss_tolerance: Optional[int]
-    heartbeat_min_interval_ms: Optional[int]
-    extra: Dict[str, Any]
+    selection_id_hex: str
+    supported: bool
+    missing_definition_hex: Optional[str]
 
 
 @dataclass(frozen=True)
-class ConnectStatusSnapshot:
-    """Aggregate Connect status metrics."""
+class RuntimeChangeSetSupport:
+    """Whether the node's release executes the successor of one scheduled change set.
 
-    enabled: bool
-    sessions_total: int
-    sessions_active: int
-    per_ip_sessions: List[ConnectPerIpSessions]
-    buffered_sessions: int
-    total_buffer_bytes: int
-    dedupe_size: int
-    frames_in_total: int
-    frames_out_total: int
-    ciphertext_total: int
-    dedupe_drops_total: int
-    buffer_drops_total: int
-    plaintext_control_drops_total: int
-    monotonic_drops_total: int
-    sequence_violation_closes_total: int
-    role_direction_mismatch_total: int
-    ping_miss_total: int
-    p2p_rebroadcasts_total: int
-    p2p_rebroadcast_skipped_total: int
-    p2p_auth_failures_total: int
-    p2p_ttl_drops_total: int
-    p2p_unknown_session_drops_total: int
-    p2p_session_claims_in_total: int
-    p2p_session_claims_installed_total: int
-    p2p_session_claim_conflicts_total: int
-    p2p_role_consumed_total: int
-    p2p_session_terminated_total: int
-    policy: Optional[ConnectStatusPolicy]
+    ``successor`` is ``None`` when the change set no longer applies to the selection it will
+    meet; ``unresolved`` then says why.
+    """
+
+    id_hex: str
+    effective_height: int
+    successor: Optional[RuntimeSelectionSupport]
+    unresolved: Optional[str]
 
 
 @dataclass(frozen=True)
-class ConnectSessionInfo:
-    """Session tokens returned by ``POST /v1/connect/session``."""
+class RuntimeReleaseSupport:
+    """The node's build and the runtime selections its release executes (`GET /v1/runtime/release`)."""
 
-    sid: str
-    wallet_uri: str
-    app_uri: str
-    token_app: str
-    token_wallet: str
-    token_management: str
-    token_relay: str
-    extra: Dict[str, Any]
+    build: Dict[str, str]
+    release_digest_hex: str
+    selection: RuntimeSelectionSupport
+    scheduled: List[RuntimeChangeSetSupport]
 
 
-@dataclass(frozen=True)
-class ConnectAppRecord:
-    """Registered Connect application descriptor."""
-
-    app_id: str
-    display_name: Optional[str]
-    description: Optional[str]
-    icon_url: Optional[str]
-    namespaces: List[str]
-    metadata: Dict[str, Any]
-    policy: Dict[str, Any]
-    extra: Dict[str, Any]
-
-
-@dataclass(frozen=True)
-class ConnectAppRegistryPage:
-    """Paginated Connect app registry response."""
-
-    items: List[ConnectAppRecord]
-    total: Optional[int]
-    next_cursor: Optional[str]
-    extra: Dict[str, Any]
+_RUNTIME_SUPPORT_ATTESTATION_WIRE_ID = "iroha.runtime.support.attest.v1"
+_RUNTIME_RELEASE_FIELDS = ("build", "release_digest_hex", "selection", "scheduled")
+_RUNTIME_RELEASE_BUILD_FIELDS = (
+    "version",
+    "git_commit_sha",
+    "dpn_validator_release_commit",
+    "cargo_features",
+    "target_triple",
+    "wire_schema_hash",
+)
+_RUNTIME_SELECTION_SUPPORT_FIELDS = ("selection_id_hex", "supported", "missing_definition_hex")
+_RUNTIME_CHANGE_SET_SUPPORT_FIELDS = ("id_hex", "effective_height", "successor", "unresolved")
 
 
-@dataclass(frozen=True)
-class ConnectAppPolicyControls:
-    """Mutable Connect app policy toggles."""
-
-    relay_enabled: Optional[bool]
-    ws_max_sessions: Optional[int]
-    ws_per_ip_max_sessions: Optional[int]
-    ws_rate_per_ip_per_min: Optional[int]
-    session_ttl_ms: Optional[int]
-    frame_max_bytes: Optional[int]
-    session_buffer_max_bytes: Optional[int]
-    heartbeat_interval_ms: Optional[int]
-    heartbeat_miss_tolerance: Optional[int]
-    heartbeat_min_interval_ms: Optional[int]
-    extra: Dict[str, Any]
-
-
-@dataclass(frozen=True)
-class ConnectAdmissionManifestEntry:
-    """Admission manifest entry describing permitted Connect apps."""
-
-    app_id: str
-    namespaces: List[str]
-    metadata: Dict[str, Any]
-    policy: Dict[str, Any]
-    extra: Dict[str, Any]
+_RUNTIME_METRICS_FIELDS = ("abi_version", "upgrade_events_total")
+_RUNTIME_UPGRADE_EVENT_COUNTER_FIELDS = ("scheduled", "activated", "lapsed", "canceled")
+_RUNTIME_UPGRADES_SNAPSHOT_FIELDS = (
+    "selection_id_hex",
+    "selection",
+    "committee",
+    "committee_digest_hex",
+    "items",
+)
+_RUNTIME_UPGRADE_ITEM_FIELDS = ("id_hex", "record")
+_RUNTIME_CHANGE_SET_RECORD_FIELDS = (
+    "change_set",
+    "status",
+    "proposed_ms",
+    "approved_height",
+    "approved_ms",
+    "notice",
+    "attestations",
+)
+_RUNTIME_NOTICE_FIELDS = ("blocks", "ms", "approval_cushion_ms")
+# `Scheduled` carries no content; every other status carries the height of its transition.
+_RUNTIME_CHANGE_SET_HEIGHT_STATUSES = ("Activated", "Lapsed", "Cancelled")
 
 
-@dataclass(frozen=True)
-class ConnectAdmissionManifest:
-    """Admission manifest contents returned by Connect governance endpoints."""
 
-    version: Optional[int]
-    manifest_hash: Optional[str]
-    updated_at: Optional[str]
-    entries: List[ConnectAdmissionManifestEntry]
-    extra: Dict[str, Any]
+_OFFLINE_MAX_U64 = (1 << 64) - 1
+_SUMERAGI_EVIDENCE_COUNT_JSON_MAX_BYTES = 1 * 1024
+_SUMERAGI_EVIDENCE_LIST_JSON_MAX_BYTES = 1 * 1024 * 1024
+_OFFLINE_HASH_LITERAL_RE = re.compile(r"^hash:([0-9A-F]{64})#([0-9A-F]{4})$")
 
 
-@dataclass(frozen=True)
-class SumeragiRbcSnapshot:
-    """Aggregated RBC metrics exposed via ``GET /v1/sumeragi/rbc``."""
-
-    sessions_active: int
-    sessions_pruned_total: int
-    ready_broadcasts_total: int
-    deliver_broadcasts_total: int
-    payload_bytes_delivered_total: int
+def _offline_canonical_account_id_bytes(value: Any, context: str) -> bytes:
+    account_id = _offline_exact_string(value, context)
+    try:
+        return _account_id_codec.decode_canonical_i105_account_id(account_id)
+    except ValueError as error:
+        raise RuntimeError(f"{context} must be a canonical I105 AccountId") from error
 
 
-@dataclass(frozen=True)
-class SumeragiRbcSession:
-    """Active RBC session metadata returned by ``GET /v1/sumeragi/rbc/sessions``."""
-
-    block_hash: Optional[str]
-    height: int
-    view: int
-    total_chunks: int
-    received_chunks: int
-    ready_count: int
-    delivered: bool
-    invalid: bool
-    payload_hash: Optional[str]
-    recovered: bool
-
-
-@dataclass(frozen=True)
-class SumeragiRbcSessionsSnapshot:
-    """Snapshot response for ``GET /v1/sumeragi/rbc/sessions``."""
-
-    sessions_active: int
-    items: List[SumeragiRbcSession]
-
-
-@dataclass(frozen=True)
-class SumeragiRbcDeliveryStatus:
-    """Delivery lookup payload returned by ``GET /v1/sumeragi/rbc/delivered/{height}/{view}``."""
-
-    height: int
-    view: int
-    delivered: bool
-    present: bool
-    block_hash: Optional[str]
-    ready_count: int
-    received_chunks: int
-    total_chunks: int
+def _offline_asset_id_components(
+    value: Any,
+    context: str,
+) -> Tuple[str, bytes]:
+    asset_id = _offline_exact_string(value, context)
+    parts = asset_id.split("#")
+    if len(parts) not in (2, 3) or not all(parts):
+        raise RuntimeError(
+            f"{context} must use <asset-definition>#<account> with an optional "
+            "#dataspace:<u64> suffix"
+        )
+    definition = _offline_canonical_asset_definition_id(
+        parts[0], f"{context}.definition"
+    )
+    account = _offline_canonical_account_id_bytes(parts[1], f"{context}.account")
+    if len(parts) == 3:
+        scope = parts[2]
+        if re.fullmatch(r"dataspace:(?:0|[1-9][0-9]*)", scope) is None:
+            raise RuntimeError(
+                f"{context}.scope must use canonical dataspace:<u64> syntax"
+            )
+        if int(scope.removeprefix("dataspace:")) > _OFFLINE_MAX_U64:
+            raise RuntimeError(f"{context}.scope dataspace id must fit u64")
+    return definition, account
 
 
-SUMERAGI_EVIDENCE_KIND_FILTERS = {
-    "DoublePrepare",
-    "DoubleCommit",
-    "InvalidQc",
-    "InvalidProposal",
-    "Censorship",
+def _fee_quote_asset_sort_key(asset_definition_id: str) -> bytes:
+    """Return the UUID bytes used by Rust's ``AssetDefinitionId`` ordering."""
+
+    payload = _decode_base_n(
+        [BASE58_INDEX[symbol] for symbol in asset_definition_id],
+        len(BASE58_ALPHABET),
+    )
+    return payload[1:17]
+
+
+def _offline_json_object_without_duplicates(
+    pairs: List[Tuple[str, Any]],
+) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON object member `{key}`")
+        result[key] = value
+    return result
+
+
+def _offline_reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON number `{token}` is not allowed")
+
+
+def _offline_crc16_ccitt_false(value: bytes) -> int:
+    crc = 0xFFFF
+    for byte in value:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = (
+                ((crc << 1) ^ 0x1021) & 0xFFFF
+                if crc & 0x8000
+                else (crc << 1) & 0xFFFF
+            )
+    return crc
+
+
+def _offline_hash_literal(value: Any, context: str) -> str:
+    if not isinstance(value, str):
+        raise RuntimeError(f"{context} must be a canonical Norito hash literal")
+    match = _OFFLINE_HASH_LITERAL_RE.fullmatch(value)
+    if match is None:
+        raise RuntimeError(
+            f"{context} must use canonical hash:<uppercase hex>#<CRC16> syntax"
+        )
+    body, checksum = match.groups()
+    expected = _offline_crc16_ccitt_false(f"hash:{body}".encode("ascii"))
+    if int(checksum, 16) != expected:
+        raise RuntimeError(f"{context} hash checksum does not match its body")
+    if int(body[-2:], 16) & 1 == 0:
+        raise RuntimeError(f"{context} must set the Iroha hash marker bit")
+    return value
+
+
+
+
+
+
+def taira_local_signing_context(deployed_network_id: str) -> ToriiLocalSigningContext:
+    """Bind Taira metadata to the caller-supplied genesis-derived NetworkId."""
+
+    return ToriiLocalSigningContext(
+        network_id=_offline_hash_literal(
+            deployed_network_id,
+            "taira_local_signing_context.deployed_network_id",
+        )
+    )
+
+
+
+
+def _multisig_norito_compact_length(value: int) -> bytes:
+    encoded = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            byte |= 0x80
+        encoded.append(byte)
+        if not value:
+            return bytes(encoded)
+
+
+def _multisig_norito_field(value: bytes) -> bytes:
+    return _multisig_norito_compact_length(len(value)) + value
+
+
+def _multisig_norito_struct(fields: Iterable[bytes]) -> bytes:
+    return b"".join(_multisig_norito_field(field) for field in fields)
+
+
+def _multisig_norito_const_vec_bytes(value: bytes) -> bytes:
+    return len(value).to_bytes(8, "little") + b"".join(
+        _multisig_norito_field(bytes((byte,))) for byte in value
+    )
+
+
+_MULTISIG_CURVE_ALGORITHM_TAG = {
+    1: 0,
+    4: 1,
+    3: 2,
+    5: 3,
+    2: 4,
+    10: 5,
+    11: 6,
+    12: 7,
+    13: 8,
+    14: 9,
+    15: 10,
 }
-SUMERAGI_EVIDENCE_PHASES = {"Prepare", "Commit", "NewView"}
+
+
+def _multisig_account_id_archive(account_id: str) -> bytes:
+    canonical = _account_id_codec.decode_canonical_i105_account_id(account_id)
+    controller_tag = canonical[1]
+    cursor = 2
+
+    def public_key_archive(curve: int, public_key: bytes) -> bytes:
+        try:
+            algorithm_tag = _MULTISIG_CURVE_ALGORITHM_TAG[curve]
+        except KeyError as exc:
+            raise RuntimeError("unsupported account controller curve") from exc
+        return _multisig_norito_const_vec_bytes(
+            bytes((algorithm_tag,)) + public_key
+        )
+
+    if controller_tag in (0, 2):
+        curve = canonical[cursor]
+        cursor += 1
+        if controller_tag == 0:
+            key_length = canonical[cursor]
+            cursor += 1
+        else:
+            key_length = int.from_bytes(canonical[cursor : cursor + 2], "big")
+            cursor += 2
+        public_key = canonical[cursor : cursor + key_length]
+        if cursor + key_length != len(canonical):
+            raise RuntimeError("invalid canonical account controller width")
+        return (0).to_bytes(4, "little") + _multisig_norito_field(
+            public_key_archive(curve, public_key)
+        )
+
+    if controller_tag != 1:
+        raise RuntimeError("unsupported account controller tag")
+    version = canonical[cursor]
+    threshold = int.from_bytes(canonical[cursor + 1 : cursor + 3], "big")
+    member_count = int.from_bytes(canonical[cursor + 3 : cursor + 5], "big")
+    cursor += 5
+    members = []
+    for _ in range(member_count):
+        curve = canonical[cursor]
+        weight = int.from_bytes(canonical[cursor + 1 : cursor + 3], "big")
+        key_length = int.from_bytes(canonical[cursor + 3 : cursor + 5], "big")
+        cursor += 5
+        public_key = canonical[cursor : cursor + key_length]
+        cursor += key_length
+        members.append(
+            _multisig_norito_struct(
+                (
+                    public_key_archive(curve, public_key),
+                    weight.to_bytes(2, "little"),
+                )
+            )
+        )
+    if cursor != len(canonical):
+        raise RuntimeError("invalid canonical multisig account width")
+    members_archive = member_count.to_bytes(8, "little") + b"".join(
+        _multisig_norito_field(member) for member in members
+    )
+    policy = _multisig_norito_struct(
+        (bytes((version,)), threshold.to_bytes(2, "little"), members_archive)
+    )
+    return (1).to_bytes(4, "little") + _multisig_norito_field(policy)
+
+
+def _multisig_fee_payment_archive(intent: Mapping[str, Any]) -> bytes:
+    def quantity_archive(literal: str) -> bytes:
+        whole, separator, fraction = literal.partition(".")
+        scale = len(fraction) if separator else 0
+        mantissa = int(whole + fraction)
+        if mantissa == 0:
+            mantissa_bytes = b""
+        else:
+            length = max(1, (mantissa.bit_length() + 7) // 8)
+            mantissa_bytes = mantissa.to_bytes(length, "little")
+            if mantissa_bytes[-1] & 0x80:
+                mantissa_bytes += b"\x00"
+        return _multisig_norito_struct(
+            (
+                len(mantissa_bytes).to_bytes(4, "little") + mantissa_bytes,
+                scale.to_bytes(4, "little"),
+            )
+        )
+
+    def asset_definition_archive(literal: str) -> bytes:
+        address = _decode_base_n(
+            [BASE58_INDEX[symbol] for symbol in literal],
+            len(BASE58_ALPHABET),
+        )
+        return b"".join(
+            _multisig_norito_field(bytes((byte,))) for byte in address[1:17]
+        )
+
+    value = intent["value"]
+    limits = []
+    for limit in value["charge_limits"]:
+        kind = 0 if limit["kind"]["kind"] == "nexus" else 1
+        limits.append(
+            _multisig_norito_struct(
+                (
+                    kind.to_bytes(4, "little"),
+                    asset_definition_archive(limit["asset_definition_id"]),
+                    quantity_archive(limit["max_amount"]),
+                )
+            )
+        )
+    limits_archive = len(limits).to_bytes(8, "little") + b"".join(
+        _multisig_norito_field(limit) for limit in limits
+    )
+    gas_limit = value["gas_limit"]
+    gas_archive = (
+        b"\x00"
+        if gas_limit is None
+        else b"\x01" + _multisig_norito_field(gas_limit.to_bytes(8, "little"))
+    )
+    if intent["payer"] == "authority":
+        body = _multisig_norito_struct((limits_archive, gas_archive))
+        return (0).to_bytes(4, "little") + _multisig_norito_field(body)
+
+    program_id = value["program_id"]
+    name = program_id["name"].encode("utf-8")
+    program_archive = _multisig_norito_struct(
+        (
+            _multisig_account_id_archive(program_id["sponsor"]),
+            _multisig_norito_compact_length(len(name)) + name,
+        )
+    )
+    body = _multisig_norito_struct(
+        (
+            program_archive,
+            value["program_revision"].to_bytes(8, "little"),
+            limits_archive,
+            gas_archive,
+        )
+    )
+    return (1).to_bytes(4, "little") + _multisig_norito_field(body)
+
+
+class _MultisigTransactionPayloadReader:
+    def __init__(self, payload: bytes) -> None:
+        self.payload = payload
+        self.offset = 0
+
+    def field(self, context: str) -> bytes:
+        start = self.offset
+        length = 0
+        shift = 0
+        for _ in range(10):
+            if self.offset >= len(self.payload):
+                raise RuntimeError(f"{context} is truncated")
+            byte = self.payload[self.offset]
+            self.offset += 1
+            length |= (byte & 0x7F) << shift
+            if byte & 0x80 == 0:
+                if (
+                    self.payload[start : self.offset]
+                    != _multisig_norito_compact_length(length)
+                ):
+                    raise RuntimeError(f"{context} uses a non-canonical length")
+                end = self.offset + length
+                if end > len(self.payload):
+                    raise RuntimeError(f"{context} is truncated")
+                value = self.payload[self.offset : end]
+                self.offset = end
+                return value
+            shift += 7
+        raise RuntimeError(f"{context} has an invalid compact length")
 
 
 @dataclass(frozen=True)
-class SumeragiEvidenceRecord:
-    """Evidence payload returned by ``GET /v1/sumeragi/evidence``."""
+class _TransactionPayloadBindings:
+    domain: bytes
+    authority: bytes
+    creation_time_ms: int
+    executable: bytes
+    ttl: bytes
+    nonce: bytes
+    fee_payment: bytes
 
-    kind: str
-    recorded_height: int
-    recorded_view: int
-    recorded_ms: int
-    phase: Optional[str] = None
-    height: Optional[int] = None
-    view: Optional[int] = None
-    epoch: Optional[int] = None
-    signer: Optional[str] = None
-    block_hash: Optional[str] = None
-    block_hash_1: Optional[str] = None
-    block_hash_2: Optional[str] = None
-    parent_state_root: Optional[str] = None
-    post_state_root_1: Optional[str] = None
-    post_state_root_2: Optional[str] = None
-    subject_block_hash: Optional[str] = None
-    payload_hash: Optional[str] = None
-    tx_hash: Optional[str] = None
-    receipt_count: Optional[int] = None
-    min_height: Optional[int] = None
-    max_height: Optional[int] = None
-    signers: Optional[List[str]] = None
-    reason: Optional[str] = None
-    detail: Optional[str] = None
+    metadata: bytes
+    attachments: bytes
 
 
-@dataclass(frozen=True)
-class SumeragiEvidenceListPage:
-    """Paginated evidence listing."""
+def _transaction_payload_bindings(
+    payload: bytes,
+) -> _TransactionPayloadBindings:
+    reader = _MultisigTransactionPayloadReader(payload)
+    domain = reader.field("transaction payload.domain")
+    authority = reader.field("transaction payload.authority")
+    creation_time = reader.field("transaction payload.creation_time_ms")
+    if len(creation_time) != 8:
+        raise RuntimeError("transaction payload.creation_time_ms must be a u64")
+    executable = reader.field("transaction payload.executable")
+    ttl = reader.field("transaction payload.ttl_ms")
+    nonce = reader.field("transaction payload.nonce")
+    fee_payment = reader.field("transaction payload.fee_payment")
 
-    items: List[SumeragiEvidenceRecord]
-    total: int
+    metadata = reader.field("transaction payload.metadata")
+    attachments = reader.field("transaction payload.attachments")
+    if reader.offset != len(payload):
+        raise RuntimeError("transaction payload contains trailing bytes")
+    return _TransactionPayloadBindings(
+        domain=domain,
+        authority=authority,
+        creation_time_ms=int.from_bytes(creation_time, "little"),
+        executable=executable,
+        ttl=ttl,
+        nonce=nonce,
+        fee_payment=fee_payment,
 
-
-_KAIGI_HEALTH_STATUSES = {"healthy", "degraded", "unavailable"}
-
-
-@dataclass(frozen=True)
-class KaigiRelaySummary:
-    """Summary entry returned by ``GET /v1/kaigi/relays``."""
-
-    relay_id: str
-    domain: str
-    bandwidth_class: int
-    hpke_fingerprint_hex: str
-    status: Optional[str]
-    reported_at_ms: Optional[int]
-
-
-@dataclass(frozen=True)
-class KaigiRelaySummaryList:
-    """Response envelope for ``GET /v1/kaigi/relays``."""
-
-    total: int
-    items: List[KaigiRelaySummary]
-
-
-@dataclass(frozen=True)
-class KaigiRelayReportedCall:
-    """Call metadata reported alongside Kaigi relay health snapshots."""
-
-    domain_id: str
-    call_name: str
+        metadata=metadata,
+        attachments=attachments,
+    )
 
 
-@dataclass(frozen=True)
-class KaigiRelayDomainMetrics:
-    """Per-domain metrics emitted by Kaigi relay endpoints."""
-
-    domain: str
-    registrations_total: int
-    manifest_updates_total: int
-    failovers_total: int
-    health_reports_total: int
-
-
-@dataclass(frozen=True)
-class KaigiRelayDetail:
-    """Detailed relay metadata returned by ``GET /v1/kaigi/relays/{relay_id}``."""
-
-    relay: KaigiRelaySummary
-    hpke_public_key_b64: str
-    reported_call: Optional[KaigiRelayReportedCall]
-    reported_by: Optional[str]
-    notes: Optional[str]
-    metrics: Optional[KaigiRelayDomainMetrics]
+def _trusted_intent_archive(value: str, context: str) -> bytes:
+    if not isinstance(value, str) or not value or any(char.isspace() for char in value):
+        raise ValueError(f"{context} must be exact standard-base64")
+    try:
+        decoded = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"{context} must be exact standard-base64") from exc
+    if not decoded or base64.b64encode(decoded).decode("ascii") != value:
+        raise ValueError(f"{context} must be exact standard-base64")
+    return decoded
 
 
-@dataclass(frozen=True)
-class KaigiRelayHealthSnapshot:
-    """Aggregated relay health counters returned by ``GET /v1/kaigi/relays/health``."""
-
-    healthy_total: int
-    degraded_total: int
-    unavailable_total: int
-    reports_total: int
-    registrations_total: int
-    failovers_total: int
-    domains: List[KaigiRelayDomainMetrics]
-
-
-@dataclass(frozen=True)
-class SumeragiQcEntry:
-    """`HighestQC`/`LockedQC` entry returned by ``GET /v1/sumeragi/qc``."""
-
-    height: int
-    view: int
-    subject_block_hash: Optional[str]
+def _network_transaction_domain_archive(
+    signing_context: Optional[ToriiLocalSigningContext],
+    context: str,
+) -> bytes:
+    if not isinstance(signing_context, ToriiLocalSigningContext):
+        raise ValueError(f"{context} requires an immutable local_signing_context")
+    network_id = _offline_hash_literal(
+        signing_context.network_id,
+        f"{context}.local_signing_context.network_id",
+    )
+    return (0).to_bytes(4, "little") + _multisig_norito_field(
+        bytes.fromhex(network_id[5:69])
+    )
 
 
-@dataclass(frozen=True)
-class SumeragiQcSnapshot:
-    """QC snapshot returned by ``GET /v1/sumeragi/qc``."""
+def _validate_exact_unsigned_transaction_intent(
+    bindings: _TransactionPayloadBindings,
+    *,
+    signing_context: Optional[ToriiLocalSigningContext],
+    authority: str,
+    creation_time_ms: int,
+    fee_payment: Mapping[str, Any],
+    executable_b64: str,
+    metadata_b64: str,
+    expected_ttl_ms: int = 100_000,
 
-    highest_qc: SumeragiQcEntry
-    locked_qc: SumeragiQcEntry
+    context: str,
+) -> None:
+    if signing_context is None:
+        raise ValueError(f"{context} requires an immutable local_signing_context")
+    expected = {
+        "domain": _network_transaction_domain_archive(signing_context, context),
+        "authority": _multisig_account_id_archive(authority),
+        "executable": _trusted_intent_archive(
+            executable_b64,
+            f"{context}.intent.executable_b64",
+        ),
+        "ttl": b"\x01"
+        + _multisig_norito_field(expected_ttl_ms.to_bytes(8, "little")),
+        "nonce": b"\x00",
+        "fee_payment": _multisig_fee_payment_archive(fee_payment),
 
-
-@dataclass(frozen=True)
-class SumeragiPacemakerSnapshot:
-    """Pacemaker metrics returned by ``GET /v1/sumeragi/pacemaker``."""
-
-    backoff_ms: int
-    rtt_floor_ms: int
-    jitter_ms: int
-    backoff_multiplier: int
-    rtt_floor_multiplier: int
-    max_backoff_ms: int
-    jitter_frac_permille: int
-    round_elapsed_ms: int
-    view_timeout_target_ms: int
-    view_timeout_remaining_ms: int
-
-
-@dataclass(frozen=True)
-class SumeragiPhasesEma:
-    """Smoothed latency metrics returned alongside ``/v1/sumeragi/phases``."""
-
-    propose_ms: int
-    collect_da_ms: int
-    collect_prevote_ms: int
-    collect_precommit_ms: int
-    collect_aggregator_ms: int
-    commit_ms: int
-    pipeline_total_ms: int
-
-
-@dataclass(frozen=True)
-class SumeragiPhasesSnapshot:
-    """Latest latency counters returned by ``GET /v1/sumeragi/phases``."""
-
-    propose_ms: int
-    collect_da_ms: int
-    collect_prevote_ms: int
-    collect_precommit_ms: int
-    collect_aggregator_ms: int
-    commit_ms: int
-    pipeline_total_ms: int
-    collect_aggregator_gossip_total: int
-    block_created_dropped_by_lock_total: int
-    block_created_hint_mismatch_total: int
-    block_created_proposal_mismatch_total: int
-    ema_ms: SumeragiPhasesEma
+        "metadata": _trusted_intent_archive(
+            metadata_b64,
+            f"{context}.intent.metadata_b64",
+        ),
+        "attachments": b"\x00",
+    }
+    for field, expected_value in expected.items():
+        actual_value = getattr(bindings, field)
+        if not secrets.compare_digest(actual_value, expected_value):
+            raise RuntimeError(
+                f"{context} transaction payload changed caller-trusted {field}"
+            )
+    if bindings.creation_time_ms != creation_time_ms:
+        raise RuntimeError(
+            f"{context} creation_time_ms does not match the exact transaction payload"
+        )
 
 
-@dataclass(frozen=True)
-class SumeragiPrfContext:
-    """PRF state returned by Sumeragi inspection endpoints."""
+def _parse_app_api_transaction_draft_fields(
+    payload: Mapping[str, Any],
+    *,
+    context: str,
+    additional_fields: Sequence[str] = (),
+) -> Tuple[bool, str, str]:
+    """Validate Torii's canonical, unsigned app-API transaction draft."""
 
-    height: int
-    view: int
-    epoch_seed: Optional[str]
+    if not isinstance(payload, Mapping):
+        raise RuntimeError(f"{context} must be an object")
+    expected_fields = {
+        "submitted",
+        "transaction_payload_b64",
+        "signing_message_b64",
+        *additional_fields,
+    }
+    unknown_fields = set(payload) - expected_fields
+    if unknown_fields:
+        raise RuntimeError(
+            f"{context} contains unsupported fields: {', '.join(sorted(unknown_fields))}"
+        )
+    missing_fields = expected_fields - set(payload)
+    if missing_fields:
+        raise RuntimeError(
+            f"{context} is missing fields: {', '.join(sorted(missing_fields))}"
+        )
+    if payload.get("submitted") is not False:
+        raise RuntimeError(f"{context}.submitted must be false")
 
+    def decode_exact_base64(field: str) -> Tuple[str, bytes]:
+        value = payload.get(field)
+        if not isinstance(value, str) or not value or any(char.isspace() for char in value):
+            raise RuntimeError(f"{context}.{field} must be exact standard-base64")
+        try:
+            decoded = base64.b64decode(value, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise RuntimeError(
+                f"{context}.{field} must be exact standard-base64"
+            ) from exc
+        if not decoded or base64.b64encode(decoded).decode("ascii") != value:
+            raise RuntimeError(f"{context}.{field} must be exact standard-base64")
+        return value, decoded
 
-@dataclass(frozen=True)
-class SumeragiLeaderSnapshot:
-    """Leader metadata returned by ``GET /v1/sumeragi/leader``."""
-
-    leader_index: int
-    prf: SumeragiPrfContext
+    transaction_payload_b64, transaction_payload = decode_exact_base64(
+        "transaction_payload_b64"
+    )
+    signing_message_b64, signing_message = decode_exact_base64("signing_message_b64")
+    if len(signing_message) != 32:
+        raise RuntimeError(f"{context}.signing_message_b64 must decode to 32 bytes")
+    expected_message = bytearray(
+        hashlib.blake2b(transaction_payload, digest_size=32).digest()
+    )
+    expected_message[-1] |= 1
+    if not secrets.compare_digest(signing_message, expected_message):
+        raise RuntimeError(
+            f"{context}.signing_message_b64 must match transaction_payload_b64"
+        )
+    return False, transaction_payload_b64, signing_message_b64
 
 
 @dataclass(frozen=True)
-class SumeragiCollectorEntry:
-    """Collector slot assignment returned by ``GET /v1/sumeragi/collectors``."""
+class AppApiTransactionDraft:
+    """Canonical transaction payload prepared by Torii for local signing."""
 
-    index: int
-    peer_id: str
-
-
-@dataclass(frozen=True)
-class SumeragiCollectorsSnapshot:
-    """Collector selection snapshot returned by ``GET /v1/sumeragi/collectors``."""
-
-    consensus_mode: str
-    mode: str
-    topology_len: int
-    min_votes_for_commit: int
-    proxy_tail_index: int
-    height: int
-    view: int
-    collectors_k: int
-    redundant_send_r: int
-    epoch_seed: Optional[str]
-    collectors: List[SumeragiCollectorEntry]
-    prf: SumeragiPrfContext
-
-
-@dataclass(frozen=True)
-class SumeragiParamsSnapshot:
-    """Consensus parameter snapshot returned by ``GET /v1/sumeragi/params``."""
-
-    block_time_ms: int
-    commit_time_ms: int
-    max_clock_drift_ms: int
-    collectors_k: int
-    redundant_send_r: int
-    da_enabled: bool
-    next_mode: Optional[str]
-    mode_activation_height: Optional[int]
-    chain_height: int
-
-
-@dataclass(frozen=True)
-class RbcMerkleProof:
-    """Merkle proof for a sampled RBC chunk."""
-
-    leaf_index: int
-    depth: Optional[int]
-    audit_path: List[Optional[str]]
-
-
-@dataclass(frozen=True)
-class RbcChunkSample:
-    """Chunk digest/proof pair returned by ``POST /v1/sumeragi/rbc/sample``."""
-
-    index: int
-    chunk_hex: str
-    digest_hex: str
-    proof: RbcMerkleProof
-
-
-@dataclass(frozen=True)
-class RbcSample:
-    """RBC chunk sample set for a particular block/view."""
-
-    block_hash: str
-    height: int
-    view: int
-    total_chunks: int
-    chunk_root: str
-    payload_hash: Optional[str]
-    samples: List[RbcChunkSample]
-
-
-@dataclass(frozen=True)
-class OfflineV2Readiness:
-    """Offline V2 readiness advertised by Torii."""
-
-    offline_note_v2: bool
-    offline_one_use_keys: bool
-    offline_recursive_note_proof: bool
-    offline_fountain_qr_v1: bool
-    offline_sync_optional: bool
-    offline_telemetry: bool
+    submitted: bool
+    transaction_payload_b64: str
+    signing_message_b64: str
 
     @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "OfflineV2Readiness":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("offline v2 readiness response must be an object")
+    def from_payload(
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        context: str = "app API transaction draft",
+    ) -> "AppApiTransactionDraft":
+        submitted, transaction_payload_b64, signing_message_b64 = (
+            _parse_app_api_transaction_draft_fields(payload, context=context)
+        )
         return cls(
-            offline_note_v2=ToriiClient._coerce_bool(payload.get("offline_note_v2"), "offline v2 readiness.offline_note_v2"),
-            offline_one_use_keys=ToriiClient._coerce_bool(payload.get("offline_one_use_keys"), "offline v2 readiness.offline_one_use_keys"),
-            offline_recursive_note_proof=ToriiClient._coerce_bool(payload.get("offline_recursive_note_proof"), "offline v2 readiness.offline_recursive_note_proof"),
-            offline_fountain_qr_v1=ToriiClient._coerce_bool(payload.get("offline_fountain_qr_v1"), "offline v2 readiness.offline_fountain_qr_v1"),
-            offline_sync_optional=ToriiClient._coerce_bool(payload.get("offline_sync_optional"), "offline v2 readiness.offline_sync_optional"),
-            offline_telemetry=ToriiClient._coerce_bool(payload.get("offline_telemetry"), "offline v2 readiness.offline_telemetry"),
+            submitted=submitted,
+            transaction_payload_b64=transaction_payload_b64,
+            signing_message_b64=signing_message_b64,
         )
 
 
 @dataclass(frozen=True)
-class SubscriptionPlanCreateResult:
-    """Response from ``POST /v1/subscriptions/plans``."""
+class SubscriptionPlanCreateResult(AppApiTransactionDraft):
+    """Unsigned plan-registration draft from ``POST /v1/subscriptions/plans``."""
 
-    ok: bool
     plan_id: str
-    tx_hash_hex: str
 
     @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "SubscriptionPlanCreateResult":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("subscription plan create response must be an object")
-
-        def require_str(key: str) -> str:
-            value = payload.get(key)
-            if not isinstance(value, str) or not value:
-                raise RuntimeError(f"subscription plan create response missing `{key}`")
-            return value
-
-        ok_value = payload.get("ok")
-        if not isinstance(ok_value, bool):
-            raise RuntimeError("subscription plan create response missing `ok`")
-        return cls(
-            ok=ok_value,
-            plan_id=require_str("plan_id"),
-            tx_hash_hex=require_str("tx_hash_hex"),
+    def from_payload(
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        context: str = "subscription plan create response",
+    ) -> "SubscriptionPlanCreateResult":
+        submitted, transaction_payload_b64, signing_message_b64 = (
+            _parse_app_api_transaction_draft_fields(
+                payload,
+                context=context,
+                additional_fields=("plan_id",),
+            )
         )
-
-
-@dataclass(frozen=True)
-class SubscriptionPlanListItem:
-    """Subscription plan record returned from ``GET /v1/subscriptions/plans``."""
-
-    plan_id: str
-    plan: Dict[str, Any]
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "SubscriptionPlanListItem":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("subscription plan list item must be an object")
         plan_id = payload.get("plan_id")
         if not isinstance(plan_id, str) or not plan_id:
-            raise RuntimeError("subscription plan list item missing `plan_id`")
-        plan_value = payload.get("plan")
-        if not isinstance(plan_value, Mapping):
-            raise RuntimeError("subscription plan list item missing `plan` object")
-        return cls(plan_id=plan_id, plan=dict(plan_value))
-
-
-@dataclass(frozen=True)
-class SubscriptionPlanListPage:
-    """Paginated list of subscription plans."""
-
-    items: List[SubscriptionPlanListItem]
-    total: int
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "SubscriptionPlanListPage":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("subscription plan list response must be an object")
-        items_value = payload.get("items", [])
-        if items_value is None:
-            items_value = []
-        if not isinstance(items_value, list):
-            raise RuntimeError("subscription plan list `items` must be a list")
-        try:
-            total = int(payload.get("total", len(items_value)))
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError("subscription plan list `total` must be numeric") from exc
-        items = [SubscriptionPlanListItem.from_payload(entry) for entry in items_value]
-        return cls(items=items, total=total)
-
-
-@dataclass(frozen=True)
-class SubscriptionCreateResult:
-    """Response from ``POST /v1/subscriptions``."""
-
-    ok: bool
-    subscription_id: str
-    billing_trigger_id: str
-    usage_trigger_id: Optional[str]
-    first_charge_ms: int
-    tx_hash_hex: str
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "SubscriptionCreateResult":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("subscription create response must be an object")
-
-        def require_str(key: str) -> str:
-            value = payload.get(key)
-            if not isinstance(value, str) or not value:
-                raise RuntimeError(f"subscription create response missing `{key}`")
-            return value
-
-        ok_value = payload.get("ok")
-        if not isinstance(ok_value, bool):
-            raise RuntimeError("subscription create response missing `ok`")
-        first_charge = payload.get("first_charge_ms")
-        if isinstance(first_charge, bool) or not isinstance(first_charge, (int, float)):
-            raise RuntimeError("subscription create response missing `first_charge_ms`")
-        usage_trigger = payload.get("usage_trigger_id")
-        if usage_trigger is None:
-            usage_value = None
-        elif isinstance(usage_trigger, str) and usage_trigger:
-            usage_value = usage_trigger
-        else:
-            raise RuntimeError("subscription create response `usage_trigger_id` must be a string when present")
+            raise RuntimeError(f"{context} missing `plan_id`")
         return cls(
-            ok=ok_value,
-            subscription_id=require_str("subscription_id"),
-            billing_trigger_id=require_str("billing_trigger_id"),
-            usage_trigger_id=usage_value,
-            first_charge_ms=int(first_charge),
-            tx_hash_hex=require_str("tx_hash_hex"),
+            submitted=submitted,
+            transaction_payload_b64=transaction_payload_b64,
+            signing_message_b64=signing_message_b64,
+            plan_id=plan_id,
         )
 
 
 @dataclass(frozen=True)
-class SubscriptionListItem:
-    """Subscription record returned by list/get endpoints."""
+class SubscriptionGetResponse:
+    """Subscription detail returned by the single-resource endpoint."""
 
     subscription_id: str
     subscription: Dict[str, Any]
@@ -1878,7 +2442,7 @@ class SubscriptionListItem:
     plan: Optional[Dict[str, Any]]
 
     @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "SubscriptionListItem":
+    def from_payload(cls, payload: Mapping[str, Any]) -> "SubscriptionGetResponse":
         if not isinstance(payload, Mapping):
             raise RuntimeError("subscription item must be an object")
         subscription_id = payload.get("subscription_id")
@@ -1905,150 +2469,148 @@ class SubscriptionListItem:
 
 
 @dataclass(frozen=True)
-class SubscriptionListPage:
-    """Paginated list of subscriptions."""
+class SubscriptionUsageDraft(AppApiTransactionDraft):
+    """Unsigned usage-recording draft returned by Torii."""
 
-    items: List[SubscriptionListItem]
-    total: int
+    subscription_id: str
 
     @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "SubscriptionListPage":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("subscription list response must be an object")
-        items_value = payload.get("items", [])
-        if items_value is None:
-            items_value = []
-        if not isinstance(items_value, list):
-            raise RuntimeError("subscription list `items` must be a list")
-        try:
-            total = int(payload.get("total", len(items_value)))
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError("subscription list `total` must be numeric") from exc
-        items = [SubscriptionListItem.from_payload(entry) for entry in items_value]
-        return cls(items=items, total=total)
+    def from_payload(
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        context: str = "subscription usage response",
+    ) -> "SubscriptionUsageDraft":
+        submitted, transaction_payload_b64, signing_message_b64 = (
+            _parse_app_api_transaction_draft_fields(
+                payload,
+                context=context,
+                additional_fields=("subscription_id",),
+            )
+        )
+        subscription_id = payload.get("subscription_id")
+        if not isinstance(subscription_id, str) or not subscription_id:
+            raise RuntimeError(f"{context} missing `subscription_id`")
+        return cls(
+            submitted=submitted,
+            transaction_payload_b64=transaction_payload_b64,
+            signing_message_b64=signing_message_b64,
+            subscription_id=subscription_id,
+        )
 
 
 @dataclass(frozen=True)
-class SubscriptionActionResult:
-    """Response from subscription pause/resume/cancel/usage actions."""
+class GovernanceLockCustody:
+    """Immutable asset custody retained with a governance lock."""
 
-    ok: bool
-    subscription_id: str
-    tx_hash_hex: str
+    escrowed: bool
+    asset_definition_id: str
+    bond_escrow_account: str
+    slash_receiver_account: str
 
     @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "SubscriptionActionResult":
+    def from_payload(
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        context: str,
+    ) -> "GovernanceLockCustody":
         if not isinstance(payload, Mapping):
-            raise RuntimeError("subscription action response must be an object")
+            raise RuntimeError(f"{context} must be a JSON object or null")
+        expected_fields = {
+            "escrowed",
+            "asset_definition_id",
+            "bond_escrow_account",
+            "slash_receiver_account",
+        }
+        if set(payload) != expected_fields:
+            raise RuntimeError(
+                f"{context} must contain exactly `escrowed`, `asset_definition_id`, "
+                "`bond_escrow_account`, and `slash_receiver_account`"
+            )
+        escrowed = payload["escrowed"]
+        if not isinstance(escrowed, bool):
+            raise RuntimeError(f"{context}.escrowed must be a boolean")
 
-        def require_str(key: str) -> str:
-            value = payload.get(key)
+        identifiers: Dict[str, str] = {}
+        for field in (
+            "asset_definition_id",
+            "bond_escrow_account",
+            "slash_receiver_account",
+        ):
+            value = payload[field]
             if not isinstance(value, str) or not value:
-                raise RuntimeError(f"subscription action response missing `{key}`")
+                raise RuntimeError(f"{context}.{field} must be a non-empty string")
+            if value.strip() != value:
+                raise RuntimeError(
+                    f"{context}.{field} must not contain surrounding whitespace"
+                )
+            identifiers[field] = value
+        return cls(
+            escrowed=escrowed,
+            asset_definition_id=identifiers["asset_definition_id"],
+            bond_escrow_account=identifiers["bond_escrow_account"],
+            slash_receiver_account=identifiers["slash_receiver_account"],
+        )
+
+
+@dataclass(frozen=True)
+class GovernanceLockRecord:
+    """Strict governance lock record returned by Torii."""
+
+    owner: str
+    amount: str
+    slashed: str
+    expiry_height: int
+    direction: int
+    duration_blocks: int
+    custody: Optional[GovernanceLockCustody]
+
+    @classmethod
+    def from_payload(
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        context: str,
+    ) -> "GovernanceLockRecord":
+        if not isinstance(payload, Mapping):
+            raise RuntimeError(f"{context} must be a JSON object")
+        owner = payload.get("owner")
+        if not isinstance(owner, str) or not owner:
+            raise RuntimeError(f"{context}.owner must be a non-empty string")
+
+        def unsigned(field: str, *, maximum: Optional[int] = None) -> int:
+            value = payload.get(field)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise RuntimeError(f"{context}.{field} must be an unsigned integer")
+            if maximum is not None and value > maximum:
+                raise RuntimeError(f"{context}.{field} exceeds its protocol bound")
             return value
 
-        ok_value = payload.get("ok")
-        if not isinstance(ok_value, bool):
-            raise RuntimeError("subscription action response missing `ok`")
-        return cls(
-            ok=ok_value,
-            subscription_id=require_str("subscription_id"),
-            tx_hash_hex=require_str("tx_hash_hex"),
+        if "custody" not in payload:
+            raise RuntimeError(f"{context}.custody must be present as an object or null")
+        custody_payload = payload["custody"]
+        custody = (
+            None
+            if custody_payload is None
+            else GovernanceLockCustody.from_payload(
+                custody_payload,
+                context=f"{context}.custody",
+            )
         )
 
-
-@dataclass(frozen=True)
-class TriggerRecord:
-    """Trigger definition surfaced by listing/query endpoints."""
-
-    id: str
-    action: Dict[str, Any]
-    metadata: Dict[str, Any]
-    raw: Dict[str, Any]
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "TriggerRecord":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("trigger record must be an object")
-        trigger_id = payload.get("id")
-        if not isinstance(trigger_id, str) or not trigger_id:
-            raise RuntimeError("trigger record missing `id`")
-        action = payload.get("action")
-        if not isinstance(action, Mapping):
-            raise RuntimeError("trigger record missing `action` object")
-        metadata_value = payload.get("metadata", {})
-        if metadata_value is None:
-            metadata: Dict[str, Any] = {}
-        elif isinstance(metadata_value, Mapping):
-            metadata = dict(metadata_value)
-        else:
-            raise RuntimeError("trigger record `metadata` must be an object when present")
         return cls(
-            id=trigger_id,
-            action=dict(action),
-            metadata=metadata,
-            raw=dict(payload),
+            owner=owner,
+            amount=_canonical_quantity(payload.get("amount"), f"{context}.amount"),
+            slashed=_canonical_quantity(
+                payload.get("slashed"),
+                f"{context}.slashed",
+            ),
+            expiry_height=unsigned("expiry_height"),
+            direction=unsigned("direction", maximum=0xFF),
+            duration_blocks=unsigned("duration_blocks"),
+            custody=custody,
         )
-
-
-@dataclass(frozen=True)
-class TriggerListPage:
-    """Paginated trigger listing."""
-
-    items: List[TriggerRecord]
-    total: int
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> "TriggerListPage":
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("trigger listing payload must be an object")
-        items_value = payload.get("items", [])
-        if items_value is None:
-            items_value = []
-        if not isinstance(items_value, list):
-            raise RuntimeError("trigger listing `items` must be a list")
-        total_value = payload.get("total", len(items_value))
-        try:
-            total = int(total_value)
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError("trigger listing `total` must be numeric") from exc
-        items = [TriggerRecord.from_payload(entry) for entry in items_value]
-        return cls(items=items, total=total)
-
-
-@dataclass(frozen=True)
-class CouncilMember:
-    """Single council member descriptor."""
-
-    account_id: str
-
-
-@dataclass(frozen=True)
-class CouncilCurrentStatus:
-    """Snapshot returned by ``GET /v1/gov/council/current``."""
-
-    epoch: int
-    members: List[CouncilMember]
-
-
-@dataclass(frozen=True)
-class CouncilAuditMetadata:
-    """Seed and beacon metadata from ``GET /v1/gov/council/audit``."""
-
-    epoch: int
-    seed_hex: str
-    beacon_hex: str
-    chain_id: str
-    members_count: int
-    candidate_count: int
-
-
-@dataclass(frozen=True)
-class GovernanceProposalStatus:
-    """Result returned by ``GET /v1/gov/proposals/{id}``."""
-
-    found: bool
-    proposal: Optional[Dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -2057,7 +2619,7 @@ class GovernanceLocksOverview:
 
     found: bool
     referendum_id: str
-    locks: Optional[Dict[str, Any]]
+    locks: Optional[Dict[str, GovernanceLockRecord]]
 
 
 @dataclass(frozen=True)
@@ -2066,16 +2628,6 @@ class GovernanceReferendumStatus:
 
     found: bool
     referendum: Optional[Dict[str, Any]]
-
-
-@dataclass(frozen=True)
-class GovernanceTallySummary:
-    """Quadratic tally summary for a referendum."""
-
-    referendum_id: str
-    approve: int
-    reject: int
-    abstain: int
 
 
 @dataclass(frozen=True)
@@ -2097,77 +2649,318 @@ class TransactionInstruction:
 
 
 @dataclass(frozen=True)
-class GovernanceInstructionDraft:
-    """Instruction bundle returned by finalize/enact helpers."""
+class VpnQuoteCreateRequest:
+    """Request body for creating a native Sora VPN lease quote."""
 
-    ok: bool
-    tx_instructions: List[TransactionInstruction]
+    metering_public_key_hex: Union[str, bytes, bytearray, memoryview]
+    exit_class: Optional[str] = None
+
+    def to_payload(self) -> Dict[str, Any]:
+        exit_class = "" if self.exit_class is None else self.exit_class
+        return {
+            "exit_class": ToriiClient._require_vpn_enum(
+                exit_class,
+                _VPN_EXIT_CLASSES,
+                "vpn quote exit_class",
+            )
+            if exit_class
+            else "",
+            "metering_public_key_hex": ToriiClient._normalize_hex_string(
+                self.metering_public_key_hex,
+                context="vpn quote metering_public_key_hex",
+                expected_length=64,
+            ),
+        }
+
+
+@dataclass(frozen=True)
+class VpnSessionCreateRequest:
+    """Request body for opening a native Sora VPN session from a paid quote."""
+
+    quote_id: Union[str, bytes, bytearray, memoryview]
+    payment_tx_hash: Union[str, bytes, bytearray, memoryview]
+    metering_public_key_hex: Union[str, bytes, bytearray, memoryview]
+    exit_class: Optional[str] = None
+
+    def to_payload(self) -> Dict[str, Any]:
+        exit_class = "" if self.exit_class is None else self.exit_class
+        return {
+            "exit_class": ToriiClient._require_vpn_enum(
+                exit_class,
+                _VPN_EXIT_CLASSES,
+                "vpn session exit_class",
+            )
+            if exit_class
+            else "",
+            "quote_id": ToriiClient._normalize_vpn_canonical_hex_input(
+                self.quote_id,
+                context="vpn session quote_id",
+                expected_length=64,
+            ),
+            "payment_tx_hash": ToriiClient._normalize_hex_string(
+                self.payment_tx_hash,
+                context="vpn session payment_tx_hash",
+                expected_length=64,
+            ),
+            "metering_public_key_hex": ToriiClient._normalize_hex_string(
+                self.metering_public_key_hex,
+                context="vpn session metering_public_key_hex",
+                expected_length=64,
+            ),
+        }
+
+
+@dataclass(frozen=True)
+class VpnReceiptSubmitRequest:
+    """Request body for submitting a relay-signed native Sora VPN receipt."""
+
+    relay_receipt_hex: Union[str, bytes, bytearray, memoryview]
+    client_voucher_hex: Union[str, bytes, bytearray, memoryview]
+    lease_id_hex: Optional[Union[str, bytes, bytearray, memoryview]] = None
+
+    def to_payload(self) -> Dict[str, Any]:
+        payload = {
+            "relay_receipt_hex": ToriiClient._normalize_hex_string(
+                self.relay_receipt_hex,
+                context="vpn receipt relay_receipt_hex",
+            ),
+            "client_voucher_hex": ToriiClient._normalize_hex_string(
+                self.client_voucher_hex,
+                context="vpn receipt client_voucher_hex",
+            ),
+            "lease_id_hex": "",
+        }
+        if self.lease_id_hex is not None:
+            payload["lease_id_hex"] = ToriiClient._normalize_hex_string(
+                self.lease_id_hex,
+                context="vpn receipt lease_id_hex",
+                expected_length=64,
+            )
+        return payload
+
+
+@dataclass(frozen=True)
+class VpnProfile:
+    """Sora VPN profile and native XOR lease parameters."""
+
+    available: bool
+    relay_endpoint: str
+    supported_exit_classes: List[str]
+    default_exit_class: str
+    lease_secs: int
+    dns_push_interval_secs: int
+    meter_family: str
+    route_pushes: List[str]
+    excluded_routes: List[str]
+    dns_servers: List[str]
+    tunnel_addresses: List[str]
+    mtu_bytes: int
+    display_billing_label: str
+    operator_account_id: str
+    lease_fee: str
+    settlement_grace_secs: int
+    flow_label_bits: int
+    padding_budget_ms: int
+    relay_id_hex: str
+    relay_mldsa65_public_key_hex: str
+    descriptor_commit_hex: str
+    tls_server_name: str
+    relay_tls_spki_sha256_hex: str
+    relay_certificate_sha256_hex: str
+    directory_snapshot_digest_hex: str
+
+
+@dataclass(frozen=True)
+class VpnQuote:
+    """Native Sora VPN quote bound to a pending XOR escrow lease."""
+
+    quote_id: str
+    lease_id_hex: str
+    session_id_hex: str
+    payment_reference: str
+    account_id: str
+    exit_class: str
+    relay_endpoint: str
+    lease_secs: int
+    quote_expires_at_ms: int
+    fee_asset_id: str
+    escrow_account_id: str
+    operator_account_id: str
+    lease_fee: str
+    route_pushes: List[str]
+    excluded_routes: List[str]
+    dns_servers: List[str]
+    tunnel_addresses: List[str]
+    mtu_bytes: int
+    meter_family: str
+    flow_label_bits: int
+    padding_budget_ms: int
+    relay_id_hex: str
+    relay_mldsa65_public_key_hex: str
+    descriptor_commit_hex: str
+    tls_server_name: str
+    relay_tls_spki_sha256_hex: str
+    relay_certificate_sha256_hex: str
+    directory_snapshot_digest_hex: str
+    metering_public_key_hex: str
+    open_lease_instruction: TransactionInstruction
+
+
+@dataclass(frozen=True)
+class VpnSession:
+    """Active native Sora VPN session backed by a paid XOR lease."""
+
+    session_id: str
+    account_id: str
+    exit_class: str
+    relay_endpoint: str
+    lease_secs: int
+    expires_at_ms: int
+    connected_at_ms: int
+    meter_family: str
+    quote_id: str
+    payment_reference: str
+    payment_tx_hash: str
+    fee_asset_id: str
+    escrow_account_id: str
+    operator_account_id: str
+    lease_fee: str
+    flow_label_bits: int
+    padding_budget_ms: int
+    relay_id_hex: str
+    relay_mldsa65_public_key_hex: str
+    descriptor_commit_hex: str
+    tls_server_name: str
+    relay_tls_spki_sha256_hex: str
+    relay_certificate_sha256_hex: str
+    directory_snapshot_digest_hex: str
+    route_pushes: List[str]
+    excluded_routes: List[str]
+    dns_servers: List[str]
+    tunnel_addresses: List[str]
+    mtu_bytes: int
+    helper_ticket_hex: str
+    bytes_in: int
+    bytes_out: int
+    status: str
+
+
+@dataclass(frozen=True)
+class VpnReceipt:
+    """Native Sora VPN lease receipt, including provisional settlement state."""
+
+    session_id: str
+    account_id: str
+    exit_class: str
+    relay_endpoint: str
+    meter_family: str
+    connected_at_ms: int
+    disconnected_at_ms: int
+    duration_ms: int
+    bytes_in: int
+    bytes_out: int
+    status: str
+    receipt_source: str
+    quote_id: str
+    payment_tx_hash: str
+    fee_asset_id: str
+    escrow_account_id: str
+    operator_account_id: str
+    lease_fee: str
+    earned_fee: str
+    refunded_fee: str
+    lease_id_hex: str
+    settle_lease_instruction: Optional[TransactionInstruction]
+
+
+@dataclass(frozen=True)
+class VpnReceiptListResponse:
+    """Receipt page returned by the native Sora VPN receipt list endpoint."""
+
+    items: List[VpnReceipt]
+    total: int
 
 
 @dataclass(frozen=True)
 class GovernanceProposalDraft:
     """Result returned by ``POST /v1/gov/proposals/deploy-contract``."""
 
-    ok: bool
     proposal_id: str
     tx_instructions: List[TransactionInstruction]
 
 
 @dataclass(frozen=True)
-class ContractDeployContractReceipt:
-    """One contract receipt returned by ``POST /v1/contracts/deploy``."""
+class PipelineTransactionStatus:
+    """Non-sensitive status metadata inside a public pipeline response."""
 
-    name: str
+    kind: str
+    block_height: Optional[int]
+
+
+@dataclass(frozen=True)
+class PipelineTransactionStatusResponse:
+    """Metadata-only public pipeline response.
+
+    Transaction contents, rejection diagnostics, trigger completions, and batch
+    details require the separately authorized signed transaction-details query.
+    """
+
+    hash: str
+    status: PipelineTransactionStatus
+    scope: str
+    resolved_from: str
+
+    @property
+    def is_authoritatively_applied(self) -> bool:
+        """Return whether this is exact global, state-resolved Applied finality."""
+
+        return (
+            self.status.kind == "Applied"
+            and self.scope == "global"
+            and self.resolved_from == "state"
+        )
+
+    @property
+    def is_authoritative_failure(self) -> bool:
+        """Return whether committed state proves rejection or expiry."""
+
+        return (
+            self.status.kind in {"Rejected", "Expired"}
+            and self.scope == "global"
+            and self.resolved_from == "state"
+        )
+
+
+@dataclass(frozen=True)
+class ContractOperationReceipt:
+    """Public normalized evidence for a contract operation."""
+
+    operation_kind: str
+    status: str
+    transport: str
+    dataspace: str
     contract_alias: Optional[str]
     contract_address: Optional[str]
-    previous_contract_address: Optional[str]
-    upgraded: bool
-    dataspace: Optional[str]
-    deploy_nonce: Optional[int]
+    code_hash_hex: Optional[str]
+    abi_hash_hex: Optional[str]
     tx_hash_hex: Optional[str]
+    entrypoint: Optional[str]
+    entrypoint_hash_hex: Optional[str]
+    gas_limit: Optional[int]
+    gas_used: Optional[int]
+    fee_payment: Optional[Dict[str, Any]]
+    payload_digest_hex: str
+
+
+@dataclass(frozen=True)
+class ContractCallDraftIntent:
+    """Caller-trusted bindings for one unsigned contract call."""
+
+    executable_b64: str
+    metadata_b64: str
+    contract_address: str
     code_hash_hex: str
-    abi_hash_hex: str
-    status: str
-
-
-@dataclass(frozen=True)
-class ContractDeployCallReceipt:
-    """One init-call receipt returned by ``POST /v1/contracts/deploy``."""
-
-    id: str
-    contract_alias: Optional[str]
-    entrypoint: Optional[str]
-    tx_hash_hex: Optional[str]
-    status: str
-
-
-@dataclass(frozen=True)
-class ContractDeployAssertionReceipt:
-    """One assertion receipt returned by ``POST /v1/contracts/deploy``."""
-
-    id: str
-    contract_alias: Optional[str]
-    entrypoint: Optional[str]
-    status: str
-    actual_result: Any
-    expected_result: Any
-    error: Optional[str]
-
-
-@dataclass(frozen=True)
-class ContractDeployResponse:
-    """Canonical bundle receipt returned by ``POST /v1/contracts/deploy``."""
-
-    ok: bool
-    bundle_name: str
-    bundle_digest: str
-    chain_fingerprint: str
-    dry_run: bool
-    completed_stages: List[str]
-    failure_point: Optional[str]
-    contracts: List[ContractDeployContractReceipt]
-    init_calls: List[ContractDeployCallReceipt]
-    assertions: List[ContractDeployAssertionReceipt]
+    payload_digest_hex: str
 
 
 @dataclass(frozen=True)
@@ -2182,10 +2975,42 @@ class ContractCallResponse:
     creation_time_ms: int
     contract_address: Optional[str]
     tx_hash_hex: Optional[str]
+    pipeline_status: Optional[PipelineTransactionStatusResponse]
     entrypoint: Optional[str]
-    transaction_scaffold_b64: Optional[str]
-    signed_transaction_b64: Optional[str]
+    transaction_ttl_ms: Optional[int]
+    entrypoint_hash_hex: Optional[str]
+    transaction_payload_b64: Optional[str]
     signing_message_b64: Optional[str]
+    operation_receipt: ContractOperationReceipt
+
+
+@dataclass(frozen=True)
+class GovernanceContractEmergencyHold:
+    """Retained bounded Parliament emergency-hold projection."""
+
+    incident_digest_hex: str
+    proposal_content_id_hex: str
+    governance_attempt_id_hex: str
+    reason: str
+    imposed_at_height: int
+    expires_at_height: int
+
+
+@dataclass(frozen=True)
+class GovernanceContractLifecycle:
+    """Complete retained ownership and lifecycle projection for one contract."""
+
+    version: int
+    origin: str
+    origin_account: str
+    origin_proposal_content_id_hex: Optional[str]
+    origin_governance_attempt_id_hex: Optional[str]
+    owner: str
+    pending_owner: Optional[str]
+    parliament_delegated: bool
+    active_code_hash_hex: Optional[str]
+    revision: int
+    emergency_hold: Optional[GovernanceContractEmergencyHold]
 
 
 @dataclass(frozen=True)
@@ -2194,17 +3019,21 @@ class GovernanceContractResponse:
 
     found: bool
     contract_address: str
+    contract_subject_account: Optional[str]
     dataspace: Optional[str]
+    active: Optional[bool]
+    lifecycle: Optional[GovernanceContractLifecycle]
+    emergency_hold_active: Optional[bool]
     code_hash_hex: Optional[str]
+    abi_hash_hex: Optional[str]
+    public_entrypoints: Optional[List[str]]
 
 
 @dataclass(frozen=True)
-class BallotSubmitResult:
-    """Response to ``/v1/gov/ballots/*`` submissions."""
+class BallotDraftResult:
+    """Successful unsigned transaction draft from ``/v1/gov/ballots/*``."""
 
-    ok: bool
-    accepted: bool
-    reason: Optional[str]
+    drafted: bool
     tx_instructions: List[TransactionInstruction]
 
 
@@ -2222,61 +3051,6 @@ class ProtectedNamespacesStatus:
 
     found: bool
     namespaces: List[str]
-
-
-@dataclass(frozen=True)
-class VrfCandidate:
-    """VRF candidate descriptor for council persistence."""
-
-    account_id: str
-    variant: str
-    pk_b64: str
-    proof_b64: str
-
-    def to_payload(self) -> Dict[str, str]:
-        return {
-            "account_id": self.account_id,
-            "variant": self.variant,
-            "pk_b64": self.pk_b64,
-            "proof_b64": self.proof_b64,
-        }
-
-
-@dataclass(frozen=True)
-class CouncilPersistResult:
-    """Response from ``POST /v1/gov/council/persist``."""
-
-    epoch: int
-    members: List[CouncilMember]
-    total_candidates: int
-    verified: int
-
-
-@dataclass(frozen=True)
-class LaneCommitmentSnapshot:
-    """Aggregated TEU commitment for a Nexus lane."""
-
-    block_height: int
-    lane_id: int
-    tx_count: int
-    total_chunks: int
-    rbc_bytes_total: int
-    teu_total: int
-    block_hash: str
-
-
-@dataclass(frozen=True)
-class DataspaceCommitmentSnapshot:
-    """Aggregated TEU commitment for a Nexus dataspace."""
-
-    block_height: int
-    lane_id: int
-    dataspace_id: int
-    tx_count: int
-    total_chunks: int
-    rbc_bytes_total: int
-    teu_total: int
-    block_hash: str
 
 
 @dataclass(frozen=True)
@@ -2370,7 +3144,7 @@ class UaidManifestEntry:
 class UaidManifest:
     """Full manifest payload tracked by Space Directory."""
 
-    version: str
+    version: int
     uaid: str
     dataspace: int
     issued_ms: int
@@ -2392,14 +3166,6 @@ class UaidManifestRecord:
     manifest: UaidManifest
 
 
-@dataclass(frozen=True)
-class UaidManifestsResponse:
-    """Typed response for ``GET /v1/space-directory/uaids/{uaid}/manifests``."""
-
-    uaid: str
-    manifests: List[UaidManifestRecord]
-
-
 UAID_MANIFEST_STATUS_VALUES = {"Pending", "Active", "Expired", "Revoked"}
 
 
@@ -2415,7 +3181,7 @@ class LaneRuntimeUpgradeHook:
 
 @dataclass(frozen=True)
 class LaneGovernanceSnapshot:
-    """Lane governance metadata referenced by `/v1/status`."""
+    """Lane governance metadata referenced by `/status`."""
 
     lane_id: int
     alias: str
@@ -2433,13 +3199,31 @@ class LaneGovernanceSnapshot:
 
 
 @dataclass(frozen=True)
+class DataspaceCatalogEntry:
+    """Configured Nexus dataspace joined with lane metadata from `/status`."""
+
+    lane_id: int
+    lane_alias: str
+    dataspace_id: int
+    alias: str
+    visibility: str
+    storage_profile: str
+    manifest_required: bool
+    manifest_ready: bool
+    sealed: bool
+    manifest_path: Optional[str]
+    protected_namespaces: List[str]
+
+
+@dataclass(frozen=True)
 class GovernanceProposalCounters:
     """Proposal lifecycle counters inside the status payload."""
 
     proposed: int
-    approved: int
     rejected: int
     enacted: int
+    superseded: int
+    execution_failed: int
 
 
 @dataclass(frozen=True)
@@ -2486,7 +3270,7 @@ class GovernanceManifestActivation:
 
 @dataclass(frozen=True)
 class GovernanceStatusSnapshot:
-    """Governance breakdown inside `/v1/status`."""
+    """Governance breakdown inside `/status`."""
 
     proposals: GovernanceProposalCounters
     protected_namespace: GovernanceProtectedNamespaceStats
@@ -2501,8 +3285,11 @@ class StatusMetrics:
 
     commit_latency_ms: int
     queue_size: int
+    queue_queued: int
+    queue_inflight: int
     queue_delta: int
-    da_reschedule_delta: int
+    time_since_last_block_ms: int
+    time_since_last_non_empty_block_ms: int
     tx_approved_delta: int
     tx_rejected_delta: int
     view_change_delta: int
@@ -2511,8 +3298,9 @@ class StatusMetrics:
 
 @dataclass(frozen=True)
 class StatusPayload:
-    """Raw `/v1/status` payload with typed fields."""
+    """Raw `/status` payload with typed fields."""
 
+    observed_at_ms: int
     mode_tag: Optional[str]
     staged_mode_tag: Optional[str]
     staged_mode_activation_height: Optional[int]
@@ -2520,18 +3308,47 @@ class StatusPayload:
     consensus_caps: Optional["SumeragiConsensusCaps"]
     peers: int
     queue_size: int
+    queue_queued: int
+    queue_inflight: int
+    last_block_committed_at_ms: int
+    last_non_empty_block_committed_at_ms: int
+    time_since_last_block_ms: int
+    time_since_last_non_empty_block_ms: int
     commit_time_ms: int
-    da_reschedule_total: int
     txs_approved: int
     txs_rejected: int
     view_changes: int
     governance: Optional[GovernanceStatusSnapshot]
-    lane_commitments: List[LaneCommitmentSnapshot]
-    dataspace_commitments: List[DataspaceCommitmentSnapshot]
     lane_governance: List[LaneGovernanceSnapshot]
+    dataspace_catalog: List[DataspaceCatalogEntry]
     lane_governance_sealed_total: int
     lane_governance_sealed_aliases: List[str]
     raw: Dict[str, Any]
+
+    def get_dataspace(self, alias: Union[str, int]) -> Optional[DataspaceCatalogEntry]:
+        lookup = str(alias)
+        for entry in self.dataspace_catalog:
+            if entry.alias == lookup or str(entry.dataspace_id) == lookup:
+                return entry
+        return None
+
+    def require_dataspace(self, alias: Union[str, int]) -> DataspaceCatalogEntry:
+        entry = self.get_dataspace(alias)
+        if entry is None:
+            raise KeyError(f"dataspace not found in status catalog: {alias}")
+        return entry
+
+    def liveness_elapsed_ms(self) -> int:
+        """Return the elapsed block time used for queue-aware stall checks."""
+
+        if self.time_since_last_non_empty_block_ms > 0:
+            return self.time_since_last_non_empty_block_ms
+        return self.time_since_last_block_ms
+
+    def is_queue_stalled(self, stall_threshold_ms: int) -> bool:
+        """Classify stalls only when queued work exists and block progress exceeds the threshold."""
+
+        return self.queue_size > 0 and self.liveness_elapsed_ms() > int(stall_threshold_ms)
 
 
 @dataclass(frozen=True)
@@ -2558,97 +3375,364 @@ class StatusSnapshot:
     metrics: StatusMetrics
 
 
-class ToriiClient:
-    """HTTP helper for Torii attachments, prover, and governance endpoints."""
 
-    def __init__(self, base_url: str, session: Optional[requests.Session] = None) -> None:
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+PIPELINE_STALL_BLOCK_CADENCES = 20
+"""Target block cadences a peer with queued work may go without committing a non-empty block.
+
+`GET /v1/pipeline/preflight` serves one consensus timing value, `sumeragi.block_cadence_ms`
+(the signed-genesis target block time), so `PipelinePreflight.stall_threshold_ms` is
+``PIPELINE_STALL_BLOCK_CADENCES * block_cadence_ms``. With work queued a healthy chain commits
+about once per cadence. At the Sumeragi defaults (1 s block time, 5 s payload retry, 2-3 s base
+view timer) one crashed leader delays the next commit by roughly 11-14 s plus execution
+(`specs/sumeragi.md` §8.2 P4, §9.3); twenty cadences keep such a single view change from being
+reported as a stall. Callers that know their deployment's local timers pass their own
+threshold to `StatusPayload.is_queue_stalled`.
+"""
+
+_PIPELINE_PREFLIGHT_ROOT_FIELDS = (
+    "schema_version",
+    "chain_height",
+    "sumeragi",
+    "admission",
+    "block",
+    "pipeline",
+    "queue",
+    "fees",
+)
+# Exact served field set of every `PipelinePreflightResponse` object, in Torii's order.
+_PIPELINE_PREFLIGHT_SECTION_FIELDS: Dict[str, Tuple[str, ...]] = {
+    "sumeragi": ("block_cadence_ms",),
+    "admission": (
+        "max_signatures",
+        "max_instructions",
+        "max_tx_bytes",
+        "max_decompressed_bytes",
+        "max_metadata_depth",
+    ),
+    "block": ("max_transactions",),
+    "pipeline": (
+        "signature_batch_max_ed25519",
+        "signature_batch_max_secp256k1",
+        "signature_batch_max_pqc",
+        "signature_batch_max_bls",
+        "overlay_max_instructions",
+        "ivm_max_cycles_upper_bound",
+        "ivm_admission_cycle_limit",
+        "ivm_max_decoded_instructions",
+    ),
+    "queue": ("size", "queued", "inflight"),
+    "fees": (
+        "fee_asset_id",
+        "fee_sink_account_id",
+        "base_fee",
+        "per_byte_fee",
+        "per_instruction_fee",
+        "per_gas_unit_fee",
+        "sponsor_vault_custody_account_id",
+        "successful_claim_fee_exempt_authorities",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class PipelinePreflightSumeragi:
+    """Consensus timing Torii serves in pipeline preflight."""
+
+    block_cadence_ms: int
+    """Signed-genesis target block time in milliseconds (always positive)."""
+
+
+@dataclass(frozen=True)
+class PipelinePreflightAdmission:
+    """Transaction admission limits advertised by Torii preflight."""
+
+    max_signatures: int
+    max_instructions: int
+    max_tx_bytes: int
+    max_decompressed_bytes: int
+    max_metadata_depth: int
+
+
+@dataclass(frozen=True)
+class PipelinePreflightBlock:
+    """Block assembly limits advertised by Torii preflight."""
+
+    max_transactions: int
+
+
+@dataclass(frozen=True)
+class PipelinePreflightPipeline:
+    """Pipeline execution and verification limits advertised by Torii preflight."""
+
+    signature_batch_max_ed25519: int
+    signature_batch_max_secp256k1: int
+    signature_batch_max_pqc: int
+    signature_batch_max_bls: int
+    overlay_max_instructions: int
+    ivm_max_cycles_upper_bound: int
+    ivm_admission_cycle_limit: int
+    ivm_max_decoded_instructions: int
+
+
+@dataclass(frozen=True)
+class PipelinePreflightQueue:
+    """Current queue occupancy advertised by Torii preflight."""
+
+    size: int
+    queued: int
+    inflight: int
+
+
+@dataclass(frozen=True)
+class PipelinePreflightFees:
+    """Nexus fee configuration advertised by Torii preflight.
+
+    Fee amounts are canonical decimal quantity strings.
+    """
+
+    fee_asset_id: str
+    fee_sink_account_id: str
+    base_fee: str
+    per_byte_fee: str
+    per_instruction_fee: str
+    per_gas_unit_fee: str
+    sponsor_vault_custody_account_id: str
+    successful_claim_fee_exempt_authorities: List[str]
+
+
+@dataclass(frozen=True)
+class PipelinePreflight:
+    """Typed response from `GET /v1/pipeline/preflight`.
+
+    Every object carries exactly the fields Torii serves; the parser rejects any other field.
+    """
+
+    schema_version: int
+    chain_height: int
+    sumeragi: PipelinePreflightSumeragi
+    admission: PipelinePreflightAdmission
+    block: PipelinePreflightBlock
+    pipeline: PipelinePreflightPipeline
+    queue: PipelinePreflightQueue
+    fees: PipelinePreflightFees
+    raw: Dict[str, Any]
+
+    @property
+    def stall_threshold_ms(self) -> int:
+        """SDK-derived stall threshold: `PIPELINE_STALL_BLOCK_CADENCES` served block cadences."""
+
+        return PIPELINE_STALL_BLOCK_CADENCES * self.sumeragi.block_cadence_ms
+
+    def is_status_stalled(self, status: StatusPayload) -> bool:
+        """Report queued work with no non-empty block committed for over `stall_threshold_ms`."""
+
+        return status.is_queue_stalled(self.stall_threshold_ms)
+
+
+
+
+
+
+_ToriiClientGovernanceBallotMixin: type[Any] = create_governance_ballot_client_mixin(
+    canonical_auth_type=ToriiCanonicalRequestAuth,
+    ballot_draft_result_type=BallotDraftResult,
+    offline_hash_literal=_offline_hash_literal,
+    canonical_quantity=_canonical_quantity,
+)
+_ToriiClientSpaceDirectoryMixin: type[Any] = create_space_directory_client_mixin(
+    canonical_auth_type=ToriiCanonicalRequestAuth, local_signing_context_type=ToriiLocalSigningContext,
+    normalize_network_id=_offline_hash_literal, transaction_draft_type=AppApiTransactionDraft,
+)
+_ToriiClientKaigiRelayMixin: type[Any] = create_kaigi_relay_client_mixin()
+_ToriiClientAtomicPrivateSettlementMixin: type[Any] = (
+    create_atomic_private_settlement_client_mixin(
+        canonical_auth_type=ToriiCanonicalRequestAuth,
+        operator_context_type=ToriiOperatorSigningContext,
+    )
+)
+
+
+class ToriiClient(
+    SorafsOrderbookSubmissionMixin,
+    _ToriiClientAtomicPrivateSettlementMixin,
+    _ToriiClientKaigiRelayMixin,
+    _ToriiClientSpaceDirectoryMixin,
+    _ToriiClientGovernanceBallotMixin,
+    ParliamentApiV1Mixin,
+    RuntimeGovernanceAuthMixin,
+    CollectionsMixin,
+):
+    """HTTP client for Torii collections, attachments, prover and governance endpoints.
+
+    Collections (``client.domains``, ``client.accounts``, ``client.asset_definitions``,
+    ``client.nfts``, ``client.rwas``, ``client.transactions``,
+    ``client.repo_agreements`` and their nested ``accounts.assets(id)``,
+    ``accounts.transactions(id)`` and ``asset_definitions.holders(id)``) sign with
+    ``canonical_request_auth`` when it is
+    configured and are anonymous otherwise. ``timeout`` (seconds) applies to every
+    request that does not pass its own. Use the client as a context manager (or call
+    :meth:`close`) to release the HTTP session it creates; a caller-supplied
+    ``session`` stays caller-owned.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        session: Optional[requests.Session] = None,
+        *,
+        local_signing_context: Optional[ToriiLocalSigningContext] = None,
+        operator_signing_context: Optional[ToriiOperatorSigningContext] = None,
+        canonical_request_auth: Optional["ToriiCanonicalRequestAuth"] = None,
+        timeout: float = 30.0,
+        orderbook_native_verifier: Any = None,
+        orderbook_chain_discriminant: Optional[int] = None,
+        private_settlement_native_verifier: Any = None,
+    ) -> None:
+        if operator_signing_context is not None and not isinstance(
+            operator_signing_context,
+            ToriiOperatorSigningContext,
+        ):
+            raise TypeError(
+                "operator_signing_context must be ToriiOperatorSigningContext"
+            )
+        if canonical_request_auth is not None and not isinstance(
+            canonical_request_auth,
+            ToriiCanonicalRequestAuth,
+        ):
+            raise TypeError("canonical_request_auth must be ToriiCanonicalRequestAuth")
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("timeout must be a positive finite number of seconds")
         self._base_url = base_url.rstrip("/")
-        self._session = session or requests.Session()
+        self._owns_session = session is None
+        if session is None:
+            session = requests.Session()
+            session.trust_env = False
+        self._session = session
+        self._timeout = float(timeout)
+        self._canonical_request_auth = canonical_request_auth
         self._status_state = _StatusMetricsState()
+        self._local_signing_context = local_signing_context
+        self._operator_signing_context = operator_signing_context
+        self._configure_sorafs_orderbook_native_verifier(orderbook_native_verifier)
+        self._orderbook_chain_discriminant = orderbook_chain_discriminant
+        self._configure_private_settlement_native_verifier(
+            private_settlement_native_verifier
+        )
+
+    def close(self) -> None:
+        """Close the HTTP session this client created; a caller-supplied session stays open."""
+
+        if self._owns_session:
+            self._session.close()
+
+    def __enter__(self) -> "ToriiClient":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _traceback: Any) -> None:
+        self.close()
+
+    def _sorafs_orderbook_expected_chain_discriminant(self, context: str) -> int:
+        return require_orderbook_chain_discriminant(self._orderbook_chain_discriminant, context)
 
     # ------------------------------------------------------------------
     # Attachments
     # ------------------------------------------------------------------
-    def upload_attachment(self, data: bytes, *, content_type: str) -> Mapping[str, Any]:
+    def upload_attachment(
+        self, data: bytes, *, content_type: str, canonical_auth: ToriiCanonicalRequestAuth
+    ) -> Mapping[str, Any]:
         """Upload an attachment via ``POST /v1/zk/attachments`` and return metadata."""
 
-        response = self._request(
-            "POST",
-            "/v1/zk/attachments",
+        response = authenticated_attachment_request(
+            self, "POST", "/v1/zk/attachments", canonical_auth,
             data=data,
             headers={"Content-Type": content_type},
         )
         self._expect_status(response, {201})
         return response.json()
 
-    def list_attachments(self) -> List[Mapping[str, Any]]:
+    def list_attachments(
+        self, *, canonical_auth: ToriiCanonicalRequestAuth
+    ) -> List[Mapping[str, Any]]:
         """Return metadata for all stored attachments."""
 
-        response = self._request("GET", "/v1/zk/attachments")
+        response = authenticated_attachment_request(
+            self, "GET", "/v1/zk/attachments", canonical_auth,
+        )
         self._expect_status(response, {200})
         return response.json()
 
-    def get_attachment(self, attachment_id: str) -> Tuple[bytes, Optional[str]]:
+    def get_attachment(
+        self, attachment_id: str, *, canonical_auth: ToriiCanonicalRequestAuth
+    ) -> Tuple[bytes, Optional[str]]:
         """Fetch raw attachment bytes and the optional content type."""
 
-        response = self._request("GET", f"/v1/zk/attachments/{attachment_id}")
+        normalized_id = _require_exact_non_empty_string(attachment_id, "attachment_id")
+        path = f"/v1/zk/attachments/{quote(normalized_id, safe='')}"
+        response = authenticated_attachment_request(self, "GET", path, canonical_auth)
         self._expect_status(response, {200})
         return response.content, response.headers.get("Content-Type")
 
-    def delete_attachment(self, attachment_id: str) -> None:
+    def delete_attachment(
+        self, attachment_id: str, *, canonical_auth: ToriiCanonicalRequestAuth
+    ) -> None:
         """Delete an attachment by id."""
 
-        response = self._request("DELETE", f"/v1/zk/attachments/{attachment_id}")
+        normalized_id = _require_exact_non_empty_string(attachment_id, "attachment_id")
+        path = f"/v1/zk/attachments/{quote(normalized_id, safe='')}"
+        response = authenticated_attachment_request(self, "DELETE", path, canonical_auth)
         self._expect_status(response, {204})
-
-    # ------------------------------------------------------------------
-    # Prover reports
-    # ------------------------------------------------------------------
-    def list_prover_reports(self, **filters: Any) -> List[Mapping[str, Any]]:
-        """List prover reports applying optional filters."""
-
-        response = self._request(
-            "GET",
-            "/v1/zk/prover/reports",
-            params=self._encode_prover_filters(filters),
-        )
-        self._expect_status(response, {200})
-        return response.json()
-
-    def get_prover_report(self, report_id: str) -> Mapping[str, Any]:
-        """Fetch a single prover report by id."""
-
-        response = self._request("GET", f"/v1/zk/prover/reports/{report_id}")
-        self._expect_status(response, {200})
-        return response.json()
-
-    def delete_prover_report(self, report_id: str) -> None:
-        """Delete a prover report by id."""
-
-        response = self._request("DELETE", f"/v1/zk/prover/reports/{report_id}")
-        self._expect_status(response, {204})
-
-    def count_prover_reports(self, **filters: Any) -> int:
-        """Return the count of prover reports matching filters."""
-
-        response = self._request(
-            "GET",
-            "/v1/zk/prover/reports/count",
-            params=self._encode_prover_filters(filters),
-        )
-        self._expect_status(response, {200})
-        payload = response.json()
-        if not isinstance(payload, Mapping) or "count" not in payload:
-            raise RuntimeError("invalid prover count payload")
-        return int(payload["count"])
 
     # ------------------------------------------------------------------
     # Admin & telemetry surfaces
     # ------------------------------------------------------------------
     def list_peers(self) -> List[PeerInfo]:
-        """Return online peers exposed by ``GET /v1/peers``."""
+        """Return the operator-authenticated node-local online peer snapshot."""
 
-        response = self._request("GET", "/v1/peers")
+        response = self._operator_get("/v1/peers")
         self._expect_status(response, {200})
         payload = response.json()
         if not isinstance(payload, list):
@@ -2698,20 +3782,218 @@ class ToriiClient:
         return text
 
     # ------------------------------------------------------------------
+    # SoraFS orderbook
+    # ------------------------------------------------------------------
+    def get_sorafs_orderbook(
+        self,
+        *,
+        expected_finalized_height: Optional[Any] = None,
+        expected_finalized_block_hash_hex: Optional[Any] = None,
+        after_id_hex: Optional[Any] = None,
+        limit: Optional[Any] = None,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Fetch one finalized native order page and authoritative ledger status."""
+
+        response = self._request(
+            "GET",
+            "/v1/sorafs/orderbook/book",
+            params=self._sorafs_orderbook_read_params(
+                expected_finalized_height=expected_finalized_height,
+                expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
+                after_id_hex=after_id_hex,
+                limit=limit,
+                context="get_sorafs_orderbook",
+            ),
+            headers=self._sorafs_orderbook_headers(
+                headers=headers,
+                context="get_sorafs_orderbook",
+            ),
+        )
+        self._expect_status(response, {200})
+        payload = self._maybe_json(response)
+        if payload is None:
+            raise RuntimeError("sorafs orderbook book endpoint returned no payload")
+        return self._parse_sorafs_orderbook_book(payload, context="sorafs orderbook book response")
+
+    def list_sorafs_orderbook_trades(
+        self,
+        *,
+        expected_finalized_height: Optional[Any] = None,
+        expected_finalized_block_hash_hex: Optional[Any] = None,
+        after_id_hex: Optional[Any] = None,
+        limit: Optional[Any] = None,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """List finalized native SoraFS orderbook trades."""
+
+        response = self._request(
+            "GET",
+            "/v1/sorafs/orderbook/trades",
+            params=self._sorafs_orderbook_read_params(
+                expected_finalized_height=expected_finalized_height,
+                expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
+                after_id_hex=after_id_hex,
+                limit=limit,
+                context="list_sorafs_orderbook_trades",
+            ),
+            headers=self._sorafs_orderbook_headers(
+                headers=headers,
+                context="list_sorafs_orderbook_trades",
+            ),
+        )
+        self._expect_status(response, {200})
+        payload = self._maybe_json(response)
+        if payload is None:
+            raise RuntimeError("sorafs orderbook trades endpoint returned no payload")
+        return self._parse_sorafs_orderbook_trade_page_response(
+            payload,
+            context="sorafs orderbook trades response",
+        )
+
+    def list_sorafs_orderbook_channels(
+        self,
+        *,
+        expected_finalized_height: Optional[Any] = None,
+        expected_finalized_block_hash_hex: Optional[Any] = None,
+        after_id_hex: Optional[Any] = None,
+        limit: Optional[Any] = None,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """List finalized native SoraFS settlement channels."""
+
+        response = self._request(
+            "GET",
+            "/v1/sorafs/orderbook/channels",
+            params=self._sorafs_orderbook_read_params(
+                expected_finalized_height=expected_finalized_height,
+                expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
+                after_id_hex=after_id_hex,
+                limit=limit,
+                context="list_sorafs_orderbook_channels",
+            ),
+            headers=self._sorafs_orderbook_headers(
+                headers=headers,
+                context="list_sorafs_orderbook_channels",
+            ),
+        )
+        self._expect_status(response, {200})
+        payload = self._maybe_json(response)
+        if payload is None:
+            raise RuntimeError("sorafs orderbook channels endpoint returned no payload")
+        return self._parse_sorafs_orderbook_channel_page_response(
+            payload,
+            context="sorafs orderbook channels response",
+        )
+
+    def list_sorafs_orderbook_receipts(
+        self,
+        *,
+        expected_finalized_height: Optional[Any] = None,
+        expected_finalized_block_hash_hex: Optional[Any] = None,
+        after_id_hex: Optional[Any] = None,
+        limit: Optional[Any] = None,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """List finalized native SoraFS settlement receipts."""
+
+        response = self._request(
+            "GET",
+            "/v1/sorafs/orderbook/receipts",
+            params=self._sorafs_orderbook_read_params(
+                expected_finalized_height=expected_finalized_height,
+                expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
+                after_id_hex=after_id_hex,
+                limit=limit,
+                context="list_sorafs_orderbook_receipts",
+            ),
+            headers=self._sorafs_orderbook_headers(
+                headers=headers,
+                context="list_sorafs_orderbook_receipts",
+            ),
+        )
+        self._expect_status(response, {200})
+        payload = self._maybe_json(response)
+        if payload is None:
+            raise RuntimeError("sorafs orderbook receipts endpoint returned no payload")
+        return self._parse_sorafs_orderbook_receipt_page_response(
+            payload,
+            context="sorafs orderbook receipts response",
+        )
+
+    def list_sorafs_orderbook_events(
+        self,
+        *,
+        expected_finalized_height: Optional[Any] = None,
+        expected_finalized_block_hash_hex: Optional[Any] = None,
+        after_sequence: Optional[Any] = None,
+        after_block_height: Optional[Any] = None,
+        after_block_hash_hex: Optional[Any] = None,
+        after_event_index: Optional[Any] = None,
+        limit: Optional[Any] = None,
+        if_none_match: Optional[str] = None,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """List replayable finalized native SoraFS orderbook events."""
+
+        response = self._request(
+            "GET",
+            "/v1/sorafs/orderbook/events",
+            params=self._sorafs_orderbook_event_params(
+                expected_finalized_height=expected_finalized_height,
+                expected_finalized_block_hash_hex=expected_finalized_block_hash_hex,
+                after_sequence=after_sequence,
+                after_block_height=after_block_height,
+                after_block_hash_hex=after_block_hash_hex,
+                after_event_index=after_event_index,
+                limit=limit,
+                context="list_sorafs_orderbook_events",
+            ),
+            headers=self._sorafs_orderbook_headers(
+                if_none_match=if_none_match,
+                headers=headers,
+                context="list_sorafs_orderbook_events",
+                cache=True,
+            ),
+        )
+        self._expect_status(response, {200, 304})
+        if response.status_code == 304:
+            return None
+        payload = self._maybe_json(response)
+        if payload is None:
+            raise RuntimeError("sorafs orderbook events endpoint returned no payload")
+        return self._parse_sorafs_orderbook_event_page_response(
+            payload,
+            context="sorafs orderbook events response",
+        )
+
+    # ------------------------------------------------------------------
     # Explorer helpers
     # ------------------------------------------------------------------
     def get_explorer_account_qr(
         self,
         account_id: str,
+        *,
+        canonical_auth: Optional[ToriiCanonicalRequestAuth] = None,
     ) -> ExplorerAccountQr:
-        """Fetch QR metadata for an account (`GET /v1/explorer/accounts/{account_id}/qr`)."""
+        """Fetch optionally account-signed QR metadata for an Explorer account."""
 
         canonical = self._normalize_canonical_account_id(account_id, "account_id")
-        response = self._request(
-            "GET",
-            f"/v1/explorer/accounts/{quote(canonical, safe='')}/qr",
-            headers={"Accept": "application/json"},
-        )
+        path = f"/v1/explorer/accounts/{quote(canonical, safe='')}/qr"
+        if canonical_auth is None:
+            response = self._request(
+                "GET",
+                path,
+                headers={"Accept": "application/json"},
+            )
+        else:
+            response = self._account_request(
+                "GET",
+                path,
+                canonical_auth=canonical_auth,
+                headers={"Accept": "application/json"},
+                context="explorer account QR",
+            )
         self._expect_status(response, {200})
         payload = self._maybe_json(response)
         if payload is None:
@@ -2735,53 +4017,11 @@ class ToriiClient:
         mapping = self._ensure_mapping(payload, "configuration response")
         return ConfigurationSnapshot.from_payload(mapping)
 
-    def update_configuration(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
-        """Update node configuration (`POST /v1/configuration`)."""
-
-        response = self._request(
-            "POST",
-            "/v1/configuration",
-            headers={"Content-Type": "application/json"},
-            data=json.dumps(dict(payload)).encode("utf-8"),
-        )
-        self._expect_status(response, {200, 202})
-        if not response.content:
-            return {}
-        body = response.json()
-        return self._ensure_mapping(body, "configuration update response")
-
     def get_confidential_gas_schedule(self) -> Optional[ConfidentialGasSchedule]:
-        """Return the advertised confidential verification gas schedule."""
+        """Return the read-only confidential verification gas schedule."""
 
         snapshot = self.get_configuration()
         return snapshot.confidential_gas
-
-    def set_confidential_gas_schedule(
-        self,
-        *,
-        proof_base: int,
-        per_public_input: int,
-        per_proof_byte: int,
-        per_nullifier: int,
-        per_commitment: int,
-    ) -> Mapping[str, Any]:
-        """Update confidential gas schedule while preserving the logger settings."""
-
-        snapshot = self.get_configuration()
-        logger_payload = snapshot.logger.to_payload()
-        schedule = ConfidentialGasSchedule(
-            proof_base=int(proof_base),
-            per_public_input=int(per_public_input),
-            per_proof_byte=int(per_proof_byte),
-            per_nullifier=int(per_nullifier),
-            per_commitment=int(per_commitment),
-        )
-        return self.update_configuration(
-            {
-                "logger": logger_payload,
-                "confidential_gas": schedule.to_payload(),
-            }
-        )
 
     def get_time_now(self) -> NetworkTimeSnapshot:
         """Fetch the Network Time Service snapshot (`GET /v1/time/now`)."""
@@ -2797,93 +4037,99 @@ class ToriiClient:
         return NetworkTimeSnapshot.from_payload(mapping)
 
     def get_time_status(self) -> NetworkTimeStatus:
-        """Fetch Network Time Service diagnostics (`GET /v1/time/status`)."""
+        """Fetch operator-authenticated node-local Network Time diagnostics."""
 
-        response = self._request(
-            "GET",
-            "/v1/time/status",
-            headers={"Accept": "application/json"},
-        )
+        response = self._operator_get("/v1/time/status")
         self._expect_status(response, {200})
         payload = response.json()
         mapping = self._ensure_mapping(payload, "network time status response")
         return NetworkTimeStatus.from_payload(mapping)
 
-    def get_node_capabilities(self) -> NodeCapabilities:
-        """Fetch the node capability advert (`GET /v1/node/capabilities`)."""
-
-        payload = self._get_json_object(
-            "/v1/node/capabilities",
-            context="node capabilities",
-        )
-        return self._parse_node_capabilities(payload, context="node capabilities")
-
-    def get_sccp_capabilities(self) -> SccpCapabilities:
-        """Fetch SCCP capability discovery (`GET /v1/sccp/capabilities`)."""
-
-        payload = self._get_json_object(
-            "/v1/sccp/capabilities",
-            context="sccp capabilities",
-        )
-        return self._parse_sccp_capabilities(payload, context="sccp capabilities")
-
-    def get_sccp_proof_manifests(self) -> SccpProofManifestSet:
-        """Fetch SCCP proof manifests (`GET /v1/sccp/manifests`)."""
-
-        payload = self._get_json_object(
-            "/v1/sccp/manifests",
-            context="sccp proof manifests",
-        )
-        return self._parse_sccp_proof_manifests(payload, context="sccp proof manifests")
-
-    def get_sccp_message_proof_artifact(
+    def _get_sumeragi_operator_json_object(
         self,
-        message_id: Union[str, bytes, bytearray, memoryview],
-    ) -> SccpMessageTransparentProofArtifact:
-        """Fetch a typed SCCP message proof artifact (`GET /v1/sccp/artifacts/message/{message_id}`)."""
+        path: str,
+        *,
+        context: str,
+        params: Optional[Mapping[str, Any]] = None,
+        maximum_body_bytes: int,
+        parser: Callable[[bytes, str], Mapping[str, Any]] = parse_sumeragi_json_object,
+    ) -> Mapping[str, Any]:
+        body = self._read_sumeragi_operator_json_body(
+            path, context=context, params=params, maximum_body_bytes=maximum_body_bytes,
+        )
+        return parser(body, context)
 
-        normalized_message_id = self._normalize_hex_string(
-            message_id,
-            context="sccp message proof artifact message_id",
-            expected_length=64,
-        )
-        payload = self._get_json_object(
-            f"/v1/sccp/artifacts/message/{normalized_message_id}",
-            context="sccp message proof artifact",
-        )
-        return self._parse_sccp_message_proof_artifact(
-            payload,
-            context="sccp message proof artifact",
-        )
-
-    def get_sccp_message_proof_job(
+    def _read_sumeragi_operator_json_body(
         self,
-        message_id: Union[str, bytes, bytearray, memoryview],
-    ) -> SccpCounterpartyProofJob:
-        """Fetch a normalized SCCP counterparty proof job (`GET /v1/sccp/jobs/message/{message_id}`)."""
+        path: str,
+        *,
+        context: str,
+        params: Optional[Mapping[str, Any]] = None,
+        maximum_body_bytes: int,
+    ) -> bytes:
+        """Read one operator-signed exact `application/json` body through an actual-byte bound."""
+        query = urlencode(sorted(params.items()), doseq=True) if params else ""
+        target = f"{path}?{query}" if query else path
+        response = self._operator_get(target, stream=True)
+        self._expect_status(
+            response,
+            {200},
+            maximum_body_bytes=maximum_body_bytes,
+            context=context,
+        )
+        content_type = response.headers.get("Content-Type", "")
+        if re.fullmatch(
+            r"application/json(?:\s*;.*)?",
+            content_type,
+            re.IGNORECASE,
+        ) is None:
+            response.close()
+            raise TypeError(f"{context} response must use application/json content type")
+        return _read_bounded_response_body(
+            response,
+            maximum_body_bytes,
+            context,
+        )
 
-        normalized_message_id = self._normalize_hex_string(
-            message_id,
-            context="sccp message proof job message_id",
-            expected_length=64,
-        )
-        payload = self._get_json_object(
-            f"/v1/sccp/jobs/message/{normalized_message_id}",
-            context="sccp message proof job",
-        )
-        return self._parse_sccp_message_proof_job(
-            payload,
-            context="sccp message proof job",
-        )
+    def _get_kaigi_relay_json_object(
+        self,
+        path: str,
+        *,
+        context: str,
+        allow_not_found: bool = False,
+    ) -> Optional[Mapping[str, Any]]:
+        """Read one exact-network Kaigi relay object through an actual-byte bound."""
 
-    def get_runtime_abi_active(self) -> RuntimeAbiActive:
-        """Fetch the active ABI version (`GET /v1/runtime/abi/active`)."""
-
-        payload = self._get_json_object(
-            "/v1/runtime/abi/active",
-            context="runtime abi active response",
+        response = self._operator_get(
+            path,
+            headers={"Accept": "application/json"},
+            stream=True,
         )
-        return self._parse_runtime_abi_active(payload, context="runtime abi active response")
+        expected_status = {200, 404} if allow_not_found else {200}
+        self._expect_status(
+            response,
+            expected_status,
+            maximum_body_bytes=_KAIGI_RELAY_RESPONSE_MAX_BYTES,
+            context=context,
+        )
+        if response.status_code == 404:
+            response.close()
+            return None
+        content_type = response.headers.get("Content-Type", "")
+        body = _read_bounded_response_body(
+            response,
+            _KAIGI_RELAY_RESPONSE_MAX_BYTES,
+            context,
+        )
+        if not body:
+            raise RuntimeError(f"{context} endpoint returned an empty success response")
+        if re.fullmatch(
+            r"application/json(?:\s*;.*)?",
+            content_type,
+            re.IGNORECASE,
+        ) is None:
+            raise TypeError(f"{context} response must use application/json content type")
+        return parse_sumeragi_json_object(body, context)
 
     def get_runtime_abi_hash(self) -> RuntimeAbiHash:
         """Fetch the canonical ABI hash (`GET /v1/runtime/abi/hash`)."""
@@ -2894,84 +4140,70 @@ class ToriiClient:
         )
         return self._parse_runtime_abi_hash(payload, context="runtime abi hash response")
 
-    def get_runtime_metrics(self) -> RuntimeMetricsSnapshot:
-        """Fetch runtime upgrade metrics (`GET /v1/runtime/metrics`)."""
+    def list_runtime_upgrades(self) -> RuntimeUpgradesSnapshot:
+        """Fetch the committed runtime selection and every recorded change set (`GET /v1/runtime/upgrades`).
 
-        payload = self._get_json_object(
-            "/v1/runtime/metrics",
-            context="runtime metrics response",
-        )
-        return self._parse_runtime_metrics(payload, context="runtime metrics response")
+        Operator route: the client signs it with its ``operator_signing_context``.
+        """
 
-    def list_runtime_upgrades(self) -> List[RuntimeUpgradeListItem]:
-        """List runtime upgrade records (`GET /v1/runtime/upgrades`)."""
-
-        payload = self._get_json_object(
-            "/v1/runtime/upgrades",
+        response = self._operator_get("/v1/runtime/upgrades")
+        self._expect_status(response, {200})
+        payload = self._ensure_mapping(response.json(), "runtime upgrades list response")
+        return self._parse_runtime_upgrades_snapshot(
+            payload,
             context="runtime upgrades list response",
         )
-        entries = payload.get("items", [])
-        if entries is None:
-            entries = []
-        if not isinstance(entries, list):
-            raise RuntimeError("runtime upgrades list response.items must be a list")
-        return [
-            self._parse_runtime_upgrade_item(
-                entry,
-                index,
-                context="runtime upgrades list response.items",
-            )
-            for index, entry in enumerate(entries)
-        ]
 
-    def propose_runtime_upgrade(self, manifest: Mapping[str, Any]) -> RuntimeUpgradeTxResponse:
-        """Propose a runtime upgrade manifest (`POST /v1/runtime/upgrades/propose`)."""
+    def propose_runtime_upgrade(
+        self,
+        change_set: Mapping[str, Any],
+        provenance: Sequence[Mapping[str, Any]] = (),
+    ) -> RuntimeUpgradeTxResponse:
+        """Draft the SORA Parliament proposal that schedules a runtime change set.
 
-        normalized = self._normalize_runtime_manifest_payload(
-            manifest,
-            context="runtime upgrade manifest",
-        )
-        body = self._post_json(
+        ``change_set`` is the complete ``ChangeSetV1`` JSON object and ``provenance``
+        the ``ChangeSetEndorsementV1`` objects of the trusted release signers the
+        committed ``runtime_provenance_policy_v1`` requires (``iroha runtime upgrade
+        endorse`` prints one); a root without that policy takes none. Both are sent
+        to ``POST /v1/runtime/upgrades/propose`` as given, and the node checks them
+        when the signed proposal executes. Sign and submit the returned instructions.
+        """
+
+        if not isinstance(change_set, Mapping):
+            raise TypeError("runtime change set must be a JSON object")
+        if (
+            isinstance(provenance, (str, bytes, bytearray, Mapping))
+            or not isinstance(provenance, Sequence)
+            or not all(isinstance(endorsement, Mapping) for endorsement in provenance)
+        ):
+            raise TypeError("runtime change-set endorsements must be a sequence of JSON objects")
+        body = {
+            "change_set": dict(change_set),
+            "provenance": [dict(endorsement) for endorsement in provenance],
+        }
+        response = self._operator_post(
             "/v1/runtime/upgrades/propose",
-            normalized,
-            context="runtime upgrade propose response",
-            expected_status=(200,),
-        )
-        return self._parse_runtime_upgrade_tx_response(body, context="runtime upgrade propose response")
-
-    def activate_runtime_upgrade(self, upgrade_id_hex: Union[str, bytes, bytearray]) -> RuntimeUpgradeTxResponse:
-        """Build activation instructions for a runtime upgrade (`POST /v1/runtime/upgrades/activate/{id}`)."""
-
-        identifier = self._normalize_hex_string(
-            upgrade_id_hex,
-            context="runtime upgrade activate id",
-            expected_length=64,
-        )
-        response = self._request(
-            "POST",
-            f"/v1/runtime/upgrades/activate/0x{identifier}",
-            headers={"Accept": "application/json"},
+            json.dumps(body).encode("utf-8"),
         )
         self._expect_status(response, {200})
-        payload = self._ensure_mapping(
-            self._maybe_json(response),
-            "runtime upgrade activate response",
-        )
-        return self._parse_runtime_upgrade_tx_response(payload, context="runtime upgrade activate response")
+        body = self._ensure_mapping(response.json(), "runtime upgrade propose response")
+        return self._parse_runtime_upgrade_tx_response(body, context="runtime upgrade propose response")
 
-    def cancel_runtime_upgrade(self, upgrade_id_hex: Union[str, bytes, bytearray]) -> RuntimeUpgradeTxResponse:
-        """Build cancellation instructions for a runtime upgrade (`POST /v1/runtime/upgrades/cancel/{id}`)."""
+    def cancel_runtime_upgrade(self, change_set_id_hex: str) -> RuntimeUpgradeTxResponse:
+        """Draft the SORA Parliament proposal that withdraws a scheduled change set.
 
-        identifier = self._normalize_hex_string(
-            upgrade_id_hex,
-            context="runtime upgrade cancel id",
+        ``change_set_id_hex`` is the exact lowercase 32-byte change-set identity
+        listed as ``id_hex`` by :meth:`list_runtime_upgrades`
+        (``POST /v1/runtime/upgrades/cancel/{id}``). Sign and submit the returned
+        instructions.
+        """
+
+        identifier = self._require_exact_lower_hex_string(
+            change_set_id_hex,
+            context="runtime change set id",
             expected_length=64,
         )
-        response = self._request(
-            "POST",
-            f"/v1/runtime/upgrades/cancel/0x{identifier}",
-            headers={"Accept": "application/json"},
-        )
+        response = self._operator_post(f"/v1/runtime/upgrades/cancel/{identifier}", b"")
         self._expect_status(response, {200})
         payload = self._ensure_mapping(
             self._maybe_json(response),
@@ -2979,11 +4211,130 @@ class ToriiClient:
         )
         return self._parse_runtime_upgrade_tx_response(payload, context="runtime upgrade cancel response")
 
+    def attest_runtime_upgrade(self, change_set_id_hex: str) -> RuntimeUpgradeTxResponse:
+        """Have the node sign its support for a scheduled change set with its own validator key.
+
+        ``POST /v1/runtime/upgrades/attest/{id}``: the node attests only a successor selection
+        its release executes, and only while its key is a committee member. The draft holds
+        exactly one ``AttestRuntimeSupportV1`` instruction to submit. Operator route.
+        """
+
+        identifier = self._require_exact_lower_hex_string(
+            change_set_id_hex,
+            context="runtime change set id",
+            expected_length=64,
+        )
+        response = self._operator_post(f"/v1/runtime/upgrades/attest/{identifier}", b"")
+        self._expect_status(response, {200})
+        context = "runtime upgrade attest response"
+        payload = self._ensure_mapping(self._maybe_json(response), context)
+        draft = self._parse_runtime_upgrade_tx_response(payload, context=context)
+        if (
+            not draft.ok
+            or len(draft.tx_instructions) != 1
+            or draft.tx_instructions[0].wire_id != _RUNTIME_SUPPORT_ATTESTATION_WIRE_ID
+        ):
+            raise RuntimeError(
+                f"{context} must hold exactly one {_RUNTIME_SUPPORT_ATTESTATION_WIRE_ID} instruction"
+            )
+        return draft
+
+    def get_runtime_release(self) -> RuntimeReleaseSupport:
+        """Report the node's release and the runtime selections it executes (`GET /v1/runtime/release`).
+
+        Says whether the release executes the committed selection and the successor of each
+        scheduled change set, naming the first definition it lacks. Operator route.
+        """
+
+        response = self._operator_get("/v1/runtime/release")
+        self._expect_status(response, {200})
+        context = "runtime release response"
+        return self._parse_runtime_release(self._ensure_mapping(response.json(), context), context=context)
+
+    @staticmethod
+    def _parse_runtime_release(record: Mapping[str, Any], *, context: str) -> RuntimeReleaseSupport:
+        ToriiClient._validate_exact_fields(record, _RUNTIME_RELEASE_FIELDS, context)
+        build_context = f"{context}.build"
+        build = ToriiClient._ensure_mapping(record.get("build"), build_context)
+        ToriiClient._validate_exact_fields(build, _RUNTIME_RELEASE_BUILD_FIELDS, build_context)
+        for name in _RUNTIME_RELEASE_BUILD_FIELDS:
+            if not isinstance(build[name], str):
+                raise RuntimeError(f"{build_context}.{name} must be a string")
+        scheduled_value = record.get("scheduled")
+        if not isinstance(scheduled_value, list):
+            raise RuntimeError(f"{context}.scheduled must be a list")
+        scheduled: List[RuntimeChangeSetSupport] = []
+        for index, entry in enumerate(scheduled_value):
+            entry_context = f"{context}.scheduled[{index}]"
+            item = ToriiClient._ensure_mapping(entry, entry_context)
+            ToriiClient._validate_exact_fields(item, _RUNTIME_CHANGE_SET_SUPPORT_FIELDS, entry_context)
+            height = item["effective_height"]
+            if isinstance(height, bool) or not isinstance(height, int) or height < 1:
+                raise RuntimeError(f"{entry_context}.effective_height must be a positive integer")
+            successor = (
+                None
+                if item["successor"] is None
+                else ToriiClient._parse_runtime_selection_support(
+                    item["successor"], context=f"{entry_context}.successor"
+                )
+            )
+            unresolved = item["unresolved"]
+            if unresolved is not None and not isinstance(unresolved, str):
+                raise RuntimeError(f"{entry_context}.unresolved must be a string or null")
+            if (successor is None) == (unresolved is None):
+                raise RuntimeError(
+                    f"{entry_context} must name either a resolved successor or why it is unresolved"
+                )
+            scheduled.append(
+                RuntimeChangeSetSupport(
+                    id_hex=ToriiClient._require_exact_lower_hex_string(
+                        item["id_hex"], context=f"{entry_context}.id_hex", expected_length=64
+                    ),
+                    effective_height=height,
+                    successor=successor,
+                    unresolved=unresolved,
+                )
+            )
+        return RuntimeReleaseSupport(
+            build={name: build[name] for name in _RUNTIME_RELEASE_BUILD_FIELDS},
+            release_digest_hex=ToriiClient._require_exact_lower_hex_string(
+                record.get("release_digest_hex"),
+                context=f"{context}.release_digest_hex",
+                expected_length=64,
+            ),
+            selection=ToriiClient._parse_runtime_selection_support(
+                record.get("selection"), context=f"{context}.selection"
+            ),
+            scheduled=scheduled,
+        )
+
+    @staticmethod
+    def _parse_runtime_selection_support(value: Any, *, context: str) -> RuntimeSelectionSupport:
+        record = ToriiClient._ensure_mapping(value, context)
+        ToriiClient._validate_exact_fields(record, _RUNTIME_SELECTION_SUPPORT_FIELDS, context)
+        supported = record["supported"]
+        if not isinstance(supported, bool):
+            raise RuntimeError(f"{context}.supported must be a boolean")
+        missing = record["missing_definition_hex"]
+        if missing is not None:
+            missing = ToriiClient._require_exact_lower_hex_string(
+                missing, context=f"{context}.missing_definition_hex", expected_length=64
+            )
+        if supported != (missing is None):
+            raise RuntimeError(f"{context} must name the missing definition exactly when unsupported")
+        return RuntimeSelectionSupport(
+            selection_id_hex=ToriiClient._require_exact_lower_hex_string(
+                record["selection_id_hex"], context=f"{context}.selection_id_hex", expected_length=64
+            ),
+            supported=supported,
+            missing_definition_hex=missing,
+        )
+
     def get_status_snapshot(self) -> StatusSnapshot:
-        """Fetch Torii status snapshot (`GET /v1/status`)."""
+        """Fetch Torii status snapshot (`GET /status`)."""
 
         payload = self._get_json_object(
-            "/v1/status",
+            "/status",
             context="status snapshot",
         )
         status_payload = self._parse_status_payload(payload, context="status snapshot")
@@ -2994,33 +4345,185 @@ class ToriiClient:
             metrics=metrics,
         )
 
+    def get_pipeline_preflight(self) -> PipelinePreflight:
+        """Fetch operator-authenticated node-local pipeline preflight diagnostics."""
+
+        response = self._operator_get("/v1/pipeline/preflight")
+        self._expect_status(response, {200})
+        payload = self._ensure_mapping(response.json(), "pipeline preflight")
+        return self._parse_pipeline_preflight(payload, context="pipeline preflight")
+
+    # ------------------------------------------------------------------
+    # Sora VPN native lease helpers
+    # ------------------------------------------------------------------
+    def get_vpn_profile(self) -> VpnProfile:
+        """Fetch native Sora VPN profile and XOR lease parameters."""
+
+        payload = self._vpn_json_request(
+            "GET",
+            "/v1/vpn/profile",
+            context="vpn profile",
+        )
+        if payload is None:
+            raise RuntimeError("vpn profile endpoint returned no payload")
+        return self._parse_vpn_profile(payload, context="vpn profile")
+
+    def create_vpn_quote(
+        self,
+        request: Union[VpnQuoteCreateRequest, Mapping[str, Any]],
+        *,
+        canonical_auth: ToriiCanonicalRequestAuth,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> VpnQuote:
+        """Create a VPN quote carrying the native `OpenVpnLeaseEscrow` instruction."""
+
+        canonical_auth = self._require_canonical_auth(canonical_auth, "vpn quote")
+        payload = self._normalize_vpn_quote_request(request)
+        response = self._vpn_json_request(
+            "POST",
+            "/v1/vpn/quotes",
+            body_payload=payload,
+            canonical_auth=canonical_auth,
+            headers=headers,
+            context="vpn quote",
+            expected_status=(201,),
+        )
+        if response is None:
+            raise RuntimeError("vpn quote endpoint returned no payload")
+        return self._parse_vpn_quote(response, context="vpn quote")
+
+    def create_vpn_session(
+        self,
+        request: Union[VpnSessionCreateRequest, Mapping[str, Any]],
+        *,
+        canonical_auth: ToriiCanonicalRequestAuth,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> VpnSession:
+        """Open a VPN session from a paid quote and matching metering key."""
+
+        canonical_auth = self._require_canonical_auth(canonical_auth, "vpn session")
+        payload = self._normalize_vpn_session_request(request)
+        response = self._vpn_json_request(
+            "POST",
+            "/v1/vpn/sessions",
+            body_payload=payload,
+            canonical_auth=canonical_auth,
+            headers=headers,
+            context="vpn session",
+            expected_status=(201,),
+        )
+        if response is None:
+            raise RuntimeError("vpn session endpoint returned no payload")
+        return self._parse_vpn_session(response, context="vpn session")
+
+    def get_vpn_session(
+        self,
+        session_id: Union[str, bytes, bytearray, memoryview],
+        *,
+        canonical_auth: ToriiCanonicalRequestAuth,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> Optional[VpnSession]:
+        """Fetch an active VPN session by its canonical 16-byte hex identifier."""
+
+        canonical_auth = self._require_canonical_auth(canonical_auth, "vpn session")
+        normalized = self._normalize_hex_string(
+            session_id,
+            context="vpn session_id",
+            expected_length=_VPN_SESSION_ID_HEX_LENGTH,
+        )
+        path = f"/v1/vpn/sessions/{quote(normalized, safe='')}"
+        response = self._vpn_json_request(
+            "GET",
+            path,
+            canonical_auth=canonical_auth,
+            headers=headers,
+            context="vpn session",
+            expected_status=(200, 404),
+        )
+        if response is None:
+            return None
+        return self._parse_vpn_session(response, context="vpn session")
+
+    def submit_vpn_receipt(
+        self,
+        request: Union[VpnReceiptSubmitRequest, Mapping[str, Any]],
+        *,
+        canonical_auth: ToriiCanonicalRequestAuth,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> VpnReceipt:
+        """Submit a relay receipt and receive a provisional settlement receipt."""
+
+        canonical_auth = self._require_canonical_auth(canonical_auth, "vpn receipt")
+        payload = self._normalize_vpn_receipt_request(request)
+        response = self._vpn_json_request(
+            "POST",
+            "/v1/vpn/receipts",
+            body_payload=payload,
+            canonical_auth=canonical_auth,
+            headers=headers,
+            context="vpn receipt",
+            expected_status=(201,),
+        )
+        if response is None:
+            raise RuntimeError("vpn receipt endpoint returned no payload")
+        return self._parse_vpn_receipt(response, context="vpn receipt")
+
+    def list_vpn_receipts(
+        self,
+        *,
+        canonical_auth: ToriiCanonicalRequestAuth,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> VpnReceiptListResponse:
+        """List recent VPN lease lifecycle receipts for the signed account."""
+
+        canonical_auth = self._require_canonical_auth(canonical_auth, "vpn receipts")
+        response = self._vpn_json_request(
+            "GET",
+            "/v1/vpn/receipts",
+            canonical_auth=canonical_auth,
+            headers=headers,
+            context="vpn receipts",
+        )
+        return self._parse_vpn_receipt_list(response, context="vpn receipts")
+
     # ------------------------------------------------------------------
     # Connect helpers
     # ------------------------------------------------------------------
     def get_connect_status(self) -> ConnectStatusSnapshot:
-        """Fetch Connect runtime status (`GET /v1/connect/status`)."""
+        """Fetch the operator-authenticated Connect aggregate snapshot."""
 
-        payload = self._get_json_object(
-            "/v1/connect/status",
-            context="connect status",
+        response = self._operator_get("/v1/connect/status/aggregate")
+        self._expect_status(response, {200})
+        return self._parse_connect_status(
+            response.json(),
+            context="connect aggregate status",
         )
-        return self._parse_connect_status(payload, context="connect status")
 
     def create_connect_session(self, payload: Mapping[str, Any]) -> ConnectSessionInfo:
         """Create a Connect session (`POST /v1/connect/session`)."""
 
+        request = _connect_session.normalize_connect_session_request(
+            payload,
+            hash_literal=_offline_hash_literal,
+        )
         body = self._post_json(
             "/v1/connect/session",
-            dict(payload),
+            request,
             context="connect session",
         )
-        return self._parse_connect_session(body, context="connect session")
+        session = self._parse_connect_session(body, context="connect session")
+        _connect_session.ensure_connect_session_matches_request(session, request)
+        return session
 
     def delete_connect_session(self, sid: str, token_management: str) -> bool:
-        """Delete a Connect session (`DELETE /v1/connect/session/{sid}`)."""
+        """Delete a Connect session (`DELETE /v1/connect/session/{sid}`).
+        Both credentials must be canonical 32-byte unpadded base64url values.
+        """
 
-        if not isinstance(token_management, str) or not token_management:
-            raise TypeError("token_management must be a non-empty string")
+        sid = _connect_session.canonical_connect_sid(sid)
+        token_management = _connect_session.canonical_connect_token(
+            token_management, "Connect management token"
+        )
         response = self._request(
             "DELETE",
             f"/v1/connect/session/{sid}",
@@ -3056,14 +4559,40 @@ class ToriiClient:
         page_size: Optional[int] = None,
         cursor: Optional[str] = None,
     ):
-        """Yield Connect applications by chasing the cursor returned from `/v1/connect/app/apps`."""
+        """Yield Connect applications by following the registry's pagination cursors.
 
-        remaining = None if limit is None else int(limit)
+        ``limit`` must be a non-negative integer and caps the total result count;
+        zero performs no requests. ``page_size`` must be a positive integer and
+        caps each page, further bounded by the remaining result count. A repeated
+        cursor raises ``RuntimeError`` before another page is requested.
+        """
+
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                raise TypeError("limit must be a non-negative integer")
+            if limit < 0:
+                raise ValueError("limit must be a non-negative integer")
+        if page_size is not None:
+            if isinstance(page_size, bool) or not isinstance(page_size, int):
+                raise TypeError("page_size must be a positive integer")
+            if page_size <= 0:
+                raise ValueError("page_size must be a positive integer")
+        if cursor is not None and not isinstance(cursor, str):
+            raise TypeError("cursor must be a string when provided")
+        if limit == 0:
+            return
+
+        remaining = limit
         next_cursor = cursor
+        seen_cursors = set()
+        if next_cursor is not None:
+            seen_cursors.add(next_cursor)
         while True:
             effective_limit = page_size
-            if effective_limit is None and remaining is not None:
-                effective_limit = remaining
+            if remaining is not None:
+                effective_limit = (
+                    remaining if page_size is None else min(page_size, remaining)
+                )
             page = self.list_connect_apps(limit=effective_limit, cursor=next_cursor)
             for record in page.items:
                 if remaining is not None and remaining <= 0:
@@ -3074,6 +4603,11 @@ class ToriiClient:
             if not page.next_cursor or (remaining is not None and remaining <= 0):
                 return
             next_cursor = page.next_cursor
+            if next_cursor in seen_cursors:
+                raise RuntimeError(
+                    f"connect app registry returned duplicate cursor {next_cursor!r}"
+                )
+            seen_cursors.add(next_cursor)
 
     def get_connect_app(self, app_id: str) -> Optional[ConnectAppRecord]:
         """Fetch a single Connect app definition."""
@@ -3158,139 +4692,56 @@ class ToriiClient:
     # ------------------------------------------------------------------
     # Subscriptions
     # ------------------------------------------------------------------
-    def list_subscription_plans(
-        self,
-        *,
-        provider: Optional[str] = None,
-        limit: Optional[int] = None,
-        offset: Optional[int] = None,
-    ) -> SubscriptionPlanListPage:
-        """List subscription plans via ``GET /v1/subscriptions/plans``."""
-
-        params: Dict[str, Any] = {}
-        if provider is not None:
-            params["provider"] = self._normalize_optional_string(
-                provider,
-                "subscriptions.plans.provider",
-            )
-        limit_value = self._normalize_optional_int(limit, "subscriptions.plans.limit")
-        if limit_value is not None:
-            params["limit"] = limit_value
-        offset_value = self._normalize_optional_int(
-            offset,
-            "subscriptions.plans.offset",
-            allow_zero=True,
-        )
-        if offset_value is not None:
-            params["offset"] = offset_value
-        response = self._request(
-            "GET",
-            "/v1/subscriptions/plans",
-            params=self._clean_params(params),
-        )
-        self._expect_status(response, {200})
-        return SubscriptionPlanListPage.from_payload(response.json())
-
     def create_subscription_plan(
         self,
         *,
         authority: str,
-        private_key: str,
         plan_id: str,
         plan: Mapping[str, Any],
+        canonical_auth: ToriiCanonicalRequestAuth,
     ) -> SubscriptionPlanCreateResult:
-        """Create a subscription plan via ``POST /v1/subscriptions/plans``."""
-
+        """Prepare a locally signed subscription-plan transaction draft."""
+        normalized_plan_id = self._require_non_empty_string(
+            plan_id,
+            "subscription plan plan_id",
+        )
         payload = {
             "authority": self._require_non_empty_string(
                 authority,
                 "subscription plan authority",
             ),
-            "private_key": self._require_non_empty_string(
-                private_key,
-                "subscription plan private_key",
-            ),
-            "plan_id": self._require_non_empty_string(
-                plan_id,
-                "subscription plan plan_id",
-            ),
+            "plan_id": normalized_plan_id,
             "plan": self._clone_json_payload(plan, context="subscription plan"),
         }
-        body = self._post_json(
-            "/v1/subscriptions/plans",
-            payload,
+        body = signed_subscription_post(
+            self, "/v1/subscriptions/plans", payload,
+            canonical_auth=canonical_auth,
             context="subscription plan create response",
-            expected_status=(200,),
         )
-        return SubscriptionPlanCreateResult.from_payload(body)
-
-    def list_subscriptions(
-        self,
-        *,
-        owned_by: Optional[str] = None,
-        provider: Optional[str] = None,
-        status: Optional[str] = None,
-        limit: Optional[int] = None,
-        offset: Optional[int] = None,
-    ) -> SubscriptionListPage:
-        """List subscriptions via ``GET /v1/subscriptions``."""
-
-        params: Dict[str, Any] = {}
-        if owned_by is not None:
-            params["owned_by"] = self._normalize_optional_string(
-                owned_by,
-                "subscriptions.owned_by",
+        result = SubscriptionPlanCreateResult.from_payload(body)
+        if result.plan_id != normalized_plan_id:
+            raise RuntimeError(
+                "subscription plan create response plan_id does not match the request"
             )
-        if provider is not None:
-            params["provider"] = self._normalize_optional_string(
-                provider,
-                "subscriptions.provider",
-            )
-        if status is not None:
-            params["status"] = self._normalize_subscription_status(
-                status,
-                "subscriptions.status",
-            )
-        limit_value = self._normalize_optional_int(limit, "subscriptions.limit")
-        if limit_value is not None:
-            params["limit"] = limit_value
-        offset_value = self._normalize_optional_int(
-            offset,
-            "subscriptions.offset",
-            allow_zero=True,
-        )
-        if offset_value is not None:
-            params["offset"] = offset_value
-        response = self._request(
-            "GET",
-            "/v1/subscriptions",
-            params=self._clean_params(params),
-        )
-        self._expect_status(response, {200})
-        return SubscriptionListPage.from_payload(response.json())
+        return result
 
     def create_subscription(
         self,
         *,
         authority: str,
-        private_key: str,
         subscription_id: str,
         plan_id: str,
         billing_trigger_id: Optional[str] = None,
         usage_trigger_id: Optional[str] = None,
         first_charge_ms: Optional[int] = None,
         grant_usage_to_provider: Optional[bool] = None,
+        canonical_auth: ToriiCanonicalRequestAuth,
     ) -> SubscriptionCreateResult:
-        """Create a subscription via ``POST /v1/subscriptions``."""
-
+        """Prepare an authority-bound subscription creation draft."""
         payload: Dict[str, Any] = {
             "authority": self._require_non_empty_string(
                 authority,
                 "subscription authority",
-            ),
-            "private_key": self._require_non_empty_string(
-                private_key,
-                "subscription private_key",
             ),
             "subscription_id": self._require_non_empty_string(
                 subscription_id,
@@ -3325,15 +4776,15 @@ class ToriiClient:
                 grant_usage_to_provider,
                 "subscription grant_usage_to_provider",
             )
-        body = self._post_json(
-            "/v1/subscriptions",
-            payload,
+        body = signed_subscription_post(
+            self, "/v1/subscriptions", payload,
+            canonical_auth=canonical_auth,
             context="subscription create response",
             expected_status=(200,),
         )
         return SubscriptionCreateResult.from_payload(body)
 
-    def get_subscription(self, subscription_id: str) -> Optional[SubscriptionListItem]:
+    def get_subscription(self, subscription_id: str) -> Optional[SubscriptionGetResponse]:
         """Fetch a single subscription (`GET /v1/subscriptions/{subscription_id}`)."""
 
         normalized_id = self._require_non_empty_string(
@@ -3346,17 +4797,16 @@ class ToriiClient:
             return None
         self._expect_status(response, {200})
         payload = self._ensure_mapping(response.json(), "subscription get response")
-        return SubscriptionListItem.from_payload(payload)
+        return SubscriptionGetResponse.from_payload(payload)
 
     def pause_subscription(
         self,
         subscription_id: str,
         *,
         authority: str,
-        private_key: str,
+        canonical_auth: ToriiCanonicalRequestAuth,
     ) -> SubscriptionActionResult:
         """Pause a subscription (`POST /v1/subscriptions/{subscription_id}/pause`)."""
-
         normalized_id = self._require_non_empty_string(
             subscription_id,
             "subscription_id",
@@ -3367,14 +4817,10 @@ class ToriiClient:
                 authority,
                 "subscription pause authority",
             ),
-            "private_key": self._require_non_empty_string(
-                private_key,
-                "subscription pause private_key",
-            ),
         }
-        body = self._post_json(
-            f"/v1/subscriptions/{encoded_id}/pause",
-            payload,
+        body = signed_subscription_post(
+            self, f"/v1/subscriptions/{encoded_id}/pause", payload,
+            canonical_auth=canonical_auth,
             context="subscription pause response",
             expected_status=(200,),
         )
@@ -3385,11 +4831,10 @@ class ToriiClient:
         subscription_id: str,
         *,
         authority: str,
-        private_key: str,
         charge_at_ms: Optional[int] = None,
+        canonical_auth: ToriiCanonicalRequestAuth,
     ) -> SubscriptionActionResult:
         """Resume a subscription (`POST /v1/subscriptions/{subscription_id}/resume`)."""
-
         normalized_id = self._require_non_empty_string(
             subscription_id,
             "subscription_id",
@@ -3400,10 +4845,6 @@ class ToriiClient:
                 authority,
                 "subscription resume authority",
             ),
-            "private_key": self._require_non_empty_string(
-                private_key,
-                "subscription resume private_key",
-            ),
         }
         charge_value = self._normalize_optional_int(
             charge_at_ms,
@@ -3412,9 +4853,9 @@ class ToriiClient:
         )
         if charge_value is not None:
             payload["charge_at_ms"] = charge_value
-        body = self._post_json(
-            f"/v1/subscriptions/{encoded_id}/resume",
-            payload,
+        body = signed_subscription_post(
+            self, f"/v1/subscriptions/{encoded_id}/resume", payload,
+            canonical_auth=canonical_auth,
             context="subscription resume response",
             expected_status=(200,),
         )
@@ -3425,28 +4866,33 @@ class ToriiClient:
         subscription_id: str,
         *,
         authority: str,
-        private_key: str,
+        cancel_mode: str,
+        canonical_auth: ToriiCanonicalRequestAuth,
     ) -> SubscriptionActionResult:
         """Cancel a subscription (`POST /v1/subscriptions/{subscription_id}/cancel`)."""
-
         normalized_id = self._require_non_empty_string(
             subscription_id,
             "subscription_id",
         )
         encoded_id = quote(normalized_id, safe="")
+        normalized_mode = self._require_non_empty_string(
+            cancel_mode,
+            "subscription cancel_mode",
+        ).lower()
+        if normalized_mode not in {"immediate", "period_end"}:
+            raise ValueError(
+                "subscription cancel_mode must be immediate or period_end"
+            )
         payload = {
             "authority": self._require_non_empty_string(
                 authority,
                 "subscription cancel authority",
             ),
-            "private_key": self._require_non_empty_string(
-                private_key,
-                "subscription cancel private_key",
-            ),
+            "cancel_mode": {"mode": normalized_mode, "value": None},
         }
-        body = self._post_json(
-            f"/v1/subscriptions/{encoded_id}/cancel",
-            payload,
+        body = signed_subscription_post(
+            self, f"/v1/subscriptions/{encoded_id}/cancel", payload,
+            canonical_auth=canonical_auth,
             context="subscription cancel response",
             expected_status=(200,),
         )
@@ -3457,10 +4903,9 @@ class ToriiClient:
         subscription_id: str,
         *,
         authority: str,
-        private_key: str,
+        canonical_auth: ToriiCanonicalRequestAuth,
     ) -> SubscriptionActionResult:
         """Keep a subscription (`POST /v1/subscriptions/{subscription_id}/keep`)."""
-
         normalized_id = self._require_non_empty_string(
             subscription_id,
             "subscription_id",
@@ -3471,14 +4916,10 @@ class ToriiClient:
                 authority,
                 "subscription keep authority",
             ),
-            "private_key": self._require_non_empty_string(
-                private_key,
-                "subscription keep private_key",
-            ),
         }
-        body = self._post_json(
-            f"/v1/subscriptions/{encoded_id}/keep",
-            payload,
+        body = signed_subscription_post(
+            self, f"/v1/subscriptions/{encoded_id}/keep", payload,
+            canonical_auth=canonical_auth,
             context="subscription keep response",
             expected_status=(200,),
         )
@@ -3489,11 +4930,10 @@ class ToriiClient:
         subscription_id: str,
         *,
         authority: str,
-        private_key: str,
         charge_at_ms: Optional[int] = None,
+        canonical_auth: ToriiCanonicalRequestAuth,
     ) -> SubscriptionActionResult:
         """Charge a subscription now (`POST /v1/subscriptions/{subscription_id}/charge-now`)."""
-
         normalized_id = self._require_non_empty_string(
             subscription_id,
             "subscription_id",
@@ -3504,10 +4944,6 @@ class ToriiClient:
                 authority,
                 "subscription charge authority",
             ),
-            "private_key": self._require_non_empty_string(
-                private_key,
-                "subscription charge private_key",
-            ),
         }
         charge_value = self._normalize_optional_int(
             charge_at_ms,
@@ -3516,9 +4952,9 @@ class ToriiClient:
         )
         if charge_value is not None:
             payload["charge_at_ms"] = charge_value
-        body = self._post_json(
-            f"/v1/subscriptions/{encoded_id}/charge-now",
-            payload,
+        body = signed_subscription_post(
+            self, f"/v1/subscriptions/{encoded_id}/charge-now", payload,
+            canonical_auth=canonical_auth,
             context="subscription charge-now response",
             expected_status=(200,),
         )
@@ -3529,13 +4965,12 @@ class ToriiClient:
         subscription_id: str,
         *,
         authority: str,
-        private_key: str,
         unit_key: str,
-        delta: Any,
+        delta: str,
         usage_trigger_id: Optional[str] = None,
-    ) -> SubscriptionActionResult:
-        """Record usage for a subscription (`POST /v1/subscriptions/{subscription_id}/usage`)."""
-
+        canonical_auth: ToriiCanonicalRequestAuth,
+    ) -> SubscriptionUsageDraft:
+        """Prepare a locally signed usage-recording transaction draft."""
         normalized_id = self._require_non_empty_string(
             subscription_id,
             "subscription_id",
@@ -3546,15 +4981,11 @@ class ToriiClient:
                 authority,
                 "subscription usage authority",
             ),
-            "private_key": self._require_non_empty_string(
-                private_key,
-                "subscription usage private_key",
-            ),
             "unit_key": self._require_non_empty_string(
                 unit_key,
                 "subscription usage unit_key",
             ),
-            "delta": self._normalize_numeric_literal(
+            "delta": _canonical_quantity(
                 delta,
                 "subscription usage delta",
             ),
@@ -3565,13 +4996,18 @@ class ToriiClient:
         )
         if usage_value is not None:
             payload["usage_trigger_id"] = usage_value
-        body = self._post_json(
-            f"/v1/subscriptions/{encoded_id}/usage",
-            payload,
+        body = signed_subscription_post(
+            self, f"/v1/subscriptions/{encoded_id}/usage", payload,
+            canonical_auth=canonical_auth,
             context="subscription usage response",
             expected_status=(200,),
         )
-        return SubscriptionActionResult.from_payload(body)
+        result = SubscriptionUsageDraft.from_payload(body)
+        if result.subscription_id != normalized_id:
+            raise RuntimeError(
+                "subscription usage response subscription_id does not match the request"
+            )
+        return result
 
     # ------------------------------------------------------------------
     # UAID & Space Directory surfaces
@@ -3590,7 +5026,7 @@ class ToriiClient:
         canonical = self._normalize_uaid_literal(uaid, context="uaid")
         params: Dict[str, Any] = {}
         if asset_id is not None:
-            params["asset_id"] = self._normalize_optional_string(
+            params["asset_id"] = _require_exact_non_empty_string(
                 asset_id,
                 "uaid portfolio asset_id",
             )
@@ -3626,326 +5062,59 @@ class ToriiClient:
         mapping = self._ensure_mapping(payload, "uaid bindings response")
         return self._parse_uaid_bindings_response(mapping, context="uaid bindings response")
 
-    def get_uaid_manifests(
-        self,
-        uaid: str,
-        *,
-        dataspace_id: Optional[int] = None,
-    ) -> UaidManifestsResponse:
-        """Fetch Space Directory manifests for a UAID (`GET /v1/space-directory/uaids/{uaid}/manifests`)."""
+    def uaid_manifests(self, uaid: str) -> Collection[UaidManifestRecord]:
+        """Space Directory manifests with the shared filter, sort and cursor contract."""
 
         canonical = self._normalize_uaid_literal(uaid, context="uaid")
-        params: Dict[str, Any] = {}
-        if dataspace_id is not None:
-            params["dataspace"] = self._coerce_unsigned(dataspace_id, "get_uaid_manifests.dataspace_id")
-        response = self._request(
-            "GET",
+
+        def parse(row: Any) -> UaidManifestRecord:
+            record = self._parse_uaid_manifest_record(row, context="uaid manifest row")
+            if record.manifest.uaid != canonical:
+                raise ValueError("uaid manifest row UAID differs from the requested UAID")
+            return record
+
+        return Collection(
+            self,
             f"/v1/space-directory/uaids/{quote(canonical, safe='')}/manifests",
-            params=self._clean_params(params),
-            headers={"Accept": "application/json"},
+            parse,
+            "uaid manifests",
         )
-        self._expect_status(response, {200})
-        payload = self._maybe_json(response)
-        if payload is None:
-            raise RuntimeError("uaid manifests endpoint returned no payload")
-        mapping = self._ensure_mapping(payload, "uaid manifests response")
-        return self._parse_uaid_manifests_response(mapping, context="uaid manifests response")
-
-    def publish_space_directory_manifest(
-        self,
-        *,
-        authority: str,
-        private_key: str,
-        manifest: Mapping[str, Any],
-        reason: Optional[str] = None,
-    ) -> Optional[Mapping[str, Any]]:
-        """Publish (or rotate) a Space Directory manifest (`POST /v1/space-directory/manifests`)."""
-
-        payload: Dict[str, Any] = {
-            "authority": self._require_non_empty_string(
-                authority,
-                "publish_space_directory_manifest.authority",
-            ),
-            "private_key": self._require_non_empty_string(
-                private_key,
-                "publish_space_directory_manifest.private_key",
-            ),
-            "manifest": self._clone_json_payload(
-                manifest,
-                context="publish_space_directory_manifest.manifest",
-            ),
-        }
-        if reason is not None:
-            payload["reason"] = self._require_string(
-                reason,
-                "publish_space_directory_manifest.reason",
-            )
-        response = self._request(
-            "POST",
-            "/v1/space-directory/manifests",
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            data=json.dumps(payload).encode("utf-8"),
-        )
-        self._expect_status(response, {202})
-        ack = self._maybe_json(response)
-        if not ack:
-            return None
-        return self._ensure_mapping(ack, "space directory manifest publish response")
-
-    def revoke_space_directory_manifest(
-        self,
-        *,
-        authority: str,
-        private_key: str,
-        uaid: str,
-        dataspace: int,
-        revoked_epoch: int,
-        reason: Optional[str] = None,
-    ) -> Optional[Mapping[str, Any]]:
-        """Revoke an active Space Directory manifest (`POST /v1/space-directory/manifests/revoke`)."""
-
-        payload: Dict[str, Any] = {
-            "authority": self._require_non_empty_string(
-                authority,
-                "revoke_space_directory_manifest.authority",
-            ),
-            "private_key": self._require_non_empty_string(
-                private_key,
-                "revoke_space_directory_manifest.private_key",
-            ),
-            "uaid": self._normalize_uaid_literal(
-                uaid,
-                context="revoke_space_directory_manifest.uaid",
-            ),
-            "dataspace": self._coerce_unsigned(
-                dataspace,
-                "revoke_space_directory_manifest.dataspace",
-            ),
-            "revoked_epoch": self._coerce_unsigned(
-                revoked_epoch,
-                "revoke_space_directory_manifest.revoked_epoch",
-            ),
-        }
-        if reason is not None:
-            payload["reason"] = self._require_string(
-                reason,
-                "revoke_space_directory_manifest.reason",
-            )
-        response = self._request(
-            "POST",
-            "/v1/space-directory/manifests/revoke",
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            data=json.dumps(payload).encode("utf-8"),
-        )
-        self._expect_status(response, {202})
-        ack = self._maybe_json(response)
-        if not ack:
-            return None
-        return self._ensure_mapping(ack, "space directory manifest revoke response")
 
     # ------------------------------------------------------------------
-    # Offline V2 readiness
+    # Sumeragi telemetry
     # ------------------------------------------------------------------
-    def get_offline_v2_readiness(self) -> OfflineV2Readiness:
-        """Fetch Offline V2 feature readiness."""
-
-        payload = self._get_json_object(
-            "/v1/offline/v2/readiness",
-            context="offline v2 readiness response",
+    def get_sumeragi_status(self) -> SumeragiStatus:
+        """Read the exact native protocol-1 observation; it is not finality authority."""
+        payload = self._get_sumeragi_operator_json_object(
+            "/v1/sumeragi/status", context="native sumeragi status",
+            maximum_body_bytes=1024 * 1024, parser=parse_native_status_json,
         )
-        return OfflineV2Readiness.from_payload(payload)
+        return SumeragiStatus.from_payload(payload)
 
-    # ------------------------------------------------------------------
-    # Sumeragi telemetry & RBC helpers
-    # ------------------------------------------------------------------
-    def get_sumeragi_rbc(self) -> SumeragiRbcSnapshot:
-        """Return aggregated RBC counters (`GET /v1/sumeragi/rbc`)."""
+    def get_sumeragi_lanes(self) -> List[SumeragiLaneStatus]:
+        """Read every committed lane with this node's instance status (`GET /v1/sumeragi/lanes`).
 
-        payload = self._get_json_object(
-            "/v1/sumeragi/rbc",
-            context="sumeragi rbc snapshot",
+        Lane instance statuses are native observations, not finality authority.
+        """
+        body = self._read_sumeragi_operator_json_body(
+            "/v1/sumeragi/lanes", context="native sumeragi lanes",
+            maximum_body_bytes=16 * 1024 * 1024,
         )
-        return self._parse_sumeragi_rbc_snapshot(payload, context="sumeragi rbc snapshot")
-
-    def get_sumeragi_rbc_sessions(self) -> SumeragiRbcSessionsSnapshot:
-        """Return active RBC sessions (`GET /v1/sumeragi/rbc/sessions`)."""
-
-        payload = self._get_json_object(
-            "/v1/sumeragi/rbc/sessions",
-            context="sumeragi rbc sessions",
-        )
-        return self._parse_sumeragi_rbc_sessions(payload, context="sumeragi rbc sessions")
-
-    def get_sumeragi_rbc_delivered(self, height: Any, view: Any) -> Optional[SumeragiRbcDeliveryStatus]:
-        """Lookup delivery state for a specific session (`GET /v1/sumeragi/rbc/delivered/..`)."""
-
-        normalized_height = self._coerce_unsigned(height, "sumeragi height")
-        normalized_view = self._coerce_unsigned(view, "sumeragi view")
-        response = self._request(
-            "GET",
-            f"/v1/sumeragi/rbc/delivered/{normalized_height}/{normalized_view}",
-            headers={"Accept": "application/json"},
-        )
-        if response.status_code == 404:
-            return None
-        self._expect_status(response, {200})
-        payload = self._ensure_mapping(response.json(), "sumeragi rbc delivered response")
-        return self._parse_sumeragi_rbc_delivery_status(payload, context="sumeragi rbc delivered response")
-
-    def sample_rbc_chunks(
-        self,
-        *,
-        block_hash: str,
-        height: Any,
-        view: Any,
-        count: Optional[Any] = None,
-        seed: Optional[Any] = None,
-        api_token: Optional[str] = None,
-    ) -> Optional[RbcSample]:
-        """Request chunk proofs for an RBC session (`POST /v1/sumeragi/rbc/sample`)."""
-
-        payload: Dict[str, Any] = {
-            "block_hash": self._require_hex_string(block_hash, "block_hash"),
-            "height": self._coerce_unsigned(height, "rbc_sample.height"),
-            "view": self._coerce_unsigned(view, "rbc_sample.view"),
-        }
-        if count is not None:
-            count_value = self._coerce_unsigned(count, "rbc_sample.count")
-            if count_value == 0:
-                raise RuntimeError("rbc_sample.count must be greater than zero")
-            payload["count"] = count_value
-        if seed is not None:
-            payload["seed"] = self._coerce_unsigned(seed, "rbc_sample.seed")
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        }
-        if api_token:
-            headers["X-API-Token"] = str(api_token)
-        response = self._request(
-            "POST",
-            "/v1/sumeragi/rbc/sample",
-            headers=headers,
-            data=json.dumps(payload).encode("utf-8"),
-        )
-        if response.status_code == 404:
-            return None
-        if response.status_code == 401:
-            raise RuntimeError("RBC sampling requires a valid X-API-Token")
-        self._expect_status(response, {200})
-        body = self._ensure_mapping(response.json(), "sumeragi rbc sample response")
-        return self._parse_rbc_sample(body, context="sumeragi rbc sample response")
-
-    # ------------------------------------------------------------------
-    # Kaigi relay helpers
-    # ------------------------------------------------------------------
-    def list_kaigi_relays(self) -> KaigiRelaySummaryList:
-        """Return registered Kaigi relays via ``GET /v1/kaigi/relays``."""
-
-        response = self._request(
-            "GET",
-            "/v1/kaigi/relays",
-            headers={"Accept": "application/json"},
-        )
-        self._expect_status(response, {200})
-        payload = self._ensure_mapping(response.json(), "kaigi relay summary response")
-        return self._parse_kaigi_relay_summary_list(payload, context="kaigi relay summary response")
-
-    def get_kaigi_relay(self, relay_id: str) -> Optional[KaigiRelayDetail]:
-        """Return detailed metadata for a specific relay via ``GET /v1/kaigi/relays/{relay_id}``."""
-
-        canonical = self._normalize_canonical_account_id(relay_id, "relay_id")
-        response = self._request(
-            "GET",
-            f"/v1/kaigi/relays/{quote(canonical, safe='')}",
-            headers={"Accept": "application/json"},
-        )
-        self._expect_status(response, {200, 404})
-        if response.status_code == 404 or not response.content:
-            return None
-        payload = self._ensure_mapping(response.json(), "kaigi relay detail response")
-        return self._parse_kaigi_relay_detail(payload, context="kaigi relay detail response")
-
-    def get_kaigi_relays_health(self) -> KaigiRelayHealthSnapshot:
-        """Return aggregated Kaigi relay health metrics via ``GET /v1/kaigi/relays/health``."""
-
-        response = self._request(
-            "GET",
-            "/v1/kaigi/relays/health",
-            headers={"Accept": "application/json"},
-        )
-        self._expect_status(response, {200})
-        payload = self._ensure_mapping(response.json(), "kaigi relay health snapshot")
-        return self._parse_kaigi_relay_health_snapshot(payload, context="kaigi relay health snapshot")
-
-    def get_sumeragi_qc(self) -> SumeragiQcSnapshot:
-        """Fetch HighestQC/LockedQC snapshot (`GET /v1/sumeragi/qc`)."""
-
-        payload = self._ensure_mapping(
-            self._request("GET", "/v1/sumeragi/qc").json(),
-            "sumeragi qc",
-        )
-        highest = self._parse_sumeragi_qc_entry(payload.get("highest_qc"), context="sumeragi qc.highest_qc")
-        locked = self._parse_sumeragi_qc_entry(payload.get("locked_qc"), context="sumeragi qc.locked_qc")
-        return SumeragiQcSnapshot(highest_qc=highest, locked_qc=locked)
-
-    def get_sumeragi_pacemaker(self) -> SumeragiPacemakerSnapshot:
-        """Fetch pacemaker configuration snapshot (`GET /v1/sumeragi/pacemaker`)."""
-
-        payload = self._ensure_mapping(
-            self._request("GET", "/v1/sumeragi/pacemaker").json(),
-            "sumeragi pacemaker",
-        )
-        return self._parse_sumeragi_pacemaker(payload, context="sumeragi pacemaker")
-
-    def get_sumeragi_phases(self) -> SumeragiPhasesSnapshot:
-        """Fetch phase latency counters (`GET /v1/sumeragi/phases`)."""
-
-        payload = self._ensure_mapping(
-            self._request("GET", "/v1/sumeragi/phases").json(),
-            "sumeragi phases",
-        )
-        return self._parse_sumeragi_phases(payload, context="sumeragi phases")
-
-    def get_sumeragi_leader(self) -> SumeragiLeaderSnapshot:
-        """Fetch leader/PRF state (`GET /v1/sumeragi/leader`)."""
-
-        payload = self._ensure_mapping(
-            self._request("GET", "/v1/sumeragi/leader").json(),
-            "sumeragi leader",
-        )
-        leader_index = self._coerce_unsigned(payload.get("leader_index"), "sumeragi leader.leader_index")
-        prf = self._parse_sumeragi_prf(payload.get("prf"), context="sumeragi leader.prf")
-        return SumeragiLeaderSnapshot(leader_index=leader_index, prf=prf)
-
-    def get_sumeragi_collectors(self) -> SumeragiCollectorsSnapshot:
-        """Fetch collector selection snapshot (`GET /v1/sumeragi/collectors`)."""
-
-        payload = self._ensure_mapping(
-            self._request("GET", "/v1/sumeragi/collectors").json(),
-            "sumeragi collectors",
-        )
-        return self._parse_sumeragi_collectors(payload, context="sumeragi collectors")
+        return parse_native_lanes_json(body, "native sumeragi lanes")
 
     def get_sumeragi_params(self) -> SumeragiParamsSnapshot:
         """Fetch on-chain Sumeragi parameters (`GET /v1/sumeragi/params`)."""
 
         payload = self._ensure_mapping(
-            self._request("GET", "/v1/sumeragi/params").json(),
+            self._operator_get("/v1/sumeragi/params").json(),
             "sumeragi params",
         )
         return self._parse_sumeragi_params(payload, context="sumeragi params")
 
     def get_sumeragi_bls_keys(self) -> Dict[str, Optional[str]]:
-        """Return mapping of network keys to optional BLS public keys (`GET /v1/sumeragi/bls_keys`)."""
+        """Return mapping of network keys to optional BLS public keys (`GET /v1/sumeragi/bls-keys`)."""
 
-        payload = self._request("GET", "/v1/sumeragi/bls_keys").json()
+        payload = self._operator_get("/v1/sumeragi/bls-keys").json()
         if not isinstance(payload, Mapping):
             raise RuntimeError("sumeragi bls_keys response must be an object")
         result: Dict[str, Optional[str]] = {}
@@ -3974,170 +5143,764 @@ class ToriiClient:
         offset: Optional[Any] = None,
         kind: Optional[str] = None,
     ) -> SumeragiEvidenceListPage:
-        """List recorded consensus evidence (`GET /v1/sumeragi/evidence`)."""
+        """List committed consensus evidence (`GET /v1/sumeragi/evidence`)."""
 
         params: Dict[str, Any] = {}
+        page_limit = 50
+        page_offset = 0
         if limit is not None:
-            normalized_limit = self._coerce_unsigned(limit, "sumeragi evidence limit")
-            if normalized_limit <= 0:
-                raise RuntimeError("sumeragi evidence limit must be positive")
-            if normalized_limit > 1000:
-                raise RuntimeError("sumeragi evidence limit must be <= 1000")
-            params["limit"] = normalized_limit
+            if type(limit) is not int:
+                raise RuntimeError("sumeragi evidence limit must be an integer")
+            if not 1 <= limit <= 1_000:
+                raise RuntimeError("sumeragi evidence limit must be in 1..=1000")
+            params["limit"] = limit
+            page_limit = limit
         if offset is not None:
-            params["offset"] = self._coerce_unsigned(offset, "sumeragi evidence offset")
+            if type(offset) is not int:
+                raise RuntimeError("sumeragi evidence offset must be an integer")
+            if not 0 <= offset <= 10_000:
+                raise RuntimeError("sumeragi evidence offset must be in 0..=10000")
+            params["offset"] = offset
+            page_offset = offset
         if kind is not None:
             literal = self._require_non_empty_string(kind, "sumeragi evidence kind")
-            if literal not in SUMERAGI_EVIDENCE_KIND_FILTERS:
-                allowed = ", ".join(sorted(SUMERAGI_EVIDENCE_KIND_FILTERS))
-                raise RuntimeError(f"sumeragi evidence kind must be one of: {allowed}")
+            if literal != kind or literal not in SUMERAGI_EVIDENCE_KINDS:
+                raise RuntimeError(
+                    "sumeragi evidence kind must be NativeSumeragiEvidence or SccpForgeryEvidence"
+                )
             params["kind"] = literal
-        payload = self._get_json_object(
+        payload = self._get_sumeragi_operator_json_object(
             "/v1/sumeragi/evidence",
-            context="sumeragi evidence listing",
             params=params or None,
+            context="sumeragi evidence listing",
+            maximum_body_bytes=_SUMERAGI_EVIDENCE_LIST_JSON_MAX_BYTES,
+            parser=parse_sumeragi_json_object,
         )
-        return self._parse_sumeragi_evidence_page(payload, context="sumeragi evidence listing")
+        return self._parse_sumeragi_evidence_page(
+            payload,
+            context="sumeragi evidence listing",
+            limit=page_limit,
+            offset=page_offset,
+            kind=kind,
+        )
 
     def get_sumeragi_evidence_count(self) -> int:
-        """Return number of evidence entries observed by the node (`GET /v1/sumeragi/evidence/count`)."""
+        """Return the committed evidence count (`GET /v1/sumeragi/evidence/count`)."""
 
-        payload = self._ensure_mapping(
-            self._request("GET", "/v1/sumeragi/evidence/count").json(),
-            "sumeragi evidence count",
+        payload = self._get_sumeragi_operator_json_object(
+            "/v1/sumeragi/evidence/count",
+            context="sumeragi evidence count",
+            maximum_body_bytes=_SUMERAGI_EVIDENCE_COUNT_JSON_MAX_BYTES,
+            parser=parse_sumeragi_json_object,
         )
-        return self._coerce_unsigned(payload.get("count"), "sumeragi evidence count.count")
+        actual_fields = set(payload)
+        if actual_fields != {"count"}:
+            missing = {"count"} - actual_fields
+            unexpected = actual_fields - {"count"}
+            details = []
+            if missing:
+                details.append("missing count")
+            if unexpected:
+                details.append(
+                    "unexpected " + ", ".join(sorted(str(field) for field in unexpected))
+                )
+            raise RuntimeError(
+                "sumeragi evidence count must use the exact server fields "
+                f"({'; '.join(details)})"
+            )
+        count = payload["count"]
+        if (
+            isinstance(count, bool)
+            or not isinstance(count, int)
+            or not 0 <= count <= 0xFFFFFFFFFFFFFFFF
+        ):
+            raise RuntimeError(
+                "sumeragi evidence count.count must be a non-negative JSON u64"
+            )
+        return count
 
     # ------------------------------------------------------------------
-    # Contract, governance, and council helpers
+    # Contract, governance, and Parliament helpers
     # ------------------------------------------------------------------
-    def deploy_contract(
-        self,
-        *,
-        authority: str,
-        private_key: str,
-        code_b64: str,
-        contract_alias: str,
-        lease_expiry_ms: Optional[int] = None,
-    ) -> Optional[ContractDeployResponse]:
-        """Deploy bytecode via ``POST /v1/contracts/deploy``."""
 
-        payload: Dict[str, Any] = {
-            "authority": self._require_non_empty_string(
-                authority,
-                "deploy_contract.authority",
-            ),
-            "private_key": self._require_non_empty_string(
-                private_key,
-                "deploy_contract.private_key",
-            ),
-            "code_b64": self._normalize_required_base64_payload(
-                code_b64,
-                "deploy_contract.code_b64",
-            ),
-            "contract_alias": self._require_non_empty_string(
-                contract_alias,
-                "deploy_contract.contract_alias",
-            ),
-        }
-        lease_expiry_value = self._normalize_optional_int(
-            lease_expiry_ms,
-            "deploy_contract.lease_expiry_ms",
+    @staticmethod
+    def _fee_quote_exact_mapping(
+        value: Any,
+        expected_fields: frozenset[str],
+        context: str,
+    ) -> Mapping[str, Any]:
+        if not isinstance(value, Mapping):
+            raise TypeError(f"{context} must be an object")
+        if set(value) != expected_fields:
+            raise ValueError(
+                f"{context} must contain exactly {', '.join(sorted(expected_fields))}"
+            )
+        return value
+
+    @classmethod
+    def _validate_fee_quote_response_for_draft_inner(
+        cls,
+        unsigned_payload: Mapping[str, Any],
+        response: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        if not isinstance(unsigned_payload, Mapping):
+            raise TypeError("fee quote draft must be an object")
+        authority = cls._require_exact_i105_account_id(
+            unsigned_payload.get("authority"),
+            "fee quote draft.authority",
+        )
+        requested_intent = cls._normalize_fee_payment_intent(
+            unsigned_payload.get("fee_payment"),
+            context="fee quote draft.fee_payment",
+        )
+        record = cls._fee_quote_exact_mapping(
+            response,
+            frozenset({"intent", "observation", "components", "capacities", "decision"}),
+            "fee quote response",
+        )
+        quoted_intent = cls._normalize_fee_payment_intent(
+            record["intent"],
+            context="fee quote response.intent",
+        )
+
+        requested_value = requested_intent["value"]
+        quoted_value = quoted_intent["value"]
+        same_selection = (
+            requested_intent["payer"] == quoted_intent["payer"]
+            and requested_value["gas_limit"] == quoted_value["gas_limit"]
+        )
+        if same_selection and requested_intent["payer"] == "sponsor":
+            requested_program = requested_value["program_id"]
+            quoted_program = quoted_value["program_id"]
+            same_selection = (
+                requested_program["name"] == quoted_program["name"]
+                and _fee_quote_account_ids_have_same_identity(
+                    requested_program["sponsor"], quoted_program["sponsor"]
+                )
+                and requested_value["program_revision"]
+                == quoted_value["program_revision"]
+            )
+        if not same_selection:
+            raise RuntimeError(
+                "fee quote response changed the requested payer, sponsor revision, or gas bound"
+            )
+
+        observation = cls._fee_quote_exact_mapping(
+            record["observation"],
+            frozenset({"ledger_time_ms", "next_block_height", "route_dataspace_id"}),
+            "fee quote response.observation",
+        )
+        cls._normalize_fee_u64(
+            observation["ledger_time_ms"],
+            "fee quote response.observation.ledger_time_ms",
             allow_zero=True,
         )
-        if lease_expiry_value is not None:
-            payload["lease_expiry_ms"] = lease_expiry_value
-        response = self._request(
-            "POST",
-            "/v1/contracts/deploy",
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            data=json.dumps(payload).encode("utf-8"),
+        cls._normalize_fee_u64(
+            observation["next_block_height"],
+            "fee quote response.observation.next_block_height",
         )
-        self._expect_status(response, {200, 202})
-        body = self._maybe_json(response)
-        if body is None:
-            return None
-        record = self._ensure_mapping(body, "contract deploy response")
-        return self._parse_contract_deploy_response(
-            record,
-            context="contract deploy response",
+        cls._normalize_fee_u64(
+            observation["route_dataspace_id"],
+            "fee quote response.observation.route_dataspace_id",
+            allow_zero=True,
         )
 
-    def call_contract(
+        components = cls._normalize_fee_charge_limits(
+            record["components"],
+            "fee quote response.components",
+        )
+        if components != quoted_value["charge_limits"]:
+            raise RuntimeError(
+                "fee quote response components differ from the quoted intent"
+            )
+
+        capacities_value = record["capacities"]
+        if type(capacities_value) is not list:
+            raise TypeError("fee quote response.capacities must be an array")
+        capacities: List[Dict[str, Any]] = []
+        capacity_quantities: List[Dict[str, Tuple[int, int]]] = []
+        capacity_fields = frozenset(
+            {
+                "asset_definition_id",
+                "vault_balance",
+                "reserve_floor",
+                "block_remaining",
+                "program_epoch_remaining",
+                "beneficiary_epoch_remaining",
+            }
+        )
+        quantity_fields = (
+            "vault_balance",
+            "reserve_floor",
+            "block_remaining",
+            "program_epoch_remaining",
+            "beneficiary_epoch_remaining",
+        )
+        for index, raw_capacity in enumerate(capacities_value):
+            context = f"fee quote response.capacities[{index}]"
+            capacity = cls._fee_quote_exact_mapping(
+                raw_capacity,
+                capacity_fields,
+                context,
+            )
+            asset_definition_id = _offline_canonical_asset_definition_id(
+                capacity["asset_definition_id"],
+                f"{context}.asset_definition_id",
+            )
+            normalized_capacity: Dict[str, Any] = {
+                "asset_definition_id": asset_definition_id
+            }
+            exact_quantities: Dict[str, Tuple[int, int]] = {}
+            for field in quantity_fields:
+                quantity = _canonical_quantity(capacity[field], f"{context}.{field}")
+                normalized_capacity[field] = quantity
+                exact_quantities[field] = _fee_quote_quantity_parts(quantity)
+            capacities.append(normalized_capacity)
+            capacity_quantities.append(exact_quantities)
+
+        decision = cls._fee_quote_exact_mapping(
+            record["decision"],
+            frozenset({"status", "value"}),
+            "fee quote response.decision",
+        )
+        if decision["status"] != "accepted":
+            raise ValueError("fee quote response.decision.status must be accepted")
+        decision_value = cls._fee_quote_exact_mapping(
+            decision["value"],
+            frozenset({"debit_source", "program_revision"}),
+            "fee quote response.decision.value",
+        )
+        debit_source = cls._fee_quote_exact_mapping(
+            decision_value["debit_source"],
+            frozenset({"kind", "value"}),
+            "fee quote response.decision.value.debit_source",
+        )
+        debit_kind = debit_source["kind"]
+        if debit_kind == "account":
+            normalized_debit_value: Any = cls._require_exact_i105_account_id(
+                debit_source["value"],
+                "fee quote response.decision.value.debit_source.value",
+            )
+        elif debit_kind == "sponsor_program":
+            normalized_debit_value = cls._normalize_fee_sponsor_program_id(
+                debit_source["value"],
+                "fee quote response.decision.value.debit_source.value",
+            )
+        else:
+            raise ValueError(
+                "fee quote response.decision.value.debit_source.kind is unsupported"
+            )
+        decision_revision = decision_value["program_revision"]
+        if decision_revision is not None:
+            decision_revision = cls._normalize_fee_u64(
+                decision_revision,
+                "fee quote response.decision.value.program_revision",
+            )
+
+        if quoted_intent["payer"] == "authority":
+            if (
+                debit_kind != "account"
+                or not _fee_quote_account_ids_have_same_identity(
+                    normalized_debit_value, authority
+                )
+                or decision_revision is not None
+            ):
+                raise RuntimeError(
+                    "authority-paid fee quote has an inconsistent admission decision"
+                )
+            if capacities:
+                raise RuntimeError(
+                    "authority-paid fee quote must not contain capacities"
+                )
+            return dict(record)
+
+        expected_program_id = quoted_value["program_id"]
+        expected_revision = quoted_value["program_revision"]
+        if (
+            debit_kind != "sponsor_program"
+            or normalized_debit_value["name"] != expected_program_id["name"]
+            or not _fee_quote_account_ids_have_same_identity(
+                normalized_debit_value["sponsor"], expected_program_id["sponsor"]
+            )
+            or decision_revision != expected_revision
+        ):
+            raise RuntimeError(
+                "sponsored fee quote has an inconsistent admission decision"
+            )
+        if bool(capacities) != bool(components):
+            raise RuntimeError(
+                "sponsored fee quote capacities must be empty exactly when components are empty"
+            )
+
+        aggregate_by_asset: Dict[str, Tuple[int, int]] = {}
+        for component in components:
+            asset_definition_id = component["asset_definition_id"]
+            amount = _fee_quote_quantity_parts(component["max_amount"])
+            if asset_definition_id in aggregate_by_asset:
+                amount = _fee_quote_add_quantity_parts(
+                    aggregate_by_asset[asset_definition_id],
+                    amount,
+                    f"fee quote component aggregate for {asset_definition_id}",
+                )
+            aggregate_by_asset[asset_definition_id] = amount
+        ordered_assets = sorted(aggregate_by_asset, key=_fee_quote_asset_sort_key)
+        if len(capacities) != len(ordered_assets):
+            raise RuntimeError(
+                "sponsored fee quote must contain one capacity per component asset"
+            )
+
+        for capacity, exact, asset_definition_id in zip(
+            capacities,
+            capacity_quantities,
+            ordered_assets,
+        ):
+            if capacity["asset_definition_id"] != asset_definition_id:
+                raise RuntimeError(
+                    "sponsored fee quote capacities are duplicated, unrelated, or not in canonical asset order"
+                )
+            aggregate = aggregate_by_asset[asset_definition_id]
+            required_vault_balance = _fee_quote_add_quantity_parts(
+                exact["reserve_floor"],
+                aggregate,
+                f"fee quote required vault balance for {asset_definition_id}",
+            )
+            if not _fee_quote_quantity_at_least(
+                exact["vault_balance"], required_vault_balance
+            ):
+                raise RuntimeError(
+                    f"fee quote vault capacity for {asset_definition_id} does not cover its reserve and aggregate charge"
+                )
+            for window, field in (
+                ("block", "block_remaining"),
+                ("program epoch", "program_epoch_remaining"),
+                ("beneficiary epoch", "beneficiary_epoch_remaining"),
+            ):
+                if not _fee_quote_quantity_at_least(exact[field], aggregate):
+                    raise RuntimeError(
+                        f"fee quote {window} capacity for {asset_definition_id} does not cover its aggregate charge"
+                    )
+        return dict(record)
+
+    @classmethod
+    def _validate_fee_quote_response_for_draft(
+        cls,
+        unsigned_payload: Mapping[str, Any],
+        response: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        try:
+            return cls._validate_fee_quote_response_for_draft_inner(
+                unsigned_payload,
+                response,
+            )
+        except RuntimeError:
+            raise
+        except (TypeError, ValueError, KeyError) as exc:
+            raise RuntimeError(str(exc)) from exc
+
+    def quote_fees(
+        self,
+        unsigned_payload: Mapping[str, Any],
+        *,
+        canonical_auth: ToriiCanonicalRequestAuth,
+    ) -> Dict[str, Any]:
+        """Quote the exact unsigned transaction via ``POST /v1/fees/quote``.
+
+        The returned ``intent`` may replace only the draft's fee maxima before
+        the exact payload is signed. It must not change the selected payer,
+        sponsor-program revision, or executable gas bound.
+        """
+
+        if not isinstance(unsigned_payload, Mapping):
+            raise TypeError("quote_fees.unsigned_payload must be an object")
+        authority = self._require_exact_i105_account_id(
+            unsigned_payload.get("authority"),
+            "quote_fees.unsigned_payload.authority",
+        )
+        canonical_auth = self._require_canonical_auth(
+            canonical_auth,
+            "quote_fees",
+        )
+        auth_account = self._normalize_canonical_account_id(
+            canonical_auth.account_id,
+            "quote_fees.canonical_auth.account_id",
+        )
+        if (
+            "@" not in auth_account
+            and not _fee_quote_account_ids_have_same_identity(auth_account, authority)
+        ):
+            raise ValueError(
+                "quote_fees.canonical_auth.account_id must identify the payload authority"
+            )
+        self._normalize_fee_payment_intent(
+            unsigned_payload.get("fee_payment"),
+            context="quote_fees.unsigned_payload.fee_payment",
+        )
+        if urlsplit(self._base_url).scheme.lower() != "https":
+            raise RuntimeError("Sora VPN requests require an HTTPS Torii base URL")
+        data = self._encode_json_body(
+            {
+                "payload": self._clone_json_value(
+                    unsigned_payload,
+                    context="quote_fees.unsigned_payload",
+                )
+            }
+        )
+        headers = self._canonical_request_headers(
+            "POST",
+            "/v1/fees/quote",
+            data,
+            canonical_auth=canonical_auth,
+            headers=None,
+            has_body=True,
+        )
+        response = self._request(
+            "POST",
+            "/v1/fees/quote",
+            headers=headers,
+            data=data,
+            stream=True,
+            allow_retry=False,
+            allow_redirects=False,
+        )
+        self._expect_status(
+            response,
+            (200,),
+            maximum_body_bytes=_FEE_QUOTE_RESPONSE_MAX_BYTES,
+            context="fee quote response",
+        )
+        payload = self._fee_quote_json_response(response)
+        if payload is None:
+            raise RuntimeError("fee quote endpoint returned no payload")
+        response_payload = dict(self._ensure_mapping(payload, "fee quote response"))
+        return self._validate_fee_quote_response_for_draft(unsigned_payload, response_payload)
+
+    def get_fee_sponsor_program(
+        self,
+        program_id: str,
+        *,
+        canonical_auth: ToriiCanonicalRequestAuth,
+    ) -> Dict[str, Any]:
+        """Fetch one exact on-chain sponsor program by canonical identifier."""
+
+        literal = self._require_non_empty_string(
+            program_id,
+            "get_fee_sponsor_program.program_id",
+        )
+        sponsor, separator, name = literal.partition("/")
+        if (
+            literal != program_id
+            or separator != "/"
+            or not name
+            or "/" in name
+            or any(char.isspace() for char in name)
+        ):
+            raise ValueError(
+                "get_fee_sponsor_program.program_id must be an exact sponsor/program literal"
+            )
+        try:
+            requested_id = self._normalize_fee_sponsor_program_id(
+                {"sponsor": sponsor, "name": name},
+                "get_fee_sponsor_program.program_id",
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "get_fee_sponsor_program.program_id must be canonical"
+            ) from exc
+        sponsor = requested_id["sponsor"]
+        name = requested_id["name"]
+        if urlsplit(self._base_url).scheme.lower() != "https":
+            raise RuntimeError("Sora VPN requests require an HTTPS Torii base URL")
+        path = "/v1/fee-sponsor-programs/by-id"
+        data = self._encode_json_body({"program_id": literal})
+        headers = self._canonical_request_headers(
+            "POST",
+            path,
+            data,
+            canonical_auth=self._require_canonical_auth(
+                canonical_auth,
+                "get_fee_sponsor_program",
+            ),
+            headers=None,
+            has_body=True,
+        )
+        raw_response = self._request(
+            "POST",
+            path,
+            headers=headers,
+            data=data,
+            stream=True,
+            allow_retry=False,
+            allow_redirects=False,
+        )
+        self._expect_status(
+            raw_response,
+            (200,),
+            maximum_body_bytes=_FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES,
+            context="fee sponsor program response",
+        )
+        payload = self._bounded_strict_json_object_response(
+            raw_response,
+            _FEE_SPONSOR_PROGRAM_RESPONSE_MAX_BYTES,
+            "fee sponsor program response",
+        )
+        if payload is None:
+            raise RuntimeError("fee sponsor program endpoint returned no payload")
+        response = dict(self._ensure_mapping(payload, "fee sponsor program response"))
+        allowed_fields = {
+            "id",
+            "payout_account",
+            "lifecycle",
+            "active_revision",
+            "staged_revision",
+            "scheduled_activation",
+        }
+        if not {"id", "payout_account", "lifecycle"}.issubset(response) or not set(
+            response
+        ).issubset(allowed_fields):
+            raise RuntimeError(
+                "fee sponsor program response has missing, unknown, or retired fields"
+            )
+        response_id = response.get("id")
+        try:
+            normalized_response_id = self._normalize_fee_sponsor_program_id(
+                response_id,
+                "fee sponsor program response.id",
+            )
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("fee sponsor program response.id is not canonical") from exc
+        if (
+            not _fee_quote_account_ids_have_same_identity(
+                normalized_response_id["sponsor"], sponsor
+            )
+            or normalized_response_id["name"] != name
+        ):
+            raise RuntimeError(
+                "fee sponsor program response.id does not match the requested program"
+            )
+        try:
+            self._require_exact_i105_account_id(
+                response.get("payout_account"),
+                "fee sponsor program response.payout_account",
+            )
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(
+                "fee sponsor program response.payout_account is not canonical"
+            ) from exc
+        lifecycle = response.get("lifecycle")
+        if (
+            not isinstance(lifecycle, Mapping)
+            or set(lifecycle) != {"state", "value"}
+            or lifecycle.get("value") is not None
+            or lifecycle.get("state")
+            not in {"staged", "paused", "active", "closing", "closed"}
+        ):
+            raise RuntimeError(
+                "fee sponsor program response.lifecycle is not canonical"
+            )
+        for field in ("active_revision", "staged_revision"):
+            if field in response:
+                try:
+                    self._normalize_fee_u64(
+                        response[field],
+                        f"fee sponsor program response.{field}",
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"fee sponsor program response.{field} is not positive u64"
+                    ) from exc
+        if "scheduled_activation" in response:
+            activation = response["scheduled_activation"]
+            if not isinstance(activation, Mapping) or set(activation) != {
+                "revision",
+                "activate_at_height",
+            }:
+                raise RuntimeError(
+                    "fee sponsor program response.scheduled_activation is not canonical"
+                )
+            for field in ("revision", "activate_at_height"):
+                try:
+                    self._normalize_fee_u64(
+                        activation.get(field),
+                        f"fee sponsor program response.scheduled_activation.{field}",
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError(
+                        "fee sponsor program response.scheduled_activation "
+                        "must contain positive u64 values"
+                    ) from exc
+        return response
+
+    def _preflight_contract_call_draft_intent(
+        self,
+        draft_intent: Optional[ContractCallDraftIntent],
+        *,
+        request_payload: Mapping[str, Any],
+        requested_payload_digest: str,
+    ) -> None:
+        """Validate caller-owned contract bindings before contacting Torii."""
+
+        if not isinstance(draft_intent, ContractCallDraftIntent):
+            raise ValueError(
+                "unsigned contract calls require a caller-trusted ContractCallDraftIntent"
+            )
+        _trusted_intent_archive(
+            draft_intent.executable_b64,
+            "contract call draft.intent.executable_b64",
+        )
+        _trusted_intent_archive(
+            draft_intent.metadata_b64,
+            "contract call draft.intent.metadata_b64",
+        )
+        _network_transaction_domain_archive(
+            self._local_signing_context,
+            "contract call draft",
+        )
+        try:
+            trusted_address = _canonical_contract_address(
+                draft_intent.contract_address,
+                "contract call draft.intent.contract_address",
+            )
+        except TypeError as exc:
+            raise ValueError(str(exc)) from exc
+        for field in ("code_hash_hex", "payload_digest_hex"):
+            try:
+                self._require_exact_lower_hex_string(
+                    getattr(draft_intent, field),
+                    context=f"contract call draft.intent.{field}",
+                    expected_length=64,
+                )
+            except RuntimeError as exc:
+                raise ValueError(str(exc)) from exc
+        requested_address = request_payload.get("contract_address")
+        if requested_address is not None and requested_address != trusted_address:
+            raise ValueError(
+                "contract call draft intent resolved address does not match the "
+                "requested contract address"
+            )
+        if not secrets.compare_digest(
+            draft_intent.payload_digest_hex,
+            requested_payload_digest,
+        ):
+            raise ValueError(
+                "contract call draft intent payload digest does not match the exact "
+                "request payload"
+            )
+
+    def prepare_contract_call(
         self,
         *,
         authority: str,
-        private_key: str,
+        fee_payment: Mapping[str, Any],
+        entrypoint: str,
+        canonical_auth: ToriiCanonicalRequestAuth,
+        draft_intent: Optional[ContractCallDraftIntent] = None,
         contract_address: Optional[str] = None,
         contract_alias: Optional[str] = None,
-        entrypoint: Optional[str] = None,
         payload: Any = None,
-        gas_asset_id: Optional[str] = None,
-        gas_limit: Any,
+        metadata: Optional[Mapping[str, Any]] = None,
+        creation_time_ms: Optional[int] = None,
+        transaction_ttl_ms: Optional[int] = None,
     ) -> ContractCallResponse:
-        """Invoke a deployed contract via ``POST /v1/contracts/call``."""
+        """Authenticate preparation of an exact canonical payload for local signing."""
 
         request_payload: Dict[str, Any] = {
             "authority": self._require_non_empty_string(
                 authority,
-                "call_contract.authority",
-            ),
-            "private_key": self._require_non_empty_string(
-                private_key,
-                "call_contract.private_key",
+                "prepare_contract_call.authority",
             ),
         }
         request_payload.update(
             self._normalize_contract_selector(
                 contract_address=contract_address,
                 contract_alias=contract_alias,
-                context="call_contract",
+                context="prepare_contract_call",
             )
         )
-        if entrypoint is not None:
-            request_payload["entrypoint"] = self._require_non_empty_string(
-                entrypoint,
-                "call_contract.entrypoint",
-            )
+        request_payload["entrypoint"] = self._require_non_empty_string(
+            entrypoint,
+            "prepare_contract_call.entrypoint",
+        )
+        requested_payload_digest = contract_payload_digest_hex(payload)
         if payload is not None:
             request_payload["payload"] = self._clone_json_value(
                 payload,
-                context="call_contract.payload",
+                context="prepare_contract_call.payload",
             )
-        if gas_asset_id is not None:
-            request_payload["gas_asset_id"] = self._require_non_empty_string(
-                gas_asset_id,
-                "call_contract.gas_asset_id",
+        if metadata is not None:
+            normalized_metadata = self._clone_json_value(
+                metadata,
+                context="prepare_contract_call.metadata",
             )
-        gas_limit_value = self._coerce_int(gas_limit, "call_contract.gas_limit")
-        if gas_limit_value < 0:
-            raise ValueError("call_contract.gas_limit must be non-negative")
-        request_payload["gas_limit"] = gas_limit_value
-        response = self._request(
-            "POST",
-            "/v1/contracts/call",
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            data=json.dumps(request_payload).encode("utf-8"),
+            if not isinstance(normalized_metadata, Mapping):
+                raise TypeError("prepare_contract_call.metadata must be a JSON object")
+            request_payload["metadata"] = normalized_metadata
+        normalized_creation_time = self._normalize_optional_int(
+            creation_time_ms,
+            "prepare_contract_call.creation_time_ms",
+            allow_zero=True,
         )
-        self._expect_status(response, {200, 202})
-        body = self._maybe_json(response)
-        if body is None:
+        if normalized_creation_time is not None:
+            request_payload["creation_time_ms"] = normalized_creation_time
+        normalized_transaction_ttl = self._normalize_optional_int(
+            transaction_ttl_ms,
+            "prepare_contract_call.transaction_ttl_ms",
+        )
+        if normalized_transaction_ttl is not None:
+            request_payload["transaction_ttl_ms"] = normalized_transaction_ttl
+        normalized_fee_payment = self._normalize_fee_payment_intent(
+            fee_payment,
+            context="prepare_contract_call.fee_payment",
+            require_gas_limit=True,
+        )
+        request_payload["fee_payment"] = normalized_fee_payment
+        self._preflight_contract_call_draft_intent(
+            draft_intent,
+            request_payload=request_payload,
+            requested_payload_digest=requested_payload_digest,
+        )
+        canonical_auth = self._require_canonical_auth(canonical_auth, "prepare_contract_call")
+        if canonical_auth.account_id != request_payload["authority"]:
+            raise ValueError("prepare_contract_call.canonical_auth.account_id must equal authority")
+        if self._local_signing_context is None or canonical_auth.network_id != self._local_signing_context.network_id:
+            raise ValueError("prepare_contract_call canonical authentication must match local_signing_context.network_id")
+        body = self._encode_json_body(request_payload)
+        headers = self._canonical_request_headers(
+            "POST", "/v1/contracts/call", body,
+            canonical_auth=canonical_auth, headers=None, has_body=True,
+        )
+        response = self._request(
+            "POST", "/v1/contracts/call", headers=headers, data=body,
+            allow_retry=False, allow_redirects=False,
+        )
+        self._expect_status(response, {200})
+        response_body = self._maybe_json(response)
+        if response_body is None:
             raise RuntimeError("contract call endpoint returned no payload")
-        record = self._ensure_mapping(body, "contract call response")
-        return self._parse_contract_call_response(
+        record = self._ensure_mapping(response_body, "contract call response")
+        result = self._parse_contract_call_response(
             record,
             context="contract call response",
         )
+        self._validate_contract_call_draft(
+            result,
+            authority=request_payload["authority"],
+            fee_payment=normalized_fee_payment,
+            draft_intent=draft_intent,
+            entrypoint=request_payload["entrypoint"],
+            contract_address=request_payload.get("contract_address"),
+            contract_alias=request_payload.get("contract_alias"),
+            payload=request_payload.get("payload"),
+            creation_time_ms=normalized_creation_time,
+            transaction_ttl_ms=normalized_transaction_ttl,
+        )
+        return result
+
 
     def get_governance_contract(
         self,
         contract_address: str,
+        *,
+        canonical_auth: ToriiCanonicalRequestAuth,
     ) -> GovernanceContractResponse:
         """Fetch one governed contract binding via ``GET /v1/gov/contracts/{contract_address}``."""
 
@@ -4145,8 +5908,10 @@ class ToriiClient:
             contract_address,
             "governance contract contract_address",
         )
-        payload = self._get_json_object(
+        payload = self._account_json_request(
+            "GET",
             f"/v1/gov/contracts/{quote(normalized_address, safe='')}",
+            canonical_auth=canonical_auth,
             context="governance contract response",
         )
         return self._parse_governance_contract_response(
@@ -4154,62 +5919,112 @@ class ToriiClient:
             context="governance contract response",
         )
 
-    def get_governance_proposal(self, proposal_id: str) -> GovernanceProposalStatus:
-        """Fetch proposal metadata via ``GET /v1/gov/proposals/{id}``."""
+    def get_governance_proposal_raw(
+        self, proposal_id: str, *, canonical_auth: ToriiCanonicalRequestAuth
+    ) -> Mapping[str, Any]:
+        """Fetch the unparsed proposal JSON for diagnostic callers."""
 
-        payload = self._get_json_object(
-            f"/v1/gov/proposals/{proposal_id}",
+        proposal_id = self._require_governance_proposal_id_v1(
+            proposal_id,
+            context="governance proposal proposal_id",
+        )
+        return self._account_json_request(
+            "GET",
+            f"/v1/gov/proposals/{quote(proposal_id, safe='')}",
+            canonical_auth=canonical_auth,
             context="governance proposal",
         )
-        found = bool(payload.get("found"))
-        proposal = self._optional_mapping(payload.get("proposal"), context="governance proposal body")
-        return GovernanceProposalStatus(found=found, proposal=proposal)
 
-    def get_governance_locks(self, referendum_id: str) -> GovernanceLocksOverview:
+    def get_governance_proposal(
+        self, proposal_id: str, *, canonical_auth: ToriiCanonicalRequestAuth
+    ) -> GovernanceProposalResult:
+        """Fetch and strictly decode first-release proposal metadata."""
+
+        return GovernanceProposalResult.from_payload(
+            self.get_governance_proposal_raw(
+                proposal_id,
+                canonical_auth=canonical_auth,
+            )
+        )
+
+    def get_governance_locks(
+        self, referendum_id: str, *, canonical_auth: ToriiCanonicalRequestAuth
+    ) -> GovernanceLocksOverview:
         """Return lock escrow information for a referendum."""
 
-        payload = self._get_json_object(
-            f"/v1/gov/locks/{referendum_id}",
+        referendum_id = self._require_governance_selector_v1(
+            referendum_id,
+            context="governance locks referendum_id",
+        )
+        payload = self._account_json_request(
+            "GET",
+            f"/v1/gov/locks/{quote(referendum_id, safe='')}",
+            canonical_auth=canonical_auth,
             context="governance locks",
         )
         rid = str(payload.get("referendum_id") or referendum_id)
         found = bool(payload.get("found"))
-        locks = self._optional_mapping(payload.get("locks"), context="locks payload")
+        locks_payload = self._optional_mapping(
+            payload.get("locks"),
+            context="locks payload",
+        )
+        locks: Optional[Dict[str, GovernanceLockRecord]] = None
+        if locks_payload is not None:
+            locks = {}
+            for account_id, record in locks_payload.items():
+                if not isinstance(account_id, str) or not account_id:
+                    raise RuntimeError(
+                        "governance locks keys must be non-empty account identifiers"
+                    )
+                locks[account_id] = GovernanceLockRecord.from_payload(
+                    record,
+                    context=f"governance locks[{account_id!r}]",
+                )
         return GovernanceLocksOverview(found=found, referendum_id=rid, locks=locks)
 
-    def get_governance_referendum(self, referendum_id: str) -> GovernanceReferendumStatus:
+    def get_governance_referendum(
+        self, referendum_id: str, *, canonical_auth: ToriiCanonicalRequestAuth
+    ) -> GovernanceReferendumStatus:
         """Fetch referendum status via ``GET /v1/gov/referenda/{id}``."""
 
-        payload = self._get_json_object(
-            f"/v1/gov/referenda/{referendum_id}",
+        referendum_id = self._require_governance_selector_v1(
+            referendum_id,
+            context="governance referendum referendum_id",
+        )
+        payload = self._account_json_request(
+            "GET",
+            f"/v1/gov/referenda/{quote(referendum_id, safe='')}",
+            canonical_auth=canonical_auth,
             context="governance referendum",
         )
         found = bool(payload.get("found"))
         referendum = self._optional_mapping(payload.get("referendum"), context="referendum payload")
         return GovernanceReferendumStatus(found=found, referendum=referendum)
 
-    def get_governance_tally(self, referendum_id: str) -> GovernanceTallySummary:
-        """Return the quadratic tally summary for a referendum."""
+    def get_governance_tally(
+        self, referendum_id: str, *, canonical_auth: ToriiCanonicalRequestAuth
+    ) -> Optional[GovernanceTally]:
+        """Return the exact tally and evaluated block, or ``None`` when absent."""
 
-        payload = self._get_json_object(
-            f"/v1/gov/tally/{referendum_id}",
-            context="governance tally",
+        referendum_id = self._require_governance_selector_v1(
+            referendum_id,
+            context="governance tally referendum_id",
         )
-        rid = str(payload.get("referendum_id") or referendum_id)
-        approve = self._coerce_int(payload.get("approve"), "tally.approve")
-        reject = self._coerce_int(payload.get("reject"), "tally.reject")
-        abstain = self._coerce_int(payload.get("abstain"), "tally.abstain")
-        return GovernanceTallySummary(
-            referendum_id=rid,
-            approve=approve,
-            reject=reject,
-            abstain=abstain,
+        payload = self._governance_tally_payload(
+            referendum_id, canonical_auth=canonical_auth
         )
+        if payload is None:
+            return None
+        return GovernanceTally.from_payload(payload)
 
-    def get_governance_unlock_stats(self) -> GovernanceUnlockStats:
+    def get_governance_unlock_stats(
+        self, *, canonical_auth: ToriiCanonicalRequestAuth
+    ) -> GovernanceUnlockStats:
         """Return aggregate unlock metrics (operator view)."""
 
-        payload = self._get_json_object("/v1/gov/unlocks/stats", context="unlock stats")
+        payload = self._account_json_request(
+            "GET", "/v1/gov/unlocks/stats", canonical_auth=canonical_auth, context="unlock stats"
+        )
         return GovernanceUnlockStats(
             height_current=self._coerce_int(payload.get("height_current"), "unlock.height_current"),
             expired_locks_now=self._coerce_int(payload.get("expired_locks_now"), "unlock.expired_locks_now"),
@@ -4220,45 +6035,16 @@ class ToriiClient:
             last_sweep_height=self._coerce_int(payload.get("last_sweep_height"), "unlock.last_sweep_height"),
         )
 
-    def get_council_current(self) -> CouncilCurrentStatus:
-        """Return the latest council roster."""
-
-        payload = self._get_json_object("/v1/gov/council/current", context="council current")
-        epoch = self._coerce_int(payload.get("epoch"), "council_current.epoch")
-        members_value = payload.get("members", [])
-        members = self._parse_council_members(members_value)
-        return CouncilCurrentStatus(epoch=epoch, members=members)
-
-    def get_council_audit(self, *, epoch: Optional[int] = None) -> CouncilAuditMetadata:
-        """Expose seed/beacon metadata for the council derivation process."""
-
-        params = {"epoch": epoch} if epoch is not None else None
-        payload = self._get_json_object(
-            "/v1/gov/council/audit",
-            params=params,
-            context="council audit",
-        )
-        epoch_value = epoch if epoch is not None else payload.get("epoch")
-        return CouncilAuditMetadata(
-            epoch=self._coerce_int(epoch_value, "council_audit.epoch"),
-            seed_hex=str(payload.get("seed_hex", "")),
-            beacon_hex=str(payload.get("beacon_hex", "")),
-            chain_id=str(payload.get("chain_id", "")),
-            members_count=self._coerce_int(payload.get("members_count"), "council_audit.members_count"),
-            candidate_count=self._coerce_int(payload.get("candidate_count"), "council_audit.candidate_count"),
-        )
-
     def propose_contract_deploy(
         self,
         *,
+        canonical_auth: ToriiCanonicalRequestAuth,
         contract_address: Optional[str] = None,
         contract_alias: Optional[str] = None,
-        abi_version: str,
+        abi_version: int,
         code_hash: str,
         abi_hash: str,
-        window: Optional[Tuple[int, int]] = None,
-        mode: Optional[str] = None,
-        limits: Optional[Mapping[str, Any]] = None,
+        manifest_provenance: Optional[Mapping[str, str]] = None,
     ) -> GovernanceProposalDraft:
         """Draft a deploy-contract proposal via ``POST /v1/gov/proposals/deploy-contract``."""
 
@@ -4266,218 +6052,81 @@ class ToriiClient:
             raise ValueError(
                 "provide exactly one of contract_address or contract_alias",
             )
+        if isinstance(abi_version, bool) or abi_version != 1:
+            raise ValueError("abi_version must be the integer 1")
+        for field_name, value in (("code_hash", code_hash), ("abi_hash", abi_hash)):
+            if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ValueError(
+                    f"{field_name} must be exactly 32 lowercase hexadecimal bytes"
+                )
         payload: Dict[str, Any] = {
             "abi_version": abi_version,
             "code_hash": code_hash,
             "abi_hash": abi_hash,
         }
         if contract_address is not None:
-            payload["contract_address"] = contract_address
+            payload["contract_address"] = _require_exact_non_empty_string(
+                contract_address,
+                "propose_contract_deploy.contract_address",
+            )
         if contract_alias is not None:
-            payload["contract_alias"] = contract_alias
-        if window is not None:
-            payload["window"] = {"lower": int(window[0]), "upper": int(window[1])}
-        if mode:
-            payload["mode"] = mode
-        if limits is not None:
-            payload["limits"] = dict(limits)
-        body = self._post_json(
+            payload["contract_alias"] = _require_exact_non_empty_string(
+                contract_alias,
+                "propose_contract_deploy.contract_alias",
+            )
+        if manifest_provenance is not None:
+            if set(manifest_provenance) != {"signer", "signature"}:
+                raise ValueError(
+                    "manifest_provenance must contain exactly signer and signature"
+                )
+            payload["manifest_provenance"] = {
+                field: _require_exact_non_empty_string(
+                    manifest_provenance[field],
+                    f"propose_contract_deploy.manifest_provenance.{field}",
+                )
+                for field in ("signer", "signature")
+            }
+        body = self._account_json_request(
+            "POST",
             "/v1/gov/proposals/deploy-contract",
-            payload,
+            body_payload=payload,
+            canonical_auth=canonical_auth,
             context="deploy-contract proposal",
         )
-        ok = bool(body.get("ok"))
-        proposal_id = str(body.get("proposal_id") or "")
-        if not proposal_id:
-            raise RuntimeError("deploy-contract response missing proposal_id")
+        if set(body) != {"proposal_id", "tx_instructions"}:
+            raise RuntimeError(
+                "deploy-contract response must contain exactly proposal_id and tx_instructions"
+            )
+        proposal_id = body.get("proposal_id")
+        if not isinstance(proposal_id, str) or re.fullmatch(r"[0-9a-f]{64}", proposal_id) is None:
+            raise RuntimeError(
+                "deploy-contract response proposal_id must be exactly 32 lowercase hexadecimal bytes"
+            )
+        raw_instructions = body.get("tx_instructions")
+        if not isinstance(raw_instructions, list) or len(raw_instructions) != 1:
+            raise RuntimeError("deploy-contract response must contain exactly one instruction")
+        instruction_entry = raw_instructions[0]
+        if not isinstance(instruction_entry, Mapping) or set(instruction_entry) != {
+            "wire_id",
+            "payload_hex",
+        }:
+            raise RuntimeError(
+                "deploy-contract response instruction must contain exactly wire_id and payload_hex"
+            )
         instructions = self._parse_tx_instructions(body.get("tx_instructions"))
-        return GovernanceProposalDraft(ok=ok, proposal_id=proposal_id, tx_instructions=instructions)
-
-    def finalize_referendum(
-        self,
-        *,
-        referendum_id: str,
-        proposal_id: str,
-    ) -> GovernanceInstructionDraft:
-        """Draft a FinalizeReferendum transaction via ``POST /v1/gov/finalize``."""
-
-        payload = {"referendum_id": referendum_id, "proposal_id": proposal_id}
-        body = self._post_json(
-            "/v1/gov/finalize",
-            payload,
-            context="governance finalize",
-            expected_status=(200, 202, 204),
+        if instructions[0].wire_id != (
+            "iroha.instruction.v1::governance::ProposeDeployContract"
+        ):
+            raise RuntimeError("deploy-contract response returned the wrong instruction wire_id")
+        canonical_payload_hex = self._require_exact_lower_even_hex_string(
+            instructions[0].payload_hex,
+            context="deploy-contract response instruction.payload_hex",
         )
-        return GovernanceInstructionDraft(
-            ok=bool(body.get("ok")),
-            tx_instructions=self._parse_tx_instructions(body.get("tx_instructions")),
+        instructions[0] = TransactionInstruction(
+            wire_id=instructions[0].wire_id,
+            payload_hex=canonical_payload_hex,
         )
-
-    def enact_proposal(
-        self,
-        *,
-        proposal_id: str,
-        preimage_hash: Optional[str] = None,
-        window: Optional[Tuple[int, int]] = None,
-    ) -> GovernanceInstructionDraft:
-        """Draft an EnactReferendum transaction via ``POST /v1/gov/enact``."""
-
-        payload: Dict[str, Any] = {"proposal_id": proposal_id}
-        if preimage_hash:
-            payload["preimage_hash"] = preimage_hash
-        if window is not None:
-            payload["window"] = {"lower": int(window[0]), "upper": int(window[1])}
-        body = self._post_json(
-            "/v1/gov/enact",
-            payload,
-            context="governance enact",
-            expected_status=(200, 202, 204),
-        )
-        return GovernanceInstructionDraft(
-            ok=bool(body.get("ok")),
-            tx_instructions=self._parse_tx_instructions(body.get("tx_instructions")),
-        )
-
-    def submit_plain_ballot(
-        self,
-        *,
-        authority: str,
-        chain_id: str,
-        referendum_id: str,
-        owner: str,
-        amount: Union[str, int],
-        duration_blocks: int,
-        direction: str,
-        public: Optional[Mapping[str, Any]] = None,
-    ) -> BallotSubmitResult:
-        """Submit a quadratic ballot via ``POST /v1/gov/ballots/plain``."""
-
-        payload: Dict[str, Any] = {
-            "authority": authority,
-            "chain_id": chain_id,
-            "referendum_id": referendum_id,
-            "owner": owner,
-            "amount": self._stringify_amount(amount),
-            "duration_blocks": int(duration_blocks),
-            "direction": direction,
-        }
-        if public is not None:
-            payload["public"] = public
-        body = self._post_json(
-            "/v1/gov/ballots/plain",
-            payload,
-            context="plain ballot",
-        )
-        return BallotSubmitResult(
-            ok=bool(body.get("ok")),
-            accepted=bool(body.get("accepted")),
-            reason=body.get("reason"),
-            tx_instructions=self._parse_tx_instructions(body.get("tx_instructions")),
-        )
-
-    def submit_zk_ballot(
-        self,
-        *,
-        authority: str,
-        chain_id: str,
-        election_id: str,
-        proof_b64: str,
-        public: Optional[Mapping[str, Any]] = None,
-    ) -> BallotSubmitResult:
-        """Submit a zk ballot via ``POST /v1/gov/ballots/zk``."""
-
-        payload: Dict[str, Any] = {
-            "authority": authority,
-            "chain_id": chain_id,
-            "election_id": election_id,
-            "proof_b64": proof_b64,
-        }
-        public_inputs = self._normalize_governance_zk_public_inputs(
-            public,
-            context="zk ballot public inputs",
-        )
-        if public_inputs is not None:
-            payload["public"] = public_inputs
-        body = self._post_json(
-            "/v1/gov/ballots/zk",
-            payload,
-            context="zk ballot",
-        )
-        return BallotSubmitResult(
-            ok=bool(body.get("ok")),
-            accepted=bool(body.get("accepted")),
-            reason=body.get("reason"),
-            tx_instructions=self._parse_tx_instructions(body.get("tx_instructions")),
-        )
-
-    def submit_zk_ballot_v1(
-        self,
-        *,
-        authority: str,
-        chain_id: str,
-        election_id: str,
-        backend: str,
-        envelope_b64: str,
-        root_hint: Optional[str] = None,
-        owner: Optional[str] = None,
-        amount: Optional[str] = None,
-        duration_blocks: Optional[int] = None,
-        direction: Optional[str] = None,
-        nullifier: Optional[str] = None,
-    ) -> BallotSubmitResult:
-        """Submit a BallotProof-style payload via ``POST /v1/gov/ballots/zk-v1``.
-
-        Optional hints mirror BallotProof fields: root_hint, owner, amount,
-        duration_blocks, direction, and nullifier.
-        """
-
-        payload: Dict[str, Any] = {
-            "authority": authority,
-            "chain_id": chain_id,
-            "election_id": election_id,
-            "backend": backend,
-            "envelope_b64": envelope_b64,
-        }
-        self._ensure_governance_lock_hints_complete(
-            owner,
-            amount,
-            duration_blocks,
-            context="zk ballot v1",
-        )
-        self._ensure_governance_owner_canonical(owner, context="zk ballot v1")
-        if root_hint is not None:
-            payload["root_hint"] = root_hint
-        if owner is not None:
-            payload["owner"] = owner
-        if amount is not None:
-            payload["amount"] = amount
-        if duration_blocks is not None:
-            payload["duration_blocks"] = duration_blocks
-        if direction:
-            payload["direction"] = direction
-        if nullifier is not None:
-            payload["nullifier"] = nullifier
-        self._normalize_governance_public_hex_hint(
-            payload,
-            "root_hint",
-            context="zk ballot v1",
-        )
-        self._normalize_governance_public_hex_hint(
-            payload,
-            "nullifier",
-            context="zk ballot v1",
-        )
-        body = self._post_json(
-            "/v1/gov/ballots/zk-v1",
-            payload,
-            context="zk ballot v1",
-        )
-        return BallotSubmitResult(
-            ok=bool(body.get("ok")),
-            accepted=bool(body.get("accepted")),
-            reason=body.get("reason"),
-            tx_instructions=self._parse_tx_instructions(body.get("tx_instructions")),
-        )
+        return GovernanceProposalDraft(proposal_id=proposal_id, tx_instructions=instructions)
 
     def apply_protected_namespaces(
         self,
@@ -4496,11 +6145,15 @@ class ToriiClient:
             applied=self._coerce_int(body.get("applied"), "protected.applied"),
         )
 
-    def get_protected_namespaces(self) -> ProtectedNamespacesStatus:
+    def get_protected_namespaces(
+        self, *, canonical_auth: ToriiCanonicalRequestAuth
+    ) -> ProtectedNamespacesStatus:
         """Fetch the current protected namespace setting."""
 
-        body = self._get_json_object(
+        body = self._account_json_request(
+            "GET",
             "/v1/gov/protected-namespaces",
+            canonical_auth=canonical_auth,
             context="protected namespaces",
         )
         raw_namespaces = body.get("namespaces", [])
@@ -4513,153 +6166,687 @@ class ToriiClient:
         found = bool(body.get("found"))
         return ProtectedNamespacesStatus(found=found, namespaces=namespaces)
 
-    def persist_council(
-        self,
-        *,
-        committee_size: int,
-        candidates: Sequence[VrfCandidate],
-        epoch: Optional[int] = None,
-        authority: Optional[str] = None,
-        private_key: Optional[str] = None,
-    ) -> CouncilPersistResult:
-        """Persist a VRF-derived council via ``POST /v1/gov/council/persist``."""
-
-        payload: Dict[str, Any] = {
-            "committee_size": int(committee_size),
-            "candidates": [candidate.to_payload() for candidate in candidates],
-        }
-        if epoch is not None:
-            payload["epoch"] = int(epoch)
-        if authority:
-            payload["authority"] = authority
-        if private_key:
-            payload["private_key"] = private_key
-        body = self._post_json(
-            "/v1/gov/council/persist",
-            payload,
-            context="council persist",
-        )
-        return CouncilPersistResult(
-            epoch=self._coerce_int(body.get("epoch"), "council.epoch"),
-            members=self._parse_council_members(body.get("members", [])),
-            total_candidates=self._coerce_int(body.get("total_candidates"), "council.total_candidates"),
-            verified=self._coerce_int(body.get("verified"), "council.verified"),
-        )
-
-    # ------------------------------------------------------------------
-    # Trigger registry helpers
-    # ------------------------------------------------------------------
-    def list_triggers(
-        self,
-        *,
-        namespace: Optional[str] = None,
-        authority: Optional[str] = None,
-        limit: Optional[int] = None,
-        offset: Optional[int] = None,
-    ) -> TriggerListPage:
-        """List triggers via ``GET /v1/triggers`` applying optional filters."""
-
-        params: Dict[str, Any] = {}
-        namespace_value = self._normalize_optional_string(namespace, "triggers.namespace")
-        if namespace_value is not None:
-            params["namespace"] = namespace_value
-        authority_value = self._normalize_optional_string(authority, "triggers.authority")
-        if authority_value is not None:
-            params["authority"] = authority_value
-        limit_value = self._normalize_optional_int(limit, "triggers.limit")
-        if limit_value is not None:
-            params["limit"] = limit_value
-        offset_value = self._normalize_optional_int(offset, "triggers.offset", allow_zero=True)
-        if offset_value is not None:
-            params["offset"] = offset_value
-        payload = self._get_json_object(
-            "/v1/triggers",
-            params=params or None,
-            context="trigger listing",
-        )
-        return TriggerListPage.from_payload(payload)
-
-    def get_trigger(self, trigger_id: str) -> Optional[TriggerRecord]:
-        """Fetch a trigger definition, returning ``None`` when missing."""
-
-        normalized_id = self._require_non_empty_string(trigger_id, "trigger_id")
-        response = self._request("GET", f"/v1/triggers/{normalized_id}")
-        self._expect_status(response, {200, 404})
-        if response.status_code == 404 or not response.content:
-            return None
-        payload = self._ensure_mapping(response.json(), "trigger lookup")
-        return TriggerRecord.from_payload(payload)
-
-    def register_trigger(self, trigger: Mapping[str, Any]) -> Mapping[str, Any]:
-        """Register or update a trigger via ``POST /v1/triggers``."""
-
-        if not isinstance(trigger, Mapping):
-            raise TypeError("trigger must be a mapping")
-        return self._post_json(
-            "/v1/triggers",
-            dict(trigger),
-            context="trigger registration",
-            expected_status=(200, 201, 202),
-        )
-
-    def delete_trigger(self, trigger_id: str) -> bool:
-        """Delete a trigger by id, returning ``False`` when already absent."""
-
-        response = self._request("DELETE", f"/v1/triggers/{trigger_id}")
-        self._expect_status(response, {200, 202, 204, 404})
-        return response.status_code != 404
-
-    def query_triggers(
-        self,
-        *,
-        filter: Optional[Mapping[str, Any]] = None,
-        sort: Optional[Any] = None,
-        limit: Optional[int] = None,
-        offset: Optional[int] = None,
-        fetch_size: Optional[int] = None,
-        query_name: Optional[str] = None,
-    ) -> TriggerListPage:
-        """Query triggers via ``POST /v1/triggers/query``."""
-
-        payload: Dict[str, Any] = {}
-        if filter is not None:
-            if not isinstance(filter, Mapping):
-                raise TypeError("triggers.query.filter must be a mapping")
-            payload["filter"] = dict(filter)
-        if sort is not None:
-            payload["sort"] = sort
-        limit_value = self._normalize_optional_int(limit, "triggers.query.limit")
-        if limit_value is not None:
-            payload["limit"] = limit_value
-        offset_value = self._normalize_optional_int(
-            offset,
-            "triggers.query.offset",
-            allow_zero=True,
-        )
-        if offset_value is not None:
-            payload["offset"] = offset_value
-        fetch_size_value = self._normalize_optional_int(
-            fetch_size,
-            "triggers.query.fetch_size",
-        )
-        if fetch_size_value is not None:
-            payload["fetch_size"] = fetch_size_value
-        query_name_value = self._normalize_optional_string(
-            query_name,
-            "triggers.query.query_name",
-        )
-        if query_name_value is not None:
-            payload["query_name"] = query_name_value
-        response = self._post_json(
-            "/v1/triggers/query",
-            payload,
-            context="trigger query",
-        )
-        return TriggerListPage.from_payload(response)
-
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+    @staticmethod
+    def _require_canonical_auth(
+        canonical_auth: Optional[ToriiCanonicalRequestAuth],
+        context: str,
+    ) -> ToriiCanonicalRequestAuth:
+        if canonical_auth is None:
+            raise ValueError(f"{context}.canonical_auth is required")
+        if not isinstance(canonical_auth, ToriiCanonicalRequestAuth):
+            raise TypeError(f"{context}.canonical_auth must be ToriiCanonicalRequestAuth")
+        return canonical_auth
+
+    def _vpn_json_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body_payload: Optional[Mapping[str, Any]] = None,
+        canonical_auth: Optional[ToriiCanonicalRequestAuth] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        context: str,
+        expected_status: Iterable[int] = (200,),
+    ) -> Optional[Mapping[str, Any]]:
+        if urlsplit(self._base_url).scheme.lower() != "https":
+            raise RuntimeError("Sora VPN requests require an HTTPS Torii base URL")
+        data = self._encode_json_body(body_payload) if body_payload is not None else None
+        final_headers = self._canonical_request_headers(
+            method,
+            path,
+            data or b"",
+            canonical_auth=canonical_auth,
+            headers=headers,
+            has_body=data is not None,
+        )
+        response = self._request(
+            method,
+            path,
+            headers=final_headers,
+            data=data,
+            allow_retry=False,
+            allow_redirects=False,
+        )
+        self._expect_status(response, expected_status)
+        if 200 <= response.status_code < 300:
+            self._require_application_json_media_type(response, context)
+        payload = self._maybe_json(response)
+        if payload is None:
+            return None
+        return self._ensure_mapping(payload, context)
+
+    @staticmethod
+    def _encode_json_body(payload: Mapping[str, Any]) -> bytes:
+        return json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+    @staticmethod
+    def _canonical_request_headers(
+        method: str,
+        path: str,
+        body: bytes,
+        *,
+        canonical_auth: Optional[ToriiCanonicalRequestAuth],
+        headers: Optional[Mapping[str, str]],
+        has_body: bool,
+    ) -> Dict[str, str]:
+        final_headers: Dict[str, str] = {"Accept": "application/json"}
+        if has_body:
+            final_headers["Content-Type"] = "application/json"
+        if headers:
+            has_witness = _validate_forwarded_witness_header(headers)
+            if has_witness and canonical_auth is not None:
+                raise ValueError("canonical signature and witness authentication are exclusive")
+            final_headers.update(dict(headers))
+        if canonical_auth is not None:
+            # Requests may rewrite a valid escaped path while preparing its URL.
+            # Keep signer state attached to the base headers so `_request` signs
+            # the PreparedRequest target and sends that same object exactly once.
+            return _CanonicalRequestHeaderPlan(final_headers, canonical_auth)
+        return final_headers
+
+    @staticmethod
+    def _to_payload_mapping(value: Any, *, context: str) -> Mapping[str, Any]:
+        if isinstance(value, Mapping):
+            return value
+        to_payload = getattr(value, "to_payload", None)
+        if callable(to_payload):
+            payload = to_payload()
+            if isinstance(payload, Mapping):
+                return payload
+        raise TypeError(f"{context} must be a mapping or request dataclass")
+
+    @classmethod
+    def _normalize_vpn_quote_request(
+        cls,
+        request: Union[VpnQuoteCreateRequest, Mapping[str, Any]],
+    ) -> Dict[str, Any]:
+        record = cls._to_payload_mapping(request, context="vpn quote request")
+        cls._reject_unknown_fields(record, _VPN_QUOTE_REQUEST_FIELDS, "vpn quote request")
+        exit_class = record.get("exit_class", record.get("exitClass", ""))
+        if exit_class is None:
+            exit_class = ""
+        return {
+            "exit_class": cls._require_vpn_enum(
+                exit_class,
+                _VPN_EXIT_CLASSES,
+                "vpn quote exit_class",
+            )
+            if exit_class
+            else "",
+            "metering_public_key_hex": cls._normalize_hex_string(
+                record.get("metering_public_key_hex", record.get("meteringPublicKeyHex")),
+                context="vpn quote metering_public_key_hex",
+                expected_length=64,
+            ),
+        }
+
+    @classmethod
+    def _normalize_vpn_session_request(
+        cls,
+        request: Union[VpnSessionCreateRequest, Mapping[str, Any]],
+    ) -> Dict[str, Any]:
+        record = cls._to_payload_mapping(request, context="vpn session request")
+        cls._reject_unknown_fields(record, _VPN_SESSION_REQUEST_FIELDS, "vpn session request")
+        exit_class = record.get("exit_class", record.get("exitClass", ""))
+        if exit_class is None:
+            exit_class = ""
+        return {
+            "exit_class": cls._require_vpn_enum(
+                exit_class,
+                _VPN_EXIT_CLASSES,
+                "vpn session exit_class",
+            )
+            if exit_class
+            else "",
+            "quote_id": cls._normalize_vpn_canonical_hex_input(
+                record.get("quote_id", record.get("quoteId")),
+                context="vpn session quote_id",
+                expected_length=64,
+            ),
+            "payment_tx_hash": cls._normalize_hex_string(
+                record.get("payment_tx_hash", record.get("paymentTxHash")),
+                context="vpn session payment_tx_hash",
+                expected_length=64,
+            ),
+            "metering_public_key_hex": cls._normalize_hex_string(
+                record.get("metering_public_key_hex", record.get("meteringPublicKeyHex")),
+                context="vpn session metering_public_key_hex",
+                expected_length=64,
+            ),
+        }
+
+    @classmethod
+    def _normalize_vpn_receipt_request(
+        cls,
+        request: Union[VpnReceiptSubmitRequest, Mapping[str, Any]],
+    ) -> Dict[str, Any]:
+        record = cls._to_payload_mapping(request, context="vpn receipt request")
+        cls._reject_unknown_fields(record, _VPN_RECEIPT_REQUEST_FIELDS, "vpn receipt request")
+        lease_id = record.get("lease_id_hex", record.get("leaseIdHex"))
+        return {
+            "relay_receipt_hex": cls._normalize_hex_string(
+                record.get("relay_receipt_hex", record.get("relayReceiptHex")),
+                context="vpn receipt relay_receipt_hex",
+            ),
+            "client_voucher_hex": cls._normalize_hex_string(
+                record.get("client_voucher_hex", record.get("clientVoucherHex")),
+                context="vpn receipt client_voucher_hex",
+            ),
+            "lease_id_hex": cls._normalize_hex_string(
+                lease_id,
+                context="vpn receipt lease_id_hex",
+                expected_length=64,
+            )
+            if lease_id
+            else "",
+        }
+
+    @staticmethod
+    def _parse_vpn_tx_instruction(value: Any, *, context: str) -> TransactionInstruction:
+        record = ToriiClient._ensure_mapping(value, context)
+        ToriiClient._validate_exact_fields(record, _VPN_TX_INSTRUCTION_FIELDS, context)
+        wire_id = ToriiClient._require_string(record.get("wire_id"), f"{context}.wire_id")
+        payload_hex = ToriiClient._require_exact_lower_even_hex_string(
+            record.get("payload_hex"),
+            context=f"{context}.payload_hex",
+        )
+        return TransactionInstruction(wire_id=wire_id, payload_hex=payload_hex)
+
+    @classmethod
+    def _parse_optional_vpn_tx_instruction(
+        cls,
+        value: Any,
+        *,
+        context: str,
+    ) -> Optional[TransactionInstruction]:
+        if value is None:
+            return None
+        return cls._parse_vpn_tx_instruction(value, context=context)
+
+    @staticmethod
+    def _parse_vpn_string_list(value: Any, *, context: str) -> List[str]:
+        if not isinstance(value, list):
+            raise RuntimeError(f"{context} must be a list of strings")
+        result: List[str] = []
+        for index, entry in enumerate(value):
+            if not isinstance(entry, str):
+                raise RuntimeError(f"{context}[{index}] must be a string")
+            result.append(entry)
+        return result
+
+    _parse_vpn_trust_fields = staticmethod(_vpn_parse_trust_fields)
+
+    @classmethod
+    def _parse_vpn_profile(cls, payload: Mapping[str, Any], *, context: str) -> VpnProfile:
+        record = cls._ensure_mapping(payload, context)
+        cls._validate_exact_fields(record, _VPN_PROFILE_RESPONSE_FIELDS, context)
+        available = record.get("available")
+        if not isinstance(available, bool):
+            raise RuntimeError(f"{context}.available must be a boolean")
+        trust_fields = cls._parse_vpn_trust_fields(
+            record,
+            context=context,
+            allow_empty=not available,
+        )
+        if "dns_push_interval_secs" not in record:
+            raise RuntimeError(f"{context}.dns_push_interval_secs is required")
+        dns_push_interval_secs = cls._require_vpn_uint64(
+            record["dns_push_interval_secs"],
+            f"{context}.dns_push_interval_secs",
+        )
+        if dns_push_interval_secs < 30:
+            raise RuntimeError(f"{context}.dns_push_interval_secs must be at least 30")
+        supported_exit_classes = cls._require_vpn_profile_exit_classes(
+            record.get("supported_exit_classes"),
+            f"{context}.supported_exit_classes",
+        )
+        lease_secs = cls._require_vpn_unsigned_range(
+            record.get("lease_secs"),
+            f"{context}.lease_secs",
+            minimum=1,
+            maximum=_VPN_LEASE_SECONDS_MAX,
+        )
+        mtu_bytes = cls._require_vpn_unsigned_constant(
+            record.get("mtu_bytes"),
+            f"{context}.mtu_bytes",
+            1280,
+        )
+        settlement_grace_secs = cls._require_vpn_unsigned_range(
+            record.get("settlement_grace_secs"),
+            f"{context}.settlement_grace_secs",
+            minimum=1,
+        )
+        flow_label_bits = cls._require_vpn_unsigned_constant(
+            record.get("flow_label_bits"),
+            f"{context}.flow_label_bits",
+            24,
+        )
+        padding_budget_ms = cls._require_vpn_unsigned_range(
+            record.get("padding_budget_ms"),
+            f"{context}.padding_budget_ms",
+            minimum=1,
+            maximum=65535,
+        )
+        return VpnProfile(
+            available=available,
+            relay_endpoint=cls._require_vpn_relay_endpoint(
+                record.get("relay_endpoint"),
+                context=f"{context}.relay_endpoint",
+                allow_empty=not available,
+            ),
+            supported_exit_classes=supported_exit_classes,
+            default_exit_class=cls._require_vpn_enum(
+                record.get("default_exit_class"),
+                _VPN_EXIT_CLASSES,
+                f"{context}.default_exit_class",
+            ),
+            lease_secs=lease_secs,
+            dns_push_interval_secs=dns_push_interval_secs,
+            meter_family=cls._require_string(record.get("meter_family"), f"{context}.meter_family"),
+            route_pushes=cls._parse_vpn_string_list(record.get("route_pushes"), context=f"{context}.route_pushes"),
+            excluded_routes=cls._parse_vpn_string_list(
+                record.get("excluded_routes"),
+                context=f"{context}.excluded_routes",
+            ),
+            dns_servers=cls._parse_vpn_string_list(record.get("dns_servers"), context=f"{context}.dns_servers"),
+            tunnel_addresses=cls._parse_vpn_string_list(
+                record.get("tunnel_addresses"),
+                context=f"{context}.tunnel_addresses",
+            ),
+            mtu_bytes=mtu_bytes,
+            display_billing_label=cls._require_string(
+                record.get("display_billing_label"),
+                f"{context}.display_billing_label",
+            ),
+            operator_account_id=cls._require_string(
+                record.get("operator_account_id"),
+                f"{context}.operator_account_id",
+            ),
+            lease_fee=cls._quantity(record.get("lease_fee"), f"{context}.lease_fee"),
+            settlement_grace_secs=settlement_grace_secs,
+            flow_label_bits=flow_label_bits,
+            padding_budget_ms=padding_budget_ms,
+            **trust_fields,
+        )
+
+    @classmethod
+    def _parse_vpn_quote(cls, payload: Mapping[str, Any], *, context: str) -> VpnQuote:
+        record = cls._ensure_mapping(payload, context)
+        cls._validate_exact_fields(record, _VPN_QUOTE_RESPONSE_FIELDS, context)
+        trust_fields = cls._parse_vpn_trust_fields(record, context=context)
+        lease_secs = cls._require_vpn_unsigned_range(
+            record.get("lease_secs"),
+            f"{context}.lease_secs",
+            minimum=1,
+            maximum=_VPN_LEASE_SECONDS_MAX,
+        )
+        mtu_bytes = cls._require_vpn_unsigned_constant(
+            record.get("mtu_bytes"),
+            f"{context}.mtu_bytes",
+            1280,
+        )
+        flow_label_bits = cls._require_vpn_unsigned_constant(
+            record.get("flow_label_bits"),
+            f"{context}.flow_label_bits",
+            24,
+        )
+        padding_budget_ms = cls._require_vpn_unsigned_range(
+            record.get("padding_budget_ms"),
+            f"{context}.padding_budget_ms",
+            minimum=1,
+            maximum=65535,
+        )
+        return VpnQuote(
+            quote_id=cls._require_exact_lower_hex_string(
+                record.get("quote_id"),
+                context=f"{context}.quote_id",
+                expected_length=64,
+            ),
+            lease_id_hex=cls._require_exact_lower_hex_string(
+                record.get("lease_id_hex"),
+                context=f"{context}.lease_id_hex",
+                expected_length=64,
+            ),
+            session_id_hex=cls._require_exact_lower_hex_string(
+                record.get("session_id_hex"),
+                context=f"{context}.session_id_hex",
+                expected_length=_VPN_SESSION_ID_HEX_LENGTH,
+            ),
+            payment_reference=cls._require_string(
+                record.get("payment_reference"),
+                f"{context}.payment_reference",
+            ),
+            account_id=cls._require_string(record.get("account_id"), f"{context}.account_id"),
+            exit_class=cls._require_vpn_enum(
+                record.get("exit_class"),
+                _VPN_EXIT_CLASSES,
+                f"{context}.exit_class",
+            ),
+            relay_endpoint=cls._require_vpn_relay_endpoint(
+                record.get("relay_endpoint"),
+                context=f"{context}.relay_endpoint",
+            ),
+            lease_secs=lease_secs,
+            quote_expires_at_ms=cls._require_vpn_uint64(
+                record.get("quote_expires_at_ms"),
+                f"{context}.quote_expires_at_ms",
+            ),
+            fee_asset_id=cls._require_string(record.get("fee_asset_id"), f"{context}.fee_asset_id"),
+            escrow_account_id=cls._require_string(
+                record.get("escrow_account_id"),
+                f"{context}.escrow_account_id",
+            ),
+            operator_account_id=cls._require_string(
+                record.get("operator_account_id"),
+                f"{context}.operator_account_id",
+            ),
+            lease_fee=cls._quantity(record.get("lease_fee"), f"{context}.lease_fee"),
+            route_pushes=cls._parse_vpn_string_list(record.get("route_pushes"), context=f"{context}.route_pushes"),
+            excluded_routes=cls._parse_vpn_string_list(
+                record.get("excluded_routes"),
+                context=f"{context}.excluded_routes",
+            ),
+            dns_servers=cls._parse_vpn_string_list(record.get("dns_servers"), context=f"{context}.dns_servers"),
+            tunnel_addresses=cls._parse_vpn_string_list(
+                record.get("tunnel_addresses"),
+                context=f"{context}.tunnel_addresses",
+            ),
+            mtu_bytes=mtu_bytes,
+            meter_family=cls._require_string(record.get("meter_family"), f"{context}.meter_family"),
+            flow_label_bits=flow_label_bits,
+            padding_budget_ms=padding_budget_ms,
+            **trust_fields,
+            metering_public_key_hex=cls._require_exact_lower_hex_string(
+                record.get("metering_public_key_hex"),
+                context=f"{context}.metering_public_key_hex",
+                expected_length=64,
+            ),
+            open_lease_instruction=cls._parse_vpn_tx_instruction(
+                record.get("open_lease_instruction"),
+                context=f"{context}.open_lease_instruction",
+            ),
+        )
+
+    @classmethod
+    def _parse_vpn_session(cls, payload: Mapping[str, Any], *, context: str) -> VpnSession:
+        record = cls._ensure_mapping(payload, context)
+        cls._validate_exact_fields(record, _VPN_SESSION_RESPONSE_FIELDS, context)
+        trust_fields = cls._parse_vpn_trust_fields(record, context=context)
+        lease_secs = cls._require_vpn_unsigned_range(
+            record.get("lease_secs"),
+            f"{context}.lease_secs",
+            minimum=1,
+            maximum=_VPN_LEASE_SECONDS_MAX,
+        )
+        flow_label_bits = cls._require_vpn_unsigned_constant(
+            record.get("flow_label_bits"),
+            f"{context}.flow_label_bits",
+            24,
+        )
+        padding_budget_ms = cls._require_vpn_unsigned_range(
+            record.get("padding_budget_ms"),
+            f"{context}.padding_budget_ms",
+            minimum=1,
+            maximum=65535,
+        )
+        mtu_bytes = cls._require_vpn_unsigned_constant(
+            record.get("mtu_bytes"),
+            f"{context}.mtu_bytes",
+            1280,
+        )
+        return VpnSession(
+            session_id=cls._require_exact_lower_hex_string(
+                record.get("session_id"),
+                context=f"{context}.session_id",
+                expected_length=_VPN_SESSION_ID_HEX_LENGTH,
+            ),
+            account_id=cls._require_string(record.get("account_id"), f"{context}.account_id"),
+            exit_class=cls._require_vpn_enum(
+                record.get("exit_class"),
+                _VPN_EXIT_CLASSES,
+                f"{context}.exit_class",
+            ),
+            relay_endpoint=cls._require_vpn_relay_endpoint(
+                record.get("relay_endpoint"),
+                context=f"{context}.relay_endpoint",
+            ),
+            lease_secs=lease_secs,
+            expires_at_ms=cls._require_vpn_uint64(record.get("expires_at_ms"), f"{context}.expires_at_ms"),
+            connected_at_ms=cls._require_vpn_uint64(
+                record.get("connected_at_ms"),
+                f"{context}.connected_at_ms",
+            ),
+            meter_family=cls._require_string(record.get("meter_family"), f"{context}.meter_family"),
+            quote_id=cls._require_exact_lower_hex_string(
+                record.get("quote_id"),
+                context=f"{context}.quote_id",
+                expected_length=64,
+            ),
+            payment_reference=cls._require_string(
+                record.get("payment_reference"),
+                f"{context}.payment_reference",
+            ),
+            payment_tx_hash=cls._require_exact_lower_hex_string(
+                record.get("payment_tx_hash"),
+                context=f"{context}.payment_tx_hash",
+                expected_length=64,
+            ),
+            fee_asset_id=cls._require_string(record.get("fee_asset_id"), f"{context}.fee_asset_id"),
+            escrow_account_id=cls._require_string(
+                record.get("escrow_account_id"),
+                f"{context}.escrow_account_id",
+            ),
+            operator_account_id=cls._require_string(
+                record.get("operator_account_id"),
+                f"{context}.operator_account_id",
+            ),
+            lease_fee=cls._quantity(record.get("lease_fee"), f"{context}.lease_fee"),
+            flow_label_bits=flow_label_bits,
+            padding_budget_ms=padding_budget_ms,
+            **trust_fields,
+            route_pushes=cls._parse_vpn_string_list(record.get("route_pushes"), context=f"{context}.route_pushes"),
+            excluded_routes=cls._parse_vpn_string_list(
+                record.get("excluded_routes"),
+                context=f"{context}.excluded_routes",
+            ),
+            dns_servers=cls._parse_vpn_string_list(record.get("dns_servers"), context=f"{context}.dns_servers"),
+            tunnel_addresses=cls._parse_vpn_string_list(
+                record.get("tunnel_addresses"),
+                context=f"{context}.tunnel_addresses",
+            ),
+            mtu_bytes=mtu_bytes,
+            helper_ticket_hex=cls._require_vpn_helper_ticket_hex(
+                record.get("helper_ticket_hex"),
+                context=f"{context}.helper_ticket_hex",
+            ),
+            bytes_in=cls._require_vpn_uint64(record.get("bytes_in"), f"{context}.bytes_in"),
+            bytes_out=cls._require_vpn_uint64(record.get("bytes_out"), f"{context}.bytes_out"),
+            status=cls._require_vpn_enum(
+                record.get("status"),
+                _VPN_SESSION_STATUSES,
+                f"{context}.status",
+            ),
+        )
+
+    @classmethod
+    def _parse_vpn_receipt(cls, payload: Mapping[str, Any], *, context: str) -> VpnReceipt:
+        record = cls._ensure_mapping(payload, context)
+        cls._validate_exact_fields(record, _VPN_RECEIPT_RESPONSE_FIELDS, context)
+        return VpnReceipt(
+            session_id=cls._require_exact_lower_hex_string(
+                record.get("session_id"),
+                context=f"{context}.session_id",
+                expected_length=_VPN_SESSION_ID_HEX_LENGTH,
+            ),
+            account_id=cls._require_string(record.get("account_id"), f"{context}.account_id"),
+            exit_class=cls._require_vpn_enum(
+                record.get("exit_class"),
+                _VPN_EXIT_CLASSES,
+                f"{context}.exit_class",
+            ),
+            relay_endpoint=cls._require_string(record.get("relay_endpoint"), f"{context}.relay_endpoint"),
+            meter_family=cls._require_string(record.get("meter_family"), f"{context}.meter_family"),
+            connected_at_ms=cls._require_vpn_uint64(
+                record.get("connected_at_ms"),
+                f"{context}.connected_at_ms",
+            ),
+            disconnected_at_ms=cls._require_vpn_uint64(
+                record.get("disconnected_at_ms"),
+                f"{context}.disconnected_at_ms",
+            ),
+            duration_ms=cls._require_vpn_uint64(record.get("duration_ms"), f"{context}.duration_ms"),
+            bytes_in=cls._require_vpn_uint64(record.get("bytes_in"), f"{context}.bytes_in"),
+            bytes_out=cls._require_vpn_uint64(record.get("bytes_out"), f"{context}.bytes_out"),
+            status=cls._require_vpn_enum(
+                record.get("status"),
+                _VPN_RECEIPT_STATUSES,
+                f"{context}.status",
+            ),
+            receipt_source=cls._require_vpn_enum(
+                record.get("receipt_source"),
+                _VPN_RECEIPT_SOURCES,
+                f"{context}.receipt_source",
+            ),
+            quote_id=cls._require_exact_lower_hex_string(
+                record.get("quote_id"),
+                context=f"{context}.quote_id",
+                expected_length=64,
+            ),
+            payment_tx_hash=cls._require_exact_lower_hex_string(
+                record.get("payment_tx_hash"),
+                context=f"{context}.payment_tx_hash",
+                expected_length=64,
+            ),
+            fee_asset_id=cls._require_string(record.get("fee_asset_id"), f"{context}.fee_asset_id"),
+            escrow_account_id=cls._require_string(
+                record.get("escrow_account_id"),
+                f"{context}.escrow_account_id",
+            ),
+            operator_account_id=cls._require_string(
+                record.get("operator_account_id"),
+                f"{context}.operator_account_id",
+            ),
+            lease_fee=cls._quantity(record.get("lease_fee"), f"{context}.lease_fee"),
+            earned_fee=cls._quantity(record.get("earned_fee"), f"{context}.earned_fee"),
+            refunded_fee=cls._quantity(
+                record.get("refunded_fee"),
+                f"{context}.refunded_fee",
+            ),
+            lease_id_hex=cls._require_exact_lower_hex_string(
+                record.get("lease_id_hex"),
+                context=f"{context}.lease_id_hex",
+                expected_length=64,
+            ),
+            settle_lease_instruction=cls._parse_optional_vpn_tx_instruction(
+                record.get("settle_lease_instruction"),
+                context=f"{context}.settle_lease_instruction",
+            ),
+        )
+
+    @classmethod
+    def _parse_vpn_receipt_list(
+        cls,
+        payload: Optional[Mapping[str, Any]],
+        *,
+        context: str,
+    ) -> VpnReceiptListResponse:
+        record = cls._ensure_mapping(payload, context)
+        cls._validate_exact_fields(record, _VPN_RECEIPT_LIST_RESPONSE_FIELDS, context)
+        items_payload = record.get("items")
+        if not isinstance(items_payload, list):
+            raise RuntimeError(f"{context}.items must be a list")
+        if len(items_payload) > 24:
+            raise RuntimeError(f"{context}.items must contain at most 24 receipts")
+        total = cls._require_vpn_unsigned_range(
+            record.get("total"),
+            f"{context}.total",
+            minimum=0,
+            maximum=24,
+        )
+        return VpnReceiptListResponse(
+            items=[
+                cls._parse_vpn_receipt(entry, context=f"{context}.items[{index}]")
+                for index, entry in enumerate(items_payload)
+            ],
+            total=total,
+        )
+
+    def _operator_get(
+        self,
+        path: str,
+        *,
+        params: Optional[Mapping[str, Any]] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        stream: bool = False,
+    ) -> requests.Response:
+        query = urlencode(sorted(params.items()), doseq=True) if params else ""
+        exact_target = f"{path}?{query}" if query else path
+        return self._operator_request("GET", exact_target, headers=headers, stream=stream)
+
+    def _operator_post(
+        self,
+        path: str,
+        body: bytes,
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> requests.Response:
+        """Sign and dispatch one operator POST; the signature covers the exact JSON body."""
+
+        if type(body) is not bytes:
+            raise TypeError("operator POST body must be exact immutable bytes")
+        final_headers: Dict[str, str] = {"Content-Type": "application/json"}
+        if headers:
+            final_headers.update(dict(headers))
+        return self._operator_request("POST", path, headers=final_headers, data=body)
+
+    def _operator_request(
+        self,
+        method: str,
+        target: str,
+        *,
+        headers: Optional[Mapping[str, str]] = None,
+        data: Optional[bytes] = None,
+        stream: bool = False,
+    ) -> requests.Response:
+        context = self._operator_signing_context
+        if context is None:
+            raise ValueError(
+                f"operator {method} requires an immutable ToriiOperatorSigningContext before dispatch"
+            )
+        final_headers: Dict[str, str] = {"Accept": "application/json"}
+        if headers:
+            final_headers.update(dict(headers))
+        session_headers = getattr(self._session, "headers", {})
+        for source in (session_headers, final_headers):
+            for name in source:
+                if str(name).lower() in _OPERATOR_FORBIDDEN_AUTH_HEADERS:
+                    raise ValueError(
+                        f"operator {method}s reject token, canonical-account, "
+                        f"witness, and precomputed operator authentication header {name}"
+                    )
+        if getattr(self._session, "auth", None) is not None:
+            raise ValueError(f"operator {method}s reject Session.auth token fallback")
+        cookies = getattr(self._session, "cookies", None)
+        if cookies is not None:
+            try:
+                has_cookies = len(cookies) != 0
+            except TypeError as exc:
+                raise TypeError(f"operator {method}s require a sized Session.cookies jar") from exc
+            if has_cookies:
+                raise ValueError(f"operator {method}s reject Session.cookies token fallback")
+        return self._request(
+            method,
+            target,
+            headers=_OperatorRequestHeaderPlan(final_headers, context),
+            data=data,
+            stream=stream,
+            allow_retry=False,
+            allow_redirects=False,
+        )
+
     def _request(
         self,
         method: str,
@@ -4668,34 +6855,126 @@ class ToriiClient:
         params: Optional[Mapping[str, Any]] = None,
         headers: Optional[MutableMapping[str, str]] = None,
         data: Optional[bytes] = None,
+        stream: bool = False,
+        allow_retry: bool = True,
+        allow_redirects: bool = False,
+        timeout: Optional[float] = None,
     ) -> requests.Response:
-        url = f"{self._base_url}{path}"
-        response = self._session.request(method, url, params=params, headers=headers, data=data)
-        return response
-
-    @staticmethod
-    def _expect_status(response: requests.Response, expected: Iterable[int]) -> None:
-        expected_set = set(expected)
-        if response.status_code in expected_set:
-            return
-        message = response.text
-        raise RuntimeError(
-            f"unexpected status {response.status_code}; expected {sorted(expected_set)}; body={message}"
+        return _send_request(
+            session=self._session,
+            base_url=self._base_url,
+            method=method,
+            path=path,
+            params=params,
+            headers=headers,
+            data=data,
+            stream=stream,
+            allow_retry=allow_retry,
+            allow_redirects=allow_redirects,
+            timeout=self._timeout if timeout is None else timeout,
+            build_headers=build_canonical_request_headers,
+            build_operator_headers=build_operator_request_headers,
         )
 
     @staticmethod
-    def _encode_prover_filters(filters: Mapping[str, Any]) -> Dict[str, Any]:
-        if not filters:
-            return {}
-        params: Dict[str, Any] = {}
-        for key, value in filters.items():
-            if value in (None, False):
-                continue
-            if value is True:
-                params[_FILTER_MAPPING.get(key, key)] = "true"
-            else:
-                params[_FILTER_MAPPING.get(key, key)] = value
-        return params
+    def _expect_status(
+        response: requests.Response,
+        expected: Iterable[int],
+        *,
+        maximum_body_bytes: Optional[int] = None,
+        context: str = "Torii",
+        decode_error_envelope: Optional[
+            Callable[
+                [Optional[str], bytes],
+                Optional[Tuple[str, str, Optional[Mapping[str, Any]]]],
+            ]
+        ] = None,
+    ) -> None:
+        """Raise the typed :class:`~iroha_torii_client.errors.ToriiError` for unexpected statuses.
+
+        ``maximum_body_bytes`` makes the error-body read strict (oversized or
+        non-UTF-8 bodies raise ``ValueError``); otherwise a bounded preview is read.
+        A route negotiating Norito receives Torii's error envelope as binary, so
+        it passes ``decode_error_envelope`` to classify those bytes (with the
+        response ``Content-Type``) first; a ``(code, message, details)`` result
+        types the error and ``None`` keeps the handling above.
+        """
+
+        expected_set = set(expected)
+        if response.status_code in expected_set:
+            return
+        label = None if context == "Torii" else context
+        if maximum_body_bytes is None:
+            if decode_error_envelope is None:
+                raise error_for_response(response, expected=expected_set, context=label)
+            body = _read_error_preview(response, ERROR_BODY_PREVIEW_BYTES)
+        else:
+            body = _read_bounded_response_body(
+                response, maximum_body_bytes, f"{context} error"
+            )
+        envelope = (
+            None
+            if decode_error_envelope is None
+            else decode_error_envelope(response.headers.get("Content-Type"), body)
+        )
+        if envelope is None and maximum_body_bytes is not None:
+            try:
+                body.decode("utf-8", "strict")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"{context} error response body must be strict UTF-8") from exc
+        raise error_for_response(
+            response, expected=expected_set, context=label, body=body, envelope=envelope
+        )
+
+    def _query_collection(
+        self,
+        path: str,
+        body: Mapping[str, Any],
+        *,
+        context: str,
+    ) -> Any:
+        """``POST`` a collection query and decode the JSON page (exact decimals, no floats).
+
+        The request is signed with ``canonical_request_auth`` when configured
+        (signed requests are sent once, without redirects); otherwise it is
+        anonymous. Errors raise :class:`~iroha_torii_client.errors.ToriiError`.
+        """
+
+        payload = json.dumps(
+            body, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+        canonical_auth = self._canonical_request_auth
+        headers = self._canonical_request_headers(
+            "POST",
+            path,
+            payload,
+            canonical_auth=canonical_auth,
+            headers={"Accept": "application/json"},
+            has_body=True,
+        )
+        response = self._request(
+            "POST",
+            path,
+            headers=headers,
+            data=payload,
+            stream=True,
+            allow_retry=canonical_auth is None,
+            allow_redirects=False,
+        )
+        return self._decode_collection_response(response, context)
+
+    @staticmethod
+    def _decode_collection_response(response: requests.Response, context: str) -> Any:
+        """Decode one collection page response (exact decimals, no floats).
+
+        Any status other than 200 raises the typed
+        :class:`~iroha_torii_client.errors.ToriiError` of Torii's error envelope.
+        """
+
+        if response.status_code != 200:
+            raise error_for_response(response, expected=(200,), context=context)
+        raw = _read_collection_page(response, context)
+        return _decode_collection_json(raw, context)
 
     @staticmethod
     def _clean_params(params: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -4707,6 +6986,1161 @@ class ToriiClient:
                 continue
             cleaned[key] = value
         return cleaned or None
+
+    @classmethod
+    def _sorafs_orderbook_headers(
+        cls,
+        *,
+        if_none_match: Optional[str] = None,
+        headers: Optional[Mapping[str, str]] = None,
+        context: str,
+        cache: bool = False,
+    ) -> Dict[str, str]:
+        if not cache and if_none_match is not None:
+            raise ValueError(f"{context} does not accept cache validators")
+        final_headers: Dict[str, str] = {}
+        if headers is not None:
+            if not isinstance(headers, Mapping):
+                raise TypeError(f"{context}.headers must be a mapping")
+            for key, value in headers.items():
+                name = str(key)
+                if name.lower() in {"accept", "if-none-match"}:
+                    raise ValueError(
+                        f"{context}.headers must not override the managed {name} header"
+                    )
+                final_headers[name] = str(value)
+        final_headers["Accept"] = "application/json"
+        if if_none_match is not None:
+            final_headers["If-None-Match"] = cls._require_non_empty_string(
+                if_none_match,
+                f"{context}.if_none_match",
+            )
+        return final_headers
+
+    @classmethod
+    def _sorafs_orderbook_read_params(
+        cls,
+        *,
+        expected_finalized_height: Optional[Any] = None,
+        expected_finalized_block_hash_hex: Optional[Any] = None,
+        after_id_hex: Optional[Any] = None,
+        limit: Optional[Any] = None,
+        context: str,
+    ) -> Optional[Dict[str, Any]]:
+        cls._validate_sorafs_orderbook_finalized_anchor(
+            expected_finalized_height,
+            expected_finalized_block_hash_hex,
+            context=context,
+        )
+        params: Dict[str, Any] = {}
+        if expected_finalized_height is not None:
+            params["expected_finalized_height"] = cls._sorafs_orderbook_query_uint(
+                expected_finalized_height,
+                f"{context}.expected_finalized_height",
+                minimum=1,
+                maximum=(1 << 64) - 1,
+            )
+            params["expected_finalized_block_hash_hex"] = (
+                cls._sorafs_orderbook_query_hex32(
+                    expected_finalized_block_hash_hex,
+                    f"{context}.expected_finalized_block_hash_hex",
+                    nonzero=True,
+                )
+            )
+        if after_id_hex is not None:
+            params["after_id_hex"] = cls._sorafs_orderbook_query_hex32(
+                after_id_hex,
+                f"{context}.after_id_hex",
+                nonzero=False,
+            )
+        if limit is not None:
+            params["limit"] = cls._sorafs_orderbook_query_uint(
+                limit,
+                f"{context}.limit",
+                minimum=1,
+                maximum=_SORAFS_ORDERBOOK_QUERY_MAX_ITEMS,
+            )
+        return params or None
+
+    @classmethod
+    def _sorafs_orderbook_event_params(
+        cls,
+        *,
+        expected_finalized_height: Optional[Any] = None,
+        expected_finalized_block_hash_hex: Optional[Any] = None,
+        after_sequence: Optional[Any] = None,
+        after_block_height: Optional[Any] = None,
+        after_block_hash_hex: Optional[Any] = None,
+        after_event_index: Optional[Any] = None,
+        limit: Optional[Any] = None,
+        context: str,
+    ) -> Optional[Dict[str, Any]]:
+        cls._validate_sorafs_orderbook_finalized_anchor(
+            expected_finalized_height,
+            expected_finalized_block_hash_hex,
+            context=context,
+        )
+        cursor_parts = (
+            after_sequence,
+            after_block_height,
+            after_block_hash_hex,
+            after_event_index,
+        )
+        supplied_cursor_parts = sum(part is not None for part in cursor_parts)
+        if supplied_cursor_parts not in (0, len(cursor_parts)):
+            raise ValueError(
+                f"{context} requires all four finalized event cursor fields or none"
+            )
+        params: Dict[str, Any] = {}
+        if expected_finalized_height is not None:
+            params["expected_finalized_height"] = cls._sorafs_orderbook_query_uint(
+                expected_finalized_height,
+                f"{context}.expected_finalized_height",
+                minimum=1,
+                maximum=(1 << 64) - 1,
+            )
+            params["expected_finalized_block_hash_hex"] = (
+                cls._sorafs_orderbook_query_hex32(
+                    expected_finalized_block_hash_hex,
+                    f"{context}.expected_finalized_block_hash_hex",
+                    nonzero=True,
+                )
+            )
+        if supplied_cursor_parts:
+            params["after_sequence"] = cls._sorafs_orderbook_query_uint(
+                after_sequence,
+                f"{context}.after_sequence",
+                minimum=1,
+                maximum=(1 << 64) - 1,
+            )
+            params["after_block_height"] = cls._sorafs_orderbook_query_uint(
+                after_block_height,
+                f"{context}.after_block_height",
+                minimum=1,
+                maximum=(1 << 64) - 1,
+            )
+            params["after_block_hash_hex"] = cls._sorafs_orderbook_query_hex32(
+                after_block_hash_hex,
+                f"{context}.after_block_hash_hex",
+                nonzero=True,
+            )
+            params["after_event_index"] = cls._sorafs_orderbook_query_uint(
+                after_event_index,
+                f"{context}.after_event_index",
+                minimum=0,
+                maximum=(1 << 32) - 1,
+            )
+        if limit is not None:
+            params["limit"] = cls._sorafs_orderbook_query_uint(
+                limit,
+                f"{context}.limit",
+                minimum=1,
+                maximum=_SORAFS_ORDERBOOK_QUERY_MAX_ITEMS,
+            )
+        return params or None
+
+    @classmethod
+    def _validate_sorafs_orderbook_finalized_anchor(
+        cls,
+        height: Optional[Any],
+        block_hash_hex: Optional[Any],
+        *,
+        context: str,
+    ) -> None:
+        if (height is None) != (block_hash_hex is None):
+            raise ValueError(
+                f"{context} requires expected_finalized_height and "
+                "expected_finalized_block_hash_hex together"
+            )
+
+    @classmethod
+    def _sorafs_orderbook_query_uint(
+        cls,
+        value: Any,
+        context: str,
+        *,
+        minimum: int,
+        maximum: int,
+    ) -> int:
+        if type(value) is not int:
+            raise TypeError(f"{context} must be an integer")
+        if not minimum <= value <= maximum:
+            raise ValueError(f"{context} must be within {minimum}..={maximum}")
+        return value
+
+    @classmethod
+    def _sorafs_orderbook_query_hex32(
+        cls,
+        value: Any,
+        context: str,
+        *,
+        nonzero: bool,
+    ) -> str:
+        if type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+            raise ValueError(f"{context} must be exactly 64 lowercase hexadecimal characters")
+        if nonzero and value == "0" * 64:
+            raise ValueError(f"{context} must not be the all-zero hash")
+        return value
+
+    @classmethod
+    def _parse_sorafs_orderbook_book(cls, payload: Any, *, context: str) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            frozenset({"source", "status", "orders"}),
+            context,
+        )
+        return {
+            "source": cls._require_sorafs_orderbook_source(
+                record.get("source"),
+                f"{context}.source",
+            ),
+            "status": cls._parse_sorafs_orderbook_ledger_status(
+                record.get("status"),
+                context=f"{context}.status",
+            ),
+            "orders": cls._parse_sorafs_orderbook_order_page(
+                record.get("orders"),
+                context=f"{context}.orders",
+            ),
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_trade_page_response(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            frozenset({"source", "trades"}),
+            context,
+        )
+        return {
+            "source": cls._require_sorafs_orderbook_source(
+                record.get("source"),
+                f"{context}.source",
+            ),
+            "trades": cls._parse_sorafs_orderbook_trade_page(
+                record.get("trades"),
+                context=f"{context}.trades",
+            ),
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_channel_page_response(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            frozenset({"source", "channels"}),
+            context,
+        )
+        return {
+            "source": cls._require_sorafs_orderbook_source(
+                record.get("source"),
+                f"{context}.source",
+            ),
+            "channels": cls._parse_sorafs_orderbook_channel_page(
+                record.get("channels"),
+                context=f"{context}.channels",
+            ),
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_receipt_page_response(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            frozenset({"source", "receipts"}),
+            context,
+        )
+        return {
+            "source": cls._require_sorafs_orderbook_source(
+                record.get("source"),
+                f"{context}.source",
+            ),
+            "receipts": cls._parse_sorafs_orderbook_receipt_page(
+                record.get("receipts"),
+                context=f"{context}.receipts",
+            ),
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_event_page_response(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            frozenset({"source", "events"}),
+            context,
+        )
+        return {
+            "source": cls._require_sorafs_orderbook_source(
+                record.get("source"),
+                f"{context}.source",
+            ),
+            "events": cls._parse_sorafs_orderbook_event_page(
+                record.get("events"),
+                context=f"{context}.events",
+            ),
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_ledger_status(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, int]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            _SORAFS_ORDERBOOK_STATUS_FIELDS,
+            context,
+        )
+        return {
+            field: cls._require_sorafs_orderbook_uint(
+                record.get(field),
+                f"{context}.{field}",
+            )
+            for field in (
+                "open_orders",
+                "partially_filled_orders",
+                "filled_orders",
+                "cancelled_orders",
+                "expired_orders",
+                "trades",
+                "settlement_receipts",
+                "settlement_channels",
+                "open_settlement_channels",
+                "book_revision",
+                "next_admission_sequence",
+                "next_trade_sequence",
+                "updated_at_unix",
+            )
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_finalized_cursor(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            _SORAFS_ORDERBOOK_FINALIZED_CURSOR_FIELDS,
+            context,
+        )
+        return {
+            "height": cls._require_sorafs_orderbook_uint(
+                record.get("height"),
+                f"{context}.height",
+            ),
+            "block_hash": cls._parse_sorafs_orderbook_fixed_bytes32(
+                record.get("block_hash"),
+                context=f"{context}.block_hash",
+            ),
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_order_page(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            _SORAFS_ORDERBOOK_ORDER_PAGE_FIELDS,
+            context,
+        )
+        has_more = cls._require_sorafs_orderbook_bool(
+            record.get("has_more"),
+            f"{context}.has_more",
+        )
+        next_after = cls._parse_optional_sorafs_orderbook_fixed_bytes32(
+            record.get("next_after_order_id"),
+            context=f"{context}.next_after_order_id",
+        )
+        cls._validate_sorafs_orderbook_page_cursor(
+            has_more,
+            next_after,
+            context=f"{context}.next_after_order_id",
+        )
+        return {
+            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
+                record.get("finalized_cursor"),
+                context=f"{context}.finalized_cursor",
+            ),
+            "orders": cls._parse_sorafs_orderbook_array(
+                record.get("orders"),
+                context=f"{context}.orders",
+                normalizer=cls._parse_sorafs_orderbook_order_record,
+            ),
+            "has_more": has_more,
+            "next_after_order_id": next_after,
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_trade_page(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            _SORAFS_ORDERBOOK_TRADE_PAGE_FIELDS,
+            context,
+        )
+        has_more = cls._require_sorafs_orderbook_bool(
+            record.get("has_more"),
+            f"{context}.has_more",
+        )
+        next_after = cls._parse_optional_sorafs_orderbook_fixed_bytes32(
+            record.get("next_after_trade_id"),
+            context=f"{context}.next_after_trade_id",
+        )
+        cls._validate_sorafs_orderbook_page_cursor(
+            has_more,
+            next_after,
+            context=f"{context}.next_after_trade_id",
+        )
+        return {
+            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
+                record.get("finalized_cursor"),
+                context=f"{context}.finalized_cursor",
+            ),
+            "trades": cls._parse_sorafs_orderbook_array(
+                record.get("trades"),
+                context=f"{context}.trades",
+                normalizer=cls._parse_sorafs_orderbook_trade_record,
+            ),
+            "has_more": has_more,
+            "next_after_trade_id": next_after,
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_channel_page(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            _SORAFS_ORDERBOOK_CHANNEL_PAGE_FIELDS,
+            context,
+        )
+        has_more = cls._require_sorafs_orderbook_bool(
+            record.get("has_more"),
+            f"{context}.has_more",
+        )
+        next_after = cls._parse_optional_sorafs_orderbook_fixed_bytes32(
+            record.get("next_after_channel_id"),
+            context=f"{context}.next_after_channel_id",
+        )
+        cls._validate_sorafs_orderbook_page_cursor(
+            has_more,
+            next_after,
+            context=f"{context}.next_after_channel_id",
+        )
+        return {
+            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
+                record.get("finalized_cursor"),
+                context=f"{context}.finalized_cursor",
+            ),
+            "channels": cls._parse_sorafs_orderbook_array(
+                record.get("channels"),
+                context=f"{context}.channels",
+                normalizer=cls._parse_sorafs_orderbook_channel_record,
+            ),
+            "has_more": has_more,
+            "next_after_channel_id": next_after,
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_receipt_page(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            _SORAFS_ORDERBOOK_RECEIPT_PAGE_FIELDS,
+            context,
+        )
+        has_more = cls._require_sorafs_orderbook_bool(
+            record.get("has_more"),
+            f"{context}.has_more",
+        )
+        next_after = cls._parse_optional_sorafs_orderbook_fixed_bytes32(
+            record.get("next_after_receipt_id"),
+            context=f"{context}.next_after_receipt_id",
+        )
+        cls._validate_sorafs_orderbook_page_cursor(
+            has_more,
+            next_after,
+            context=f"{context}.next_after_receipt_id",
+        )
+        return {
+            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
+                record.get("finalized_cursor"),
+                context=f"{context}.finalized_cursor",
+            ),
+            "receipts": cls._parse_sorafs_orderbook_array(
+                record.get("receipts"),
+                context=f"{context}.receipts",
+                normalizer=cls._parse_sorafs_orderbook_receipt_record,
+            ),
+            "has_more": has_more,
+            "next_after_receipt_id": next_after,
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_event_page(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            _SORAFS_ORDERBOOK_EVENT_PAGE_FIELDS,
+            context,
+        )
+        has_more = cls._require_sorafs_orderbook_bool(
+            record.get("has_more"),
+            f"{context}.has_more",
+        )
+        next_after_payload = record.get("next_after")
+        next_after = (
+            None
+            if next_after_payload is None
+            else cls._parse_sorafs_orderbook_event_cursor(
+                next_after_payload,
+                context=f"{context}.next_after",
+            )
+        )
+        cls._validate_sorafs_orderbook_page_cursor(
+            has_more,
+            next_after,
+            context=f"{context}.next_after",
+        )
+        return {
+            "finalized_cursor": cls._parse_sorafs_orderbook_finalized_cursor(
+                record.get("finalized_cursor"),
+                context=f"{context}.finalized_cursor",
+            ),
+            "events": cls._parse_sorafs_orderbook_array(
+                record.get("events"),
+                context=f"{context}.events",
+                normalizer=cls._parse_sorafs_orderbook_finalized_event,
+            ),
+            "has_more": has_more,
+            "next_after": next_after,
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_order_record(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            _SORAFS_ORDERBOOK_ORDER_RECORD_FIELDS,
+            context,
+        )
+        status = cls._parse_sorafs_orderbook_tagged_unit(
+            record.get("status"),
+            tag="status",
+            content="value",
+            allowed=_SORAFS_ORDERBOOK_ORDER_STATUS_VALUES,
+            context=f"{context}.status",
+        )
+        canonical_cancel = cls._parse_optional_sorafs_orderbook_base64(
+            record.get("canonical_cancel"),
+            context=f"{context}.canonical_cancel",
+        )
+        cancelled_at_unix = cls._parse_optional_sorafs_orderbook_uint(
+            record.get("cancelled_at_unix"),
+            context=f"{context}.cancelled_at_unix",
+        )
+        cancelled_policy_digest = cls._parse_optional_sorafs_orderbook_fixed_bytes32(
+            record.get("cancelled_policy_digest"),
+            context=f"{context}.cancelled_policy_digest",
+        )
+        cancellation_values = (
+            canonical_cancel,
+            cancelled_at_unix,
+            cancelled_policy_digest,
+        )
+        present_cancellation_values = sum(
+            value is not None for value in cancellation_values
+        )
+        expected_cancellation_values = 3 if status["status"] == "cancelled" else 0
+        if present_cancellation_values != expected_cancellation_values:
+            raise ValueError(
+                f"{context} cancellation fields must be present exactly for cancelled orders"
+            )
+        return {
+            "order_id": cls._parse_sorafs_orderbook_fixed_bytes32(
+                record.get("order_id"),
+                context=f"{context}.order_id",
+            ),
+            "owner": cls._require_sorafs_orderbook_string(
+                record.get("owner"),
+                f"{context}.owner",
+            ),
+            "canonical_order": cls._parse_sorafs_orderbook_base64(
+                record.get("canonical_order"),
+                context=f"{context}.canonical_order",
+            ),
+            "admitted_policy_digest": cls._parse_sorafs_orderbook_fixed_bytes32(
+                record.get("admitted_policy_digest"),
+                context=f"{context}.admitted_policy_digest",
+            ),
+            "admitted_at_unix": cls._require_sorafs_orderbook_uint(
+                record.get("admitted_at_unix"),
+                f"{context}.admitted_at_unix",
+            ),
+            "admission_sequence": cls._require_sorafs_orderbook_uint(
+                record.get("admission_sequence"),
+                f"{context}.admission_sequence",
+                minimum=1,
+            ),
+            "remaining_gib": cls._require_sorafs_orderbook_uint(
+                record.get("remaining_gib"),
+                f"{context}.remaining_gib",
+            ),
+            "status": status,
+            "updated_at_unix": cls._require_sorafs_orderbook_uint(
+                record.get("updated_at_unix"),
+                f"{context}.updated_at_unix",
+            ),
+            "canonical_cancel": canonical_cancel,
+            "cancelled_at_unix": cancelled_at_unix,
+            "cancelled_policy_digest": cancelled_policy_digest,
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_trade_record(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            _SORAFS_ORDERBOOK_TRADE_RECORD_FIELDS,
+            context,
+        )
+        return {
+            field: cls._parse_sorafs_orderbook_fixed_bytes32(
+                record.get(field),
+                context=f"{context}.{field}",
+            )
+            for field in (
+                "trade_id",
+                "maker_order_id",
+                "taker_order_id",
+                "channel_id",
+            )
+        } | {
+            "trade_sequence": cls._require_sorafs_orderbook_uint(
+                record.get("trade_sequence"),
+                f"{context}.trade_sequence",
+                minimum=1,
+            ),
+            "canonical_trade": cls._parse_sorafs_orderbook_base64(
+                record.get("canonical_trade"),
+                context=f"{context}.canonical_trade",
+            ),
+            "book_revision": cls._require_sorafs_orderbook_uint(
+                record.get("book_revision"),
+                f"{context}.book_revision",
+            ),
+            "recorded_at_unix": cls._require_sorafs_orderbook_uint(
+                record.get("recorded_at_unix"),
+                f"{context}.recorded_at_unix",
+            ),
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_channel_record(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            _SORAFS_ORDERBOOK_CHANNEL_RECORD_FIELDS,
+            context,
+        )
+        return {
+            "channel_id": cls._parse_sorafs_orderbook_fixed_bytes32(
+                record.get("channel_id"),
+                context=f"{context}.channel_id",
+            ),
+            "trade_id": cls._parse_sorafs_orderbook_fixed_bytes32(
+                record.get("trade_id"),
+                context=f"{context}.trade_id",
+            ),
+            "buyer": cls._require_sorafs_orderbook_string(
+                record.get("buyer"),
+                f"{context}.buyer",
+            ),
+            "provider": cls._require_sorafs_orderbook_string(
+                record.get("provider"),
+                f"{context}.provider",
+            ),
+            "provider_id": cls._parse_sorafs_orderbook_fixed_bytes32(
+                record.get("provider_id"),
+                context=f"{context}.provider_id",
+            ),
+            "settlement_authority": cls._require_sorafs_orderbook_string(
+                record.get("settlement_authority"),
+                f"{context}.settlement_authority",
+            ),
+            "total_bytes": cls._require_sorafs_orderbook_uint(
+                record.get("total_bytes"),
+                f"{context}.total_bytes",
+            ),
+            "remaining_bytes": cls._require_sorafs_orderbook_uint(
+                record.get("remaining_bytes"),
+                f"{context}.remaining_bytes",
+            ),
+            "initial_xor_locked": cls._normalize_sorafs_orderbook_xor_quantity(
+                record.get("initial_xor_locked"),
+                f"{context}.initial_xor_locked",
+            ),
+            "remaining_xor_locked": cls._normalize_sorafs_orderbook_xor_quantity(
+                record.get("remaining_xor_locked"),
+                f"{context}.remaining_xor_locked",
+            ),
+            "status": cls._parse_sorafs_orderbook_tagged_unit(
+                record.get("status"),
+                tag="status",
+                content="value",
+                allowed=_SORAFS_ORDERBOOK_CHANNEL_STATUS_VALUES,
+                context=f"{context}.status",
+            ),
+            "opened_at_unix": cls._require_sorafs_orderbook_uint(
+                record.get("opened_at_unix"),
+                f"{context}.opened_at_unix",
+            ),
+            "expires_at_unix": cls._require_sorafs_orderbook_uint(
+                record.get("expires_at_unix"),
+                f"{context}.expires_at_unix",
+            ),
+            "updated_at_unix": cls._require_sorafs_orderbook_uint(
+                record.get("updated_at_unix"),
+                f"{context}.updated_at_unix",
+            ),
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_receipt_record(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            _SORAFS_ORDERBOOK_RECEIPT_RECORD_FIELDS,
+            context,
+        )
+        return {
+            "receipt_id": cls._parse_sorafs_orderbook_fixed_bytes32(
+                record.get("receipt_id"),
+                context=f"{context}.receipt_id",
+            ),
+            "channel_id": cls._parse_sorafs_orderbook_fixed_bytes32(
+                record.get("channel_id"),
+                context=f"{context}.channel_id",
+            ),
+            "trade_id": cls._parse_sorafs_orderbook_fixed_bytes32(
+                record.get("trade_id"),
+                context=f"{context}.trade_id",
+            ),
+            "canonical_receipt": cls._parse_sorafs_orderbook_base64(
+                record.get("canonical_receipt"),
+                context=f"{context}.canonical_receipt",
+            ),
+            "admitted_policy_digest": cls._parse_sorafs_orderbook_fixed_bytes32(
+                record.get("admitted_policy_digest"),
+                context=f"{context}.admitted_policy_digest",
+            ),
+            "admitted_at_unix": cls._require_sorafs_orderbook_uint(
+                record.get("admitted_at_unix"),
+                f"{context}.admitted_at_unix",
+            ),
+            "recorded_by": cls._require_sorafs_orderbook_string(
+                record.get("recorded_by"),
+                f"{context}.recorded_by",
+            ),
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_event_cursor(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            _SORAFS_ORDERBOOK_EVENT_CURSOR_FIELDS,
+            context,
+        )
+        return {
+            "sequence": cls._require_sorafs_orderbook_uint(
+                record.get("sequence"),
+                f"{context}.sequence",
+                minimum=1,
+            ),
+            "block_height": cls._require_sorafs_orderbook_uint(
+                record.get("block_height"),
+                f"{context}.block_height",
+                minimum=1,
+            ),
+            "block_hash": cls._parse_sorafs_orderbook_fixed_bytes32(
+                record.get("block_hash"),
+                context=f"{context}.block_hash",
+            ),
+            "event_index": cls._require_sorafs_orderbook_uint(
+                record.get("event_index"),
+                f"{context}.event_index",
+                maximum=(1 << 32) - 1,
+            ),
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_finalized_event(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            _SORAFS_ORDERBOOK_FINALIZED_EVENT_FIELDS,
+            context,
+        )
+        return {
+            "sequence": cls._require_sorafs_orderbook_uint(
+                record.get("sequence"),
+                f"{context}.sequence",
+                minimum=1,
+            ),
+            "block_height": cls._require_sorafs_orderbook_uint(
+                record.get("block_height"),
+                f"{context}.block_height",
+                minimum=1,
+            ),
+            "block_hash": cls._parse_sorafs_orderbook_fixed_bytes32(
+                record.get("block_hash"),
+                context=f"{context}.block_hash",
+            ),
+            "event_index": cls._require_sorafs_orderbook_uint(
+                record.get("event_index"),
+                f"{context}.event_index",
+                maximum=(1 << 32) - 1,
+            ),
+            "event": cls._parse_sorafs_orderbook_ledger_event(
+                record.get("event"),
+                context=f"{context}.event",
+            ),
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_ledger_event(
+        cls,
+        payload: Any,
+        *,
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            _SORAFS_ORDERBOOK_LEDGER_EVENT_FIELDS,
+            context,
+        )
+        return {
+            "kind": cls._parse_sorafs_orderbook_tagged_unit(
+                record.get("kind"),
+                tag="kind",
+                content="detail",
+                allowed=_SORAFS_ORDERBOOK_EVENT_KIND_VALUES,
+                context=f"{context}.kind",
+            ),
+            "order_id": cls._parse_optional_sorafs_orderbook_fixed_bytes32(
+                record.get("order_id"),
+                context=f"{context}.order_id",
+            ),
+            "trade_id": cls._parse_optional_sorafs_orderbook_fixed_bytes32(
+                record.get("trade_id"),
+                context=f"{context}.trade_id",
+            ),
+            "channel_id": cls._parse_optional_sorafs_orderbook_fixed_bytes32(
+                record.get("channel_id"),
+                context=f"{context}.channel_id",
+            ),
+            "receipt_id": cls._parse_optional_sorafs_orderbook_fixed_bytes32(
+                record.get("receipt_id"),
+                context=f"{context}.receipt_id",
+            ),
+            "provider_id": cls._parse_optional_sorafs_orderbook_fixed_bytes32(
+                record.get("provider_id"),
+                context=f"{context}.provider_id",
+            ),
+            "book_revision": cls._require_sorafs_orderbook_uint(
+                record.get("book_revision"),
+                f"{context}.book_revision",
+            ),
+            "authority": cls._require_sorafs_orderbook_string(
+                record.get("authority"),
+                f"{context}.authority",
+            ),
+            "occurred_at_unix_ms": cls._require_sorafs_orderbook_uint(
+                record.get("occurred_at_unix_ms"),
+                f"{context}.occurred_at_unix_ms",
+            ),
+        }
+
+    @classmethod
+    def _parse_sorafs_orderbook_tagged_unit(
+        cls,
+        payload: Any,
+        *,
+        tag: str,
+        content: str,
+        allowed: set[str],
+        context: str,
+    ) -> Dict[str, Any]:
+        record = cls._ensure_mapping(payload, context)
+        cls._require_exact_sorafs_orderbook_fields(
+            record,
+            frozenset({tag, content}),
+            context,
+        )
+        label = cls._require_sorafs_orderbook_string(
+            record.get(tag),
+            f"{context}.{tag}",
+        )
+        if label not in allowed:
+            raise ValueError(f"{context}.{tag} must be one of {', '.join(sorted(allowed))}")
+        if record.get(content) is not None:
+            raise ValueError(f"{context}.{content} must be null for a unit variant")
+        return {tag: label, content: None}
+
+    @classmethod
+    def _parse_sorafs_orderbook_array(
+        cls,
+        value: Any,
+        *,
+        context: str,
+        normalizer: Any,
+    ) -> List[Any]:
+        if type(value) is not list:
+            raise TypeError(f"{context} must be a list")
+        if len(value) > _SORAFS_ORDERBOOK_QUERY_MAX_ITEMS:
+            raise ValueError(
+                f"{context} must contain at most {_SORAFS_ORDERBOOK_QUERY_MAX_ITEMS} records"
+            )
+        return [
+            normalizer(entry, context=f"{context}[{index}]")
+            for index, entry in enumerate(value)
+        ]
+
+    @classmethod
+    def _parse_sorafs_orderbook_fixed_bytes32(
+        cls,
+        value: Any,
+        *,
+        context: str,
+    ) -> List[int]:
+        if type(value) is not list or len(value) != 32:
+            raise TypeError(f"{context} must be a JSON array of exactly 32 bytes")
+        normalized: List[int] = []
+        for index, byte in enumerate(value):
+            if type(byte) is not int:
+                raise TypeError(f"{context}[{index}] must be an integer byte")
+            if not 0 <= byte <= 255:
+                raise ValueError(f"{context}[{index}] must be within 0..=255")
+            normalized.append(byte)
+        return normalized
+
+    @classmethod
+    def _parse_optional_sorafs_orderbook_fixed_bytes32(
+        cls,
+        value: Any,
+        *,
+        context: str,
+    ) -> Optional[List[int]]:
+        if value is None:
+            return None
+        return cls._parse_sorafs_orderbook_fixed_bytes32(value, context=context)
+
+    @classmethod
+    def _parse_sorafs_orderbook_base64(
+        cls,
+        value: Any,
+        *,
+        context: str,
+    ) -> str:
+        if type(value) is not str or not value:
+            raise TypeError(f"{context} must be a non-empty canonical base64 string")
+        try:
+            encoded = value.encode("ascii")
+            decoded = base64.b64decode(encoded, validate=True)
+        except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
+            raise ValueError(f"{context} must be canonical standard base64") from exc
+        if not decoded or base64.b64encode(decoded).decode("ascii") != value:
+            raise ValueError(f"{context} must be canonical non-empty standard base64")
+        return value
+
+    @classmethod
+    def _parse_optional_sorafs_orderbook_base64(
+        cls,
+        value: Any,
+        *,
+        context: str,
+    ) -> Optional[str]:
+        if value is None:
+            return None
+        return cls._parse_sorafs_orderbook_base64(value, context=context)
+
+    @classmethod
+    def _require_sorafs_orderbook_uint(
+        cls,
+        value: Any,
+        context: str,
+        *,
+        minimum: int = 0,
+        maximum: int = (1 << 64) - 1,
+    ) -> int:
+        if type(value) is not int:
+            raise TypeError(f"{context} must be an integer")
+        if not minimum <= value <= maximum:
+            raise ValueError(f"{context} must be within {minimum}..={maximum}")
+        return value
+
+    @classmethod
+    def _parse_optional_sorafs_orderbook_uint(
+        cls,
+        value: Any,
+        *,
+        context: str,
+    ) -> Optional[int]:
+        if value is None:
+            return None
+        return cls._require_sorafs_orderbook_uint(value, context)
+
+    @staticmethod
+    def _require_sorafs_orderbook_bool(value: Any, context: str) -> bool:
+        if type(value) is not bool:
+            raise TypeError(f"{context} must be a boolean")
+        return value
+
+    @staticmethod
+    def _require_sorafs_orderbook_string(value: Any, context: str) -> str:
+        if type(value) is not str:
+            raise TypeError(f"{context} must be a string")
+        if not value or value != value.strip():
+            raise ValueError(f"{context} must be a non-empty canonical string")
+        return value
+
+    @classmethod
+    def _require_sorafs_orderbook_source(cls, value: Any, context: str) -> str:
+        source = cls._require_sorafs_orderbook_string(value, context)
+        if source != "finalized_chain":
+            raise ValueError(f"{context} must be finalized_chain")
+        return source
+
+    @staticmethod
+    def _validate_sorafs_orderbook_page_cursor(
+        has_more: bool,
+        next_after: Any,
+        *,
+        context: str,
+    ) -> None:
+        if has_more != (next_after is not None):
+            raise ValueError(f"{context} presence must match has_more")
+
+    @classmethod
+    def _normalize_sorafs_orderbook_xor_quantity(cls, value: Any, context: str) -> str:
+        if type(value) is not str:
+            raise TypeError(f"{context} must be a canonical XOR quantity string")
+        if len(value) > _SORAFS_XOR_QUANTITY_MAX_TEXT_LENGTH:
+            raise ValueError(f"{context} exceeds the bounded XOR quantity text length")
+        match = re.fullmatch(r"(0|[1-9][0-9]*)(?:\.([0-9]*[1-9]))?", value)
+        if match is None:
+            raise ValueError(f"{context} must be a canonical non-negative XOR quantity")
+        fractional = match.group(2) or ""
+        if len(fractional) > 9:
+            raise ValueError(f"{context} must have at most 9 fractional decimal places")
+        mantissa = int(f"{match.group(1)}{fractional}")
+        if mantissa > (1 << 511) - 1:
+            raise ValueError(f"{context} exceeds the 512-bit signed quantity domain")
+        return value
+
+    @staticmethod
+    def _require_exact_sorafs_orderbook_fields(
+        record: Mapping[str, Any],
+        expected: frozenset[str],
+        context: str,
+    ) -> None:
+        present = set(record)
+        missing = expected.difference(present)
+        unexpected = present.difference(expected)
+        if not missing and not unexpected:
+            return
+        details: List[str] = []
+        if missing:
+            details.append(
+                "missing " + ", ".join(sorted(str(field) for field in missing))
+            )
+        if unexpected:
+            details.append(
+                "unknown or retired "
+                + ", ".join(sorted(str(field) for field in unexpected))
+            )
+        raise ValueError(f"{context} fields are not canonical: {'; '.join(details)}")
 
     @staticmethod
     def _require_non_empty_string(value: Any, context: str) -> str:
@@ -4766,44 +8200,15 @@ class ToriiClient:
         return literal
 
     @staticmethod
-    def _normalize_numeric_literal(
-        value: Any, context: str, *, allow_negative: bool = False
-    ) -> str:
-        if isinstance(value, bool):
-            raise TypeError(f"{context} must be a numeric literal")
-        if isinstance(value, str):
-            raw = value.strip()
-        elif isinstance(value, (int, float)):
-            if isinstance(value, float) and not math.isfinite(value):
-                raise ValueError(f"{context} must be a finite number")
-            raw = str(value)
-        else:
-            raise TypeError(f"{context} must be a numeric literal")
-        if not raw:
-            raise ValueError(f"{context} must be a numeric literal")
-        sign = raw[0]
-        if sign in ("-", "+"):
-            if sign == "-" and not allow_negative:
-                raise ValueError(f"{context} must be non-negative")
-            digits = raw[1:]
-        else:
-            digits = raw
-        if not digits:
-            raise ValueError(f"{context} must be a numeric literal")
-        seen_dot = False
-        seen_digit = False
-        for ch in digits:
-            if ch == ".":
-                if seen_dot:
-                    raise ValueError(f"{context} must be a numeric literal")
-                seen_dot = True
-                continue
-            if not ch.isdigit():
-                raise ValueError(f"{context} must be a numeric literal")
-            seen_digit = True
-        if not seen_digit:
-            raise ValueError(f"{context} must be a numeric literal")
-        return raw
+    def _require_exact_i105_account_id(value: Any, context: str) -> str:
+        literal = _require_exact_non_empty_string(value, context)
+        if any(ch.isspace() for ch in literal) or "@" in literal:
+            raise ValueError(f"{context} must be an exact canonical I105 account id")
+        try:
+            _decode_canonical_i105_string(literal)
+        except ValueError as exc:
+            raise ValueError(f"{context} must be an exact canonical I105 account id") from exc
+        return literal
 
     @staticmethod
     def _normalize_contract_selector(
@@ -4819,22 +8224,218 @@ class ToriiClient:
                 f"{context} requires exactly one of contract_address or contract_alias"
             )
         if has_contract_address:
-            return {
-                "contract_address": ToriiClient._require_non_empty_string(
-                    contract_address,
+            address = _require_exact_non_empty_string(
+                contract_address,
+                f"{context}.contract_address",
+            )
+            try:
+                canonical = _canonical_contract_address(
+                    address,
                     f"{context}.contract_address",
                 )
+            except TypeError as exc:
+                raise ValueError(str(exc)) from exc
+            return {
+                "contract_address": canonical
             }
+        alias = _require_exact_non_empty_string(
+            contract_alias,
+            f"{context}.contract_alias",
+        )
+        _contract_alias_dataspace(alias, f"{context}.contract_alias")
         return {
-            "contract_alias": ToriiClient._require_non_empty_string(
-                contract_alias,
-                f"{context}.contract_alias",
-            )
+            "contract_alias": alias
         }
 
     @staticmethod
+    def _normalize_fee_u64(
+        value: Any,
+        context: str,
+        *,
+        allow_zero: bool = False,
+    ) -> int:
+        if type(value) is not int:
+            raise TypeError(f"{context} must be an exact JSON integer")
+        if value < 0 or (value == 0 and not allow_zero):
+            qualifier = "non-negative" if allow_zero else "positive"
+            raise ValueError(f"{context} must be {qualifier}")
+        if value > _FEE_QUOTE_U64_MAX:
+            raise ValueError(f"{context} exceeds u64")
+        return value
+
+    @classmethod
+    def _normalize_fee_sponsor_program_id(
+        cls,
+        value: Any,
+        context: str,
+    ) -> Dict[str, str]:
+        if not isinstance(value, Mapping) or set(value) != {"sponsor", "name"}:
+            raise ValueError(f"{context} must contain only sponsor and name")
+        sponsor = cls._require_exact_i105_account_id(
+            value.get("sponsor"),
+            f"{context}.sponsor",
+        )
+        name = _require_exact_non_empty_string(value.get("name"), f"{context}.name")
+        if (
+            len(name.encode("utf-8")) > _FEE_SPONSOR_PROGRAM_NAME_MAX_BYTES
+            or unicodedata.normalize("NFC", name) != name
+            or any(
+                char.isspace()
+                or unicodedata.category(char) == "Cc"
+                or ord(char) in {0x061C, 0x200E, 0x200F}
+                or 0x202A <= ord(char) <= 0x202E
+                or 0x2066 <= ord(char) <= 0x2069
+                for char in name
+            )
+            or any(char in "@#$/" for char in name)
+        ):
+            raise ValueError(f"{context}.name must be canonical")
+        return {"sponsor": sponsor, "name": name}
+
+    @classmethod
+    def _normalize_fee_charge_limits(
+        cls,
+        value: Any,
+        context: str,
+    ) -> List[Dict[str, Any]]:
+        if type(value) is not list:
+            raise TypeError(f"{context} must be an array")
+        if len(value) > 2:
+            raise ValueError(f"{context} contains too many entries")
+        normalized_limits: List[Dict[str, Any]] = []
+        previous_kind = -1
+        for index, raw in enumerate(value):
+            item_context = f"{context}[{index}]"
+            if not isinstance(raw, Mapping):
+                raise TypeError(f"{item_context} must be an object")
+            if set(raw) != {"kind", "asset_definition_id", "max_amount"}:
+                raise ValueError(f"{item_context} has unsupported or missing fields")
+            tagged_kind = raw["kind"]
+            if (
+                not isinstance(tagged_kind, Mapping)
+                or set(tagged_kind) != {"kind", "value"}
+                or tagged_kind.get("value") is not None
+            ):
+                raise ValueError(f"{item_context}.kind must be a canonical tagged unit")
+            kind_literal = tagged_kind.get("kind")
+            kind = (
+                0
+                if kind_literal == "nexus"
+                else 1
+                if kind_literal == "pipeline_gas"
+                else -1
+            )
+            if kind < 0:
+                raise ValueError(f"{item_context}.kind is unsupported")
+            if kind <= previous_kind:
+                raise ValueError(
+                    f"{context} must be unique and canonically ordered"
+                )
+            previous_kind = kind
+            asset_definition_id = _offline_canonical_asset_definition_id(
+                raw["asset_definition_id"],
+                f"{item_context}.asset_definition_id",
+            )
+            max_amount = cls._quantity(raw["max_amount"], f"{item_context}.max_amount")
+            if max_amount == "0":
+                raise ValueError(f"{item_context}.max_amount must be positive")
+            normalized_limits.append(
+                {
+                    "kind": {"kind": kind_literal, "value": None},
+                    "asset_definition_id": asset_definition_id,
+                    "max_amount": max_amount,
+                }
+            )
+        return normalized_limits
+
+    @classmethod
+    def _normalize_fee_payment_intent(
+        cls,
+        value: object,
+        *,
+        context: str,
+        require_gas_limit: bool = False,
+    ) -> Dict[str, Any]:
+        if not isinstance(value, Mapping):
+            raise TypeError(f"{context} must be an object")
+        if set(value) != {"payer", "value"}:
+            raise ValueError(f"{context} must contain only payer and value")
+        payer = _require_exact_non_empty_string(value.get("payer"), f"{context}.payer")
+        if payer not in {"authority", "sponsor"}:
+            raise ValueError(f"{context}.payer must be authority or sponsor")
+        payment = value.get("value")
+        if not isinstance(payment, Mapping):
+            raise TypeError(f"{context}.value must be an object")
+        allowed = {"charge_limits", "gas_limit"}
+        if payer == "sponsor":
+            allowed.update({"program_id", "program_revision"})
+        if set(payment) != allowed:
+            raise ValueError(
+                f"{context}.value must contain exactly {', '.join(sorted(allowed))}"
+            )
+        normalized_limits = cls._normalize_fee_charge_limits(
+            payment["charge_limits"],
+            f"{context}.value.charge_limits",
+        )
+        gas_limit = payment.get("gas_limit")
+        if gas_limit is not None:
+            gas_limit = cls._normalize_fee_u64(
+                gas_limit,
+                f"{context}.value.gas_limit",
+                allow_zero=False,
+            )
+        if require_gas_limit and gas_limit is None:
+            raise ValueError(f"{context}.value.gas_limit is required")
+        normalized_value: Dict[str, Any] = {
+            "charge_limits": normalized_limits,
+            "gas_limit": gas_limit,
+        }
+        if payer == "sponsor":
+            program_id = cls._normalize_fee_sponsor_program_id(
+                payment["program_id"],
+                f"{context}.value.program_id",
+            )
+            revision = cls._normalize_fee_u64(
+                payment["program_revision"],
+                f"{context}.value.program_revision",
+                allow_zero=False,
+            )
+            normalized_value.update(
+                {
+                    "program_id": program_id,
+                    "program_revision": revision,
+                }
+            )
+        return {"payer": payer, "value": normalized_value}
+
+    @staticmethod
+    def _fee_payment_selections_match(
+        left: Mapping[str, Any],
+        right: Mapping[str, Any],
+    ) -> bool:
+        if left["payer"] != right["payer"]:
+            return False
+        left_value = left["value"]
+        right_value = right["value"]
+        if left_value["gas_limit"] != right_value["gas_limit"]:
+            return False
+        if left["payer"] == "authority":
+            return True
+        return (
+            left_value["program_revision"] == right_value["program_revision"]
+            and left_value["program_id"]["name"]
+            == right_value["program_id"]["name"]
+            and _fee_quote_account_ids_have_same_identity(
+                left_value["program_id"]["sponsor"],
+                right_value["program_id"]["sponsor"],
+            )
+        )
+
+    @staticmethod
     def _normalize_required_base64_payload(value: Any, context: str) -> str:
-        literal = ToriiClient._require_non_empty_string(value, context)
+        if not isinstance(value, str):
+            raise TypeError(f"{context} must be a string")
+        literal = value.strip()
         try:
             decoded = base64.b64decode(literal, validate=True)
         except (binascii.Error, ValueError) as exc:
@@ -4844,25 +8445,45 @@ class ToriiClient:
         return literal
 
     @staticmethod
-    def _normalize_optional_base64_payload(
-        value: Any,
-        *,
-        context: str,
-    ) -> Optional[str]:
-        if value is None:
-            return None
-        return ToriiClient._normalize_required_base64_payload(value, context)
+    def _normalize_required_exact_base64_payload(value: Any, context: str) -> str:
+        literal = _require_exact_non_empty_string(value, context)
+        if any(char.isspace() for char in literal):
+            raise ValueError(f"{context} must be exact standard-base64")
+        try:
+            decoded = base64.b64decode(literal, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise RuntimeError(f"{context} must be a valid base64 payload") from exc
+        if not decoded:
+            raise RuntimeError(f"{context} must not decode to empty bytes")
+        if base64.b64encode(decoded).decode("ascii") != literal:
+            raise ValueError(f"{context} must be exact standard-base64")
+        return literal
+
 
     @staticmethod
-    def _normalize_subscription_status(value: Any, context: str) -> str:
-        if not isinstance(value, str):
-            raise TypeError(f"{context} must be a string")
-        normalized = value.strip().lower()
-        if not normalized:
-            raise ValueError(f"{context} must be a non-empty string")
-        if normalized not in _SUBSCRIPTION_STATUSES:
-            raise ValueError(f"{context} must be one of {sorted(_SUBSCRIPTION_STATUSES)}")
-        return normalized
+    def _normalize_optional_exact_base64_payload(value: Any, context: str) -> Optional[str]:
+        return None if value is None else ToriiClient._normalize_required_exact_base64_payload(value, context)
+
+    @staticmethod
+    def _normalize_transaction_response_pair(
+        payload_value: Any, signing_value: Any, *, submitted: bool,
+        transaction_hash: Optional[str], context: str,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        payload = ToriiClient._normalize_optional_exact_base64_payload(payload_value, f"{context}.transaction_payload_b64")
+        signing = ToriiClient._normalize_optional_exact_base64_payload(signing_value, f"{context}.signing_message_b64")
+
+        if submitted:
+            if transaction_hash is None or payload is not None or signing is not None:
+                raise RuntimeError(f"{context} submitted response must contain only the final transaction hash")
+            return None, None
+        if transaction_hash is not None or payload is None or signing is None:
+            raise RuntimeError(f"{context} unsigned response must contain exactly one payload and signing-message pair")
+        expected = bytearray(hashlib.blake2b(base64.b64decode(payload), digest_size=32).digest())
+        expected[-1] |= 1
+        signing_bytes = base64.b64decode(signing)
+        if len(signing_bytes) != 32 or not secrets.compare_digest(signing_bytes, expected):
+            raise RuntimeError(f"{context}.signing_message_b64 must be the exact TransactionPayload hash")
+        return payload, signing
 
     def _post_json(
         self,
@@ -4890,6 +8511,91 @@ class ToriiClient:
         except ValueError as exc:
             raise RuntimeError("response payload was not valid JSON") from exc
 
+    @staticmethod
+    def _require_application_json_media_type(
+        response: requests.Response,
+        context: str,
+    ) -> None:
+        values: Optional[Tuple[Any, ...]] = None
+        raw_headers = getattr(getattr(response, "raw", None), "headers", None)
+        if raw_headers is not None:
+            for getter_name in ("getlist", "get_all"):
+                getter = getattr(raw_headers, getter_name, None)
+                if callable(getter):
+                    try:
+                        raw_values = getter("Content-Type")
+                    except Exception:
+                        raw_values = ()
+                    if raw_values is None:
+                        raw_values = ()
+                    if isinstance(raw_values, (str, bytes)):
+                        raw_values = (raw_values,)
+                    try:
+                        values = tuple(raw_values)
+                    except TypeError:
+                        values = ()
+                    break
+        if values is None:
+            values = tuple(
+                value
+                for name, value in response.headers.items()
+                if isinstance(name, str) and name.lower() == "content-type"
+            )
+        content_type = values[0] if len(values) == 1 else ""
+        if (
+            not isinstance(content_type, str)
+            or "," in content_type
+            or _APPLICATION_JSON_MEDIA_TYPE_PATTERN.fullmatch(content_type) is None
+        ):
+            response.close()
+            raise RuntimeError(
+                f"{context} must use Content-Type application/json"
+            )
+
+    @staticmethod
+    def _fee_quote_json_response(
+        response: requests.Response,
+    ) -> Optional[Mapping[str, Any]]:
+        return ToriiClient._bounded_strict_json_object_response(
+            response,
+            _FEE_QUOTE_RESPONSE_MAX_BYTES,
+            "fee quote response",
+        )
+
+    @staticmethod
+    def _bounded_strict_json_object_response(
+        response: requests.Response,
+        maximum_body_bytes: int,
+        context: str,
+    ) -> Optional[Mapping[str, Any]]:
+        ToriiClient._require_application_json_media_type(response, context)
+        try:
+            body = _read_bounded_response_body(
+                response,
+                maximum_body_bytes,
+                context,
+            )
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(str(exc)) from exc
+        if not body:
+            return None
+        try:
+            text = body.decode("utf-8", "strict")
+        except UnicodeDecodeError as exc:
+            raise RuntimeError(f"{context} must be valid UTF-8 JSON") from exc
+        try:
+            payload = json.loads(
+                text,
+                object_pairs_hook=_offline_json_object_without_duplicates,
+                parse_float=Decimal,
+                parse_constant=_offline_reject_json_constant,
+            )
+        except (ValueError, RecursionError) as exc:
+            raise RuntimeError(f"{context} contains invalid JSON: {exc}") from exc
+        if not isinstance(payload, Mapping):
+            raise RuntimeError(f"{context} must be a JSON object")
+        return payload
+
     def _get_json_object(
         self,
         path: str,
@@ -4909,10 +8615,84 @@ class ToriiClient:
         raise RuntimeError(f"{context} response must be a JSON object")
 
     @staticmethod
-    def _ensure_list(payload: Any, context: str) -> List[Any]:
-        if isinstance(payload, list):
-            return payload
-        raise RuntimeError(f"{context} response must be a JSON array")
+    def _reject_unknown_fields(
+        record: Mapping[str, Any],
+        allowed_fields: Iterable[str],
+        context: str,
+    ) -> None:
+        allowed = frozenset(allowed_fields)
+        extras = [str(key) for key in record if key not in allowed]
+        if extras:
+            raise RuntimeError(
+                f"{context} contains unsupported fields: {', '.join(sorted(extras))}"
+            )
+
+    @classmethod
+    def _validate_exact_fields(
+        cls,
+        record: Mapping[str, Any],
+        required_fields: Iterable[str],
+        context: str,
+    ) -> None:
+        required = frozenset(required_fields)
+        cls._reject_unknown_fields(record, required, context)
+        missing = [field for field in required if field not in record]
+        if missing:
+            raise RuntimeError(
+                f"{context} is missing required fields: {', '.join(sorted(missing))}"
+            )
+
+    @staticmethod
+    def _require_vpn_enum(value: Any, allowed: Iterable[str], context: str) -> str:
+        allowed_values = frozenset(allowed)
+        if not isinstance(value, str) or value not in allowed_values:
+            raise RuntimeError(
+                f"{context} must be one of: {', '.join(sorted(allowed_values))}"
+            )
+        return value
+
+    @classmethod
+    def _require_vpn_profile_exit_classes(cls, value: Any, context: str) -> List[str]:
+        if not isinstance(value, list):
+            raise RuntimeError(f"{context} must be a list")
+        exits = [
+            cls._require_vpn_enum(entry, _VPN_EXIT_CLASSES, f"{context}[{index}]")
+            for index, entry in enumerate(value)
+        ]
+        if len(exits) != 3 or len(set(exits)) != 3:
+            raise RuntimeError(f"{context} must contain exactly three unique exit classes")
+        return exits
+
+    @classmethod
+    def _require_vpn_unsigned_range(
+        cls,
+        value: Any,
+        context: str,
+        *,
+        minimum: int = 0,
+        maximum: Optional[int] = None,
+    ) -> int:
+        result = cls._require_vpn_uint64(value, context)
+        if result < minimum:
+            raise RuntimeError(f"{context} must be at least {minimum}")
+        if maximum is not None and result > maximum:
+            raise RuntimeError(f"{context} must be at most {maximum}")
+        return result
+
+    @classmethod
+    def _require_vpn_unsigned_constant(cls, value: Any, context: str, expected: int) -> int:
+        result = cls._require_vpn_uint64(value, context)
+        if result != expected:
+            raise RuntimeError(f"{context} must equal {expected}")
+        return result
+
+    @staticmethod
+    def _require_vpn_uint64(value: Any, context: str) -> int:
+        if type(value) is not int:
+            raise RuntimeError(f"{context} must be a JSON uint64 integer")
+        if value < 0 or value > _VPN_UINT64_MAX:
+            raise RuntimeError(f"{context} must be between 0 and {_VPN_UINT64_MAX}")
+        return value
 
     @staticmethod
     def _optional_mapping(
@@ -4972,20 +8752,6 @@ class ToriiClient:
                 return None
             return int(stripped, 10)
         raise RuntimeError(f"{context} must be numeric when provided")
-
-    @staticmethod
-    def _parse_council_members(value: Any) -> List[CouncilMember]:
-        if not isinstance(value, list):
-            raise RuntimeError("council members payload must be a list")
-        members: List[CouncilMember] = []
-        for entry in value:
-            if not isinstance(entry, Mapping):
-                raise RuntimeError("council member entry must be an object")
-            account_id = entry.get("account_id")
-            if not isinstance(account_id, str) or not account_id:
-                raise RuntimeError("council member missing account_id")
-            members.append(CouncilMember(account_id=account_id))
-        return members
 
     @staticmethod
     def _parse_tx_instructions(value: Any) -> List[TransactionInstruction]:
@@ -5053,18 +8819,17 @@ class ToriiClient:
         context: str,
     ) -> StatusPayload:
         record = self._ensure_mapping(payload, context)
+        for field_name in ("lane_commitments", "dataspace_commitments", "pipeline_execution"):
+            if field_name in record:
+                raise RuntimeError(f"{context} contains retired field `{field_name}`")
         governance = self._parse_status_governance(record.get("governance"))
-        lane_commitments = self._parse_lane_commitments(
-            record.get("lane_commitments"),
-            context=f"{context}.lane_commitments",
-        )
-        dataspace_commitments = self._parse_dataspace_commitments(
-            record.get("dataspace_commitments"),
-            context=f"{context}.dataspace_commitments",
-        )
         lane_governance = self._parse_lane_governance(
             record.get("lane_governance"),
             context=f"{context}.lane_governance",
+        )
+        dataspace_catalog = self._parse_dataspace_catalog(
+            record.get("dataspace_catalog"),
+            context=f"{context}.dataspace_catalog",
         )
         sealed_aliases = self._parse_string_array(
             record.get("lane_governance_sealed_aliases"),
@@ -5073,6 +8838,7 @@ class ToriiClient:
         consensus_caps = self._parse_consensus_caps(record.get("consensus_caps"))
         raw = dict(record)
         return StatusPayload(
+            observed_at_ms=self._coerce_int(record.get("observed_at_ms"), f"{context}.observed_at_ms"),
             mode_tag=None if record.get("mode_tag") is None else str(record.get("mode_tag")),
             staged_mode_tag=None if record.get("staged_mode_tag") is None else str(record.get("staged_mode_tag")),
             staged_mode_activation_height=self._coerce_optional_int(
@@ -5086,23 +8852,227 @@ class ToriiClient:
             consensus_caps=consensus_caps,
             peers=self._coerce_int(record.get("peers"), f"{context}.peers"),
             queue_size=self._coerce_int(record.get("queue_size"), f"{context}.queue_size"),
-            commit_time_ms=self._coerce_int(record.get("commit_time_ms"), f"{context}.commit_time_ms"),
-            da_reschedule_total=self._coerce_int(
-                record.get("da_reschedule_total"),
-                f"{context}.da_reschedule_total",
+            queue_queued=self._coerce_int(record.get("queue_queued"), f"{context}.queue_queued"),
+            queue_inflight=self._coerce_int(
+                record.get("queue_inflight"),
+                f"{context}.queue_inflight",
             ),
+            last_block_committed_at_ms=self._coerce_int(
+                record.get("last_block_committed_at_ms"),
+                f"{context}.last_block_committed_at_ms",
+            ),
+            last_non_empty_block_committed_at_ms=self._coerce_int(
+                record.get("last_non_empty_block_committed_at_ms"),
+                f"{context}.last_non_empty_block_committed_at_ms",
+            ),
+            time_since_last_block_ms=self._coerce_int(
+                record.get("time_since_last_block_ms"),
+                f"{context}.time_since_last_block_ms",
+            ),
+            time_since_last_non_empty_block_ms=self._coerce_int(
+                record.get("time_since_last_non_empty_block_ms"),
+                f"{context}.time_since_last_non_empty_block_ms",
+            ),
+            commit_time_ms=self._coerce_int(record.get("commit_time_ms"), f"{context}.commit_time_ms"),
             txs_approved=self._coerce_int(record.get("txs_approved"), f"{context}.txs_approved"),
             txs_rejected=self._coerce_int(record.get("txs_rejected"), f"{context}.txs_rejected"),
             view_changes=self._coerce_int(record.get("view_changes"), f"{context}.view_changes"),
             governance=governance,
-            lane_commitments=lane_commitments,
-            dataspace_commitments=dataspace_commitments,
             lane_governance=lane_governance,
+            dataspace_catalog=dataspace_catalog,
             lane_governance_sealed_total=self._coerce_int(
                 record.get("lane_governance_sealed_total"),
                 f"{context}.lane_governance_sealed_total",
             ),
             lane_governance_sealed_aliases=sealed_aliases,
+            raw=raw,
+        )
+
+    def _parse_pipeline_preflight(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        context: str,
+    ) -> PipelinePreflight:
+        # Every preflight object is closed: a field Torii does not serve is protocol drift,
+        # not an optional extra.
+        record = self._ensure_mapping(payload, context)
+        self._reject_unknown_fields(record, _PIPELINE_PREFLIGHT_ROOT_FIELDS, context)
+        sections: Dict[str, Mapping[str, Any]] = {}
+        for section_name, section_fields in _PIPELINE_PREFLIGHT_SECTION_FIELDS.items():
+            section = self._ensure_mapping(
+                record.get(section_name), f"{context}.{section_name}"
+            )
+            self._reject_unknown_fields(section, section_fields, f"{context}.{section_name}")
+            sections[section_name] = section
+        sumeragi = sections["sumeragi"]
+        admission = sections["admission"]
+        block = sections["block"]
+        pipeline = sections["pipeline"]
+        queue = sections["queue"]
+        fees = sections["fees"]
+        raw = self._clone_json_payload(record, context=context)
+
+        def _preflight_unsigned(
+            container: Mapping[str, Any],
+            field: str,
+            prefix: str,
+            *,
+            positive: bool = False,
+        ) -> int:
+            value = container.get(field)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise RuntimeError(f"{prefix}.{field} must be an integer")
+            minimum = 1 if positive else 0
+            if value < minimum:
+                qualifier = "positive" if positive else "non-negative"
+                raise RuntimeError(f"{prefix}.{field} must be {qualifier}")
+            return value
+
+        def _preflight_string(field: str) -> str:
+            value = fees.get(field)
+            if not isinstance(value, str) or not value:
+                raise RuntimeError(f"{context}.fees.{field} must be a non-empty string")
+            return value
+
+        def _parse_fees() -> PipelinePreflightFees:
+            fee_asset_id = _preflight_string("fee_asset_id")
+            fee_sink_account_id = self._require_exact_i105_account_id(
+                fees.get("fee_sink_account_id"),
+                f"{context}.fees.fee_sink_account_id",
+            )
+            quantities = {
+                field: _preflight_string(field)
+                for field in ("base_fee", "per_byte_fee", "per_instruction_fee", "per_gas_unit_fee")
+            }
+            sponsor_vault_custody_account_id = self._require_exact_i105_account_id(
+                fees.get("sponsor_vault_custody_account_id"),
+                f"{context}.fees.sponsor_vault_custody_account_id",
+            )
+            exempt_authorities = fees.get("successful_claim_fee_exempt_authorities")
+            if not isinstance(exempt_authorities, list):
+                raise RuntimeError(
+                    f"{context}.fees.successful_claim_fee_exempt_authorities must be a list"
+                )
+            return PipelinePreflightFees(
+                fee_asset_id=fee_asset_id,
+                fee_sink_account_id=fee_sink_account_id,
+                base_fee=quantities["base_fee"],
+                per_byte_fee=quantities["per_byte_fee"],
+                per_instruction_fee=quantities["per_instruction_fee"],
+                per_gas_unit_fee=quantities["per_gas_unit_fee"],
+                sponsor_vault_custody_account_id=sponsor_vault_custody_account_id,
+                successful_claim_fee_exempt_authorities=[
+                    self._require_exact_i105_account_id(
+                        authority,
+                        f"{context}.fees.successful_claim_fee_exempt_authorities[{index}]",
+                    )
+                    for index, authority in enumerate(exempt_authorities)
+                ],
+            )
+
+        # Keyword arguments evaluate in order, so validation follows Torii's field order and
+        # fee accounts are decoded last.
+        return PipelinePreflight(
+            schema_version=_preflight_unsigned(
+                record,
+                "schema_version",
+                context,
+                positive=True,
+            ),
+            chain_height=_preflight_unsigned(record, "chain_height", context),
+            sumeragi=PipelinePreflightSumeragi(
+                block_cadence_ms=_preflight_unsigned(
+                    sumeragi,
+                    "block_cadence_ms",
+                    f"{context}.sumeragi",
+                    positive=True,
+                ),
+            ),
+            admission=PipelinePreflightAdmission(
+                max_signatures=_preflight_unsigned(
+                    admission,
+                    "max_signatures",
+                    f"{context}.admission",
+                ),
+                max_instructions=_preflight_unsigned(
+                    admission,
+                    "max_instructions",
+                    f"{context}.admission",
+                ),
+                max_tx_bytes=_preflight_unsigned(
+                    admission,
+                    "max_tx_bytes",
+                    f"{context}.admission",
+                ),
+                max_decompressed_bytes=_preflight_unsigned(
+                    admission,
+                    "max_decompressed_bytes",
+                    f"{context}.admission",
+                ),
+                max_metadata_depth=_preflight_unsigned(
+                    admission,
+                    "max_metadata_depth",
+                    f"{context}.admission",
+                ),
+            ),
+            block=PipelinePreflightBlock(
+                max_transactions=_preflight_unsigned(
+                    block,
+                    "max_transactions",
+                    f"{context}.block",
+                )
+            ),
+            pipeline=PipelinePreflightPipeline(
+                signature_batch_max_ed25519=_preflight_unsigned(
+                    pipeline,
+                    "signature_batch_max_ed25519",
+                    f"{context}.pipeline",
+                ),
+                signature_batch_max_secp256k1=_preflight_unsigned(
+                    pipeline,
+                    "signature_batch_max_secp256k1",
+                    f"{context}.pipeline",
+                ),
+                signature_batch_max_pqc=_preflight_unsigned(
+                    pipeline,
+                    "signature_batch_max_pqc",
+                    f"{context}.pipeline",
+                ),
+                signature_batch_max_bls=_preflight_unsigned(
+                    pipeline,
+                    "signature_batch_max_bls",
+                    f"{context}.pipeline",
+                ),
+                overlay_max_instructions=_preflight_unsigned(
+                    pipeline,
+                    "overlay_max_instructions",
+                    f"{context}.pipeline",
+                ),
+                ivm_max_cycles_upper_bound=_preflight_unsigned(
+                    pipeline,
+                    "ivm_max_cycles_upper_bound",
+                    f"{context}.pipeline",
+                    positive=True,
+                ),
+                ivm_admission_cycle_limit=_preflight_unsigned(
+                    pipeline,
+                    "ivm_admission_cycle_limit",
+                    f"{context}.pipeline",
+                    positive=True,
+                ),
+                ivm_max_decoded_instructions=_preflight_unsigned(
+                    pipeline,
+                    "ivm_max_decoded_instructions",
+                    f"{context}.pipeline",
+                ),
+            ),
+            queue=PipelinePreflightQueue(
+                size=_preflight_unsigned(queue, "size", f"{context}.queue"),
+                queued=_preflight_unsigned(queue, "queued", f"{context}.queue"),
+                inflight=_preflight_unsigned(queue, "inflight", f"{context}.queue"),
+            ),
+            fees=_parse_fees(),
             raw=raw,
         )
 
@@ -5146,9 +9116,16 @@ class ToriiClient:
         return GovernanceStatusSnapshot(
             proposals=GovernanceProposalCounters(
                 proposed=self._coerce_int(proposals.get("proposed"), "governance.proposals.proposed"),
-                approved=self._coerce_int(proposals.get("approved"), "governance.proposals.approved"),
                 rejected=self._coerce_int(proposals.get("rejected"), "governance.proposals.rejected"),
                 enacted=self._coerce_int(proposals.get("enacted"), "governance.proposals.enacted"),
+                superseded=self._coerce_int(
+                    proposals.get("superseded"),
+                    "governance.proposals.superseded",
+                ),
+                execution_failed=self._coerce_int(
+                    proposals.get("execution_failed"),
+                    "governance.proposals.execution_failed",
+                ),
             ),
             protected_namespace=GovernanceProtectedNamespaceStats(
                 total_checks=self._coerce_int(
@@ -5250,81 +9227,74 @@ class ToriiClient:
             )
         return activations
 
-    def _parse_lane_commitments(
+    def _parse_dataspace_catalog(
         self,
         payload: Any,
         *,
         context: str,
-    ) -> List[LaneCommitmentSnapshot]:
+    ) -> List[DataspaceCatalogEntry]:
         if payload is None:
             return []
         if not isinstance(payload, list):
             raise RuntimeError(f"{context} must be a list")
-        snapshots: List[LaneCommitmentSnapshot] = []
+        entries: List[DataspaceCatalogEntry] = []
         for index, entry in enumerate(payload):
             record = self._ensure_mapping(entry, f"{context}[{index}]")
-            snapshots.append(
-                LaneCommitmentSnapshot(
-                    block_height=self._coerce_int(record.get("block_height"), f"{context}[{index}].block_height"),
-                    lane_id=self._coerce_int(record.get("lane_id"), f"{context}[{index}].lane_id"),
-                    tx_count=self._coerce_int(record.get("tx_count"), f"{context}[{index}].tx_count"),
-                    total_chunks=self._coerce_int(record.get("total_chunks"), f"{context}[{index}].total_chunks"),
-                    rbc_bytes_total=self._coerce_int(
-                        record.get("rbc_bytes_total"),
-                        f"{context}[{index}].rbc_bytes_total",
-                    ),
-                    teu_total=self._coerce_int(record.get("teu_total"), f"{context}[{index}].teu_total"),
-                    block_hash="" if record.get("block_hash") is None else str(record.get("block_hash")),
-                )
+            manifest_required = self._coerce_bool(
+                record.get("manifest_required"),
+                f"{context}[{index}].manifest_required",
             )
-        return snapshots
-
-    def _parse_dataspace_commitments(
-        self,
-        payload: Any,
-        *,
-        context: str,
-    ) -> List[DataspaceCommitmentSnapshot]:
-        if payload is None:
-            return []
-        if not isinstance(payload, list):
-            raise RuntimeError(f"{context} must be a list")
-        snapshots: List[DataspaceCommitmentSnapshot] = []
-        for index, entry in enumerate(payload):
-            record = self._ensure_mapping(entry, f"{context}[{index}]")
-            snapshots.append(
-                DataspaceCommitmentSnapshot(
-                    block_height=self._coerce_int(record.get("block_height"), f"{context}[{index}].block_height"),
+            manifest_ready = self._coerce_bool(
+                record.get("manifest_ready"),
+                f"{context}[{index}].manifest_ready",
+            )
+            sealed_value = record.get("sealed")
+            if sealed_value is None:
+                sealed = manifest_required and not manifest_ready
+            else:
+                sealed = self._coerce_bool(sealed_value, f"{context}[{index}].sealed")
+            entries.append(
+                DataspaceCatalogEntry(
                     lane_id=self._coerce_int(record.get("lane_id"), f"{context}[{index}].lane_id"),
+                    lane_alias="" if record.get("lane_alias") is None else str(record.get("lane_alias")),
                     dataspace_id=self._coerce_int(record.get("dataspace_id"), f"{context}[{index}].dataspace_id"),
-                    tx_count=self._coerce_int(record.get("tx_count"), f"{context}[{index}].tx_count"),
-                    total_chunks=self._coerce_int(record.get("total_chunks"), f"{context}[{index}].total_chunks"),
-                    rbc_bytes_total=self._coerce_int(
-                        record.get("rbc_bytes_total"),
-                        f"{context}[{index}].rbc_bytes_total",
+                    alias="" if record.get("alias") is None else str(record.get("alias")),
+                    visibility="" if record.get("visibility") is None else str(record.get("visibility")),
+                    storage_profile="" if record.get("storage_profile") is None else str(record.get("storage_profile")),
+                    manifest_required=manifest_required,
+                    manifest_ready=manifest_ready,
+                    sealed=sealed,
+                    manifest_path=None if record.get("manifest_path") is None else str(record.get("manifest_path")),
+                    protected_namespaces=self._parse_string_array(
+                        record.get("protected_namespaces"),
+                        context=f"{context}[{index}].protected_namespaces",
                     ),
-                    teu_total=self._coerce_int(record.get("teu_total"), f"{context}[{index}].teu_total"),
-                    block_hash="" if record.get("block_hash") is None else str(record.get("block_hash")),
                 )
             )
-        return snapshots
+        return entries
 
     @staticmethod
     def _parse_uaid_portfolio_response(payload: Mapping[str, Any], *, context: str) -> UaidPortfolioResponse:
         record = ToriiClient._ensure_mapping(payload, context)
+        ToriiClient._validate_exact_fields(record, {"uaid", "totals", "dataspaces"}, context)
         uaid_literal = ToriiClient._normalize_uaid_literal(record.get("uaid"), context=f"{context}.uaid")
-        totals_record = ToriiClient._ensure_mapping(record.get("totals") or {}, context=f"{context}.totals")
+        totals_record = ToriiClient._ensure_mapping(record["totals"], context=f"{context}.totals")
+        ToriiClient._validate_exact_fields(
+            totals_record,
+            {"accounts", "positions"},
+            f"{context}.totals",
+        )
         totals = UaidPortfolioTotals(
-            accounts=ToriiClient._coerce_unsigned(
-                totals_record.get("accounts", 0),
+            accounts=_require_u64(
+                totals_record["accounts"],
                 f"{context}.totals.accounts",
             ),
-            positions=ToriiClient._coerce_unsigned(
-                totals_record.get("positions", 0),
+            positions=_require_u64(
+                totals_record["positions"],
                 f"{context}.totals.positions",
             ),
         )
-        dataspaces_value = record.get("dataspaces") or []
+        dataspaces_value = record["dataspaces"]
         if not isinstance(dataspaces_value, list):
             raise RuntimeError(f"{context}.dataspaces must be a list")
         dataspaces = [
@@ -5336,7 +9306,12 @@ class ToriiClient:
     @staticmethod
     def _parse_uaid_portfolio_dataspace(value: Any, *, context: str) -> UaidPortfolioDataspace:
         record = ToriiClient._ensure_mapping(value, context)
-        accounts_value = record.get("accounts") or []
+        ToriiClient._validate_exact_fields(
+            record,
+            {"dataspace_id", "dataspace_alias", "accounts"},
+            context,
+        )
+        accounts_value = record["accounts"]
         if not isinstance(accounts_value, list):
             raise RuntimeError(f"{context}.accounts must be a list")
         accounts = [
@@ -5344,10 +9319,10 @@ class ToriiClient:
             for index, entry in enumerate(accounts_value)
         ]
         return UaidPortfolioDataspace(
-            dataspace_id=ToriiClient._coerce_unsigned(record.get("dataspace_id"), f"{context}.dataspace_id"),
-            dataspace_alias=ToriiClient._coerce_optional_string(
-                record.get("dataspace_alias"),
-                context=f"{context}.dataspace_alias",
+            dataspace_id=_require_u64(record["dataspace_id"], f"{context}.dataspace_id"),
+            dataspace_alias=_require_optional_exact_string(
+                record["dataspace_alias"],
+                f"{context}.dataspace_alias",
             ),
             accounts=accounts,
         )
@@ -5355,7 +9330,12 @@ class ToriiClient:
     @staticmethod
     def _parse_uaid_portfolio_account(value: Any, *, context: str) -> UaidPortfolioAccount:
         record = ToriiClient._ensure_mapping(value, context)
-        assets_value = record.get("assets") or []
+        ToriiClient._validate_exact_fields(
+            record,
+            {"account_id", "label", "assets"},
+            context,
+        )
+        assets_value = record["assets"]
         if not isinstance(assets_value, list):
             raise RuntimeError(f"{context}.assets must be a list")
         assets = [
@@ -5363,28 +9343,34 @@ class ToriiClient:
             for index, entry in enumerate(assets_value)
         ]
         return UaidPortfolioAccount(
-            account_id=ToriiClient._require_string(record.get("account_id"), f"{context}.account_id"),
-            label=ToriiClient._coerce_optional_string(record.get("label"), context=f"{context}.label"),
+            account_id=_require_exact_non_empty_string(record["account_id"], f"{context}.account_id"),
+            label=_require_optional_exact_string(record["label"], f"{context}.label"),
             assets=assets,
         )
 
     @staticmethod
     def _parse_uaid_portfolio_asset(value: Any, *, context: str) -> UaidPortfolioAsset:
         record = ToriiClient._ensure_mapping(value, context)
+        ToriiClient._validate_exact_fields(
+            record,
+            {"asset_id", "asset_definition_id", "quantity"},
+            context,
+        )
         return UaidPortfolioAsset(
-            asset_id=ToriiClient._require_string(record.get("asset_id"), f"{context}.asset_id"),
-            asset_definition_id=ToriiClient._require_string(
-                record.get("asset_definition_id"),
+            asset_id=_require_exact_non_empty_string(record["asset_id"], f"{context}.asset_id"),
+            asset_definition_id=_require_exact_non_empty_string(
+                record["asset_definition_id"],
                 f"{context}.asset_definition_id",
             ),
-            quantity=ToriiClient._require_string(record.get("quantity"), f"{context}.quantity"),
+            quantity=_require_exact_non_empty_string(record["quantity"], f"{context}.quantity"),
         )
 
     @staticmethod
     def _parse_uaid_bindings_response(payload: Mapping[str, Any], *, context: str) -> UaidBindingsResponse:
         record = ToriiClient._ensure_mapping(payload, context)
+        ToriiClient._validate_exact_fields(record, {"uaid", "dataspaces"}, context)
         uaid_literal = ToriiClient._normalize_uaid_literal(record.get("uaid"), context=f"{context}.uaid")
-        dataspaces_value = record.get("dataspaces") or []
+        dataspaces_value = record["dataspaces"]
         if not isinstance(dataspaces_value, list):
             raise RuntimeError(f"{context}.dataspaces must be a list")
         dataspaces = [
@@ -5396,73 +9382,86 @@ class ToriiClient:
     @staticmethod
     def _parse_uaid_bindings_dataspace(value: Any, *, context: str) -> UaidBindingsDataspace:
         record = ToriiClient._ensure_mapping(value, context)
-        return UaidBindingsDataspace(
-            dataspace_id=ToriiClient._coerce_unsigned(record.get("dataspace_id"), f"{context}.dataspace_id"),
-            dataspace_alias=ToriiClient._coerce_optional_string(
-                record.get("dataspace_alias"),
-                context=f"{context}.dataspace_alias",
-            ),
-            accounts=ToriiClient._parse_string_list(record.get("accounts"), context=f"{context}.accounts"),
+        ToriiClient._validate_exact_fields(
+            record,
+            {"dataspace_id", "dataspace_alias", "accounts"},
+            context,
         )
-
-    @staticmethod
-    def _parse_uaid_manifests_response(payload: Mapping[str, Any], *, context: str) -> UaidManifestsResponse:
-        record = ToriiClient._ensure_mapping(payload, context)
-        uaid_literal = ToriiClient._normalize_uaid_literal(record.get("uaid"), context=f"{context}.uaid")
-        manifests_value = record.get("manifests") or []
-        if not isinstance(manifests_value, list):
-            raise RuntimeError(f"{context}.manifests must be a list")
-        manifests = [
-            ToriiClient._parse_uaid_manifest_record(entry, context=f"{context}.manifests[{index}]")
-            for index, entry in enumerate(manifests_value)
-        ]
-        return UaidManifestsResponse(uaid=uaid_literal, manifests=manifests)
+        return UaidBindingsDataspace(
+            dataspace_id=_require_u64(record["dataspace_id"], f"{context}.dataspace_id"),
+            dataspace_alias=_require_optional_exact_string(
+                record["dataspace_alias"],
+                f"{context}.dataspace_alias",
+            ),
+            accounts=ToriiClient._parse_exact_string_list(
+                record["accounts"],
+                context=f"{context}.accounts",
+            ),
+        )
 
     @staticmethod
     def _parse_uaid_manifest_record(value: Any, *, context: str) -> UaidManifestRecord:
         record = ToriiClient._ensure_mapping(value, context)
-        status = ToriiClient._require_string(record.get("status"), f"{context}.status")
+        ToriiClient._validate_exact_fields(
+            record,
+            {
+                "dataspace_id",
+                "dataspace_alias",
+                "manifest_hash",
+                "status",
+                "lifecycle",
+                "accounts",
+                "manifest",
+            },
+            context,
+        )
+        status = _require_exact_non_empty_string(record["status"], f"{context}.status")
         if status not in UAID_MANIFEST_STATUS_VALUES:
             allowed = ", ".join(sorted(UAID_MANIFEST_STATUS_VALUES))
             raise RuntimeError(f"{context}.status must be one of {allowed}")
         lifecycle = ToriiClient._parse_uaid_manifest_lifecycle(record.get("lifecycle"), context=f"{context}.lifecycle")
         manifest = ToriiClient._parse_uaid_manifest(record.get("manifest"), context=f"{context}.manifest")
-        manifest_hash_value = ToriiClient._require_string(
-            record.get("manifest_hash"),
+        manifest_hash = _require_exact_non_empty_string(
+            record["manifest_hash"],
             f"{context}.manifest_hash",
         )
-        manifest_hash = ToriiClient._normalize_hex_string(
-            manifest_hash_value,
-            context=f"{context}.manifest_hash",
-            expected_length=64,
-        )
+        if re.fullmatch(r"[0-9a-f]{64}", manifest_hash) is None:
+            raise RuntimeError(f"{context}.manifest_hash must be exact lowercase 32-byte hex")
         return UaidManifestRecord(
-            dataspace_id=ToriiClient._coerce_unsigned(record.get("dataspace_id"), f"{context}.dataspace_id"),
-            dataspace_alias=ToriiClient._coerce_optional_string(
-                record.get("dataspace_alias"),
-                context=f"{context}.dataspace_alias",
+            dataspace_id=_require_u64(record["dataspace_id"], f"{context}.dataspace_id"),
+            dataspace_alias=_require_optional_exact_string(
+                record["dataspace_alias"],
+                f"{context}.dataspace_alias",
             ),
-            manifest_hash="0x" + manifest_hash,
+            manifest_hash=manifest_hash,
             status=status,
             lifecycle=lifecycle,
-            accounts=ToriiClient._parse_string_list(record.get("accounts"), context=f"{context}.accounts"),
+            accounts=ToriiClient._parse_exact_string_list(
+                record["accounts"],
+                context=f"{context}.accounts",
+            ),
             manifest=manifest,
         )
 
     @staticmethod
     def _parse_uaid_manifest_lifecycle(value: Any, *, context: str) -> UaidManifestLifecycle:
-        record = ToriiClient._ensure_mapping(value or {}, context)
-        revocation_value = record.get("revocation")
+        record = ToriiClient._ensure_mapping(value, context)
+        ToriiClient._validate_exact_fields(
+            record,
+            {"activated_epoch", "expired_epoch", "revocation"},
+            context,
+        )
+        revocation_value = record["revocation"]
         revocation = None
         if revocation_value is not None:
             revocation = ToriiClient._parse_uaid_manifest_revocation(revocation_value, context=f"{context}.revocation")
         return UaidManifestLifecycle(
-            activated_epoch=ToriiClient._coerce_optional_unsigned(
-                record.get("activated_epoch"),
+            activated_epoch=_require_optional_u64(
+                record["activated_epoch"],
                 context=f"{context}.activated_epoch",
             ),
-            expired_epoch=ToriiClient._coerce_optional_unsigned(
-                record.get("expired_epoch"),
+            expired_epoch=_require_optional_u64(
+                record["expired_epoch"],
                 context=f"{context}.expired_epoch",
             ),
             revocation=revocation,
@@ -5471,15 +9470,46 @@ class ToriiClient:
     @staticmethod
     def _parse_uaid_manifest_revocation(value: Any, *, context: str) -> UaidManifestRevocation:
         record = ToriiClient._ensure_mapping(value, context)
+        ToriiClient._validate_exact_fields(record, {"epoch", "reason"}, context)
         return UaidManifestRevocation(
-            epoch=ToriiClient._coerce_unsigned(record.get("epoch"), f"{context}.epoch"),
-            reason=ToriiClient._coerce_optional_string(record.get("reason"), context=f"{context}.reason"),
+            epoch=_require_u64(record["epoch"], f"{context}.epoch"),
+            reason=_require_optional_exact_string(record["reason"], f"{context}.reason"),
         )
 
     @staticmethod
     def _parse_uaid_manifest(value: Any, *, context: str) -> UaidManifest:
         record = ToriiClient._ensure_mapping(value, context)
-        entries_value = record.get("entries") or []
+        allowed_fields = {
+            "version",
+            "uaid",
+            "dataspace",
+            "issued_ms",
+            "activation_epoch",
+            "expiry_epoch",
+            "entries",
+        }
+        ToriiClient._reject_unknown_fields(record, allowed_fields, context)
+        required_fields = allowed_fields - {"expiry_epoch"}
+        missing = required_fields - set(record)
+        if missing:
+            raise RuntimeError(
+                f"{context} is missing required fields: {', '.join(sorted(missing))}"
+            )
+        version = _require_u64(record["version"], f"{context}.version")
+        if version != 1:
+            raise RuntimeError(f"{context}.version must be the first-release version 1")
+        if "expiry_epoch" in record:
+            if record["expiry_epoch"] is None:
+                raise RuntimeError(
+                    f"{context}.expiry_epoch must be omitted instead of null"
+                )
+            expiry_epoch = _require_u64(
+                record["expiry_epoch"],
+                f"{context}.expiry_epoch",
+            )
+        else:
+            expiry_epoch = None
+        entries_value = record["entries"]
         if not isinstance(entries_value, list):
             raise RuntimeError(f"{context}.entries must be a list")
         entries = [
@@ -5487,32 +9517,119 @@ class ToriiClient:
             for index, entry in enumerate(entries_value)
         ]
         return UaidManifest(
-            version=ToriiClient._require_string(record.get("version"), f"{context}.version"),
-            uaid=ToriiClient._normalize_uaid_literal(record.get("uaid"), context=f"{context}.uaid"),
-            dataspace=ToriiClient._coerce_unsigned(record.get("dataspace"), f"{context}.dataspace"),
-            issued_ms=ToriiClient._coerce_unsigned(record.get("issued_ms"), f"{context}.issued_ms"),
-            activation_epoch=ToriiClient._coerce_unsigned(
-                record.get("activation_epoch"),
+            version=version,
+            uaid=ToriiClient._normalize_uaid_literal(record["uaid"], context=f"{context}.uaid"),
+            dataspace=_require_u64(record["dataspace"], f"{context}.dataspace"),
+            issued_ms=_require_u64(record["issued_ms"], f"{context}.issued_ms"),
+            activation_epoch=_require_u64(
+                record["activation_epoch"],
                 f"{context}.activation_epoch",
             ),
-            expiry_epoch=ToriiClient._coerce_optional_unsigned(
-                record.get("expiry_epoch"),
-                context=f"{context}.expiry_epoch",
-            ),
+            expiry_epoch=expiry_epoch,
             entries=entries,
         )
 
     @staticmethod
     def _parse_uaid_manifest_entry(value: Any, *, context: str) -> UaidManifestEntry:
         record = ToriiClient._ensure_mapping(value, context)
-        scope_value = record.get("scope")
-        effect_value = record.get("effect")
-        if not isinstance(scope_value, Mapping):
-            raise RuntimeError(f"{context}.scope must be an object")
-        if not isinstance(effect_value, Mapping):
-            raise RuntimeError(f"{context}.effect must be an object")
-        notes = ToriiClient._coerce_optional_string(record.get("notes"), context=f"{context}.notes")
-        return UaidManifestEntry(scope=dict(scope_value), effect=dict(effect_value), notes=notes)
+        ToriiClient._reject_unknown_fields(record, {"scope", "effect", "notes"}, context)
+        missing = {"scope", "effect"} - set(record)
+        if missing:
+            raise RuntimeError(
+                f"{context} is missing required fields: {', '.join(sorted(missing))}"
+            )
+        scope = ToriiClient._parse_uaid_manifest_scope(
+            record["scope"],
+            context=f"{context}.scope",
+        )
+        effect = ToriiClient._parse_uaid_manifest_effect(
+            record["effect"],
+            context=f"{context}.effect",
+        )
+        if "notes" in record:
+            notes_value = record["notes"]
+            if notes_value is None:
+                raise RuntimeError(f"{context}.notes must be omitted instead of null")
+            if not isinstance(notes_value, str):
+                raise RuntimeError(f"{context}.notes must be a string")
+            notes = notes_value
+        else:
+            notes = None
+        return UaidManifestEntry(scope=scope, effect=effect, notes=notes)
+
+    @staticmethod
+    def _parse_uaid_manifest_scope(value: Any, *, context: str) -> Dict[str, Any]:
+        record = ToriiClient._ensure_mapping(value, context)
+        ToriiClient._reject_unknown_fields(
+            record,
+            {"asset", "dataspace", "method", "program", "role"},
+            context,
+        )
+        parsed: Dict[str, Any] = {}
+        for field, field_value in record.items():
+            if field_value is None:
+                raise RuntimeError(f"{context}.{field} must be omitted instead of null")
+            if field == "dataspace":
+                parsed[field] = _require_u64(field_value, f"{context}.{field}")
+                continue
+            literal = _require_exact_non_empty_string(field_value, f"{context}.{field}")
+            if field == "role" and literal not in {"Initiator", "Participant"}:
+                raise RuntimeError(
+                    f"{context}.role must be Initiator or Participant"
+                )
+            parsed[field] = literal
+        return parsed
+
+    @staticmethod
+    def _parse_uaid_manifest_effect(value: Any, *, context: str) -> Dict[str, Any]:
+        record = ToriiClient._ensure_mapping(value, context)
+        ToriiClient._reject_unknown_fields(record, {"Allow", "Deny"}, context)
+        if len(record) != 1:
+            raise RuntimeError(f"{context} must contain exactly one Allow or Deny decision")
+        decision, raw_details = next(iter(record.items()))
+        details = ToriiClient._ensure_mapping(raw_details, f"{context}.{decision}")
+        if decision == "Allow":
+            ToriiClient._reject_unknown_fields(
+                details,
+                {"max_amount", "window"},
+                f"{context}.Allow",
+            )
+            if "window" not in details:
+                raise RuntimeError(f"{context}.Allow is missing required field: window")
+            window = _require_exact_non_empty_string(
+                details["window"],
+                f"{context}.Allow.window",
+            )
+            if window not in {"PerSlot", "PerMinute", "PerDay"}:
+                raise RuntimeError(
+                    f"{context}.Allow.window must be PerSlot, PerMinute, or PerDay"
+                )
+            parsed_details: Dict[str, Any] = {"window": window}
+            if "max_amount" in details:
+                if details["max_amount"] is None:
+                    raise RuntimeError(
+                        f"{context}.Allow.max_amount must be omitted instead of null"
+                    )
+                parsed_details["max_amount"] = _require_exact_non_empty_string(
+                    details["max_amount"],
+                    f"{context}.Allow.max_amount",
+                )
+            return {"Allow": parsed_details}
+        if decision == "Deny":
+            ToriiClient._reject_unknown_fields(
+                details,
+                {"reason"},
+                f"{context}.Deny",
+            )
+            if "reason" not in details:
+                return {"Deny": {}}
+            reason = details["reason"]
+            if reason is None:
+                raise RuntimeError(f"{context}.Deny.reason must be omitted instead of null")
+            if not isinstance(reason, str):
+                raise RuntimeError(f"{context}.Deny.reason must be a string")
+            return {"Deny": {"reason": reason}}
+        raise RuntimeError(f"{context} must contain exactly one Allow or Deny decision")
 
     def _parse_lane_governance(
         self,
@@ -5782,36 +9899,10 @@ class ToriiClient:
 
     @staticmethod
     def _parse_connect_session(payload: Mapping[str, Any], *, context: str) -> ConnectSessionInfo:
-        record = ToriiClient._ensure_mapping(payload, context)
-        sid = ToriiClient._require_string(record.get("sid"), f"{context}.sid")
-        wallet_uri = ToriiClient._require_string(record.get("wallet_uri"), f"{context}.wallet_uri")
-        app_uri = ToriiClient._require_string(record.get("app_uri"), f"{context}.app_uri")
-        token_app = ToriiClient._require_string(record.get("token_app"), f"{context}.token_app")
-        token_wallet = ToriiClient._require_string(record.get("token_wallet"), f"{context}.token_wallet")
-        token_management = ToriiClient._require_string(
-            record.get("token_management"),
-            f"{context}.token_management",
-        )
-        token_relay = ToriiClient._require_string(record.get("token_relay"), f"{context}.token_relay")
-        known = {
-            "sid",
-            "wallet_uri",
-            "app_uri",
-            "token_app",
-            "token_wallet",
-            "token_management",
-            "token_relay",
-        }
-        extra = {key: value for key, value in record.items() if key not in known}
-        return ConnectSessionInfo(
-            sid=sid,
-            wallet_uri=wallet_uri,
-            app_uri=app_uri,
-            token_app=token_app,
-            token_wallet=token_wallet,
-            token_management=token_management,
-            token_relay=token_relay,
-            extra=extra,
+        return _connect_session.parse_connect_session(
+            payload,
+            context=context,
+            hash_literal=_offline_hash_literal,
         )
 
     @staticmethod
@@ -5975,297 +10066,140 @@ class ToriiClient:
         )
 
     @staticmethod
-    def _parse_sumeragi_rbc_snapshot(payload: Mapping[str, Any], *, context: str) -> SumeragiRbcSnapshot:
-        record = ToriiClient._ensure_mapping(payload, context)
-        return SumeragiRbcSnapshot(
-            sessions_active=ToriiClient._coerce_int(record.get("sessions_active"), f"{context}.sessions_active"),
-            sessions_pruned_total=ToriiClient._coerce_int(
-                record.get("sessions_pruned_total"),
-                f"{context}.sessions_pruned_total",
-            ),
-            ready_broadcasts_total=ToriiClient._coerce_int(
-                record.get("ready_broadcasts_total"),
-                f"{context}.ready_broadcasts_total",
-            ),
-            deliver_broadcasts_total=ToriiClient._coerce_int(
-                record.get("deliver_broadcasts_total"),
-                f"{context}.deliver_broadcasts_total",
-            ),
-            payload_bytes_delivered_total=ToriiClient._coerce_int(
-                record.get("payload_bytes_delivered_total"),
-                f"{context}.payload_bytes_delivered_total",
-            ),
-        )
-
-    @staticmethod
-    def _parse_sumeragi_rbc_sessions(payload: Mapping[str, Any], *, context: str) -> SumeragiRbcSessionsSnapshot:
-        record = ToriiClient._ensure_mapping(payload, context)
-        raw_items = record.get("items") or []
-        if not isinstance(raw_items, list):
-            raise RuntimeError(f"{context}.items must be a list")
-        items = [
-            ToriiClient._parse_sumeragi_rbc_session(entry, context=f"{context}.items[{index}]")
-            for index, entry in enumerate(raw_items)
-        ]
-        return SumeragiRbcSessionsSnapshot(
-            sessions_active=ToriiClient._coerce_int(record.get("sessions_active"), f"{context}.sessions_active"),
-            items=items,
-        )
-
-    @staticmethod
-    def _parse_sumeragi_rbc_session(payload: Any, *, context: str) -> SumeragiRbcSession:
-        record = ToriiClient._ensure_mapping(payload, context)
-        block_hash_value = record.get("block_hash")
-        block_hash = (
-            ToriiClient._require_hex_string(block_hash_value, f"{context}.block_hash")
-            if isinstance(block_hash_value, str)
-            else None
-        )
-        payload_hash_value = record.get("payload_hash")
-        payload_hash = (
-            ToriiClient._require_hex_string(payload_hash_value, f"{context}.payload_hash")
-            if isinstance(payload_hash_value, str)
-            else None
-        )
-        return SumeragiRbcSession(
-            block_hash=block_hash,
-            height=ToriiClient._coerce_int(record.get("height"), f"{context}.height"),
-            view=ToriiClient._coerce_int(record.get("view"), f"{context}.view"),
-            total_chunks=ToriiClient._coerce_int(record.get("total_chunks"), f"{context}.total_chunks"),
-            received_chunks=ToriiClient._coerce_int(record.get("received_chunks"), f"{context}.received_chunks"),
-            ready_count=ToriiClient._coerce_int(record.get("ready_count"), f"{context}.ready_count"),
-            delivered=ToriiClient._coerce_bool(record.get("delivered"), f"{context}.delivered"),
-            invalid=ToriiClient._coerce_bool(record.get("invalid"), f"{context}.invalid"),
-            payload_hash=payload_hash,
-            recovered=ToriiClient._coerce_bool(record.get("recovered"), f"{context}.recovered"),
-        )
-
-    @staticmethod
-    def _parse_sumeragi_rbc_delivery_status(
+    def _parse_sumeragi_evidence_page(
         payload: Mapping[str, Any],
         *,
         context: str,
-    ) -> SumeragiRbcDeliveryStatus:
+        limit: int = 50,
+        offset: int = 0,
+        kind: Optional[str] = None,
+    ) -> SumeragiEvidenceListPage:
         record = ToriiClient._ensure_mapping(payload, context)
-        block_hash_value = record.get("block_hash")
-        block_hash = (
-            ToriiClient._require_hex_string(block_hash_value, f"{context}.block_hash")
-            if isinstance(block_hash_value, str)
-            else None
-        )
-        return SumeragiRbcDeliveryStatus(
-            height=ToriiClient._coerce_int(record.get("height"), f"{context}.height"),
-            view=ToriiClient._coerce_int(record.get("view"), f"{context}.view"),
-            delivered=ToriiClient._coerce_bool(record.get("delivered"), f"{context}.delivered"),
-            present=ToriiClient._coerce_bool(record.get("present"), f"{context}.present"),
-            block_hash=block_hash,
-            ready_count=ToriiClient._coerce_int(record.get("ready_count"), f"{context}.ready_count"),
-            received_chunks=ToriiClient._coerce_int(
-                record.get("received_chunks"),
-                f"{context}.received_chunks",
-            ),
-            total_chunks=ToriiClient._coerce_int(record.get("total_chunks"), f"{context}.total_chunks"),
-        )
-
-    @staticmethod
-    def _parse_sumeragi_evidence_page(payload: Mapping[str, Any], *, context: str) -> SumeragiEvidenceListPage:
-        record = ToriiClient._ensure_mapping(payload, context)
-        raw_items = record.get("items", [])
-        if raw_items is None:
-            raw_items = []
+        actual_fields = set(record)
+        expected_fields = {"total", "items"}
+        missing = sorted(expected_fields - actual_fields)
+        unexpected = sorted(str(field) for field in actual_fields - expected_fields)
+        if missing or unexpected:
+            details = []
+            if missing:
+                details.append(f"missing {', '.join(missing)}")
+            if unexpected:
+                details.append(f"unexpected {', '.join(unexpected)}")
+            raise RuntimeError(
+                f"{context} must use the exact server fields ({'; '.join(details)})"
+            )
+        raw_items = record["items"]
         if not isinstance(raw_items, list):
             raise RuntimeError(f"{context}.items must be a list")
         items = [
             ToriiClient._parse_sumeragi_evidence_record(entry, context=f"{context}.items[{index}]")
             for index, entry in enumerate(raw_items)
         ]
-        total_value = record.get("total", len(items))
-        try:
-            total = int(total_value)
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError(f"{context}.total must be numeric") from exc
-        if total < 0:
-            raise RuntimeError(f"{context}.total must be non-negative")
+        if len(items) > limit:
+            raise RuntimeError(
+                f"{context}.items must contain at most {limit} records"
+            )
+        if kind is not None and any(item.kind != kind for item in items):
+            raise RuntimeError(f"{context} item kind differs from the requested filter")
+        total = record["total"]
+        if isinstance(total, bool) or not isinstance(total, int) or not 0 <= total <= 0xFFFFFFFFFFFFFFFF:
+            raise RuntimeError(f"{context}.total must be a non-negative JSON u64")
+        if total < len(items):
+            raise RuntimeError(
+                f"{context}.total must cover the returned items"
+            )
+        if items and total < offset + len(items):
+            raise RuntimeError(
+                f"{context}.total must cover offset plus returned items"
+            )
         return SumeragiEvidenceListPage(items=items, total=total)
 
     @staticmethod
     def _parse_sumeragi_evidence_record(payload: Any, *, context: str) -> SumeragiEvidenceRecord:
-        record = ToriiClient._ensure_mapping(payload, context)
-
-        def pick(primary: str, alternate: str) -> Any:
-            if primary in record:
-                return record.get(primary)
-            return record.get(alternate)
-
-        kind = ToriiClient._require_non_empty_string(record.get("kind"), f"{context}.kind")
-        recorded_height = ToriiClient._coerce_unsigned(
-            pick("recorded_height", "recordedHeight"),
-            f"{context}.recorded_height",
-        )
-        recorded_view = ToriiClient._coerce_unsigned(
-            pick("recorded_view", "recordedView"),
-            f"{context}.recorded_view",
-        )
-        recorded_ms = ToriiClient._coerce_unsigned(
-            pick("recorded_ms", "recordedMs"),
-            f"{context}.recorded_ms",
-        )
-
-        if kind in {"DoublePrepare", "DoubleCommit"}:
-            phase_value = pick("phase", "phase")
-            phase_literal = ToriiClient._require_non_empty_string(phase_value, f"{context}.phase")
-            if phase_literal not in SUMERAGI_EVIDENCE_PHASES:
-                allowed = ", ".join(sorted(SUMERAGI_EVIDENCE_PHASES))
-                raise RuntimeError(f"{context}.phase must be one of: {allowed}")
-            return SumeragiEvidenceRecord(
-                kind=kind,
-                recorded_height=recorded_height,
-                recorded_view=recorded_view,
-                recorded_ms=recorded_ms,
-                phase=phase_literal,
-                height=ToriiClient._coerce_unsigned(pick("height", "height"), f"{context}.height"),
-                view=ToriiClient._coerce_unsigned(pick("view", "view"), f"{context}.view"),
-                epoch=ToriiClient._coerce_unsigned(pick("epoch", "epoch"), f"{context}.epoch"),
-                signer=ToriiClient._require_non_empty_string(pick("signer", "signer"), f"{context}.signer"),
-                block_hash_1=ToriiClient._require_hex_string(
-                    pick("block_hash_1", "blockHash1"),
-                    f"{context}.block_hash_1",
-                ),
-                block_hash_2=ToriiClient._require_hex_string(
-                    pick("block_hash_2", "blockHash2"),
-                    f"{context}.block_hash_2",
-                ),
-            )
-        if kind == "InvalidQc":
-            phase_literal = ToriiClient._require_non_empty_string(pick("phase", "phase"), f"{context}.phase")
-            if phase_literal not in SUMERAGI_EVIDENCE_PHASES:
-                allowed = ", ".join(sorted(SUMERAGI_EVIDENCE_PHASES))
-                raise RuntimeError(f"{context}.phase must be one of: {allowed}")
-            return SumeragiEvidenceRecord(
-                kind=kind,
-                recorded_height=recorded_height,
-                recorded_view=recorded_view,
-                recorded_ms=recorded_ms,
-                phase=phase_literal,
-                height=ToriiClient._coerce_unsigned(pick("height", "height"), f"{context}.height"),
-                view=ToriiClient._coerce_unsigned(pick("view", "view"), f"{context}.view"),
-                epoch=ToriiClient._coerce_unsigned(pick("epoch", "epoch"), f"{context}.epoch"),
-                subject_block_hash=ToriiClient._require_hex_string(
-                    pick("subject_block_hash", "subjectBlockHash"),
-                    f"{context}.subject_block_hash",
-                ),
-                reason=ToriiClient._require_non_empty_string(pick("reason", "reason"), f"{context}.reason"),
-            )
-        if kind == "InvalidProposal":
-            return SumeragiEvidenceRecord(
-                kind=kind,
-                recorded_height=recorded_height,
-                recorded_view=recorded_view,
-                recorded_ms=recorded_ms,
-                height=ToriiClient._coerce_unsigned(pick("height", "height"), f"{context}.height"),
-                view=ToriiClient._coerce_unsigned(pick("view", "view"), f"{context}.view"),
-                epoch=ToriiClient._coerce_unsigned(pick("epoch", "epoch"), f"{context}.epoch"),
-                subject_block_hash=ToriiClient._require_hex_string(
-                    pick("subject_block_hash", "subjectBlockHash"),
-                    f"{context}.subject_block_hash",
-                ),
-                payload_hash=ToriiClient._require_hex_string(
-                    pick("payload_hash", "payloadHash"),
-                    f"{context}.payload_hash",
-                ),
-                reason=ToriiClient._require_non_empty_string(pick("reason", "reason"), f"{context}.reason"),
-            )
-        if kind == "Censorship":
-            signers_value = record.get("signers")
-            signers = (
-                [ToriiClient._require_non_empty_string(item, f"{context}.signers") for item in signers_value]
-                if isinstance(signers_value, list)
-                else None
-            )
-            return SumeragiEvidenceRecord(
-                kind=kind,
-                recorded_height=recorded_height,
-                recorded_view=recorded_view,
-                recorded_ms=recorded_ms,
-                tx_hash=ToriiClient._require_hex_string(pick("tx_hash", "txHash"), f"{context}.tx_hash"),
-                receipt_count=ToriiClient._coerce_unsigned(pick("receipt_count", "receiptCount"), f"{context}.receipt_count"),
-                min_height=ToriiClient._coerce_unsigned(pick("min_height", "minHeight"), f"{context}.min_height"),
-                max_height=ToriiClient._coerce_unsigned(pick("max_height", "maxHeight"), f"{context}.max_height"),
-                signers=signers,
-            )
-        detail_value = record.get("detail")
-        detail = (
-            ToriiClient._require_non_empty_string(detail_value, f"{context}.detail")
-            if isinstance(detail_value, str)
-            else None
-        )
-        return SumeragiEvidenceRecord(
-            kind=kind,
-            recorded_height=recorded_height,
-            recorded_view=recorded_view,
-            recorded_ms=recorded_ms,
-            detail=detail,
+        return _parse_sumeragi_evidence_record(
+            ToriiClient, payload, context=context, hash_literal=_offline_hash_literal,
         )
 
     @staticmethod
-    def _parse_rbc_sample(payload: Mapping[str, Any], *, context: str) -> RbcSample:
-        record = ToriiClient._ensure_mapping(payload, context)
-        samples_value = record.get("samples") or []
-        if not isinstance(samples_value, list):
-            raise RuntimeError(f"{context}.samples must be a list")
-        samples = [
-            ToriiClient._parse_rbc_chunk(entry, context=f"{context}.samples[{index}]")
-            for index, entry in enumerate(samples_value)
-        ]
-        payload_hash_value = record.get("payload_hash")
-        payload_hash = (
-            ToriiClient._require_hex_string(payload_hash_value, f"{context}.payload_hash")
-            if isinstance(payload_hash_value, str)
-            else None
-        )
-        return RbcSample(
-            block_hash=ToriiClient._require_hex_string(record.get("block_hash"), f"{context}.block_hash"),
-            height=ToriiClient._coerce_int(record.get("height"), f"{context}.height"),
-            view=ToriiClient._coerce_int(record.get("view"), f"{context}.view"),
-            total_chunks=ToriiClient._coerce_int(record.get("total_chunks"), f"{context}.total_chunks"),
-            chunk_root=ToriiClient._require_hex_string(record.get("chunk_root"), f"{context}.chunk_root"),
-            payload_hash=payload_hash,
-            samples=samples,
-        )
+    def _require_kaigi_fields(
+        record: Mapping[str, Any],
+        *,
+        required: frozenset[str],
+        optional: frozenset[str] = frozenset(),
+        context: str,
+    ) -> None:
+        """Require the exact first-release field set advertised by Torii."""
+
+        missing = required.difference(record)
+        if missing:
+            field = min(missing)
+            raise RuntimeError(f"{context}.{field} is required")
+        unexpected = set(record).difference(required | optional)
+        if unexpected:
+            field = min(unexpected)
+            raise RuntimeError(
+                f"{context}.{field} is not part of the first-release contract"
+            )
 
     @staticmethod
-    def _parse_rbc_chunk(payload: Any, *, context: str) -> RbcChunkSample:
-        record = ToriiClient._ensure_mapping(payload, context)
-        return RbcChunkSample(
-            index=ToriiClient._coerce_unsigned(record.get("index"), f"{context}.index"),
-            chunk_hex=ToriiClient._require_hex_string(record.get("chunk_hex"), f"{context}.chunk_hex"),
-            digest_hex=ToriiClient._require_hex_string(record.get("digest_hex"), f"{context}.digest_hex"),
-            proof=ToriiClient._parse_rbc_merkle_proof(record.get("proof"), context=f"{context}.proof"),
-        )
+    def _require_kaigi_exact_string(value: Any, *, context: str) -> str:
+        """Parse one non-empty response string without normalizing wire bytes."""
+
+        try:
+            return _require_exact_non_empty_string(value, context)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError(str(exc)) from exc
 
     @staticmethod
-    def _parse_rbc_merkle_proof(payload: Any, *, context: str) -> RbcMerkleProof:
-        record = ToriiClient._ensure_mapping(payload, context)
-        audit_path_value = record.get("audit_path") or []
-        if not isinstance(audit_path_value, list):
-            raise RuntimeError(f"{context}.audit_path must be a list")
-        audit_path: List[Optional[str]] = []
-        for index, entry in enumerate(audit_path_value):
-            if entry is None:
-                audit_path.append(None)
-            else:
-                audit_path.append(
-                    ToriiClient._require_hex_string(entry, f"{context}.audit_path[{index}]"),
-                )
-        depth_value = record.get("depth")
-        depth = None
-        if depth_value is not None:
-            depth = ToriiClient._coerce_unsigned(depth_value, f"{context}.depth")
-        return RbcMerkleProof(
-            leaf_index=ToriiClient._coerce_unsigned(record.get("leaf_index"), f"{context}.leaf_index"),
-            depth=depth,
-            audit_path=audit_path,
-        )
+    def _require_kaigi_canonical_account_id(value: Any, *, context: str) -> str:
+        """Require a canonical I105 account literal emitted by Torii."""
+
+        literal = ToriiClient._require_kaigi_exact_string(value, context=context)
+        if "@" in literal:
+            raise RuntimeError(f"{context} must be a canonical I105 account id")
+        try:
+            _decode_canonical_i105_string(literal)
+        except ValueError as exc:
+            raise RuntimeError(f"{context} must be a canonical I105 account id") from exc
+        return literal
+
+    @staticmethod
+    def _require_kaigi_lower_hex_32(value: Any, *, context: str) -> str:
+        """Require the exact lowercase 32-byte fingerprint spelling from Torii."""
+
+        literal = ToriiClient._require_kaigi_exact_string(value, context=context)
+        if re.fullmatch(r"[0-9a-f]{64}", literal) is None:
+            raise RuntimeError(
+                f"{context} must contain exactly 64 lowercase hex characters"
+            )
+        if bytes.fromhex(literal)[-1] & 1 != 1:
+            raise RuntimeError(f"{context} must set the Iroha Hash marker bit")
+        return literal
+
+    @staticmethod
+    def _decode_kaigi_exact_base64(value: Any, *, context: str) -> Tuple[str, bytes]:
+        """Decode one non-empty canonical standard-base64 response field."""
+
+        literal = ToriiClient._require_kaigi_exact_string(value, context=context)
+        if any(character.isspace() for character in literal):
+            raise RuntimeError(f"{context} must be exact standard-base64")
+        try:
+            decoded = base64.b64decode(literal, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise RuntimeError(f"{context} must be exact standard-base64") from exc
+        if not decoded or base64.b64encode(decoded).decode("ascii") != literal:
+            raise RuntimeError(f"{context} must be exact non-empty standard-base64")
+        return literal, decoded
+
+    @staticmethod
+    def _parse_kaigi_unsigned(value: Any, *, context: str) -> int:
+        """Parse an exact unsigned Kaigi JSON integer without coercion."""
+
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise RuntimeError(f"{context} must be an unsigned integer")
+        if not 0 <= value <= KAIGI_U64_MAX:
+            raise RuntimeError(f"{context} must fit in a u64")
+        return value
 
     @staticmethod
     def _parse_kaigi_relay_summary_list(
@@ -6274,47 +10208,81 @@ class ToriiClient:
         context: str,
     ) -> KaigiRelaySummaryList:
         record = ToriiClient._ensure_mapping(payload, context)
-        items_value = record.get("items") or []
+        ToriiClient._require_kaigi_fields(
+            record,
+            required=frozenset({"items", "total"}),
+            context=context,
+        )
+        items_value = record["items"]
         if not isinstance(items_value, list):
             raise RuntimeError(f"{context}.items must be a list")
+        if len(items_value) > KAIGI_RELAY_DIAGNOSTIC_MAX_RELAYS:
+            raise RuntimeError(
+                f"{context}.items exceeds the {KAIGI_RELAY_DIAGNOSTIC_MAX_RELAYS}-entry limit"
+            )
         items = [
             ToriiClient._parse_kaigi_relay_summary(entry, context=f"{context}.items[{index}]")
             for index, entry in enumerate(items_value)
         ]
-        total = record.get("total", len(items))
-        return KaigiRelaySummaryList(
-            total=ToriiClient._coerce_unsigned(total, f"{context}.total"),
-            items=items,
+        total = ToriiClient._parse_kaigi_unsigned(
+            record["total"],
+            context=f"{context}.total",
         )
+        if total != len(items):
+            raise RuntimeError(f"{context}.total must equal the number of items")
+        relay_ids = [item.relay_id for item in items]
+        if len(set(relay_ids)) != len(relay_ids):
+            raise RuntimeError(f"{context}.items contains duplicate relay ids")
+        return KaigiRelaySummaryList(total=total, items=items)
 
     @staticmethod
     def _parse_kaigi_relay_summary(payload: Any, *, context: str) -> KaigiRelaySummary:
         record = ToriiClient._ensure_mapping(payload, context)
-        relay_id = record.get("relay_id")
-        domain = record.get("domain")
-        bandwidth_value = record.get("bandwidth_class") or 0
-        fingerprint_value = record.get("hpke_fingerprint_hex")
-        status_value = record.get("status")
+        ToriiClient._require_kaigi_fields(
+            record,
+            required=_KAIGI_RELAY_SUMMARY_REQUIRED_FIELDS,
+            optional=_KAIGI_RELAY_SUMMARY_OPTIONAL_FIELDS,
+            context=context,
+        )
+        bandwidth_value = record["bandwidth_class"]
+        if isinstance(bandwidth_value, bool) or not isinstance(bandwidth_value, int):
+            raise RuntimeError(f"{context}.bandwidth_class must be an integer")
+        if not 1 <= bandwidth_value <= 0xFF:
+            raise RuntimeError(f"{context}.bandwidth_class must be within 1..=255")
+        has_status = "status" in record
+        has_reported_at = "reported_at_ms" in record
+        if has_status != has_reported_at:
+            raise RuntimeError(
+                f"{context}.status and reported_at_ms must be present together"
+            )
         status: Optional[str] = None
-        if status_value is not None:
-            status_literal = ToriiClient._require_non_empty_string(status_value, f"{context}.status").lower()
+        reported_at_ms: Optional[int] = None
+        if has_status:
+            status_literal = ToriiClient._require_kaigi_exact_string(
+                record["status"],
+                context=f"{context}.status",
+            )
             if status_literal not in _KAIGI_HEALTH_STATUSES:
                 raise RuntimeError(
                     f"{context}.status must be one of {sorted(_KAIGI_HEALTH_STATUSES)}"
                 )
             status = status_literal
-        reported_at = record.get("reported_at_ms")
-        reported_at_ms = (
-            ToriiClient._coerce_unsigned(reported_at, f"{context}.reported_at_ms")
-            if reported_at is not None
-            else None
-        )
+            reported_at_ms = ToriiClient._parse_kaigi_unsigned(
+                record["reported_at_ms"],
+                context=f"{context}.reported_at_ms",
+            )
         return KaigiRelaySummary(
-            relay_id=ToriiClient._require_non_empty_string(relay_id, f"{context}.relay_id"),
-            domain=ToriiClient._require_non_empty_string(domain, f"{context}.domain"),
-            bandwidth_class=ToriiClient._coerce_unsigned(bandwidth_value, f"{context}.bandwidth_class"),
-            hpke_fingerprint_hex=ToriiClient._normalize_hex_string(
-                ToriiClient._require_hex_string(fingerprint_value, f"{context}.hpke_fingerprint_hex"),
+            relay_id=ToriiClient._require_kaigi_canonical_account_id(
+                record["relay_id"],
+                context=f"{context}.relay_id",
+            ),
+            domain=ToriiClient._require_kaigi_exact_string(
+                record["domain"],
+                context=f"{context}.domain",
+            ),
+            bandwidth_class=bandwidth_value,
+            hpke_fingerprint_hex=ToriiClient._require_kaigi_lower_hex_32(
+                record["hpke_fingerprint_hex"],
                 context=f"{context}.hpke_fingerprint_hex",
             ),
             status=status,
@@ -6322,70 +10290,150 @@ class ToriiClient:
         )
 
     @staticmethod
-    def _parse_kaigi_relay_detail(payload: Mapping[str, Any], *, context: str) -> KaigiRelayDetail:
+    def _parse_kaigi_relay_detail(
+        payload: Mapping[str, Any],
+        *,
+        context: str,
+    ) -> KaigiRelayDetail:
         record = ToriiClient._ensure_mapping(payload, context)
-        relay_summary = ToriiClient._parse_kaigi_relay_summary(record.get("relay"), context=f"{context}.relay")
-        hpke_public_key = record.get("hpke_public_key_b64")
+        ToriiClient._require_kaigi_fields(
+            record,
+            required=frozenset({"relay", "hpke_public_key_b64"}),
+            optional=frozenset({"reported_call", "reported_by", "notes", "metrics"}),
+            context=context,
+        )
+        relay_summary = ToriiClient._parse_kaigi_relay_summary(
+            record.get("relay"),
+            context=f"{context}.relay",
+        )
+        hpke_public_key, hpke_bytes = ToriiClient._decode_kaigi_exact_base64(
+            record["hpke_public_key_b64"],
+            context=f"{context}.hpke_public_key_b64",
+        )
         reported_call_value = record.get("reported_call")
         metrics_value = record.get("metrics")
         reported_by_value = record.get("reported_by")
         notes_value = record.get("notes")
+        if "notes" in record:
+            if not isinstance(notes_value, str):
+                raise RuntimeError(f"{context}.notes must be a string")
+        if "reported_call" in record and not isinstance(reported_call_value, Mapping):
+            raise RuntimeError(f"{context}.reported_call must be an object")
+        if "metrics" in record and not isinstance(metrics_value, Mapping):
+            raise RuntimeError(f"{context}.metrics must be an object")
+        reported_by = (
+            ToriiClient._require_kaigi_canonical_account_id(
+                reported_by_value,
+                context=f"{context}.reported_by",
+            )
+            if "reported_by" in record
+            else None
+        )
+        expected_fingerprint = _iroha_hash_bytes(hpke_bytes).hex()
+        if relay_summary.hpke_fingerprint_hex != expected_fingerprint:
+            raise RuntimeError(
+                f"{context}.hpke_public_key_b64 does not match the relay fingerprint"
+            )
+        has_reported_call = "reported_call" in record
+        has_reported_by = "reported_by" in record
+        if has_reported_call != has_reported_by:
+            raise RuntimeError(
+                f"{context}.reported_call and reported_by must be present together"
+            )
+        has_feedback = relay_summary.status is not None
+        if has_feedback != has_reported_call:
+            raise RuntimeError(
+                f"{context} feedback fields must agree with the relay health summary"
+            )
+        if "notes" in record and not has_feedback:
+            raise RuntimeError(f"{context}.notes requires relay health feedback")
+        metrics = (
+            ToriiClient._parse_kaigi_relay_domain_metrics(
+                metrics_value,
+                context=f"{context}.metrics",
+            )
+            if "metrics" in record
+            else None
+        )
+        if metrics is not None and metrics.domain != relay_summary.domain:
+            raise RuntimeError(
+                f"{context}.metrics.domain must match the relay domain"
+            )
         return KaigiRelayDetail(
             relay=relay_summary,
-            hpke_public_key_b64=ToriiClient._require_non_empty_string(
-                hpke_public_key,
-                f"{context}.hpke_public_key_b64",
-            ),
+            hpke_public_key_b64=hpke_public_key,
             reported_call=ToriiClient._parse_kaigi_relay_reported_call(
                 reported_call_value,
                 context=f"{context}.reported_call",
             )
-            if reported_call_value is not None
+            if has_reported_call
             else None,
-            reported_by=ToriiClient._optional_string(reported_by_value, f"{context}.reported_by")
-            if reported_by_value is not None
-            else None,
-            notes=str(notes_value) if notes_value is not None else None,
-            metrics=ToriiClient._parse_kaigi_relay_domain_metrics(
-                metrics_value,
-                context=f"{context}.metrics",
-            )
-            if metrics_value is not None
-            else None,
+            reported_by=reported_by,
+            notes=notes_value,
+            metrics=metrics,
         )
 
     @staticmethod
-    def _parse_kaigi_relay_reported_call(payload: Any, *, context: str) -> KaigiRelayReportedCall:
+    def _parse_kaigi_relay_reported_call(
+        payload: Any,
+        *,
+        context: str,
+    ) -> KaigiRelayReportedCall:
         record = ToriiClient._ensure_mapping(payload, context)
-        domain = record.get("domain_id")
-        name = record.get("call_name")
+        ToriiClient._require_kaigi_fields(
+            record,
+            required=frozenset({"domain_id", "call_name"}),
+            context=context,
+        )
         return KaigiRelayReportedCall(
-            domain_id=ToriiClient._require_non_empty_string(domain, f"{context}.domain_id"),
-            call_name=ToriiClient._require_non_empty_string(name, f"{context}.call_name"),
+            domain_id=ToriiClient._require_kaigi_exact_string(
+                record["domain_id"],
+                context=f"{context}.domain_id",
+            ),
+            call_name=ToriiClient._require_kaigi_exact_string(
+                record["call_name"],
+                context=f"{context}.call_name",
+            ),
         )
 
     @staticmethod
-    def _parse_kaigi_relay_domain_metrics(payload: Any, *, context: str) -> KaigiRelayDomainMetrics:
+    def _parse_kaigi_relay_domain_metrics(
+        payload: Any,
+        *,
+        context: str,
+    ) -> KaigiRelayDomainMetrics:
         record = ToriiClient._ensure_mapping(payload, context)
-        domain = record.get("domain")
+        ToriiClient._require_kaigi_fields(
+            record,
+            required=frozenset(
+                {
+                    "domain",
+                    "registrations_total",
+                    "manifest_updates_total",
+                    "failovers_total",
+                    "health_reports_total",
+                }
+            ),
+            context=context,
+        )
+
+        def required_counter(name: str) -> int:
+            if name not in record:
+                raise RuntimeError(f"{context}.{name} is required")
+            return ToriiClient._parse_kaigi_unsigned(
+                record[name],
+                context=f"{context}.{name}",
+            )
+
         return KaigiRelayDomainMetrics(
-            domain=ToriiClient._require_non_empty_string(domain, f"{context}.domain"),
-            registrations_total=ToriiClient._coerce_unsigned(
-                record.get("registrations_total"),
-                f"{context}.registrations_total",
+            domain=ToriiClient._require_kaigi_exact_string(
+                record["domain"],
+                context=f"{context}.domain",
             ),
-            manifest_updates_total=ToriiClient._coerce_unsigned(
-                record.get("manifest_updates_total"),
-                f"{context}.manifest_updates_total",
-            ),
-            failovers_total=ToriiClient._coerce_unsigned(
-                record.get("failovers_total"),
-                f"{context}.failovers_total",
-            ),
-            health_reports_total=ToriiClient._coerce_unsigned(
-                record.get("health_reports_total"),
-                f"{context}.health_reports_total",
-            ),
+            registrations_total=required_counter("registrations_total"),
+            manifest_updates_total=required_counter("manifest_updates_total"),
+            failovers_total=required_counter("failovers_total"),
+            health_reports_total=required_counter("health_reports_total"),
         )
 
     @staticmethod
@@ -6395,196 +10443,111 @@ class ToriiClient:
         context: str,
     ) -> KaigiRelayHealthSnapshot:
         record = ToriiClient._ensure_mapping(payload, context)
-        domains_value = record.get("domains") or []
+        ToriiClient._require_kaigi_fields(
+            record,
+            required=frozenset(
+                {
+                    "healthy_total",
+                    "degraded_total",
+                    "unavailable_total",
+                    "reports_total",
+                    "registrations_total",
+                    "failovers_total",
+                    "domains",
+                }
+            ),
+            context=context,
+        )
+        domains_value = record["domains"]
         if not isinstance(domains_value, list):
             raise RuntimeError(f"{context}.domains must be a list")
+        if len(domains_value) > KAIGI_RELAY_DIAGNOSTIC_MAX_RELAYS:
+            raise RuntimeError(
+                f"{context}.domains exceeds the {KAIGI_RELAY_DIAGNOSTIC_MAX_RELAYS}-entry limit"
+            )
         domains = [
-            ToriiClient._parse_kaigi_relay_domain_metrics(entry, context=f"{context}.domains[{index}]")
+            ToriiClient._parse_kaigi_relay_domain_metrics(
+                entry,
+                context=f"{context}.domains[{index}]",
+            )
             for index, entry in enumerate(domains_value)
         ]
-        return KaigiRelayHealthSnapshot(
-            healthy_total=ToriiClient._coerce_unsigned(record.get("healthy_total"), f"{context}.healthy_total"),
-            degraded_total=ToriiClient._coerce_unsigned(record.get("degraded_total"), f"{context}.degraded_total"),
-            unavailable_total=ToriiClient._coerce_unsigned(
-                record.get("unavailable_total"),
-                f"{context}.unavailable_total",
-            ),
-            reports_total=ToriiClient._coerce_unsigned(record.get("reports_total"), f"{context}.reports_total"),
-            registrations_total=ToriiClient._coerce_unsigned(
-                record.get("registrations_total"),
-                f"{context}.registrations_total",
-            ),
-            failovers_total=ToriiClient._coerce_unsigned(record.get("failovers_total"), f"{context}.failovers_total"),
+        domain_ids = [entry.domain for entry in domains]
+        if len(set(domain_ids)) != len(domain_ids):
+            raise RuntimeError(f"{context}.domains contains duplicate domains")
+        if any(previous >= current for previous, current in zip(domain_ids, domain_ids[1:])):
+            raise RuntimeError(f"{context}.domains must be strictly sorted by domain")
+
+        def required_counter(name: str) -> int:
+            if name not in record:
+                raise RuntimeError(f"{context}.{name} is required")
+            return ToriiClient._parse_kaigi_unsigned(
+                record[name],
+                context=f"{context}.{name}",
+            )
+
+        snapshot = KaigiRelayHealthSnapshot(
+            healthy_total=required_counter("healthy_total"),
+            degraded_total=required_counter("degraded_total"),
+            unavailable_total=required_counter("unavailable_total"),
+            reports_total=required_counter("reports_total"),
+            registrations_total=required_counter("registrations_total"),
+            failovers_total=required_counter("failovers_total"),
             domains=domains,
         )
-
-    @staticmethod
-    def _parse_sumeragi_qc_entry(value: Any, *, context: str) -> SumeragiQcEntry:
-        record = ToriiClient._ensure_mapping(value, context)
-        height = ToriiClient._coerce_unsigned(record.get("height"), f"{context}.height")
-        view = ToriiClient._coerce_unsigned(record.get("view"), f"{context}.view")
-        subject_block_hash = record.get("subject_block_hash")
-        if subject_block_hash is not None and not isinstance(subject_block_hash, str):
-            raise RuntimeError(f"{context}.subject_block_hash must be a string or null")
-        return SumeragiQcEntry(height=height, view=view, subject_block_hash=subject_block_hash)
-
-    @staticmethod
-    def _parse_sumeragi_pacemaker(payload: Mapping[str, Any], *, context: str) -> SumeragiPacemakerSnapshot:
-        record = ToriiClient._ensure_mapping(payload, context)
-
-        def require_unsigned(key: str) -> int:
-            if key not in record:
-                raise RuntimeError(f"{context} missing `{key}`")
-            return ToriiClient._coerce_unsigned(record.get(key), f"{context}.{key}")
-
-        return SumeragiPacemakerSnapshot(
-            backoff_ms=require_unsigned("backoff_ms"),
-            rtt_floor_ms=require_unsigned("rtt_floor_ms"),
-            jitter_ms=require_unsigned("jitter_ms"),
-            backoff_multiplier=require_unsigned("backoff_multiplier"),
-            rtt_floor_multiplier=require_unsigned("rtt_floor_multiplier"),
-            max_backoff_ms=require_unsigned("max_backoff_ms"),
-            jitter_frac_permille=require_unsigned("jitter_frac_permille"),
-            round_elapsed_ms=require_unsigned("round_elapsed_ms"),
-            view_timeout_target_ms=require_unsigned("view_timeout_target_ms"),
-            view_timeout_remaining_ms=require_unsigned("view_timeout_remaining_ms"),
+        current_status_total = (
+            snapshot.healthy_total
+            + snapshot.degraded_total
+            + snapshot.unavailable_total
         )
-
-    @staticmethod
-    def _parse_sumeragi_phases(payload: Mapping[str, Any], *, context: str) -> SumeragiPhasesSnapshot:
-        record = ToriiClient._ensure_mapping(payload, context)
-
-        def require_unsigned(key: str) -> int:
-            if key not in record:
-                raise RuntimeError(f"{context} missing `{key}`")
-            return ToriiClient._coerce_unsigned(record.get(key), f"{context}.{key}")
-
-        ema = ToriiClient._parse_sumeragi_phases_ema(record.get("ema_ms"), context=f"{context}.ema_ms")
-        return SumeragiPhasesSnapshot(
-            propose_ms=require_unsigned("propose_ms"),
-            collect_da_ms=require_unsigned("collect_da_ms"),
-            collect_prevote_ms=require_unsigned("collect_prevote_ms"),
-            collect_precommit_ms=require_unsigned("collect_precommit_ms"),
-            collect_aggregator_ms=require_unsigned("collect_aggregator_ms"),
-            commit_ms=require_unsigned("commit_ms"),
-            pipeline_total_ms=require_unsigned("pipeline_total_ms"),
-            collect_aggregator_gossip_total=require_unsigned("collect_aggregator_gossip_total"),
-            block_created_dropped_by_lock_total=require_unsigned("block_created_dropped_by_lock_total"),
-            block_created_hint_mismatch_total=require_unsigned("block_created_hint_mismatch_total"),
-            block_created_proposal_mismatch_total=require_unsigned("block_created_proposal_mismatch_total"),
-            ema_ms=ema,
+        if current_status_total > KAIGI_RELAY_DIAGNOSTIC_MAX_RELAYS:
+            raise RuntimeError(
+                f"{context} current status totals exceed the relay diagnostic cap"
+            )
+        aggregate_checks = (
+            (
+                "reports_total",
+                snapshot.reports_total,
+                sum(entry.health_reports_total for entry in domains),
+            ),
+            (
+                "registrations_total",
+                snapshot.registrations_total,
+                sum(entry.registrations_total for entry in domains),
+            ),
+            (
+                "failovers_total",
+                snapshot.failovers_total,
+                sum(entry.failovers_total for entry in domains),
+            ),
         )
-
-    @staticmethod
-    def _parse_sumeragi_phases_ema(payload: Any, *, context: str) -> SumeragiPhasesEma:
-        record = ToriiClient._ensure_mapping(payload, context)
-
-        def require_unsigned(key: str) -> int:
-            if key not in record:
-                raise RuntimeError(f"{context} missing `{key}`")
-            return ToriiClient._coerce_unsigned(record.get(key), f"{context}.{key}")
-
-        return SumeragiPhasesEma(
-            propose_ms=require_unsigned("propose_ms"),
-            collect_da_ms=require_unsigned("collect_da_ms"),
-            collect_prevote_ms=require_unsigned("collect_prevote_ms"),
-            collect_precommit_ms=require_unsigned("collect_precommit_ms"),
-            collect_aggregator_ms=require_unsigned("collect_aggregator_ms"),
-            commit_ms=require_unsigned("commit_ms"),
-            pipeline_total_ms=require_unsigned("pipeline_total_ms"),
-        )
-
-    @staticmethod
-    def _parse_sumeragi_prf(payload: Any, *, context: str) -> SumeragiPrfContext:
-        record = ToriiClient._ensure_mapping(payload, context)
-        height = ToriiClient._coerce_unsigned(record.get("height"), f"{context}.height")
-        view = ToriiClient._coerce_unsigned(record.get("view"), f"{context}.view")
-        epoch_seed = record.get("epoch_seed")
-        if epoch_seed is not None and not isinstance(epoch_seed, str):
-            raise RuntimeError(f"{context}.epoch_seed must be a string or null")
-        return SumeragiPrfContext(height=height, view=view, epoch_seed=epoch_seed)
-
-    @staticmethod
-    def _parse_sumeragi_collectors(payload: Mapping[str, Any], *, context: str) -> SumeragiCollectorsSnapshot:
-        record = ToriiClient._ensure_mapping(payload, context)
-
-        def require_str(key: str) -> str:
-            value = record.get(key)
-            if not isinstance(value, str) or not value:
-                raise RuntimeError(f"{context}.{key} must be a non-empty string")
-            return value
-
-        def require_unsigned(key: str) -> int:
-            if key not in record:
-                raise RuntimeError(f"{context} missing `{key}`")
-            return ToriiClient._coerce_unsigned(record.get(key), f"{context}.{key}")
-
-        collectors_value = record.get("collectors") or []
-        if not isinstance(collectors_value, list):
-            raise RuntimeError(f"{context}.collectors must be a list")
-        collectors = [
-            ToriiClient._parse_sumeragi_collector_entry(entry, context=f"{context}.collectors[{index}]")
-            for index, entry in enumerate(collectors_value)
-        ]
-        epoch_seed = record.get("epoch_seed")
-        if epoch_seed is not None and not isinstance(epoch_seed, str):
-            raise RuntimeError(f"{context}.epoch_seed must be a string or null")
-        prf = ToriiClient._parse_sumeragi_prf(record.get("prf"), context=f"{context}.prf")
-        return SumeragiCollectorsSnapshot(
-            consensus_mode=require_str("consensus_mode"),
-            mode=require_str("mode"),
-            topology_len=require_unsigned("topology_len"),
-            min_votes_for_commit=require_unsigned("min_votes_for_commit"),
-            proxy_tail_index=require_unsigned("proxy_tail_index"),
-            height=require_unsigned("height"),
-            view=require_unsigned("view"),
-            collectors_k=require_unsigned("collectors_k"),
-            redundant_send_r=require_unsigned("redundant_send_r"),
-            epoch_seed=epoch_seed,
-            collectors=collectors,
-            prf=prf,
-        )
-
-    @staticmethod
-    def _parse_sumeragi_collector_entry(payload: Any, *, context: str) -> SumeragiCollectorEntry:
-        record = ToriiClient._ensure_mapping(payload, context)
-        index = ToriiClient._coerce_unsigned(record.get("index"), f"{context}.index")
-        peer_id = record.get("peer_id")
-        if not isinstance(peer_id, str) or not peer_id:
-            raise RuntimeError(f"{context}.peer_id must be a non-empty string")
-        return SumeragiCollectorEntry(index=index, peer_id=peer_id)
+        for field, actual, summed in aggregate_checks:
+            expected = min(summed, KAIGI_U64_MAX)
+            if actual != expected:
+                raise RuntimeError(
+                    f"{context}.{field} must equal the saturated domain total"
+                )
+        return snapshot
 
     @staticmethod
     def _parse_sumeragi_params(payload: Mapping[str, Any], *, context: str) -> SumeragiParamsSnapshot:
         record = ToriiClient._ensure_mapping(payload, context)
+        fields = ("block_cadence_ms", "max_clock_drift_ms", "chain_height")
+        unknown = sorted(set(record) - set(fields))
+        if unknown:
+            raise RuntimeError(f"{context} contains unsupported fields: {', '.join(unknown)}")
 
         def require_unsigned(key: str) -> int:
             if key not in record:
                 raise RuntimeError(f"{context} missing `{key}`")
             return ToriiClient._coerce_unsigned(record.get(key), f"{context}.{key}")
 
-        def require_bool(key: str) -> bool:
-            value = record.get(key)
-            if not isinstance(value, bool):
-                raise RuntimeError(f"{context}.{key} must be a boolean")
-            return value
-
-        next_mode_value = record.get("next_mode")
-        if next_mode_value is not None and not isinstance(next_mode_value, str):
-            raise RuntimeError(f"{context}.next_mode must be a string or null")
-
+        block_cadence_ms = require_unsigned("block_cadence_ms")
+        if block_cadence_ms == 0:
+            raise RuntimeError(f"{context}.block_cadence_ms must be nonzero")
         return SumeragiParamsSnapshot(
-            block_time_ms=require_unsigned("block_time_ms"),
-            commit_time_ms=require_unsigned("commit_time_ms"),
+            block_cadence_ms=block_cadence_ms,
             max_clock_drift_ms=require_unsigned("max_clock_drift_ms"),
-            collectors_k=require_unsigned("collectors_k"),
-            redundant_send_r=require_unsigned("redundant_send_r"),
-            da_enabled=require_bool("da_enabled"),
-            next_mode=next_mode_value,
-            mode_activation_height=ToriiClient._coerce_optional_unsigned(
-                record.get("mode_activation_height"),
-                context=f"{context}.mode_activation_height",
-            ),
             chain_height=require_unsigned("chain_height"),
         )
 
@@ -6721,22 +10684,23 @@ class ToriiClient:
         return result
 
     @staticmethod
-    def _stringify_amount(amount: Union[str, int]) -> str:
-        if isinstance(amount, int):
-            return str(amount)
-        if isinstance(amount, str):
-            trimmed = amount.strip()
-            if not trimmed:
-                raise ValueError("amount string cannot be empty")
-            return trimmed
-        raise TypeError("amount must be str or int")
-
-    @staticmethod
     def _coerce_unsigned(value: Any, context: str) -> int:
         result = ToriiClient._coerce_int(value, context)
         if result < 0:
             raise RuntimeError(f"{context} must be non-negative")
         return result
+
+    @staticmethod
+    def _require_wire_u64(value: Any, context: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise RuntimeError(f"{context} must be an unsigned 64-bit JSON integer")
+        if value < 0 or value > (1 << 64) - 1:
+            raise RuntimeError(f"{context} must be an unsigned 64-bit JSON integer")
+        return value
+
+    @staticmethod
+    def _quantity(value: Any, context: str) -> str:
+        return _canonical_quantity(value, context)
 
     @staticmethod
     def _require_hex_string(value: Any, context: str) -> str:
@@ -6775,27 +10739,106 @@ class ToriiClient:
             raise RuntimeError(f"{context} must contain valid hexadecimal characters") from exc
         return normalized
 
+    @classmethod
+    def _normalize_hex32_string(
+        cls,
+        value: Union[str, bytes, bytearray, memoryview],
+        *,
+        context: str,
+    ) -> str:
+        normalized = cls._normalize_hex_string(
+            value,
+            context=context,
+            expected_length=64,
+        )
+        if re.fullmatch(r"[0-9a-f]{64}", normalized) is None:
+            raise RuntimeError(f"{context} must contain exactly 64 hexadecimal characters")
+        return normalized
+
+    @staticmethod
+    def _require_hex_input(
+        value: Any,
+        context: str,
+    ) -> Union[str, bytes, bytearray, memoryview]:
+        if not isinstance(value, (str, bytes, bytearray, memoryview)):
+            raise RuntimeError(f"{context} must be bytes or hexadecimal text")
+        return value
+
+    @staticmethod
+    def _require_exact_lower_hex_string(
+        value: Any,
+        *,
+        context: str,
+        expected_length: int,
+    ) -> str:
+        if (
+            not isinstance(value, str)
+            or len(value) != expected_length
+            or re.fullmatch(r"[0-9a-f]+", value) is None
+        ):
+            raise RuntimeError(
+                f"{context} must be an exact lowercase {expected_length // 2}-byte hex string"
+            )
+        return value
+
+    @staticmethod
+    def _require_exact_signed_transaction_hash(value: Any, *, context: str) -> str:
+        if (
+            not isinstance(value, str)
+            or re.fullmatch(r"[0-9a-f]{63}[13579bdf]", value) is None
+        ):
+            raise RuntimeError(
+                f"{context} must match [0-9a-f]{{63}}[13579bdf] with the canonical "
+                "Iroha HashOf marker"
+            )
+        return value
+
+    _require_vpn_relay_id = staticmethod(_vpn_require_relay_id)
+    _require_vpn_trust_digest = staticmethod(_vpn_require_trust_digest)
+    _require_vpn_tls_server_name = staticmethod(_vpn_require_tls_server_name)
+    _require_vpn_relay_endpoint = staticmethod(_vpn_require_relay_endpoint)
+    _normalize_vpn_canonical_hex_input = staticmethod(
+        _vpn_normalize_canonical_hex_input
+    )
+
+    @staticmethod
+    def _require_exact_lower_even_hex_string(value: Any, *, context: str) -> str:
+        if (
+            not isinstance(value, str)
+            or not value
+            or len(value) % 2 != 0
+            or re.fullmatch(r"[0-9a-f]+", value) is None
+        ):
+            raise RuntimeError(
+                f"{context} must be an exact lowercase even-length hex string"
+            )
+        return value
+
+    @staticmethod
+    def _require_vpn_helper_ticket_hex(value: Any, *, context: str) -> str:
+        if (
+            not isinstance(value, str)
+            or len(value) != _VPN_HELPER_TICKET_HEX_LENGTH
+            or re.fullmatch(r"[0-9a-f]+", value) is None
+        ):
+            raise RuntimeError(
+                f"{context} must contain exactly {_VPN_HELPER_TICKET_HEX_LENGTH} lowercase "
+                f"hexadecimal characters ({_VPN_HELPER_TICKET_BYTES} bytes)"
+            )
+        return value
+
     @staticmethod
     def _normalize_uaid_literal(value: Any, *, context: str) -> str:
         if not isinstance(value, str):
             raise RuntimeError(f"{context} must be a UAID string")
-        literal = value.strip()
-        if not literal:
-            raise RuntimeError(f"{context} must be a UAID string")
-        if literal.lower().startswith("uaid:"):
-            hex_portion = literal[5:]
-        else:
-            hex_portion = literal
-        normalized = hex_portion.strip()
-        if len(normalized) != 64:
-            raise RuntimeError(f"{context} must contain 64 hex characters")
-        try:
-            bytes.fromhex(normalized)
-        except ValueError as exc:
-            raise RuntimeError(f"{context} must contain valid hexadecimal characters") from exc
-        if int(normalized[-1], 16) % 2 == 0:
+        literal = value
+        if re.fullmatch(r"uaid:[0-9a-f]{64}", literal) is None:
+            raise ValueError(
+                f"{context} must be an exact canonical uaid:<64 lowercase hex> literal"
+            )
+        if int(literal[-1], 16) % 2 == 0:
             raise RuntimeError(f"{context} must have least significant bit set to 1")
-        return f"uaid:{normalized.lower()}"
+        return literal
 
     @staticmethod
     def _require_string(value: Any, context: str) -> str:
@@ -6844,20 +10887,6 @@ class ToriiClient:
         raise RuntimeError(f"{context} must be an object")
 
     @staticmethod
-    def _reject_governance_public_input_key(
-        target: MutableMapping[str, Any],
-        key: str,
-        canonical_key: str,
-        *,
-        context: str,
-    ) -> None:
-        if key not in target:
-            return
-        raise RuntimeError(
-            f"{context} must use {canonical_key} (unsupported key {key})"
-        )
-
-    @staticmethod
     def _normalize_governance_public_hex_hint(
         target: MutableMapping[str, Any],
         key: str,
@@ -6903,6 +10932,42 @@ class ToriiClient:
         target[key] = raw.lower()
 
     @staticmethod
+    def _require_governance_selector_v1(value: Any, *, context: str) -> str:
+        if not isinstance(value, str):
+            raise RuntimeError(f"{context} must be a string")
+        try:
+            encoded = value.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise RuntimeError(
+                f"{context} must be a canonical governance selector V1"
+            ) from exc
+        if not encoded or len(encoded) > 128 or encoded[0] == ord("."):
+            raise RuntimeError(
+                f"{context} must be a canonical governance selector V1"
+            )
+        if any(
+            not (
+                ord("A") <= byte <= ord("Z")
+                or ord("a") <= byte <= ord("z")
+                or ord("0") <= byte <= ord("9")
+                or byte in b"-._~"
+            )
+            for byte in encoded
+        ):
+            raise RuntimeError(
+                f"{context} must be a canonical governance selector V1"
+            )
+        return value
+
+    @classmethod
+    def _require_governance_proposal_id_v1(cls, value: Any, *, context: str) -> str:
+        return cls._require_exact_lower_hex_string(
+            value,
+            context=context,
+            expected_length=64,
+        )
+
+    @staticmethod
     def _ensure_governance_lock_hints_complete(
         owner: Any,
         amount: Any,
@@ -6939,76 +11004,6 @@ class ToriiClient:
         except ValueError as exc:
             raise RuntimeError(f"{context}.owner must be a canonical I105 account id") from exc
 
-    @classmethod
-    def _normalize_governance_zk_public_inputs(
-        cls,
-        value: Optional[Mapping[str, Any]],
-        *,
-        context: str,
-    ) -> Optional[Dict[str, Any]]:
-        if value is None:
-            return None
-        if not isinstance(value, Mapping):
-            raise RuntimeError(f"{context} must be an object")
-        normalized = dict(value)
-        cls._reject_governance_public_input_key(
-            normalized,
-            "durationBlocks",
-            "duration_blocks",
-            context=context,
-        )
-        cls._reject_governance_public_input_key(
-            normalized,
-            "root_hint_hex",
-            "root_hint",
-            context=context,
-        )
-        cls._reject_governance_public_input_key(
-            normalized,
-            "rootHintHex",
-            "root_hint",
-            context=context,
-        )
-        cls._reject_governance_public_input_key(
-            normalized,
-            "rootHint",
-            "root_hint",
-            context=context,
-        )
-        cls._reject_governance_public_input_key(
-            normalized,
-            "nullifier_hex",
-            "nullifier",
-            context=context,
-        )
-        cls._reject_governance_public_input_key(
-            normalized,
-            "nullifierHex",
-            "nullifier",
-            context=context,
-        )
-        cls._normalize_governance_public_hex_hint(
-            normalized,
-            "root_hint",
-            context=context,
-        )
-        cls._normalize_governance_public_hex_hint(
-            normalized,
-            "nullifier",
-            context=context,
-        )
-        cls._ensure_governance_lock_hints_complete(
-            normalized.get("owner"),
-            normalized.get("amount"),
-            normalized.get("duration_blocks"),
-            context=context,
-        )
-        cls._ensure_governance_owner_canonical(
-            normalized.get("owner"),
-            context=context,
-        )
-        return normalized
-
     @staticmethod
     def _parse_string_list(value: Any, *, context: str) -> List[str]:
         if value is None:
@@ -7023,6 +11018,15 @@ class ToriiClient:
             if stripped:
                 result.append(stripped)
         return result
+
+    @staticmethod
+    def _parse_exact_string_list(value: Any, *, context: str) -> List[str]:
+        if not isinstance(value, list):
+            raise RuntimeError(f"{context} must be a list of strings")
+        return [
+            _require_exact_non_empty_string(entry, f"{context}[{index}]")
+            for index, entry in enumerate(value)
+        ]
 
     @staticmethod
     def _parse_int_list(value: Any, *, context: str) -> List[int]:
@@ -7067,890 +11071,6 @@ class ToriiClient:
             data_model_version=data_model_version,
             crypto=NodeCryptoCapabilities(sm=sm, curves=curves),
         )
-
-    @staticmethod
-    def _parse_mapping_list(value: Any, *, context: str) -> List[Mapping[str, Any]]:
-        if value is None:
-            return []
-        if not isinstance(value, list):
-            raise RuntimeError(f"{context} must be a list")
-        return [ToriiClient._ensure_mapping(entry, f"{context}[{index}]") for index, entry in enumerate(value)]
-
-    @staticmethod
-    def _require_choice(value: Any, *, allowed: set[str], context: str) -> str:
-        literal = ToriiClient._require_string(value, context)
-        if literal not in allowed:
-            allowed_sorted = ", ".join(sorted(allowed))
-            raise RuntimeError(f"{context} must be one of: {allowed_sorted}")
-        return literal
-
-    @staticmethod
-    def _parse_sccp_capabilities(payload: Mapping[str, Any], *, context: str) -> SccpCapabilities:
-        record = ToriiClient._ensure_mapping(payload, context)
-        codecs = [
-            ToriiClient._parse_sccp_codec_capability(entry, context=f"{context}.codecs[{index}]")
-            for index, entry in enumerate(
-                ToriiClient._parse_mapping_list(record.get("codecs"), context=f"{context}.codecs")
-            )
-        ]
-        counterparties = [
-            ToriiClient._parse_sccp_counterparty_capability(
-                entry,
-                context=f"{context}.counterparties[{index}]",
-            )
-            for index, entry in enumerate(
-                ToriiClient._parse_mapping_list(
-                    record.get("counterparties"),
-                    context=f"{context}.counterparties",
-                )
-            )
-        ]
-        return SccpCapabilities(
-            local_domain=ToriiClient._coerce_unsigned(record.get("local_domain"), f"{context}.local_domain"),
-            local_chain=ToriiClient._require_string(record.get("local_chain"), f"{context}.local_chain"),
-            proof_family=ToriiClient._require_string(record.get("proof_family"), f"{context}.proof_family"),
-            burn_bundle_path=ToriiClient._require_string(
-                record.get("burn_bundle_path"),
-                f"{context}.burn_bundle_path",
-            ),
-            governance_bundle_path=ToriiClient._require_string(
-                record.get("governance_bundle_path"),
-                f"{context}.governance_bundle_path",
-            ),
-            message_bundle_path=ToriiClient._require_string(
-                record.get("message_bundle_path"),
-                f"{context}.message_bundle_path",
-            ),
-            message_proof_path=ToriiClient._require_string(
-                record.get("message_proof_path"),
-                f"{context}.message_proof_path",
-            ),
-            message_job_path=ToriiClient._require_string(
-                record.get("message_job_path"),
-                f"{context}.message_job_path",
-            ),
-            proof_manifest_path=ToriiClient._require_string(
-                record.get("proof_manifest_path"),
-                f"{context}.proof_manifest_path",
-            ),
-            burn_registry_backend=ToriiClient._require_string(
-                record.get("burn_registry_backend"),
-                f"{context}.burn_registry_backend",
-            ),
-            governance_registry_backend=ToriiClient._require_string(
-                record.get("governance_registry_backend"),
-                f"{context}.governance_registry_backend",
-            ),
-            proof_submit_path=ToriiClient._coerce_optional_string(
-                record.get("proof_submit_path"),
-                context=f"{context}.proof_submit_path",
-            ),
-            message_submit_path=ToriiClient._coerce_optional_string(
-                record.get("message_submit_path"),
-                context=f"{context}.message_submit_path",
-            ),
-            message_payload_kinds=ToriiClient._parse_string_list(
-                record.get("message_payload_kinds"),
-                context=f"{context}.message_payload_kinds",
-            ),
-            codecs=codecs,
-            counterparties=counterparties,
-        )
-
-    @staticmethod
-    def _parse_sccp_codec_capability(value: Mapping[str, Any], *, context: str) -> SccpCodecCapability:
-        record = ToriiClient._ensure_mapping(value, context)
-        return SccpCodecCapability(
-            id=ToriiClient._coerce_unsigned(record.get("id"), f"{context}.id"),
-            key=ToriiClient._require_string(record.get("key"), f"{context}.key"),
-            description=ToriiClient._require_string(record.get("description"), f"{context}.description"),
-        )
-
-    @staticmethod
-    def _parse_sccp_counterparty_capability(
-        value: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> SccpCounterpartyCapability:
-        record = ToriiClient._ensure_mapping(value, context)
-        return SccpCounterpartyCapability(
-            domain=ToriiClient._coerce_unsigned(record.get("domain"), f"{context}.domain"),
-            chain=ToriiClient._require_string(record.get("chain"), f"{context}.chain"),
-            message_backend=ToriiClient._require_string(
-                record.get("message_backend"),
-                f"{context}.message_backend",
-            ),
-            registry_backend=ToriiClient._require_string(
-                record.get("registry_backend"),
-                f"{context}.registry_backend",
-            ),
-            counterparty_account_codec=ToriiClient._coerce_unsigned(
-                record.get("counterparty_account_codec"),
-                f"{context}.counterparty_account_codec",
-            ),
-            counterparty_account_codec_key=ToriiClient._require_string(
-                record.get("counterparty_account_codec_key"),
-                f"{context}.counterparty_account_codec_key",
-            ),
-        )
-
-    @staticmethod
-    def _parse_sccp_proof_manifests(
-        payload: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> SccpProofManifestSet:
-        record = ToriiClient._ensure_mapping(payload, context)
-        manifests = [
-            ToriiClient._parse_sccp_proof_manifest(entry, context=f"{context}.manifests[{index}]")
-            for index, entry in enumerate(
-                ToriiClient._parse_mapping_list(record.get("manifests"), context=f"{context}.manifests")
-            )
-        ]
-        return SccpProofManifestSet(
-            local_domain=ToriiClient._coerce_unsigned(record.get("local_domain"), f"{context}.local_domain"),
-            local_chain=ToriiClient._require_string(record.get("local_chain"), f"{context}.local_chain"),
-            proof_family=ToriiClient._require_string(record.get("proof_family"), f"{context}.proof_family"),
-            manifests=manifests,
-        )
-
-    @staticmethod
-    def _parse_sccp_proof_manifest(value: Mapping[str, Any], *, context: str) -> SccpProofManifest:
-        record = ToriiClient._ensure_mapping(value, context)
-        return SccpProofManifest(
-            version=ToriiClient._coerce_unsigned(record.get("version"), f"{context}.version"),
-            local_domain=ToriiClient._coerce_unsigned(record.get("local_domain"), f"{context}.local_domain"),
-            local_chain=ToriiClient._require_string(record.get("local_chain"), f"{context}.local_chain"),
-            counterparty_domain=ToriiClient._coerce_unsigned(
-                record.get("counterparty_domain"),
-                f"{context}.counterparty_domain",
-            ),
-            chain=ToriiClient._require_string(record.get("chain"), f"{context}.chain"),
-            proof_family=ToriiClient._require_string(record.get("proof_family"), f"{context}.proof_family"),
-            message_backend=ToriiClient._require_string(
-                record.get("message_backend"),
-                f"{context}.message_backend",
-            ),
-            registry_backend=ToriiClient._require_string(
-                record.get("registry_backend"),
-                f"{context}.registry_backend",
-            ),
-            counterparty_account_codec=ToriiClient._coerce_unsigned(
-                record.get("counterparty_account_codec"),
-                f"{context}.counterparty_account_codec",
-            ),
-            counterparty_account_codec_key=ToriiClient._require_string(
-                record.get("counterparty_account_codec_key"),
-                f"{context}.counterparty_account_codec_key",
-            ),
-            finality_model=ToriiClient._require_choice(
-                record.get("finality_model"),
-                allowed=SCCP_FINALITY_MODEL_VALUES,
-                context=f"{context}.finality_model",
-            ),
-            verifier_target=ToriiClient._require_choice(
-                record.get("verifier_target"),
-                allowed=SCCP_VERIFIER_TARGET_VALUES,
-                context=f"{context}.verifier_target",
-            ),
-            manifest_seed=ToriiClient._require_string(record.get("manifest_seed"), f"{context}.manifest_seed"),
-            required_public_inputs=ToriiClient._parse_string_list(
-                record.get("required_public_inputs"),
-                context=f"{context}.required_public_inputs",
-            ),
-            message_payload_kinds=ToriiClient._parse_string_list(
-                record.get("message_payload_kinds"),
-                context=f"{context}.message_payload_kinds",
-            ),
-            submission_template=ToriiClient._parse_sccp_counterparty_submission_template(
-                ToriiClient._ensure_mapping(
-                    record.get("submission_template"),
-                    f"{context}.submission_template",
-                ),
-                context=f"{context}.submission_template",
-            ),
-        )
-
-    @staticmethod
-    def _parse_sccp_message_proof_artifact(
-        payload: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> SccpMessageTransparentProofArtifact:
-        record = ToriiClient._ensure_mapping(payload, context)
-        artifact = SccpMessageTransparentProofArtifact(
-            version=ToriiClient._coerce_unsigned(record.get("version"), f"{context}.version"),
-            local_domain=ToriiClient._coerce_unsigned(record.get("local_domain"), f"{context}.local_domain"),
-            counterparty_domain=ToriiClient._coerce_unsigned(
-                record.get("counterparty_domain"),
-                f"{context}.counterparty_domain",
-            ),
-            proof_family=ToriiClient._require_string(record.get("proof_family"), f"{context}.proof_family"),
-            message_backend=ToriiClient._require_string(
-                record.get("message_backend"),
-                f"{context}.message_backend",
-            ),
-            registry_backend=ToriiClient._require_string(
-                record.get("registry_backend"),
-                f"{context}.registry_backend",
-            ),
-            manifest_seed=ToriiClient._require_string(record.get("manifest_seed"), f"{context}.manifest_seed"),
-            finality_model=ToriiClient._require_choice(
-                record.get("finality_model"),
-                allowed=SCCP_FINALITY_MODEL_VALUES,
-                context=f"{context}.finality_model",
-            ),
-            verifier_target=ToriiClient._require_choice(
-                record.get("verifier_target"),
-                allowed=SCCP_VERIFIER_TARGET_VALUES,
-                context=f"{context}.verifier_target",
-            ),
-            public_inputs=ToriiClient._parse_sccp_message_transparent_public_inputs(
-                ToriiClient._ensure_mapping(record.get("public_inputs"), f"{context}.public_inputs"),
-                context=f"{context}.public_inputs",
-            ),
-            proof_bytes=ToriiClient._require_hex_string(record.get("proof_bytes"), f"{context}.proof_bytes"),
-            submission_package=ToriiClient._parse_sccp_counterparty_submission_package(
-                ToriiClient._ensure_mapping(record.get("submission_package"), f"{context}.submission_package"),
-                context=f"{context}.submission_package",
-            ),
-            bundle=ToriiClient._parse_sccp_message_proof_bundle(
-                ToriiClient._ensure_mapping(record.get("bundle"), f"{context}.bundle"),
-                context=f"{context}.bundle",
-            ),
-        )
-        if artifact.bundle.commitment.message_id.lower() != artifact.public_inputs.message_id.lower():
-            raise RuntimeError(
-                f"{context}.bundle.commitment.message_id must match {context}.public_inputs.message_id"
-            )
-        if artifact.bundle.commitment.payload_hash.lower() != artifact.public_inputs.payload_hash.lower():
-            raise RuntimeError(
-                f"{context}.bundle.commitment.payload_hash must match {context}.public_inputs.payload_hash"
-            )
-        if artifact.bundle.commitment_root.lower() != artifact.public_inputs.commitment_root.lower():
-            raise RuntimeError(
-                f"{context}.bundle.commitment_root must match {context}.public_inputs.commitment_root"
-            )
-        return artifact
-
-    @staticmethod
-    def _parse_sccp_submission_argument(
-        payload: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> SccpSubmissionArgument:
-        record = ToriiClient._ensure_mapping(payload, context)
-        return SccpSubmissionArgument(
-            key=ToriiClient._require_string(record.get("key"), f"{context}.key"),
-            description=ToriiClient._require_string(
-                record.get("description"),
-                f"{context}.description",
-            ),
-        )
-
-    @staticmethod
-    def _parse_sccp_counterparty_submission_template(
-        payload: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> SccpCounterpartySubmissionTemplate:
-        record = ToriiClient._ensure_mapping(payload, context)
-        return SccpCounterpartySubmissionTemplate(
-            version=ToriiClient._coerce_unsigned(record.get("version"), f"{context}.version"),
-            encoding=ToriiClient._require_string(record.get("encoding"), f"{context}.encoding"),
-            submission_kind=ToriiClient._require_string(
-                record.get("submission_kind"),
-                f"{context}.submission_kind",
-            ),
-            verifier_entrypoint=ToriiClient._require_string(
-                record.get("verifier_entrypoint"),
-                f"{context}.verifier_entrypoint",
-            ),
-            required_arguments=[
-                ToriiClient._parse_sccp_submission_argument(
-                    entry,
-                    context=f"{context}.required_arguments[{index}]",
-                )
-                for index, entry in enumerate(
-                    ToriiClient._parse_mapping_list(
-                        record.get("required_arguments"),
-                        context=f"{context}.required_arguments",
-                    )
-                )
-            ],
-        )
-
-    @staticmethod
-    def _parse_sccp_submission_argument_value(
-        payload: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> SccpSubmissionArgumentValue:
-        record = ToriiClient._ensure_mapping(payload, context)
-        return SccpSubmissionArgumentValue(
-            key=ToriiClient._require_string(record.get("key"), f"{context}.key"),
-            encoding=ToriiClient._require_string(record.get("encoding"), f"{context}.encoding"),
-            bytes=ToriiClient._require_hex_string(record.get("bytes"), f"{context}.bytes"),
-        )
-
-    @staticmethod
-    def _parse_sccp_platform_submission_payload(
-        payload: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> SccpPlatformSubmissionPayload:
-        record = ToriiClient._ensure_mapping(payload, context)
-        kind = ToriiClient._require_string(record.get("platform"), f"{context}.platform")
-        body = ToriiClient._ensure_mapping(record.get("payload"), f"{context}.payload")
-        if kind in {"evm_contract_call", "tron_contract_call"}:
-            public_inputs = ToriiClient._ensure_mapping(
-                body.get("public_inputs"),
-                f"{context}.payload.public_inputs",
-            )
-            value = {
-                "proof_bytes": ToriiClient._require_hex_string(
-                    body.get("proof_bytes"),
-                    f"{context}.payload.proof_bytes",
-                ),
-                "public_inputs": {
-                    "message_id": ToriiClient._normalize_hex_string(
-                        public_inputs.get("message_id"),
-                        context=f"{context}.payload.public_inputs.message_id",
-                        expected_length=64,
-                    ),
-                    "payload_hash": ToriiClient._normalize_hex_string(
-                        public_inputs.get("payload_hash"),
-                        context=f"{context}.payload.public_inputs.payload_hash",
-                        expected_length=64,
-                    ),
-                    "target_domain_word": ToriiClient._normalize_hex_string(
-                        public_inputs.get("target_domain_word"),
-                        context=f"{context}.payload.public_inputs.target_domain_word",
-                        expected_length=64,
-                    ),
-                    "commitment_root": ToriiClient._normalize_hex_string(
-                        public_inputs.get("commitment_root"),
-                        context=f"{context}.payload.public_inputs.commitment_root",
-                        expected_length=64,
-                    ),
-                    "finality_height_word": ToriiClient._normalize_hex_string(
-                        public_inputs.get("finality_height_word"),
-                        context=f"{context}.payload.public_inputs.finality_height_word",
-                        expected_length=64,
-                    ),
-                    "finality_block_hash": ToriiClient._normalize_hex_string(
-                        public_inputs.get("finality_block_hash"),
-                        context=f"{context}.payload.public_inputs.finality_block_hash",
-                        expected_length=64,
-                    ),
-                },
-                "statement_hash": ToriiClient._normalize_hex_string(
-                    body.get("statement_hash"),
-                    context=f"{context}.payload.statement_hash",
-                    expected_length=64,
-                ),
-            }
-            return SccpPlatformSubmissionPayload(kind=kind, value=value)
-        if kind in {"solana_program_instruction", "substrate_runtime_call"}:
-            value = {
-                "proof_bytes": ToriiClient._require_hex_string(
-                    body.get("proof_bytes"),
-                    f"{context}.payload.proof_bytes",
-                ),
-                "public_inputs_bytes": ToriiClient._require_hex_string(
-                    body.get("public_inputs_bytes"),
-                    f"{context}.payload.public_inputs_bytes",
-                ),
-                "bundle_bytes": ToriiClient._require_hex_string(
-                    body.get("bundle_bytes"),
-                    f"{context}.payload.bundle_bytes",
-                ),
-            }
-            return SccpPlatformSubmissionPayload(kind=kind, value=value)
-        if kind == "ton_internal_message":
-            value = {
-                "proof_cell": ToriiClient._require_hex_string(
-                    body.get("proof_cell"),
-                    f"{context}.payload.proof_cell",
-                ),
-                "public_inputs_cell": ToriiClient._require_hex_string(
-                    body.get("public_inputs_cell"),
-                    f"{context}.payload.public_inputs_cell",
-                ),
-                "bundle_cell": ToriiClient._require_hex_string(
-                    body.get("bundle_cell"),
-                    f"{context}.payload.bundle_cell",
-                ),
-            }
-            return SccpPlatformSubmissionPayload(kind=kind, value=value)
-        raise RuntimeError(f"{context}.platform must be a supported SCCP platform payload")
-
-    @staticmethod
-    def _parse_sccp_counterparty_submission_package(
-        payload: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> SccpCounterpartySubmissionPackage:
-        record = ToriiClient._ensure_mapping(payload, context)
-        verifier_backend = ToriiClient._ensure_mapping(
-            record.get("verifier_backend"),
-            f"{context}.verifier_backend",
-        )
-        return SccpCounterpartySubmissionPackage(
-            version=ToriiClient._coerce_unsigned(record.get("version"), f"{context}.version"),
-            proof_family=ToriiClient._require_string(record.get("proof_family"), f"{context}.proof_family"),
-            verifier_backend_key=ToriiClient._require_string(
-                verifier_backend.get("key"),
-                f"{context}.verifier_backend.key",
-            ),
-            envelope_encoding=ToriiClient._require_string(
-                record.get("envelope_encoding"),
-                f"{context}.envelope_encoding",
-            ),
-            submission_kind=ToriiClient._require_string(
-                record.get("submission_kind"),
-                f"{context}.submission_kind",
-            ),
-            verifier_entrypoint=ToriiClient._require_string(
-                record.get("verifier_entrypoint"),
-                f"{context}.verifier_entrypoint",
-            ),
-            platform_payload=ToriiClient._parse_sccp_platform_submission_payload(
-                ToriiClient._ensure_mapping(record.get("platform_payload"), f"{context}.platform_payload"),
-                context=f"{context}.platform_payload",
-            ),
-            arguments=[
-                ToriiClient._parse_sccp_submission_argument_value(
-                    entry,
-                    context=f"{context}.arguments[{index}]",
-                )
-                for index, entry in enumerate(
-                    ToriiClient._parse_mapping_list(
-                        record.get("arguments"),
-                        context=f"{context}.arguments",
-                    )
-                )
-            ],
-            envelope_bytes=ToriiClient._require_hex_string(
-                record.get("envelope_bytes"),
-                f"{context}.envelope_bytes",
-            ),
-        )
-
-    @staticmethod
-    def _coerce_sccp_codec_scalar(value: Any, *, context: str) -> str:
-        if isinstance(value, (bytes, bytearray, memoryview)):
-            return bytes(value).hex()
-        if isinstance(value, (list, tuple)):
-            try:
-                return bytes(
-                    ToriiClient._coerce_unsigned(entry, f"{context}[{index}]")
-                    for index, entry in enumerate(value)
-                ).hex()
-            except ValueError as exc:
-                raise RuntimeError(f"{context} must contain byte values") from exc
-        if isinstance(value, str):
-            literal = value.strip()
-            if not literal:
-                raise RuntimeError(f"{context} must be a non-empty string")
-            if literal.startswith(("0x", "0X")):
-                literal = literal[2:]
-            if literal and all(ch in "0123456789abcdefABCDEF" for ch in literal):
-                return literal.lower()
-            return literal
-        raise RuntimeError(f"{context} must be bytes, a byte array, or a non-empty string")
-
-    @staticmethod
-    def _parse_sccp_normalized_codec_value(
-        payload: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> SccpNormalizedCodecValue:
-        record = ToriiClient._ensure_mapping(payload, context)
-        if len(record) != 1:
-            raise RuntimeError(f"{context} must contain exactly one SCCP codec variant")
-        kind, body = next(iter(record.items()))
-        body_record = ToriiClient._ensure_mapping(body, f"{context}.{kind}")
-        if kind == "TextUtf8":
-            return SccpNormalizedCodecValue(
-                kind=kind,
-                value=ToriiClient._require_string(body_record.get("value"), f"{context}.{kind}.value"),
-            )
-        if kind in {"EvmHex", "SolanaBase58"}:
-            return SccpNormalizedCodecValue(
-                kind=kind,
-                value=ToriiClient._coerce_sccp_codec_scalar(
-                    body_record.get("bytes"),
-                    context=f"{context}.{kind}.bytes",
-                ),
-            )
-        if kind == "TonRaw":
-            return SccpNormalizedCodecValue(
-                kind=kind,
-                value={
-                    "workchain": ToriiClient._coerce_int(
-                        body_record.get("workchain"),
-                        f"{context}.{kind}.workchain",
-                    ),
-                    "account": ToriiClient._coerce_sccp_codec_scalar(
-                        body_record.get("account"),
-                        context=f"{context}.{kind}.account",
-                    ),
-                },
-            )
-        if kind == "TronBase58Check":
-            return SccpNormalizedCodecValue(
-                kind=kind,
-                value=ToriiClient._coerce_sccp_codec_scalar(
-                    body_record.get("payload"),
-                    context=f"{context}.{kind}.payload",
-                ),
-            )
-        raise RuntimeError(f"{context} has unsupported SCCP codec variant {kind}")
-
-    @staticmethod
-    def _parse_sccp_payload_projection(
-        payload: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> SccpPayloadProjection:
-        record = ToriiClient._ensure_mapping(payload, context)
-        if len(record) != 1:
-            raise RuntimeError(f"{context} must contain exactly one SCCP payload projection variant")
-        kind, body = next(iter(record.items()))
-        body_record = ToriiClient._ensure_mapping(body, f"{context}.{kind}")
-
-        if kind == "AssetRegister":
-            value = {
-                "version": ToriiClient._coerce_unsigned(
-                    body_record.get("version"),
-                    f"{context}.{kind}.version",
-                ),
-                "target_domain": ToriiClient._coerce_unsigned(
-                    body_record.get("target_domain"),
-                    f"{context}.{kind}.target_domain",
-                ),
-                "home_domain": ToriiClient._coerce_unsigned(
-                    body_record.get("home_domain"),
-                    f"{context}.{kind}.home_domain",
-                ),
-                "nonce": ToriiClient._coerce_unsigned(
-                    body_record.get("nonce"),
-                    f"{context}.{kind}.nonce",
-                ),
-                "asset_id": ToriiClient._parse_sccp_normalized_codec_value(
-                    ToriiClient._ensure_mapping(
-                        body_record.get("asset_id"),
-                        f"{context}.{kind}.asset_id",
-                    ),
-                    context=f"{context}.{kind}.asset_id",
-                ),
-                "decimals": ToriiClient._coerce_unsigned(
-                    body_record.get("decimals"),
-                    f"{context}.{kind}.decimals",
-                ),
-            }
-            return SccpPayloadProjection(kind=kind, value=value)
-
-        if kind == "RouteActivate":
-            value = {
-                "version": ToriiClient._coerce_unsigned(
-                    body_record.get("version"),
-                    f"{context}.{kind}.version",
-                ),
-                "source_domain": ToriiClient._coerce_unsigned(
-                    body_record.get("source_domain"),
-                    f"{context}.{kind}.source_domain",
-                ),
-                "target_domain": ToriiClient._coerce_unsigned(
-                    body_record.get("target_domain"),
-                    f"{context}.{kind}.target_domain",
-                ),
-                "nonce": ToriiClient._coerce_unsigned(
-                    body_record.get("nonce"),
-                    f"{context}.{kind}.nonce",
-                ),
-                "asset_id": ToriiClient._parse_sccp_normalized_codec_value(
-                    ToriiClient._ensure_mapping(
-                        body_record.get("asset_id"),
-                        f"{context}.{kind}.asset_id",
-                    ),
-                    context=f"{context}.{kind}.asset_id",
-                ),
-                "route_id": ToriiClient._parse_sccp_normalized_codec_value(
-                    ToriiClient._ensure_mapping(
-                        body_record.get("route_id"),
-                        f"{context}.{kind}.route_id",
-                    ),
-                    context=f"{context}.{kind}.route_id",
-                ),
-            }
-            return SccpPayloadProjection(kind=kind, value=value)
-
-        if kind == "Transfer":
-            value = {
-                "version": ToriiClient._coerce_unsigned(
-                    body_record.get("version"),
-                    f"{context}.{kind}.version",
-                ),
-                "source_domain": ToriiClient._coerce_unsigned(
-                    body_record.get("source_domain"),
-                    f"{context}.{kind}.source_domain",
-                ),
-                "dest_domain": ToriiClient._coerce_unsigned(
-                    body_record.get("dest_domain"),
-                    f"{context}.{kind}.dest_domain",
-                ),
-                "nonce": ToriiClient._coerce_unsigned(
-                    body_record.get("nonce"),
-                    f"{context}.{kind}.nonce",
-                ),
-                "asset_home_domain": ToriiClient._coerce_unsigned(
-                    body_record.get("asset_home_domain"),
-                    f"{context}.{kind}.asset_home_domain",
-                ),
-                "asset_id": ToriiClient._parse_sccp_normalized_codec_value(
-                    ToriiClient._ensure_mapping(
-                        body_record.get("asset_id"),
-                        f"{context}.{kind}.asset_id",
-                    ),
-                    context=f"{context}.{kind}.asset_id",
-                ),
-                "amount": ToriiClient._coerce_unsigned(
-                    body_record.get("amount"),
-                    f"{context}.{kind}.amount",
-                ),
-                "sender": ToriiClient._parse_sccp_normalized_codec_value(
-                    ToriiClient._ensure_mapping(
-                        body_record.get("sender"),
-                        f"{context}.{kind}.sender",
-                    ),
-                    context=f"{context}.{kind}.sender",
-                ),
-                "recipient": ToriiClient._parse_sccp_normalized_codec_value(
-                    ToriiClient._ensure_mapping(
-                        body_record.get("recipient"),
-                        f"{context}.{kind}.recipient",
-                    ),
-                    context=f"{context}.{kind}.recipient",
-                ),
-                "route_id": ToriiClient._parse_sccp_normalized_codec_value(
-                    ToriiClient._ensure_mapping(
-                        body_record.get("route_id"),
-                        f"{context}.{kind}.route_id",
-                    ),
-                    context=f"{context}.{kind}.route_id",
-                ),
-            }
-            return SccpPayloadProjection(kind=kind, value=value)
-
-        raise RuntimeError(f"{context} has unsupported SCCP payload projection variant {kind}")
-
-    @staticmethod
-    def _parse_sccp_message_proof_job(
-        payload: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> SccpCounterpartyProofJob:
-        record = ToriiClient._ensure_mapping(payload, context)
-        chain_family = ToriiClient._require_choice(
-            record.get("chain_family"),
-            allowed=SCCP_CHAIN_FAMILY_VALUES,
-            context=f"{context}.chain_family",
-        )
-        job = SccpCounterpartyProofJob(
-            version=ToriiClient._coerce_unsigned(record.get("version"), f"{context}.version"),
-            chain_family=chain_family,
-            chain=ToriiClient._require_string(record.get("chain"), f"{context}.chain"),
-            local_domain=ToriiClient._coerce_unsigned(
-                record.get("local_domain"),
-                f"{context}.local_domain",
-            ),
-            counterparty_domain=ToriiClient._coerce_unsigned(
-                record.get("counterparty_domain"),
-                f"{context}.counterparty_domain",
-            ),
-            proof_family=ToriiClient._require_string(record.get("proof_family"), f"{context}.proof_family"),
-            message_backend=ToriiClient._require_string(
-                record.get("message_backend"),
-                f"{context}.message_backend",
-            ),
-            registry_backend=ToriiClient._require_string(
-                record.get("registry_backend"),
-                f"{context}.registry_backend",
-            ),
-            manifest_seed=ToriiClient._require_string(record.get("manifest_seed"), f"{context}.manifest_seed"),
-            finality_model=ToriiClient._require_choice(
-                record.get("finality_model"),
-                allowed=SCCP_FINALITY_MODEL_VALUES,
-                context=f"{context}.finality_model",
-            ),
-            verifier_target=ToriiClient._require_choice(
-                record.get("verifier_target"),
-                allowed=SCCP_VERIFIER_TARGET_VALUES,
-                context=f"{context}.verifier_target",
-            ),
-            public_inputs=ToriiClient._parse_sccp_message_transparent_public_inputs(
-                ToriiClient._ensure_mapping(record.get("public_inputs"), f"{context}.public_inputs"),
-                context=f"{context}.public_inputs",
-            ),
-            payload_kind=ToriiClient._require_string(record.get("payload_kind"), f"{context}.payload_kind"),
-            payload_projection=ToriiClient._parse_sccp_payload_projection(
-                ToriiClient._ensure_mapping(
-                    record.get("payload_projection"),
-                    f"{context}.payload_projection",
-                ),
-                context=f"{context}.payload_projection",
-            ),
-            submission_template=ToriiClient._parse_sccp_counterparty_submission_template(
-                ToriiClient._ensure_mapping(
-                    record.get("submission_template"),
-                    f"{context}.submission_template",
-                ),
-                context=f"{context}.submission_template",
-            ),
-            submission_package=ToriiClient._parse_sccp_counterparty_submission_package(
-                ToriiClient._ensure_mapping(
-                    record.get("submission_package"),
-                    f"{context}.submission_package",
-                ),
-                context=f"{context}.submission_package",
-            ),
-            bundle=ToriiClient._parse_sccp_message_proof_bundle(
-                ToriiClient._ensure_mapping(record.get("bundle"), f"{context}.bundle"),
-                context=f"{context}.bundle",
-            ),
-        )
-        if job.bundle.commitment.message_id != job.public_inputs.message_id:
-            raise RuntimeError(
-                f"{context}.bundle.commitment.message_id must match public_inputs.message_id"
-            )
-        if job.bundle.commitment.payload_hash != job.public_inputs.payload_hash:
-            raise RuntimeError(
-                f"{context}.bundle.commitment.payload_hash must match public_inputs.payload_hash"
-            )
-        if job.bundle.commitment_root != job.public_inputs.commitment_root:
-            raise RuntimeError(
-                f"{context}.bundle.commitment_root must match public_inputs.commitment_root"
-            )
-        return job
-
-    @staticmethod
-    def _parse_sccp_message_transparent_public_inputs(
-        value: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> SccpMessageTransparentPublicInputs:
-        record = ToriiClient._ensure_mapping(value, context)
-        return SccpMessageTransparentPublicInputs(
-            version=ToriiClient._coerce_unsigned(record.get("version"), f"{context}.version"),
-            message_id=ToriiClient._require_hex_string(record.get("message_id"), f"{context}.message_id"),
-            payload_hash=ToriiClient._require_hex_string(record.get("payload_hash"), f"{context}.payload_hash"),
-            target_domain=ToriiClient._coerce_unsigned(record.get("target_domain"), f"{context}.target_domain"),
-            commitment_root=ToriiClient._require_hex_string(
-                record.get("commitment_root"),
-                f"{context}.commitment_root",
-            ),
-            finality_height=ToriiClient._coerce_unsigned(
-                record.get("finality_height"),
-                f"{context}.finality_height",
-            ),
-            finality_block_hash=ToriiClient._require_hex_string(
-                record.get("finality_block_hash"),
-                f"{context}.finality_block_hash",
-            ),
-        )
-
-    @staticmethod
-    def _parse_sccp_message_proof_bundle(
-        value: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> SccpMessageProofBundle:
-        record = ToriiClient._ensure_mapping(value, context)
-        return SccpMessageProofBundle(
-            version=ToriiClient._coerce_unsigned(record.get("version"), f"{context}.version"),
-            commitment_root=ToriiClient._require_hex_string(
-                record.get("commitment_root"),
-                f"{context}.commitment_root",
-            ),
-            commitment=ToriiClient._parse_sccp_hub_commitment(
-                ToriiClient._ensure_mapping(record.get("commitment"), f"{context}.commitment"),
-                context=f"{context}.commitment",
-            ),
-            merkle_proof=ToriiClient._parse_sccp_merkle_proof(
-                ToriiClient._ensure_mapping(record.get("merkle_proof"), f"{context}.merkle_proof"),
-                context=f"{context}.merkle_proof",
-            ),
-            payload=ToriiClient._parse_sccp_payload_envelope(
-                record.get("payload"),
-                context=f"{context}.payload",
-            ),
-            finality_proof=ToriiClient._require_hex_string(
-                record.get("finality_proof"),
-                f"{context}.finality_proof",
-            ),
-        )
-
-    @staticmethod
-    def _parse_sccp_hub_commitment(value: Mapping[str, Any], *, context: str) -> SccpHubCommitment:
-        record = ToriiClient._ensure_mapping(value, context)
-        return SccpHubCommitment(
-            version=ToriiClient._coerce_unsigned(record.get("version"), f"{context}.version"),
-            kind=ToriiClient._require_choice(
-                record.get("kind"),
-                allowed=SCCP_HUB_MESSAGE_KIND_VALUES,
-                context=f"{context}.kind",
-            ),
-            target_domain=ToriiClient._coerce_unsigned(record.get("target_domain"), f"{context}.target_domain"),
-            message_id=ToriiClient._require_hex_string(record.get("message_id"), f"{context}.message_id"),
-            payload_hash=ToriiClient._require_hex_string(record.get("payload_hash"), f"{context}.payload_hash"),
-            parliament_certificate_hash=(
-                ToriiClient._require_hex_string(
-                    record.get("parliament_certificate_hash"),
-                    f"{context}.parliament_certificate_hash",
-                )
-                if record.get("parliament_certificate_hash") is not None
-                else None
-            ),
-        )
-
-    @staticmethod
-    def _parse_sccp_merkle_proof(value: Mapping[str, Any], *, context: str) -> SccpMerkleProof:
-        record = ToriiClient._ensure_mapping(value, context)
-        steps = [
-            ToriiClient._parse_sccp_merkle_step(step, context=f"{context}.steps[{index}]")
-            for index, step in enumerate(
-                ToriiClient._parse_mapping_list(record.get("steps"), context=f"{context}.steps")
-            )
-        ]
-        return SccpMerkleProof(steps=steps)
-
-    @staticmethod
-    def _parse_sccp_merkle_step(value: Mapping[str, Any], *, context: str) -> SccpMerkleStep:
-        record = ToriiClient._ensure_mapping(value, context)
-        sibling_is_left = record.get("sibling_is_left")
-        if not isinstance(sibling_is_left, bool):
-            raise RuntimeError(f"{context}.sibling_is_left must be a boolean")
-        return SccpMerkleStep(
-            sibling_hash=ToriiClient._require_hex_string(
-                record.get("sibling_hash"),
-                f"{context}.sibling_hash",
-            ),
-            sibling_is_left=sibling_is_left,
-        )
-
-    @staticmethod
-    def _parse_sccp_payload_envelope(value: Any, *, context: str) -> SccpPayloadEnvelope:
-        record = ToriiClient._ensure_mapping(value, context)
-        if len(record) != 1:
-            raise RuntimeError(f"{context} must contain exactly one SCCP payload variant")
-        kind, inner = next(iter(record.items()))
-        if kind not in SCCP_MESSAGE_PAYLOAD_KIND_VALUES:
-            allowed = ", ".join(sorted(SCCP_MESSAGE_PAYLOAD_KIND_VALUES))
-            raise RuntimeError(f"{context} must use one of: {allowed}")
-        payload_value = ToriiClient._ensure_mapping(inner, f"{context}.{kind}")
-        return SccpPayloadEnvelope(kind=kind, value=payload_value)
 
     @staticmethod
     def _parse_node_sm_capabilities(value: Any, *, context: str) -> NodeSmCapabilities:
@@ -8023,198 +11143,75 @@ class ToriiClient:
         )
 
     @staticmethod
-    def _parse_contract_deploy_contract_receipt(
-        payload: Mapping[str, Any],
+    def _parse_pipeline_status_response(
+        payload: Any,
         *,
         context: str,
-    ) -> ContractDeployContractReceipt:
+    ) -> PipelineTransactionStatusResponse:
         record = ToriiClient._ensure_mapping(payload, context)
-        tx_hash_hex_value = record.get("tx_hash_hex")
-        tx_hash_hex = None
-        if tx_hash_hex_value is not None:
-            tx_hash_hex = ToriiClient._normalize_hex_string(
-                tx_hash_hex_value,
-                context=f"{context}.tx_hash_hex",
-                expected_length=64,
-            )
-        deploy_nonce_value = record.get("deploy_nonce")
-        deploy_nonce = None
-        if deploy_nonce_value is not None:
-            deploy_nonce = ToriiClient._coerce_unsigned(
-                deploy_nonce_value,
-                f"{context}.deploy_nonce",
-            )
-        return ContractDeployContractReceipt(
-            name=ToriiClient._require_non_empty_string(record.get("name"), f"{context}.name"),
-            contract_alias=ToriiClient._coerce_optional_string(
-                record.get("contract_alias"),
-                context=f"{context}.contract_alias",
+        ToriiClient._validate_exact_fields(
+            record,
+            {"hash", "status", "scope", "resolved_from"},
+            context,
+        )
+        status_record = ToriiClient._ensure_mapping(record.get("status"), f"{context}.status")
+        ToriiClient._reject_unknown_fields(
+            status_record,
+            {"kind", "block_height"},
+            f"{context}.status",
+        )
+        if "kind" not in status_record:
+            raise RuntimeError(f"{context}.status is missing required field kind")
+        status_kind = _require_exact_non_empty_string(
+            status_record.get("kind"),
+            f"{context}.status.kind",
+        )
+        if status_kind not in {"Queued", "Approved", "Committed", "Applied", "Rejected", "Expired"}:
+            raise RuntimeError(f"{context}.status.kind is unsupported")
+        scope = record.get("scope")
+        if not isinstance(scope, str) or scope not in {"local", "global"}:
+            raise RuntimeError(f"{context}.scope is unsupported")
+        resolved_from = _require_exact_non_empty_string(
+            record.get("resolved_from"),
+            f"{context}.resolved_from",
+        )
+        if resolved_from not in {"cache", "queue", "state"}:
+            raise RuntimeError(f"{context}.resolved_from is unsupported")
+        block_height = None
+        if "block_height" in status_record:
+            raw_block_height = status_record["block_height"]
+            if (
+                isinstance(raw_block_height, bool)
+                or not isinstance(raw_block_height, int)
+                or raw_block_height <= 0
+            ):
+                raise RuntimeError(
+                    f"{context}.status.block_height must be a positive integer"
+                )
+            block_height = raw_block_height
+        return PipelineTransactionStatusResponse(
+            hash=ToriiClient._require_exact_signed_transaction_hash(
+                record.get("hash"),
+                context=f"{context}.hash",
             ),
-            contract_address=ToriiClient._coerce_optional_string(
-                record.get("contract_address"),
-                context=f"{context}.contract_address",
+            status=PipelineTransactionStatus(
+                kind=status_kind,
+                block_height=block_height,
             ),
-            previous_contract_address=ToriiClient._coerce_optional_string(
-                record.get("previous_contract_address"),
-                context=f"{context}.previous_contract_address",
-            ),
-            upgraded=bool(record.get("upgraded")),
-            dataspace=ToriiClient._coerce_optional_string(
-                record.get("dataspace"),
-                context=f"{context}.dataspace",
-            ),
-            deploy_nonce=deploy_nonce,
-            tx_hash_hex=tx_hash_hex,
-            code_hash_hex=ToriiClient._normalize_hex_string(
-                record.get("code_hash_hex"),
-                context=f"{context}.code_hash_hex",
-                expected_length=64,
-            ),
-            abi_hash_hex=ToriiClient._normalize_hex_string(
-                record.get("abi_hash_hex"),
-                context=f"{context}.abi_hash_hex",
-                expected_length=64,
-            ),
-            status=ToriiClient._require_non_empty_string(
-                record.get("status"),
-                f"{context}.status",
-            ),
+            scope=scope,
+            resolved_from=resolved_from,
         )
 
     @staticmethod
-    def _parse_contract_deploy_call_receipt(
-        payload: Mapping[str, Any],
+    def _parse_optional_pipeline_status_response(
+        payload: Any,
         *,
         context: str,
-    ) -> ContractDeployCallReceipt:
-        record = ToriiClient._ensure_mapping(payload, context)
-        tx_hash_hex_value = record.get("tx_hash_hex")
-        tx_hash_hex = None
-        if tx_hash_hex_value is not None:
-            tx_hash_hex = ToriiClient._normalize_hex_string(
-                tx_hash_hex_value,
-                context=f"{context}.tx_hash_hex",
-                expected_length=64,
-            )
-        return ContractDeployCallReceipt(
-            id=ToriiClient._require_non_empty_string(record.get("id"), f"{context}.id"),
-            contract_alias=ToriiClient._coerce_optional_string(
-                record.get("contract_alias"),
-                context=f"{context}.contract_alias",
-            ),
-            entrypoint=ToriiClient._coerce_optional_string(
-                record.get("entrypoint"),
-                context=f"{context}.entrypoint",
-            ),
-            tx_hash_hex=tx_hash_hex,
-            status=ToriiClient._require_non_empty_string(
-                record.get("status"),
-                f"{context}.status",
-            ),
-        )
+    ) -> Optional[PipelineTransactionStatusResponse]:
+        if payload is None:
+            return None
+        return ToriiClient._parse_pipeline_status_response(payload, context=context)
 
-    @staticmethod
-    def _parse_contract_deploy_assertion_receipt(
-        payload: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> ContractDeployAssertionReceipt:
-        record = ToriiClient._ensure_mapping(payload, context)
-        return ContractDeployAssertionReceipt(
-            id=ToriiClient._require_non_empty_string(record.get("id"), f"{context}.id"),
-            contract_alias=ToriiClient._coerce_optional_string(
-                record.get("contract_alias"),
-                context=f"{context}.contract_alias",
-            ),
-            entrypoint=ToriiClient._coerce_optional_string(
-                record.get("entrypoint"),
-                context=f"{context}.entrypoint",
-            ),
-            status=ToriiClient._require_non_empty_string(
-                record.get("status"),
-                f"{context}.status",
-            ),
-            actual_result=record.get("actual_result"),
-            expected_result=record.get("expected_result"),
-            error=ToriiClient._coerce_optional_string(
-                record.get("error"),
-                context=f"{context}.error",
-            ),
-        )
-
-    @staticmethod
-    def _parse_contract_deploy_response(
-        payload: Mapping[str, Any],
-        *,
-        context: str,
-    ) -> ContractDeployResponse:
-        record = ToriiClient._ensure_mapping(payload, context)
-        contracts = ToriiClient._ensure_list(
-            record.get("contracts"),
-            context=f"{context}.contracts",
-        )
-        init_calls = ToriiClient._ensure_list(
-            record.get("init_calls"),
-            context=f"{context}.init_calls",
-        )
-        assertions = ToriiClient._ensure_list(
-            record.get("assertions"),
-            context=f"{context}.assertions",
-        )
-        return ContractDeployResponse(
-            ok=bool(record.get("ok")),
-            bundle_name=ToriiClient._require_non_empty_string(
-                record.get("bundle_name"),
-                f"{context}.bundle_name",
-            ),
-            bundle_digest=ToriiClient._require_non_empty_string(
-                record.get("bundle_digest"),
-                f"{context}.bundle_digest",
-            ),
-            chain_fingerprint=ToriiClient._require_non_empty_string(
-                record.get("chain_fingerprint"),
-                f"{context}.chain_fingerprint",
-            ),
-            dry_run=bool(record.get("dry_run")),
-            completed_stages=ToriiClient._parse_string_list(
-                record.get("completed_stages"),
-                context=f"{context}.completed_stages",
-            ),
-            failure_point=ToriiClient._coerce_optional_string(
-                record.get("failure_point"),
-                context=f"{context}.failure_point",
-            ),
-            contracts=[
-                ToriiClient._parse_contract_deploy_contract_receipt(
-                    ToriiClient._ensure_mapping(
-                        item,
-                        f"{context}.contracts[{index}]",
-                    ),
-                    context=f"{context}.contracts[{index}]",
-                )
-                for index, item in enumerate(contracts)
-            ],
-            init_calls=[
-                ToriiClient._parse_contract_deploy_call_receipt(
-                    ToriiClient._ensure_mapping(
-                        item,
-                        f"{context}.init_calls[{index}]",
-                    ),
-                    context=f"{context}.init_calls[{index}]",
-                )
-                for index, item in enumerate(init_calls)
-            ],
-            assertions=[
-                ToriiClient._parse_contract_deploy_assertion_receipt(
-                    ToriiClient._ensure_mapping(
-                        item,
-                        f"{context}.assertions[{index}]",
-                    ),
-                    context=f"{context}.assertions[{index}]",
-                )
-                for index, item in enumerate(assertions)
-            ],
-        )
 
     @staticmethod
     def _parse_contract_call_response(
@@ -8223,55 +11220,350 @@ class ToriiClient:
         context: str,
     ) -> ContractCallResponse:
         record = ToriiClient._ensure_mapping(payload, context)
+        supported_fields = {
+            "ok",
+            "submitted",
+            "dataspace",
+            "contract_address",
+            "code_hash_hex",
+            "abi_hash_hex",
+            "creation_time_ms",
+            "transaction_ttl_ms",
+            "tx_hash_hex",
+            "pipeline_status",
+            "entrypoint_hash_hex",
+            "transaction_payload_b64",
+            "signing_message_b64",
+            "entrypoint",
+            "operation_receipt",
+        }
+        unknown_fields = set(record) - supported_fields
+        if unknown_fields:
+            raise RuntimeError(
+                f"{context} contains unsupported fields: "
+                f"{', '.join(sorted(unknown_fields))}"
+            )
+        ok_value = record.get("ok")
+        submitted_value = record.get("submitted")
+        if not isinstance(ok_value, bool):
+            raise RuntimeError(f"{context}.ok must be a boolean")
+        if not isinstance(submitted_value, bool):
+            raise RuntimeError(f"{context}.submitted must be a boolean")
         tx_hash_hex_value = record.get("tx_hash_hex")
         tx_hash_hex = None
         if tx_hash_hex_value is not None:
-            tx_hash_hex = ToriiClient._normalize_hex_string(
+            tx_hash_hex = ToriiClient._require_exact_signed_transaction_hash(
                 tx_hash_hex_value,
                 context=f"{context}.tx_hash_hex",
-                expected_length=64,
             )
+        entrypoint_hash_hex_value = record.get("entrypoint_hash_hex")
+        entrypoint_hash_hex = None
+        if entrypoint_hash_hex_value is not None:
+            entrypoint_hash_hex = ToriiClient._require_exact_signed_transaction_hash(
+                entrypoint_hash_hex_value,
+                context=f"{context}.entrypoint_hash_hex",
+            )
+        operation_receipt = ToriiClient._parse_contract_operation_receipt(
+            ToriiClient._ensure_mapping(
+                record.get("operation_receipt"),
+                f"{context}.operation_receipt",
+            ),
+            context=f"{context}.operation_receipt",
+        )
+
+        def optional_contract_address(value: Any) -> Optional[str]:
+            if value is None:
+                return None
+            try:
+                return _canonical_contract_address(
+                    value,
+                    f"{context}.contract_address",
+                )
+            except TypeError as exc:
+                raise RuntimeError(str(exc)) from exc
+
         return ContractCallResponse(
-            ok=bool(record.get("ok")),
-            submitted=bool(record.get("submitted")),
-            dataspace=ToriiClient._require_string(
+            ok=ok_value,
+            submitted=submitted_value,
+            dataspace=_require_exact_non_empty_string(
                 record.get("dataspace"),
                 f"{context}.dataspace",
             ),
-            code_hash_hex=ToriiClient._normalize_hex_string(
+            code_hash_hex=ToriiClient._require_exact_lower_hex_string(
                 record.get("code_hash_hex"),
                 context=f"{context}.code_hash_hex",
                 expected_length=64,
             ),
-            abi_hash_hex=ToriiClient._normalize_hex_string(
+            abi_hash_hex=ToriiClient._require_exact_lower_hex_string(
                 record.get("abi_hash_hex"),
                 context=f"{context}.abi_hash_hex",
                 expected_length=64,
             ),
-            creation_time_ms=ToriiClient._coerce_unsigned(
+            creation_time_ms=_require_u64(
                 record.get("creation_time_ms"),
                 f"{context}.creation_time_ms",
             ),
-            contract_address=ToriiClient._coerce_optional_string(
-                record.get("contract_address"),
-                context=f"{context}.contract_address",
-            ),
+            contract_address=optional_contract_address(record.get("contract_address")),
             tx_hash_hex=tx_hash_hex,
-            entrypoint=ToriiClient._coerce_optional_string(
+            pipeline_status=ToriiClient._parse_optional_pipeline_status_response(
+                record.get("pipeline_status"),
+                context=f"{context}.pipeline_status",
+            ),
+            entrypoint=_require_optional_exact_string(
                 record.get("entrypoint"),
-                context=f"{context}.entrypoint",
+                f"{context}.entrypoint",
             ),
-            transaction_scaffold_b64=ToriiClient._normalize_optional_base64_payload(
-                record.get("transaction_scaffold_b64"),
-                context=f"{context}.transaction_scaffold_b64",
+            transaction_ttl_ms=_require_optional_u64(
+                record.get("transaction_ttl_ms"),
+                f"{context}.transaction_ttl_ms",
             ),
-            signed_transaction_b64=ToriiClient._normalize_optional_base64_payload(
-                record.get("signed_transaction_b64"),
-                context=f"{context}.signed_transaction_b64",
+            entrypoint_hash_hex=entrypoint_hash_hex,
+            transaction_payload_b64=ToriiClient._normalize_optional_exact_base64_payload(
+                record.get("transaction_payload_b64"), f"{context}.transaction_payload_b64"
             ),
-            signing_message_b64=ToriiClient._normalize_optional_base64_payload(
-                record.get("signing_message_b64"),
-                context=f"{context}.signing_message_b64",
+            signing_message_b64=ToriiClient._normalize_optional_exact_base64_payload(
+                record.get("signing_message_b64"), f"{context}.signing_message_b64"
+            ),
+            operation_receipt=operation_receipt,
+        )
+
+    def _validate_contract_call_draft(
+        self,
+        response: ContractCallResponse,
+        *,
+        authority: str,
+        fee_payment: Mapping[str, Any],
+        draft_intent: Optional[ContractCallDraftIntent],
+        entrypoint: str,
+        contract_address: Optional[str],
+        contract_alias: Optional[str],
+        payload: Any,
+        creation_time_ms: Optional[int],
+        transaction_ttl_ms: Optional[int],
+    ) -> None:
+        """Fail closed unless a contract response is the requested unsigned draft."""
+
+        receipt = response.operation_receipt
+        if not response.ok or response.submitted:
+            raise RuntimeError(
+                "contract call response must be a successful unsubmitted draft"
+            )
+        if response.entrypoint_hash_hex is not None or response.pipeline_status is not None:
+            raise RuntimeError(
+                "contract call draft must not contain transaction submission state"
+            )
+        if not isinstance(draft_intent, ContractCallDraftIntent):
+            raise ValueError(
+                "unsigned contract calls require a caller-trusted ContractCallDraftIntent"
+            )
+        trusted_address = draft_intent.contract_address
+        trusted_code_hash = draft_intent.code_hash_hex
+        trusted_payload_digest = draft_intent.payload_digest_hex
+        if contract_address is not None and contract_address != trusted_address:
+            raise RuntimeError(
+                "contract call draft intent resolved address does not match the request"
+            )
+        if contract_alias is not None and response.dataspace != _contract_alias_dataspace(
+            contract_alias,
+            "contract call draft contract_alias",
+        ):
+            raise RuntimeError(
+                "contract call draft dataspace does not match the requested alias"
+            )
+        if response.transaction_ttl_ms != transaction_ttl_ms:
+            raise RuntimeError(
+                "contract call draft transaction_ttl_ms is not bound to the request"
+            )
+        if creation_time_ms is not None and response.creation_time_ms != creation_time_ms:
+            raise RuntimeError(
+                "contract call draft creation_time_ms is not bound to the request"
+            )
+        ToriiClient._normalize_transaction_response_pair(
+            response.transaction_payload_b64,
+            response.signing_message_b64,
+            submitted=response.submitted,
+            transaction_hash=response.tx_hash_hex,
+            context="contract call draft",
+        )
+        if response.transaction_payload_b64 is None:
+            raise RuntimeError("contract call draft omitted transaction_payload_b64")
+        if receipt.fee_payment is None or not self._fee_payment_selections_match(
+            receipt.fee_payment,
+            fee_payment,
+        ):
+            raise RuntimeError(
+                "contract call draft fee_payment changed the requested payer, "
+                "sponsor revision, or gas bound"
+            )
+        if receipt.gas_limit != receipt.fee_payment["value"]["gas_limit"]:
+            raise RuntimeError(
+                "contract call operation_receipt gas_limit does not match its fee_payment"
+            )
+        try:
+            bindings = _transaction_payload_bindings(
+                base64.b64decode(response.transaction_payload_b64, validate=True)
+            )
+        except RuntimeError as exc:
+            raise RuntimeError(
+                "contract call draft must contain one canonical transaction payload"
+            ) from exc
+        _validate_exact_unsigned_transaction_intent(
+            bindings,
+            signing_context=self._local_signing_context,
+            authority=authority,
+            creation_time_ms=response.creation_time_ms,
+            fee_payment=receipt.fee_payment,
+            executable_b64=draft_intent.executable_b64,
+            metadata_b64=draft_intent.metadata_b64,
+            # Public contract submissions require this signature-bound intent.
+            expected_ttl_ms=transaction_ttl_ms or 100_000,
+            context="contract call draft",
+
+        )
+        if (
+            response.entrypoint != entrypoint
+            or receipt.operation_kind != "contract_call"
+            or receipt.status != "pending_signature"
+            or receipt.transport != "torii"
+            or receipt.dataspace != response.dataspace
+            or receipt.contract_alias != contract_alias
+            or response.contract_address != trusted_address
+            or receipt.contract_address != trusted_address
+            or response.code_hash_hex != trusted_code_hash
+            or receipt.code_hash_hex != trusted_code_hash
+            or receipt.abi_hash_hex != response.abi_hash_hex
+            or receipt.entrypoint != entrypoint
+            or receipt.tx_hash_hex is not None
+            or receipt.entrypoint_hash_hex is not None
+            or receipt.gas_used is not None
+        ):
+            raise RuntimeError(
+                "contract call operation_receipt does not match the exact pending draft binding"
+            )
+        requested_payload_digest = contract_payload_digest_hex(payload)
+        if (
+            trusted_payload_digest != requested_payload_digest
+            or receipt.payload_digest_hex != trusted_payload_digest
+        ):
+            raise RuntimeError(
+                "contract call operation_receipt payload digest does not match the "
+                "exact request payload"
+            )
+
+    @staticmethod
+    def _parse_contract_operation_receipt(
+        payload: Mapping[str, Any],
+        *,
+        context: str,
+    ) -> ContractOperationReceipt:
+        record = ToriiClient._ensure_mapping(payload, context)
+        ToriiClient._reject_unknown_fields(
+            record,
+            {
+                "operation_kind",
+                "status",
+                "transport",
+                "dataspace",
+                "contract_alias",
+                "contract_address",
+                "code_hash_hex",
+                "abi_hash_hex",
+                "tx_hash_hex",
+                "entrypoint",
+                "entrypoint_hash_hex",
+                "gas_limit",
+                "gas_used",
+                "fee_payment",
+                "payload_digest_hex",
+            },
+            context,
+        )
+
+        def optional_hash(field: str) -> Optional[str]:
+            value = record.get(field)
+            if value is None:
+                return None
+            if field in {"tx_hash_hex", "entrypoint_hash_hex"}:
+                return ToriiClient._require_exact_signed_transaction_hash(
+                    value,
+                    context=f"{context}.{field}",
+                )
+            return ToriiClient._require_exact_lower_hex_string(
+                value,
+                context=f"{context}.{field}",
+                expected_length=64,
+            )
+
+        def optional_contract_address(value: Any) -> Optional[str]:
+            if value is None:
+                return None
+            try:
+                return _canonical_contract_address(
+                    value,
+                    f"{context}.contract_address",
+                )
+            except TypeError as exc:
+                raise RuntimeError(str(exc)) from exc
+
+        gas_limit = _require_optional_u64(
+            record.get("gas_limit"),
+            f"{context}.gas_limit",
+        )
+        if gas_limit is not None and gas_limit == 0:
+            raise RuntimeError(f"{context}.gas_limit must be positive")
+
+        return ContractOperationReceipt(
+            operation_kind=_require_exact_non_empty_string(
+                record.get("operation_kind"),
+                f"{context}.operation_kind",
+            ),
+            status=_require_exact_non_empty_string(
+                record.get("status"),
+                f"{context}.status",
+            ),
+            transport=_require_exact_non_empty_string(
+                record.get("transport"),
+                f"{context}.transport",
+            ),
+            dataspace=_require_exact_non_empty_string(
+                record.get("dataspace"),
+                f"{context}.dataspace",
+            ),
+            contract_alias=_require_optional_exact_string(
+                record.get("contract_alias"),
+                f"{context}.contract_alias",
+            ),
+            contract_address=optional_contract_address(
+                record.get("contract_address")
+            ),
+            code_hash_hex=optional_hash("code_hash_hex"),
+            abi_hash_hex=optional_hash("abi_hash_hex"),
+            tx_hash_hex=optional_hash("tx_hash_hex"),
+            entrypoint=_require_optional_exact_string(
+                record.get("entrypoint"),
+                f"{context}.entrypoint",
+            ),
+            entrypoint_hash_hex=optional_hash("entrypoint_hash_hex"),
+            gas_limit=gas_limit,
+            gas_used=_require_optional_u64(
+                record.get("gas_used"),
+                f"{context}.gas_used",
+            ),
+            fee_payment=(
+                ToriiClient._normalize_fee_payment_intent(
+                    ToriiClient._ensure_mapping(
+                        record.get("fee_payment"), f"{context}.fee_payment"
+                    ),
+                    context=f"{context}.fee_payment",
+                    require_gas_limit=True,
+                )
+                if record.get("fee_payment") is not None
+                else None
+            ),
+            payload_digest_hex=ToriiClient._require_exact_lower_hex_string(
+                record.get("payload_digest_hex"),
+                context=f"{context}.payload_digest_hex",
+                expected_length=64,
             ),
         )
 
@@ -8282,25 +11574,296 @@ class ToriiClient:
         context: str,
     ) -> GovernanceContractResponse:
         record = ToriiClient._ensure_mapping(payload, context)
-        code_hash_hex_value = record.get("code_hash_hex")
-        code_hash_hex = None
-        if code_hash_hex_value is not None:
-            code_hash_hex = ToriiClient._normalize_hex_string(
-                code_hash_hex_value,
-                context=f"{context}.code_hash_hex",
+        found = ToriiClient._coerce_bool(record.get("found"), f"{context}.found")
+        active = (
+            ToriiClient._coerce_bool(record.get("active"), f"{context}.active")
+            if found
+            else None
+        )
+        exact_fields = (
+            frozenset(
+                {
+                    "found",
+                    "contract_address",
+                    "contract_subject_account",
+                    "dataspace",
+                    "active",
+                    "lifecycle",
+                    "emergency_hold_active",
+                    "code_hash_hex",
+                    "abi_hash_hex",
+                    "public_entrypoints",
+                }
+            )
+            if active
+            else frozenset(
+                {
+                    "found",
+                    "contract_address",
+                    "contract_subject_account",
+                    "dataspace",
+                    "active",
+                    "lifecycle",
+                    "emergency_hold_active",
+                }
+            )
+            if found
+            else frozenset({"found", "contract_address", "dataspace"})
+        )
+        ToriiClient._require_kaigi_fields(
+            record,
+            required=exact_fields,
+            context=context,
+        )
+        contract_address = ToriiClient._require_kaigi_exact_string(
+            record.get("contract_address"), context=f"{context}.contract_address"
+        )
+        dataspace = ToriiClient._require_kaigi_exact_string(
+            record.get("dataspace"), context=f"{context}.dataspace"
+        )
+        contract_subject_account = (
+            ToriiClient._require_kaigi_canonical_account_id(
+                record.get("contract_subject_account"),
+                context=f"{context}.contract_subject_account",
+            )
+            if found
+            else None
+        )
+        lifecycle = (
+            ToriiClient._parse_governance_contract_lifecycle(
+                record["lifecycle"], context=f"{context}.lifecycle"
+            )
+            if found
+            else None
+        )
+        emergency_hold_active = (
+            ToriiClient._coerce_bool(
+                record["emergency_hold_active"], f"{context}.emergency_hold_active"
+            )
+            if found
+            else None
+        )
+
+        def optional_hash(field: str) -> Optional[str]:
+            value = record.get(field)
+            if value is None:
+                return None
+            return ToriiClient._require_exact_lower_hex_string(
+                value, context=f"{context}.{field}", expected_length=64
+            )
+
+        code_hash_hex = optional_hash("code_hash_hex") if active else None
+        abi_hash_hex = optional_hash("abi_hash_hex") if active else None
+        public_entrypoints_value = record.get("public_entrypoints")
+        public_entrypoints: Optional[List[str]] = None
+        if active:
+            if not isinstance(public_entrypoints_value, list):
+                raise RuntimeError(f"{context}.public_entrypoints must be an array")
+            public_entrypoints = [
+                ToriiClient._require_kaigi_exact_string(
+                    entry, context=f"{context}.public_entrypoints[{index}]"
+                )
+                for index, entry in enumerate(public_entrypoints_value)
+            ]
+            if not public_entrypoints:
+                raise RuntimeError(f"{context}.public_entrypoints must not be empty")
+            for index, entry in enumerate(public_entrypoints):
+                if re.fullmatch(r"[a-z][a-z0-9_]{0,127}", entry) is None:
+                    raise RuntimeError(
+                        f"{context}.public_entrypoints[{index}] must be a canonical public entrypoint name"
+                    )
+            if public_entrypoints != sorted(set(public_entrypoints)):
+                raise RuntimeError(
+                    f"{context}.public_entrypoints must be sorted and contain no duplicates"
+                )
+        if found:
+            assert active is not None
+            assert lifecycle is not None
+            assert emergency_hold_active is not None
+            if active:
+                if (
+                    code_hash_hex is None
+                    or abi_hash_hex is None
+                    or public_entrypoints is None
+                ):
+                    raise RuntimeError(
+                        f"{context} active response must contain all artifact fields"
+                    )
+                if lifecycle.active_code_hash_hex != code_hash_hex:
+                    raise RuntimeError(
+                        f"{context}.lifecycle.active_code_hash_hex must match code_hash_hex"
+                    )
+            elif lifecycle.active_code_hash_hex is not None:
+                raise RuntimeError(
+                    f"{context}.lifecycle.active_code_hash_hex must be null for an inactive contract"
+                )
+            if emergency_hold_active and lifecycle.emergency_hold is None:
+                raise RuntimeError(
+                    f"{context}.emergency_hold_active requires a retained emergency hold"
+                )
+        return GovernanceContractResponse(
+            found=found,
+            contract_address=contract_address,
+            contract_subject_account=contract_subject_account,
+            dataspace=dataspace,
+            active=active,
+            lifecycle=lifecycle,
+            emergency_hold_active=emergency_hold_active,
+            code_hash_hex=code_hash_hex,
+            abi_hash_hex=abi_hash_hex,
+            public_entrypoints=public_entrypoints,
+        )
+
+    @staticmethod
+    def _parse_governance_contract_lifecycle(
+        value: Any, *, context: str
+    ) -> GovernanceContractLifecycle:
+        record = ToriiClient._ensure_mapping(value, context)
+        ToriiClient._require_kaigi_fields(
+            record,
+            required=frozenset(
+                {
+                    "version",
+                    "origin",
+                    "origin_account",
+                    "origin_proposal_content_id_hex",
+                    "origin_governance_attempt_id_hex",
+                    "owner",
+                    "pending_owner",
+                    "parliament_delegated",
+                    "active_code_hash_hex",
+                    "revision",
+                    "emergency_hold",
+                }
+            ),
+            context=context,
+        )
+        version = ToriiClient._require_wire_u64(
+            record.get("version"), f"{context}.version"
+        )
+        if version != 1:
+            raise RuntimeError(f"{context}.version must be exactly 1")
+        origin = ToriiClient._require_kaigi_exact_string(
+            record.get("origin"), context=f"{context}.origin"
+        )
+        if origin not in {"direct", "parliament"}:
+            raise RuntimeError(f"{context}.origin must be direct or parliament")
+
+        def optional_hash(field: str) -> Optional[str]:
+            value = record.get(field)
+            if value is None:
+                return None
+            return ToriiClient._require_exact_lower_hex_string(
+                value, context=f"{context}.{field}", expected_length=64
+            )
+
+        revision = ToriiClient._require_wire_u64(
+            record.get("revision"), f"{context}.revision"
+        )
+        if revision == 0:
+            raise RuntimeError(f"{context}.revision must be positive")
+        emergency_hold = (
+            ToriiClient._parse_governance_contract_emergency_hold(
+                record["emergency_hold"], context=f"{context}.emergency_hold"
+            )
+            if record.get("emergency_hold") is not None
+            else None
+        )
+        origin_proposal_content_id_hex = optional_hash("origin_proposal_content_id_hex")
+        origin_governance_attempt_id_hex = optional_hash(
+            "origin_governance_attempt_id_hex"
+        )
+        if origin == "direct" and (
+            origin_proposal_content_id_hex is not None
+            or origin_governance_attempt_id_hex is not None
+        ):
+            raise RuntimeError(
+                f"{context} direct origin must not carry Parliament identifiers"
+            )
+        if origin == "parliament" and (
+            origin_proposal_content_id_hex is None
+            or origin_governance_attempt_id_hex is None
+        ):
+            raise RuntimeError(
+                f"{context} Parliament origin requires both governance identifiers"
+            )
+
+        def owner(field: str) -> str:
+            value = record.get(field)
+            if value == "parliament":
+                return "parliament"
+            return ToriiClient._require_kaigi_canonical_account_id(
+                value, context=f"{context}.{field}"
+            )
+
+        pending_owner = record.get("pending_owner")
+        return GovernanceContractLifecycle(
+            version=version,
+            origin=origin,
+            origin_account=ToriiClient._require_kaigi_canonical_account_id(
+                record.get("origin_account"), context=f"{context}.origin_account"
+            ),
+            origin_proposal_content_id_hex=origin_proposal_content_id_hex,
+            origin_governance_attempt_id_hex=origin_governance_attempt_id_hex,
+            owner=owner("owner"),
+            pending_owner=None if pending_owner is None else owner("pending_owner"),
+            parliament_delegated=ToriiClient._coerce_bool(
+                record.get("parliament_delegated"),
+                f"{context}.parliament_delegated",
+            ),
+            active_code_hash_hex=optional_hash("active_code_hash_hex"),
+            revision=revision,
+            emergency_hold=emergency_hold,
+        )
+
+    @staticmethod
+    def _parse_governance_contract_emergency_hold(
+        value: Any, *, context: str
+    ) -> GovernanceContractEmergencyHold:
+        record = ToriiClient._ensure_mapping(value, context)
+        ToriiClient._require_kaigi_fields(
+            record,
+            required=frozenset(
+                {
+                    "incident_digest_hex",
+                    "proposal_content_id_hex",
+                    "governance_attempt_id_hex",
+                    "reason",
+                    "imposed_at_height",
+                    "expires_at_height",
+                }
+            ),
+            context=context,
+        )
+        imposed_at_height = ToriiClient._require_wire_u64(
+            record.get("imposed_at_height"), f"{context}.imposed_at_height"
+        )
+        expires_at_height = ToriiClient._require_wire_u64(
+            record.get("expires_at_height"), f"{context}.expires_at_height"
+        )
+        if imposed_at_height == 0:
+            raise RuntimeError(f"{context}.imposed_at_height must be positive")
+        if expires_at_height <= imposed_at_height:
+            raise RuntimeError(
+                f"{context}.expires_at_height must follow imposed_at_height"
+            )
+
+        def required_hash(field: str) -> str:
+            return ToriiClient._require_exact_lower_hex_string(
+                record.get(field),
+                context=f"{context}.{field}",
                 expected_length=64,
             )
-        return GovernanceContractResponse(
-            found=bool(record.get("found")),
-            contract_address=ToriiClient._require_string(
-                record.get("contract_address"),
-                f"{context}.contract_address",
+
+        return GovernanceContractEmergencyHold(
+            incident_digest_hex=required_hash("incident_digest_hex"),
+            proposal_content_id_hex=required_hash("proposal_content_id_hex"),
+            governance_attempt_id_hex=required_hash("governance_attempt_id_hex"),
+            reason=ToriiClient._require_kaigi_exact_string(
+                record.get("reason"), context=f"{context}.reason"
             ),
-            dataspace=ToriiClient._coerce_optional_string(
-                record.get("dataspace"),
-                context=f"{context}.dataspace",
-            ),
-            code_hash_hex=code_hash_hex,
+            imposed_at_height=imposed_at_height,
+            expires_at_height=expires_at_height,
         )
 
     @staticmethod
@@ -8326,135 +11889,164 @@ class ToriiClient:
     @staticmethod
     def _parse_runtime_metrics(payload: Mapping[str, Any], *, context: str) -> RuntimeMetricsSnapshot:
         record = ToriiClient._ensure_mapping(payload, context)
-        abi_version = ToriiClient._coerce_unsigned(record.get("abi_version"), f"{context}.abi_version")
-        counters_record = ToriiClient._ensure_mapping(
-            record.get("upgrade_events_total", {}),
-            f"{context}.upgrade_events_total",
+        ToriiClient._validate_exact_fields(record, _RUNTIME_METRICS_FIELDS, context)
+        abi_version = ToriiClient._require_wire_u64(record["abi_version"], f"{context}.abi_version")
+        if not 1 <= abi_version <= 0xFFFF:
+            raise RuntimeError(f"{context}.abi_version must be a non-zero u16")
+        counters_context = f"{context}.upgrade_events_total"
+        counters = ToriiClient._ensure_mapping(record["upgrade_events_total"], counters_context)
+        ToriiClient._validate_exact_fields(
+            counters, _RUNTIME_UPGRADE_EVENT_COUNTER_FIELDS, counters_context
         )
-        proposed = ToriiClient._coerce_unsigned(
-            counters_record.get("proposed", 0),
-            f"{context}.upgrade_events_total.proposed",
-        )
-        activated = ToriiClient._coerce_unsigned(
-            counters_record.get("activated", 0),
-            f"{context}.upgrade_events_total.activated",
-        )
-        canceled = ToriiClient._coerce_unsigned(
-            counters_record.get("canceled", 0),
-            f"{context}.upgrade_events_total.canceled",
-        )
+
+        def counter(field: str) -> int:
+            return ToriiClient._require_wire_u64(counters[field], f"{counters_context}.{field}")
+
         return RuntimeMetricsSnapshot(
             abi_version=abi_version,
             upgrade_events_total=RuntimeUpgradeEventCounters(
-                proposed=proposed,
-                activated=activated,
-                canceled=canceled,
+                scheduled=counter("scheduled"),
+                activated=counter("activated"),
+                lapsed=counter("lapsed"),
+                canceled=counter("canceled"),
             ),
         )
 
     @staticmethod
-    def _parse_runtime_upgrade_item(value: Any, index: int, *, context: str) -> RuntimeUpgradeListItem:
-        record = ToriiClient._ensure_mapping(value, f"{context}[{index}]")
-        identifier_value = ToriiClient._require_string(
-            record.get("id_hex"),
-            f"{context}[{index}].id_hex",
-        )
-        identifier = ToriiClient._normalize_hex_string(
-            identifier_value,
-            context=f"{context}[{index}].id_hex",
-            expected_length=64,
-        )
-        record_payload = ToriiClient._ensure_mapping(
-            record.get("record"),
-            context=f"{context}[{index}].record",
-        )
-        normalized_record = ToriiClient._parse_runtime_upgrade_record(
-            record_payload,
-            context=f"{context}[{index}].record",
-        )
-        return RuntimeUpgradeListItem(id_hex=identifier, record=normalized_record)
-
-    @staticmethod
-    def _parse_runtime_upgrade_record(payload: Mapping[str, Any], *, context: str) -> RuntimeUpgradeRecord:
+    def _parse_runtime_upgrades_snapshot(
+        payload: Mapping[str, Any], *, context: str
+    ) -> RuntimeUpgradesSnapshot:
         record = ToriiClient._ensure_mapping(payload, context)
-        manifest = ToriiClient._parse_runtime_upgrade_manifest(record.get("manifest"), context=f"{context}.manifest")
-        status = ToriiClient._parse_runtime_upgrade_status(record.get("status"), context=f"{context}.status")
-        proposer = ToriiClient._require_string(record.get("proposer"), f"{context}.proposer")
-        created_height = ToriiClient._coerce_unsigned(
-            record.get("created_height"),
-            f"{context}.created_height",
-        )
-        return RuntimeUpgradeRecord(
-            manifest=manifest,
-            status=status,
-            proposer=proposer,
-            created_height=created_height,
-        )
-
-    @staticmethod
-    def _parse_runtime_upgrade_manifest(value: Any, *, context: str) -> RuntimeUpgradeManifest:
-        record = ToriiClient._ensure_mapping(value, context)
-        name = ToriiClient._require_string(record.get("name"), f"{context}.name")
-        description = ToriiClient._require_string(record.get("description"), f"{context}.description")
-        abi_version = ToriiClient._coerce_unsigned(
-            record.get("abi_version"),
-            f"{context}.abi_version",
-        )
-        if abi_version == 0:
-            raise RuntimeError(f"{context}.abi_version must be greater than zero")
-        abi_hash_value = ToriiClient._require_string(record.get("abi_hash"), f"{context}.abi_hash")
-        abi_hash = ToriiClient._normalize_hex_string(
-            abi_hash_value,
-            context=f"{context}.abi_hash",
+        ToriiClient._validate_exact_fields(record, _RUNTIME_UPGRADES_SNAPSHOT_FIELDS, context)
+        selection_id_hex = ToriiClient._require_exact_lower_hex_string(
+            record["selection_id_hex"],
+            context=f"{context}.selection_id_hex",
             expected_length=64,
         )
-        added_syscalls = ToriiClient._parse_int_list(
-            record.get("added_syscalls"),
-            context=f"{context}.added_syscalls",
+        selection = ToriiClient._ensure_mapping(record["selection"], f"{context}.selection")
+        committee_payload = record["committee"]
+        if not isinstance(committee_payload, list):
+            raise RuntimeError(f"{context}.committee must be a list")
+        committee: List[str] = []
+        for index, key in enumerate(committee_payload):
+            try:
+                literal, _ = decode_canonical_public_key_multihash(
+                    key, f"{context}.committee[{index}]"
+                )
+            except TypeError as exc:
+                raise RuntimeError(str(exc)) from exc
+            committee.append(literal)
+        committee_digest_hex = ToriiClient._require_exact_lower_hex_string(
+            record["committee_digest_hex"],
+            context=f"{context}.committee_digest_hex",
+            expected_length=64,
         )
-        added_pointer_types = ToriiClient._parse_int_list(
-            record.get("added_pointer_types"),
-            context=f"{context}.added_pointer_types",
-        )
-        start_height = ToriiClient._coerce_unsigned(
-            record.get("start_height"),
-            f"{context}.start_height",
-        )
-        end_height = ToriiClient._coerce_unsigned(
-            record.get("end_height"),
-            f"{context}.end_height",
-        )
-        if end_height <= start_height:
-            raise RuntimeError(f"{context}.end_height must be greater than start_height")
-        ToriiClient._validate_first_release_runtime_manifest(
-            abi_version=abi_version,
-            added_syscalls=added_syscalls,
-            added_pointer_types=added_pointer_types,
-            context=context,
-        )
-        return RuntimeUpgradeManifest(
-            name=name,
-            description=description,
-            abi_version=abi_version,
-            abi_hash_hex=abi_hash,
-            added_syscalls=added_syscalls,
-            added_pointer_types=added_pointer_types,
-            start_height=start_height,
-            end_height=end_height,
+        items_payload = record["items"]
+        if not isinstance(items_payload, list):
+            raise RuntimeError(f"{context}.items must be a list")
+        items = [
+            ToriiClient._parse_runtime_upgrade_item(entry, index, context=f"{context}.items")
+            for index, entry in enumerate(items_payload)
+        ]
+        for previous, current in pairwise(items):
+            if (previous.effective_height, previous.id_hex) >= (
+                current.effective_height,
+                current.id_hex,
+            ):
+                raise RuntimeError(
+                    f"{context}.items must be unique and ordered by effective height, then id"
+                )
+        return RuntimeUpgradesSnapshot(
+            selection_id_hex=selection_id_hex,
+            selection=dict(selection),
+            committee=committee,
+            committee_digest_hex=committee_digest_hex,
+            items=items,
         )
 
     @staticmethod
-    def _parse_runtime_upgrade_status(value: Any, *, context: str) -> RuntimeUpgradeStatus:
-        record = ToriiClient._ensure_mapping(value or {}, context)
-        if len(record) != 1:
-            raise RuntimeError(f"{context} must contain exactly one status entry")
-        kind, payload = next(iter(record.items()))
-        if kind in {"Proposed", "Canceled"}:
-            return RuntimeUpgradeStatus(kind=kind, activated_height=None)
-        if kind == "ActivatedAt":
-            height = ToriiClient._coerce_unsigned(payload, f"{context}.ActivatedAt")
-            return RuntimeUpgradeStatus(kind=kind, activated_height=height)
-        raise RuntimeError(f"{context} contains unsupported variant {kind}")
+    def _parse_runtime_upgrade_item(value: Any, index: int, *, context: str) -> RuntimeUpgradeListItem:
+        item_context = f"{context}[{index}]"
+        item = ToriiClient._ensure_mapping(value, item_context)
+        ToriiClient._validate_exact_fields(item, _RUNTIME_UPGRADE_ITEM_FIELDS, item_context)
+        identifier = ToriiClient._require_exact_lower_hex_string(
+            item["id_hex"],
+            context=f"{item_context}.id_hex",
+            expected_length=64,
+        )
+        record_context = f"{item_context}.record"
+        record = ToriiClient._ensure_mapping(item["record"], record_context)
+        ToriiClient._validate_exact_fields(
+            record, _RUNTIME_CHANGE_SET_RECORD_FIELDS, record_context
+        )
+        change_set_context = f"{record_context}.change_set"
+        change_set = ToriiClient._ensure_mapping(record["change_set"], change_set_context)
+        effective_height = ToriiClient._require_wire_u64(
+            change_set.get("effective_height"),
+            f"{change_set_context}.effective_height",
+        )
+        predecessor = ToriiClient._require_exact_lower_hex_string(
+            change_set.get("predecessor"),
+            context=f"{change_set_context}.predecessor",
+            expected_length=64,
+        )
+        successor = ToriiClient._require_exact_lower_hex_string(
+            change_set.get("successor"),
+            context=f"{change_set_context}.successor",
+            expected_length=64,
+        )
+        status = ToriiClient._parse_runtime_change_set_status(
+            record["status"], context=f"{record_context}.status"
+        )
+        notice = ToriiClient._parse_runtime_notice(
+            record["notice"], context=f"{record_context}.notice"
+        )
+        for field in ("proposed_ms", "approved_height", "approved_ms"):
+            ToriiClient._require_wire_u64(record[field], f"{record_context}.{field}")
+        attestations = record["attestations"]
+        if not isinstance(attestations, list) or not all(
+            isinstance(attestation, Mapping) for attestation in attestations
+        ):
+            raise RuntimeError(f"{record_context}.attestations must be a list of objects")
+        return RuntimeUpgradeListItem(
+            id_hex=identifier,
+            effective_height=effective_height,
+            predecessor_hex=predecessor,
+            successor_hex=successor,
+            status=status,
+            notice=notice,
+            record=dict(record),
+        )
+
+    @staticmethod
+    def _parse_runtime_change_set_status(value: Any, *, context: str) -> RuntimeChangeSetStatus:
+        record = ToriiClient._ensure_mapping(value, context)
+        kind = record.get("kind")
+        if kind == "Scheduled":
+            ToriiClient._reject_unknown_fields(record, ("kind", "content"), context)
+            if record.get("content") is not None:
+                raise RuntimeError(f"{context}.content must be null for Scheduled")
+            return RuntimeChangeSetStatus(kind=kind, height=None)
+        if kind in _RUNTIME_CHANGE_SET_HEIGHT_STATUSES:
+            ToriiClient._validate_exact_fields(record, ("kind", "content"), context)
+            height = ToriiClient._require_wire_u64(record["content"], f"{context}.content")
+            return RuntimeChangeSetStatus(kind=kind, height=height)
+        raise RuntimeError(
+            f"{context}.kind must be one of: Scheduled, "
+            + ", ".join(_RUNTIME_CHANGE_SET_HEIGHT_STATUSES)
+        )
+
+    @staticmethod
+    def _parse_runtime_notice(value: Any, *, context: str) -> RuntimeNotice:
+        record = ToriiClient._ensure_mapping(value, context)
+        ToriiClient._validate_exact_fields(record, _RUNTIME_NOTICE_FIELDS, context)
+        return RuntimeNotice(
+            blocks=ToriiClient._require_wire_u64(record["blocks"], f"{context}.blocks"),
+            ms=ToriiClient._require_wire_u64(record["ms"], f"{context}.ms"),
+            approval_cushion_ms=ToriiClient._require_wire_u64(
+                record["approval_cushion_ms"], f"{context}.approval_cushion_ms"
+            ),
+        )
 
     @staticmethod
     def _parse_runtime_upgrade_tx_response(payload: Mapping[str, Any], *, context: str) -> RuntimeUpgradeTxResponse:
@@ -8465,72 +12057,14 @@ class ToriiClient:
         tx_instructions = ToriiClient._parse_tx_instructions(record.get("tx_instructions"))
         return RuntimeUpgradeTxResponse(ok=ok_flag, tx_instructions=tx_instructions)
 
-    @staticmethod
-    def _normalize_runtime_manifest_payload(value: Mapping[str, Any], *, context: str) -> Dict[str, Any]:
-        record = ToriiClient._ensure_mapping(value, context)
-        name = ToriiClient._require_string(record.get("name"), f"{context}.name")
-        description = ToriiClient._require_string(record.get("description"), f"{context}.description")
-        abi_version_value = record.get("abi_version")
-        abi_hash_value = record.get("abi_hash")
-        if abi_version_value is None:
-            raise RuntimeError(f"{context}.abi_version is required")
-        if abi_hash_value is None:
-            raise RuntimeError(f"{context}.abi_hash is required")
-        start_value = record.get("start_height")
-        end_value = record.get("end_height")
-        if start_value is None or end_value is None:
-            raise RuntimeError(f"{context}.start_height and {context}.end_height are required")
-        start_height = ToriiClient._coerce_unsigned(start_value, f"{context}.start_height")
-        end_height = ToriiClient._coerce_unsigned(end_value, f"{context}.end_height")
-        if end_height <= start_height:
-            raise RuntimeError(f"{context}.end_height must be greater than start_height")
-        added_syscalls = ToriiClient._parse_int_list(
-            record.get("added_syscalls"),
-            context=f"{context}.added_syscalls",
-        )
-        added_pointer_types = ToriiClient._parse_int_list(
-            record.get("added_pointer_types"),
-            context=f"{context}.added_pointer_types",
-        )
-        abi_version = ToriiClient._coerce_unsigned(abi_version_value, f"{context}.abi_version")
-        if abi_version == 0:
-            raise RuntimeError(f"{context}.abi_version must be greater than zero")
-        ToriiClient._validate_first_release_runtime_manifest(
-            abi_version=abi_version,
-            added_syscalls=added_syscalls,
-            added_pointer_types=added_pointer_types,
-            context=context,
-        )
-        abi_hash = ToriiClient._normalize_hex_string(
-            abi_hash_value,
-            context=f"{context}.abi_hash",
-            expected_length=64,
-        )
-        return {
-            "name": name,
-            "description": description,
-            "abi_version": abi_version,
-            "abi_hash": abi_hash,
-            "added_syscalls": added_syscalls,
-            "added_pointer_types": added_pointer_types,
-            "start_height": start_height,
-            "end_height": end_height,
-        }
 
-    @staticmethod
-    def _validate_first_release_runtime_manifest(
-        *,
-        abi_version: int,
-        added_syscalls: list[int],
-        added_pointer_types: list[int],
-        context: str,
-    ) -> None:
-        if abi_version != 1:
-            raise RuntimeError(f"{context}.abi_version must be 1 in the first release")
-        if added_syscalls:
-            raise RuntimeError(f"{context}.added_syscalls must be empty in the first release")
-        if added_pointer_types:
-            raise RuntimeError(f"{context}.added_pointer_types must be empty in the first release")
+def validate_fee_quote_response_for_draft(
+    unsigned_payload: Mapping[str, Any],
+    response: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """Validate an exact V1 fee quote against the unsigned request payload."""
+
+    return ToriiClient._validate_fee_quote_response_for_draft(unsigned_payload, response)
 
 
 class _StatusMetricsState:
@@ -8549,72 +12083,10 @@ def _compute_status_metrics(
     previous: Optional[StatusPayload],
     current: StatusPayload,
 ) -> StatusMetrics:
-    queue_delta = 0 if previous is None else current.queue_size - previous.queue_size
-    da_delta = (
-        0
-        if previous is None
-        else max(0, current.da_reschedule_total - previous.da_reschedule_total)
-    )
-    approved_delta = (
-        0 if previous is None else max(0, current.txs_approved - previous.txs_approved)
-    )
-    rejected_delta = (
-        0 if previous is None else max(0, current.txs_rejected - previous.txs_rejected)
-    )
-    view_delta = (
-        0 if previous is None else max(0, current.view_changes - previous.view_changes)
-    )
-    has_activity = any(
-        value
-        for value in (
-            queue_delta,
-            da_delta,
-            approved_delta,
-            rejected_delta,
-            view_delta,
-        )
-    )
-    return StatusMetrics(
-        commit_latency_ms=current.commit_time_ms,
-        queue_size=current.queue_size,
-        queue_delta=queue_delta,
-        da_reschedule_delta=da_delta,
-        tx_approved_delta=approved_delta,
-        tx_rejected_delta=rejected_delta,
-        view_change_delta=view_delta,
-        has_activity=bool(has_activity),
-    )
+    return StatusMetrics(**_compute_status_metric_values(previous, current))
 
 
 def _monotonic_millis() -> float:
     """Return a monotonic timestamp in milliseconds."""
 
     return time.perf_counter() * 1000.0
-
-
-_FILTER_MAPPING: Dict[str, str] = {
-    "ok_only": "ok_only",
-    "failed_only": "failed_only",
-    "errors_only": "errors_only",
-    "content_type": "content_type",
-    "has_tag": "has_tag",
-    "limit": "limit",
-    "since_ms": "since_ms",
-    "before_ms": "before_ms",
-    "ids_only": "ids_only",
-    "order": "order",
-    "offset": "offset",
-    "latest": "latest",
-    "messages_only": "messages_only",
-    "id": "id",
-}
-
-_SUBSCRIPTION_STATUSES = frozenset(
-    {
-        "active",
-        "paused",
-        "past_due",
-        "canceled",
-        "suspended",
-    }
-)

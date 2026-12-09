@@ -46,7 +46,7 @@ final class AccountAddressFixtureTests: XCTestCase {
         if let info = try address.multisigPolicyInfo(), vector.category == "multisig" {
             try assertMultisig(vector, info: info)
         } else if vector.category == "multisig" {
-            throw XCTSkip("\(vector.caseId): multisig controller unavailable in this environment")
+            XCTFail("\(vector.caseId): multisig controller unavailable in this environment")
         }
     }
 
@@ -140,8 +140,6 @@ private struct AccountAddressNegativeCase: Decodable {
                 return AccountAddressError.invalidI105Char("0").code
             case "UnexpectedNetworkPrefix":
                 return AccountAddressError.unexpectedNetworkPrefix(expected: expected ?? 0, found: found ?? 0).code
-            case "InvalidHexAddress":
-                return AccountAddressError.invalidHexAddress.code
             case "UnexpectedTrailingBytes":
                 return AccountAddressError.unexpectedTrailingBytes.code
             case "InvalidLength":

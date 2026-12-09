@@ -1,20 +1,39 @@
 pub mod peers;
-
 /// Record an API hit for Torii endpoints when telemetry is enabled.
-/// This is a no-op placeholder until dedicated metrics are wired.
 #[cfg(all(feature = "app_api", feature = "telemetry"))]
-pub fn report_torii_api_hit(
-    telemetry: &crate::routing::MaybeTelemetry,
-    _api_token: &str,
-    _endpoint: &str,
-) {
-    telemetry.with_metrics(|_metrics| {});
+pub fn report_torii_api_hit(telemetry: &crate::routing::MaybeTelemetry, endpoint: &str) {
+    telemetry.with_metrics(|metrics| {
+        metrics.inc_torii_api_token_hit(endpoint, "present");
+    });
 }
-
 #[cfg(not(all(feature = "app_api", feature = "telemetry")))]
-pub fn report_torii_api_hit(
-    _telemetry: &crate::routing::MaybeTelemetry,
-    _api_token: &str,
-    _endpoint: &str,
-) {
+pub fn report_torii_api_hit(_telemetry: &crate::routing::MaybeTelemetry, _endpoint: &str) {}
+#[cfg(all(test, feature = "app_api", feature = "telemetry"))]
+mod tests {
+    use super::*;
+    use iroha_config::parameters::actual::TelemetryProfile;
+    use iroha_core::telemetry::Telemetry;
+    use iroha_telemetry::metrics::Metrics;
+    use std::sync::Arc;
+    #[test]
+    fn api_hits_increment_without_exporting_token_material() {
+        let metrics = Arc::new(Metrics::default());
+        let telemetry = Telemetry::new(Arc::clone(&metrics), true);
+        let gate =
+            crate::routing::MaybeTelemetry::from_profile(Some(telemetry), TelemetryProfile::Full);
+        let token = "top-secret-token";
+        report_torii_api_hit(&gate, "v1/sccp/capabilities");
+        assert_eq!(
+            metrics
+                .torii_api_token_hits_total
+                .with_label_values(&["v1/sccp/capabilities", "present"])
+                .get(),
+            1
+        );
+        let exported = metrics.try_to_string().expect("metrics should serialize");
+        assert!(
+            !exported.contains(token),
+            "metrics output must not expose raw API token material"
+        );
+    }
 }

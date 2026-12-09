@@ -21,6 +21,7 @@ public final class HttpClientRejectCodeOkHttpTests {
   @Test
   public void okHttpTransportSurfacesRejectHeader() throws Exception {
     try (MockWebServer server = new MockWebServer()) {
+      server.enqueue(TransactionCompatibilityTestSupport.compatibleCapabilitiesResponse());
       server.enqueue(
           new MockResponse()
               .setResponseCode(400)
@@ -45,24 +46,33 @@ public final class HttpClientRejectCodeOkHttpTests {
       assertEquals(400, response.statusCode());
       assertEquals("PRTRY:TX_SIGNATURE_MISSING", response.rejectCode().orElse(null));
 
+      final RecordedRequest capabilities = server.takeRequest(1, TimeUnit.SECONDS);
+      TransactionCompatibilityTestSupport.assertCompatibleCapabilitiesRequest(capabilities);
       final RecordedRequest recorded = server.takeRequest(1, TimeUnit.SECONDS);
       assertNotNull("mock server must observe submission", recorded);
-      assertEquals("/transaction", recorded.getPath());
+      assertEquals("POST", recorded.getMethod());
+      assertEquals("/v1/pipeline/transactions", recorded.getPath());
     }
   }
 
   private static SignedTransaction sampleTransaction(final byte seed) {
     final TransactionPayload payload =
         TransactionPayload.builder()
-            .setChainId(String.format("%08x", seed))
-            .setAuthority("sorauﾛ1Npﾃﾕヱﾇq11pｳﾘ2ｱ5ﾇｦiCJKjRﾔzｷNMNﾆｹﾕPCｳﾙFvｵE9LBLB")
+            .setFeePayment(
+                org.hyperledger.iroha.android.model.FeePaymentIntent.authority(
+                    java.util.Collections.emptyList(), 1L))
+            .setNetworkId(
+                org.hyperledger.iroha.android.testing.TestNetworkIds.fromSeed(seed & 0xffL))
+            .setAuthority("sorauﾛ1PﾉｳﾇmEｴWｵebHﾑ6ﾔﾙｲヰiwuCWErJ7uｽoPGｱﾔnjﾑKﾋTCW2PV")
             .setCreationTimeMs(1_700_000_000_000L + (seed & 0xFF))
             .setInstructionBytes(new byte[] {seed, (byte) (seed + 1)})
             .setTimeToLiveMs(5_000L)
             .setNonce((seed & 0xFF) + 1)
             .setMetadata(Map.of("note", "tx-" + seed))
             .build();
-    final NoritoJavaCodecAdapter codec = new NoritoJavaCodecAdapter();
+    final NoritoJavaCodecAdapter codec =
+        new NoritoJavaCodecAdapter(
+            org.hyperledger.iroha.android.address.AccountAddress.DEFAULT_I105_DISCRIMINANT);
     final byte[] encoded;
     try {
       encoded = codec.encodeTransaction(payload);

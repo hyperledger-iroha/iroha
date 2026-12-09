@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import os
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Type, Union
 from urllib.parse import ParseResult, parse_qs, urlencode, urlparse
 
-from ._native import load_crypto_extension
+from iroha_native import load_crypto_extension
+
+from .crypto import NetworkId, _require_network_id
 
 __all__ = [
     "ConnectUri",
@@ -44,8 +47,10 @@ __all__ = [
     "ConnectSession",
     "encode_connect_frame",
     "decode_connect_frame",
-    "derive_connect_direction_keys",
+    "encapsulate_connect_keys",
+    "decapsulate_connect_keys",
     "build_connect_approve_preimage",
+    "verify_connect_approval_signature",
     "generate_connect_keypair",
     "generate_connect_sid",
     "ConnectSessionPreview",
@@ -58,18 +63,67 @@ __all__ = [
     "open_connect_payload",
 ]
 
-_SID_PREFIX = b"iroha-connect|sid|"
 _SID_LENGTH = 32
 _NONCE_LENGTH = 16
+_U16_MAX = (1 << 16) - 1
+_U64_MAX = (1 << 64) - 1
 _CONNECT_URI_VERSION = "1"
+_CONNECT_SESSION_RESPONSE_FIELDS = frozenset(
+    {
+        "sid",
+        "network_id",
+        "app_pk",
+        "nonce",
+        "wallet_uri",
+        "app_uri",
+        "token_app",
+        "token_wallet",
+        "token_management",
+        "token_relay",
+    }
+)
+_CONNECT_SESSION_URI_FIELDS = frozenset(
+    {"sid", "network_id", "app_pk", "nonce", "node", "v", "role", "token", "relay"}
+)
 
 
-@dataclass(frozen=True)
+def _normalize_connect_wallet_signature_algorithm(algorithm: str) -> str:
+    if not isinstance(algorithm, str):
+        raise TypeError("wallet signature algorithm must be a string")
+    if not algorithm or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in algorithm):
+        raise ValueError("unsupported wallet signature algorithm")
+    if algorithm != algorithm.strip():
+        raise ValueError("unsupported wallet signature algorithm")
+    from .crypto import SUPPORTED_CRYPTO_ALGORITHMS
+    if algorithm not in SUPPORTED_CRYPTO_ALGORITHMS:
+        raise ValueError("unsupported wallet signature algorithm")
+    return algorithm
+
+
+def _require_uint(
+    value: Any,
+    field: str,
+    *,
+    maximum: int,
+    positive: bool = False,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field} must be an integer")
+    minimum = 1 if positive else 0
+    if value < minimum or value > maximum:
+        qualifier = "positive " if positive else ""
+        raise ValueError(f"{field} must be a {qualifier}integer no greater than {maximum}")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
 class ConnectUri:
     """Structured representation of an `iroha://connect` URI."""
 
     sid: str
-    chain_id: str
+    network_id: NetworkId
+    app_public_key: bytes
+    nonce: bytes
     node: Optional[str] = None
     version: int = 1
 
@@ -77,15 +131,26 @@ class ConnectUri:
 def build_connect_uri(data: ConnectUri) -> str:
     """Return a canonical `iroha://connect?...` URI."""
 
-    if not data.sid:
-        raise ValueError("sid is required")
-    if not data.chain_id:
-        raise ValueError("chain_id is required")
-    if data.version < 1:
-        raise ValueError("version must be >= 1")
+    if not isinstance(data, ConnectUri):
+        raise TypeError("data must be a ConnectUri")
+    network_id = _require_network_id(data.network_id, "network_id")
+    app_public_key = _ensure_bytes(data.app_public_key, size=1184, field="app_public_key")
+    nonce = _ensure_bytes(data.nonce, size=16, field="nonce")
+    _validate_connect_identity(
+        network_id=network_id,
+        sid=data.sid,
+        app_public_key=app_public_key,
+        nonce=nonce,
+    )
+    if isinstance(data.version, bool) or not isinstance(data.version, int):
+        raise TypeError("version must be the integer 1")
+    if data.version != 1:
+        raise ValueError("Connect URI version must be exactly 1")
     query_items = {
         "sid": data.sid,
-        "chain_id": data.chain_id,
+        "network_id": network_id.literal,
+        "app_pk": _to_base64url(app_public_key),
+        "nonce": _to_base64url(nonce),
         "v": str(data.version),
     }
     if data.node:
@@ -100,6 +165,8 @@ def build_connect_uri(data: ConnectUri) -> str:
 def parse_connect_uri(uri: str) -> ConnectUri:
     """Parse an `iroha://connect?...` URI into a :class:`ConnectUri`."""
 
+    if not isinstance(uri, str):
+        raise TypeError("uri must be a string")
     parsed: ParseResult = urlparse(uri)
     if parsed.scheme != "iroha":
         raise ValueError("URI scheme must be 'iroha'")
@@ -107,16 +174,45 @@ def parse_connect_uri(uri: str) -> ConnectUri:
     host_is_connect = parsed.netloc == "connect" and parsed.path in {"", "/"}
     if not (path_is_connect or host_is_connect):
         raise ValueError("URI path must be '/connect'")
-    params = parse_qs(parsed.query, strict_parsing=True)
+    if parsed.params or parsed.fragment:
+        raise ValueError("Connect URI must not contain parameters or a fragment")
+    params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+    retired = {"chain", "chain_id", "chainId", "genesis_hash", "genesisHash"}.intersection(
+        params
+    )
+    if retired:
+        raise ValueError("chain identity aliases are retired; provide exact network_id")
+    allowed = {"sid", "network_id", "app_pk", "nonce", "node", "v"}
+    unsupported = set(params).difference(allowed)
+    if unsupported:
+        raise ValueError(f"unsupported Connect URI parameters: {sorted(unsupported)}")
     sid = _require(_get_single(params, "sid"), "sid")
-    chain_id = _require(_get_single(params, "chain_id"), "chain_id")
+    network_id = NetworkId.parse(_require(_get_single(params, "network_id"), "network_id"))
+    app_public_key = _decode_canonical_base64url(
+        _require(_get_single(params, "app_pk"), "app_pk"), 1184, "app_pk"
+    )
+    nonce = _decode_canonical_base64url(
+        _require(_get_single(params, "nonce"), "nonce"), 16, "nonce"
+    )
+    _validate_connect_identity(
+        network_id=network_id,
+        sid=sid,
+        app_public_key=app_public_key,
+        nonce=nonce,
+    )
     version_str = _require(_get_single(params, "v", default="1"), "v")
-    try:
-        version = int(version_str)
-    except ValueError as exc:
-        raise ValueError("version must be an integer") from exc
+    if version_str != _CONNECT_URI_VERSION:
+        raise ValueError("Connect URI version must be exactly 1")
+    version = 1
     node = _get_single(params, "node", default=None)
-    return ConnectUri(sid=sid, chain_id=chain_id, node=node, version=version)
+    return ConnectUri(
+        sid=sid,
+        network_id=network_id,
+        app_public_key=app_public_key,
+        nonce=nonce,
+        node=node,
+        version=version,
+    )
 
 
 _MISSING = object()
@@ -163,18 +259,9 @@ def _require_codec_module() -> Any:
     return _CODEC_MODULE
 
 
-def _register_session_sequence(
-    sid: bytes,
-    direction: ConnectDirection,
-    sequence: int,
-) -> None:
-    codec = _require_codec_module()
-    register = getattr(codec, "register_session_sequence", None)
-    if callable(register):
-        register(bytes(sid), direction.value, int(sequence))
-
-
 def _ensure_bytes(payload: _BytesLike, *, size: Optional[int], field: str) -> bytes:
+    if not isinstance(payload, (bytes, bytearray, memoryview)):
+        raise TypeError(f"{field} must be bytes-like")
     data = bytes(payload)
     if size is not None and len(data) != size:
         raise ValueError(f"{field} must be {size} bytes, got {len(data)}")
@@ -213,15 +300,57 @@ class ConnectRole(str, Enum):
             raise ValueError(f"invalid connect role {value!r}") from exc
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True, repr=False)
 class ConnectKeyPair:
-    """Ephemeral X25519 key pair used for Connect sessions."""
+    """Ephemeral ML-KEM-768 key pair used for Connect sessions."""
 
-    private_key: bytes
-    public_key: bytes
+    private_key: bytes = dataclass_field(repr=False, compare=False)
+    public_key: bytes = dataclass_field(repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "private_key",
+            _ensure_bytes(self.private_key, size=2400, field="private_key"),
+        )
+        object.__setattr__(
+            self,
+            "public_key",
+            _ensure_bytes(self.public_key, size=1184, field="public_key"),
+        )
+        if not any(self.private_key) or not any(self.public_key):
+            raise ValueError("Connect key material must not be all zero")
+        if connect_public_key_from_private(self.private_key) != self.public_key:
+            raise ValueError("Connect public key does not match its private key")
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(public_key_hex={self.public_key.hex()!r})"
+
+    @classmethod
+    def _from_native_result(
+        cls,
+        private_key: Any,
+        public_key: Any,
+    ) -> "ConnectKeyPair":
+        """Build from one already-validated native key-generation result."""
+
+        instance = object.__new__(cls)
+        object.__setattr__(
+            instance,
+            "private_key",
+            _ensure_bytes(private_key, size=2400, field="private_key"),
+        )
+        object.__setattr__(
+            instance,
+            "public_key",
+            _ensure_bytes(public_key, size=1184, field="public_key"),
+        )
+        if not any(instance.private_key) or not any(instance.public_key):
+            raise RuntimeError("native Connect key generation returned all-zero material")
+        return instance
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ConnectSid:
     """Deterministic Connect session identifier plus helper encodings."""
 
@@ -230,11 +359,11 @@ class ConnectSid:
     nonce: bytes
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True, repr=False)
 class ConnectSessionPreview:
     """Pre-registration preview bundle used by dashboards and wallets."""
 
-    chain_id: str
+    network_id: NetworkId
     node: Optional[str]
     sid_bytes: bytes
     sid_base64url: str
@@ -243,18 +372,35 @@ class ConnectSessionPreview:
     wallet_uri: str
     app_uri: str
 
+    def __repr__(self) -> str:
+        return (
+            f"{type(self).__name__}(network_id={self.network_id!r}, "
+            f"sid_base64url={self.sid_base64url!r}, node={self.node!r})"
+        )
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
 class ConnectPreviewTokens:
     """Convenience container for Torii-issued Connect session tokens."""
 
-    wallet: str
-    app: str
-    management: str
-    relay: str
+    wallet: str = dataclass_field(repr=False)
+    app: str = dataclass_field(repr=False)
+    management: str = dataclass_field(repr=False)
+    relay: str = dataclass_field(repr=False)
+
+    def __post_init__(self) -> None:
+        for name in ("wallet", "app", "management", "relay"):
+            object.__setattr__(
+                self,
+                name,
+                _canonical_connect_token(getattr(self, name), name),
+            )
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(<redacted>)"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ConnectPreviewBootstrapResult:
     """Return value for :func:`bootstrap_connect_preview_session`."""
 
@@ -263,17 +409,82 @@ class ConnectPreviewBootstrapResult:
     tokens: Optional[ConnectPreviewTokens]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
 class ConnectSessionInfo:
     """Response payload returned by `ToriiClient.create_connect_session`."""
 
     sid: str
-    app_uri: str
-    app_token: str
-    wallet_token: str
-    management_token: str
-    relay_token: str
+    network_id: NetworkId
+    app_public_key: bytes
+    nonce: bytes
+    wallet_uri: str = dataclass_field(repr=False, compare=False)
+    app_uri: str = dataclass_field(repr=False, compare=False)
+    app_token: str = dataclass_field(repr=False, compare=False)
+    wallet_token: str = dataclass_field(repr=False, compare=False)
+    management_token: str = dataclass_field(repr=False, compare=False)
+    relay_token: str = dataclass_field(repr=False, compare=False)
     expires_at: Optional[datetime] = None
+
+    def __post_init__(self) -> None:
+        network_id = _require_network_id(self.network_id, "network_id")
+        app_public_key = _ensure_bytes(
+            self.app_public_key, size=1184, field="app_public_key"
+        )
+        nonce = _ensure_bytes(self.nonce, size=16, field="nonce")
+        _validate_connect_identity(
+            network_id=network_id,
+            sid=self.sid,
+            app_public_key=app_public_key,
+            nonce=nonce,
+        )
+        wallet_uri = _require_exact_non_empty_string(self.wallet_uri, "wallet_uri")
+        app_uri = _require_exact_non_empty_string(self.app_uri, "app_uri")
+        app_token = _canonical_connect_token(self.app_token, "app_token")
+        wallet_token = _canonical_connect_token(self.wallet_token, "wallet_token")
+        management_token = _canonical_connect_token(
+            self.management_token, "management_token"
+        )
+        relay_token = _canonical_connect_token(self.relay_token, "relay_token")
+        wallet_node = _validate_connect_session_role_uri(
+            wallet_uri,
+            context="wallet_uri",
+            sid=self.sid,
+            network_id=network_id,
+            app_public_key=app_public_key,
+            nonce=nonce,
+            role="wallet",
+            token=wallet_token,
+            relay_token=relay_token,
+        )
+        app_node = _validate_connect_session_role_uri(
+            app_uri,
+            context="app_uri",
+            sid=self.sid,
+            network_id=network_id,
+            app_public_key=app_public_key,
+            nonce=nonce,
+            role="app",
+            token=app_token,
+            relay_token=relay_token,
+        )
+        if wallet_node != app_node:
+            raise ValueError("Connect session response URIs disagree on node")
+        object.__setattr__(self, "network_id", network_id)
+        object.__setattr__(self, "app_public_key", app_public_key)
+        object.__setattr__(self, "nonce", nonce)
+        object.__setattr__(self, "wallet_uri", wallet_uri)
+        object.__setattr__(self, "app_uri", app_uri)
+        object.__setattr__(self, "app_token", app_token)
+        object.__setattr__(self, "wallet_token", wallet_token)
+        object.__setattr__(self, "management_token", management_token)
+        object.__setattr__(self, "relay_token", relay_token)
+
+    def __repr__(self) -> str:
+        return (
+            f"{type(self).__name__}(sid={self.sid!r}, network_id={self.network_id!r}, "
+            f"app_public_key_hex={self.app_public_key.hex()!r}, "
+            f"expires_at={self.expires_at!r})"
+        )
 
     @classmethod
     def from_mapping(
@@ -283,33 +494,189 @@ class ConnectSessionInfo:
         session_ttl_ms: Optional[int] = None,
     ) -> "ConnectSessionInfo":
         try:
+            if set(payload) != _CONNECT_SESSION_RESPONSE_FIELDS:
+                missing = sorted(_CONNECT_SESSION_RESPONSE_FIELDS.difference(payload))
+                unsupported = sorted(set(payload).difference(_CONNECT_SESSION_RESPONSE_FIELDS))
+                raise ValueError(
+                    "connect session response has an inexact field set; "
+                    f"missing={missing}, unsupported={unsupported}"
+                )
+
+            def required_string(key: str) -> str:
+                return _require_exact_non_empty_string(payload[key], key)
+
             expires_at = None
             if session_ttl_ms is not None and session_ttl_ms > 0:
                 expires_at = datetime.utcnow() + timedelta(milliseconds=session_ttl_ms)
             return cls(
-                sid=str(payload["sid"]),
-                app_uri=str(payload["app_uri"]),
-                app_token=str(payload["token_app"]),
-                wallet_token=str(payload["token_wallet"]),
-                management_token=str(payload["token_management"]),
-                relay_token=str(payload["token_relay"]),
+                sid=required_string("sid"),
+                network_id=NetworkId.parse(required_string("network_id")),
+                app_public_key=_decode_canonical_base64url(
+                    required_string("app_pk"), 1184, "app_pk"
+                ),
+                nonce=_decode_canonical_base64url(required_string("nonce"), 16, "nonce"),
+                wallet_uri=required_string("wallet_uri"),
+                app_uri=required_string("app_uri"),
+                app_token=required_string("token_app"),
+                wallet_token=required_string("token_wallet"),
+                management_token=required_string("token_management"),
+                relay_token=required_string("token_relay"),
                 expires_at=expires_at,
             )
         except KeyError as exc:  # pragma: no cover - defensive
             raise ValueError("connect session response is missing required fields") from exc
 
-    def as_dict(self) -> Dict[str, Optional[str]]:
-        """Return the raw response as a JSON-friendly dict."""
+    def as_dict(self) -> Dict[str, str]:
+        """Return the exact Torii response fields as a JSON-friendly dict."""
 
         return {
             "sid": self.sid,
+            "network_id": self.network_id.literal,
+            "app_pk": _to_base64url(self.app_public_key),
+            "nonce": _to_base64url(self.nonce),
+            "wallet_uri": self.wallet_uri,
             "app_uri": self.app_uri,
             "token_app": self.app_token,
             "token_wallet": self.wallet_token,
             "token_management": self.management_token,
             "token_relay": self.relay_token,
-            "expires_at": self.expires_at.isoformat(timespec="seconds") if self.expires_at else None,
         }
+
+
+def _normalize_connect_session_request(payload: Mapping[str, Any]) -> Dict[str, Any]:
+    """Validate and normalize the exact `/v1/connect/session` request body."""
+
+    if not isinstance(payload, Mapping):
+        raise TypeError("Connect session request must be a mapping")
+    body = dict(payload)
+    retired = {"chain", "chain_id", "chainId", "genesis_hash", "genesisHash"}.intersection(
+        body
+    )
+    if retired:
+        raise ValueError("chain identity aliases are retired; provide exact network_id")
+    required = {"sid", "network_id", "app_pk", "nonce"}
+    missing = required.difference(body)
+    if missing:
+        raise ValueError(f"Connect session request missing required fields: {sorted(missing)}")
+    unsupported = set(body).difference(required | {"node"})
+    if unsupported:
+        raise ValueError(f"Connect session request has unsupported fields: {sorted(unsupported)}")
+    sid = _require_exact_non_empty_string(body["sid"], "sid")
+    network_literal = _require_exact_non_empty_string(body["network_id"], "network_id")
+    network_id = NetworkId.parse(network_literal)
+    app_public_key = _decode_canonical_base64url(
+        _require_exact_non_empty_string(body["app_pk"], "app_pk"), 1184, "app_pk"
+    )
+    nonce = _decode_canonical_base64url(
+        _require_exact_non_empty_string(body["nonce"], "nonce"), 16, "nonce"
+    )
+    _validate_connect_identity(
+        network_id=network_id,
+        sid=sid,
+        app_public_key=app_public_key,
+        nonce=nonce,
+    )
+    normalized: Dict[str, Any] = {
+        "sid": sid,
+        "network_id": network_literal,
+        "app_pk": _to_base64url(app_public_key),
+        "nonce": _to_base64url(nonce),
+    }
+    if "node" in body:
+        normalized["node"] = _require_exact_non_empty_string(body["node"], "node")
+    return normalized
+
+
+def _ensure_connect_session_matches_request(
+    session: ConnectSessionInfo,
+    request: Mapping[str, Any],
+) -> None:
+    """Reject a Torii response that substitutes the requested session identity."""
+
+    body = _normalize_connect_session_request(request)
+    if (
+        session.sid != body["sid"]
+        or session.network_id.literal != body["network_id"]
+        or _to_base64url(session.app_public_key) != body["app_pk"]
+        or _to_base64url(session.nonce) != body["nonce"]
+    ):
+        raise ValueError("Torii Connect session response substituted request identity")
+    expected_node = body.get("node", "")
+    if _connect_session_uri_node(session.wallet_uri) != expected_node:
+        raise ValueError("Torii Connect session response substituted request node")
+
+
+def _canonical_connect_token(value: Any, field: str) -> str:
+    token = _require_exact_non_empty_string(value, field)
+    _decode_canonical_base64url(token, 32, field)
+    return token
+
+
+def _connect_session_uri_node(uri: str) -> str:
+    params = parse_qs(urlparse(uri).query, keep_blank_values=True, strict_parsing=True)
+    values = params.get("node")
+    if values is None or len(values) != 1:
+        raise ValueError("Connect session URI node must appear exactly once")
+    return values[0]
+
+
+def _validate_connect_session_role_uri(
+    uri: str,
+    *,
+    context: str,
+    sid: str,
+    network_id: NetworkId,
+    app_public_key: bytes,
+    nonce: bytes,
+    role: str,
+    token: str,
+    relay_token: str,
+) -> str:
+    parsed = urlparse(uri)
+    if (
+        parsed.scheme != "iroha"
+        or parsed.netloc != "connect"
+        or parsed.path not in {"", "/"}
+        or parsed.params
+        or parsed.fragment
+    ):
+        raise ValueError(f"{context} must be an iroha://connect URI")
+    params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+    if set(params) != _CONNECT_SESSION_URI_FIELDS:
+        missing = sorted(_CONNECT_SESSION_URI_FIELDS.difference(params))
+        unsupported = sorted(set(params).difference(_CONNECT_SESSION_URI_FIELDS))
+        raise ValueError(
+            f"{context} has an inexact parameter set; "
+            f"missing={missing}, unsupported={unsupported}"
+        )
+    expected = {
+        "sid": sid,
+        "network_id": network_id.literal,
+        "app_pk": _to_base64url(app_public_key),
+        "nonce": _to_base64url(nonce),
+        "v": _CONNECT_URI_VERSION,
+        "role": role,
+        "token": token,
+        "relay": relay_token,
+    }
+    for field, expected_value in expected.items():
+        if _get_single(params, field) != expected_value:
+            raise ValueError(f"{context} substituted Connect session identity or authorization")
+    return _connect_session_uri_node(uri)
+
+
+def _connect_session_info_from_response(
+    response: Any,
+    request: Mapping[str, Any],
+    session_ttl_ms: Optional[int],
+) -> ConnectSessionInfo:
+    """Parse a session response and retain its exact request identity binding."""
+
+    if not isinstance(response, Mapping):
+        raise ValueError("connect session response is missing or malformed")
+    info = ConnectSessionInfo.from_mapping(response, session_ttl_ms=session_ttl_ms)
+    _ensure_connect_session_matches_request(info, request)
+    return info
 
 
 @dataclass
@@ -415,11 +782,12 @@ class ConnectCiphertext:
 
 
 @dataclass
-class _ConnectControlBase:
+class _ConnectControlBase(ABC):
     variant: str
 
+    @abstractmethod
     def to_dict(self) -> Dict[str, Any]:
-        raise NotImplementedError
+        """Return the Connect control payload fields for this variant."""
 
     @property
     def endpoint_kind(self) -> str:
@@ -431,7 +799,7 @@ class _ConnectControlBase:
 @dataclass
 class ConnectControlOpen(_ConnectControlBase):
     app_public_key: bytes
-    chain_id: str
+    network_id: NetworkId
     permissions: Optional[ConnectPermissions] = None
     metadata: Optional[ConnectAppMetadata] = None
 
@@ -439,20 +807,22 @@ class ConnectControlOpen(_ConnectControlBase):
         self,
         *,
         app_public_key: _BytesLike,
-        chain_id: str,
+        network_id: NetworkId,
         permissions: Optional[ConnectPermissions] = None,
         metadata: Optional[ConnectAppMetadata] = None,
     ) -> None:
         super().__init__(variant="Open")
-        self.app_public_key = _ensure_bytes(app_public_key, size=32, field="app_public_key")
-        self.chain_id = chain_id
+        self.app_public_key = _ensure_bytes(app_public_key, size=1184, field="app_public_key")
+        if not any(self.app_public_key):
+            raise ValueError("app_public_key must not be all zero")
+        self.network_id = _require_network_id(network_id, "network_id")
         self.permissions = permissions
         self.metadata = metadata
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "app_public_key": self.app_public_key,
-            "chain_id": self.chain_id,
+            "network_id": self.network_id,
             "permissions": self.permissions.to_dict() if self.permissions else None,
             "metadata": self.metadata.to_dict() if self.metadata else None,
         }
@@ -471,7 +841,7 @@ class ConnectControlOpen(_ConnectControlBase):
         )
         return cls(
             app_public_key=payload["app_public_key"],
-            chain_id=payload["chain_id"],
+            network_id=payload["network_id"],
             permissions=permissions,
             metadata=metadata,
         )
@@ -479,36 +849,38 @@ class ConnectControlOpen(_ConnectControlBase):
 
 @dataclass
 class ConnectControlApprove(_ConnectControlBase):
-    wallet_public_key: bytes
+    wallet_ciphertext: bytes
     account_id: str
     signature: bytes
-    algorithm: str = "ed25519"
+    algorithm: str
     permissions: Optional[ConnectPermissions] = None
     proof: Optional[ConnectSignInProof] = None
 
     def __init__(
         self,
         *,
-        wallet_public_key: _BytesLike,
+        wallet_ciphertext: _BytesLike,
         account_id: str,
         signature: _BytesLike,
-        algorithm: str = "ed25519",
+        algorithm: str,
         permissions: Optional[ConnectPermissions] = None,
         proof: Optional[ConnectSignInProof] = None,
     ) -> None:
         super().__init__(variant="Approve")
-        self.wallet_public_key = _ensure_bytes(
-            wallet_public_key, size=32, field="wallet_public_key"
+        self.wallet_ciphertext = _ensure_bytes(
+            wallet_ciphertext, size=1088, field="wallet_ciphertext"
         )
+        if not any(self.wallet_ciphertext):
+            raise ValueError("wallet_ciphertext must not be all zero")
         self.account_id = account_id
-        self.signature = _ensure_bytes(signature, size=64, field="signature")
-        self.algorithm = algorithm
+        self.signature = _ensure_bytes(signature, size=None, field="signature")
+        self.algorithm = _normalize_connect_wallet_signature_algorithm(algorithm)
         self.permissions = permissions
         self.proof = proof
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "wallet_public_key": self.wallet_public_key,
+            "wallet_ciphertext": self.wallet_ciphertext,
             "account_id": self.account_id,
             "signature": self.signature,
             "algorithm": self.algorithm,
@@ -529,10 +901,10 @@ class ConnectControlApprove(_ConnectControlBase):
             else None
         )
         return cls(
-            wallet_public_key=payload["wallet_public_key"],
+            wallet_ciphertext=payload["wallet_ciphertext"],
             account_id=payload["account_id"],
             signature=payload["signature"],
-            algorithm=payload.get("algorithm", "Ed25519"),
+            algorithm=payload["algorithm"],
             permissions=permissions,
             proof=proof,
         )
@@ -546,8 +918,10 @@ class ConnectControlReject(_ConnectControlBase):
 
     def __init__(self, *, code: int, code_id: str, reason: str) -> None:
         super().__init__(variant="Reject")
-        self.code = int(code)
-        self.code_id = code_id
+        self.code = _require_uint(code, "Reject code", maximum=_U16_MAX)
+        self.code_id = _require_exact_non_empty_string(code_id, "Reject code_id")
+        if not isinstance(reason, str):
+            raise TypeError("Reject reason must be a string")
         self.reason = reason
 
     def to_dict(self) -> Dict[str, Any]:
@@ -570,9 +944,13 @@ class ConnectControlClose(_ConnectControlBase):
     ) -> None:
         super().__init__(variant="Close")
         self.role = ConnectRole.normalize(role)
-        self.code = int(code)
+        self.code = _require_uint(code, "Close code", maximum=_U16_MAX)
+        if not isinstance(reason, str):
+            raise TypeError("Close reason must be a string")
         self.reason = reason
-        self.retryable = bool(retryable)
+        if not isinstance(retryable, bool):
+            raise TypeError("Close retryable must be a boolean")
+        self.retryable = retryable
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -598,7 +976,11 @@ class ConnectControlPing(_ConnectControlBase):
 
     def __init__(self, *, nonce: int) -> None:
         super().__init__(variant="Ping")
-        self.nonce = int(nonce)
+        self.nonce = _require_uint(
+            nonce,
+            "Ping nonce",
+            maximum=_U64_MAX,
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         return {"nonce": self.nonce}
@@ -614,7 +996,11 @@ class ConnectControlPong(_ConnectControlBase):
 
     def __init__(self, *, nonce: int) -> None:
         super().__init__(variant="Pong")
-        self.nonce = int(nonce)
+        self.nonce = _require_uint(
+            nonce,
+            "Pong nonce",
+            maximum=_U64_MAX,
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         return {"nonce": self.nonce}
@@ -656,9 +1042,16 @@ class ConnectFrame:
     def __post_init__(self) -> None:
         self.sid = _ensure_bytes(self.sid, size=32, field="sid")
         self.direction = ConnectDirection.normalize(self.direction)
-        self.sequence = int(self.sequence)
+        self.sequence = _require_uint(
+            self.sequence,
+            "Connect frame sequence",
+            maximum=_U64_MAX,
+            positive=True,
+        )
         if (self.control is None) == (self.ciphertext is None):
             raise ValueError("provide exactly one of `control` or `ciphertext` for a frame")
+        if self.ciphertext is not None and self.ciphertext.direction != self.direction:
+            raise ValueError("ciphertext direction must match frame direction")
 
     def to_dict(self) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
@@ -710,7 +1103,9 @@ class ConnectFrame:
         """Decode Norito-encoded frame bytes."""
 
         codec = _require_codec_module()
-        decoded = codec.decode_connect_frame(bytes(payload))
+        decoded = codec.decode_connect_frame(
+            _ensure_bytes(payload, size=None, field="payload")
+        )
         return cls.from_dict(decoded)
 
 
@@ -768,11 +1163,11 @@ class ConnectSignRequestTxPayload:
 @dataclass
 class ConnectSignResultOkPayload:
     signature: bytes
-    algorithm: str = "Ed25519"
+    algorithm: str
 
-    def __init__(self, *, signature: _BytesLike, algorithm: str = "Ed25519") -> None:
+    def __init__(self, *, signature: _BytesLike, algorithm: str) -> None:
         self.signature = _ensure_bytes(signature, size=None, field="signature")
-        self.algorithm = algorithm
+        self.algorithm = _normalize_connect_wallet_signature_algorithm(algorithm)
 
     def to_wire_dict(self) -> Dict[str, Any]:
         return {
@@ -792,7 +1187,7 @@ class ConnectSignResultOkPayload:
             signature=_ensure_bytes(
                 signature_payload["signature"], size=None, field="signature"
             ),
-            algorithm=signature_payload.get("algorithm", "Ed25519"),
+            algorithm=signature_payload["algorithm"],
         )
 
 
@@ -827,12 +1222,26 @@ class ConnectEnvelope:
     sequence: int
     payload: ConnectCiphertextPayload
 
+    def __post_init__(self) -> None:
+        self.sequence = _require_uint(
+            self.sequence,
+            "Connect envelope sequence",
+            maximum=_U64_MAX,
+            positive=True,
+        )
+        _payload_to_dict(self.payload)
+
     def to_dict(self) -> Dict[str, Any]:
-        return {"seq": int(self.sequence), "payload": _payload_to_dict(self.payload)}
+        return {"seq": self.sequence, "payload": _payload_to_dict(self.payload)}
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "ConnectEnvelope":
-        seq = int(payload["seq"])
+        seq = _require_uint(
+            payload["seq"],
+            "Connect envelope sequence",
+            maximum=_U64_MAX,
+            positive=True,
+        )
         payload_obj = payload["payload"]
         if not isinstance(payload_obj, Mapping):
             raise TypeError("connect payload must be a mapping")
@@ -897,65 +1306,126 @@ def decode_connect_frame(payload: _BytesLike) -> ConnectFrame:
     """Decode Norito-encoded Connect frame bytes into a :class:`ConnectFrame`."""
 
     codec = _require_codec_module()
-    decoded = codec.decode_connect_frame(bytes(payload))
+    decoded = codec.decode_connect_frame(
+        _ensure_bytes(payload, size=None, field="payload")
+    )
     return ConnectFrame.from_dict(decoded)
 
 
 def generate_connect_keypair() -> ConnectKeyPair:
-    """Return a freshly generated Connect X25519 key pair."""
+    """Return a freshly generated Connect ML-KEM-768 key pair."""
 
     codec = _require_codec_module()
     private_key, public_key = codec.generate_connect_keypair()
-    return ConnectKeyPair(private_key=bytes(private_key), public_key=bytes(public_key))
+    return ConnectKeyPair._from_native_result(private_key, public_key)
 
 
 def connect_public_key_from_private(private_key: _BytesLike) -> bytes:
-    """Derive the Connect X25519 public key corresponding to `private_key`."""
+    """Derive the Connect ML-KEM-768 public key corresponding to `private_key`."""
 
     codec = _require_codec_module()
     result = codec.connect_public_key_from_private(
-        _ensure_bytes(private_key, size=32, field="private_key")
+        _ensure_bytes(private_key, size=2400, field="private_key")
     )
     return bytes(result)
 
 
-def derive_connect_direction_keys(
-    local_private_key: _BytesLike,
-    peer_public_key: _BytesLike,
-    sid: _BytesLike,
-) -> tuple[bytes, bytes]:
-    """Derive the App→Wallet and Wallet→App symmetric keys for a session."""
-
-    codec = _require_codec_module()
-    app_key, wallet_key = codec.derive_connect_direction_keys(
-        _ensure_bytes(local_private_key, size=32, field="local_private_key"),
-        _ensure_bytes(peer_public_key, size=32, field="peer_public_key"),
+def encapsulate_connect_keys(app_public_key: _BytesLike, sid: _BytesLike) -> tuple[bytes, bytes, bytes]:
+    """Return the wallet ciphertext, app-to-wallet key and wallet-to-app key."""
+    ct, app, wallet = _require_codec_module().encapsulate_connect_keys(
+        _ensure_bytes(app_public_key, size=1184, field="app_public_key"),
         _ensure_bytes(sid, size=32, field="sid"),
     )
-    return bytes(app_key), bytes(wallet_key)
+    return bytes(ct), bytes(app), bytes(wallet)
+
+
+def decapsulate_connect_keys(
+    private_key: _BytesLike, wallet_ciphertext: _BytesLike, sid: _BytesLike,
+) -> tuple[bytes, bytes]:
+    """Recover both directional keys from the authenticated wallet ciphertext."""
+    app, wallet = _require_codec_module().decapsulate_connect_keys(
+        _ensure_bytes(private_key, size=2400, field="private_key"),
+        _ensure_bytes(wallet_ciphertext, size=1088, field="wallet_ciphertext"),
+        _ensure_bytes(sid, size=32, field="sid"),
+    )
+    return bytes(app), bytes(wallet)
 
 
 def build_connect_approve_preimage(
     *,
+    network_id: NetworkId,
     sid: _BytesLike,
     app_public_key: _BytesLike,
-    wallet_public_key: _BytesLike,
+    nonce: _BytesLike,
+    wallet_ciphertext: _BytesLike,
     account_id: str,
     permissions: Optional[ConnectPermissions] = None,
     proof: Optional[ConnectSignInProof] = None,
+    relay_token: str,
 ) -> bytes:
     """Return the canonical byte preimage wallets must sign for approval frames."""
 
     codec = _require_codec_module()
+    network_id = _require_network_id(network_id, "network_id")
+    relay_token = _require_non_empty_string(relay_token, "relay_token")
+    sid_bytes = _ensure_bytes(sid, size=32, field="sid")
+    app_public_key_bytes = _ensure_bytes(
+        app_public_key, size=1184, field="app_public_key"
+    )
+    nonce_bytes = _ensure_bytes(nonce, size=16, field="nonce")
+    _validate_connect_identity(
+        network_id=network_id,
+        sid=_to_base64url(sid_bytes),
+        app_public_key=app_public_key_bytes,
+        nonce=nonce_bytes,
+    )
+    relay_auth = bytes(codec.connect_relay_auth_hash(sid_bytes, relay_token))
     payload = codec.build_connect_approve_preimage(
-        _ensure_bytes(sid, size=32, field="sid"),
-        _ensure_bytes(app_public_key, size=32, field="app_public_key"),
-        _ensure_bytes(wallet_public_key, size=32, field="wallet_public_key"),
+        network_id,
+        sid_bytes,
+        app_public_key_bytes,
+        nonce_bytes,
+        _ensure_bytes(wallet_ciphertext, size=1088, field="wallet_ciphertext"),
         account_id,
         permissions.to_dict() if permissions else None,
         proof.to_dict() if proof else None,
+        relay_auth,
     )
     return bytes(payload)
+
+
+def verify_connect_approval_signature(
+    *,
+    network_id: NetworkId,
+    sid: _BytesLike,
+    app_public_key: _BytesLike,
+    nonce: _BytesLike,
+    wallet_ciphertext: _BytesLike,
+    account_id: str,
+    permissions: Optional[ConnectPermissions],
+    proof: Optional[ConnectSignInProof],
+    relay_token: str,
+    algorithm: str,
+    signature: _BytesLike,
+) -> bool:
+    """Verify an approval against its exact session, account, and relay binding."""
+
+    normalized_algorithm = _normalize_connect_wallet_signature_algorithm(algorithm)
+    return bool(
+        _require_codec_module().verify_connect_approval_signature(
+            _require_network_id(network_id, "network_id"),
+            _ensure_bytes(sid, size=32, field="sid"),
+            _ensure_bytes(app_public_key, size=1184, field="app_public_key"),
+            _ensure_bytes(nonce, size=16, field="nonce"),
+            _ensure_bytes(wallet_ciphertext, size=1088, field="wallet_ciphertext"),
+            _require_exact_non_empty_string(account_id, "account_id"),
+            permissions.to_dict() if permissions else None,
+            proof.to_dict() if proof else None,
+            _require_exact_non_empty_string(relay_token, "relay_token"),
+            normalized_algorithm,
+            _ensure_bytes(signature, size=None, field="signature"),
+        )
+    )
 
 def seal_connect_payload(
     key: _BytesLike,
@@ -968,12 +1438,18 @@ def seal_connect_payload(
     """Encrypt a Connect payload and return the resulting ciphertext frame."""
 
     direction_obj = ConnectDirection.normalize(direction)
+    normalized_sequence = _require_uint(
+        sequence,
+        "Connect payload sequence",
+        maximum=_U64_MAX,
+        positive=True,
+    )
     payload_dict = _payload_to_dict(payload)
     frame_bytes = _require_codec_module().seal_connect_payload(
         _ensure_bytes(key, size=32, field="key"),
         _ensure_bytes(sid, size=32, field="sid"),
         direction_obj.value,
-        int(sequence),
+        normalized_sequence,
         payload_dict,
     )
     return ConnectFrame.from_bytes(frame_bytes)
@@ -998,24 +1474,38 @@ def open_connect_payload(
     return ConnectEnvelope.from_dict(envelope_dict)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True, repr=False, eq=False)
 class ConnectSessionKeys:
     """Container for per-direction symmetric keys used after Connect approval."""
 
-    app_to_wallet: bytes
-    wallet_to_app: bytes
+    app_to_wallet: bytes = dataclass_field(repr=False)
+    wallet_to_app: bytes = dataclass_field(repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "app_to_wallet",
+            _ensure_bytes(self.app_to_wallet, size=32, field="app_to_wallet"),
+        )
+        object.__setattr__(
+            self,
+            "wallet_to_app",
+            _ensure_bytes(self.wallet_to_app, size=32, field="wallet_to_app"),
+        )
+        if not any(self.app_to_wallet) or not any(self.wallet_to_app):
+            raise ValueError("Connect session keys must not be all zero")
+        if self.app_to_wallet == self.wallet_to_app:
+            raise ValueError("Connect direction keys must be distinct")
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(<redacted>)"
 
     @classmethod
-    def derive(
-        cls,
-        *,
-        local_private_key: _BytesLike,
-        peer_public_key: _BytesLike,
-        sid: _BytesLike,
+    def decapsulate(
+        cls, *, private_key: _BytesLike, wallet_ciphertext: _BytesLike, sid: _BytesLike,
     ) -> "ConnectSessionKeys":
-        """Derive session keys via X25519 using the provided local key and peer public key."""
-
-        app_key, wallet_key = derive_connect_direction_keys(local_private_key, peer_public_key, sid)
+        """Recover traffic keys after verifying the wallet approval."""
+        app_key, wallet_key = decapsulate_connect_keys(private_key, wallet_ciphertext, sid)
         return cls(app_to_wallet=app_key, wallet_to_app=wallet_key)
 
 
@@ -1028,6 +1518,39 @@ class ConnectSessionState:
     next_sequence_wallet_to_app: int = 1
     last_received_app_to_wallet: Optional[int] = None
     last_received_wallet_to_app: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "sid", _ensure_bytes(self.sid, size=32, field="sid"))
+        for field in (
+            "next_sequence_app_to_wallet",
+            "next_sequence_wallet_to_app",
+        ):
+            object.__setattr__(
+                self,
+                field,
+                _require_uint(
+                    getattr(self, field),
+                    f"ConnectSessionState {field}",
+                    maximum=_U64_MAX,
+                    positive=True,
+                ),
+            )
+        for field in (
+            "last_received_app_to_wallet",
+            "last_received_wallet_to_app",
+        ):
+            value = getattr(self, field)
+            if value is not None:
+                object.__setattr__(
+                    self,
+                    field,
+                    _require_uint(
+                        value,
+                        f"ConnectSessionState {field}",
+                        maximum=_U64_MAX,
+                        positive=True,
+                    ),
+                )
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert the state into a JSON-friendly dictionary."""
@@ -1069,43 +1592,44 @@ class ConnectSessionState:
         if not isinstance(last_received, Mapping):
             raise TypeError("ConnectSessionState last_received must be a mapping")
 
-        def _coerce_int(
+        def _read_int(
             holder: Mapping[str, Any],
             key: str,
             *,
             default: int,
         ) -> int:
-            value = holder.get(key, default)
-            if not isinstance(value, int):
-                raise TypeError(f"ConnectSessionState field `{key}` must be an integer")
-            if value < 0:
-                raise ValueError(f"ConnectSessionState field `{key}` must be non-negative")
-            return value
+            return _require_uint(
+                holder.get(key, default),
+                f"ConnectSessionState field `{key}`",
+                maximum=_U64_MAX,
+                positive=True,
+            )
 
-        def _coerce_optional_int(holder: Mapping[str, Any], key: str) -> Optional[int]:
+        def _read_optional_int(holder: Mapping[str, Any], key: str) -> Optional[int]:
             value = holder.get(key, None)
             if value is None:
                 return None
-            if not isinstance(value, int):
-                raise TypeError(f"ConnectSessionState field `{key}` must be an integer or null")
-            if value < 0:
-                raise ValueError(f"ConnectSessionState field `{key}` must be non-negative when present")
-            return value
+            return _require_uint(
+                value,
+                f"ConnectSessionState field `{key}`",
+                maximum=_U64_MAX,
+                positive=True,
+            )
 
         return cls(
             sid=sid,
-            next_sequence_app_to_wallet=_coerce_int(
+            next_sequence_app_to_wallet=_read_int(
                 next_sequence,
                 "app_to_wallet",
                 default=1,
             ),
-            next_sequence_wallet_to_app=_coerce_int(
+            next_sequence_wallet_to_app=_read_int(
                 next_sequence,
                 "wallet_to_app",
                 default=1,
             ),
-            last_received_app_to_wallet=_coerce_optional_int(last_received, "app_to_wallet"),
-            last_received_wallet_to_app=_coerce_optional_int(last_received, "wallet_to_app"),
+            last_received_app_to_wallet=_read_optional_int(last_received, "app_to_wallet"),
+            last_received_wallet_to_app=_read_optional_int(last_received, "wallet_to_app"),
         )
 
 
@@ -1121,10 +1645,22 @@ class ConnectSession:
         wallet_initial_sequence: int = 1,
     ) -> None:
         self._sid = _ensure_bytes(sid, size=32, field="sid")
+        if not isinstance(keys, ConnectSessionKeys):
+            raise TypeError("keys must be ConnectSessionKeys")
         self._keys = keys
         self._next_sequence: Dict[ConnectDirection, int] = {
-            ConnectDirection.APP_TO_WALLET: int(app_initial_sequence),
-            ConnectDirection.WALLET_TO_APP: int(wallet_initial_sequence),
+            ConnectDirection.APP_TO_WALLET: _require_uint(
+                app_initial_sequence,
+                "app_initial_sequence",
+                maximum=_U64_MAX,
+                positive=True,
+            ),
+            ConnectDirection.WALLET_TO_APP: _require_uint(
+                wallet_initial_sequence,
+                "wallet_initial_sequence",
+                maximum=_U64_MAX,
+                positive=True,
+            ),
         }
         self._last_received: Dict[ConnectDirection, Optional[int]] = {
             ConnectDirection.APP_TO_WALLET: None,
@@ -1143,7 +1679,6 @@ class ConnectSession:
         payload: ConnectCiphertextPayload,
     ) -> ConnectFrame:
         seq = self._next_sequence[direction]
-        _register_session_sequence(self._sid, direction, seq)
         frame = seal_connect_payload(
             self._key_for(direction),
             self._sid,
@@ -1170,11 +1705,18 @@ class ConnectSession:
         frame_obj = frame if isinstance(frame, ConnectFrame) else ConnectFrame.from_bytes(frame)
         if frame_obj.control is not None:
             raise ValueError("expected ciphertext frame")
+        if frame_obj.sid != self._sid:
+            raise ValueError("Connect frame sid does not match this exact session")
         key = self._key_for(frame_obj.direction)
-        envelope = open_connect_payload(key, frame_obj)
         last_seq = self._last_received[frame_obj.direction]
-        if last_seq is not None and envelope.sequence <= last_seq:
-            raise ValueError("connect sequence must be strictly increasing")
+        expected_seq = 1 if last_seq is None else last_seq + 1
+        if frame_obj.sequence != expected_seq:
+            raise ValueError(
+                f"Connect frame sequence must be exactly {expected_seq} for this direction"
+            )
+        envelope = open_connect_payload(key, frame_obj)
+        if envelope.sequence != frame_obj.sequence:
+            raise ValueError("Connect envelope sequence does not match its frame")
         self._last_received[frame_obj.direction] = envelope.sequence
         return envelope
 
@@ -1226,24 +1768,25 @@ class ConnectSession:
 
 def generate_connect_sid(
     *,
-    chain_id: str,
+    network_id: NetworkId,
     app_public_key: _BytesLike,
     nonce: Optional[_BytesLike] = None,
 ) -> ConnectSid:
     """Derive a deterministic Connect session identifier."""
 
-    normalized_chain = _require_non_empty_string(chain_id, "chain_id")
-    public_key = _ensure_bytes(app_public_key, size=32, field="app_public_key")
+    network_id = _require_network_id(network_id, "network_id")
+    public_key = _ensure_bytes(app_public_key, size=1184, field="app_public_key")
+    if not any(public_key):
+        raise ValueError("app_public_key must not be all zero")
     if nonce is None:
         nonce_bytes = os.urandom(_NONCE_LENGTH)
     else:
         nonce_bytes = _ensure_bytes(nonce, size=_NONCE_LENGTH, field="nonce")
-    hasher = hashlib.blake2b(digest_size=64)
-    hasher.update(_SID_PREFIX)
-    hasher.update(normalized_chain.encode("utf-8"))
-    hasher.update(public_key)
-    hasher.update(nonce_bytes)
-    digest = hasher.digest()[:_SID_LENGTH]
+    if not any(nonce_bytes):
+        raise ValueError("nonce must not be all zero")
+    digest = bytes(
+        _require_codec_module().derive_connect_sid(network_id, public_key, nonce_bytes)
+    )
     sid_base64url = _to_base64url(digest)
     return ConnectSid(
         sid_bytes=bytes(digest),
@@ -1254,25 +1797,31 @@ def generate_connect_sid(
 
 def create_connect_session_preview(
     *,
-    chain_id: str,
+    network_id: NetworkId,
     node: Optional[str] = None,
     nonce: Optional[_BytesLike] = None,
     app_key_pair: Optional[ConnectKeyPair] = None,
 ) -> ConnectSessionPreview:
     """Generate deterministic URIs, SID material, and keypairs for Connect previews."""
 
-    normalized_chain = _require_non_empty_string(chain_id, "chain_id")
+    network_id = _require_network_id(network_id, "network_id")
     normalized_node = _normalize_optional_string(node, "node")
+    if app_key_pair is not None and not isinstance(app_key_pair, ConnectKeyPair):
+        raise TypeError("app_key_pair must be a ConnectKeyPair")
     key_pair = app_key_pair or generate_connect_keypair()
     sid = generate_connect_sid(
-        chain_id=normalized_chain,
+        network_id=network_id,
         app_public_key=key_pair.public_key,
         nonce=nonce,
     )
-    wallet_uri = _build_preview_uri("connect", sid.sid_base64url, normalized_chain, normalized_node)
-    app_uri = _build_preview_uri("connect/app", sid.sid_base64url, normalized_chain, normalized_node)
+    wallet_uri = _build_preview_uri(
+        "connect", sid.sid_base64url, network_id, key_pair.public_key, sid.nonce, normalized_node
+    )
+    app_uri = _build_preview_uri(
+        "connect/app", sid.sid_base64url, network_id, key_pair.public_key, sid.nonce, normalized_node
+    )
     return ConnectSessionPreview(
-        chain_id=normalized_chain,
+        network_id=network_id,
         node=normalized_node,
         sid_bytes=sid.sid_bytes,
         sid_base64url=sid.sid_base64url,
@@ -1286,7 +1835,7 @@ def create_connect_session_preview(
 def bootstrap_connect_preview_session(
     torii_client: Any,
     *,
-    chain_id: str,
+    network_id: NetworkId,
     node: Optional[str] = None,
     nonce: Optional[_BytesLike] = None,
     app_key_pair: Optional[ConnectKeyPair] = None,
@@ -1298,14 +1847,19 @@ def bootstrap_connect_preview_session(
     if not hasattr(torii_client, "create_connect_session"):
         raise TypeError("torii_client must expose create_connect_session()")
     preview = create_connect_session_preview(
-        chain_id=chain_id,
+        network_id=network_id,
         node=node,
         nonce=nonce,
         app_key_pair=app_key_pair,
     )
     if not register:
         return ConnectPreviewBootstrapResult(preview=preview, session=None, tokens=None)
-    payload: Dict[str, Any] = {"sid": preview.sid_base64url}
+    payload: Dict[str, Any] = {
+        "sid": preview.sid_base64url,
+        "network_id": preview.network_id.literal,
+        "app_pk": _to_base64url(preview.app_key_pair.public_key),
+        "nonce": _to_base64url(preview.nonce),
+    }
     if session_options is not None:
         if not isinstance(session_options, Mapping):
             raise TypeError("session_options must be a mapping when provided")
@@ -1318,7 +1872,14 @@ def bootstrap_connect_preview_session(
                 raise ValueError(f"unsupported session option {key!r}")
     if "node" not in payload and preview.node:
         payload["node"] = preview.node
-    session = torii_client.create_connect_session(payload)
+    response = torii_client.create_connect_session(payload)
+    if isinstance(response, ConnectSessionInfo):
+        session = response
+    elif isinstance(response, Mapping):
+        session = ConnectSessionInfo.from_mapping(response)
+    else:
+        raise ValueError("Torii Connect session response is missing or malformed")
+    _ensure_connect_session_matches_request(session, payload)
     wallet_token = _read_session_token(session, "wallet_token")
     app_token = _read_session_token(session, "app_token")
     management_token = _read_session_token(session, "management_token")
@@ -1335,12 +1896,16 @@ def bootstrap_connect_preview_session(
 def _build_preview_uri(
     suffix: str,
     sid_base64url: str,
-    chain_id: str,
+    network_id: NetworkId,
+    app_public_key: bytes,
+    nonce: bytes,
     node: Optional[str],
 ) -> str:
     params = {
         "sid": sid_base64url,
-        "chain_id": chain_id,
+        "network_id": network_id.literal,
+        "app_pk": _to_base64url(app_public_key),
+        "nonce": _to_base64url(nonce),
         "v": _CONNECT_URI_VERSION,
     }
     if node:
@@ -1355,6 +1920,14 @@ def _require_non_empty_string(value: str, field: str) -> str:
     if not normalized:
         raise ValueError(f"{field} must not be empty")
     return normalized
+
+
+def _require_exact_non_empty_string(value: Any, field: str) -> str:
+    if not isinstance(value, str):
+        raise TypeError(f"{field} must be a string")
+    if not value or value != value.strip():
+        raise ValueError(f"{field} must be a non-empty exact string")
+    return value
 
 
 def _normalize_optional_string(value: Optional[str], field: str) -> Optional[str]:
@@ -1377,6 +1950,39 @@ def _from_base64url(value: str) -> bytes:
     if remainder:
         normalized = normalized + "=" * (4 - remainder)
     return base64.urlsafe_b64decode(normalized.encode("ascii"))
+
+
+def _decode_canonical_base64url(value: str, size: int, field: str) -> bytes:
+    decoded = _from_base64url(value)
+    if len(decoded) != size or _to_base64url(decoded) != value:
+        raise ValueError(f"{field} must be canonical base64url for exactly {size} bytes")
+    return decoded
+
+
+def _validate_connect_identity(
+    *,
+    network_id: NetworkId,
+    sid: str,
+    app_public_key: bytes,
+    nonce: bytes,
+) -> None:
+    sid_literal = _require_exact_non_empty_string(sid, "sid")
+    sid_bytes = _decode_canonical_base64url(sid_literal, _SID_LENGTH, "sid")
+    app_public_key = _ensure_bytes(
+        app_public_key, size=1184, field="app_public_key"
+    )
+    nonce = _ensure_bytes(nonce, size=_NONCE_LENGTH, field="nonce")
+    if not any(app_public_key):
+        raise ValueError("app_public_key must not be all zero")
+    if not any(nonce):
+        raise ValueError("nonce must not be all zero")
+    expected = generate_connect_sid(
+        network_id=_require_network_id(network_id, "network_id"),
+        app_public_key=app_public_key,
+        nonce=nonce,
+    ).sid_bytes
+    if sid_bytes != expected:
+        raise ValueError("sid does not match exact network_id, app_pk, and nonce")
 
 
 def _read_session_token(obj: Any, primary: str) -> str:

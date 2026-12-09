@@ -19,59 +19,77 @@ on:
 
 env:
   TAG_BASE: experimental-xx
+  IROHA_CROSS_XX_IMAGE: ${{ vars.IROHA_CROSS_XX_IMAGE }}
+  IROHA_CROSS_RUST_IMAGE: ${{ vars.IROHA_CROSS_RUST_IMAGE }}
+  IROHA_CROSS_RUNTIME_IMAGE: ${{ vars.IROHA_CROSS_RUNTIME_IMAGE }}
 
 jobs:
+  release-feature-graph:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
+        with:
+          toolchain: 1.99.1
+      - name: Enforce reviewed shipping feature graphs
+        run: python3 -I -S scripts/check_release_feature_graph.py
+
   image:
+    needs: release-feature-graph
     runs-on: [self-hosted, Linux, iroha2]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Validate digest-pinned cross-build base images
+        run: |
+          python3 scripts/validate_release_image_bases.py \
+            --builder "$IROHA_CROSS_XX_IMAGE" \
+            --runtime "$IROHA_CROSS_RUNTIME_IMAGE"
+          python3 scripts/validate_release_image_bases.py \
+            --builder "$IROHA_CROSS_RUST_IMAGE" \
+            --runtime "$IROHA_CROSS_RUNTIME_IMAGE"
       - name: Login to DockerHub
-        uses: docker/login-action@v3
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      # FIXME: fails for some reason
-      # - name: Login to Soramitsu Harbor
-      #   uses: docker/login-action@v3
-      #   with:
-      #     registry: docker.soramitsu.co.jp
-      #     username: ${{ secrets.HARBOR_USERNAME }}
-      #     password: ${{ secrets.HARBOR_TOKEN }}
       - name: Set up Docker Buildx
         id: buildx
         if: always()
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
         with:
-          version: latest
-          install: true
+          version: v0.34.1
 
       - name: Build and push default image
         if: ${{ inputs.image_type == 'xx' }}
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           push: true
           file: Dockerfile.cross
           platforms: linux/amd64,linux/arm64
-          # FIXME: cannot push to Soramitsu: 401 unauthorized
-          # docker.soramitsu.co.jp/hyperledger/iroha:${{ env.TAG_BASE }}-${{ github.sha }}
           tags: |
             hyperledger/iroha:${{ env.TAG_BASE }}-${{ github.sha }}
           labels: commit=${{ github.sha }}
+          build-args: |
+            "IROHA_CROSS_XX_IMAGE=${{ env.IROHA_CROSS_XX_IMAGE }}"
+            "IROHA_CROSS_RUST_IMAGE=${{ env.IROHA_CROSS_RUST_IMAGE }}"
+            "IROHA_CROSS_RUNTIME_IMAGE=${{ env.IROHA_CROSS_RUNTIME_IMAGE }}"
           context: .
 
       - name: Build and push profiling image
         if: ${{ inputs.image_type == 'xx-profiling' }}
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           push: true
           file: Dockerfile.cross
           platforms: linux/amd64,linux/arm64
-          # FIXME: cannot push to Soramitsu: 401 unauthorized
-          # docker.soramitsu.co.jp/hyperledger/iroha:${{ env.TAG_BASE }}-profiling-${{ github.sha }}
           tags: |
             hyperledger/iroha:${{ env.TAG_BASE }}-profiling-${{ github.sha }}
           labels: commit=${{ github.sha }}
           build-args: |
+            "IROHA_CROSS_XX_IMAGE=${{ env.IROHA_CROSS_XX_IMAGE }}"
+            "IROHA_CROSS_RUST_IMAGE=${{ env.IROHA_CROSS_RUST_IMAGE }}"
+            "IROHA_CROSS_RUNTIME_IMAGE=${{ env.IROHA_CROSS_RUNTIME_IMAGE }}"
             "PROFILE=profiling"
             "RUSTFLAGS=-C force-frame-pointers=on"
             "FEATURES=profiling"

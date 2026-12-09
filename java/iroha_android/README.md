@@ -1,16 +1,16 @@
 # IrohaAndroid
 
 `IrohaAndroid` provides a native Android library that wraps Hyperledger Iroha
-capabilities for Kotlin/Java mobile applications. The library will expose
-key management (including secure-element backed keys), transaction building and
+capabilities for Kotlin/Java mobile applications. The library includes key
+management (including secure-element-backed keys), transaction building and
 signing, Norito serialization helpers, and networking clients for interacting
 with Iroha nodes.
 
-This snapshot covers the offline key management façade, Norito encoding backed
+The current API covers the offline key management façade, Norito encoding backed
 by the shared `norito-java` implementation, the Android Keystore/StrongBox
 backend (with cached attestations + explicit deterministic software providers), and
-scaffolding for network clients. The generated instruction helpers now include
-the first dedicated RWA lot builder slice alongside NFT helpers:
+network client abstractions. The instruction helpers include RWA lot builders
+alongside NFT helpers:
 `RegisterRwaInstruction`, `TransferRwaInstruction`,
 `MergeRwasInstruction`, `RedeemRwaInstruction`,
 `FreezeRwaInstruction`, `UnfreezeRwaInstruction`,
@@ -50,6 +50,140 @@ It uses the local snapshot repository when it exists and otherwise uses the
 in-repo project dependency. Set `irohaAndroidVersion` to match the
 published coordinates when consuming from Maven.
 
+The Java facades reuse the Kotlin SDK artifacts published as
+`org.hyperledger.iroha.sdk:core-jvm` and `client-android`. Their Maven version
+is pinned by `irohaKotlinSdkVersion` in `gradle.properties`; update that pin
+when publishing a new compatible Kotlin transport release. An explicit
+`-PirohaKotlinSdkVersion` overrides the pin, followed by the optional shared
+`irohaSdkVersion` property and finally `irohaAndroidVersion` when the more
+specific properties are absent. Composite builds substitute the in-tree
+Kotlin projects while preserving these exact coordinates in generated POMs.
+
+## DA commitment and pin-intent proofs
+
+Java applications use the Kotlin-owned `org.hyperledger.iroha.sdk.client.DaToriiClient`.
+It carries the ingest and pin-scope witnesses through list, prove and verify
+operations. See the [JVM proof client](../../kotlin/README.md#da-commitment-and-pin-intent-proofs).
+
+## Authoritative Sumeragi status and operational diagnostics
+
+Kotlin `core-jvm` owns Sumeragi status, diagnostics and wire decoding for Kotlin
+and Java consumers. Use the `org.hyperledger.iroha.sdk` models and transport
+described in the [Kotlin SDK README](../../kotlin/README.md#native-sumeragi-status).
+Java consumer tests live in `kotlin/core-jvm/src/test/java`; the separate Java
+release leg executes those tests against the same canonical production SDK.
+
+## Peer carriers and KAGEMUSHA wallet wire
+
+This SDK has no Java peer-transport or KAGEMUSHA implementation. Java consumers
+call the canonical Kotlin types in `org.hyperledger.iroha.sdk.offline` directly:
+the QR, NFC and Nearby carriers (`IrohaPeerQRCodecV1`, `IrohaPeerNfcV1`,
+`IrohaPeerNearbySessionV1` and the shared `IrohaPeerWireMessageV1` envelope) in
+`core-jvm`, their Android adapters in `client-android`, and
+`KagemushaWalletWireV1` in `core-jvm`. The wire contract is
+[KAGEMUSHA wallet wire V1](../../specs/kagemusha_wallet_wire_v1.md); Java-source
+consumer tests live in `kotlin/core-jvm/src/test/java/org/hyperledger/iroha/sdk/offline/`.
+
+## Fee quotes and sponsorship
+
+Every transaction payload requires a typed `FeePaymentIntent`. Authority-paid
+and exact sponsor-program selections are explicit:
+
+```java
+import java.util.Collections;
+import org.hyperledger.iroha.android.model.FeePaymentIntent;
+import org.hyperledger.iroha.android.model.FeeSponsorProgramId;
+
+FeePaymentIntent authorityPaid =
+    FeePaymentIntent.authority(Collections.emptyList());
+FeePaymentIntent sponsored =
+    FeePaymentIntent.sponsor(
+        new FeeSponsorProgramId(sponsorAccountId, "wallet_payments"),
+        3L,
+        Collections.emptyList());
+```
+
+An empty charge-limit list is only an initial quote draft. Freeze the complete
+unsigned payload, put `requested.toJsonMap()` in its required `fee_payment`
+field, and call `HttpClientTransport.quoteFees(unsignedPayload, canonicalAuth)`.
+Verify that the quote retained the payer, exact sponsor program/revision, and
+gas bound; replace only `fee_payment` with the returned intent before signing
+and submitting the same payload. Use
+`HttpClientTransport.getFeeSponsorProgram(programId, canonicalAuth)` to inspect
+one exact lifecycle record before selecting its revision. Contract/IVM drafts
+require a positive gas bound in the intent.
+
+The metadata keys `fee_sponsor`, `gas_asset_id`, and `gas_limit` are retired and
+rejected. Sponsor rejection never falls back to the authority.
+
+## Retail fee assessments and multisig proposals for Java callers
+
+Use the canonical Kotlin-owned `org.hyperledger.iroha.sdk.client.MultisigProposeRequest`
+and `org.hyperledger.iroha.sdk.client.HttpClientTransport` from `core-jvm` or
+`client-android`. Java calls the public constructor and `proposeMultisig(request)`
+directly. The request retains defensive instruction snapshots and the bounded
+`JsonValue` assessment in `validationFeeAssessment`. Native Core owns assessment
+validation and the exact signed nested marker. The transport requires the configured
+trusted network and checks the complete unsigned proposal before returning signing
+material. The public request also exposes `canonicalToriiJsonBytes()` and
+`verifyToriiResponse(responseBytes, networkId)` for Java consumers.
+
+The duplicate Java quote classes, quote endpoint methods, proposal DTO, and
+proposal-specific Norito format are retired. See the [canonical SDK instructions](../../kotlin/README.md)
+and [retirement inventory](../../specs/jvm_consolidation_inventory.md). Current
+policy, enrollment, hardware and proof admission remain required.
+
+## Atomic mixed executable batches
+
+`Executable.batch(...)` preserves an exact interleaving of native instructions
+and deployed-contract calls:
+
+```java
+Executable executable =
+    Executable.batch(
+        Arrays.asList(
+            ExecutableBatchItem.instruction(registerInstruction),
+            ExecutableBatchItem.contractCall(
+                new ContractInvocation(
+                    contractAddress, expectedCodeHash, "apply", argumentRecord)),
+            ExecutableBatchItem.instruction(transferInstruction)));
+```
+
+The node applies the batch atomically. Empty batches are rejected. Contract
+addresses must be canonical lowercase V1 Bech32m literals, and any batch that
+contains a contract call must provide one positive signature-bound gas limit in
+the `FeePaymentIntent`; these constraints are checked before signing.
+
+## Native asset-lock cancellation
+
+`CancelAssetLockInstruction` implements the V1 compare-and-cancel contract.
+Supply the exact application lock ID and the positive canonical Quantity read
+from finalized ledger state:
+
+```java
+import org.hyperledger.iroha.android.model.InstructionBox;
+import org.hyperledger.iroha.android.model.instructions.CancelAssetLockInstruction;
+
+CancelAssetLockInstruction cancel =
+    CancelAssetLockInstruction.builder()
+        .setLockId("appeal:case-42")
+        .setExpectedRemainingAmount("20")
+        .build();
+InstructionBox instructionBox = cancel.toInstructionBox();
+```
+
+The builder derives the native escrow hash with Blake2b-256 and emits only
+`escrow_id` plus `expected_remaining_amount`. The instruction pair uses the
+canonical `iroha.instruction.v1::escrow::CancelAssetLock` wire ID; its payload
+frame retains the concrete `iroha_data_model::isi::escrow::CancelAssetLock`
+Norito schema name. The lock-ID
+preimage must be nonempty exact text without surrounding whitespace or a BOM
+and is bounded by `CancelAssetLockInstruction.MAX_LOCK_ID_UTF8_BYTES_V1`
+(4,096 UTF-8 bytes, not characters); the on-wire `EscrowId` remains 32 bytes.
+The retired one-field shape, aliases, extra fields, zero, and alternate numeric
+spellings are rejected; stale expected amounts are rejected atomically by the
+ledger.
+
 ## Account addresses
 
 ```java
@@ -66,7 +200,52 @@ System.out.println(formats.i105Warning);
 ```
 
 Use `displayFormats()` whenever UI layers need to render or copy addresses so the warning text and
-network prefix stay aligned with `docs/source/sns/address_display_guidelines.md`.
+network prefix stay aligned with `specs/sns/address_display_guidelines.md`.
+
+## Native privacy bridge
+
+`PrivacyNativeBridge` exposes local build metadata only.
+`compiledProfileCatalogV1()` returns this binary's canonical typed
+`PrivacyCompiledProfileCatalogV1` Norito archive, and
+`protocolsV1()` exposes the closed `ProtocolIdV1` enum in exact wire order. The
+generic proof request/build/verify ABI and free-form algorithm selectors are
+absent; proofs must use protocol-specific typed APIs. The local catalog never
+establishes activation or readiness; proof submission requires a fresh
+committed `/v1/privacy/capabilities` snapshot from live Torii.
+
+Genesis `confidential_features` and `zk_policy_hash` values are opaque consensus
+fingerprints, never client-side proof or backend selectors.
+`ClientConfigManifestLoader` rejects those keys (and their camel-case aliases)
+at any depth. Proof construction must use Torii's committed
+`/v1/privacy/capabilities` response and the on-chain verifying-key registry.
+
+`PrivacyExact12FixtureCodecV1` decodes the first-release
+`PrivacyExact12FixtureBundleV1` entirely in Java; it does not load the native
+bridge. Pass one canonical standard-Base64 line (without the fixture file's
+final LF), or decode raw Norito bytes directly:
+
+```java
+PrivacyExact12FixtureBundleV1 bundle =
+    PrivacyExact12FixtureCodecV1.decodeCanonicalBase64(fixtureLine);
+byte[] canonicalArchive = PrivacyExact12FixtureCodecV1.encodeCanonical(bundle);
+PrivacyExact12FixtureCodecV1.requireCanonicalArchive(receivedArchive, canonicalArchive);
+```
+
+The codec requires the exact schema, version, twelve-row order, uncompressed
+`COMPACT_LEN` layout, and configured field/aggregate limits. It rejects
+alternate Base64, truncation, trailing or unknown data, and reordered rows.
+Use `requireCanonicalArchive` with an independently trusted fixture when exact
+cross-row and cross-field identity matters.
+
+The registry has exactly twelve IDs: `zk-ace-pq-authorization-v1`,
+`anonymous-pgc-k-out-of-n-v1`, `verange-transparent-range-v1`,
+`iroha-zk-ams-v1`, `vega-existing-credential-zk-v1`,
+`iroha-zk-x509-stark-p256-v1`,
+`iroha-jindo-polynomial-commitment-v1`,
+`iroha-bootle-lantern-anoncred-v1`, `orchard-halo2-actions-v1`,
+`monero-fcmp-plus-plus-v1`, `iroha-ivm-private-note-stark-v1`, and
+`pq-masp-stark-v1`. Parsing is exact: aliases, retired IDs, case changes, and
+whitespace normalization fail closed.
 
 ## Multisig specs and TTL preview
 
@@ -117,6 +296,7 @@ import java.net.URI;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.hyperledger.iroha.android.client.SubscriptionToriiClient;
+import org.hyperledger.iroha.android.numeric.NumericV1;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionCreateRequest;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionCreateResponse;
 import org.hyperledger.iroha.android.subscriptions.SubscriptionPlanCreateRequest;
@@ -159,9 +339,76 @@ client.recordSubscriptionUsage(
             .authority("<provider_account_i105>")
             .privateKey("<hex>")
             .unitKey("compute_ms")
-            .delta("3600000")
+            .delta(NumericV1.QuantityValue.parseCanonical("3600000"))
             .build())
     .join();
+```
+
+## Verifying key registry
+
+`HttpClientTransport` wraps Torii's `/v1/zk/vk/register` and
+`/v1/zk/vk/update` routes. The helpers validate production verifier backends,
+registry fields, height ranges, and inline verifier-key commitments before
+sending the request. Neither request accepts or transmits a private key. Torii
+returns HTTP 200 with an unsigned transaction draft. SDK `Signer`
+implementations apply Iroha's prehash themselves, so pass
+`transactionPayloadBytes()` to `Signer.sign`; use `signingMessageBytes()` only
+with an external primitive that signs an already-prehashed message. Attach the
+signature to the transaction payload and use the standard transaction ingress.
+The `ClientConfig` used by the transport must include an immutable
+`LocalSigningContext`; read-only clients may omit it, but draft-producing
+mutation routes fail before network I/O when it is absent. The draft parser
+binds the exact canonical genesis-derived `NetworkId` and rejects
+non-canonical Norito, another network or authority, extra/substituted
+instructions, any mismatch in the complete verifying-key record, and signing
+messages that do not match the payload prehash:
+
+```java
+NetworkId networkId = NetworkId.parse("<canonical_network_id_hash_literal>");
+ClientConfig config =
+    ClientConfig.builder()
+        .setLocalSigningContext(new LocalSigningContext(networkId))
+        // Configure the Torii endpoint and other client policy here.
+        .build();
+HttpClientTransport transport = HttpClientTransport.withExecutor(executor, config);
+byte[] vkBytes = new byte[] {1, 2, 3};
+
+VerifyingKeyTransactionDraft registerDraft =
+    transport
+    .registerVerifyingKey(
+        VerifyingKeyRegisterRequest.builder()
+            .authority("<authority_i105>")
+            .backend("halo2/ipa")
+            .name("vk_main")
+            .version(1L)
+            .circuitId("halo2/ipa::transfer_v1")
+            .publicInputsSchemaHashHex("a".repeat(64))
+            .gasScheduleId("halo2_default")
+            .verifyingKeyBytes(vkBytes)
+            .status("Active")
+            .build())
+    .join();
+
+VerifyingKeyTransactionDraft updateDraft =
+    transport
+    .updateVerifyingKey(
+        VerifyingKeyUpdateRequest.builder()
+            .authority("<authority_i105>")
+            .backend("halo2/ipa")
+            .name("vk_main")
+            .version(2L)
+            .circuitId("halo2/ipa::transfer_v1")
+            .publicInputsSchemaHashHex("a".repeat(64))
+            .status("Withdrawn")
+            .build())
+    .join();
+
+if (registerDraft.submitted()) {
+    throw new IllegalStateException("Torii must return an unsigned draft");
+}
+byte[] registerPayload = registerDraft.transactionPayloadBytes();
+byte[] registerSigningMessage = registerDraft.signingMessageBytes();
+byte[] registerSignature = signer.sign(registerPayload);
 ```
 
 ## Layout
@@ -187,7 +434,6 @@ java/iroha_android
 │   │       │       ├── KeystoreKeyProvider.java
 │   │       │       └── KeyGenParameters.java
 │   │       ├── gpu
-│   │       │   └── CudaAccelerators.java
 │   │       ├── model
 │   │       │   ├── Executable.java
 │   │       │   └── TransactionPayload.java
@@ -196,11 +442,6 @@ java/iroha_android
 │   │       │   ├── NoritoException.java
 │   │       │   ├── NoritoJavaCodecAdapter.java
 │   │       │   └── TransactionPayloadAdapter.java
-│   │       ├── offline
-│   │       │   ├── OfflineToriiClient.java
-│   │       │   ├── OfflineQrStream.java
-│   │       │   ├── OfflineJsonParser.java
-│   │       │   └── OfflineV2Readiness.java
 │   │       ├── subscriptions
 │   │       │   ├── SubscriptionPlanCreateRequest.java
 │   │       │   ├── SubscriptionCreateRequest.java
@@ -214,7 +455,6 @@ java/iroha_android
 │           ├── IrohaKeyManagerTests.java
 │           ├── client/HttpClientTransportTests.java
 │           ├── crypto/keystore/KeystoreKeyProviderTests.java
-│           ├── gpu/CudaAcceleratorsTests.java
 │           ├── norito/NoritoCodecAdapterTests.java
 │           └── tx/TransactionBuilderTests.java
 ├── src/test/resources
@@ -282,8 +522,8 @@ in sync. Lint and JVM publishing are covered by the default CI task list above, 
 Set `NORITO_JAVA_VERSION=<version>` to exercise a different Norito drop; the manifest guard fails if
 it diverges from `schemas/norito_schema_manifest.json`.
 
-`PlatformHttpTransportExecutor` now prefers the Android OkHttp factory when present (stubbed in core
-tests), falling back to the JDK client elsewhere. The Android module exposes
+`PlatformHttpTransportExecutor` now prefers the Android OkHttp factory when present (substituted in
+core tests), falling back to the JDK client elsewhere. The Android module exposes
 `OkHttpTransportExecutorFactory` for callers that want to reuse a shared `OkHttpClient`.
 
 To keep JVM-only transports out of the Android artefacts, run the guard after producing an AAR:
@@ -297,6 +537,10 @@ ANDROID_TRANSPORT_GUARD_AAR=java/iroha_android/android/build/outputs/aar/android
 bash ci/check_android_transport_guard.sh /path/to/classes.jar
 ```
 
+The guard is fail-closed: the compiled artifact, `jdeps`, and archive tooling
+must all be present and successfully inspect the candidate. There is no
+override for allowing JVM transports in an Android release.
+
 ### Transport defaults and troubleshooting
 
 - HTTP clients use a strict runtime split: Android loads `OkHttpTransportExecutorFactory`, while JVM
@@ -306,11 +550,12 @@ bash ci/check_android_transport_guard.sh /path/to/classes.jar
   `ToriiEventStreamClient.builder()` (without `setTransportExecutor(...)`),
   `SorafsGatewayClient.builder()`, and `HttpSafetyDetectService.createDefault(...)` all pick the
   platform executor so Android apps land on the shared OkHttp client without extra wiring.
-- WebSockets use a strict runtime split: Android loads `OkHttpWebSocketConnectorFactory`, while JVM
-  builds load `JdkWebSocketConnectorFactory`. Inject `setTransportExecutor`/`setWebSocketConnector`
-  in client builders when you want a custom transport.
-- Android artefacts must not contain `java.net.http` bytecode. The `android-and6` workflow now runs a
-  `transport-guard` job that assembles the release AAR and executes
+- WebSocket clients require an explicit connector. Android callers should inject
+  `OkHttpWebSocketConnectorFactory.createDefault()`, while JVM callers should inject
+  `JdkWebSocketConnectorFactory.createDefault()`. This keeps platform selection deterministic and
+  avoids reflective discovery; `AndroidClientFactory` performs the injection for its clients.
+- Android artefacts must not contain `java.net.http` bytecode. The mobile SDK artifact workflow
+  assembles the Java release AAR and executes
   `ci/check_android_transport_guard.sh` (also available locally via `make android-transport-guard`)
   to fail when JVM-only classes leak into the Android bundle.
 - Guard failures usually mean the wrong artefact was scanned (set `ANDROID_TRANSPORT_GUARD_AAR` to
@@ -320,6 +565,10 @@ bash ci/check_android_transport_guard.sh /path/to/classes.jar
 - Consumers can supply a custom `OkHttpClient` via `OkHttpTransportExecutorFactory` on Android (the
   default factory uses the shared client provider); JVM callers can opt into
   `JavaHttpExecutorFactory` when `java.net.http` is available on the module path.
+- Custom executors must honor `TransportRequest.replayPolicy()`. `ONE_SHOT` requests permit one
+  network dispatch and no redirect, authentication follow-up, connection retry, or status retry.
+  The Android executor enforces this even when an injected OkHttp client enables redirects/retries;
+  the JVM executor rejects a redirect-following `HttpClient` before dispatch.
 - When using a custom `OkHttpClient` (for example with certificate pinning) and you need to release
   resources, call `HttpClientTransport.invalidateAndCancel()` (or
   `HttpTransportExecutor.invalidateAndCancel()`) to cancel in-flight requests and clean up the
@@ -336,13 +585,12 @@ example on Homebrew-based macOS hosts):
 
 ```bash
 JAVA_HOME="$(brew --prefix openjdk@21)/libexec/openjdk.jdk/Contents/Home" \
-ANDROID_HARNESS_MAINS=org.hyperledger.iroha.android.client.OfflineToriiClientTests \
-./gradlew :core:test --tests org.hyperledger.iroha.android.GradleHarnessTests --rerun-tasks
+./gradlew test
 ```
 
 Android Foundations pins this workspace to **JDK 21 LTS**. Possible upgrades are only evaluated after
 Oracle’s quarterly CPU releases: stage the candidate by setting `ANDROID_JDK_NEXT=1` in Buildkite
-so the Gradle harness and `scripts/android_fixture_regen.sh` soak the alternate toolchain. Capture
+so the Gradle harness and Android fixture parity checks soak the alternate toolchain. Capture
 the CI logs and record the soak decision in `artifacts/android/fixture_runs/` and `status.md` before
 promoting a new JDK.
 
@@ -389,7 +637,8 @@ the shell).
 - Regression coverage in `DeterministicKeyExporterTests` includes wrong passphrases and tampered
   salt/nonce/ciphertext, and all-zero seed rejection. Clear passphrase char arrays after use in
   application code.
-- `KeystoreKeyProviderTests` exercises empty vs challenged attestation regeneration and the
+- `KeystoreKeyProviderTests` exercises cached inspection versus uncached recorded-chain
+  verification, explicit re-attestation rejection, and the
   `android.keystore.attestation.failure` telemetry path; run
   `ANDROID_HARNESS_MAINS=org.hyperledger.iroha.android.crypto.keystore.KeystoreKeyProviderTests \
   bash ci/run_android_tests.sh` to spot-check cache and challenge matrices without rebuilding the
@@ -421,49 +670,48 @@ when you need an additional, versioned copy for compliance packets.
 
 ### Norito fixture rotation
 
-Android fixtures follow the shared bi-weekly sync with the Rust maintainers and
-carry a 48 hour regeneration SLA whenever discriminants or ABI hashes move.
-Run
+The Rust xtask is the sole owner of the shared Norito RPC fixture corpus. Canonical
+payloads, descriptors, manifests, schema hashes, and compact-hash vectors live in
+`fixtures/norito_rpc`. The files under `java/iroha_android/src/test/resources` are a
+generated Java mirror; Java keeps local `.norito` copies because its parity tests read
+those payload bytes directly. Never edit the mirror or its hashes by hand.
+
+Regenerate and verify the complete owner set from the repository root:
 
 ```bash
-ANDROID_FIXTURE_ROTATION_OWNER="<name>" \
-ANDROID_FIXTURE_CADENCE="twice-weekly-tue-fri-0900utc" \
-make android-fixtures
-make android-fixtures-check
+cargo run --locked -p xtask --features dev-tools --bin xtask -- \
+  norito-rpc-fixtures --output-root /path/to/first-new-norito-rpc-publication
+cargo run --locked -p xtask --features dev-tools --bin xtask -- \
+  norito-rpc-fixtures --output-root /path/to/second-new-norito-rpc-publication
+cargo run --locked -p xtask --features dev-tools --bin xtask -- norito-rpc-verify
+bash ci/check_android_fixtures.sh
 ```
 
-to regenerate fixtures, record the run in
-`artifacts/android/fixture_runs/`, and commit the updated fixtures plus
-`artifacts/android_fixture_regen_state.json`. Tuesday and Friday windows fire at
-09:00 UTC; keep the cadence label set to
-`twice-weekly-tue-fri-0900utc` unless governance explicitly schedules a
-one-off run. When the review requests a fixed identifier, provide
-`ANDROID_FIXTURE_RUN_LABEL=YYYY-MM-DDThhmmssZ`. No-op reviews should add
-`ANDROID_FIXTURE_RUN_NOTE="No upstream discriminator change"` and optionally set
-`ANDROID_FIXTURE_RUN_RESULT_LABEL=noop` so the summary renders with the expected
-suffix.
+Both external generation roots are create-only and must not already exist.
+Before any tracked update, require identical exact path sets, entry types,
+modes, completion manifests, and every file byte. Apply the reviewed
+identity-relative patch from either sealed root, then run the verifier and
+Android fixture checker shown above. `make android-fixtures-check` runs only the
+parity check. A successful owner generation contains the canonical directory
+and every SDK mirror together. Commit the complete generated change set, not an
+Android-only subset. The parity wrapper can still write its JSON summary under
+`artifacts/android/parity/` for CI evidence, but that report is not fixture source
+material.
 
-`make android-fixtures` wraps `scripts/android_fixture_regen.sh`, which writes a
-raw log (`artifacts/android/fixture_runs/<label>-run.log`) and a Markdown
-summary (`<label>-success.md`, `<label>-failure.md`, or the custom suffix when
-`ANDROID_FIXTURE_RUN_RESULT_LABEL` is set). Leave `ANDROID_FIXTURE_CAPTURE_LOG=1`
-and `ANDROID_FIXTURE_CAPTURE_SUMMARY=1` so evidence bundles always have both
-files; override the flags only when running local diagnostics. If no changes
-occur during the scheduled sync, emit a no-op summary in
-`artifacts/android/fixture_runs/` so governance reviewers can confirm the
-cadence was honoured.
-
-`make android-fixtures-check` now routes through `ci/check_android_fixtures.sh`,
-which emits a parity summary JSON under `artifacts/android/parity/<timestamp>/`
-and copies it to `artifacts/android/parity/latest/summary.json` for dashboards
-and release gates; set `ANDROID_PARITY_SUMMARY=<path>` to override the target
-location or `ANDROID_PARITY_PIPELINE_METADATA=<file>` to embed pipeline/test
-metadata in the summary when running under CI.
-
-The test harness currently executes the key manager, keystore scaffolding (with
-the Android Keystore stub backend), Norito codec round-trips that verify typed
+The test harness currently executes the key manager, keystore flows (with the
+Android Keystore fallback backend), Norito codec round-trips that verify typed
 instruction decoding, transaction builder signing, and HTTP client serialization
-stubs to keep the Java pathways aligned.
+paths to keep the Java pathways aligned.
+
+`connect_norito_bridge` exports JNI only for the Kotlin SDK classes
+(`org.hyperledger.iroha.sdk.*`). The Java `NativeSignerBridge`,
+`SorafsReferenceValidators` and `AtomicPrivateSettlementNativeResponseVerifierV1`
+declare no native methods: they keep their Java argument checks and delegate to the
+Kotlin owners, so native availability and the ABI-33 / signer-contract-7
+requirements come from the Kotlin SDK. `NativeBridgeDelegationTests` rejects any
+new Java `native` declaration. Native-dependent harness mains (ML-DSA, SoraFS
+reference validators, native ZK signing) need a host build of the bridge; run them
+with `IROHA_NATIVE_LIBRARY_PATH=<dir containing the library> ./gradlew :core:test`.
 
 ### Publishing snapshots (AND9)
 
@@ -500,26 +748,27 @@ Key evidence paths (also mirrored under `artifacts/android/reports/<version>`):
 
 Every publish invocation automatically runs the manifest/SBOM tasks so
 governance packets can attach the resulting JSON alongside the Maven repository
-snapshot. See `docs/source/sdk/android/publishing_plan.md` for the full release
+snapshot. See `specs/sdk/android/publishing_plan.md` for the full release
 checklist.
 
 ### Observability Hooks
 
 
-> **Note:** Instruction lists hydrate strongly typed builders for register,
-> transfer (asset/domain/asset-definition), mint/burn asset, and
-> grant/revoke permission and role instructions
-> and use key/value payloads for families that do not yet have Java
-> bindings.
-> Additional instruction variants will be added alongside upcoming code
-> generation work.
+> **Instruction APIs:** The Java SDK provides typed `InstructionTemplate`
+> builders for register, transfer, mint/burn, permission and role, trigger,
+> governance, RWA, confidential-asset, Kaigi, and other implemented instruction
+> families. `SetKeyValueInstruction` and `RemoveKeyValueInstruction` cover
+> domain, account, asset-definition, NFT, RWA, and trigger metadata;
+> `SetAssetKeyValueInstruction` and `RemoveAssetKeyValueInstruction` cover
+> concrete asset balances. `InstructionBox.fromWirePayload(...)` carries other
+> canonical Norito-framed instruction payloads without inventing a Java-side
+> schema.
 
-`ClientConfig` now exposes request-scoped instrumentation, static header support,
-and deterministic retry policies. Applications can attach `ClientObserver`
+`ClientConfig` exposes request-scoped instrumentation, static header support,
+and a retry-policy utility for caller-managed replay-safe reads. Applications can attach `ClientObserver`
 implementations to capture metrics or send tracing data, register default headers
-(for example, API tokens or `User-Agent` values), and configure `RetryPolicy`
-instances to automatically retry transient network failures or 5xx responses with
-predictable backoff.
+(for example, API tokens or `User-Agent` values). Signed, nonce-bearing, or body-carrying requests
+never consume `RetryPolicy` and are never automatically retried.
 
 ### Crash telemetry
 
@@ -560,21 +809,24 @@ when additional crash context (e.g., watchdog buckets) is required.
 ### Torii streaming (SSE)
 
 `HttpClientTransport.newEventStreamClient()` exposes the shared
-`ToriiEventStreamClient`, which reuses the same base URI, telemetry observers, and
-auth headers as the HTTP transport. Streaming clients consume Torii’s
+`ToriiEventStreamClient` without synthesizing an account identity. With no
+auth-bearing default headers, requests remain fully anonymous and public-only.
+The client still reuses the same base URI, telemetry observers, and default
+headers as the HTTP transport. Streaming clients consume Torii’s
 server-sent event feeds and surface parsed frames via the listener interface:
 
 ```java
 ToriiEventStreamClient streams = httpTransport.newEventStreamClient();
 ToriiEventStream stream =
     streams.openSseStream(
-        "/v1/pipeline/events",
-        ToriiEventStreamOptions.builder()
-            .putQueryParameter("selector", "blocks")
-            .build(),
+        "/v1/events/sse",
+        ToriiEventStreamOptions.defaultOptions(),
         new ToriiEventStreamListener() {
           @Override
           public void onEvent(ServerSentEvent event) {
+            event.terminalStreamError().ifPresent(error -> {
+              throw error;
+            });
             System.out.println(event.event() + ": " + event.data());
           }
         });
@@ -583,11 +835,29 @@ ToriiEventStream stream =
 stream.close();
 ```
 
+Use `newEventStreamClient(canonicalAuth)` with a configured
+`LocalSigningContext` for restricted visibility. The client generates all four
+canonical headers after path resolution, filter normalization, and option-query
+assembly, binding the signature to the exact final URI. Precomputed or partial
+canonical headers are rejected before dispatch.
+
 Listeners receive retry hints (via `retry:` frames) so applications can reuse
 Torii’s back-off guidance, and telemetry observers attached to the transport
 emit the same hashed-authority metadata recorded for HTTP submissions. When the
 transport supports streaming responses (OkHttp/JDK/URLConnection), frames are
 parsed as they arrive; other executors buffer the response before parsing.
+
+The canonical `/v1/events/sse` and `/v1/contracts/events/sse` feeds are
+live-only and have no replay log. The client rejects every case variant of
+`Last-Event-ID` before HTTP dispatch for exactly those paths; replay-capable
+custom streams may still receive that header. Raw listeners receive terminal
+`event: stream_error` frames. Call `ServerSentEvent.terminalStreamError()`
+before category filtering to project one into a strict `ToriiStreamException`
+with its stable code, server message, optional unsigned dropped-message count,
+replay flag, and raw JSON. Malformed or schema-expanded terminal envelopes fail
+closed as `ToriiStreamProtocolException`. The typed pipeline-status stream does
+this projection automatically. Reconnecting to a canonical feed starts a new
+live subscription and can have a gap.
 
 Use `ToriiEventStreamSubscription` when a long-lived component needs automatic
 reconnects:
@@ -595,7 +865,7 @@ reconnects:
 ```java
 ToriiEventStreamSubscription subscription =
     ToriiEventStreamSubscription.builder(
-            streams, "/v1/pipeline/events", ToriiEventStreamOptions.defaultOptions(), listener)
+            streams, "/v1/events/sse", ToriiEventStreamOptions.defaultOptions(), listener)
         .setInitialBackoff(Duration.ofSeconds(1))
         .setMaxBackoff(Duration.ofSeconds(30))
         .addObserver(new ToriiEventStreamObserver() {
@@ -625,10 +895,11 @@ mutating the primary listener.
 
 ### Torii streaming (WebSocket)
 
-The WebSocket surface now rides on the transport abstractions
-(`TransportRequest`/`TransportWebSocket`) so JVM and Android can inject platform
-connectors. The default connector uses the JDK client; Android apps should pass
-the OkHttp connector to keep `java.net.http` out of the AAR:
+The WebSocket surface rides on the transport abstractions
+(`TransportRequest`/`TransportWebSocket`) so JVM and Android inject their platform
+connectors explicitly. Android apps should pass the OkHttp connector to keep
+`java.net.http` out of the AAR; JVM apps can instead inject
+`JdkWebSocketConnectorFactory.createDefault()`:
 
 ```java
 import okhttp3.OkHttpClient;
@@ -687,7 +958,7 @@ The deterministic seed/attempt mapping ensures reconnect telemetry stays aligned
 ### Connect error taxonomy
 
 `org.hyperledger.iroha.android.connect.error.ConnectError` mirrors the shared taxonomy
-(`docs/source/connect_error_taxonomy.md`) so Android apps emit the same `category`/`code`
+(`specs/connect_error_taxonomy.md`) so Android apps emit the same `category`/`code`
 pairs as the Swift and JavaScript SDKs. Wrap every transport, codec, or queue failure via
 `ConnectErrors.from(Throwable)` (or manually create a `ConnectError` using the builder)
 before forwarding attributes to OpenTelemetry:
@@ -713,22 +984,141 @@ custom `underlying` context) when surfacing the events.
 
 ### Canonical request signing
 
-Torii app endpoints accept optional `X-Iroha-Account`, `X-Iroha-Signature`,
+Torii app endpoints use `X-Iroha-Account`, `X-Iroha-Signature`,
 `X-Iroha-Timestamp-Ms`, and `X-Iroha-Nonce` headers. Use
 `CanonicalRequestSigner` when calling account-scoped helpers or building ad-hoc
 HTTP requests:
 
 ```java
 import java.net.URI;
+import java.security.Signature;
+import java.util.Map;
 import org.hyperledger.iroha.android.client.CanonicalRequestSigner;
+import org.hyperledger.iroha.android.client.ToriiCanonicalRequestAuth;
+import org.hyperledger.iroha.android.model.NetworkId;
 
-URI uri = URI.create("https://torii.example/v1/accounts/<account_i105>/assets?limit=10");
+URI uri = URI.create("https://torii.example/v1/node/capabilities");
+NetworkId networkId =
+    NetworkId.parse(
+        "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0");
+long timestampMs = System.currentTimeMillis();
+String nonce = "fresh-visible-ascii-nonce";
+ToriiCanonicalRequestAuth auth =
+    new ToriiCanonicalRequestAuth(
+        accountId,
+        message -> {
+          try {
+            Signature signature = Signature.getInstance("Ed25519");
+            signature.initSign(keyPair.getPrivate());
+            signature.update(message);
+            return signature.sign();
+          } catch (Exception error) {
+            throw new IllegalStateException("canonical request signing failed", error);
+          }
+        });
 Map<String, String> headers =
-    CanonicalRequestSigner.buildHeaders("get", uri, new byte[0], "<account_i105>", keyPair.getPrivate());
+    CanonicalRequestSigner.buildHeaders(
+        networkId, "get", uri, new byte[0], auth, timestampMs, nonce);
 ```
 
-Signatures cover the canonical method/path/query/body layout plus freshness
-metadata, matching the Rust verifier Torii uses on app-facing endpoints.
+When `accountId` is I105, the signer keeps it as the semantic SDK identity but emits its
+lowercase canonical-hex address in `X-Iroha-Account`, which is safe on strict
+ASCII HTTP stacks. Canonical lowercase ASCII aliases (`label@dataspace` or
+`label@domain.dataspace`) are emitted unchanged after a bounded structural
+preflight. Torii remains authoritative for UTS-46, active alias bindings, and
+controller verification.
+
+Signatures cover the exact genesis-derived `NetworkId`, canonical
+method/path/query/body layout, and freshness metadata. Labels and legacy chain
+identifiers are never accepted as a signing domain. First-release network IDs use
+exactly `hash:` plus 64 uppercase hexadecimal characters, `#`, and a four-character
+uppercase hexadecimal CRC-16/IBM-3740 checksum. Methods are non-empty ASCII HTTP tokens
+of at most 32 bytes,
+paths use an exact root-relative ASCII wire spelling of at most 64 KiB, and nonces contain
+1...256 visible ASCII bytes (`0x21...0x7e`, with no spaces).
+Raw `witness_base64` body authentication is not exposed; multisig writes must
+use a canonical signed transaction or a closed typed signed intent.
+`prepareContractCall` requires `ToriiCanonicalRequestAuth` for the same authority
+and a configured `LocalSigningContext`. It signs the exact prepare request once
+and accepts only a canonical contract-call transaction payload. Keep the returned
+payload bytes and quoted fee unchanged when signing and submitting through the
+transaction API; submission failures are reconciled by transaction hash.
+
+`prepareContractCall` accepts a draft receipt only when `payload_digest_hex` is
+the exact lowercase BLAKE3-256 digest of the canonical UTF-8 JSON request
+payload. An omitted payload hashes the empty byte sequence; noncanonical hex or
+a digest mismatch fails closed before the draft is returned.
+Encrypted RAM-LFE is unavailable until its diagnostic exact-lift BFV profile is
+replaced. Execute responses contain ciphertext and a receipt; they do not provide
+a plaintext opening. Identifier requests require an independently authenticated
+opening. The retired execute `output_opening` field is rejected.
+Local plaintext encryption refuses with `ram_lfe_encryption_unavailable`; public
+seed overrides and the insecure production encryptor are removed. The canonical
+Kotlin/JVM API exposes `RamLfeEncryptionUnavailableException` to Java callers.
+Retired backend names and unknown modes are rejected on decode.
+
+Identifier resolve/claim-receipt and RAM-LFE execute/receipt-verify calls require
+`ToriiCanonicalRequestAuth` plus `ClientConfig.localSigningContext`. They sign the
+exact POST path and body once, reject precomputed canonical headers, and bind a
+claim-receipt path to the same exact canonical I105 signer account.
+
+### Sora VPN native lease flow
+
+`HttpClientTransport` exposes the quote-first Sora VPN endpoints. Quotes bind
+the account, exit class, client metering key, XOR fee asset, escrow account, and
+operator account, then return native `OpenVpnLeaseEscrow` instructions. Session
+creation requires the committed hash of the exact quote-bound lease-open
+transaction, and operator receipt submission returns a native `SettleVpnLease`
+instruction with earned/refunded XOR amounts and provisional status
+`settlement_pending`:
+
+```java
+java.util.function.Function<
+        java.security.PrivateKey,
+        org.hyperledger.iroha.android.client.CanonicalRequestSignatureProvider>
+    signerFor =
+        privateKey ->
+            message -> {
+              try {
+                java.security.Signature signature =
+                    java.security.Signature.getInstance("Ed25519");
+                signature.initSign(privateKey);
+                signature.update(message);
+                return signature.sign();
+              } catch (Exception error) {
+                throw new IllegalStateException("canonical request signing failed", error);
+              }
+            };
+ToriiCanonicalRequestAuth userAuth =
+    new ToriiCanonicalRequestAuth(
+        "<account_i105>", signerFor.apply(userKeyPair.getPrivate()));
+
+VpnQuote quote = transport.createVpnQuote(
+    new VpnQuoteCreateRequest("standard", "<metering_public_key_hex>"),
+    userAuth).join();
+
+VpnSession session = transport.createVpnSession(
+    new VpnSessionCreateRequest(
+        quote.exitClass(),
+        quote.quoteId(),
+        "<committed_open_lease_tx_hash>",
+        quote.meteringPublicKeyHex()),
+    userAuth).join();
+
+ToriiCanonicalRequestAuth operatorAuth =
+    new ToriiCanonicalRequestAuth(
+        "<operator_i105>", signerFor.apply(operatorKeyPair.getPrivate()));
+VpnReceipt pending = transport.submitVpnReceipt(
+    new VpnReceiptSubmitRequest("<relay_receipt_hex>", "<client_voucher_hex>", quote.leaseIdHex()),
+    operatorAuth).join();
+```
+
+Submit `quote.openLeaseInstruction()` and `pending.settleLeaseInstruction()` as
+normal signed native instruction transactions. This keeps prepaid VPN funds in
+XOR escrow until usage receipts and client vouchers prove the amount earned by
+the operator. Only a receipt subsequently read from committed WSV state uses
+status `settled`; the parser retains exact `disconnected`, `expired`, and
+`replaced` lifecycle statuses as well.
 
 ### Pipeline Hashes
 
@@ -736,11 +1126,35 @@ metadata, matching the Rust verifier Torii uses on app-facing endpoints.
 hash for every signed transaction via `SignedTransactionHasher` and surfaces it
 through `ClientResponse.hashHex()`. Callers can forward the returned hash to
 `waitForTransactionStatus(...)` (or other Torii polling helpers) without
-reimplementing the hashing logic, and the same canonical value is preserved when
-pending transactions are replayed from `PendingTransactionQueue`.
+reimplementing the hashing logic. If no authoritative admission outcome arrives,
+`submitTransaction(...)` fails with `AmbiguousTransactionSubmissionException`; call
+`reconcileWith(client)` or query its `hashHex()` before constructing and signing a replacement.
+The SDK never resends the same signed bytes.
+
+Public pipeline status contains only the canonical transaction hash—exactly
+`[0-9a-f]{63}[13579bdf]`, including the Iroha `HashOf` marker—closed status kind,
+optional committed height, read scope, and resolution source. The Java mirror rejects
+rejection text, diagnostics, trigger completions, batch outcomes, unknown kinds, and
+noncanonical metadata. Status scope is exactly `local` or `global`; `auto` is not a
+first-release value, and `waitForTransactionStatus(...)` always requests `global`.
+Transaction-hash request values, status responses, and Torii receipt headers are never trimmed,
+case-folded, prefix-stripped, or decoded from byte-shaped values. Status reads accept only an exact
+HTTP `200` envelope or `404` not-found response; `202` and `204` are protocol errors.
+State-resolved `Rejected` and `Expired` are the only failures; every other non-success status
+remains progress. Negative polling intervals and timeouts are rejected rather than clamped. Detailed
+transaction reads require an involved account or operator to
+send a one-shot canonical signed `FindTransactions` query bound to the exact genesis-derived
+`NetworkId`; the Java mirror intentionally exposes no details helper until its signed-query
+surface supports that contract.
+
+The first-release ID commits to the canonical signed `TransactionPayload`
+inside `TransactionEntrypoint::External`, not to the surrounding authorization
+proof. Replacing a signature or multisig proof therefore does not create a
+second ID for the same intent. Proof attachments live in
+`TransactionPayload.attachments()` and remain signature- and ID-bound.
 
 Torii returns a Norito-encoded transaction submission receipt (payload +
-signature) on `/transaction` (alias `/v1/pipeline/transactions`). The Android SDK surfaces the raw
+signature) on `/v1/pipeline/transactions`. The Android SDK surfaces the raw
 receipt bytes via `ClientResponse.body()` so callers can decode them with their
 Norito tooling when they need the receipt fields.
 
@@ -774,15 +1188,38 @@ resolved.ifPresentOrElse(
     () -> System.out.println("alias not found"));
 ```
 
+### Reading Kotodama Manifests
+
+`HttpClientTransport.getContractManifest(artifactId, canonicalAuth)` reads
+`/v1/contracts/artifacts/{dataspace_id}/{code_hash}` into the Kotlin-owned
+Kotodama V1 manifest model in `core-jvm`. `ContractArtifactId` carries the full
+unsigned 64-bit dataspace ID as `BigInteger` and the canonical code hash. The
+request requires canonical account authentication and a configured local signing
+context; its response must match that network and exact artifact identity. The strict Kotlin decoder retains `seiyaku_name`, branded
+entrypoint kinds, exact flat-preorder argument/return schemas, dynamic access hints,
+completeness/skips, triggers, state, error codes, `kotoba`, and provenance. A
+`List` node contains only `capacity` and its element subtree immediately follows
+it. Unknown fields, legacy nested `element` metadata, incomplete or trailing
+tapes, over-depth schemas, noncanonical Norito hashes, wrapper/manifest hash
+mismatches, and inconsistent schemas are rejected before the future completes.
+
 ### Key Manager Defaults
 
 `IrohaKeyManager.withDefaultProviders()` constructs a manager that prefers
 hardware-backed keystore providers when available and also registers a software
-provider for emulators or desktop JVMs. Pass custom `KeyGenParameters` when you
+provider as its general fallback. Software-backed custody is supported for
+ordinary production, governance, build, test, deployment, and release paths;
+hardware providers are optional. Pass custom `KeyGenParameters` when you
 need to enforce StrongBox-only keys or user-authentication requirements while
-retaining an explicit deterministic software provider for local testing.
+retaining an explicit deterministic software provider for other signing paths.
 If your desktop JVM lacks built-in Ed25519 support, configure the software
 provider with BouncyCastle required.
+The Android Keystore backend is offered only on keystore2 (API 31+). It decides
+whether an alias exists through `KeyStore.getKey(alias, null)` alone, because
+`containsAlias`/`getEntry` report Keystore errors as absent aliases and generating
+under an occupied alias replaces its key. `load` throws instead of returning empty
+when the Keystore cannot answer, so `generateOrLoad` never overwrites a key it could
+not see.
 Hardware-backed keys remain non-extractable; for user-managed accounts that must
 roam across devices, prefer `SOFTWARE_ONLY` (or `withSoftwareProvider`) and use
 `exportDeterministicKey(...)` / `importDeterministicKey(...)` to move key
@@ -807,8 +1244,8 @@ IrohaKeyManager manager =
     IrohaKeyManager.withExportableSoftwareKeys(store, passphraseProvider);
 ```
 
-To opt into post-quantum ML-DSA signing for transaction and offline-wallet
-flows, select the signing algorithm up front:
+To opt into post-quantum ML-DSA-65 transaction signing, select the signing
+algorithm up front:
 
 ```java
 IrohaKeyManager ed25519Manager = IrohaKeyManager.withSoftwareProvider();
@@ -835,7 +1272,9 @@ different algorithm (common on emulators), falling back to the next configured
 provider.
 
 `generateOrLoad(alias, preference)` accepts a `KeySecurityPreference` that
-describes the required hardware tier:
+describes the caller-selected provider tier. The `*_REQUIRED` variants below
+are explicit per-call policies, not SDK build, release, deployment, or
+governance prerequisites:
 
 - `STRONGBOX_REQUIRED` — only StrongBox-backed providers are consulted; the call
   fails if no StrongBox backend is registered or the target device cannot
@@ -844,17 +1283,29 @@ describes the required hardware tier:
   hardware-backed providers, and finally explicitly configured software providers.
 - `HARDWARE_REQUIRED`/`HARDWARE_PREFERRED` — retain the previous semantics for
   “any hardware” while allowing deterministic software-provider selection.
-- `SOFTWARE_ONLY` — bypass hardware providers entirely (useful for emulator or
-  deterministic testing scenarios).
+- `SOFTWARE_ONLY` — bypass hardware providers entirely (valid for production
+  software custody as well as emulator and deterministic testing scenarios).
+
+Provider metadata is used only to choose candidate providers. For an existing
+or newly generated Android Keystore alias, required policies inspect that
+specific private key's `KeyInfo`: `STRONGBOX_REQUIRED` accepts only an exact
+StrongBox result, while `HARDWARE_REQUIRED` accepts any proven secure-hardware
+result. An unavailable or unrecognized per-key security level fails closed;
+preferred policies may downgrade and report the measured route. Custom
+`KeyProvider` implementations must override `outcomeFor(...)` to report proven
+per-key provenance; its default is deliberately software-backed. A preference
+set with `KeystoreKeyProvider.withPreference(...)` also governs later plain
+`generate(...)` calls.
 
 Aliases follow a predictable lifecycle: the manager looks up existing keys
 across all providers in priority order, reuses the first match, and only
 generates a new key when no provider has material for the alias. Hardware-backed
 aliases remain pinned to the provider that created them, while software
 providers are consulted only when the chosen preference allows a downgrade (for
-example, `STRONGBOX_PREFERRED` on a device without StrongBox support). When an
-alias is generated on a weaker route than requested, the manager records the
-software copy so future lookups remain deterministic.
+example, `STRONGBOX_PREFERRED` on a device without StrongBox support). Required
+policies reject weaker existing or newly generated aliases instead of treating
+provider capability or a request flag as proof of the selected key's security
+level.
 
 Call `IrohaKeyManager.providerMetadata()` to inspect the registered providers
 (name, hardware capability, attestation support) before deciding which
@@ -880,35 +1331,36 @@ Use `IrohaKeyManager.verifyAttestation(...)` (or the underlying
 `KeystoreKeyProvider.verifyAttestation(...)`) alongside `AttestationVerifier`
 when you need to validate the StrongBox/TEE attestation chain exported by the
 Android backend. The verifier checks the certificate path, decoded challenge,
-and security level while surfacing parsed metadata so applications can enforce
-hardware policies or forward the attestation bundle to remote services. For
-lab automation run `scripts/android_keystore_attestation.sh --bundle-dir <path>
---trust-root <root.pem> [--trust-root-dir <directory>]` — it compiles the same
-verifier and produces a JSON summary that should be archived with each
-attestation bundle.
+security level, explicit evaluation time, and a fresh governed offline
+revocation snapshot while surfacing parsed metadata. It also rejects an alias
+that resolves to different public keys across configured providers. A non-empty expected
+challenge is mandatory; the retained challenge-less overloads fail closed. For
+lab automation, pass the canonical `android-sdk-revocation-snapshot-v1.txt`,
+its SHA-256 commitment obtained from the separately authenticated governance
+record, and the evaluation time to `scripts/android_keystore_attestation.sh`
+together with separately trusted roots, alias, challenge, and expected leaf-SPKI
+digest. Never obtain those expectations from the untrusted evidence bundle. The snapshot commitment binds the
+payload digest, freshness metadata, and both deny lists as one object. The
+script compiles the same verifier and produces a JSON summary that should be
+archived with each attestation bundle.
 
-Need fresh attestation material? Call
-`IrohaKeyManager.generateAttestation(alias, challenge)` – it uses the selected
-provider (StrongBox/TEE first) and returns a `KeyAttestation`
-bundle when the hardware can satisfy the request, storing the artefact in the
-backing provider for subsequent verification. Pass a non-empty `challenge` to
-force fresh material (cache entries are keyed by `(alias, challenge)`), and set
-`KeyGenParameters.Builder.setAttestationChallenge(...)` when generating keys if
-you need the challenge embedded at creation time. StrongBox preferences are
-propagated to keystore parameters (`STRONGBOX_REQUIRED` forces StrongBox,
-`STRONGBOX_PREFERRED` requests StrongBox), and generation errors are surfaced
-directly.
+Android Keystore binds an attestation challenge only when it creates a key. To
+obtain evidence for a new challenge, set
+`KeyGenParameters.Builder.setAttestationChallenge(...)` and provision a new,
+unique alias; rotate the application to that key only after its chain verifies.
+The platform cannot re-attest an existing alias, so
+`IrohaKeyManager.generateAttestation(alias, nonEmptyChallenge)` reports that
+limitation instead of returning the stored chain as fresh evidence.
+`verifyAttestation(...)` rereads the provisioning-time chain without using the
+in-memory inspection cache and compares its embedded challenge with the
+separately trusted expected value. StrongBox preferences are propagated to key
+generation (`STRONGBOX_REQUIRED` forces StrongBox and
+`STRONGBOX_PREFERRED` requests it), and backend errors are surfaced directly.
 
-To exercise CUDA acceleration on capable devices, launch the JVM with
-`-Diroha.cuda.enableNative=true` and ensure `libconnect_norito_bridge` is
-available on `java.library.path`. Without the flag the deterministic Java path remains
-active and no native library is loaded (avoiding security warnings in CI).
-
-Kotlin callers should use `CudaAcceleratorsKotlin.*OrNull` helpers to receive
-`Long?`/`LongArray?` outputs instead of `Optional` wrappers. See the CUDA
-operator guide for native setup and the manual smoke harness
-(`docs/source/sdk/android/gpu_operator_guide.md`), which exercises the JNI
-bridge on CUDA-capable devices when `IROHA_CUDA_SELFTEST=1` is set.
+Native computation belongs to `org.hyperledger.iroha.sdk.gpu.Accelerators`
+in `kotlin/core-jvm`. Both JVM languages use its explicit backend construction
+and five bounded batch operations. See the [native bridge contract](../../specs/sdk/android/gpu_operator_guide.md)
+for native loading and the hardware qualification task.
 
 `SoftwareKeyProvider.exportDeterministic(...)` emits a versioned, AES-GCM
 wrapped export bundle (v4) using per-export salt/nonce. The bundle records the
@@ -917,52 +1369,22 @@ signing algorithm alongside `kdf_kind` and work factor; v4 uses Argon2id
 enforced for deterministic exports/imports. Salt/nonce reuse is rejected and
 decode guards fail fast on tampered lengths.
 The companion `importDeterministic(...)` helper restores the key pair while
-validating the export's public key and authentication tag, ensuring passphrase
-mismatches or tampering are rejected.
+validating the authentication tag. For Ed25519, both export and import derive
+the public key from the private seed and compare it with the canonical SPKI, so
+a substituted public key or an inconsistent input pair is rejected.
 
 `IrohaKeyManager.exportDeterministicKey(...)` / `importDeterministicKey(...)`
 surface the same functionality through the manager so applications do not need
-direct access to the underlying `SoftwareKeyProvider` when marshalling keys for
-offline signing tools or recovery flows.
+direct access to the underlying `SoftwareKeyProvider` during recovery flows.
 
-`TransactionBuilder.encodeAndSignEnvelope(...)` produces a
-`OfflineSigningEnvelope` that wraps the signed payload, public key, and optional
-metadata into a Norito bundle (`OfflineSigningEnvelopeCodec`) suitable for
-offline storage or submission on another device. Supply
-`OfflineEnvelopeOptions` to control the issued-at timestamp, attach contextual
-metadata (for example, audit identifiers), and optionally embed a deterministic
-`KeyExportBundle` so recovery tooling can rehydrate the software signing key
-after passphrase verification. When hardware attestation is required, call
-`encodeAndSignEnvelopeWithAttestation(...)` to receive both the envelope and a
-`KeyAttestation` bundle in one shot.
-
-### Offline Transaction Queue
+### Explicit Transaction Staging Queue
 
 Applications can provide a `PendingTransactionQueue` (the default implementation
-`FilePendingTransactionQueue` persists base64-encoded
-`OfflineSigningEnvelope` Norito blobs for forward schema versioning) via
-`ClientConfig`. When Torii submissions exhaust their retry budget, the
-transport persists the signed payloads for later replay and automatically
-drains the queue before sending new transactions. This keeps the mobile client
-resilient to intermittent connectivity without losing deterministic ordering.
-For OA2 environments that mandate authenticated WAL storage, call
-`ClientConfig.Builder.enableOfflineJournalQueue(...)` (pass either an
-`OfflineJournalKey`, raw seed bytes, or a passphrase `char[]`) to swap in
-`OfflineJournalPendingTransactionQueue` backed by `OfflineJournal` — it stores
-the same Norito envelopes but authenticates each write with BLAKE2b-256 +
-HMAC-SHA256 so Android, Swift, and Rust wallets share identical replay logs.
-Already have a `ClientConfig`? Call
-`HttpClientTransport.withOfflineJournalQueue(config, path, passphraseOrSeed)` to
-clone it with the journal queue automatically wired before constructing the
-transport.
-Set `ClientConfig.ExportOptions` when building the client to attach
-deterministic key exports to queued transactions so offline replays can
-rehydrate software providers without additional plumbing. `ExportOptions`
-supports alias-specific passphrase providers, enabling selective exports when
-only a subset of keys should be recoverable offline. Passphrase providers must
-return mutable `char[]` instances; the transport zeroes the returned array after
-export so secrets are not retained in memory.
-
+`FilePendingTransactionQueue` persists base64-encoded canonical pending-transaction
+records) via `ClientConfig`. This is explicit local staging only:
+`HttpClientTransport` neither enqueues failed submissions nor drains stored signed bytes.
+Before deciding whether to replace a staged transaction, reconcile its canonical hash against
+Torii. Do not replay a transaction whose earlier dispatch has an ambiguous outcome.
 ### Norito RPC Helper
 
 Use `NoritoRpcClient` when you need to call Torii's Norito RPC endpoints
@@ -990,16 +1412,18 @@ directly to the Rust `sorafs_orchestrator` configuration. Use
 orchestrator expects. `TransportPolicy` and `AnonymityPolicy` mirror the CLI/SDK
 labels (`soranet-first`, `anon-guard-pq`, etc.), ensuring Android clients participate
 in the staged SoraNet anonymity rollout alongside the other SDKs.
-The builders validate SoraFS identifiers: `manifest_id_hex` and `provider_id_hex` must
-be 32-byte hex strings (an optional `0x` prefix is accepted), and base64 inputs must
-decode to non-empty bytes.
+The builders preserve and validate canonical protocol inputs without rewriting them:
+`manifest_id_hex`, `provider_id_hex`, and the mandatory `gateway_public_key_hex` trust
+anchor must be non-zero, lowercase, unprefixed 32-byte hex; stream tokens must use exact
+standard Base64; and gateway URLs must be credential-free HTTPS origins with no query,
+fragment, explicit port, or path.
 
 `SorafsGatewayClient` wraps the HTTP transport so applications can submit orchestrator
 requests without reimplementing header/observer plumbing. Call
 `client.fetch(request)` when you only need the raw JSON/string output, or
 `client.fetchSummary(request)` to receive a typed `GatewayFetchSummary` that exposes
 provider receipts, anonymity ratios, and chunk metadata. The client reuses
-`HttpTransportExecutor`, which means tests can provide deterministic stubs and production
+`HttpTransportExecutor`, which means tests can provide deterministic fakes and production
 code can share the same connection pool as the Torii pipeline transport.
 `HttpClientTransport.newSorafsGatewayClient(...)` is a convenience helper that spawns the
 gateway client using the same executor, timeout, headers, and observers as the primary Torii
@@ -1008,70 +1432,72 @@ transport so applications can rely on a single HTTP stack.
 ### Mock Torii Harness
 
 The test suite now includes a lightweight HTTP harness (`src/test/java/org/hyperledger/iroha/android/client/mock/ToriiMockServer.java`)
-that mirrors Torii's `/transaction` submission and `/v1/pipeline/transactions/status` routes. Integration tests such as
+that mirrors Torii's `/v1/pipeline/transactions` submission and `/v1/pipeline/transactions/status` routes. Integration tests such as
 `HttpClientTransportHarnessTests` spin up the server, interact with it via `HttpClientTransport`, and assert on the recorded
 requests/responses, providing end-to-end coverage for retries, headers, and offline queue replays without depending on a real Torii node.
 
-The fixture file under `src/test/resources` documents the expected JSON layout
-for transaction payload parity tests (along with matching `.norito` binaries).
-Regenerate the encoded blobs via the shared Rust exporter so Android stays in
-sync with the canonical Norito toolchain:
+The transaction descriptors, manifest, and matching `.norito` files under
+`src/test/resources` are the generated Java mirror of `fixtures/norito_rpc`.
+Regenerate them only through the canonical Rust owner:
 
 ```bash
-make android-fixtures
-make android-fixtures-check
-# or run the exporter/check directly:
-#   cargo run --manifest-path scripts/export_norito_fixtures/Cargo.toml --release
-#   python3 scripts/check_android_fixtures.py
+cargo run --locked -p xtask --features dev-tools --bin xtask -- \
+  norito-rpc-fixtures --output-root /path/to/first-new-norito-rpc-publication
+cargo run --locked -p xtask --features dev-tools --bin xtask -- \
+  norito-rpc-fixtures --output-root /path/to/second-new-norito-rpc-publication
+cargo run --locked -p xtask --features dev-tools --bin xtask -- norito-rpc-verify
+python3 scripts/check_android_fixtures.py
 ```
 
-The command rewrites `transaction_payloads.json`, refreshes the companion
-`.norito` files, and updates `transaction_fixtures.manifest.json` with new
-hashes and provenance metadata (including the asset-metadata and
-`SetParameter` parity vectors that exercise configuration and key/value
-instructions). Always commit the regenerated JSON, `.norito` payloads, and
-manifest together.
+Each invocation writes a complete publication only beneath its absent external
+output root; it does not rewrite the tracked corpus. Require identical exact
+path sets, entry types, modes, completion manifests, and every file byte before
+applying the reviewed identity-relative tracked patch. Then run the verifier
+and Android checker above. Always commit the complete generated set together;
+never retain an old hash, retired fixture, or compatibility-only payload in the
+Java resource directory.
 
-## Roadmap
+### Musubi V1 registry reads
 
-- Harden the Android Keystore/StrongBox backend with device-matrix CI coverage,
-  alias rotation tooling, and production configuration wrappers surfaced through
-  `KeyGenParameters`.
-- Integrate Rust parity fixtures for transaction Norito schemas and extend the
-  data model beyond raw instruction blobs.
-- Expose transaction signing helpers that wrap Iroha manifests and Norito encoders.
-- Implement gRPC/HTTP networking clients with deterministic request handling.
-- Publish Gradle artifacts and sample applications.
+`MusubiToriiClientV1` and `MusubiModelsV1` mirror the Kotlin-default first-release
+registry surface without reflection, Android framework dependencies, or legacy
+wire aliases. The client exposes all twelve typed `/v1/musubi/queries/*` POST routes only with a
+mandatory `LocalSigningContext` and per-call `ToriiCanonicalRequestAuth`. It signs each exact raw
+body/path against the configured `NetworkId` and marks the request one-shot. The models strictly
+preserve structured package IDs,
+immutable namespace bindings, SemVer requirement ASTs, one exact genesis-derived
+`NetworkId`, finalized cursors, and authoritative archive commitments. Unknown
+fields, unsupported versions, and duplicate parent-local dependency aliases
+fail closed.
+
+Both Java and Kotlin validate the Rust-owned contract in
+[`fixtures/musubi/sdk_v1.json`](../../fixtures/musubi/sdk_v1.json). Caller-injected canonical or
+witness headers fail before dispatch; authentication comes only from the explicit per-call value.
+
+`search(SearchQuery)` posts to `/v1/musubi/queries/search` and returns a bounded,
+structurally ordered page with a search-specific finalized projection cursor;
+the discovery projection is never a resolver input.
+
+`findArchiveRetention(ArchiveRetentionQuery)` accepts only sorted, distinct,
+non-zero archive identities and rejects a response whose identity order or
+optional finalized snapshot differs from the exact request.
+
+`MusubiInstructionsV1` mirrors the Kotlin typed construction surface for
+immutable namespace-binding registration, package invitation creation,
+acceptance, revocation, role replacement, and removal, permanent alias
+registration, exact release-digest assertion, archive registration, location
+addition or renewal, and location retirement, release publication and
+reversible yank state, package metadata replacement, and Parliament-enacted
+package ownership recovery, permanent-alias retargeting, artifact takedown, and
+registry-policy replacement. Public namespace bindings are constructible,
+maintainer roles require at least one independent permission, and mutation
+reasons use the canonical non-empty
+`MusubiModelsV1.Reason` value bounded to 1,024 UTF-8 bytes. Each builder exposes
+`barePayload()`, `concreteFrame()`, and
+`toInstructionBox()` and is checked at all four framing layers against
+all nineteen cases in
+[`fixtures/musubi/instructions_v1.json`](../../fixtures/musubi/instructions_v1.json).
 
 ## License
 
 Licensed under the Apache License, Version 2.0. See `LICENSE` for details.
-
-## Offline V2 readiness and auditing
-
-The SDK exposes a lightweight `OfflineToriiClient` for the maintained Offline V2
-Torii surface. Torii now publishes only `GET /v1/offline/v2/readiness`; note issuance,
-redemption, and audit payloads are submitted as transaction instructions.
-
-The client reuses the existing `ClientConfig` headers/observers and can be
-created from any `HttpClientTransport`:
-
-```java
-transport
-    .offlineToriiClient()
-    .getOfflineV2Readiness()
-    .thenAccept(readiness -> System.out.println(readiness.offlineNoteV2()));
-```
-
-Non-V2 offline HTTP routes were removed from the public offline client surface so callers cannot
-accidentally target Torii routes that now return 404.
-
-Use `OfflineToriiClient#getOfflineV2Readiness()` to check whether Torii exposes the V2 note
-capabilities before showing offline receive or payment-token UI.
-```
-
-Use `OfflineJournal` (`java/iroha_android/src/main/java/org/hyperledger/iroha/android/offline/OfflineJournal.java`)
-to persist pending bundles with the shared `[kind|timestamp|len|tx_id|payload|chain|hmac]` layout used
-by Rust and Swift. The helper exposes append/commit APIs, enforces the hash chain (`BLAKE2b-256` over
-the previous chain and `tx_id`), authenticates each record with `HMAC-SHA256`, and exposes pending
-entries for replay tooling.

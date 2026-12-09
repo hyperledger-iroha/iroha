@@ -1,68 +1,42 @@
-//! Internal helpers for Kaigi privacy-mode execution.
+//! Canonical governed verification for final Kaigi authorization and usage.
 //!
-//! When the `kaigi_privacy_mocks` feature is enabled, these helpers accept
-//! deterministic mock proofs so that unit and integration tests can exercise
-//! privacy-mode workflows. Production builds wire into the canonical verifier
-//! pipeline to validate Halo2 envelopes against the configured roster circuit.
-
-#[cfg(not(feature = "kaigi_privacy_mocks"))]
-use std::str::FromStr;
-
+//! Unit tests and production execute the same verifier. Every authorization
+//! binds the complete ledger context and uses one explicitly governed key.
+use super::{Error, privacy_error};
+pub(super) mod authorization_v1;
+#[cfg(test)]
+pub(super) mod proof_fixture_v1;
+use crate::{state::StateTransaction, zk, zk_guardrails::guardrails_from_config};
 use iroha_config::parameters::actual::VerifyingKeyRef;
 use iroha_crypto::Hash;
-#[cfg(not(feature = "kaigi_privacy_mocks"))]
 use iroha_data_model::{
-    confidential::ConfidentialStatus,
+    kaigi::{
+        KAIGI_STALE_ROSTER_ROOT_ERROR_V1, KAIGI_STALE_USAGE_CONTEXT_ERROR_V1,
+        KaigiParticipantCommitment, KaigiParticipantNullifier, KaigiRecord,
+        scalar::KaigiAuthorizationScalarV1,
+    },
     proof::{ProofBox, VerifyingKeyId},
-    zk::OpenVerifyEnvelope,
+    zk::{BackendTag, OpenVerifyEnvelope},
 };
-use iroha_data_model::{
-    kaigi::{KaigiParticipantCommitment, KaigiParticipantNullifier},
-    prelude::AccountId,
-};
-#[cfg(not(feature = "kaigi_privacy_mocks"))]
 use iroha_schema::Ident;
-#[cfg(not(feature = "kaigi_privacy_mocks"))]
-use kaigi_zk::{KAIGI_ROSTER_BACKEND, KAIGI_ROSTER_ROOT_LIMBS, roster_root_limb_values};
-#[cfg(not(feature = "kaigi_privacy_mocks"))]
+use kaigi_zk::authorization_v1::{KAIGI_AUTHORIZATION_CIRCUIT_ID_V1, KaigiAuthorizationContextV1};
 use mv::storage::StorageReadOnly;
+use std::str::FromStr;
 
-use super::{Error, privacy_error};
-use crate::state::StateTransaction;
-#[cfg(not(feature = "kaigi_privacy_mocks"))]
-use crate::zk;
-
-/// Information supplied with a privacy-mode join/leave request.
+/// Instruction artifacts checked against authenticated call state.
 #[derive(Debug)]
 pub struct PrivacyArtifacts<'a> {
-    /// Account performing the instruction (host or participant).
-    pub authority: &'a AccountId,
-    /// Host account responsible for the Kaigi session.
-    pub host: &'a AccountId,
-    /// Optional commitment provided in the instruction.
+    /// Participant or host commitment.
     pub commitment: Option<&'a KaigiParticipantCommitment>,
-    /// Optional nullifier provided in the instruction.
+    /// Exact action nullifier.
     pub nullifier: Option<&'a KaigiParticipantNullifier>,
-    /// Optional roster root bound into the proof.
+    /// Roster root used by the proof.
     pub roster_root: Option<&'a Hash>,
-    /// Raw proof bytes (Norito-encoded `OpenVerifyEnvelope`).
+    /// Canonical Norito `OpenVerifyEnvelope`.
     pub proof: Option<&'a [u8]>,
 }
 
-/// Information supplied with a privacy-mode host action.
-#[derive(Debug)]
-pub struct HostPrivacyArtifacts<'a> {
-    /// Commitment describing the private host identity.
-    pub commitment: Option<&'a KaigiParticipantCommitment>,
-    /// Optional nullifier supplied by the host action.
-    pub nullifier: Option<&'a KaigiParticipantNullifier>,
-    /// Optional roster root bound into the proof.
-    pub roster_root: Option<&'a Hash>,
-    /// Raw proof bytes (Norito-encoded `OpenVerifyEnvelope`).
-    pub proof: Option<&'a [u8]>,
-}
-
-/// Ensure that a transparent Kaigi does not receive privacy-artifact payloads.
+/// Reject all privacy artifacts for explicitly transparent sessions.
 pub fn ensure_transparent_payload(artifacts: &PrivacyArtifacts<'_>) -> Result<(), Error> {
     if artifacts.commitment.is_some()
         || artifacts.nullifier.is_some()
@@ -76,58 +50,12 @@ pub fn ensure_transparent_payload(artifacts: &PrivacyArtifacts<'_>) -> Result<()
     Ok(())
 }
 
-#[cfg(any(test, feature = "kaigi_privacy_mocks"))]
-fn verify_roster_stub(artifacts: &PrivacyArtifacts<'_>, expected_root: &Hash) -> Result<(), Error> {
-    let commitment = artifacts
-        .commitment
-        .ok_or_else(|| privacy_error("privacy mode requires commitment"))?;
-    artifacts
-        .nullifier
-        .ok_or_else(|| privacy_error("privacy mode requires nullifier"))?;
-
-    if commitment
-        .alias_tag
-        .as_deref()
-        .is_some_and(|tag| tag.len() > 64)
-    {
-        return Err(privacy_error("commitment alias_tag exceeds 64 characters"));
-    }
-
-    if artifacts.host == artifacts.authority {
-        return Err(privacy_error("host must not re-enter privacy roster"));
-    }
-
-    let proof = artifacts
-        .proof
-        .ok_or_else(|| privacy_error("privacy mode requires proof"))?;
-    if proof.is_empty() {
-        return Err(privacy_error("privacy proof payload must be non-empty"));
-    }
-
-    let Some(advertised_root) = artifacts.roster_root else {
-        return Err(privacy_error("privacy mode requires roster root"));
-    };
-    if advertised_root != expected_root {
-        return Err(privacy_error("roster root mismatch"));
-    }
-
-    Ok(())
-}
-
-#[cfg(any(test, feature = "kaigi_privacy_mocks"))]
-fn verify_usage_stub(proof: Option<&[u8]>) -> Result<(), Error> {
-    let proof_bytes = proof.ok_or_else(|| privacy_error("privacy mode requires proof"))?;
-    if proof_bytes.is_empty() {
-        return Err(privacy_error("privacy proof payload must be non-empty"));
-    }
-    Ok(())
-}
-
-#[cfg(any(test, feature = "kaigi_privacy_mocks"))]
-fn verify_host_stub(
-    artifacts: &HostPrivacyArtifacts<'_>,
-    expected_root: &Hash,
-    expected_commitment: Option<&KaigiParticipantCommitment>,
+/// Verify a complete final authorization with the exact ledger-owned context.
+pub fn verify_authorization(
+    state: &mut StateTransaction<'_, '_>,
+    artifacts: &PrivacyArtifacts<'_>,
+    context: &KaigiAuthorizationContextV1,
+    expected_commitment: Option<&KaigiAuthorizationScalarV1>,
 ) -> Result<(), Error> {
     let commitment = artifacts
         .commitment
@@ -135,262 +63,178 @@ fn verify_host_stub(
     let nullifier = artifacts
         .nullifier
         .ok_or_else(|| privacy_error("privacy mode requires nullifier"))?;
-
-    if commitment
-        .alias_tag
-        .as_deref()
-        .is_some_and(|tag| tag.len() > 64)
-    {
-        return Err(privacy_error("commitment alias_tag exceeds 64 characters"));
+    if expected_commitment.is_some_and(|expected| expected != &commitment.commitment) {
+        return Err(privacy_error(
+            "stored commitment differs from authorization",
+        ));
     }
-
-    if let Some(expected_commitment) = expected_commitment
-        && commitment.commitment != expected_commitment.commitment
-    {
-        return Err(privacy_error("host commitment mismatch"));
+    let root = artifacts
+        .roster_root
+        .ok_or_else(|| privacy_error("privacy mode requires roster root"))?;
+    if root.as_ref() != &context.pre_roster_root {
+        return Err(privacy_error(KAIGI_STALE_ROSTER_ROOT_ERROR_V1));
     }
-
     let proof = artifacts
         .proof
         .ok_or_else(|| privacy_error("privacy mode requires proof"))?;
     if proof.is_empty() {
         return Err(privacy_error("privacy proof payload must be non-empty"));
     }
-
-    let Some(advertised_root) = artifacts.roster_root else {
-        return Err(privacy_error("privacy mode requires roster root"));
-    };
-    if advertised_root != expected_root {
-        return Err(privacy_error("roster root mismatch"));
+    let configured = state.zk.kaigi_authorization_vk.clone();
+    validate_configured_verifier(
+        state,
+        proof.len(),
+        configured.as_ref(),
+        "kaigi authorization",
+    )?;
+    let envelope = decode_privacy_proof_envelope(proof)
+        .map_err(|error| state.attempt_error_to_instruction_error(error.into()))?;
+    if envelope.circuit_id != KAIGI_AUTHORIZATION_CIRCUIT_ID_V1 {
+        return Err(privacy_error(
+            "Kaigi authorization requires the full canonical V1 circuit ID",
+        ));
     }
-
-    if nullifier.digest == Hash::prehashed([0u8; Hash::LENGTH]) {
-        return Err(privacy_error("privacy nullifier must be non-zero"));
-    }
-
-    Ok(())
+    let configured_backend = configured
+        .as_ref()
+        .ok_or_else(|| privacy_error("verifier not configured"))?;
+    let columns = zk::native_pipa_r::public_instances(&configured_backend.backend, &envelope)
+        .map_err(|error| {
+            state.attempt_error_to_instruction_error(
+                error
+                    .map_rejection(|error| {
+                        privacy_error(format!(
+                            "failed to decode Kaigi authorization instances: {error}"
+                        ))
+                    })
+                    .into(),
+            )
+        })?;
+    authorization_v1::verify_public_inputs_v1(
+        &columns,
+        context,
+        commitment.commitment.as_bytes(),
+        nullifier.digest.as_bytes(),
+    )?;
+    verify_with_config(
+        state,
+        proof,
+        configured,
+        "kaigi authorization",
+        zk::ProofRelation::KaigiAuthorization,
+    )
 }
 
-pub fn verify_roster_join(
-    state_transaction: &mut StateTransaction<'_, '_>,
-    artifacts: &PrivacyArtifacts<'_>,
-    expected_root: &Hash,
-) -> Result<(), Error> {
-    #[cfg(any(test, feature = "kaigi_privacy_mocks"))]
-    {
-        let _ = state_transaction;
-        return verify_roster_stub(artifacts, expected_root);
-    }
-
-    #[cfg(not(any(test, feature = "kaigi_privacy_mocks")))]
-    {
-        let proof_bytes = validate_roster_artifacts(artifacts, expected_root)?;
-        let vk_cfg = state_transaction.zk.kaigi_roster_join_vk.clone();
-        return verify_with_config(state_transaction, proof_bytes, vk_cfg, "kaigi roster join");
-    }
-
-    #[allow(unreachable_code)]
-    Err(privacy_error("kaigi privacy mode unavailable"))
-}
-
+/// Check the final usage relation against the stored host and ledger segment.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_usage_commitment(
-    state_transaction: &mut StateTransaction<'_, '_>,
+    state: &mut StateTransaction<'_, '_>,
+    record: &KaigiRecord,
+    duration_ms: u64,
+    billed_gas: u64,
     proof: Option<&[u8]>,
+    commitment: &KaigiAuthorizationScalarV1,
 ) -> Result<(), Error> {
-    #[cfg(any(test, feature = "kaigi_privacy_mocks"))]
-    {
-        let _ = state_transaction;
-        return verify_usage_stub(proof);
-    }
-
-    #[cfg(not(any(test, feature = "kaigi_privacy_mocks")))]
-    {
-        let proof_bytes = proof.ok_or_else(|| privacy_error("privacy mode requires proof"))?;
-        if proof_bytes.is_empty() {
-            return Err(privacy_error("privacy proof payload must be non-empty"));
-        }
-        let vk_cfg = state_transaction.zk.kaigi_usage_vk.clone();
-        return verify_with_config(state_transaction, proof_bytes, vk_cfg, "kaigi usage");
-    }
-
-    #[allow(unreachable_code)]
-    Err(privacy_error("kaigi privacy mode unavailable"))
-}
-
-pub fn verify_host_create(
-    state_transaction: &mut StateTransaction<'_, '_>,
-    artifacts: &HostPrivacyArtifacts<'_>,
-    expected_root: &Hash,
-) -> Result<(), Error> {
-    #[cfg(any(test, feature = "kaigi_privacy_mocks"))]
-    {
-        let _ = state_transaction;
-        return verify_host_stub(artifacts, expected_root, None);
-    }
-
-    #[cfg(not(any(test, feature = "kaigi_privacy_mocks")))]
-    {
-        let proof_bytes = validate_host_artifacts(artifacts, expected_root, None)?;
-        let vk_cfg = state_transaction.zk.kaigi_roster_join_vk.clone();
-        return verify_with_config(state_transaction, proof_bytes, vk_cfg, "kaigi host create");
-    }
-
-    #[allow(unreachable_code)]
-    Err(privacy_error("kaigi privacy mode unavailable"))
-}
-
-pub fn verify_host_action(
-    state_transaction: &mut StateTransaction<'_, '_>,
-    artifacts: &HostPrivacyArtifacts<'_>,
-    expected_root: &Hash,
-    expected_commitment: &KaigiParticipantCommitment,
-) -> Result<(), Error> {
-    #[cfg(any(test, feature = "kaigi_privacy_mocks"))]
-    {
-        let _ = state_transaction;
-        return verify_host_stub(artifacts, expected_root, Some(expected_commitment));
-    }
-
-    #[cfg(not(any(test, feature = "kaigi_privacy_mocks")))]
-    {
-        let proof_bytes =
-            validate_host_artifacts(artifacts, expected_root, Some(expected_commitment))?;
-        let vk_cfg = state_transaction
-            .zk
-            .kaigi_roster_leave_vk
-            .clone()
-            .or_else(|| state_transaction.zk.kaigi_roster_join_vk.clone());
-        return verify_with_config(state_transaction, proof_bytes, vk_cfg, "kaigi host action");
-    }
-
-    #[allow(unreachable_code)]
-    Err(privacy_error("kaigi privacy mode unavailable"))
-}
-
-#[cfg(not(feature = "kaigi_privacy_mocks"))]
-#[allow(dead_code)]
-fn validate_roster_artifacts<'a>(
-    artifacts: &'a PrivacyArtifacts<'a>,
-    expected_root: &Hash,
-) -> Result<&'a [u8], Error> {
-    let commitment = artifacts
-        .commitment
-        .ok_or_else(|| privacy_error("privacy mode requires commitment"))?;
-    artifacts
-        .nullifier
-        .ok_or_else(|| privacy_error("privacy mode requires nullifier"))?;
-
-    if commitment
-        .alias_tag
-        .as_deref()
-        .is_some_and(|tag| tag.len() > 64)
-    {
-        return Err(privacy_error("commitment alias_tag exceeds 64 characters"));
-    }
-
-    if artifacts.host == artifacts.authority {
-        return Err(privacy_error("host must not re-enter privacy roster"));
-    }
-
-    let proof_bytes = artifacts
-        .proof
-        .ok_or_else(|| privacy_error("privacy mode requires proof"))?;
-    if proof_bytes.is_empty() {
+    use crate::state::StateReadOnly as _;
+    use ff::PrimeField as _;
+    use iroha_data_model::kaigi::authorization::KaigiAuthorizationIdentitiesV1;
+    use kaigi_zk::Scalar as Fp;
+    use kaigi_zk::usage_v1::{
+        KAIGI_USAGE_CIRCUIT_ID_V1, KAIGI_USAGE_INSTANCE_ROWS_V1, KaigiUsageContextV1,
+        KaigiUsageOutputsV1, KaigiUsagePublicInputsV1,
+    };
+    let host = record
+        .host_commitment
+        .as_ref()
+        .ok_or_else(|| privacy_error("private usage requires its original host commitment"))?;
+    let network = *state.network_id();
+    let identities =
+        KaigiAuthorizationIdentitiesV1::new(network, &record.id, &record.host, &record.host)
+            .map_err(|error| {
+                privacy_error(format!("cannot bind canonical usage identities: {error}"))
+            })?;
+    let context = KaigiUsageContextV1 {
+        network_id: *network.as_bytes(),
+        call_id: identities.call_id.words(),
+        host_id: identities.host_id.words(),
+        pre_roster_root: record.roster_root().into(),
+        segment_index: record.segments_recorded,
+        duration_ms,
+        billed_gas,
+    };
+    context
+        .validate()
+        .map_err(|error| privacy_error(format!("invalid Kaigi usage context: {error}")))?;
+    let proof = proof.ok_or_else(|| privacy_error("privacy mode requires usage proof"))?;
+    if proof.is_empty() {
         return Err(privacy_error("privacy proof payload must be non-empty"));
     }
-
-    let Some(advertised_root) = artifacts.roster_root else {
-        return Err(privacy_error("privacy mode requires roster root"));
+    let configured = state.zk.kaigi_usage_vk.clone();
+    validate_configured_verifier(state, proof.len(), configured.as_ref(), "kaigi usage")?;
+    let envelope = decode_privacy_proof_envelope(proof)
+        .map_err(|error| state.attempt_error_to_instruction_error(error.into()))?;
+    if envelope.circuit_id != KAIGI_USAGE_CIRCUIT_ID_V1 {
+        return Err(privacy_error(
+            "Kaigi usage requires the full canonical V1 circuit ID",
+        ));
+    }
+    let configured_backend = configured
+        .as_ref()
+        .ok_or_else(|| privacy_error("verifier not configured"))?;
+    let columns = zk::native_pipa_r::public_instances(&configured_backend.backend, &envelope)
+        .map_err(|error| {
+            state.attempt_error_to_instruction_error(
+                error
+                    .map_rejection(|error| {
+                        privacy_error(format!("failed to decode Kaigi usage instances: {error}"))
+                    })
+                    .into(),
+            )
+        })?;
+    let [column] = columns.as_slice() else {
+        return Err(privacy_error("Kaigi usage requires one instance column"));
     };
-    if advertised_root != expected_root {
-        return Err(privacy_error("roster root mismatch"));
+    if column.len() != KAIGI_USAGE_INSTANCE_ROWS_V1 {
+        return Err(privacy_error(
+            "Kaigi usage requires exactly 21 instance rows",
+        ));
     }
-
-    let envelope: OpenVerifyEnvelope = norito::decode_from_bytes(proof_bytes)
-        .map_err(|_| privacy_error("failed to decode privacy proof envelope"))?;
-    if envelope.circuit_id == KAIGI_ROSTER_BACKEND {
-        let instance_cols = crate::zk::extract_pasta_fp_instances(&envelope.proof_bytes)
-            .ok_or_else(|| privacy_error("failed to parse roster privacy proof instances"))?;
-        verify_roster_root_limbs(&instance_cols, expected_root)?;
+    let host_commitment = Option::<Fp>::from(Fp::from_repr(host.commitment.to_le_bytes()))
+        .ok_or_else(|| privacy_error("host commitment is not a canonical Pasta scalar"))?;
+    let usage_commitment = Option::<Fp>::from(Fp::from_repr(commitment.to_le_bytes()))
+        .ok_or_else(|| privacy_error("usage commitment is not a canonical Pasta scalar"))?;
+    let expected = KaigiUsagePublicInputsV1 {
+        context,
+        outputs: KaigiUsageOutputsV1 {
+            host_commitment,
+            usage_commitment,
+        },
     }
-
-    Ok(proof_bytes)
+    .instance();
+    if column.as_slice() != expected {
+        return Err(privacy_error(KAIGI_STALE_USAGE_CONTEXT_ERROR_V1));
+    }
+    verify_with_config(
+        state,
+        proof,
+        configured,
+        "kaigi usage",
+        zk::ProofRelation::KaigiUsage,
+    )
 }
-
-#[cfg(not(feature = "kaigi_privacy_mocks"))]
-#[allow(dead_code)]
-fn validate_host_artifacts<'a>(
-    artifacts: &'a HostPrivacyArtifacts<'a>,
-    expected_root: &Hash,
-    expected_commitment: Option<&KaigiParticipantCommitment>,
-) -> Result<&'a [u8], Error> {
-    let commitment = artifacts
-        .commitment
-        .ok_or_else(|| privacy_error("privacy mode requires commitment"))?;
-    artifacts
-        .nullifier
-        .ok_or_else(|| privacy_error("privacy mode requires nullifier"))?;
-
-    if commitment
-        .alias_tag
-        .as_deref()
-        .is_some_and(|tag| tag.len() > 64)
-    {
-        return Err(privacy_error("commitment alias_tag exceeds 64 characters"));
-    }
-
-    if let Some(expected_commitment) = expected_commitment
-        && commitment.commitment != expected_commitment.commitment
-    {
-        return Err(privacy_error("host commitment mismatch"));
-    }
-
-    let proof_bytes = artifacts
-        .proof
-        .ok_or_else(|| privacy_error("privacy mode requires proof"))?;
-    if proof_bytes.is_empty() {
-        return Err(privacy_error("privacy proof payload must be non-empty"));
-    }
-
-    let Some(advertised_root) = artifacts.roster_root else {
-        return Err(privacy_error("privacy mode requires roster root"));
-    };
-    if advertised_root != expected_root {
-        return Err(privacy_error("roster root mismatch"));
-    }
-
-    let envelope: OpenVerifyEnvelope = norito::decode_from_bytes(proof_bytes)
-        .map_err(|_| privacy_error("failed to decode privacy proof envelope"))?;
-    if envelope.circuit_id == KAIGI_ROSTER_BACKEND {
-        let instance_cols = crate::zk::extract_pasta_fp_instances(&envelope.proof_bytes)
-            .ok_or_else(|| privacy_error("failed to parse roster privacy proof instances"))?;
-        verify_roster_root_limbs(&instance_cols, expected_root)?;
-    }
-
-    Ok(proof_bytes)
-}
-
-#[cfg(not(feature = "kaigi_privacy_mocks"))]
-#[allow(clippy::needless_pass_by_value)]
-#[allow(dead_code)]
-fn verify_with_config(
-    state_transaction: &mut StateTransaction<'_, '_>,
-    proof_bytes: &[u8],
-    vk_cfg: Option<VerifyingKeyRef>,
+fn validate_configured_verifier(
+    state_transaction: &StateTransaction<'_, '_>,
+    proof_len: usize,
+    vk_cfg: Option<&VerifyingKeyRef>,
     purpose: &str,
 ) -> Result<(), Error> {
-    let Some(vk_cfg) = vk_cfg.as_ref() else {
+    let Some(vk_cfg) = vk_cfg else {
         return Err(privacy_error(format!("{purpose} verifier not configured")));
     };
-
-    let backend_tag = vk_cfg.backend.clone();
-    let circuit_name = vk_cfg.name.clone();
-    let vk_id = VerifyingKeyId::new(backend_tag.clone(), circuit_name.clone());
+    let vk_id = VerifyingKeyId::new(vk_cfg.backend.clone(), vk_cfg.name.clone());
     let Some(record) = state_transaction.world.verifying_keys.get(&vk_id) else {
         return Err(privacy_error(format!("{purpose} verifier not registered")));
     };
-
-    if record.status != ConfidentialStatus::Active {
+    if !record.is_active_at(state_transaction.block_height()) {
         return Err(privacy_error(format!("{purpose} verifier is not active")));
     }
     if record.gas_schedule_id.is_none() {
@@ -398,45 +242,81 @@ fn verify_with_config(
             "{purpose} verifier missing gas schedule reference"
         )));
     }
-
+    enforce_verifier_proof_size(record.max_proof_bytes, proof_len, purpose)
+}
+#[allow(clippy::needless_pass_by_value)]
+fn verify_with_config(
+    state_transaction: &mut StateTransaction<'_, '_>,
+    proof_bytes: &[u8],
+    vk_cfg: Option<VerifyingKeyRef>,
+    purpose: &str,
+    required_relation: zk::ProofRelation,
+) -> Result<(), Error> {
+    let Some(vk_cfg) = vk_cfg.as_ref() else {
+        return Err(privacy_error(format!("{purpose} verifier not configured")));
+    };
+    let backend_tag = vk_cfg.backend.clone();
+    let circuit_name = vk_cfg.name.clone();
+    let vk_id = VerifyingKeyId::new(backend_tag.clone(), circuit_name.clone());
+    let Some(record) = state_transaction.world.verifying_keys.get(&vk_id) else {
+        return Err(privacy_error(format!("{purpose} verifier not registered")));
+    };
+    if !record.is_active_at(state_transaction.block_height()) {
+        return Err(privacy_error(format!("{purpose} verifier is not active")));
+    }
+    if record.gas_schedule_id.is_none() {
+        return Err(privacy_error(format!(
+            "{purpose} verifier missing gas schedule reference"
+        )));
+    }
+    enforce_verifier_proof_size(record.max_proof_bytes, proof_bytes.len(), purpose)?;
     let record_backend = record.backend;
     let record_circuit_id = record.circuit_id.clone();
     let record_commitment = record.commitment;
     let record_key = record.key.clone();
-
-    let envelope: OpenVerifyEnvelope = norito::decode_from_bytes(proof_bytes)
-        .map_err(|_| privacy_error("failed to decode privacy proof envelope"))?;
-
-    if record_backend != envelope.backend {
-        return Err(privacy_error("privacy proof backend mismatch"));
-    }
-    if record_circuit_id != envelope.circuit_id {
-        return Err(privacy_error("privacy proof circuit mismatch"));
-    }
-    if envelope.vk_hash != [0u8; 32] && envelope.vk_hash != record_commitment {
-        return Err(privacy_error("privacy proof verifier commitment mismatch"));
-    }
-
-    state_transaction.register_confidential_proof(proof_bytes.len())?;
-
+    let envelope = decode_privacy_proof_envelope(proof_bytes)
+        .map_err(|error| state_transaction.attempt_error_to_instruction_error(error.into()))?;
+    validate_privacy_proof_envelope_metadata(
+        &envelope,
+        backend_tag.as_str(),
+        record_backend,
+        &record_circuit_id,
+        record_commitment,
+    )?;
+    state_transaction.check_confidential_proof(proof_bytes.len())?;
     let backend_ident = Ident::from_str(backend_tag.as_str())
         .map_err(|_| privacy_error("invalid verifier backend identifier"))?;
     let proof_box = ProofBox::new(backend_ident, proof_bytes.to_vec());
-    let report = zk::verify_backend_with_timing_checked(
-        backend_tag.as_str(),
+    let key = record_key
+        .as_ref()
+        .ok_or_else(|| privacy_error(format!("{purpose} verifier has no key material")))?;
+    #[cfg(feature = "telemetry")]
+    let started = std::time::Instant::now();
+    let result = zk::verify_for_relation(
+        required_relation,
         &proof_box,
-        record_key.as_ref(),
-        &state_transaction.zk,
+        key,
+        guardrails_from_config(&state_transaction.zk),
     );
-
+    // An unfinished local verification has no proof verdict or charge.
+    let result = match result {
+        Err(zk::VerificationAttemptError::Deferred(original)) => {
+            return Err(state_transaction.attempt_error_to_instruction_error(
+                crate::execution_attempt::ExecutionAttemptError::Deferred(original.into()),
+            ));
+        }
+        Err(zk::VerificationAttemptError::Rejected(error)) => Err(error),
+        Ok(verified) => Ok(verified),
+    };
+    state_transaction.register_confidential_proof(proof_bytes.len())?;
     #[cfg(feature = "telemetry")]
     {
-        let status = if report.ok {
+        let status = if result.is_ok() {
             iroha_data_model::proof::ProofStatus::Verified
         } else {
             iroha_data_model::proof::ProofStatus::Rejected
         };
-        let latency_ms = u64::try_from(report.elapsed.as_millis()).unwrap_or(u64::MAX);
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         state_transaction.telemetry.record_zk_verify(
             backend_tag.as_str(),
             status,
@@ -444,75 +324,313 @@ fn verify_with_config(
             latency_ms,
         );
     }
-
-    if !report.ok {
-        return Err(privacy_error("privacy proof verification failed"));
-    }
-
+    result
+        .map_err(|error| privacy_error(format!("{purpose} proof verification failed: {error}")))?;
     Ok(())
 }
-
-#[cfg(not(feature = "kaigi_privacy_mocks"))]
-fn verify_roster_root_limbs(
-    instance_cols: &[Vec<halo2_proofs::halo2curves::pasta::Fp>],
-    expected_root: &Hash,
+fn enforce_verifier_proof_size(
+    max_proof_bytes: u32,
+    proof_len: usize,
+    purpose: &str,
 ) -> Result<(), Error> {
-    const OFFSET: usize = 2;
-    if instance_cols.len() < OFFSET + KAIGI_ROSTER_ROOT_LIMBS {
+    let max_proof_bytes = usize::try_from(max_proof_bytes).unwrap_or(usize::MAX);
+    if max_proof_bytes == 0 {
+        return Err(privacy_error(format!(
+            "{purpose} verifier missing a governed max_proof_bytes limit"
+        )));
+    }
+    if proof_len > max_proof_bytes {
+        return Err(privacy_error(format!(
+            "{purpose} proof exceeds verifier max_proof_bytes"
+        )));
+    }
+    Ok(())
+}
+fn decode_privacy_proof_envelope(
+    proof_bytes: &[u8],
+) -> Result<OpenVerifyEnvelope, zk::VerificationAttemptError<Error>> {
+    crate::zk::verification_attempt::codec_attempt(
+        || norito::decode_canonical(proof_bytes),
+        |error| {
+            privacy_error(format!(
+                "failed to decode canonical privacy proof envelope: {error}"
+            ))
+        },
+    )
+}
+fn validate_privacy_proof_envelope_metadata(
+    envelope: &OpenVerifyEnvelope,
+    configured_backend: &str,
+    record_backend: BackendTag,
+    record_circuit_id: &str,
+    record_commitment: [u8; Hash::LENGTH],
+) -> Result<(), Error> {
+    let Some(expected_backend) = zk::verifier_backend_registry_tag_v1(configured_backend) else {
         return Err(privacy_error(
-            "privacy proof missing roster root limbs in public inputs",
+            "privacy proof verifier backend is not admitted by the native verifier registry",
+        ));
+    };
+    if expected_backend != record_backend {
+        return Err(privacy_error("privacy verifier backend tag mismatch"));
+    }
+    if record_backend != envelope.backend {
+        return Err(privacy_error("privacy proof backend mismatch"));
+    }
+    if record_circuit_id != envelope.circuit_id.as_str() {
+        return Err(privacy_error("privacy proof circuit mismatch"));
+    }
+    if !envelope.aux.is_empty() {
+        return Err(privacy_error(
+            "privacy proof envelope auxiliary bytes must be empty",
         ));
     }
-
-    let expected_limbs = roster_root_limb_values(expected_root);
-    for (idx, expected) in expected_limbs.iter().enumerate() {
-        let column = &instance_cols[OFFSET + idx];
-        if column.len() != 1 {
-            return Err(privacy_error(
-                "privacy proof roster root limbs must be single-row columns",
-            ));
-        }
-        let limb = scalar_le_u64(column[0])
-            .ok_or_else(|| privacy_error("privacy proof roster root limb exceeds 64-bit range"))?;
-        if limb != *expected {
-            return Err(privacy_error("roster root limb mismatch"));
-        }
+    if envelope.vk_hash == [0u8; Hash::LENGTH] {
+        return Err(privacy_error(
+            "privacy proof verifier-key hash must be non-zero",
+        ));
+    }
+    if envelope.vk_hash != record_commitment {
+        return Err(privacy_error("privacy proof verifier commitment mismatch"));
     }
     Ok(())
 }
 
-#[cfg(not(feature = "kaigi_privacy_mocks"))]
-fn scalar_le_u64(value: halo2_proofs::halo2curves::pasta::Fp) -> Option<u64> {
-    use halo2_proofs::halo2curves::ff::PrimeField as _;
-
-    let repr = value.to_repr();
-    let (lo, hi) = repr.as_ref().split_at(8);
-    if hi.iter().any(|&b| b != 0) {
-        return None;
-    }
-    let mut chunk = [0u8; 8];
-    chunk.copy_from_slice(lo);
-    Some(u64::from_le_bytes(chunk))
-}
-
-#[cfg(all(test, not(feature = "kaigi_privacy_mocks")))]
+#[cfg(test)]
 mod tests {
-    use halo2_proofs::halo2curves::pasta::Fp;
-    use kaigi_zk::empty_roster_root_hash;
-
     use super::*;
+    #[test]
+    fn original_kaigi_reader_refusal_reaches_state_from_all_live_adapters() {
+        use crate::{
+            kura::Kura,
+            query::store::LiveQueryStore,
+            state::{State, StateReadOnly, World},
+        };
+        use iroha_data_model::{block::BlockHeader, kaigi::KaigiPrivacyMode};
+        use kaigi_zk::authorization_v1::KaigiAuthorizationActionV1;
+        use std::num::NonZeroU64;
+
+        let limits = norito::DecodeLimits::new(usize::MAX, usize::MAX, usize::MAX, 0, usize::MAX);
+        // Each actual caller gets a fresh State owner: a previous sticky refusal
+        // cannot make a broken later adapter appear to preserve the original.
+        for caller in 0..3 {
+            let state = State::new_for_testing(
+                World::default(),
+                Kura::blank_kura_for_testing(),
+                LiveQueryStore::start_test(),
+            );
+            let mut block = state.block(BlockHeader::new(
+                NonZeroU64::new(1).unwrap(),
+                None,
+                None,
+                0,
+                0,
+            ));
+            let mut tx = block.transaction();
+            let (record, host, _) = super::super::tests::new_record(KaigiPrivacyMode::ZkRosterV1);
+            let fixture = proof_fixture_v1::authorization_fixture_v1(
+                &mut tx,
+                &record,
+                &host,
+                0,
+                KaigiAuthorizationActionV1::HostCreate,
+                77,
+            );
+            let context = authorization_v1::context_from_ledger_v1(
+                *tx.network_id(),
+                &record.id,
+                &record.host,
+                &host,
+                0,
+                KaigiAuthorizationActionV1::HostCreate,
+                &record.roster_root(),
+            )
+            .unwrap();
+            tx.zk.kaigi_usage_vk = tx.zk.kaigi_authorization_vk.clone();
+            let configured = tx.zk.kaigi_authorization_vk.clone();
+            let bytes = fixture.proof.clone();
+            let artifacts = PrivacyArtifacts {
+                commitment: Some(&fixture.commitment),
+                nullifier: Some(&fixture.nullifier),
+                roster_root: Some(&fixture.root),
+                proof: Some(&fixture.proof),
+            };
+            let events = tx.world.internal_event_buf.clone();
+            let result = norito::with_decode_limits_scope(limits, || match caller {
+                0 => verify_authorization(&mut tx, &artifacts, &context, None),
+                1 => verify_usage_commitment(
+                    &mut tx,
+                    &record,
+                    1,
+                    1,
+                    Some(&fixture.proof),
+                    &fixture.commitment.commitment,
+                ),
+                _ => verify_with_config(
+                    &mut tx,
+                    &fixture.proof,
+                    configured.clone(),
+                    "kaigi authorization",
+                    zk::ProofRelation::KaigiAuthorization,
+                ),
+            });
+            assert!(result.is_err(), "actual model boundary must refuse");
+            assert!(
+                tx.is_execution_deferred(),
+                "caller {caller} must retain its actual owner"
+            );
+            assert_eq!(
+                (
+                    tx.zk_confidential_ops_in_tx,
+                    tx.zk_verify_calls_in_tx,
+                    tx.zk_proof_bytes_in_tx
+                ),
+                (0, 0, 0)
+            );
+            assert_eq!(tx.world.internal_event_buf, events);
+            let original = tx.take_execution_deferral().unwrap();
+            let captured = original.decode_refusal().unwrap().clone();
+            norito::with_decode_limits_scope(limits, || {
+                assert_eq!(original.decode_refusal(), Some(&captured))
+            });
+            assert!(tx.is_execution_deferred());
+            // Retry the unchanged framed bytes at the original low reader after
+            // scope retirement. Publication still requires a fresh transaction.
+            assert!(decode_privacy_proof_envelope(&fixture.proof).is_ok());
+            assert_eq!(fixture.proof, bytes);
+        }
+    }
 
     #[test]
-    fn roster_root_limb_validation_checks_values() {
-        let root = empty_roster_root_hash();
-        let mut columns = vec![vec![Fp::from(1u64)], vec![Fp::from(2u64)]];
-        for limb in roster_root_limb_values(&root) {
-            columns.push(vec![Fp::from(limb)]);
-        }
-        assert!(verify_roster_root_limbs(&columns, &root).is_ok());
-
-        let mut mismatched = columns.clone();
-        mismatched[2][0] = Fp::from(999u64);
-        assert!(verify_roster_root_limbs(&mismatched, &root).is_err());
+    fn verifier_proof_size_enforces_governed_cap() {
+        assert!(enforce_verifier_proof_size(8, 8, "kaigi usage").is_ok());
+        let err = enforce_verifier_proof_size(8, 9, "kaigi usage")
+            .expect_err("proof larger than verifier cap must reject");
+        assert!(format!("{err:?}").contains("max_proof_bytes"));
+        let err = enforce_verifier_proof_size(0, 1, "kaigi usage")
+            .expect_err("zero verifier cap must fail closed");
+        assert!(format!("{err:?}").contains("missing a governed max_proof_bytes limit"));
+    }
+    #[test]
+    fn privacy_proof_envelope_metadata_rejects_zero_verifier_hash() {
+        let commitment = Hash::new(b"kaigi-privacy-verifier-key");
+        let commitment: [u8; Hash::LENGTH] = commitment.into();
+        let mut envelope = OpenVerifyEnvelope {
+            backend: BackendTag::NativePipaRPasta,
+            circuit_id: KAIGI_AUTHORIZATION_CIRCUIT_ID_V1.to_owned(),
+            vk_hash: commitment,
+            public_inputs: Vec::new(),
+            proof_bytes: Vec::new(),
+            aux: Vec::new(),
+        };
+        assert!(
+            validate_privacy_proof_envelope_metadata(
+                &envelope,
+                "pipa-r/pasta/kaigi-authorization-v1",
+                BackendTag::NativePipaRPasta,
+                KAIGI_AUTHORIZATION_CIRCUIT_ID_V1,
+                commitment,
+            )
+            .is_ok()
+        );
+        let err = validate_privacy_proof_envelope_metadata(
+            &envelope,
+            "halo2/ipa:production-ready",
+            BackendTag::NativePipaRPasta,
+            KAIGI_AUTHORIZATION_CIRCUIT_ID_V1,
+            commitment,
+        )
+        .expect_err("readiness-claim verifier backend must reject");
+        let Error::InvalidParameter(
+            iroha_data_model::isi::error::InvalidParameterError::SmartContract(message),
+        ) = err
+        else {
+            panic!("unexpected readiness-claim backend rejection: {err:?}");
+        };
+        assert!(
+            message.contains("native verifier registry"),
+            "unexpected error: {message}"
+        );
+        let err = validate_privacy_proof_envelope_metadata(
+            &envelope,
+            "stark/fri/poseidon-x7-goldilocks-6x64-v1",
+            BackendTag::NativePipaRPasta,
+            KAIGI_AUTHORIZATION_CIRCUIT_ID_V1,
+            commitment,
+        )
+        .expect_err("configured backend tag drift must reject");
+        let Error::InvalidParameter(
+            iroha_data_model::isi::error::InvalidParameterError::SmartContract(message),
+        ) = err
+        else {
+            panic!("unexpected backend tag mismatch rejection: {err:?}");
+        };
+        assert!(
+            message.contains("backend tag mismatch"),
+            "unexpected error: {message}"
+        );
+        envelope.vk_hash = [0u8; Hash::LENGTH];
+        let err = validate_privacy_proof_envelope_metadata(
+            &envelope,
+            "pipa-r/pasta/kaigi-authorization-v1",
+            BackendTag::NativePipaRPasta,
+            KAIGI_AUTHORIZATION_CIRCUIT_ID_V1,
+            commitment,
+        )
+        .expect_err("zero verifier-key hash must reject");
+        let Error::InvalidParameter(
+            iroha_data_model::isi::error::InvalidParameterError::SmartContract(message),
+        ) = err
+        else {
+            panic!("unexpected zero-hash rejection: {err:?}");
+        };
+        assert!(message.contains("non-zero"), "unexpected error: {message}");
+    }
+    #[test]
+    fn privacy_proof_admission_rejects_alternate_norito_layout() {
+        let envelope = OpenVerifyEnvelope {
+            backend: BackendTag::NativePipaRPasta,
+            circuit_id: KAIGI_AUTHORIZATION_CIRCUIT_ID_V1.to_owned(),
+            vk_hash: [0xA5; Hash::LENGTH],
+            public_inputs: vec![0x11; 32],
+            proof_bytes: vec![0x22; 64],
+            aux: Vec::new(),
+        };
+        let canonical =
+            norito::encode_canonical(&envelope).expect("encode canonical privacy envelope");
+        assert_eq!(
+            decode_privacy_proof_envelope(&canonical)
+                .map_err(|error| match error {
+                    zk::VerificationAttemptError::Rejected(error) => error,
+                    zk::VerificationAttemptError::Deferred(original) =>
+                        panic!("unexpected local refusal: {original}"),
+                })
+                .expect("canonical privacy envelope must decode"),
+            envelope
+        );
+        let alternate_flags =
+            norito::core::default_encode_flags() ^ norito::core::header_flags::COMPACT_LEN;
+        let alternate = {
+            let _guard = norito::core::DecodeFlagsGuard::enter(alternate_flags);
+            norito::to_bytes(&envelope).expect("encode alternate-layout privacy envelope")
+        };
+        assert_ne!(alternate, canonical);
+        let err = decode_privacy_proof_envelope(&alternate)
+            .map_err(|error| match error {
+                zk::VerificationAttemptError::Rejected(error) => error,
+                zk::VerificationAttemptError::Deferred(original) => {
+                    panic!("unexpected local refusal: {original}")
+                }
+            })
+            .expect_err("alternate-layout privacy envelope must reject");
+        let Error::InvalidParameter(
+            iroha_data_model::isi::error::InvalidParameterError::SmartContract(message),
+        ) = err
+        else {
+            panic!("unexpected alternate-layout rejection: {err:?}");
+        };
+        assert!(
+            message.contains("canonical privacy proof envelope"),
+            "unexpected error: {message}"
+        );
     }
 }

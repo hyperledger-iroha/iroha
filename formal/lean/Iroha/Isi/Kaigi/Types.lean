@@ -1,0 +1,185 @@
+import Iroha.Isi.Game.Basic
+
+/-! Kaigi records. Scalars, HPKE descriptors and byte lengths are naturals; the roster root and the
+JSON size are fixed functions of the record. Account order is the order of identifiers. -/
+
+namespace Iroha.Isi.Kaigi
+export Iroha.Isi.Game (u64Max u32Max put put_at put_other Guards checkAll Passed passed_cons
+  passed_nil passed_append checkAll_ok checkAll_within)
+
+def maxParticipants : Nat := 4096
+def maxNullifiers : Nat := 8194
+def maxUsage : Nat := 4096
+def maxRecordJson : Nat := 1048576
+def maxRelays : Nat := 500
+def maxAllowed : Nat := 500
+def reservedBytes : Nat := 256
+
+structure CallId where
+  domain : Nat
+  name : Nat
+  deriving DecidableEq, Repr
+
+structure Hop where
+  relay : AccountId
+  key : Nat
+  weight : Nat
+  deriving DecidableEq, Repr
+
+structure Manifest where
+  hops : List Hop
+  expiry : Nat
+  deriving DecidableEq, Repr
+
+/-- `KaigiPrivateParticipationV1`. -/
+structure Seat where
+  account : AccountId
+  sequence : Nat
+  active : Option Nat
+  deriving DecidableEq, Repr
+
+structure Record where
+  id : CallId
+  host : AccountId
+  billing : Option AccountId
+  limit : Option Nat
+  isPrivate : Bool
+  manifest : Option Manifest
+  hostCommitment : Option Nat
+  root : Nat
+  roster : List Nat
+  seats : List Seat
+  nullifiers : List Nat
+  usage : List Nat
+  ended : Bool
+  createdAt : Nat
+  endedAt : Option Nat
+  duration : Nat
+  gas : Nat
+  segments : Nat
+  participants : List AccountId
+  /-- Accounts with participant metadata. -/
+  noted : List AccountId
+  /-- Title, description, metadata, gas rate, schedule and room policy. -/
+  rest : Nat
+  deriving DecidableEq, Repr
+
+structure Relay where
+  key : Nat
+  bandwidth : Nat
+  deriving DecidableEq, Repr
+
+structure Feedback where
+  call : CallId
+  reporter : AccountId
+  status : Nat
+  at_ : Nat
+  notes : Nat
+  deriving DecidableEq, Repr
+
+/-- One entry of the account-dependency index. -/
+inductive Dep where
+  | registration (domain : Nat) (relay : AccountId)
+  | feedback (domain : Nat) (relay : AccountId)
+  | call (id : CallId)
+  deriving DecidableEq, Repr
+
+/-- Canonical public context of one private authorization. -/
+inductive Action where
+  | create | join | leave | finish
+  deriving DecidableEq, Repr
+
+structure AuthContext where
+  network : Nat
+  call : CallId
+  host : AccountId
+  subject : AccountId
+  sequence : Nat
+  action : Action
+  root : Nat
+  deriving DecidableEq, Repr
+
+structure ProofBytes where
+  id : Nat
+  length : Nat
+  deriving DecidableEq, Repr
+
+/-- The four optional privacy artifacts of an instruction. -/
+structure Artifacts where
+  commitment : Option Nat
+  nullifier : Option Nat
+  root : Option Nat
+  proof : Option ProofBytes
+  deriving DecidableEq, Repr
+
+def Artifacts.empty (a : Artifacts) : Bool :=
+  a.commitment.isNone && a.nullifier.isNone && a.root.isNone && a.proof.isNone
+
+structure Pure where
+  /-- `compute_roster_root`. -/
+  rosterRoot : List Nat → Nat
+  /-- Canonical JSON length of a stored record, registration and feedback. -/
+  size : Record → Nat
+  relaySize : AccountId → Relay → Nat
+  feedbackSize : AccountId → Feedback → Nat
+  /-- The HPKE descriptor has a known suite and its exact length. -/
+  keyOk : Nat → Bool
+  /-- Full verification of an authorization or usage proof against its ledger context. -/
+  verifyAuth : ProofBytes → AuthContext → Nat → Nat → Bool
+  verifyUsage : ProofBytes → CallId → AccountId → Nat → Nat → Nat → Nat → Nat → Nat → Bool
+
+def Manifest.valid (p : Pure) (m : Manifest) : Bool :=
+  decide (3 ≤ m.hops.length ∧ m.hops.length ≤ 8) &&
+  m.hops.all (fun h => p.keyOk h.key && h.weight != 0) && decide (m.hops.map (·.relay)).Nodup
+
+def Record.capacity (r : Record) : Nat := r.limit.getD maxParticipants
+
+/-- Sort key of accounts. -/
+def ordered (xs : List AccountId) : Bool := decide (xs.Pairwise fun a b => a.id < b.id)
+
+def insertAccount (a : AccountId) : List AccountId → List AccountId
+  | [] => [a]
+  | x :: xs => if a.id < x.id then a :: x :: xs else if a = x then x :: xs else x :: insertAccount a xs
+
+/-- Live commitments of the private ledger. -/
+def liveCommitments (ss : List Seat) : List Nat := ss.filterMap (·.active)
+
+/-- `KaigiPrivateParticipationLedgerV1::validate`. -/
+def seatsValid (ss : List Seat) : Bool :=
+  decide (ss.length ≤ maxParticipants) &&
+  ss.all (fun s => s.sequence != 0 && !(s.sequence == u64Max && s.active.isSome)) &&
+  ordered (ss.map (·.account)) && decide (liveCommitments ss).Nodup
+
+/-- `validate_kaigi_record_v1`. -/
+def Record.valid (p : Pure) (r : Record) : Bool :=
+  r.limit.all (fun n => n != 0 && decide (n ≤ maxParticipants)) &&
+  decide (r.participants.length ≤ r.capacity) && ordered r.participants &&
+  !r.participants.contains r.host && r.billing.all (· == r.host) &&
+  decide (r.roster.length ≤ r.capacity) && decide r.roster.Nodup &&
+  decide (r.nullifiers.length ≤ maxNullifiers) && decide r.nullifiers.Nodup &&
+  decide (r.usage.length ≤ maxUsage) && decide r.usage.Nodup &&
+  r.root == p.rosterRoot r.roster &&
+  (match r.ended, r.endedAt with
+    | false, none => true
+    | true, some t => decide (r.createdAt ≤ t)
+    | _, _ => false) &&
+  (if r.isPrivate then
+    r.hostCommitment.any (fun c => !r.roster.contains c) && !r.nullifiers.isEmpty &&
+    !r.seats.any (fun s => s.account == r.host) && seatsValid r.seats &&
+    (r.roster.all (liveCommitments r.seats).contains &&
+      r.roster.length == (liveCommitments r.seats).length) &&
+    (r.ended || decide (r.nullifiers.length + r.roster.length + 1 ≤ maxNullifiers)) &&
+    r.participants.isEmpty
+  else r.hostCommitment.isNone && r.roster.isEmpty && r.nullifiers.isEmpty && r.usage.isEmpty &&
+    r.seats.isEmpty) &&
+  decide (r.noted.length ≤ r.capacity + 1) &&
+  r.noted.all (fun a => a == r.host || r.participants.contains a) &&
+  (!r.isPrivate || r.segments == r.usage.length)
+
+/-- `active_call_dependency_accounts`. -/
+def Record.dependents (r : Record) : List AccountId :=
+  if r.ended then [] else
+    [r.host] ++ r.participants ++ r.seats.map (·.account) ++
+      (r.manifest.elim [] fun m => m.hops.map (·.relay))
+
+end Iroha.Isi.Kaigi

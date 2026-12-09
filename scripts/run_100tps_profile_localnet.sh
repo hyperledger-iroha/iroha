@@ -13,7 +13,7 @@ during perf/profiling runs.
 
 Options:
   --mode <MODE>              permissioned, npos, or both (default: both)
-  --peers <N>                number of peers (default: 7)
+  --peers <N>                exact Sumeragi committee: 4, 7, ..., 31 (default: 7)
   --tps <N>                  target TPS across the whole network (default: 100)
   --duration <SEC>           load duration seconds (default: 120)
   --parallel <N>             total ping parallelism across peers (default: 140)
@@ -326,17 +326,17 @@ if [[ "$PROFILE" == "release" ]]; then
 fi
 
 PPROF_TARGET_DIR="${target_root}/pprof"
-PPROF_IROHAD_BIN="${PPROF_TARGET_DIR}/release/irohad"
+PPROF_IROHAD_BIN="${PPROF_TARGET_DIR}/release/iroha3d"
 if [[ "$PROFILE" != "release" ]]; then
-  PPROF_IROHAD_BIN="${PPROF_TARGET_DIR}/debug/irohad"
+  PPROF_IROHAD_BIN="${PPROF_TARGET_DIR}/debug/iroha3d"
 fi
 
 echo "Building irohad with profiling endpoint ($PROFILE)..."
 mkdir -p "$PPROF_TARGET_DIR"
 if [[ "$PROFILE" == "release" ]]; then
-  (cd "$IROHA_DIR" && CARGO_TARGET_DIR="$PPROF_TARGET_DIR" "${cargo_runner[@]}" -- build --release -p irohad --features profiling-endpoint)
+  (cd "$IROHA_DIR" && CARGO_TARGET_DIR="$PPROF_TARGET_DIR" "${cargo_runner[@]}" -- build --release -p irohad --bin iroha3d --features profiling-endpoint)
 else
-  (cd "$IROHA_DIR" && CARGO_TARGET_DIR="$PPROF_TARGET_DIR" "${cargo_runner[@]}" -- build -p irohad --features profiling-endpoint)
+  (cd "$IROHA_DIR" && CARGO_TARGET_DIR="$PPROF_TARGET_DIR" "${cargo_runner[@]}" -- build -p irohad --bin iroha3d --features profiling-endpoint)
 fi
 
 DEPLOY_ENV=()
@@ -346,20 +346,29 @@ if [[ "${AUTO_SKIP_BUILD}" == true ]] \
   DEPLOY_ENV+=(SKIP_TOOL_BUILD=true)
 fi
 
+pid_is_running() {
+  local pid="$1"
+
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  command -v ps >/dev/null 2>&1 || return 0
+  ps -p "$pid" -o pid= >/dev/null 2>&1
+}
+
 wait_for_pid_with_timeout() {
   local pid="$1"
   local timeout="$2"
   local label="$3"
   local started_at now
   started_at="$(date +%s)"
-  while kill -0 "$pid" 2>/dev/null; do
+  while pid_is_running "$pid"; do
     now="$(date +%s)"
     if (( now - started_at >= timeout )); then
       echo "Warning: ${label} exceeded ${timeout}s; terminating pid ${pid}" >&2
       kill -TERM "$pid" 2>/dev/null || true
       sleep 5
-      if kill -0 "$pid" 2>/dev/null; then
-        kill -KILL "$pid" 2>/dev/null || true
+      if pid_is_running "$pid"; then
+        echo "Warning: ${label} pid ${pid} is still running after TERM; leaving it visible" >&2
+        return 124
       fi
       wait "$pid" || true
       return 124
@@ -398,10 +407,8 @@ run_mode() {
     --out-dir "$out_dir"
     --peers "$PEERS"
     --seed "$seed"
-    --build-line iroha3
     --consensus-mode "$consensus_mode"
-    --block-time-ms 1000
-    --commit-time-ms 1000
+    --block-cadence-ms 1000
     --queue-capacity "$QUEUE_CAPACITY"
     --queue-ttl-ms "$QUEUE_TTL_MS"
     --base-api-port "$base_api_port"
@@ -409,7 +416,6 @@ run_mode() {
     --timeout "$LOCALNET_TIMEOUT"
     "${logger_args[@]}"
     --force
-    --skip-asset-register
     "${DEPLOY_ARGS[@]}"
   )
   if [[ ${#PROFILE_ARGS[@]} -gt 0 ]]; then

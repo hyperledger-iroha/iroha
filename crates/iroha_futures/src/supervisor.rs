@@ -10,6 +10,7 @@
 //!   Note: this might not be always the desirable behaviour, but _currently_ there are no other
 //!   cases in Iroha.
 //!   This behaviour could be easily extended to support refined strategies.
+//! - Cancels monitored Tokio tasks if the supervisor or its running future is dropped.
 //! - Logs children's lifecycle
 //!
 //! What it doesn't:
@@ -18,134 +19,173 @@
 //!   To implement that, we need a formal actor system, i.e. actors with a unified lifecycle,
 //!   messaging system, and, most importantly, address registry
 //!   (for reference, see [Registry - Elixir](https://hexdocs.pm/elixir/1.17.0-rc.1/Registry.html)).
-
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
-
 use error_stack::Report;
-use iroha_logger::{InstrumentFutures, prelude::Span};
+use iroha_logger::{Instrument, prelude::Span};
+use std::{future::Future, time::Duration};
 use tokio::{
-    sync::{Notify, mpsc, oneshot},
-    task::{JoinHandle, JoinSet},
+    sync::{mpsc, oneshot},
+    task::{AbortHandle, JoinHandle, JoinSet},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
-
 /// Supervisor for tokio tasks.
 #[derive(Debug, Default)]
 pub struct Supervisor {
     children: Vec<Child>,
     shutdown_signal: ShutdownSignal,
 }
-
 impl Supervisor {
     /// Constructor
     pub fn new() -> Self {
         Self::default()
     }
-
     /// Get a copy of the supervisor's shutdown signal
     pub fn shutdown_signal(&self) -> ShutdownSignal {
         self.shutdown_signal.clone()
     }
-
     /// Monitor a given [`Child`]
     #[track_caller]
     pub fn monitor(&mut self, child: impl Into<Child>) {
         self.children.push(child.into());
     }
-
-    /// Spawns a task that will initiate supervisor shutdown on SIGINT/SIGTERM signals.
+    /// Spawns a task that will initiate supervisor shutdown on operating-system signals.
+    ///
+    /// Unix builds listen for SIGINT and SIGTERM. Windows builds listen for Ctrl-C.
     /// # Errors
-    /// See [`tokio::signal::unix::signal`] errors.
+    /// On Unix, see [`tokio::signal::unix::signal`] errors.
     pub fn setup_shutdown_on_os_signals(&mut self) -> Result<()> {
-        use tokio::signal;
-
-        let mut sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())
-            .map_err(|err| Report::new(Error::from(err)).expand())?;
-        let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
-            .map_err(|err| Report::new(Error::from(err)).expand())?;
-
-        let shutdown_signal = self.shutdown_signal();
-        self.monitor(tokio::spawn(async move {
-            tokio::select! {
-                _ = sigint.recv() => {
-                    iroha_logger::info!("SIGINT received, shutting down...");
-                },
-                _ = sigterm.recv() => {
-                    iroha_logger::info!("SIGTERM received, shutting down...");
-                },
-            }
-
-            shutdown_signal.send();
-        }));
-
-        Ok(())
+        setup_shutdown_on_os_signals(self)
     }
-
     /// Spawns a task that will shut down the supervisor once the external
     /// [`ShutdownSignal`] is sent.
     pub fn shutdown_on_external_signal(&mut self, external_signal: ShutdownSignal) {
         let self_signal = self.shutdown_signal();
-
         self.monitor(tokio::spawn(async move {
             external_signal.receive().await;
             self_signal.send();
         }))
     }
-
     /// Start actual supervision and wait until all children terminate.
     ///
-    /// Returns [`Ok`] if all children exited/aborted as expected after shutdown
-    /// signal being sent.
+    /// Returns [`Ok`] if all children exited/aborted as expected after shutdown signal being sent.
+    /// Dropping this future signals shutdown and aborts every monitored Tokio task.
     ///
     /// # Errors
     /// If any child panicked during execution or exited/aborted before shutdown signal being sent.
-    pub async fn start(self) -> Result<()> {
+    pub async fn start(mut self) -> Result<()> {
         // technically - should work without this check too
         if self.children.is_empty() {
             return Ok(());
         }
-
-        LoopBuilder::new(self.shutdown_signal)
-            .monitor(self.children)
+        let shutdown_signal = std::mem::take(&mut self.shutdown_signal);
+        let children = std::mem::take(&mut self.children);
+        let mut cancellation = SupervisionCancellation::new(&shutdown_signal, &children);
+        let result = LoopBuilder::new(shutdown_signal)
+            .monitor(children)
             .into_loop()
             .run()
-            .await
+            .await;
+        cancellation.disarm();
+        result
     }
 }
-
-#[derive(Clone, Debug, Default)]
-struct NotifyOnce {
-    notify: Arc<Notify>,
-    is_notified: Arc<AtomicBool>,
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        self.shutdown_signal.send();
+        for child in &self.children {
+            child.task.abort();
+        }
+    }
 }
-
+struct SupervisionCancellation {
+    shutdown_signal: ShutdownSignal,
+    child_abort_handles: Vec<AbortHandle>,
+    armed: bool,
+}
+impl SupervisionCancellation {
+    fn new(shutdown_signal: &ShutdownSignal, children: &[Child]) -> Self {
+        Self {
+            shutdown_signal: shutdown_signal.clone(),
+            child_abort_handles: children
+                .iter()
+                .map(|child| child.task.abort_handle())
+                .collect(),
+            armed: true,
+        }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for SupervisionCancellation {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.shutdown_signal.send();
+        for child in &self.child_abort_handles {
+            child.abort();
+        }
+    }
+}
+#[cfg(unix)]
+fn setup_shutdown_on_os_signals(supervisor: &mut Supervisor) -> Result<()> {
+    use tokio::signal;
+    let mut sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())
+        .map_err(|err| Report::new(Error::from(err)).expand())?;
+    let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
+        .map_err(|err| Report::new(Error::from(err)).expand())?;
+    let shutdown_signal = supervisor.shutdown_signal();
+    supervisor.monitor(tokio::spawn(async move {
+        tokio::select! {
+            _ = sigint.recv() => {
+                iroha_logger::info!("SIGINT received, shutting down...");
+            },
+            _ = sigterm.recv() => {
+                iroha_logger::info!("SIGTERM received, shutting down...");
+            },
+        }
+        shutdown_signal.send();
+    }));
+    Ok(())
+}
+#[cfg(windows)]
+fn setup_shutdown_on_os_signals(supervisor: &mut Supervisor) -> Result<()> {
+    let shutdown_signal = supervisor.shutdown_signal();
+    supervisor.monitor(tokio::spawn(async move {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => iroha_logger::info!("Ctrl-C received, shutting down..."),
+            Err(err) => {
+                iroha_logger::error!(%err, "Ctrl-C listener failed, shutting down...");
+            }
+        }
+        shutdown_signal.send();
+    }));
+    Ok(())
+}
+#[cfg(not(any(unix, windows)))]
+fn setup_shutdown_on_os_signals(_supervisor: &mut Supervisor) -> Result<()> {
+    iroha_logger::warn!("OS signal shutdown handling is not supported on this platform");
+    Ok(())
+}
+// A cancellation token is sticky, so notification cannot be lost between a
+// waiter's state check and its registration.
+#[derive(Clone, Debug, Default)]
+struct NotifyOnce(CancellationToken);
 impl NotifyOnce {
     fn new() -> Self {
-        Self {
-            notify: Arc::new(Notify::new()),
-            is_notified: Arc::new(AtomicBool::new(false)),
-        }
+        Self::default()
     }
-
     fn notify(&self) {
-        self.is_notified.store(true, Ordering::Release);
-        self.notify.notify_waiters();
+        self.0.cancel();
     }
-
     async fn notified(&self) {
-        if !self.is_notified.load(Ordering::Acquire) {
-            self.notify.notified().await;
-        }
+        self.0.cancelled().await;
     }
 }
-
 struct LoopBuilder {
     set: JoinSet<()>,
     shutdown_signal: ShutdownSignal,
@@ -154,7 +194,6 @@ struct LoopBuilder {
         mpsc::Receiver<ChildExitResult>,
     ),
 }
-
 impl LoopBuilder {
     fn new(shutdown_signal: ShutdownSignal) -> Self {
         Self {
@@ -163,14 +202,12 @@ impl LoopBuilder {
             exit: mpsc::channel(256),
         }
     }
-
     fn monitor(mut self, children: impl IntoIterator<Item = Child>) -> Self {
         for child in children {
             self.monitor_single(child);
         }
         self
     }
-
     fn monitor_single(
         &mut self,
         Child {
@@ -180,10 +217,10 @@ impl LoopBuilder {
         }: Child,
     ) {
         let exit_tx = self.exit.0.clone();
-
+        let task_abort_handle = task.abort_handle();
         let exit_signal = NotifyOnce::new();
         let exit_signal_task = exit_signal.clone();
-        let abort_handle = self.set.spawn(
+        let monitor_abort_handle = self.set.spawn(
             async move {
                 iroha_logger::debug!("Start monitoring a child");
                 let result = match task.await {
@@ -208,7 +245,6 @@ impl LoopBuilder {
             }
             .instrument(span.clone()),
         );
-
         // task to handle graceful shutdown
         let shutdown_signal = self.shutdown_signal.clone();
         let exit_wait1 = exit_signal.clone();
@@ -222,22 +258,28 @@ impl LoopBuilder {
                    match on_shutdown {
                         OnShutdown::Abort => {
                             iroha_logger::debug!("Shutdown signal received, aborting...");
-                            abort_handle.abort();
+                            task_abort_handle.abort();
+                            monitor_abort_handle.abort();
+                        }
+                        OnShutdown::Drain => {
+                            // The child owns a non-preemptible operation. Keep its monitor
+                            // alive until the operation and the actor have actually exited.
+                            iroha_logger::debug!("Shutdown signal received, draining child...");
+                            exit_wait2.notified().await;
                         }
                         OnShutdown::Wait(duration) => {
                             iroha_logger::debug!(?duration, "Shutdown signal received, waiting for child shutdown...");
                             if timeout(duration, exit_wait2.notified()).await.is_err() {
                                 iroha_logger::debug!(expected = ?duration, "Child shutdown took longer than expected, aborting...");
-                                abort_handle.abort();
+                                task_abort_handle.abort();
+                                monitor_abort_handle.abort();
                             }
                         }
                     }
-
                }
            }
         }.instrument(span));
     }
-
     fn into_loop(self) -> SupervisorLoop {
         let Self {
             set,
@@ -253,7 +295,6 @@ impl LoopBuilder {
         }
     }
 }
-
 struct SupervisorLoop {
     set: JoinSet<()>,
     shutdown_signal: ShutdownSignal,
@@ -261,7 +302,6 @@ struct SupervisorLoop {
     caught_panic: bool,
     caught_unexpected_exit: bool,
 }
-
 impl SupervisorLoop {
     async fn run(mut self) -> Result<()> {
         loop {
@@ -274,17 +314,14 @@ impl SupervisorLoop {
                         iroha_logger::error!(?err, "Supervisor-spawned task panicked; it is probably a bug");
                     }
                 }
-
                 // this should finish when all task monitors finish
                 Some(result) = self.exit.recv() => {
                     iroha_logger::debug!(?result, "Child exited");
                     self.handle_child_exit(result);
                 }
-
                 else => break,
             }
         }
-
         let mut report: Option<Report<[Error]>> = if self.caught_panic {
             Some(Report::new(Error::ChildPanicked).expand())
         } else {
@@ -298,13 +335,14 @@ impl SupervisorLoop {
         }
         report.map_or(Ok(()), Err)
     }
-
     fn handle_child_exit(&mut self, result: ChildExitResult) {
-        iroha_logger::warn!(
-            ?result,
-            shutdown_sent = self.shutdown_signal.is_sent(),
-            "Supervisor observed child exit"
-        );
+        let shutdown_sent = self.shutdown_signal.is_sent();
+        // Children finishing because shutdown was requested is the normal path out.
+        if shutdown_sent && matches!(result, ChildExitResult::Ok | ChildExitResult::Cancel) {
+            iroha_logger::debug!(?result, "Supervisor observed child exit during shutdown");
+        } else {
+            iroha_logger::warn!(?result, shutdown_sent, "Supervisor observed child exit");
+        }
         match result {
             ChildExitResult::Ok | ChildExitResult::Cancel if !self.shutdown_signal.is_sent() => {
                 iroha_logger::error!("Some task exited unexpectedly, shutting down everything...");
@@ -320,42 +358,35 @@ impl SupervisorLoop {
         }
     }
 }
-
 #[derive(Copy, Clone, Debug)]
 enum ChildExitResult {
     Ok,
     Panic,
     Cancel,
 }
-
 /// Signal indicating system shutdown. Could be cloned around.
 ///
 /// It is effectively a wrap around [`CancellationToken`], but with different naming.
 #[derive(Clone, Debug, Default)]
 pub struct ShutdownSignal(CancellationToken);
-
 impl ShutdownSignal {
     /// Constructor
     pub fn new() -> Self {
         Self::default()
     }
-
     /// Send the shutdown signal, resolving all [`Self::receive`] futures.
     pub fn send(&self) {
         self.0.cancel();
     }
-
     /// Receive the shutdown signal. Resolves after [`Self::send`].
     pub async fn receive(&self) {
         self.0.cancelled().await
     }
-
     /// Sync check whether the shutdown signal was sent
     pub fn is_sent(&self) -> bool {
         self.0.is_cancelled()
     }
 }
-
 /// Spawn [`std::thread`] as a future that finishes when the thread finishes and panics
 /// when the thread panics.
 ///
@@ -408,23 +439,46 @@ where
     F: FnOnce(),
     F: Send + 'static,
 {
-    let (complete_tx, complete_rx) = oneshot::channel();
-
-    // we are okay to drop the handle; thread will continue running in a detached way
-    let _handle: std::thread::JoinHandle<_> = builder
-        .spawn(move || {
-            f();
-
-            // the receiver might be dropped
-            let _ = complete_tx.send(());
-        })
-        .expect("should spawn thread normally");
-
-    complete_rx
-        .await
-        .expect("thread completion notifier was dropped; thread probably panicked");
+    try_spawn_os_thread_as_future(builder, f)
+        .expect("should spawn thread normally")
+        .await;
 }
-
+/// Synchronously spawn an OS thread and return its completion future.
+///
+/// Unlike [`spawn_os_thread_as_future`], thread creation happens before this function returns, so
+/// callers can propagate [`std::io::Error`] before publishing state that assumes the worker exists.
+/// The returned future resumes the original panic payload when the spawned thread
+/// panics. Worker unwinding runs once on the OS thread; the async boundary does not
+/// invoke the process-global panic hook a second time.
+///
+/// # Errors
+///
+/// Returns the operating-system thread spawn error when the builder cannot
+/// create the requested thread.
+pub fn try_spawn_os_thread_as_future<F>(
+    builder: std::thread::Builder,
+    f: F,
+) -> std::io::Result<impl Future<Output = ()> + Send + 'static>
+where
+    F: FnOnce(),
+    F: Send + 'static,
+{
+    let (complete_tx, complete_rx) = oneshot::channel();
+    // we are okay to drop the handle; thread will continue running in a detached way
+    let _handle: std::thread::JoinHandle<_> = builder.spawn(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        // The receiver may be dropped while physical work continues on this thread.
+        let _ = complete_tx.send(outcome);
+    })?;
+    Ok(async move {
+        let outcome = complete_rx
+            .await
+            .expect("thread completion notifier was dropped without its physical outcome");
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+    })
+}
 /// Supervisor child.
 #[derive(Debug)]
 pub struct Child {
@@ -432,14 +486,12 @@ pub struct Child {
     task: JoinHandle<()>,
     on_shutdown: OnShutdown,
 }
-
 impl Child {
     /// Create a new supervisor child
     #[track_caller]
     pub fn new(task: JoinHandle<()>, on_shutdown: OnShutdown) -> Self {
         let caller_location = std::panic::Location::caller().to_string();
         let span = iroha_logger::debug_span!("supervisor_child_monitor", %caller_location);
-
         Self {
             span,
             task,
@@ -447,31 +499,46 @@ impl Child {
         }
     }
 }
-
 impl From<JoinHandle<()>> for Child {
     #[track_caller]
     fn from(value: JoinHandle<()>) -> Self {
         Self::new(value, OnShutdown::Abort)
     }
 }
-
 /// Supervisor errors.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum Error {
     /// One or more supervised tasks panicked.
-    #[error("Some of the supervisor children panicked")]
     ChildPanicked,
     /// One or more supervised tasks exited unexpectedly.
-    #[error("Some of the supervisor children exited unexpectedly")]
     UnexpectedExit,
     /// I/O error propagated from child tasks.
-    #[error("IO error")]
-    IO(#[from] std::io::Error),
+    IO(std::io::Error),
 }
-
+impl core::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(match self {
+            Self::ChildPanicked => "Some of the supervisor children panicked",
+            Self::UnexpectedExit => "Some of the supervisor children exited unexpectedly",
+            Self::IO(_) => "IO error",
+        })
+    }
+}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IO(error) => Some(error),
+            Self::ChildPanicked | Self::UnexpectedExit => None,
+        }
+    }
+}
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::IO(error)
+    }
+}
 /// Result type returned by supervisor methods.
 pub type Result<T> = core::result::Result<T, Report<[Error]>>;
-
 /// Specifies supervisor action regarding a [`Child`] when shutdown happens.
 #[derive(Default, Copy, Clone, Debug)]
 pub enum OnShutdown {
@@ -480,28 +547,130 @@ pub enum OnShutdown {
     Abort,
     /// Wait until the child exits/aborts on its own; abort if it takes too long
     Wait(Duration),
+    /// Signal cooperative shutdown and retain supervision until the child exits.
+    ///
+    /// Use this for actors that retain non-preemptible work inline. The actor must stop
+    /// admitting work on the shared shutdown signal. This policy has no timeout: a
+    /// supervisor must not report a clean shutdown while that operation still runs.
+    /// Dropping the supervisor still requests task cancellation; this policy describes
+    /// an awaited, cooperative [`Supervisor::start`] shutdown.
+    Drain,
 }
-
 #[cfg(test)]
 mod tests {
+    use super::*;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-
     use tokio::{
         sync::{mpsc, oneshot},
         time::sleep,
     };
-
-    use super::*;
-
     const TICK_TIMEOUT: Duration = Duration::from_millis(10);
     /// For some reason, when all tests are run simultaneously, tests with OS spawns take longer
     /// than just [`TICK_TIMEOUT`]
     const OS_THREAD_SPAWN_TICK: Duration = Duration::from_millis(500);
     const SHUTDOWN_WITHIN_TICK: OnShutdown = OnShutdown::Wait(TICK_TIMEOUT);
+    #[test]
+    fn supervisor_error_display_preserves_messages_flags_and_writer_failures() {
+        use core::fmt::Write as _;
 
+        struct Refuse;
+        impl core::fmt::Write for Refuse {
+            fn write_str(&mut self, _: &str) -> core::fmt::Result {
+                Err(core::fmt::Error)
+            }
+        }
+
+        for (error, expected) in [
+            (
+                Error::ChildPanicked,
+                "Some of the supervisor children panicked",
+            ),
+            (
+                Error::UnexpectedExit,
+                "Some of the supervisor children exited unexpectedly",
+            ),
+            (
+                Error::IO(std::io::Error::other("private detail 🦀\n\0")),
+                "IO error",
+            ),
+        ] {
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(format!("{error:*^80.3}"), expected);
+            assert_eq!(format!("{error:+#080}"), expected);
+            assert!(write!(Refuse, "{error}").is_err());
+        }
+    }
+
+    #[test]
+    fn supervisor_error_io_conversion_retains_the_original_source_and_payload() {
+        use std::error::Error as _;
+
+        #[derive(Debug)]
+        struct Original(Box<str>);
+        impl core::fmt::Display for Original {
+            fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str(&self.0)
+            }
+        }
+        impl std::error::Error for Original {}
+
+        fn assert_error_bounds<T: std::error::Error + Send + Sync + 'static>() {}
+        assert_error_bounds::<Error>();
+        assert!(Error::ChildPanicked.source().is_none());
+        assert!(Error::UnexpectedExit.source().is_none());
+
+        let original = Original("retained I/O cause 🦀\n\0".into());
+        let original_text = original.0.as_ptr();
+        let error = Error::from(std::io::Error::other(original));
+        let Error::IO(io) = &error else {
+            panic!("I/O conversion changed the variant");
+        };
+        let source = error
+            .source()
+            .expect("original I/O source")
+            .downcast_ref::<std::io::Error>()
+            .expect("I/O source type");
+        assert!(core::ptr::eq(source, io));
+        let original = source
+            .get_ref()
+            .expect("custom I/O payload")
+            .downcast_ref::<Original>()
+            .expect("original payload type");
+        assert_eq!(original.0.as_ptr(), original_text);
+        assert_eq!(source.to_string(), "retained I/O cause 🦀\n\0");
+        assert_eq!(source.kind(), std::io::ErrorKind::Other);
+
+        let error = Error::from(std::io::Error::from_raw_os_error(2));
+        let source = error
+            .source()
+            .expect("OS I/O source")
+            .downcast_ref::<std::io::Error>()
+            .expect("OS I/O source type");
+        assert_eq!(source.raw_os_error(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn notify_once_wakes_existing_and_future_waiters() {
+        let notification = NotifyOnce::new();
+        let existing_waiter = tokio::spawn({
+            let notification = notification.clone();
+            async move { notification.notified().await }
+        });
+        tokio::task::yield_now().await;
+
+        notification.notify();
+
+        timeout(TICK_TIMEOUT * 10, existing_waiter)
+            .await
+            .expect("existing waiter should be notified")
+            .expect("existing waiter should not panic");
+        timeout(TICK_TIMEOUT * 10, notification.notified())
+            .await
+            .expect("notification should remain visible to future waiters");
+    }
     #[tokio::test]
     async fn empty_supervisor_just_exits() {
         timeout(TICK_TIMEOUT, Supervisor::new().start())
@@ -509,7 +678,71 @@ mod tests {
             .expect("should exit immediately")
             .expect("should not emit error");
     }
+    #[tokio::test]
+    async fn dropping_unpolled_supervision_aborts_monitored_children() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
 
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = oneshot::channel();
+        let child_dropped = Arc::clone(&dropped);
+        let child = tokio::spawn(async move {
+            let _drop_flag = DropFlag(child_dropped);
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.expect("child should start");
+
+        let mut supervisor = Supervisor::new();
+        supervisor.monitor(child);
+        let supervision = supervisor.start();
+        drop(supervision);
+
+        timeout(TICK_TIMEOUT * 10, async {
+            while !dropped.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping unpolled supervision should abort its child");
+    }
+    #[tokio::test]
+    async fn cancelling_running_supervision_aborts_monitored_children() {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = oneshot::channel();
+        let child_dropped = Arc::clone(&dropped);
+        let child = tokio::spawn(async move {
+            let _drop_flag = DropFlag(child_dropped);
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        let mut supervisor = Supervisor::new();
+        supervisor.monitor(child);
+        let supervision = tokio::spawn(supervisor.start());
+        started_rx.await.expect("child should start");
+
+        supervision.abort();
+        let _ = supervision.await;
+
+        timeout(TICK_TIMEOUT * 10, async {
+            while !dropped.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancelling running supervision should abort its child");
+    }
     #[tokio::test]
     async fn happy_graceful_shutdown() {
         #[derive(Debug)]
@@ -517,12 +750,9 @@ mod tests {
             Ping { pong: oneshot::Sender<()> },
             Stopped,
         }
-
         let mut sup = Supervisor::new();
-
         let (tx_into, mut rx_into) = mpsc::channel(1);
         let (tx_out, rx_out) = oneshot::channel();
-
         {
             let shutdown = sup.shutdown_signal();
             sup.monitor(Child::new(
@@ -542,7 +772,6 @@ mod tests {
                 SHUTDOWN_WITHIN_TICK,
             ));
         }
-
         // ensure task is spinning
         timeout(TICK_TIMEOUT, async {
             let (tx, rx) = oneshot::channel();
@@ -551,10 +780,8 @@ mod tests {
         })
         .await
         .unwrap();
-
         let shutdown = sup.shutdown_signal();
         let sup_handle = tokio::spawn(sup.start());
-
         // send shutdown signal
         shutdown.send();
         timeout(TICK_TIMEOUT, async {
@@ -564,7 +791,6 @@ mod tests {
         })
         .await
         .unwrap();
-
         // we can now expect supervisor to stop without errors
         timeout(TICK_TIMEOUT, sup_handle)
             .await
@@ -572,15 +798,14 @@ mod tests {
             .expect("supervisor run should not panic")
             .expect("supervisor should not find any nested panics");
     }
-
     #[tokio::test]
     async fn supervisor_catches_panic_of_a_monitored_task() {
         let mut sup = Supervisor::new();
-
         sup.monitor(tokio::spawn(async {
-            panic!("my panic should not be unnoticed")
+            // Inject a real unwind without charging panic-hook diagnostics to
+            // the supervision deadline.
+            std::panic::resume_unwind(Box::new("my panic should not be unnoticed"))
         }));
-
         let err = timeout(TICK_TIMEOUT, sup.start())
             .await
             .expect("should finish almost immediately")
@@ -588,15 +813,16 @@ mod tests {
         let mut contexts = err.current_contexts();
         let first = contexts.next().expect("at least one context");
         assert!(matches!(first, Error::ChildPanicked));
+        assert!(
+            contexts.next().is_none(),
+            "only the injected panic is reported"
+        );
     }
-
     #[tokio::test]
     async fn supervisor_sends_shutdown_when_some_task_exits() {
         let mut sup = Supervisor::new();
-
         // exits immediately, not expected
         sup.monitor(tokio::spawn(async {}));
-
         // some task that needs shutdown gracefully
         let signal = sup.shutdown_signal();
         let (graceful_tx, graceful_rx) = oneshot::channel();
@@ -607,14 +833,11 @@ mod tests {
             }),
             SHUTDOWN_WITHIN_TICK,
         ));
-
         let sup_handle = tokio::spawn(sup.start());
-
         timeout(TICK_TIMEOUT, graceful_rx)
             .await
             .expect("should shutdown everything immediately")
             .expect("should receive message fine");
-
         let err = timeout(TICK_TIMEOUT, sup_handle)
             .await
             .unwrap()
@@ -625,32 +848,54 @@ mod tests {
                 .any(|ctx| matches!(ctx, Error::UnexpectedExit))
         );
     }
-
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn draining_child_panic_inside_block_in_place_reaches_supervision() {
+        let mut sup = Supervisor::new();
+        let signal = sup.shutdown_signal();
+        sup.monitor(Child::new(
+            tokio::spawn(async {
+                tokio::task::block_in_place(|| {
+                    std::panic::resume_unwind(Box::new("explicit blocking panic"))
+                });
+            }),
+            OnShutdown::Drain,
+        ));
+        // Hang guard only: the verdict is that the drained child's exit ends supervision.
+        let err = timeout(Duration::from_secs(60), sup.start())
+            .await
+            .expect("a drained child that already exited must not block supervision")
+            .expect_err("should catch the panic");
+        assert!(matches!(
+            err.current_contexts().next(),
+            Some(Error::ChildPanicked)
+        ));
+        assert!(signal.is_sent());
+    }
     #[tokio::test]
     async fn graceful_shutdown_when_some_task_panics() {
         let mut sup = Supervisor::new();
         let signal = sup.shutdown_signal();
-        sup.monitor(tokio::spawn(async { panic!() }));
-
+        sup.monitor(tokio::spawn(async {
+            std::panic::resume_unwind(Box::new("explicit panic"))
+        }));
         let err = timeout(TICK_TIMEOUT, sup.start())
             .await
             .expect("should finish immediately")
             .expect_err("should catch the panic");
+        let mut contexts = err.current_contexts();
+        assert!(matches!(contexts.next(), Some(Error::ChildPanicked)));
         assert!(
-            err.current_contexts()
-                .any(|ctx| matches!(ctx, Error::ChildPanicked))
+            contexts.next().is_none(),
+            "only the injected panic is reported"
         );
-
         assert!(signal.is_sent());
     }
-
     fn spawn_task_with_graceful_shutdown(
         sup: &mut Supervisor,
         shutdown_time: Duration,
         timeout: Duration,
     ) -> Arc<AtomicBool> {
         let graceful = Arc::new(AtomicBool::new(false));
-
         let signal = sup.shutdown_signal();
         let graceful_clone = graceful.clone();
         sup.monitor(Child::new(
@@ -661,20 +906,16 @@ mod tests {
             }),
             OnShutdown::Wait(timeout),
         ));
-
         graceful
     }
-
     #[tokio::test]
     async fn actually_waits_for_shutdown() {
         const ACTUAL_SHUTDOWN: Duration = Duration::from_millis(50);
         const TIMEOUT: Duration = Duration::from_millis(100);
-
         let mut sup = Supervisor::new();
         let signal = sup.shutdown_signal();
         let graceful = spawn_task_with_graceful_shutdown(&mut sup, ACTUAL_SHUTDOWN, TIMEOUT);
         let sup_fut = tokio::spawn(sup.start());
-
         signal.send();
         timeout(ACTUAL_SHUTDOWN + TICK_TIMEOUT, sup_fut)
             .await
@@ -683,18 +924,15 @@ mod tests {
             .expect("supervisor should exit fine");
         assert!(graceful.load(Ordering::Relaxed));
     }
-
     #[tokio::test]
     async fn aborts_task_if_shutdown_takes_long() {
         const ACTUAL_SHUTDOWN: Duration = Duration::from_millis(100);
         const TIMEOUT: Duration = Duration::from_millis(50);
-
         // Start system
         let mut sup = Supervisor::new();
         let signal = sup.shutdown_signal();
         let graceful = spawn_task_with_graceful_shutdown(&mut sup, ACTUAL_SHUTDOWN, TIMEOUT);
         let sup_fut = tokio::spawn(sup.start());
-
         // Initiate shutdown
         signal.send();
         timeout(TIMEOUT + TICK_TIMEOUT, sup_fut)
@@ -703,13 +941,13 @@ mod tests {
             .expect("supervisor should not panic")
             .expect("shutdown took too long, but it is not an error");
         assert!(!graceful.load(Ordering::Relaxed));
+        sleep(ACTUAL_SHUTDOWN + TICK_TIMEOUT).await;
+        assert!(!graceful.load(Ordering::Relaxed));
     }
-
     #[tokio::test]
     async fn can_monitor_os_thread_shutdown() {
         const LOOP_SLEEP: Duration = Duration::from_millis(5);
         const TIMEOUT: Duration = Duration::from_millis(50);
-
         let mut sup = Supervisor::new();
         let signal = sup.shutdown_signal();
         let signal2 = sup.shutdown_signal();
@@ -736,7 +974,6 @@ mod tests {
         // need to yield so that it can actually start the thread
         tokio::task::yield_now().await;
         let sup_fut = tokio::spawn(sup.start());
-
         timeout(OS_THREAD_SPAWN_TICK, ready.notified())
             .await
             .expect("thread should start by now");
@@ -749,36 +986,106 @@ mod tests {
             .expect("should shutdown without errors");
         assert!(graceful2.load(Ordering::Relaxed));
     }
-
     #[tokio::test]
     async fn can_catch_os_thread_panic() {
         let mut sup = Supervisor::new();
         sup.monitor(tokio::spawn(spawn_os_thread_as_future(
             std::thread::Builder::new(),
-            || panic!("oops"),
+            || std::panic::resume_unwind(Box::new("oops")),
         )));
         let err = timeout(OS_THREAD_SPAWN_TICK, sup.start())
             .await
             .expect("should terminate immediately")
             .expect_err("should catch panic");
+        let mut contexts = err.current_contexts();
+        assert!(matches!(contexts.next(), Some(Error::ChildPanicked)));
         assert!(
-            err.current_contexts()
-                .any(|ctx| matches!(ctx, Error::ChildPanicked))
+            contexts.next().is_none(),
+            "only the injected panic is reported"
         );
     }
-
+    #[tokio::test]
+    async fn os_thread_adapter_preserves_panic_payload_after_physical_cleanup() {
+        struct PhysicalGuard(Arc<AtomicBool>);
+        impl Drop for PhysicalGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let observed_cleanup = Arc::clone(&cleaned);
+        let payload = Arc::new(17_u64);
+        let expected_payload = Arc::clone(&payload);
+        let physical = try_spawn_os_thread_as_future(std::thread::Builder::new(), move || {
+            let _physical = PhysicalGuard(cleaned);
+            std::panic::resume_unwind(Box::new(payload));
+        })
+        .expect("fixture OS thread must start");
+        let joined = timeout(OS_THREAD_SPAWN_TICK, tokio::spawn(physical))
+            .await
+            .expect("physical unwind must reach the future within the existing OS-thread budget")
+            .expect_err("the completion future must preserve the worker panic");
+        assert!(joined.is_panic());
+        assert!(observed_cleanup.load(Ordering::Acquire));
+        let recovered = joined
+            .into_panic()
+            .downcast::<Arc<u64>>()
+            .expect("the original typed payload must survive the OS-thread boundary");
+        assert!(Arc::ptr_eq(&expected_payload, &recovered));
+    }
+    #[tokio::test]
+    async fn dropping_os_thread_completion_keeps_physical_work_owned_until_return() {
+        struct PhysicalGuard {
+            cleaned: Arc<AtomicBool>,
+            done: Option<oneshot::Sender<()>>,
+        }
+        impl Drop for PhysicalGuard {
+            fn drop(&mut self) {
+                self.cleaned.store(true, Ordering::Release);
+                let _ = self.done.take().unwrap().send(());
+            }
+        }
+        let cleaned = Arc::new(AtomicBool::new(false));
+        let observed_cleanup = Arc::clone(&cleaned);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let completion = try_spawn_os_thread_as_future(std::thread::Builder::new(), move || {
+            let _physical = PhysicalGuard {
+                cleaned,
+                done: Some(done_tx),
+            };
+            entered_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(OS_THREAD_SPAWN_TICK)
+                .expect("the test must release physical work within the existing OS-thread budget");
+        })
+        .expect("fixture OS thread must start");
+        timeout(OS_THREAD_SPAWN_TICK, entered_rx)
+            .await
+            .expect("the OS thread must enter physical work")
+            .unwrap();
+        drop(completion);
+        assert!(!observed_cleanup.load(Ordering::Acquire));
+        release_tx.send(()).unwrap();
+        timeout(OS_THREAD_SPAWN_TICK, done_rx)
+            .await
+            .expect("physical work must retire after its original release")
+            .unwrap();
+        assert!(observed_cleanup.load(Ordering::Acquire));
+    }
     #[tokio::test]
     async fn aggregates_multiple_errors() {
         let mut sup = Supervisor::new();
         // one child panics and another exits unexpectedly
         sup.monitor(tokio::spawn(async {}));
-        sup.monitor(tokio::spawn(async { panic!("boom") }));
-
+        sup.monitor(tokio::spawn(async {
+            std::panic::resume_unwind(Box::new("boom"))
+        }));
         let err = timeout(TICK_TIMEOUT, sup.start())
             .await
             .expect("should terminate quickly")
             .expect_err("should report errors");
-
         let mut frame_count = 0;
         let mut seen_panic = false;
         let mut seen_exit = false;

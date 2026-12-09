@@ -1,4 +1,7 @@
-FROM --platform=linux/amd64 archlinux:base-devel AS builder
+ARG IROHA_MUSL_BUILDER_IMAGE
+ARG IROHA_MUSL_RUNTIME_IMAGE
+
+FROM --platform=linux/amd64 ${IROHA_MUSL_BUILDER_IMAGE} AS builder
 
 RUN <<EOT
   set -eux
@@ -22,16 +25,23 @@ EOT
 ENV RUSTFLAGS="-C link-arg=-static"
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
 
+ARG FEATURES=""
+
 WORKDIR /iroha
 COPY . .
-RUN cargo build \
-    --bin irohad \
+RUN for input in aes.ptx bitonic_sort.ptx bn254.ptx poseidon.ptx sha256.ptx sha256_leaves.ptx sha256_pairs_reduce.ptx sha3.ptx signature.ptx vector.ptx provenance.v1 provenance.v1.pub provenance.v1.sig; do \
+    test -f "crates/ivm/cuda/${input}" && test ! -L "crates/ivm/cuda/${input}" || exit 1; \
+done; \
+    cargo build --locked --features "${FEATURES}" \
+    --bin iroha3d \
+    --bin sorafs_governance_dag \
     --bin iroha \
     --bin kagami \
+    --bin attachment_sanitizer \
     --target x86_64-unknown-linux-musl \
     --profile deploy
 
-FROM alpine:3.21
+FROM ${IROHA_MUSL_RUNTIME_IMAGE}
 
 ARG STORAGE=/storage
 ARG TARGET_DIR=/iroha/target/x86_64-unknown-linux-musl/deploy
@@ -47,7 +57,7 @@ ENV GID=1001
 
 RUN <<EOT
   set -eux
-  apk add --no-cache curl ca-certificates jq
+  apk add --no-cache curl ca-certificates jq bubblewrap
   addgroup -g $GID $USER
   adduser \
     --disabled-password \
@@ -63,10 +73,11 @@ RUN <<EOT
   chown $USER:$USER $CONFIG_DIR
 EOT
 
-COPY --from=builder $TARGET_DIR/irohad $BIN_PATH
+COPY --from=builder $TARGET_DIR/iroha3d $BIN_PATH
+COPY --from=builder $TARGET_DIR/sorafs_governance_dag $BIN_PATH
 COPY --from=builder $TARGET_DIR/iroha $BIN_PATH
 COPY --from=builder $TARGET_DIR/kagami $BIN_PATH
-COPY defaults/genesis.json $CONFIG_DIR
+COPY --from=builder $TARGET_DIR/attachment_sanitizer $BIN_PATH
 COPY defaults/client.toml $CONFIG_DIR
 USER $USER
-CMD ["irohad"]
+CMD ["iroha3d"]

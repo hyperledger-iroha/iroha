@@ -1,0 +1,39 @@
+//! State-free native privacy engines, compiled profiles, verified effects and execution proofs.
+//!
+//! Core owns ledger storage and mounts these modules internally. Module names,
+//! explicit `iroha_core::` schema identities and logging targets remain stable.
+//! `iroha_core` `EnvFilter` directives also prefix-match this owner crate's targets.
+
+/// Native transparent execution proofs and bounded deterministic race relations.
+#[cfg_attr(test, deny(clippy::large_stack_arrays))]
+pub mod execution_proofs;
+#[cfg(test)]
+#[cfg_attr(test, deny(clippy::large_stack_arrays))]
+mod ivm_test_support;
+#[cfg_attr(test, deny(clippy::large_stack_arrays))]
+pub mod privacy_dispatch;
+#[cfg_attr(test, deny(clippy::large_stack_arrays))]
+pub mod privacy_engines;
+/// Deterministic compiled manifests for executable privacy engines.
+#[cfg_attr(test, deny(clippy::large_stack_arrays))]
+pub mod privacy_profiles;
+/// Durable records produced by verified first-release privacy actions.
+#[cfg_attr(test, deny(clippy::large_stack_arrays))]
+pub mod privacy_state;
+#[doc(hidden)]
+#[cfg_attr(test, deny(clippy::large_stack_arrays))]
+pub mod privacy_verifier;
+#[cfg(test)]
+#[cfg_attr(test, deny(clippy::large_stack_arrays))]
+pub(crate) mod json_macros {
+    pub use norito::derive::JsonDeserialize;
+}
+
+#[cfg(test)]
+#[cfg_attr(test, deny(clippy::large_stack_arrays))]
+mod test_support;
+
+/// Operator-local Ironwood preparation authenticated by a certified World.
+pub mod ironwood_replay;
+/// Typed Ironwood payment context from generic keyed State lookups.
+pub mod ironwood_state_rows;

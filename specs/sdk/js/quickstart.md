@@ -1,0 +1,722 @@
+<!--
+  SPDX-License-Identifier: Apache-2.0
+-->
+
+# Iroha JS SDK Quickstart
+
+The `@iroha/iroha-js` package provides a Node.js interface for building and
+submitting Norito transactions, managing Ed25519 keys, and interacting with
+Torii. This guide walks through environment setup, configuration, and common
+workflows such as signing and querying.
+
+## Installation
+
+```bash
+npm install @iroha/iroha-js
+# Required once after install so native bindings are built
+npm run build:native
+```
+
+The build step wraps `cargo build -p iroha_js_host`. Ensure the Rust toolchain
+specified in `rust-toolchain.toml` is available in your environment.
+
+## Key Management
+
+```js
+import {
+  generateKeyPair,
+  publicKeyFromPrivate,
+  signEd25519,
+  verifyEd25519,
+} from "@iroha/iroha-js";
+
+const { publicKey, privateKey } = generateKeyPair();
+
+const message = Buffer.from("hello iroha");
+const signature = signEd25519(message, privateKey);
+
+console.assert(
+  verifyEd25519(message, signature, publicKey),
+  "signature must verify",
+);
+
+// Derive the same public key from the private key (seed)
+const derived = publicKeyFromPrivate(privateKey);
+console.assert(
+  Buffer.compare(derived, publicKey) === 0,
+  "public key mismatch",
+);
+```
+
+## Building Transactions
+
+Use the instruction builders to compose Norito payloads. The helpers normalise
+IDs, quantities, and metadata so the encoded transaction matches Rust parity.
+
+```js
+import {
+  buildMintAssetInstruction,
+  buildTransferAssetInstruction,
+  buildMintAndTransferTransaction,
+} from "@iroha/iroha-js";
+
+const mintInstruction = buildMintAssetInstruction({
+  assetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM",
+  quantity: "10",
+});
+
+const transferInstruction = buildTransferAssetInstruction({
+  sourceAssetHoldingId: "<base58-asset-definition-id>#<i105-account-id>",
+  destinationAccountId: "<i105-account-id>",
+  quantity: "5",
+});
+
+const { signedTransaction } = buildMintAndTransferTransaction({
+  chainId: "test-chain",
+  authority: "<i105-account-id>",
+  mint: { assetId: "62Fk4FPcMuLvW5QjDGNF2a4jAmjM", quantity: "10" },
+  transfers: [{ destinationAccountId: "<i105-account-id>", quantity: "5" }],
+  privateKey: Buffer.alloc(32, 0x42),
+});
+```
+
+## Norito encode/decode helpers
+
+The Norito helpers mirror the Rust codecs so payloads stay deterministic across SDKs. They also
+share fixtures with the Rust goldens to guard against drift.
+
+```js
+import {
+  noritoEncodeInstruction,
+  noritoDecodeInstruction,
+  buildRegisterDomainInstruction,
+  buildRegisterAccountInstruction,
+  buildTransferAssetInstruction,
+  buildTransaction,
+} from "@iroha/iroha-js";
+
+const registerDomain = noritoEncodeInstruction(
+  buildRegisterDomainInstruction({ domainId: "wonderland" }),
+);
+const registerAccount = buildRegisterAccountInstruction({ accountId: "<i105-account-id>" });
+const transfer = buildTransferAssetInstruction({
+  sourceAssetHoldingId: "<base58-asset-definition-id>#<i105-account-id>",
+  destinationAccountId: "<i105-account-id>",
+  quantity: "5",
+});
+
+const tx = buildTransaction({
+  chainId: "demo-chain",
+  authority: "<i105-account-id>",
+  instructions: [registerAccount, transfer],
+  privateKey: Buffer.alloc(32, 0x42),
+});
+console.log(noritoDecodeInstruction(registerDomain).Register.Domain.id);
+console.log(tx.hash.toString("hex")); // deterministic hash bytes
+```
+
+See `javascript/iroha_js/test/instructionBuilders.test.js` and
+`javascript/iroha_js/test/transactionFixturesParity.test.js` for the parity fixtures.
+
+## Torii Client Configuration
+
+`ToriiClient` now accepts retry/timeout parameters that mirror `iroha_config`.
+The helper `resolveToriiClientConfig` merges defaults with a config object
+(normalize `iroha_config` into camelCase first), environment overrides, and
+inline options.
+
+```js
+import { ToriiClient, resolveToriiClientConfig } from "@iroha/iroha-js";
+import fs from "node:fs";
+
+const rawConfig = JSON.parse(fs.readFileSync("./iroha_config.json", "utf8"));
+const config = rawConfig?.torii
+  ? {
+      ...rawConfig,
+      torii: {
+        ...rawConfig.torii,
+        apiTokens: rawConfig.torii.api_tokens ?? rawConfig.torii.apiTokens,
+      },
+    }
+  : rawConfig;
+const clientConfig = resolveToriiClientConfig({
+  config,
+  overrides: { timeoutMs: 2000, maxRetries: 5 },
+});
+
+const torii = new ToriiClient(config?.torii?.address ?? "http://localhost:8080", {
+  config,
+  timeoutMs: clientConfig.timeoutMs,
+  maxRetries: clientConfig.maxRetries,
+});
+console.log(clientConfig.retryProfiles.pipeline.maxRetries); // 5 by default
+```
+
+### NFT and account-asset reads
+
+NFT filters compare `id`, `owned_by` and `metadata.*`; account-asset filters
+compare `asset`, `scope` and exact decimal `quantity` values.
+
+```js
+const torii = new ToriiClient("https://torii.example", { authToken: process.env.TORII_AUTH_TOKEN });
+
+const nftPage = await torii.nfts.list({ limit: 2, sort: "id" });
+console.log("nfts:", nftPage.items.map((it) => it.id));
+
+for await (const holding of torii.accountAssets("<i105-account-id>").iterate({
+  filter: "quantity >= 1",
+  sort: "-quantity",
+  limit: 2,
+})) {
+  console.log(`${holding.asset} => ${holding.quantity}`);
+}
+```
+
+### Auth headers and TLS guardrails
+
+`ToriiClient` and `NoritoRpcClient` refuse to send credentials over insecure `http`/`ws` or to
+absolute URLs outside the configured base. `ToriiClient` applies the same guard to
+`canonicalAuth` requests and JSON payloads that carry raw `private_key` fields. Opt into
+`allowInsecure: true` only for local testing; the telemetry hook fires whenever the escape hatch is
+used.
+
+```js
+import { NoritoRpcClient } from "@iroha/iroha-js";
+
+const torii = new ToriiClient("http://localhost:8080", {
+  authToken: "dev-token",
+  allowInsecure: true,
+  insecureTransportTelemetryHook: (event) => console.warn("insecure", event),
+});
+await torii.getStatusSnapshot(); // emits telemetry; errors when allowInsecure is false
+
+const rpc = new NoritoRpcClient("https://torii.example", { apiToken: "abc" });
+const payload = new Uint8Array([0x01]);
+await rpc.call("/v1/pipeline/submit", payload); // throws on host/protocol mismatch
+```
+
+See `javascript/iroha_js/test/transportSecurity.test.js` for the guarded cases.
+
+Environment variables are available for local development:
+
+| Variable | Purpose |
+|----------|---------|
+| `IROHA_TORII_TIMEOUT_MS` | Request timeout (milliseconds) |
+| `IROHA_TORII_MAX_RETRIES` | Maximum retry attempts |
+| `IROHA_TORII_BACKOFF_INITIAL_MS` | Initial backoff delay |
+| `IROHA_TORII_BACKOFF_MULTIPLIER` | Backoff multiplier |
+| `IROHA_TORII_MAX_BACKOFF_MS` | Maximum backoff delay |
+| `IROHA_TORII_RETRY_STATUSES` | Comma separated HTTP status codes |
+| `IROHA_TORII_RETRY_METHODS` | Comma separated HTTP methods |
+| `IROHA_TORII_API_TOKEN` | Adds `X-API-Token` header |
+| `IROHA_TORII_AUTH_TOKEN` | Adds `Authorization: Bearer …` header |
+
+The resolver also surfaces retry profiles that mirror the Torii roadmap:
+
+- `pipeline` — used for safe `/v1/pipeline/transactions/status` reads. The canonical transaction
+  POST is one-shot: the SDK validates exact V1 bytes, disables retries and redirects, and accepts
+  only HTTP `202`. Reconcile any ambiguous result by its transaction hash instead of redispatching
+  the signed bytes. For status reads, a `404` is pending so pollers keep waiting after Torii restarts;
+  otherwise the endpoint must return `200` with the exact closed status payload and a canonical
+  marked transaction hash. Empty `200`, `202`, `204`, and every other status fail closed.
+- `streaming` — used for SSE endpoints (`/v1/events/sse`, `/v1/sumeragi/status/sse`,
+  `/v1/kaigi/relays/events`). It prefers longer retry windows so event feeds reconnect automatically.
+
+Override a profile by passing `retryProfiles` to `resolveToriiClientConfig` or the `ToriiClient`
+constructor:
+
+```js
+const clientConfig = resolveToriiClientConfig({
+  config: rawConfig,
+  overrides: {
+    retryProfiles: {
+      pipeline: { maxRetries: 8, backoffInitialMs: 150 },
+    },
+  },
+});
+const torii = new ToriiClient(baseUrl, {
+  config: rawConfig,
+  retryProfiles: clientConfig.retryProfiles,
+});
+```
+
+For the detailed retry/error policy (profile defaults, telemetry hooks, and
+incident evidence expectations) see {doc}`torii_retry_policy`.
+
+## Minimal Torii client usage
+
+`ToriiClient` enforces TLS whenever `authToken`/`apiToken` headers are present.
+Use `allowInsecure: true` only for localhost development; otherwise HTTP bases
+throw a descriptive error before any credentials are sent.
+
+```js
+import { ToriiClient } from "@iroha/iroha-js";
+
+const torii = new ToriiClient("https://torii.nexus.example", {
+  authToken: process.env.TORII_AUTH_TOKEN,
+});
+
+try {
+  const { items } = await torii.domains.list({ limit: 1 });
+  console.log("first domain", items[0]?.id);
+} catch (error) {
+  console.error("Torii request failed", error);
+}
+```
+
+When you must target a plain HTTP devnet, pass `allowInsecure: true` explicitly:
+
+```js
+const torii = new ToriiClient("http://127.0.0.1:8080", {
+  authToken: "local-token",
+  allowInsecure: true,
+});
+```
+
+### Canonical request headers
+
+App-facing JSON endpoints accept optional `X-Iroha-Account`,
+`X-Iroha-Signature`, `X-Iroha-Timestamp-Ms`, and `X-Iroha-Nonce` headers.
+Provide `canonicalAuth` to sign requests on the fly:
+
+```js
+import { ToriiClient, generateKeyPair } from "@iroha/iroha-js";
+
+// operatorSigningContext is loaded from runtime-only node-operator configuration.
+const torii = new ToriiClient("https://torii.nexus.example", {
+  operatorSigningContext,
+});
+const { privateKey } = generateKeyPair({ seed: Buffer.alloc(32, 7) });
+
+const { items } = await torii.accountAssets("<i105-account-id>").list(
+  { limit: 10 },
+  { canonicalAuth: { accountId: "<i105-account-id>", privateKey } },
+);
+```
+
+When constructing ad-hoc HTTP calls, reuse `buildCanonicalRequestHeaders` to
+render the four headers from a method/path/query/body tuple. The helper also
+includes freshness metadata to prevent replay.
+
+## Collection Queries
+
+Every Torii collection — `domains`, `accounts`, `assetDefinitions`, `nfts`,
+`rwas`, `repoAgreements`, `transactions`, plus `accountAssets(id)`,
+`assetHolders(definitionId)` and `accountTransactions(id)` — takes the same
+[collection query](../../torii/collection_queries.md): `filter` (text,
+`Filter` builder or JSON form), `sort` (`"-quantity,id"`), `select`, `limit`,
+`cursor` and `includeTotal`, plus `aggregate` on `list`. `list` returns one page
+`{ items, nextCursor, total? }`; `pages` and `iterate` follow `nextCursor`.
+
+```js
+import { field } from "@iroha/iroha-js";
+
+const page = await torii.domains.list({ limit: 25, sort: "-id", includeTotal: true });
+console.log(`first page out of ${page.total}`, page.items);
+
+for await (const account of torii.accounts.iterate({ limit: 50 })) {
+  console.log(account.id);
+}
+
+const defs = await torii.assetDefinitions.list({
+  filter: field("metadata.display_name").eq("Ticket"),
+  sort: "-metadata.display_name",
+});
+console.log("filtered definitions", defs.items);
+
+const holders = await torii.assetHolders("62Fk4FPcMuLvW5QjDGNF2a4jAmjM").list({
+  filter: "quantity > 0",
+  sort: "-quantity",
+  limit: 5,
+});
+console.log("top holders", holders.items.map((entry) => entry.account_id));
+
+// Transaction history is newest first; pages may be short, so follow cursors.
+for await (const tx of torii.accountTransactions("<i105-account-id>").iterate({
+  filter: 'asset_definition_ids = "62Fk4FPcMuLvW5QjDGNF2a4jAmjM"',
+  limit: 3,
+})) {
+  console.log("recent hash", tx.entrypoint_hash);
+}
+
+const perms = await torii.listAccountPermissions("<i105-account-id>", {
+  limit: 10,
+});
+console.log("direct permissions", perms.items);
+```
+
+Rejected queries throw `ToriiHttpError` with Torii's `code` (`invalid_filter`,
+`invalid_sort`, …) and `details` (`field`, `expected`, `hint`); queries that
+fail local validation throw `ListQueryError` before any request is sent.
+
+### NFT and account-asset reads
+
+NFT filters compare `id`, `owned_by` and `metadata.*`; account-asset filters
+compare `asset`, `scope` and exact decimal `quantity` values.
+
+```js
+const torii = new ToriiClient("https://torii.example", { authToken: process.env.TORII_AUTH_TOKEN });
+
+const nftPage = await torii.nfts.list({ limit: 2, sort: "id" });
+console.log("nfts:", nftPage.items.map((it) => it.id));
+
+for await (const holding of torii.accountAssets("<i105-account-id>").iterate({
+  filter: "quantity >= 1",
+  sort: "-quantity",
+  limit: 2,
+})) {
+  console.log(`${holding.asset} => ${holding.quantity}`);
+}
+const ownedNfts = await torii.nfts.list({
+  filter: field("owned_by").eq("<i105-account-id>"),
+  limit: 5,
+});
+console.log("owned NFTs", ownedNfts.items.map((entry) => entry.id));
+
+try {
+  await torii.accountAssets("<i105-account-id>").list({ limit: 1 });
+} catch (error) {
+  if (error instanceof ToriiHttpError && error.code === "permission_denied") {
+    console.warn("missing asset read permission", error.errorMessage);
+  } else {
+    throw error;
+  }
+}
+// The runnable recipe `recipes/assets_iterators.mjs` exercises the same calls
+// against a live Torii.
+```
+
+## Torii Queries & Streaming
+
+```js
+const status = await torii.getSumeragiStatus();
+console.log(status?.leader_index);
+
+const metrics = await torii.getMetrics({ asText: true });
+console.log(metrics.split("\n").slice(0, 5));
+
+for await (const event of torii.streamEvents({
+  filter: { Pipeline: { Block: {} } },
+})) {
+  console.log(event.id, event.data);
+  break;
+}
+```
+
+## Explorer snapshots & QR payloads
+
+Explorer telemetry surfaces two helper endpoints so SDKs can capture the same replay
+snapshots and QR payloads exposed in the portal. `getExplorerMetrics()` fetches
+`/v1/explorer/metrics`, normalises the payload, and returns `null` when the route is
+disabled or gated. Pair it with `getExplorerAccountQr()` when you need a share-ready
+preferred i105 literal (or the i105 literal) plus inline SVG for QR buttons.
+
+```js
+import { promises as fs } from "node:fs";
+
+const snapshot = await torii.getExplorerMetrics();
+if (!snapshot) {
+  console.warn("explorer metrics unavailable");
+} else {
+  console.log("peers:", snapshot.peers);
+  console.log("latest block:", snapshot.blockHeight, snapshot.blockCreatedAt);
+  console.log("avg commit ms:", snapshot.averageCommitTimeMs ?? "n/a");
+}
+
+const qr = await torii.getExplorerAccountQr("<i105-account-id>");
+console.log("explorer literal", qr.literal);
+await fs.promises.writeFile("alice.svg", qr.svg, "utf8");
+console.log(
+  `qr metadata v${qr.qrVersion} ec=${qr.errorCorrection} prefix=${qr.networkPrefix}`,
+);
+```
+
+`getExplorerAccountQr()` returns canonical I105 output. The helper trims invalid
+combinations locally and always returns the canonical I105 account identifier,
+selected literal, and QR metadata (version, error correction level, module count,
+network prefix, and inline SVG) so automation can cache or embed the same payloads the
+Explorer renders.
+
+## Connect Sessions & Queueing
+
+The Connect helpers mirror the strawman documented in
+`specs/connect_architecture_strawman.md`. The easiest way to stand up a
+preview-friendly session is to call `bootstrapConnectPreviewSession`, which
+wires deterministic SID/URI generation together with the Torii registration API:
+
+```js
+import {
+  NetworkId,
+  ToriiClient,
+  bootstrapConnectPreviewSession,
+  ConnectQueueError,
+} from "@iroha/iroha-js";
+
+const torii = new ToriiClient("https://torii.nexus.example");
+const networkId = NetworkId.parse(process.env.IROHA_NETWORK_ID);
+const { preview, session, tokens } = await bootstrapConnectPreviewSession(torii, {
+  networkId,
+  node: "https://torii.nexus.example",
+  // optional: override the Torii node used for registration
+  sessionOptions: { node: "https://torii.backup.example" },
+});
+
+console.log("wallet QR", preview.walletUri);
+console.log("Connect tokens", tokens?.wallet, tokens?.app);
+```
+
+- `bootstrapConnectPreviewSession` defaults to registering the session with Torii. Pass
+  `register: false` when you only need deterministic URIs for QR/deeplink previews.
+- Under the hood the helper calls `createConnectSessionPreview` +
+  `ToriiClient.createConnectSession`, so you can still orchestrate multi-step flows if you
+  need custom retries or storage.
+- `generateConnectSid` remains available when you need deterministic session ids without
+  also minting URIs (for example when persisting SIDs in a CI harness).
+- Directional keys and ciphertext envelopes are produced by the native bridge. When the
+  bridge is unavailable the SDK falls back to the JSON codec and throws
+  `ConnectError.bridgeUnavailable`.
+- Offline buffers are stored as Norito `.to` blobs in IndexedDB. Monitor queue state via
+  the emitted `ConnectQueueError.overflow(limit)` / `.expired(ttlMs)` exceptions, and hook
+  the telemetry feed to emit `connect.queue_depth`, `connect.replay_success_total`, and
+  `connect.resume_latency_ms` per the roadmap.
+
+### Connect registry & policy snapshots
+
+Operators can inspect the Connect registry and policy knobs directly through the client.
+`iterateConnectApps()` walks the registry with cursor-based pagination, `getConnectStatus()`
+provides the fleet-wide aggregate counters, and `getConnectAppPolicy()` / `updateConnectAppPolicy()`
+surface the mutable policy envelope so SDKs stay in lockstep with relay/session constraints.
+
+```js
+import { ToriiClient } from "@iroha/iroha-js";
+
+// Load this immutable exact-network context from runtime-only operator
+// configuration or a secret manager; never bundle it into an application.
+const operatorSigningContext = await loadOperatorSigningContext();
+const torii = new ToriiClient("https://torii.nexus.example", {
+  operatorSigningContext,
+});
+
+const status = await torii.getConnectStatus();
+console.log("connect enabled:", status?.enabled ?? false);
+console.log("active sessions:", status?.sessionsActive ?? 0);
+console.log("buffered bytes:", status?.totalBufferBytes ?? 0);
+
+for await (const app of torii.iterateConnectApps({ limit: 100 })) {
+  console.log(app.appId, app.namespaces, app.policy?.relayEnabled ? "relay" : "wallet-only");
+}
+
+const policy = await torii.getConnectAppPolicy();
+if ((policy.wsPerIpMaxSessions ?? 0) < 5) {
+  await torii.updateConnectAppPolicy({
+    wsPerIpMaxSessions: 5,
+    pingIntervalMs: policy.pingIntervalMs ?? 30_000,
+    pingMissTolerance: policy.pingMissTolerance ?? 3,
+  });
+}
+```
+
+`updateConnectAppPolicy()` accepts camelCase fields, so dashboards and automation can reuse the
+same snippet when staging approvals. Always check the current `policy` snapshot returned from
+`getConnectStatus()` before applying updates; governance reviews expect evidence that the queued
+change starts from the fleet’s latest limits. This aggregate read targets
+`/v1/connect/status/aggregate` and requires a fresh exact-network operator
+signature. Application and wallet clients instead use their management token
+with `/v1/connect/status?sid=...` for one session.
+
+### Connect WebSocket dialling
+
+`ToriiClient.openConnectWebSocket()` builds the canonical `/v1/connect/ws` URL (converting
+`http→ws` / `https→wss`, adding `sid`, `role`, and `token`) and hands it to whichever
+WebSocket implementation you provide. Browsers automatically reuse the global `WebSocket`;
+Node.js callers should pass a constructor such as `ws`:
+
+```js
+import WebSocket from "ws";
+import { ToriiClient } from "@iroha/iroha-js";
+
+const torii = new ToriiClient(process.env.IROHA_TORII_URL);
+const session = await torii.createConnectSession({
+  sid: preview.sidBase64Url,
+  networkId: preview.networkId,
+  appPublicKey: preview.appKeyPair.publicKey,
+  nonce: preview.nonce,
+});
+
+const socket = torii.openConnectWebSocket({
+  sid: session.sid,
+  role: "wallet",
+  token: session.token_wallet,
+  WebSocketImpl: WebSocket,
+  protocols: ["iroha-connect"],
+});
+```
+
+Most wallets set `binaryType = "arraybuffer"` to distinguish encrypted payloads from control
+events and fan out the frames to a shared decoder:
+
+```js
+socket.binaryType = "arraybuffer";
+
+socket.addEventListener("message", (event) => {
+  if (typeof event.data === "string") {
+    const control = JSON.parse(event.data);
+    console.log("[ws] control", control.kind, control.sid);
+    return;
+  }
+
+  const ciphertext = new Uint8Array(event.data);
+  pendingFrames.enqueue(ciphertext);
+});
+```
+
+When you only need the URL, call `ToriiClient.buildConnectWebSocketUrl()` or the top-level
+`buildConnectWebSocketUrl(baseUrl, params)` helper and reuse the resulting string inside a
+custom transport/queue. Tokens are sent via `Authorization` headers by default; set
+`allowInsecure: true` only when dialing `http://` Torii bases in dev environments.
+
+For the maintained Connect and WebSocket walkthrough, see
+`specs/sdk/js/connect.md`.
+
+### Queue telemetry & alerting
+
+Tie queue metrics directly to the helpers exposed in this section so the roadmap-mandated
+telemetry stays deterministic.
+
+```js
+import {
+  NetworkId,
+  bootstrapConnectPreviewSession,
+  ConnectQueueError,
+} from "@iroha/iroha-js";
+
+async function dialWithTelemetry(client) {
+  try {
+    const networkId = NetworkId.parse(process.env.IROHA_NETWORK_ID);
+    const { session } = await bootstrapConnectPreviewSession(client, { networkId });
+    queueDepthGauge.record(session.queue_depth ?? 0);
+    // …open the WebSocket here…
+  } catch (error) {
+    if (error instanceof ConnectQueueError) {
+      if (error.kind === ConnectQueueError.KIND.OVERFLOW) {
+        queueOverflowCounter.add(1, { limit: error.limit ?? 0 });
+      } else if (error.kind === ConnectQueueError.KIND.EXPIRED) {
+        queueExpiryCounter.add(1, { ttlMs: error.ttlMs ?? 0 });
+      }
+      return;
+    }
+    throw error;
+  }
+}
+```
+
+`ConnectQueueError#toConnectError()` converts queue failures into the general `ConnectError`
+taxonomy when you need to forward them to shared HTTP/WebSocket interceptors, and emitting the
+metrics above satisfies the `connect.queue_depth`, `connect.queue_overflow_total`, and
+`connect.queue_expired_total` dashboards referenced throughout the JS roadmap. For offline queue
+snapshot/evidence helpers, see {doc}`offline`.
+
+## Live event streams
+
+`ToriiClient.streamEvents()` exposes `/v1/events/sse` as a live-only async
+iterator. Torii retains no replay log for this route, so the helper has no
+`lastEventId` option and reconnecting can leave a gap. A terminal
+`event: stream_error` is yielded before the iterator ends; handle it explicitly
+instead of treating closure as a lossless continuation point.
+
+```js
+import { ToriiClient, extractPipelineStatusKind } from "@iroha/iroha-js";
+
+const torii = new ToriiClient(process.env.TORII_URL ?? "http://127.0.0.1:8080");
+const controller = new AbortController();
+
+process.once("SIGINT", () => controller.abort());
+process.once("SIGTERM", () => controller.abort());
+
+for await (const event of torii.streamEvents({
+  filter: { Pipeline: { Transaction: { status: "Committed" } } },
+  signal: controller.signal,
+})) {
+  if (event.event === "stream_error") {
+    console.error("terminal stream error", event.data);
+    break;
+  }
+  const status = event.data ? extractPipelineStatusKind(event.data) : null;
+  console.log(`[${event.event}] status=${status ?? "n/a"}`);
+}
+```
+
+- Switch `PIPELINE_STATUS` (for example `Pending`, `Applied`, or `Approved`) or set
+  `STREAM_FILTER_JSON` to use the same filters the CLI accepts.
+- `STREAM_MAX_EVENTS=0 node ./recipes/streaming.mjs` keeps the iterator alive until a
+  signal is received; pass `STREAM_MAX_EVENTS=25` when you only need the first few events
+  for a smoke test.
+- `ToriiClient.streamSumeragiStatus()` exposes the separate
+  `/v1/sumeragi/status/sse` consensus telemetry feed.
+- See `javascript/iroha_js/recipes/streaming.mjs` for a live-only turnkey CLI with
+  environment-driven filters and explicit terminal-error handling.
+
+## Governance & ISO Bridge
+
+`ToriiClient` exposes the governance surfaces needed to inspect contract
+instances and typed proposal state, draft deployment proposals, run standalone
+plain or ZK referenda, and use the authenticated Parliament attempt-draft,
+attempt-read, and transition-draft APIs without rolling your own DTOs. Proposal
+finalization and enactment are automatic certificate-consensus outcomes and have
+no public client mutation helpers. Typed proposal reads are a closed discriminated
+union over the seven V1 `ProposalKind` tags and never expose an arbitrary raw
+fallback; use the separate raw GET deliberately when untyped JSON is required.
+The deployment branch exposes only lowercase `code_hash` and `abi_hash` digests,
+numeric `abi_version: 1`, and an explicit nullable `manifest_provenance`. The ISO bridge uses the same
+patterns: build XML with `buildPacs008Message`/`buildPacs009Message`, submit it via
+`submitIsoPacs008AndWait` or `submitIsoPacs009AndWait`, or call
+`waitForIsoMessageStatus` when you already have a message identifier. A dedicated guide
+with runnable snippets lives in {doc}`sdk/js/governance_iso_examples`, the README +
+recipes (`recipes/governance.mjs`, `recipes/iso_bridge.mjs`) provide copy-paste
+scripts for CI jobs. Public, in-depth guidance belongs in `iroha-docs`.
+The guide now documents the exact environment variables and command
+invocations (`GOV_SUBMIT`, `GOV_FETCH`, `ISO_MESSAGE_KIND`, `ISO_MESSAGE_ID`, polling
+interval overrides, and the required Torii/AUTHORITY/PRIVATE_KEY_HEX triplet) so the same
+scripts can be dropped into staging rehearals or release workflows without bespoke glue.
+
+## Sumeragi availability diagnostics
+
+Reliable broadcast (RBC) remains an internal Sumeragi v2 data-availability
+mechanism. The first-release Torii catalog does not expose global per-session
+RBC sampling, delivery, or collector-plan routes, and the JS SDK does not
+provide clients for those retired paths. Use the authenticated status and
+diagnostics reads for consensus state, and the Prometheus endpoint for
+node-local transport observations:
+
+```js
+const status = await torii.getSumeragiStatusTyped();
+const diagnostics = await torii.getSumeragiDiagnosticsTyped();
+console.log("height", status.height);
+console.log("diagnostics", diagnostics);
+```
+
+These operational reads are not a light-client proof API and must not be used
+as transaction-finality evidence.
+
+## Testing & CI
+
+See `specs/examples/iroha_js_ci.md` for a complete GitHub Actions
+workflow. The key steps are:
+
+1. Cache cargo and npm artifacts.
+2. Run `npm run build:native`.
+3. Execute `npm test` (or `node ./scripts/run-tests.mjs` for smoke jobs after
+   the native artifact is built).
+
+## Next Steps
+
+- Review the API documentation in `javascript/iroha_js/index.d.ts` for the full
+  surface area.
+- Explore the recipes directory (`javascript/iroha_js/recipes/`) for additional
+  batching examples.
+- Integrate `resolveToriiClientConfig` in production environments to keep Node
+  clients aligned with operational policy.
+
+## Additional Resources
+
+- Sample config-aware client script: `javascript/iroha_js/recipes/configured-client.mjs`.

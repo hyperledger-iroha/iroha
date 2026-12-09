@@ -1,5 +1,6 @@
 [package]
 name = "telemetry-schema-diff"
+autobins = false
 edition.workspace = true
 rust-version.workspace = true
 version.workspace = true
@@ -12,11 +13,19 @@ license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+dev-tools = []
+
+[[bin]]
+name = "telemetry-schema-diff"
+path = "src/main.rs"
+required-features = ["dev-tools"]
+
 [dependencies]
 anyhow = "1.0.100"
-chrono = { version = "0.4.38", default-features = false, features = ["clock", "std"] }
+time = { workspace = true }
 clap = { version = "4.5.20", features = ["derive"] }
-norito = { workspace = true }
+norito = { workspace = true, default-features = false, features = ["node-codec"] }
 
 [lints]
 workspace = true

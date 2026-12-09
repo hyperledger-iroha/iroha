@@ -1,67 +1,110 @@
+use crate::{
+    Outcome, RunArgs,
+    genesis::profile::{
+        GenesisProfile, PUBLIC_XOR_ALIAS, PUBLIC_XOR_DOMAIN, ProfileDefaults, TAIRA_XOR_SCALE,
+        known_chain_discriminant_for_chain_id, parse_vrf_seed_hex, profile_defaults,
+        profile_requires_npos, reject_retired_public_chain_id,
+        resolve_public_xor_asset_definition_id, resolve_vrf_seed,
+    },
+    tui,
+};
+use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
+use color_eyre::eyre::WrapErr as _;
+use iroha_crypto::Algorithm;
+#[cfg(test)]
+use iroha_data_model::hijiri::HijiriParametersV1;
+use iroha_data_model::{
+    account::address::ChainDiscriminantGuard,
+    asset::AssetDefinitionAlias,
+    block::consensus::{PublicLaneStakingPolicy, RootFeePolicy, SumeragiGenesisContextParameters},
+    crypto_admission_policy::CryptoAdmissionPolicyV1,
+    parameter::{
+        Parameter,
+        system::{SumeragiConsensusMode, SumeragiNposParameters, SumeragiParameters},
+    },
+    prelude::*,
+    sumeragi_lanes::SumeragiLanePolicy,
+};
+use iroha_deploy::genesis::{ConsensusPolicy, generate_default, validate_consensus_mode};
+#[cfg(test)]
+use iroha_executor_data_model::permission::{
+    parameter::{CanSetHijiriParameters, CanSetParameters},
+    query::CanReadAllLedgerData,
+};
+use iroha_genesis::{
+    GenesisBuilder, RawGenesisTransaction, default_staking_policy, validate_genesis_manifest_json,
+};
+use iroha_model_base::chain::ChainId;
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::metadata::Metadata;
+use iroha_model_base::name::Name;
+#[cfg(test)]
+use iroha_test_samples::ALICE_ID;
+use iroha_test_samples::gen_account_in;
 use std::{
+    fs,
     io::{BufWriter, Write},
     path::PathBuf,
 };
 
-use clap::{Args as ClapArgs, Parser, Subcommand, ValueEnum};
-use color_eyre::eyre::WrapErr as _;
-use iroha_core::sumeragi::network_topology::redundant_send_r_from_len;
-use iroha_crypto::Algorithm;
-use iroha_data_model::{
-    account::address::ChainDiscriminantGuard,
-    isi::verifying_keys,
-    parameter::{
-        Parameter, Parameters,
-        custom::{CustomParameter, CustomParameterId},
-        system::{SumeragiConsensusMode, SumeragiNposParameters, SumeragiParameter},
-    },
-    prelude::*,
-    proof::VerifyingKeyId,
-};
-use iroha_executor_data_model::permission::{
-    account::CanRegisterAccount, domain::CanRegisterDomain, parameter::CanSetParameters,
-};
-use iroha_genesis::{GenesisBuilder, ManifestCrypto, RawGenesisTransaction};
-use iroha_primitives::json::Json;
-use iroha_test_samples::{ALICE_ID, CARPENTER_ID, gen_account_in};
-use iroha_version::BuildLine;
+const LANE_POLICY_MAX_BYTES: u64 = 1024 * 1024;
 
-use crate::{
-    Outcome, RunArgs,
-    genesis::profile::{
-        GenesisProfile, ProfileDefaults, known_chain_discriminant_for_chain_id, parse_vrf_seed_hex,
-        profile_defaults, profile_requires_npos, resolve_vrf_seed,
-    },
-    tui,
-};
+#[cfg(test)]
+#[path = "generate/staking_author_tests.rs"]
+mod staking_author_tests;
 
-const OFFLINE_NOTE_V2_VK_NAMESPACE: &str = "offline_note_v2";
+/// Load and validate a Sumeragi lane policy (`specs/sumeragi_lanes.md`) from a JSON file: its
+/// structure, pinned lane parameters and every fixed member's proof of possession.
+pub(super) fn load_lane_policy(path: &std::path::Path) -> color_eyre::Result<SumeragiLanePolicy> {
+    let metadata = fs::metadata(path)
+        .wrap_err_with(|| format!("read lane policy metadata from {}", path.display()))?;
+    if !metadata.is_file() || metadata.len() > LANE_POLICY_MAX_BYTES {
+        return Err(color_eyre::eyre::eyre!(
+            "the lane policy must be a regular file no larger than {LANE_POLICY_MAX_BYTES} bytes"
+        ));
+    }
+    let bytes =
+        fs::read(path).wrap_err_with(|| format!("read lane policy from {}", path.display()))?;
+    let policy: SumeragiLanePolicy =
+        norito::json::from_slice(&bytes).wrap_err("decode the lane policy")?;
+    iroha_core::sumeragi::lanes::step::validate_policy(&policy)
+        .map_err(|error| color_eyre::eyre::eyre!("invalid lane policy: {error}"))?;
+    Ok(policy)
+}
 
-fn offline_note_v2_verifier_registration()
--> color_eyre::Result<(VerifyingKeyId, iroha_data_model::proof::VerifyingKeyRecord)> {
-    let id = VerifyingKeyId::new(
-        iroha_core::zk::ZK_BACKEND_HALO2_IPA,
-        iroha_core::zk::OFFLINE_NOTE_V2_RECURSIVE_V1_CIRCUIT_ID,
-    );
-    let record =
-        iroha_core::zk::offline_note_v2_recursive_vk_record(OFFLINE_NOTE_V2_VK_NAMESPACE, 1)
-            .map_err(|error| color_eyre::eyre::eyre!(error))?;
-    Ok((id, record))
+/// Add the lane policy parameter to `genesis`.
+fn append_lane_policy(
+    genesis: RawGenesisTransaction,
+    policy: SumeragiLanePolicy,
+) -> color_eyre::Result<RawGenesisTransaction> {
+    genesis
+        .into_builder()
+        .append_parameter(Parameter::Custom(policy.into_custom_parameter()))
+        .build_raw()?
+        .with_consensus_meta()
 }
 
 /// Generate a genesis configuration and standard-output in JSON format
 #[derive(Parser, Debug, Clone)]
 pub struct Args {
-    /// Optional profile: picks Iroha3 defaults for dev/taira/nexus (sets chain id, DA/RBC, collector knobs).
-    #[clap(long, value_enum, value_name = "PROFILE")]
+    /// Optional profile: picks Iroha3 chain, cadence, consensus, and VRF defaults for dev/taira/nexus.
+    #[clap(long, value_name = "PROFILE")]
     profile: Option<GenesisProfile>,
-    /// Optional explicit chain id (overrides profile default).
+    /// Optional explicit chain id. With a profile, it must equal that profile's pinned chain id.
     #[clap(long, value_name = "CHAIN_ID")]
     chain_id: Option<ChainId>,
-    /// Optional VRF seed (hex, 32 bytes). Required for `iroha3-taira`/`iroha3-nexus`
-    /// when NPoS is selected; ignored for permissioned manifests.
+    /// Optional VRF seed (hex, 32 bytes). Required for the public
+    /// `iroha3-taira`/`iroha3-nexus` profiles.
     #[clap(long, value_name = "HEX")]
     vrf_seed_hex: Option<String>,
+    /// Canonical public XOR asset definition id (Base58). Required for `iroha3-nexus`
+    /// NPoS manifests; `iroha3-taira` defaults to its live XOR id.
+    #[clap(long, value_name = "BASE58")]
+    xor_asset_definition_id: Option<String>,
+    /// Install the SCCP genesis profile and reserve a fresh nonce in this persistent
+    /// reset-history directory. Requires NPoS and a global root; retain the history across resets.
+    #[clap(long, value_name = "PATH")]
+    sccp_reset_history: Option<PathBuf>,
     /// Optional path (relative to output) to the executor bytecode file (.to).
     /// If omitted, no executor upgrade is included in genesis.
     #[clap(long, value_name = "PATH")]
@@ -77,104 +120,30 @@ pub struct Args {
     /// If omitted, a sensible default (1,680,000) is applied.
     #[clap(long, value_name = "U64")]
     ivm_gas_limit_per_block: Option<u64>,
-    /// Select the consensus mode snapshot to seed in the genesis parameters
-    /// (public dataspace requires NPoS; other Iroha3 dataspaces may use permissioned or NPoS;
-    /// Iroha2 defaults to permissioned).
+    /// Select the consensus mode snapshot to seed in the genesis parameters (default:
+    /// permissioned; profiles that require NPoS select it themselves).
     #[clap(long, value_enum, value_name = "MODE")]
     consensus_mode: Option<ConsensusModeArg>,
-    /// Optional future consensus mode to stage behind `--mode-activation-height`
-    /// (Iroha2 only; Iroha3 disallows staged cutovers).
-    #[clap(long, value_enum, value_name = "MODE")]
-    next_consensus_mode: Option<ConsensusModeArg>,
-    /// Optional: set the block height at which `next_mode` should activate (requires `--next-consensus-mode`).
-    #[clap(long, value_name = "HEIGHT")]
-    mode_activation_height: Option<u64>,
-    /// Override cryptography snapshot fields in the generated manifest.
+    /// Optional path to a JSON Sumeragi lane policy (fixed lanes, routes, autoscale) to set in
+    /// genesis. If omitted, the chain has lane 0 only until governance sets a policy.
+    #[clap(long, value_name = "PATH")]
+    lane_policy: Option<PathBuf>,
+    /// Author the required canonical signing/controller admission policy.
     #[clap(flatten)]
     crypto: CryptoArgs,
 }
-
-#[derive(ClapArgs, Debug, Clone, Default)]
+#[derive(ClapArgs, Debug, Clone)]
 struct CryptoArgs {
-    /// Toggle the OpenSSL-backed SM preview helpers in the generated manifest.
-    #[clap(long, value_name = "BOOL")]
-    sm_openssl_preview: Option<bool>,
-    /// Override the default hash advertised in the manifest.
-    #[clap(long, value_name = "HASH")]
-    default_hash: Option<String>,
-    /// Replace the allowed signing algorithms (repeat flag to supply multiple values).
-    #[clap(long = "allowed-signing", value_name = "ALGO", value_enum)]
-    allowed_signing: Vec<AlgorithmArg>,
-    /// Override the fallback SM2 distinguishing identifier.
-    #[clap(long, value_name = "DISTID")]
-    sm2_distid_default: Option<String>,
-    /// Override the allowed curve identifiers (repeat flag to supply multiple values).
-    #[clap(long = "allowed-curve-id", value_name = "CURVE_ID")]
-    allowed_curve_ids: Vec<u8>,
+    /// Explicit ordinary signing/controller algorithms in ascending canonical tag order.
+    /// Repeat this flag for every selected member; duplicates and omissions are not filled in.
+    #[clap(long = "allowed-signing", value_name = "ALGO", required = true)]
+    allowed_signing: Vec<Algorithm>,
 }
-
 impl CryptoArgs {
-    fn into_manifest_crypto(self) -> color_eyre::Result<ManifestCrypto> {
-        let mut crypto = ManifestCrypto::default();
-
-        if !self.allowed_signing.is_empty() {
-            crypto.allowed_signing = self
-                .allowed_signing
-                .into_iter()
-                .map(Algorithm::from)
-                .collect();
-        }
-
-        if let Some(flag) = self.sm_openssl_preview {
-            crypto.sm_openssl_preview = flag;
-        }
-
-        if let Some(hash) = self.default_hash {
-            crypto.default_hash = hash;
-        }
-
-        if let Some(distid) = self.sm2_distid_default {
-            crypto.sm2_distid_default = distid;
-        }
-
-        if !self.allowed_curve_ids.is_empty() {
-            crypto.allowed_curve_ids = self.allowed_curve_ids;
-        }
-
-        crypto.allowed_signing.sort();
-        crypto.allowed_signing.dedup();
-        if !crypto
-            .allowed_signing
-            .iter()
-            .any(|algo| matches!(algo, Algorithm::Ed25519))
-        {
-            crypto.allowed_signing.insert(0, Algorithm::Ed25519);
-        }
-
-        crypto.validate()?;
-        Ok(crypto)
+    fn into_crypto_admission_policy(self) -> color_eyre::Result<CryptoAdmissionPolicyV1> {
+        Ok(CryptoAdmissionPolicyV1::new(self.allowed_signing)?)
     }
 }
-
-#[derive(ValueEnum, Clone, Debug)]
-enum AlgorithmArg {
-    Ed25519,
-    Secp256k1,
-    #[cfg(feature = "sm")]
-    Sm2,
-}
-
-impl From<AlgorithmArg> for Algorithm {
-    fn from(value: AlgorithmArg) -> Self {
-        match value {
-            AlgorithmArg::Ed25519 => Algorithm::Ed25519,
-            AlgorithmArg::Secp256k1 => Algorithm::Secp256k1,
-            #[cfg(feature = "sm")]
-            AlgorithmArg::Sm2 => Algorithm::Sm2,
-        }
-    }
-}
-
 #[derive(Subcommand, Debug, Clone, Copy, Default)]
 pub enum Mode {
     /// Generate default genesis
@@ -199,13 +168,11 @@ pub enum Mode {
         asset_definitions_per_domain: u64,
     },
 }
-
 #[derive(ValueEnum, Clone, Copy, Debug)]
 pub enum ConsensusModeArg {
     Permissioned,
     Npos,
 }
-
 impl From<ConsensusModeArg> for SumeragiConsensusMode {
     fn from(value: ConsensusModeArg) -> Self {
         match value {
@@ -214,50 +181,19 @@ impl From<ConsensusModeArg> for SumeragiConsensusMode {
         }
     }
 }
-
 #[derive(Debug)]
 struct ResolvedGenesisSettings {
     chain: ChainId,
     consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
     profile_vrf_seed: Option<[u8; 32]>,
+    public_xor_asset_definition_id: Option<AssetDefinitionId>,
 }
-
-fn validate_consensus_cutover(
-    next_consensus_mode: Option<SumeragiConsensusMode>,
-    mode_activation_height: Option<u64>,
-) -> color_eyre::Result<()> {
-    match (next_consensus_mode, mode_activation_height) {
-        (Some(_), None) => {
-            return Err(color_eyre::eyre::eyre!(
-                "`--next-consensus-mode` requires `--mode-activation-height` to stage a cutover"
-            ));
-        }
-        (None, Some(_)) => {
-            return Err(color_eyre::eyre::eyre!(
-                "`--mode-activation-height` requires `--next-consensus-mode` to stage a cutover"
-            ));
-        }
-        _ => {}
-    }
-
-    if let Some(height) = mode_activation_height
-        && height == 0
-    {
-        return Err(color_eyre::eyre::eyre!(
-            "`--mode-activation-height` must be greater than zero"
-        ));
-    }
-
-    Ok(())
-}
-
 fn apply_profile_overrides(
     profile: GenesisProfile,
     chain_id: Option<&ChainId>,
     consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
     vrf_seed_override: Option<[u8; 32]>,
+    xor_asset_definition_id: Option<&str>,
     ivm_gas_limit_per_block: Option<u64>,
     defaults: &ProfileDefaults,
 ) -> color_eyre::Result<ResolvedGenesisSettings> {
@@ -269,19 +205,11 @@ fn apply_profile_overrides(
             defaults.chain_id
         ));
     }
-
     if profile_requires_npos(profile) && !matches!(consensus_mode, SumeragiConsensusMode::Npos) {
         return Err(color_eyre::eyre::eyre!(
             "profile {profile:?} targets the public dataspace; use `--consensus-mode npos`"
         ));
     }
-
-    if let Some(next) = next_consensus_mode {
-        return Err(color_eyre::eyre::eyre!(
-            "profile {profile:?} disallows staged cutovers; remove `--next-consensus-mode {next:?}`"
-        ));
-    }
-
     if let Some(gas_limit) = ivm_gas_limit_per_block
         && gas_limit != 1_680_000
     {
@@ -289,66 +217,74 @@ fn apply_profile_overrides(
             "profile {profile:?} pins `ivm_gas_limit_per_block` to 1_680_000; drop the override"
         ));
     }
-
     let chain = defaults.chain_id.clone();
-    let wants_npos_seed = matches!(consensus_mode, SumeragiConsensusMode::Npos)
-        || matches!(next_consensus_mode, Some(SumeragiConsensusMode::Npos));
+    let wants_npos_seed = matches!(consensus_mode, SumeragiConsensusMode::Npos);
     let profile_vrf_seed = if wants_npos_seed {
         Some(resolve_vrf_seed(profile, &chain, vrf_seed_override)?)
     } else {
         None
     };
-
     Ok(ResolvedGenesisSettings {
         chain,
         consensus_mode,
-        next_consensus_mode,
         profile_vrf_seed,
+        public_xor_asset_definition_id: resolve_public_xor_asset_definition_id(
+            Some(profile),
+            xor_asset_definition_id,
+            wants_npos_seed,
+        )?,
     })
 }
-
 fn resolve_profile_settings(
     profile: Option<GenesisProfile>,
     chain_id: Option<&ChainId>,
     profile_defaults: Option<&ProfileDefaults>,
     consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
     vrf_seed_override: Option<[u8; 32]>,
+    xor_asset_definition_id: Option<&str>,
     ivm_gas_limit_per_block: Option<u64>,
 ) -> color_eyre::Result<ResolvedGenesisSettings> {
     let mut chain = chain_id
         .cloned()
         .or_else(|| profile_defaults.map(|d| d.chain_id.clone()))
-        .unwrap_or_else(|| ChainId::from("00000000-0000-0000-0000-000000000000"));
+        .ok_or_else(|| {
+            color_eyre::eyre::eyre!(
+                "genesis generation requires either `--profile` or an explicit `--chain-id`"
+            )
+        })?;
     let mut consensus_mode = consensus_mode;
-    let mut next_consensus_mode = next_consensus_mode;
+    let mut public_xor_asset_definition_id = None;
     let profile_vrf_seed = if let Some(profile) = profile {
         let defaults = profile_defaults.expect("profile defaults available when profile is set");
         let overrides = apply_profile_overrides(
             profile,
             chain_id,
             consensus_mode,
-            next_consensus_mode,
             vrf_seed_override,
+            xor_asset_definition_id,
             ivm_gas_limit_per_block,
             defaults,
         )?;
         chain = overrides.chain;
         consensus_mode = overrides.consensus_mode;
-        next_consensus_mode = overrides.next_consensus_mode;
+        public_xor_asset_definition_id = overrides.public_xor_asset_definition_id;
         overrides.profile_vrf_seed
     } else {
         None
     };
-
+    if profile.is_none() {
+        let wants_npos = matches!(consensus_mode, SumeragiConsensusMode::Npos);
+        public_xor_asset_definition_id =
+            resolve_public_xor_asset_definition_id(profile, xor_asset_definition_id, wants_npos)?;
+    }
+    reject_retired_public_chain_id(chain.as_str())?;
     Ok(ResolvedGenesisSettings {
         chain,
         consensus_mode,
-        next_consensus_mode,
         profile_vrf_seed,
+        public_xor_asset_definition_id,
     })
 }
-
 #[allow(clippy::too_many_arguments)]
 fn build_genesis_for_mode(
     mode: Mode,
@@ -356,11 +292,9 @@ fn build_genesis_for_mode(
     genesis_public_key: &PublicKey,
     ivm_gas_limit_per_block: Option<u64>,
     consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
-    mode_activation_height: Option<u64>,
     profile_defaults: Option<&ProfileDefaults>,
     resolved_vrf_seed: Option<[u8; 32]>,
-    build_line: BuildLine,
+    staking_policy: PublicLaneStakingPolicy,
 ) -> color_eyre::Result<RawGenesisTransaction> {
     let genesis = match mode {
         Mode::Default => generate_default(
@@ -368,11 +302,9 @@ fn build_genesis_for_mode(
             genesis_public_key,
             ivm_gas_limit_per_block,
             consensus_mode,
-            next_consensus_mode,
-            mode_activation_height,
             profile_defaults,
             resolved_vrf_seed,
-            build_line,
+            staking_policy,
         ),
         Mode::Synthetic {
             domains,
@@ -383,59 +315,179 @@ fn build_genesis_for_mode(
             genesis_public_key,
             ivm_gas_limit_per_block,
             consensus_mode,
-            next_consensus_mode,
-            mode_activation_height,
             domains,
             accounts_per_domain,
             asset_definitions_per_domain,
             profile_defaults,
             resolved_vrf_seed,
-            build_line,
+            staking_policy,
         ),
     }?;
-
-    Ok(apply_npos_crypto_overrides(
-        genesis,
-        consensus_mode,
-        next_consensus_mode,
-    ))
+    validate_npos_crypto_policy(genesis, consensus_mode)
 }
-
-fn apply_npos_crypto_overrides(
+/// Resolve the producer's asset and liability bounds before the first manifest build.
+pub fn resolve_staking_policy(
+    public_xor_asset_definition_id: Option<&AssetDefinitionId>,
+    sccp: bool,
+) -> color_eyre::Result<PublicLaneStakingPolicy> {
+    let asset = match public_xor_asset_definition_id {
+        Some(asset) => asset.clone(),
+        None => iroha_config::parameters::defaults::nexus::fees::fee_asset_id().parse()?,
+    };
+    let custody = iroha_config::parameters::defaults::governance::bond_escrow_account_id();
+    let mut policy = default_staking_policy(asset, custody.clone(), custody);
+    if sccp {
+        policy.unbonding_delay_ms = iroha_deploy::genesis::sccp::UNBONDING_DELAY_MS;
+        policy.max_slash_bps = iroha_deploy::genesis::sccp::MAX_SLASH_BPS;
+    }
+    Ok(policy)
+}
+fn validate_npos_crypto_policy(
     genesis: RawGenesisTransaction,
     consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
-) -> RawGenesisTransaction {
-    let npos_bootstrap = matches!(consensus_mode, SumeragiConsensusMode::Npos)
-        || matches!(next_consensus_mode, Some(SumeragiConsensusMode::Npos));
-    if !npos_bootstrap {
-        return genesis;
-    }
-
-    let mut crypto = genesis.crypto().clone();
-    if !crypto
-        .allowed_signing
-        .iter()
-        .any(|algo| matches!(algo, Algorithm::BlsNormal))
+) -> color_eyre::Result<RawGenesisTransaction> {
+    if matches!(consensus_mode, SumeragiConsensusMode::Npos)
+        && !genesis
+            .crypto_admission_policy()
+            .allows(Algorithm::BlsNormal)
     {
-        crypto.allowed_signing.push(Algorithm::BlsNormal);
+        return Err(color_eyre::eyre::eyre!(
+            "the NPoS genesis account controllers require explicitly allowing bls_normal"
+        ));
     }
-    crypto.allowed_signing.sort();
-    crypto.allowed_signing.dedup();
-    crypto.allowed_curve_ids = crypto
-        .allowed_signing
-        .iter()
-        .filter_map(|algo| {
-            iroha_data_model::account::curve::CurveId::try_from_algorithm(*algo).ok()
-        })
-        .map(iroha_data_model::account::curve::CurveId::as_u8)
-        .collect();
-    crypto.allowed_curve_ids.sort_unstable();
-    crypto.allowed_curve_ids.dedup();
-
-    genesis.into_builder().with_crypto(crypto).build_raw()
+    Ok(genesis)
 }
-
+fn append_public_xor_binding(
+    genesis: RawGenesisTransaction,
+    asset_definition_id: &AssetDefinitionId,
+) -> color_eyre::Result<RawGenesisTransaction> {
+    let parameters = genesis.effective_parameters()?;
+    let staking_policy = PublicLaneStakingPolicy::from_parameters(&parameters)?;
+    if staking_policy.stake_asset_id != *asset_definition_id {
+        return Err(color_eyre::eyre::eyre!(
+            "public XOR must match the staking asset authored before genesis generation"
+        ));
+    }
+    let public_xor_domain = DomainId::parse_fully_qualified(PUBLIC_XOR_DOMAIN)?;
+    let public_xor_alias: AssetDefinitionAlias = PUBLIC_XOR_ALIAS.parse()?;
+    let mut has_domain = false;
+    let mut has_asset_definition = false;
+    let mut alias_bound = false;
+    for instruction in genesis.instructions() {
+        if let Some(register) = instruction.as_any().downcast_ref::<Register<Domain>>() {
+            has_domain |= register.object.id == public_xor_domain;
+            continue;
+        }
+        if let Some(register) = instruction
+            .as_any()
+            .downcast_ref::<Register<AssetDefinition>>()
+        {
+            if register.object.id == *asset_definition_id {
+                ensure_public_xor_definition(&register.object, asset_definition_id)?;
+                has_asset_definition = true;
+            }
+            continue;
+        }
+        if let Some(register) = instruction
+            .as_any()
+            .downcast_ref::<iroha_data_model::isi::register::RegisterBox>()
+        {
+            match register {
+                iroha_data_model::isi::register::RegisterBox::Domain(register) => {
+                    has_domain |= register.object.id == public_xor_domain;
+                }
+                iroha_data_model::isi::register::RegisterBox::AssetDefinition(register)
+                    if register.object.id == *asset_definition_id =>
+                {
+                    ensure_public_xor_definition(&register.object, asset_definition_id)?;
+                    has_asset_definition = true;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if let Some(bind) = instruction
+            .as_any()
+            .downcast_ref::<iroha_data_model::isi::asset_alias::SetAssetDefinitionAlias>(
+        ) && bind.alias.as_ref() == Some(&public_xor_alias)
+        {
+            if bind.asset_definition_id != *asset_definition_id {
+                return Err(color_eyre::eyre::eyre!(
+                    "public XOR alias `{PUBLIC_XOR_ALIAS}` is already bound to `{}`, expected `{asset_definition_id}`",
+                    bind.asset_definition_id
+                ));
+            }
+            alias_bound = true;
+        }
+    }
+    let npos = parameters
+        .custom()
+        .get(&SumeragiNposParameters::parameter_id())
+        .map(SumeragiNposParameters::from_custom_parameter)
+        .transpose()?
+        .flatten()
+        .ok_or_else(|| color_eyre::eyre::eyre!("public XOR requires the signed NPoS snapshot"))?;
+    if npos.xor_asset_definition_id != *asset_definition_id {
+        return Err(color_eyre::eyre::eyre!(
+            "public XOR must match the NPoS asset authored before genesis generation"
+        ));
+    }
+    let fees = RootFeePolicy::from_parameters(&parameters)?
+        .ok_or_else(|| color_eyre::eyre::eyre!("public XOR requires the signed root fee policy"))?;
+    if fees.fee_asset_id != *asset_definition_id {
+        return Err(color_eyre::eyre::eyre!(
+            "public XOR must match the fee asset authored before genesis generation"
+        ));
+    }
+    let mut builder = genesis.into_builder();
+    if has_domain && has_asset_definition && alias_bound {
+        return builder.build_raw()?.with_consensus_meta();
+    }
+    builder = builder.next_transaction();
+    if !has_domain {
+        builder = builder.append_instruction(Register::domain(Domain::new(public_xor_domain)));
+    }
+    if !has_asset_definition {
+        let definition = AssetDefinition::new(
+            asset_definition_id.clone(),
+            "xor".to_owned(),
+            public_xor_numeric_spec(),
+            iroha_data_model::asset::AssetBalancePolicy::Global,
+            None,
+        )
+        .with_metadata(Metadata::default());
+        builder = builder.append_instruction(Register::asset_definition(definition));
+    }
+    if !alias_bound {
+        builder = builder.append_instruction(
+            iroha_data_model::isi::asset_alias::SetAssetDefinitionAlias::bind(
+                asset_definition_id.clone(),
+                public_xor_alias,
+                None,
+            ),
+        );
+    }
+    builder.build_raw()?.with_consensus_meta()
+}
+fn public_xor_numeric_spec() -> NumericSpec {
+    NumericSpec::fractional(TAIRA_XOR_SCALE)
+}
+fn ensure_public_xor_definition(
+    definition: &NewAssetDefinition,
+    asset_definition_id: &AssetDefinitionId,
+) -> color_eyre::Result<()> {
+    let expected = public_xor_numeric_spec();
+    if definition.spec != expected
+        || definition.balance_scope_policy != iroha_data_model::asset::AssetBalancePolicy::Global
+    {
+        return Err(color_eyre::eyre::eyre!(
+            "public XOR asset `{asset_definition_id}` requires global scope and numeric spec {expected:?}; found scope {:?}, spec {:?}",
+            definition.balance_scope_policy,
+            definition.spec
+        ));
+    }
+    Ok(())
+}
 fn format_profile_summary(
     profile: GenesisProfile,
     summary_chain: &ChainId,
@@ -443,71 +495,36 @@ fn format_profile_summary(
     genesis: &RawGenesisTransaction,
     resolved_vrf_seed: Option<[u8; 32]>,
 ) -> String {
-    let summary_fingerprint = genesis.consensus_fingerprint().unwrap_or("n/a");
-    let collectors_k = profile_defaults.map_or(0, |d| d.collectors_k);
-    let collectors_r = profile_defaults.map_or(0, |d| d.collectors_redundant_send_r);
+    let summary_fingerprint = genesis
+        .consensus_fingerprint()
+        .map_or_else(|| "n/a".to_owned(), |fingerprint| fingerprint.to_string());
     let vrf_seed_hex = resolved_vrf_seed.map_or_else(|| "n/a".to_string(), hex::encode_upper);
-    let params = genesis.effective_parameters();
-    let sumeragi = params.sumeragi();
-    let da_enabled = sumeragi.da_enabled();
     format!(
-        "kagami profile summary: profile={:?} chain_id={} da_enabled={} collectors_k={} redundant_send_r={} vrf_seed={} consensus_fingerprint={} kagami_version={}",
+        "kagami profile summary: profile={:?} chain_id={} block_cadence_ms={} vrf_seed={} consensus_fingerprint={} kagami_version={}",
         profile,
         summary_chain,
-        da_enabled,
-        collectors_k,
-        collectors_r,
+        profile_defaults
+            .map_or_else(
+                || SumeragiParameters::default().block_cadence_ms(),
+                |defaults| defaults.block_cadence_ms,
+            )
+            .get(),
         vrf_seed_hex,
         summary_fingerprint,
         env!("CARGO_PKG_VERSION")
     )
 }
-
 fn validate_vrf_seed_usage(
     resolved_vrf_seed: Option<[u8; 32]>,
     consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
 ) -> color_eyre::Result<()> {
-    if resolved_vrf_seed.is_some()
-        && !matches!(consensus_mode, SumeragiConsensusMode::Npos)
-        && !matches!(next_consensus_mode, Some(SumeragiConsensusMode::Npos))
-    {
+    if resolved_vrf_seed.is_some() && !matches!(consensus_mode, SumeragiConsensusMode::Npos) {
         return Err(color_eyre::eyre::eyre!(
             "`--vrf-seed-hex` applies only to NPoS consensus manifests"
         ));
     }
     Ok(())
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConsensusPolicy {
-    /// Allow either permissioned or NPoS consensus.
-    Any,
-    /// Require NPoS (public dataspace rule).
-    PublicDataspace,
-}
-
-pub fn validate_consensus_mode_for_line(
-    build_line: BuildLine,
-    consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
-    policy: ConsensusPolicy,
-) -> color_eyre::Result<()> {
-    if matches!(policy, ConsensusPolicy::PublicDataspace)
-        && consensus_mode != SumeragiConsensusMode::Npos
-    {
-        return Err(color_eyre::eyre::eyre!(
-            "public dataspace requires `--consensus-mode npos` (permissioned is private-only)"
-        ));
-    }
-    if build_line.is_iroha3() && next_consensus_mode.is_some() {
-        return Err(color_eyre::eyre::eyre!(
-            "Iroha3 does not support staged consensus cutovers; drop `--next-consensus-mode`"
-        ));
-    }
-    Ok(())
-}
-
 impl<T: Write> RunArgs<T> for Args {
     #[allow(clippy::too_many_lines)]
     fn run(self, writer: &mut BufWriter<T>) -> Outcome {
@@ -515,107 +532,97 @@ impl<T: Write> RunArgs<T> for Args {
             profile,
             chain_id,
             vrf_seed_hex,
+            xor_asset_definition_id,
+            sccp_reset_history,
             executor,
             ivm_dir,
             genesis_public_key,
             mode,
             ivm_gas_limit_per_block,
             consensus_mode,
-            next_consensus_mode,
-            mode_activation_height,
+            lane_policy,
             crypto,
         } = self;
-
         let mode = mode.unwrap_or_default();
         let mode_label = match &mode {
             Mode::Default => "default genesis manifest",
             Mode::Synthetic { .. } => "synthetic genesis manifest",
         };
         tui::status(format!("Building {mode_label}"));
-
         let profile_defaults = profile.map(profile_defaults);
         let vrf_seed_override = vrf_seed_hex
             .map(|hex| parse_vrf_seed_hex(&hex))
             .transpose()
             .wrap_err("invalid --vrf-seed-hex")?;
-
-        let profile_is_some = profile.is_some();
-        let build_line = if profile_is_some {
-            BuildLine::Iroha3
-        } else {
-            build_line_from_env()
-        };
-
-        let consensus_mode = consensus_mode.map_or_else(
-            || {
-                if build_line.is_iroha3() {
-                    SumeragiConsensusMode::Npos
-                } else {
-                    SumeragiConsensusMode::Permissioned
-                }
-            },
+        let consensus_mode = consensus_mode.map_or(
+            SumeragiConsensusMode::Permissioned,
             SumeragiConsensusMode::from,
         );
-        let next_consensus_mode = next_consensus_mode.map(SumeragiConsensusMode::from);
-
-        validate_consensus_cutover(next_consensus_mode, mode_activation_height)?;
-
-        let crypto = crypto.into_manifest_crypto()?;
-
+        let crypto = crypto.into_crypto_admission_policy()?;
         let resolved = resolve_profile_settings(
             profile,
             chain_id.as_ref(),
             profile_defaults.as_ref(),
             consensus_mode,
-            next_consensus_mode,
             vrf_seed_override,
+            xor_asset_definition_id.as_deref(),
             ivm_gas_limit_per_block,
         )?;
         let chain = resolved.chain;
         let consensus_mode = resolved.consensus_mode;
-        let next_consensus_mode = resolved.next_consensus_mode;
         let profile_vrf_seed = resolved.profile_vrf_seed;
-
+        let public_xor_asset_definition_id = resolved.public_xor_asset_definition_id;
         let resolved_vrf_seed = profile_vrf_seed.or(vrf_seed_override);
-        validate_vrf_seed_usage(resolved_vrf_seed, consensus_mode, next_consensus_mode)?;
-
+        validate_vrf_seed_usage(resolved_vrf_seed, consensus_mode)?;
         let summary_chain = chain.clone();
         let consensus_policy = match profile {
             Some(profile) if profile_requires_npos(profile) => ConsensusPolicy::PublicDataspace,
             _ => ConsensusPolicy::Any,
         };
-        validate_consensus_mode_for_line(
-            build_line,
-            consensus_mode,
-            next_consensus_mode,
-            consensus_policy,
-        )?;
-        let builder = match executor {
-            Some(path) => GenesisBuilder::new(chain, path, ivm_dir),
-            None => GenesisBuilder::new_without_executor(chain, ivm_dir),
-        }
-        .with_crypto(crypto);
-        let genesis = build_genesis_for_mode(
-            mode,
-            builder,
-            &genesis_public_key,
-            ivm_gas_limit_per_block,
-            consensus_mode,
-            next_consensus_mode,
-            mode_activation_height,
-            profile_defaults.as_ref(),
-            resolved_vrf_seed,
-            build_line,
-        )?;
+        validate_consensus_mode(consensus_mode, consensus_policy)?;
         let chain_discriminant = profile_defaults
             .as_ref()
             .and_then(|defaults| defaults.chain_discriminant)
             .or_else(|| known_chain_discriminant_for_chain_id(summary_chain.as_str()))
             .unwrap_or_else(iroha_data_model::account::address::chain_discriminant);
-        let genesis = genesis.with_chain_discriminant(chain_discriminant);
         let _chain_discriminant = ChainDiscriminantGuard::enter(chain_discriminant);
-        let json = norito::json::to_json_pretty(&genesis)?;
-        writeln!(writer, "{json}").wrap_err("failed to write serialized genesis to the buffer")?;
+        let staking_policy = resolve_staking_policy(
+            public_xor_asset_definition_id.as_ref(),
+            sccp_reset_history.is_some(),
+        )?;
+        let builder = match executor {
+            Some(path) => GenesisBuilder::new(chain, path, ivm_dir, crypto),
+            None => GenesisBuilder::new_without_executor(chain, ivm_dir, crypto),
+        }
+        .with_sumeragi_context_parameters(SumeragiGenesisContextParameters::recommended());
+        let mut genesis = build_genesis_for_mode(
+            mode,
+            builder,
+            &genesis_public_key,
+            ivm_gas_limit_per_block,
+            consensus_mode,
+            profile_defaults.as_ref(),
+            resolved_vrf_seed,
+            staking_policy,
+        )?;
+        if let Some(asset_definition_id) = public_xor_asset_definition_id.as_ref() {
+            genesis = append_public_xor_binding(genesis, asset_definition_id)?;
+        }
+        if let Some(path) = lane_policy {
+            genesis = append_lane_policy(genesis, load_lane_policy(&path)?)?;
+        }
+        if let Some(history) = sccp_reset_history {
+            let nonce = iroha_deploy::genesis::sccp::fresh_reset_nonce(&history)?;
+            genesis = iroha_deploy::genesis::sccp::append_profile(genesis, nonce)?;
+        }
+        let genesis = genesis.with_chain_discriminant(chain_discriminant);
+        let mut json = norito::json::to_json_pretty(&genesis)?;
+        json.push('\n');
+        validate_genesis_manifest_json(json.as_bytes())
+            .wrap_err("generated genesis exceeds fixed resource bounds")?;
+        writer
+            .write_all(json.as_bytes())
+            .wrap_err("failed to write serialized genesis to the buffer")?;
         if let Some(profile) = profile {
             let summary = format_profile_summary(
                 profile,
@@ -630,986 +637,683 @@ impl<T: Write> RunArgs<T> for Args {
         Ok(())
     }
 }
-
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-pub fn generate_default(
-    builder: GenesisBuilder,
-    genesis_public_key: &PublicKey,
-    ivm_gas_limit_per_block: Option<u64>,
-    consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
-    mode_activation_height: Option<u64>,
-    profile_defaults: Option<&ProfileDefaults>,
-    profile_vrf_seed: Option<[u8; 32]>,
-    da_rbc_line: BuildLine,
-) -> color_eyre::Result<RawGenesisTransaction> {
-    let genesis_account_id = AccountId::new(genesis_public_key.clone());
-    let meta = Metadata::default();
-    let wonderland_name: Name = "wonderland".parse()?;
-    let universal_dataspace: Name = "universal".parse()?;
-    let wonderland_domain =
-        DomainId::try_new(wonderland_name.as_ref(), universal_dataspace.as_ref())?;
-    let garden_of_live_flowers_name: Name = "garden_of_live_flowers".parse()?;
-    let garden_of_live_flowers_domain = DomainId::try_new(
-        garden_of_live_flowers_name.as_ref(),
-        universal_dataspace.as_ref(),
-    )?;
-    let rose_asset_definition_id =
-        AssetDefinitionId::new(wonderland_domain.clone(), "rose".parse()?);
-    let cabbage_asset_definition_id =
-        AssetDefinitionId::new(garden_of_live_flowers_domain.clone(), "cabbage".parse()?);
-
-    let mut builder = builder
-        .domain_with_metadata(wonderland_domain.clone(), meta.clone())
-        .account_with_metadata(ALICE_ID.signatory().clone(), meta.clone())
-        .asset("rose".parse()?, NumericSpec::default())
-        .finish_domain()
-        .domain(garden_of_live_flowers_domain.clone())
-        .account(CARPENTER_ID.signatory().clone())
-        .asset("cabbage".parse()?, NumericSpec::default())
-        .finish_domain();
-
-    let mint = Mint::asset_numeric(
-        13u32,
-        AssetId::new(rose_asset_definition_id.clone(), ALICE_ID.clone()),
-    );
-    let mint_cabbage = Mint::asset_numeric(
-        44u32,
-        AssetId::new(cabbage_asset_definition_id, ALICE_ID.clone()),
-    );
-    let register_account_permission = Permission::new(
-        <CanRegisterAccount as iroha_executor_data_model::permission::Permission>::name(),
-        Json::from_string_unchecked(format!("{{\"domain\":\"{}\"}}", wonderland_domain)),
-    );
-    let grant_permission_to_set_parameters =
-        Grant::account_permission(CanSetParameters, ALICE_ID.clone());
-    let grant_permission_to_register_domains =
-        Grant::account_permission(CanRegisterDomain, ALICE_ID.clone());
-    let grant_permission_to_manage_soracloud = Grant::account_permission(
-        Permission::new("CanManageSoracloud".into(), Json::new(())),
-        ALICE_ID.clone(),
-    );
-    let grant_permission_to_manage_verifying_keys = Grant::account_permission(
-        Permission::new("CanManageVerifyingKeys".into(), Json::new(())),
-        genesis_account_id.clone(),
-    );
-    let grant_permission_to_register_accounts =
-        Grant::account_permission(register_account_permission, ALICE_ID.clone());
-    let transfer_rose_ownership = Transfer::asset_definition(
-        genesis_account_id.clone(),
-        rose_asset_definition_id,
-        ALICE_ID.clone(),
-    );
-
-    let mut parameters = Parameters::default();
-    if let Some(defaults) = profile_defaults {
-        parameters.sumeragi.collectors_k = defaults.collectors_k;
-        parameters.sumeragi.collectors_redundant_send_r = defaults.collectors_redundant_send_r;
-    }
-    apply_da_rbc_policy_for_line(&mut parameters, da_rbc_line);
-    let active_npos = matches!(consensus_mode, SumeragiConsensusMode::Npos);
-    let wants_npos_defaults =
-        active_npos || matches!(next_consensus_mode, Some(SumeragiConsensusMode::Npos));
-    if wants_npos_defaults {
-        if profile_defaults.is_none() {
-            parameters.sumeragi.collectors_k = 3;
-            parameters.sumeragi.collectors_redundant_send_r = redundant_send_r_from_len(4);
-        }
-        let defaults = profile_vrf_seed.map_or_else(SumeragiNposParameters::default, |seed| {
-            SumeragiNposParameters::default().with_epoch_seed(seed)
-        });
-        parameters.set_parameter(Parameter::Custom(defaults.into()));
-    }
-    // Pin block-level gas limit for IVM across peers via a custom parameter.
-    // Name: "ivm_gas_limit_per_block", payload: JSON u64 (1_680_000)
-    let gas_param_id = CustomParameterId::new("ivm_gas_limit_per_block".parse()?);
-    let gas_param_val = ivm_gas_limit_per_block.unwrap_or(1_680_000u64);
-    let gas_param = CustomParameter::new(gas_param_id, Json::new(gas_param_val));
-    for parameter in parameters.parameters() {
-        builder = builder.append_parameter(parameter);
-    }
-    // Persist overrides via structured parameters so manifests stay canonical.
-    builder = builder.append_parameter(Parameter::Custom(gas_param));
-    if let Some(mode) = next_consensus_mode {
-        builder = builder.append_parameter(Parameter::Sumeragi(SumeragiParameter::NextMode(mode)));
-    }
-    if let (Some(height), Some(_)) = (mode_activation_height, next_consensus_mode) {
-        builder = builder.append_parameter(Parameter::Sumeragi(
-            SumeragiParameter::ModeActivationHeight(height),
-        ));
-    }
-    let (offline_note_v2_vk_id, offline_note_v2_vk_record) =
-        offline_note_v2_verifier_registration()?;
-    builder = builder
-        .next_transaction()
-        .append_instruction(grant_permission_to_manage_verifying_keys)
-        .next_transaction()
-        .append_instruction(verifying_keys::RegisterVerifyingKey {
-            id: offline_note_v2_vk_id,
-            record: offline_note_v2_vk_record,
-        });
-
-    // Use transaction-oriented API: separate initial registrations from
-    // subsequent state updates.
-    builder = builder
-        .next_transaction()
-        .append_instruction(mint)
-        .append_instruction(mint_cabbage)
-        .append_instruction(transfer_rose_ownership)
-        .append_instruction(grant_permission_to_set_parameters)
-        .append_instruction(grant_permission_to_register_domains)
-        .append_instruction(grant_permission_to_manage_soracloud)
-        .append_instruction(grant_permission_to_register_accounts);
-
-    let manifest = builder.build_raw().with_consensus_mode(consensus_mode);
-    // Enrich with consensus metadata and fingerprint for operator visibility.
-    Ok(manifest.with_consensus_meta())
-}
-
 #[cfg(test)]
-mod da_tests {
-    use iroha_data_model::parameter::custom::CustomParameterId;
+mod consensus_manifest_tests {
+    use super::*;
+    use crate::genesis::{CompleteTestGenesisBuilder as _, TAIRA_XOR_ASSET_DEFINITION_ID};
     use iroha_test_samples::SAMPLE_GENESIS_ACCOUNT_KEYPAIR;
 
-    use super::*;
-
     #[test]
-    fn synthetic_genesis_includes_consensus_metadata() {
-        let builder = GenesisBuilder::new_without_executor(
-            ChainId::from("synthetic-meta"),
-            PathBuf::from("."),
-        );
-        let manifest = generate_synthetic(
-            builder,
-            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
-            None,
-            SumeragiConsensusMode::Npos,
-            None,
-            None,
-            0,
-            0,
-            0,
-            None,
-            None,
-            BuildLine::Iroha3,
-        )
-        .expect("generate synthetic genesis manifest");
-
-        assert!(
-            manifest.consensus_mode().is_some(),
-            "synthetic manifest should advertise consensus_mode"
-        );
-        assert!(
-            manifest.consensus_fingerprint().is_some(),
-            "synthetic manifest should carry consensus_fingerprint"
-        );
-        assert!(
-            manifest.bls_domain().is_some(),
-            "synthetic manifest should include bls_domain"
-        );
-        assert!(
-            !manifest.wire_proto_versions().is_empty(),
-            "synthetic manifest should list supported wire_proto_versions"
-        );
-    }
-
-    #[test]
-    fn default_genesis_includes_activation_height_when_requested() {
-        let builder =
-            GenesisBuilder::new_without_executor(ChainId::from("mode-cutover"), PathBuf::from("."));
-        let manifest = generate_default(
-            builder,
-            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
-            None,
-            SumeragiConsensusMode::Npos,
-            Some(SumeragiConsensusMode::Npos),
-            Some(5),
-            None,
-            None,
-            BuildLine::Iroha3,
-        )
-        .expect("generate default genesis manifest");
-
-        let params = manifest.effective_parameters();
-        assert_eq!(
-            params.sumeragi().next_mode(),
-            Some(SumeragiConsensusMode::Npos),
-            "genesis should set next_mode"
-        );
-        assert_eq!(
-            params.sumeragi().mode_activation_height(),
-            Some(5),
-            "genesis should include mode_activation_height when requested"
-        );
-    }
-
-    #[test]
-    fn default_genesis_registers_offline_note_v2_verifier() -> color_eyre::Result<()> {
-        let builder = GenesisBuilder::new_without_executor(
-            ChainId::from("offline-note-v2-genesis"),
-            PathBuf::from("."),
-        );
-        let manifest = generate_default(
-            builder,
-            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
-            None,
-            SumeragiConsensusMode::Npos,
-            None,
-            None,
-            None,
-            None,
-            BuildLine::Iroha3,
-        )?;
-
-        let offline_vk_id = VerifyingKeyId::new(
-            iroha_core::zk::ZK_BACKEND_HALO2_IPA,
-            iroha_core::zk::OFFLINE_NOTE_V2_RECURSIVE_V1_CIRCUIT_ID,
-        );
-        let register = manifest
-            .instructions()
-            .filter_map(|instruction| {
-                instruction
-                    .as_any()
-                    .downcast_ref::<verifying_keys::RegisterVerifyingKey>()
-            })
-            .find(|register| register.id == offline_vk_id)
-            .expect("default genesis must register the Offline V2 verifier");
-        assert!(register.record.is_active());
-        assert_eq!(register.record.namespace, OFFLINE_NOTE_V2_VK_NAMESPACE);
-        assert_eq!(
-            register.record.public_inputs_schema_hash,
-            iroha_data_model::offline::offline_note_v2_recursive_public_inputs_schema_hash()
-        );
-        assert_eq!(
-            register.record.key.as_ref().map(|key| key.backend.as_str()),
-            Some(iroha_core::zk::ZK_BACKEND_HALO2_IPA)
-        );
-
-        let expected_vk_set_hash =
-            iroha_genesis::compute_genesis_vk_set_hash(manifest.instructions())?
-                .expect("verifier registry hash should be populated");
-        let batches = manifest.parse()?;
-        let declared_vk_set_hash = batches
-            .into_iter()
-            .flatten()
-            .find_map(|instruction| {
-                let set_parameter = instruction.as_any().downcast_ref::<SetParameter>()?;
-                let Parameter::Custom(custom) = set_parameter.inner() else {
-                    return None;
-                };
-                if custom.id()
-                    != &iroha_data_model::parameter::system::confidential_metadata::registry_root_id()
-                {
-                    return None;
+    fn every_network_xor_is_generated_with_global_scale_nine() {
+        for literal in [
+            TAIRA_XOR_ASSET_DEFINITION_ID,
+            "61CtjvNd9T3THAR65GsMVHr82Bjc",
+        ] {
+            let xor = AssetDefinitionId::parse_address_literal(literal).unwrap();
+            let manifest = GenesisBuilder::new_without_executor(
+                ChainId::from("canonical-xor-generation"),
+                PathBuf::from("."),
+                iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                    iroha_crypto::Algorithm::Ed25519,
+                    iroha_crypto::Algorithm::Secp256k1,
+                    iroha_crypto::Algorithm::BlsNormal,
+                ])
+                .expect("explicit canonical genesis producer policy"),
+            )
+            .with_staking_policy(resolve_staking_policy(Some(&xor), false).unwrap())
+            .expect("explicit fixture staking policy")
+            .append_parameter(Parameter::Custom(
+                SumeragiNposParameters {
+                    xor_asset_definition_id: xor.clone(),
+                    ..Default::default()
                 }
-                let value: norito::json::Value =
-                    custom.payload().try_into_any_norito().ok()?;
-                let Some(norito::json::Value::String(hash)) = value.get("vk_set_hash") else {
-                    return None;
-                };
-                Some(hash.clone())
-            })
-            .expect("confidential registry root must declare the generated VK set hash");
-        assert_eq!(
-            declared_vk_set_hash,
-            format!("0x{}", hex::encode(expected_vk_set_hash))
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn default_genesis_grants_verifying_key_permission_before_registration()
-    -> color_eyre::Result<()> {
-        let builder = GenesisBuilder::new_without_executor(
-            ChainId::from("offline-note-v2-permission-order"),
-            PathBuf::from("."),
-        );
-        let manifest = generate_default(
-            builder,
-            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
-            None,
-            SumeragiConsensusMode::Permissioned,
-            None,
-            None,
-            None,
-            None,
-            BuildLine::Iroha3,
-        )?;
-        let genesis_account_id =
-            AccountId::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone());
-        let batches = manifest.parse()?;
-        let grant_batch = batches
-            .iter()
-            .position(|batch| {
-                batch.iter().any(|instruction| {
-                    let Some(GrantBox::Permission(grant)) =
-                        instruction.as_any().downcast_ref::<GrantBox>()
-                    else {
-                        return false;
-                    };
-                    let permission_name: &str = grant.object().name().as_ref();
-                    grant.destination() == &genesis_account_id
-                        && permission_name == "CanManageVerifyingKeys"
-                })
-            })
-            .expect("default genesis must grant verifying-key management");
-        let registration_batch = batches
-            .iter()
-            .position(|batch| {
-                batch.iter().any(|instruction| {
+                .into_custom_parameter(),
+            ))
+            .complete_for_test()
+            .build_raw()
+            .unwrap()
+            .with_consensus_mode(SumeragiConsensusMode::Npos);
+            let generated = append_public_xor_binding(manifest.clone(), &xor).unwrap();
+            let definition = generated
+                .instructions()
+                .find_map(|instruction| {
+                    if let Some(register) = instruction
+                        .as_any()
+                        .downcast_ref::<Register<AssetDefinition>>()
+                        && register.object.id == xor
+                    {
+                        return Some(&register.object);
+                    }
                     instruction
                         .as_any()
-                        .downcast_ref::<verifying_keys::RegisterVerifyingKey>()
-                        .is_some()
+                        .downcast_ref::<iroha_data_model::isi::register::RegisterBox>()
+                        .and_then(|register| match register {
+                            iroha_data_model::isi::register::RegisterBox::AssetDefinition(
+                                register,
+                            ) if register.object.id == xor => Some(&register.object),
+                            _ => None,
+                        })
                 })
-            })
-            .expect("default genesis must register an offline-note verifier");
-
-        assert!(
-            grant_batch < registration_batch,
-            "verifying-key management grant must commit before verifier registration"
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn profile_vrf_seed_is_applied() {
-        let defaults = profile_defaults(GenesisProfile::Iroha3Dev);
-        let builder =
-            GenesisBuilder::new_without_executor(defaults.chain_id.clone(), PathBuf::from("."));
-        let seed = [9u8; 32];
-        let manifest = generate_default(
-            builder,
-            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
-            None,
-            SumeragiConsensusMode::Npos,
-            None,
-            None,
-            Some(&defaults),
-            Some(seed),
-            BuildLine::Iroha3,
-        )
-        .expect("generate genesis with profile seed");
-
-        let params = manifest.effective_parameters();
-        let npos_param_id = SumeragiNposParameters::parameter_id();
-        let npos = params
-            .custom()
-            .get(&npos_param_id)
-            .and_then(SumeragiNposParameters::from_custom_parameter)
-            .expect("npos parameters should be present");
-        assert_eq!(npos.epoch_seed(), seed);
-    }
-
-    #[test]
-    fn profile_collectors_and_da_are_applied() {
-        let defaults = profile_defaults(GenesisProfile::Iroha3Nexus);
-        let builder =
-            GenesisBuilder::new_without_executor(defaults.chain_id.clone(), PathBuf::from("."));
-        let seed = [5u8; 32];
-        let manifest = generate_default(
-            builder,
-            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
-            None,
-            SumeragiConsensusMode::Npos,
-            None,
-            None,
-            Some(&defaults),
-            Some(seed),
-            BuildLine::Iroha3,
-        )
-        .expect("generate profile manifest");
-
-        let params = manifest.effective_parameters();
-        assert_eq!(params.sumeragi().collectors_k(), defaults.collectors_k);
-        assert_eq!(
-            params.sumeragi().collectors_redundant_send_r(),
-            defaults.collectors_redundant_send_r
-        );
-        assert!(params.sumeragi().da_enabled());
-
-        let gas_param_id = CustomParameterId::new("ivm_gas_limit_per_block".parse().unwrap());
-        let gas_param = params
-            .custom()
-            .get(&gas_param_id)
-            .expect("gas limit parameter should be present");
-        let limit = gas_param
-            .payload()
-            .try_into_any::<u64>()
-            .expect("gas limit should be a u64");
-        assert_eq!(limit, 1_680_000);
-    }
-}
-
-#[cfg(test)]
-mod profile_cli_tests {
-    use std::io::{BufWriter, Write};
-
-    use iroha_data_model::parameter::system::{SumeragiConsensusMode, SumeragiNposParameters};
-    use iroha_test_samples::SAMPLE_GENESIS_ACCOUNT_KEYPAIR;
-
-    use super::*;
-
-    fn base_profile_args(profile: GenesisProfile) -> Args {
-        Args {
-            profile: Some(profile),
-            chain_id: None,
-            vrf_seed_hex: None,
-            executor: None,
-            ivm_dir: PathBuf::from("."),
-            genesis_public_key: SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone(),
-            mode: None,
-            ivm_gas_limit_per_block: None,
-            consensus_mode: Some(ConsensusModeArg::Npos),
-            next_consensus_mode: None,
-            mode_activation_height: None,
-            crypto: CryptoArgs::default(),
+                .expect("generated canonical XOR definition");
+            assert_eq!(definition.spec, NumericSpec::fractional(9));
+            assert_eq!(
+                definition.balance_scope_policy,
+                iroha_data_model::asset::AssetBalancePolicy::Global
+            );
+            for (spec, scope) in [
+                (
+                    NumericSpec::default(),
+                    iroha_data_model::asset::AssetBalancePolicy::Global,
+                ),
+                (
+                    NumericSpec::fractional(18),
+                    iroha_data_model::asset::AssetBalancePolicy::Global,
+                ),
+                (
+                    NumericSpec::fractional(9),
+                    iroha_data_model::asset::AssetBalancePolicy::DataspaceRestricted,
+                ),
+            ] {
+                let incompatible = manifest
+                    .clone()
+                    .into_builder()
+                    .append_instruction(Register::asset_definition(AssetDefinition::new(
+                        xor.clone(),
+                        "XOR",
+                        spec,
+                        scope,
+                        None,
+                    )))
+                    .build_raw()
+                    .unwrap();
+                let error = append_public_xor_binding(incompatible, &xor).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("requires global scope and numeric spec"),
+                    "{error}"
+                );
+            }
         }
     }
 
-    fn run_and_parse(args: Args) -> color_eyre::Result<RawGenesisTransaction> {
-        let json = run_to_string(args)?;
-        let manifest: RawGenesisTransaction =
-            norito::json::from_str(&json).map_err(|err| color_eyre::eyre::eyre!(err))?;
-        Ok(manifest)
+    fn load_genesis_source_template_for_test(
+        repository_root: &std::path::Path,
+        relative_path: &str,
+    ) -> RawGenesisTransaction {
+        let path = repository_root.join(relative_path);
+        // Public Nexus forbids the Taira XOR definition; match whole directory names so public
+        // Taira under `configs/soranexus/` keeps the canonical Taira definition it requires.
+        let nexus = std::path::Path::new(relative_path)
+            .components()
+            .any(|component| {
+                matches!(
+                    component.as_os_str().to_str(),
+                    Some("nexus" | "iroha3-nexus")
+                )
+            });
+        iroha_genesis::GenesisSourceTemplate::from_path(&path)
+            .and_then(|template| {
+                template.materialize(Some(if nexus {
+                    AssetDefinitionId::derive_from_components(
+                        DomainId::parse_fully_qualified("mainnet-fixture.universal")
+                            .expect("fixture domain"),
+                        "xor".parse().expect("fixture asset"),
+                    )
+                } else {
+                    SumeragiNposParameters::default().xor_asset_definition_id
+                }))
+            })
+            .unwrap_or_else(|error| panic!("complete {} for test: {error}", path.display()))
     }
-
-    fn run_to_string(args: Args) -> color_eyre::Result<String> {
-        let mut buf = BufWriter::new(Vec::new());
-        args.run(&mut buf)?;
-        buf.flush().expect("flush buffer");
-        let bytes = buf.into_inner().expect("buffer into inner");
-        Ok(String::from_utf8(bytes).expect("utf8 output"))
+    fn account_permission_grants(manifest: &RawGenesisTransaction) -> Vec<(AccountId, Permission)> {
+        manifest
+            .transactions()
+            .iter()
+            .flat_map(iroha_genesis::RawGenesisTx::instructions)
+            .filter_map(|instruction| {
+                let iroha_data_model::isi::GrantBox::Permission(grant) =
+                    instruction
+                        .as_any()
+                        .downcast_ref::<iroha_data_model::isi::GrantBox>()?
+                else {
+                    return None;
+                };
+                Some((grant.destination().clone(), grant.object().clone()))
+            })
+            .collect()
     }
-
-    #[test]
-    fn profile_rejects_permissioned_mode() {
-        let mut args = base_profile_args(GenesisProfile::Iroha3Nexus);
-        args.consensus_mode = Some(ConsensusModeArg::Permissioned);
-
-        let err = run_and_parse(args).expect_err("public dataspace should demand NPoS");
-        assert!(
-            err.to_string().contains("public dataspace"),
-            "unexpected error: {err}"
-        );
+    fn grants_global_reader_to(
+        manifest: &RawGenesisTransaction,
+        expected_authority: &AccountId,
+    ) -> bool {
+        let expected_permission: Permission = CanReadAllLedgerData.into();
+        account_permission_grants(manifest)
+            .iter()
+            .any(|(authority, permission)| {
+                authority == expected_authority && permission == &expected_permission
+            })
     }
-
-    #[test]
-    fn profile_rejects_staged_cutover() {
-        let mut args = base_profile_args(GenesisProfile::Iroha3Dev);
-        args.next_consensus_mode = Some(ConsensusModeArg::Npos);
-        args.mode_activation_height = Some(10);
-
-        let err = run_and_parse(args).expect_err("staged cutover should be rejected");
-        assert!(
-            err.to_string().contains("disallows staged cutovers"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn dev_profile_allows_permissioned_mode() {
-        let mut args = base_profile_args(GenesisProfile::Iroha3Dev);
-        args.consensus_mode = Some(ConsensusModeArg::Permissioned);
-
-        let manifest = run_and_parse(args).expect("permissioned should be accepted");
+    fn assert_first_release_hijiri_bootstrap(manifest: &RawGenesisTransaction, description: &str) {
+        let parameters = manifest
+            .effective_parameters()
+            .unwrap_or_else(|error| panic!("derive parameters for {description}: {error}"));
+        let custom = parameters
+            .custom()
+            .get(&HijiriParametersV1::parameter_id())
+            .unwrap_or_else(|| panic!("{description} must seed global Hijiri parameters"));
+        let actual = HijiriParametersV1::from_custom_parameter(custom)
+            .unwrap_or_else(|error| panic!("decode Hijiri parameters for {description}: {error}"))
+            .unwrap_or_else(|| panic!("{description} changed the reserved Hijiri identity"));
         assert_eq!(
-            manifest.consensus_mode(),
-            Some(SumeragiConsensusMode::Permissioned)
+            actual,
+            HijiriParametersV1::first_release_genesis(),
+            "{description} must seed the exact neutral first-release Hijiri snapshot"
         );
     }
+    #[test]
+    fn genesis_generation_requires_an_explicit_display_chain_without_a_profile() {
+        let error = resolve_profile_settings(
+            None,
+            None,
+            None,
+            SumeragiConsensusMode::Permissioned,
+            None,
+            None,
+            None,
+        )
+        .expect_err("unprofiled genesis generation must name its display chain");
+        assert!(error.to_string().contains("--chain-id"));
+    }
 
     #[test]
-    fn profile_rejects_chain_override_mismatch() {
-        let mut args = base_profile_args(GenesisProfile::Iroha3Dev);
-        args.chain_id = Some(ChainId::from("other-chain"));
-
-        let err = run_and_parse(args).expect_err("chain mismatch should be rejected");
-        assert!(
-            err.to_string()
-                .contains("expects chain id `iroha3-dev.local`"),
-            "unexpected error: {err}"
+    fn taira_profile_rejects_every_noncanonical_chain_override() {
+        let profile = GenesisProfile::Iroha3Taira;
+        let defaults = profile_defaults(profile);
+        for noncanonical in ["iroha3-taira", "taira-shadow"] {
+            let chain = ChainId::from(noncanonical);
+            let error = resolve_profile_settings(
+                Some(profile),
+                Some(&chain),
+                Some(&defaults),
+                SumeragiConsensusMode::Npos,
+                Some([0xA5; 32]),
+                None,
+                None,
+            )
+            .expect_err("Taira profile must reject a substituted chain identity");
+            assert!(error.to_string().contains("expects chain id"));
+        }
+        let resolved = resolve_profile_settings(
+            Some(profile),
+            Some(&defaults.chain_id),
+            Some(&defaults),
+            SumeragiConsensusMode::Npos,
+            Some([0xA5; 32]),
+            None,
+            None,
+        )
+        .expect("canonical Taira chain override is an exact assertion");
+        assert_eq!(resolved.chain, defaults.chain_id);
+    }
+    #[test]
+    fn synthetic_npos_genesis_has_canonical_metadata() {
+        let manifest = generate_synthetic(
+            GenesisBuilder::new_without_executor(
+                ChainId::from("synthetic-meta"),
+                PathBuf::from("."),
+                iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                    iroha_crypto::Algorithm::Ed25519,
+                    iroha_crypto::Algorithm::Secp256k1,
+                    iroha_crypto::Algorithm::BlsNormal,
+                ])
+                .expect("explicit canonical genesis producer policy"),
+            )
+            .complete_for_test(),
+            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
+            None,
+            SumeragiConsensusMode::Npos,
+            0,
+            0,
+            0,
+            None,
+            Some([7; 32]),
+            crate::genesis::test_staking_policy(),
+        )
+        .expect("generate synthetic NPoS genesis");
+        assert_eq!(manifest.consensus_mode(), SumeragiConsensusMode::Npos);
+        assert!(manifest.consensus_fingerprint().is_some());
+        assert_eq!(
+            manifest.wire_protocol_version(),
+            u32::from(iroha_data_model::sumeragi::PROTOCOL_VERSION)
         );
     }
-
     #[test]
-    fn profile_rejects_non_default_gas_limit() {
-        let mut args = base_profile_args(GenesisProfile::Iroha3Dev);
-        args.ivm_gas_limit_per_block = Some(42);
-
-        let err = run_and_parse(args).expect_err("gas limit override should be rejected");
-        assert!(
-            err.to_string()
-                .contains("pins `ivm_gas_limit_per_block` to 1_680_000"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn vrf_seed_only_allowed_for_npos_manifests() {
-        let mut args = base_profile_args(GenesisProfile::Iroha3Dev);
-        args.profile = None;
-        args.consensus_mode = Some(ConsensusModeArg::Permissioned);
-        args.vrf_seed_hex = Some(hex::encode([1u8; 32]));
-
-        let err = run_and_parse(args).expect_err("vrf seed should be rejected for permissioned");
-        assert!(
-            err.to_string()
-                .contains("`--vrf-seed-hex` applies only to NPoS consensus manifests"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn defaults_to_npos_on_iroha3_build_line() {
-        let mut args = base_profile_args(GenesisProfile::Iroha3Dev);
-        args.profile = None;
-        args.consensus_mode = None;
-        args.next_consensus_mode = None;
-
-        let manifest = run_and_parse(args).expect("default should build");
-        assert_eq!(manifest.consensus_mode(), Some(SumeragiConsensusMode::Npos));
-    }
-
-    #[test]
-    fn dev_profile_derives_vrf_seed() {
+    fn profile_cadence_and_seed_are_signed() {
         let defaults = profile_defaults(GenesisProfile::Iroha3Dev);
-        let manifest = run_and_parse(base_profile_args(GenesisProfile::Iroha3Dev))
-            .expect("dev profile should succeed");
-
-        let params = manifest.effective_parameters();
-        let npos_param_id = SumeragiNposParameters::parameter_id();
-        let npos = params
-            .custom()
-            .get(&npos_param_id)
-            .and_then(SumeragiNposParameters::from_custom_parameter)
-            .expect("npos parameters should be present");
-        let expected_seed = crate::genesis::profile::derive_vrf_seed_from_chain(&defaults.chain_id);
-        assert_eq!(npos.epoch_seed(), expected_seed);
-    }
-
-    #[test]
-    fn taira_profile_requires_explicit_seed() {
-        let mut args = base_profile_args(GenesisProfile::Iroha3Taira);
-        args.vrf_seed_hex = None;
-
-        let err = run_and_parse(args).expect_err("taira profile should require seed");
-        assert!(
-            err.to_string().contains("vrf-seed-hex"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn taira_profile_applies_explicit_seed() {
-        let mut args = base_profile_args(GenesisProfile::Iroha3Taira);
-        let seed = [0x11u8; 32];
-        args.vrf_seed_hex = Some(hex::encode(seed));
-
-        let manifest = run_and_parse(args).expect("taira profile with seed should succeed");
-        let params = manifest.effective_parameters();
-        let npos_param_id = SumeragiNposParameters::parameter_id();
-        let npos = params
-            .custom()
-            .get(&npos_param_id)
-            .and_then(SumeragiNposParameters::from_custom_parameter)
-            .expect("npos parameters should be present");
-        assert_eq!(npos.epoch_seed(), seed);
-    }
-
-    #[test]
-    fn taira_profile_renders_test_prefix_account_literals() {
-        let mut args = base_profile_args(GenesisProfile::Iroha3Taira);
-        args.vrf_seed_hex = Some(hex::encode([0x22u8; 32]));
-
-        let json = run_to_string(args).expect("taira profile should render");
-        assert!(
-            json.contains("\"testu"),
-            "taira profile JSON should contain testnet i105 literals: {json}"
-        );
-        assert!(
-            !json.contains("\"sorau"),
-            "taira profile JSON must not leak mainnet i105 literals: {json}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod helper_tests {
-    use iroha_test_samples::SAMPLE_GENESIS_ACCOUNT_KEYPAIR;
-
-    use super::*;
-
-    #[test]
-    fn validate_consensus_cutover_rejects_missing_pairs() {
-        let err = validate_consensus_cutover(Some(SumeragiConsensusMode::Npos), None)
-            .expect_err("cutover should require activation height");
-        assert!(
-            err.to_string().contains("`--mode-activation-height`"),
-            "unexpected error: {err}"
-        );
-
-        let err = validate_consensus_cutover(None, Some(10))
-            .expect_err("activation height should require next mode");
-        assert!(
-            err.to_string().contains("`--next-consensus-mode`"),
-            "unexpected error: {err}"
-        );
-
-        let err = validate_consensus_cutover(Some(SumeragiConsensusMode::Npos), Some(0))
-            .expect_err("activation height should reject zero");
-        assert!(
-            err.to_string().contains("must be greater than zero"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_consensus_cutover_accepts_valid_inputs() {
-        assert!(validate_consensus_cutover(None, None).is_ok());
-        assert!(validate_consensus_cutover(Some(SumeragiConsensusMode::Npos), Some(7)).is_ok());
-    }
-
-    #[test]
-    fn apply_profile_overrides_rejects_chain_mismatch() {
-        let profile = GenesisProfile::Iroha3Dev;
-        let defaults = profile_defaults(profile);
-        let err = apply_profile_overrides(
-            profile,
-            Some(&ChainId::from("other-chain")),
-            SumeragiConsensusMode::Npos,
-            None,
-            None,
-            None,
-            &defaults,
-        )
-        .expect_err("chain mismatch should be rejected");
-        assert!(
-            err.to_string().contains("expects chain id"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn apply_profile_overrides_apply_defaults_and_seed() {
-        let profile = GenesisProfile::Iroha3Dev;
-        let defaults = profile_defaults(profile);
-        let overrides = apply_profile_overrides(
-            profile,
-            None,
-            SumeragiConsensusMode::Npos,
-            None,
-            None,
-            None,
-            &defaults,
-        )
-        .expect("profile overrides should succeed");
-
-        assert_eq!(overrides.chain, defaults.chain_id);
-        assert_eq!(overrides.consensus_mode, SumeragiConsensusMode::Npos);
-        assert!(overrides.next_consensus_mode.is_none());
-        let expected_seed =
-            resolve_vrf_seed(profile, &defaults.chain_id, None).expect("resolve seed");
-        assert_eq!(overrides.profile_vrf_seed, Some(expected_seed));
-    }
-
-    #[test]
-    fn apply_profile_overrides_allows_permissioned_mode_for_dev() {
-        let profile = GenesisProfile::Iroha3Dev;
-        let defaults = profile_defaults(profile);
-        let overrides = apply_profile_overrides(
-            profile,
-            None,
-            SumeragiConsensusMode::Permissioned,
-            None,
-            None,
-            None,
-            &defaults,
-        )
-        .expect("permissioned dev profile should succeed");
-
-        assert_eq!(overrides.chain, defaults.chain_id);
-        assert_eq!(
-            overrides.consensus_mode,
-            SumeragiConsensusMode::Permissioned
-        );
-        assert!(overrides.profile_vrf_seed.is_none());
-    }
-
-    #[test]
-    fn resolve_profile_settings_uses_chain_override_when_no_profile() {
-        let chain_id = ChainId::from("explicit-chain");
-        let resolved = resolve_profile_settings(
-            None,
-            Some(&chain_id),
-            None,
-            SumeragiConsensusMode::Permissioned,
-            None,
-            None,
-            None,
-        )
-        .expect("settings should resolve");
-
-        assert_eq!(resolved.chain, chain_id);
-        assert_eq!(resolved.consensus_mode, SumeragiConsensusMode::Permissioned);
-        assert!(resolved.next_consensus_mode.is_none());
-        assert!(resolved.profile_vrf_seed.is_none());
-    }
-
-    #[test]
-    fn resolve_profile_settings_applies_profile_defaults() {
-        let profile = GenesisProfile::Iroha3Dev;
-        let defaults = profile_defaults(profile);
-        let resolved = resolve_profile_settings(
-            Some(profile),
-            None,
-            Some(&defaults),
-            SumeragiConsensusMode::Npos,
-            None,
-            None,
-            None,
-        )
-        .expect("profile settings should resolve");
-
-        assert_eq!(resolved.chain, defaults.chain_id);
-        assert_eq!(resolved.consensus_mode, SumeragiConsensusMode::Npos);
-        assert!(resolved.next_consensus_mode.is_none());
-        assert!(resolved.profile_vrf_seed.is_some());
-    }
-
-    #[test]
-    fn resolve_profile_settings_allows_permissioned_without_seed() {
-        let profile = GenesisProfile::Iroha3Dev;
-        let defaults = profile_defaults(profile);
-        let resolved = resolve_profile_settings(
-            Some(profile),
-            None,
-            Some(&defaults),
-            SumeragiConsensusMode::Permissioned,
-            None,
-            None,
-            None,
-        )
-        .expect("permissioned profile settings should resolve");
-
-        assert_eq!(resolved.chain, defaults.chain_id);
-        assert_eq!(resolved.consensus_mode, SumeragiConsensusMode::Permissioned);
-        assert!(resolved.next_consensus_mode.is_none());
-        assert!(resolved.profile_vrf_seed.is_none());
-    }
-
-    #[test]
-    fn build_genesis_for_mode_handles_default_and_synthetic() {
-        let chain_id = ChainId::from("mode-build");
-        let builder = GenesisBuilder::new_without_executor(chain_id.clone(), PathBuf::from("."));
-        let manifest = build_genesis_for_mode(
-            Mode::Default,
-            builder,
-            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
-            None,
-            SumeragiConsensusMode::Permissioned,
-            None,
-            None,
-            None,
-            None,
-            BuildLine::Iroha3,
-        )
-        .expect("default manifest should build");
-        assert_eq!(
-            manifest.consensus_mode(),
-            Some(SumeragiConsensusMode::Permissioned)
-        );
-
-        let builder = GenesisBuilder::new_without_executor(chain_id, PathBuf::from("."));
-        let manifest = build_genesis_for_mode(
-            Mode::Synthetic {
-                domains: 0,
-                accounts_per_domain: 0,
-                asset_definitions_per_domain: 0,
-            },
-            builder,
-            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
-            None,
-            SumeragiConsensusMode::Permissioned,
-            None,
-            None,
-            None,
-            None,
-            BuildLine::Iroha3,
-        )
-        .expect("synthetic manifest should build");
-        assert_eq!(
-            manifest.consensus_mode(),
-            Some(SumeragiConsensusMode::Permissioned)
-        );
-    }
-
-    #[test]
-    fn build_genesis_for_mode_enables_bls_crypto_for_npos() {
-        let builder = GenesisBuilder::new_without_executor(
-            ChainId::from("mode-build-npos"),
-            PathBuf::from("."),
-        );
-        let manifest = build_genesis_for_mode(
-            Mode::Default,
-            builder,
-            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
-            None,
-            SumeragiConsensusMode::Npos,
-            None,
-            None,
-            None,
-            None,
-            BuildLine::Iroha3,
-        )
-        .expect("npos manifest should build");
-
-        assert!(
-            manifest
-                .crypto()
-                .allowed_signing
-                .iter()
-                .any(|algo| matches!(algo, Algorithm::BlsNormal)),
-            "npos manifests must advertise bls_normal in allowed_signing"
-        );
-        let bls_curve =
-            iroha_data_model::account::curve::CurveId::try_from_algorithm(Algorithm::BlsNormal)
-                .expect("bls curve id");
-        assert!(
-            manifest
-                .crypto()
-                .allowed_curve_ids
-                .contains(&bls_curve.as_u8()),
-            "npos manifests must advertise the bls curve id"
-        );
-    }
-
-    #[test]
-    fn format_profile_summary_includes_expected_fields() {
-        let profile = GenesisProfile::Iroha3Dev;
-        let defaults = profile_defaults(profile);
-        let builder =
-            GenesisBuilder::new_without_executor(defaults.chain_id.clone(), PathBuf::from("."));
+        let seed = [9; 32];
         let manifest = generate_default(
-            builder,
+            GenesisBuilder::new_without_executor(
+                defaults.chain_id.clone(),
+                PathBuf::from("."),
+                iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                    iroha_crypto::Algorithm::Ed25519,
+                    iroha_crypto::Algorithm::Secp256k1,
+                    iroha_crypto::Algorithm::BlsNormal,
+                ])
+                .expect("explicit canonical genesis producer policy"),
+            )
+            .complete_for_test(),
             SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
             None,
             SumeragiConsensusMode::Npos,
-            None,
-            None,
             Some(&defaults),
-            None,
-            BuildLine::Iroha3,
+            Some(seed),
+            crate::genesis::test_staking_policy(),
         )
-        .expect("manifest should build");
-        let seed = [0xAB; 32];
+        .expect("generate profiled NPoS genesis");
+        let parameters = manifest
+            .effective_parameters()
+            .expect("generated manifest has one structured parameter block");
+        let npos = parameters
+            .custom()
+            .get(&SumeragiNposParameters::parameter_id())
+            .map(SumeragiNposParameters::from_custom_parameter)
+            .transpose()
+            .expect("valid fixture NPoS parameters")
+            .flatten()
+            .expect("signed NPoS parameters");
+        assert_eq!(
+            parameters.sumeragi().block_cadence_ms(),
+            defaults.block_cadence_ms
+        );
+        assert_eq!(npos.epoch_seed(), seed);
+        assert_eq!(
+            npos.epoch_length_blocks(),
+            parameters.sumeragi().epoch_length_blocks
+        );
+    }
+    #[test]
+    fn profile_summary_without_profile_defaults_reports_the_data_model_cadence() {
+        let manifest = generate_default(
+            GenesisBuilder::new_without_executor(
+                ChainId::from("summary-default-cadence"),
+                PathBuf::from("."),
+                iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                    iroha_crypto::Algorithm::Ed25519,
+                    iroha_crypto::Algorithm::Secp256k1,
+                    iroha_crypto::Algorithm::BlsNormal,
+                ])
+                .expect("explicit canonical genesis producer policy"),
+            )
+            .complete_for_test(),
+            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
+            None,
+            SumeragiConsensusMode::Permissioned,
+            None,
+            None,
+            crate::genesis::test_staking_policy(),
+        )
+        .expect("generate unprofiled permissioned genesis");
+        let signed_cadence = manifest
+            .effective_parameters()
+            .expect("generated manifest has one structured parameter block")
+            .sumeragi()
+            .block_cadence_ms();
+        assert_eq!(
+            signed_cadence,
+            SumeragiParameters::default().block_cadence_ms()
+        );
         let summary = format_profile_summary(
-            profile,
+            GenesisProfile::Iroha3Dev,
+            &ChainId::from("summary-default-cadence"),
+            None,
+            &manifest,
+            None,
+        );
+        assert!(
+            summary.contains(&format!(" block_cadence_ms={signed_cadence} ")),
+            "{summary}"
+        );
+        assert!(summary.contains(" block_cadence_ms=1000 "), "{summary}");
+        let defaults = profile_defaults(GenesisProfile::Iroha3Dev);
+        let summary = format_profile_summary(
+            GenesisProfile::Iroha3Dev,
             &defaults.chain_id,
             Some(&defaults),
             &manifest,
-            Some(seed),
+            None,
         );
-        assert!(summary.contains("profile=Iroha3Dev"));
-        assert!(summary.contains("chain_id=iroha3-dev.local"));
-        assert!(summary.contains("da_enabled=true"));
-        assert!(summary.contains("collectors_k=1"));
-        assert!(summary.contains("redundant_send_r=1"));
-        let seed_hex = hex::encode_upper(seed);
-        assert!(summary.contains(&format!("vrf_seed={seed_hex}")));
-    }
-
-    #[test]
-    fn validate_vrf_seed_usage_rejects_permissioned() {
-        let err =
-            validate_vrf_seed_usage(Some([1u8; 32]), SumeragiConsensusMode::Permissioned, None)
-                .expect_err("permissioned mode should reject vrf seed");
         assert!(
-            err.to_string().contains("vrf-seed-hex"),
-            "unexpected error: {err}"
+            summary.contains(&format!(" block_cadence_ms={} ", defaults.block_cadence_ms)),
+            "{summary}"
         );
     }
-
     #[test]
-    fn validate_vrf_seed_usage_allows_npos() {
-        assert!(
-            validate_vrf_seed_usage(Some([2u8; 32]), SumeragiConsensusMode::Npos, None).is_ok()
-        );
-    }
-
-    #[test]
-    fn validate_consensus_mode_for_line_allows_permissioned_on_iroha3_without_policy() {
-        assert!(
-            validate_consensus_mode_for_line(
-                BuildLine::Iroha3,
-                SumeragiConsensusMode::Permissioned,
-                None,
-                ConsensusPolicy::Any
+    fn npos_genesis_rejects_missing_seed() {
+        let error = generate_default(
+            GenesisBuilder::new_without_executor(
+                ChainId::from("missing-npos-seed"),
+                PathBuf::from("."),
+                iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                    iroha_crypto::Algorithm::Ed25519,
+                    iroha_crypto::Algorithm::Secp256k1,
+                    iroha_crypto::Algorithm::BlsNormal,
+                ])
+                .expect("explicit canonical genesis producer policy"),
             )
-            .is_ok()
-        );
+            .complete_for_test(),
+            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
+            None,
+            SumeragiConsensusMode::Npos,
+            None,
+            None,
+            crate::genesis::test_staking_policy(),
+        )
+        .expect_err("NPoS genesis without a seed must fail closed");
+        assert!(error.to_string().contains("VRF seed"));
     }
-
     #[test]
-    fn validate_consensus_mode_for_line_requires_npos_for_public_dataspace() {
-        let err = validate_consensus_mode_for_line(
-            BuildLine::Iroha3,
+    fn a_lane_policy_file_becomes_the_genesis_lane_policy() {
+        use iroha_data_model::sumeragi_lanes::{
+            SumeragiFixedLane, SumeragiLaneMember, SumeragiLaneRoute,
+        };
+        let mut committee = (7..=10)
+            .map(|seed| {
+                let key = iroha_crypto::KeyPair::from_seed(vec![seed; 32], Algorithm::BlsNormal);
+                SumeragiLaneMember {
+                    peer: iroha_model_base::peer::PeerId::new(key.public_key().clone()),
+                    pop: iroha_crypto::bls_normal_pop_prove(key.private_key()).expect("pop"),
+                }
+            })
+            .collect::<Vec<_>>();
+        committee.sort_by(|left, right| left.peer.cmp(&right.peer));
+        let policy = SumeragiLanePolicy {
+            da_layout: iroha_sumeragi::availability::recommended_data_availability_layout(),
+            anchor_freshness: 16,
+            max_merge_blocks: 32,
+            stall_window: 256,
+            lane_params: SumeragiParameters::default(),
+            fixed: vec![SumeragiFixedLane {
+                lane: iroha_model_base::topology::LaneId::new(2),
+                dataspace: iroha_model_base::topology::DataSpaceId::new(0),
+                committee,
+            }],
+            routes: vec![SumeragiLaneRoute {
+                lane: iroha_model_base::topology::LaneId::new(2),
+                account: None,
+                instruction: Some("Log".to_owned()),
+            }],
+            autoscale: None,
+        };
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("lanes.json");
+        fs::write(&path, norito::json::to_json(&policy).expect("json")).expect("write");
+        let loaded = load_lane_policy(&path).expect("a valid policy loads");
+        assert_eq!(loaded, policy);
+        let manifest = generate_default(
+            GenesisBuilder::new_without_executor(
+                ChainId::from("lanes"),
+                PathBuf::from("."),
+                iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                    iroha_crypto::Algorithm::Ed25519,
+                    iroha_crypto::Algorithm::Secp256k1,
+                    iroha_crypto::Algorithm::BlsNormal,
+                ])
+                .expect("explicit canonical genesis producer policy"),
+            )
+            .complete_for_test(),
+            iroha_test_samples::ALICE_KEYPAIR.public_key(),
+            None,
             SumeragiConsensusMode::Permissioned,
             None,
-            ConsensusPolicy::PublicDataspace,
+            None,
+            crate::genesis::test_staking_policy(),
         )
-        .expect_err("public dataspace should require npos");
-        assert!(
-            err.to_string().contains("public dataspace"),
-            "unexpected error: {err}"
+        .expect("generate genesis");
+        let manifest = append_lane_policy(manifest, loaded).expect("append the policy");
+        let parameters = manifest.effective_parameters().expect("parameters");
+        let custom = parameters
+            .custom()
+            .get(&SumeragiLanePolicy::parameter_id())
+            .expect("the policy parameter");
+        assert_eq!(
+            SumeragiLanePolicy::from_custom_parameter(custom),
+            Some(Ok(policy.clone()))
         );
+        // A committee member whose proof of possession does not verify is refused.
+        let mut forged = policy;
+        forged.fixed[0].committee[0].pop = vec![0; 96];
+        fs::write(&path, norito::json::to_json(&forged).expect("json")).expect("write");
+        assert!(load_lane_policy(&path).is_err());
     }
-
     #[test]
-    fn validate_consensus_mode_for_line_rejects_staged_cutover_on_iroha3() {
-        let err = validate_consensus_mode_for_line(
-            BuildLine::Iroha3,
-            SumeragiConsensusMode::Npos,
-            Some(SumeragiConsensusMode::Npos),
-            ConsensusPolicy::Any,
-        )
-        .expect_err("iroha3 should reject staged cutover");
-        assert!(
-            err.to_string().contains("staged consensus cutovers"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn validate_consensus_mode_for_line_allows_npos_on_iroha3() {
-        assert!(
-            validate_consensus_mode_for_line(
-                BuildLine::Iroha3,
-                SumeragiConsensusMode::Npos,
-                None,
-                ConsensusPolicy::PublicDataspace
+    fn generated_genesis_does_not_reregister_its_preseeded_authority() {
+        let manifest = generate_default(
+            GenesisBuilder::new_without_executor(
+                ChainId::from("authority-is-alice"),
+                PathBuf::from("."),
+                iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                    iroha_crypto::Algorithm::Ed25519,
+                    iroha_crypto::Algorithm::Secp256k1,
+                    iroha_crypto::Algorithm::BlsNormal,
+                ])
+                .expect("explicit canonical genesis producer policy"),
             )
-            .is_ok()
+            .complete_for_test(),
+            iroha_test_samples::ALICE_KEYPAIR.public_key(),
+            None,
+            SumeragiConsensusMode::Permissioned,
+            None,
+            None,
+            crate::genesis::test_staking_policy(),
+        )
+        .expect("generate genesis with Alice as the genesis authority");
+        assert!(
+            !manifest
+                .transactions()
+                .iter()
+                .flat_map(iroha_genesis::RawGenesisTx::instructions)
+                .any(|instruction| {
+                    instruction
+                        .as_any()
+                        .downcast_ref::<iroha_data_model::isi::RegisterBox>()
+                        .is_some_and(|register| {
+                            matches!(
+                                register,
+                                iroha_data_model::isi::RegisterBox::Account(account)
+                                    if account.object().id() == &*ALICE_ID
+                            )
+                        })
+                }),
+            "the fresh-node world pre-seeds the genesis authority account"
+        );
+    }
+    #[test]
+    fn generated_default_grants_privileges_only_to_supplied_authority() {
+        let manifest = generate_default(
+            GenesisBuilder::new_without_executor(
+                ChainId::from("default-global-reader"),
+                PathBuf::from("."),
+                iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                    iroha_crypto::Algorithm::Ed25519,
+                    iroha_crypto::Algorithm::Secp256k1,
+                    iroha_crypto::Algorithm::BlsNormal,
+                ])
+                .expect("explicit canonical genesis producer policy"),
+            )
+            .complete_for_test(),
+            SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key(),
+            None,
+            SumeragiConsensusMode::Permissioned,
+            None,
+            None,
+            crate::genesis::test_staking_policy(),
+        )
+        .expect("generate default genesis");
+        assert!(
+            grants_global_reader_to(
+                &manifest,
+                &AccountId::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone()),
+            ),
+            "the supplied bootstrap operator must receive the immutable global query root"
+        );
+        let authority = AccountId::new(SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone());
+        let grants = account_permission_grants(&manifest);
+        assert_eq!(grants.len(), 6);
+        assert!(grants.iter().all(|(account, _)| account == &authority));
+        assert!(
+            !manifest.instructions().any(|instruction| {
+                instruction
+                    .as_any()
+                    .downcast_ref::<RegisterBox>()
+                    .is_some_and(|register| {
+                        matches!(
+                            register,
+                            RegisterBox::Account(_) | RegisterBox::AssetDefinition(_)
+                        )
+                    })
+            }),
+            "default genesis must not inject fixture accounts or assets"
+        );
+        assert_first_release_hijiri_bootstrap(&manifest, "generated default genesis");
+    }
+    #[test]
+    fn checked_in_first_release_source_templates_seed_neutral_hijiri() {
+        let repository_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for relative_path in [
+            "defaults/genesis.template.json",
+            "defaults/kagami/iroha3-dev/genesis.template.json",
+            "defaults/kagami/iroha3-nexus/genesis.template.json",
+            "defaults/nexus/genesis.template.json",
+            "configs/soranexus/nexus/genesis.template.json",
+            "configs/soranexus/taira/genesis.template.json",
+            "crates/iroha_kagami/tests/fixtures/taira_nevo_v2/unsigned-genesis.template.json",
+        ] {
+            let path = repository_root.join(relative_path);
+            let unbound = RawGenesisTransaction::from_path(&path)
+                .expect("bounded source JSON must remain parseable before materialization");
+            assert_eq!(unbound.consensus_fingerprint(), None);
+            assert!(
+                unbound
+                    .validate_mode_specific_consensus_parameters()
+                    .is_err(),
+                "{relative_path} must require its explicit NPoS XOR selection"
+            );
+            assert!(
+                iroha_genesis::GenesisSourceTemplate::from_path(&path)
+                    .expect("read the original unbound source template")
+                    .materialize(None)
+                    .is_err(),
+                "{relative_path} must not materialize without its NPoS XOR selection"
+            );
+            let manifest = load_genesis_source_template_for_test(&repository_root, relative_path);
+            assert_first_release_hijiri_bootstrap(&manifest, relative_path);
+        }
+    }
+    #[test]
+    fn shipped_first_release_source_templates_name_an_intentional_global_reader() {
+        let repository_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for relative_path in [
+            "defaults/genesis.template.json",
+            "defaults/kagami/iroha3-dev/genesis.template.json",
+            "defaults/kagami/iroha3-nexus/genesis.template.json",
+            "defaults/nexus/genesis.template.json",
+            "configs/soranexus/nexus/genesis.template.json",
+            "configs/soranexus/taira/genesis.template.json",
+        ] {
+            let manifest = load_genesis_source_template_for_test(&repository_root, relative_path);
+            let grants = account_permission_grants(&manifest);
+            let set_parameters: Vec<_> = grants
+                .iter()
+                .filter(|(_, permission)| permission == &Permission::from(CanSetParameters))
+                .collect();
+            assert_eq!(
+                set_parameters.len(),
+                1,
+                "{relative_path} must name exactly one bootstrap parameter operator"
+            );
+            let set_hijiri_parameters: Vec<_> = grants
+                .iter()
+                .filter(|(_, permission)| permission == &Permission::from(CanSetHijiriParameters))
+                .collect();
+            assert_eq!(
+                set_hijiri_parameters.len(),
+                1,
+                "{relative_path} must name exactly one bootstrap Hijiri parameter operator"
+            );
+            assert_eq!(
+                set_hijiri_parameters[0].0, set_parameters[0].0,
+                "{relative_path} must preserve the existing parameter operator as the Hijiri bootstrap root"
+            );
+            let global_readers: Vec<_> = grants
+                .iter()
+                .filter(|(_, permission)| permission.name() == "CanReadAllLedgerData")
+                .collect();
+            assert_eq!(
+                global_readers.len(),
+                1,
+                "{relative_path} must name exactly one global reader root"
+            );
+            assert_eq!(
+                global_readers[0].1,
+                Permission::from(CanReadAllLedgerData),
+                "{relative_path} contains a malformed global reader grant"
+            );
+            assert_eq!(
+                global_readers[0].0, set_parameters[0].0,
+                "{relative_path} must grant global reads to its bootstrap parameter operator"
+            );
+        }
+    }
+    #[test]
+    fn shipped_taira_xor_uses_the_pinned_decimal_scale() {
+        let repository_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest = load_genesis_source_template_for_test(
+            &repository_root,
+            "configs/soranexus/taira/genesis.template.json",
+        );
+        let asset_definition_id =
+            AssetDefinitionId::parse_address_literal(TAIRA_XOR_ASSET_DEFINITION_ID)
+                .expect("parse pinned Taira XOR id");
+        let spec = manifest.instructions().find_map(|instruction| {
+            if let Some(register) = instruction
+                .as_any()
+                .downcast_ref::<Register<AssetDefinition>>()
+                && register.object.id == asset_definition_id
+            {
+                return Some(register.object.spec);
+            }
+            if let Some(iroha_data_model::isi::register::RegisterBox::AssetDefinition(register)) =
+                instruction
+                    .as_any()
+                    .downcast_ref::<iroha_data_model::isi::register::RegisterBox>()
+                && register.object.id == asset_definition_id
+            {
+                return Some(register.object.spec);
+            }
+            None
+        });
+
+        assert_eq!(
+            spec,
+            Some(NumericSpec::fractional(TAIRA_XOR_SCALE)),
+            "shipped Taira XOR must expose the same decimal scale consumed by wallets"
         );
     }
 }
-
 #[allow(clippy::too_many_arguments)]
 fn generate_synthetic(
     builder: GenesisBuilder,
     genesis_public_key: &PublicKey,
     ivm_gas_limit_per_block: Option<u64>,
     consensus_mode: SumeragiConsensusMode,
-    next_consensus_mode: Option<SumeragiConsensusMode>,
-    mode_activation_height: Option<u64>,
     domains: u64,
     accounts_per_domain: u64,
     asset_definitions_per_domain: u64,
     profile_defaults: Option<&ProfileDefaults>,
     profile_vrf_seed: Option<[u8; 32]>,
-    da_rbc_line: BuildLine,
+    staking_policy: PublicLaneStakingPolicy,
 ) -> color_eyre::Result<RawGenesisTransaction> {
     // Synthetic genesis extends the default one with additional transactions
     // describing synthetic domains and assets.
@@ -1618,37 +1322,35 @@ fn generate_synthetic(
         genesis_public_key,
         ivm_gas_limit_per_block,
         consensus_mode,
-        next_consensus_mode,
-        mode_activation_height,
         profile_defaults,
         profile_vrf_seed,
-        da_rbc_line,
+        staking_policy,
     )?;
     let mut builder = default_genesis.into_builder().next_transaction();
-
     for domain in 0..domains {
         let domain_id = DomainId::try_new(format!("domain_{domain}"), "universal")?;
         builder = builder.append_instruction(Register::domain(Domain::new(domain_id.clone())));
-
         let mut synthetic_asset_definitions = Vec::new();
         for asset_definition in 0..asset_definitions_per_domain {
             let asset_name_literal = format!("asset_{asset_definition}");
             let asset_name: Name = asset_name_literal.parse()?;
-            let asset_definition_id = AssetDefinitionId::new(domain_id.clone(), asset_name);
+            let asset_definition_id =
+                AssetDefinitionId::derive_from_components(domain_id.clone(), asset_name);
             synthetic_asset_definitions.push(asset_definition_id.clone());
-            builder = builder.append_instruction(Register::asset_definition(
-                AssetDefinition::new(asset_definition_id, NumericSpec::default())
-                    .with_name(asset_name_literal),
-            ));
+            builder = builder.append_instruction(Register::asset_definition(AssetDefinition::new(
+                asset_definition_id,
+                asset_name_literal,
+                NumericSpec::default(),
+                iroha_data_model::asset::AssetBalancePolicy::Global,
+                None,
+            )));
         }
-
         for _ in 0..accounts_per_domain {
             let (account_id, _account_keypair) = gen_account_in(&domain_id);
             builder =
                 builder.append_instruction(Register::account(Account::new(account_id.clone())));
-
             for asset_definition_id in &synthetic_asset_definitions {
-                let mint = Mint::asset_numeric(
+                let mint = Mint::asset_quantity(
                     13u32,
                     AssetId::new(asset_definition_id.clone(), account_id.clone()),
                 );
@@ -1656,106 +1358,93 @@ fn generate_synthetic(
             }
         }
     }
-
-    let manifest = builder.build_raw().with_consensus_mode(consensus_mode);
-    Ok(manifest.with_consensus_meta())
-}
-
-/// Resolve the build line from the binary name or `IROHA_BUILD_LINE` override.
-pub fn build_line_from_env() -> BuildLine {
-    const OVERRIDE_ENV: &str = "IROHA_BUILD_LINE";
-    if let Ok(val) = std::env::var(OVERRIDE_ENV) {
-        match val.to_ascii_lowercase().as_str() {
-            "iroha2" | "i2" | "2" => return BuildLine::Iroha2,
-            "iroha3" | "i3" | "3" => return BuildLine::Iroha3,
-            other => eprintln!(
-                "warning: {OVERRIDE_ENV}={other} is not a valid build line (expected iroha2/iroha3); falling back to binary name"
-            ),
-        }
-    }
-    BuildLine::from_bin_name(env!("CARGO_BIN_NAME"))
-}
-
-#[allow(dead_code)]
-fn apply_da_rbc_policy_for_line(params: &mut Parameters, line: BuildLine) {
-    params.sumeragi.da_enabled = line.is_iroha3();
+    let manifest = builder.build_raw()?.with_consensus_mode(consensus_mode);
+    manifest.with_consensus_meta()
 }
 
 #[cfg(test)]
-mod tests {
-    use std::io::BufWriter;
-
-    use iroha_data_model::isi::GrantBox;
-    use iroha_test_samples::SAMPLE_GENESIS_ACCOUNT_KEYPAIR;
-
+mod explicit_crypto_policy_tests {
     use super::*;
 
     #[test]
-    fn da_rbc_policy_tracks_build_line() {
-        let mut params = Parameters::default();
-        apply_da_rbc_policy_for_line(&mut params, BuildLine::Iroha3);
-        assert!(params.sumeragi.da_enabled);
-
-        let mut params_i2 = Parameters::default();
-        params_i2.sumeragi.da_enabled = true;
-        apply_da_rbc_policy_for_line(&mut params_i2, BuildLine::Iroha2);
-        assert!(!params_i2.sumeragi.da_enabled);
-    }
-
-    #[test]
-    fn profile_defaults_assign_chain_and_collectors() {
-        let dev = profile_defaults(GenesisProfile::Iroha3Dev);
-        assert_eq!(dev.chain_id, ChainId::from("iroha3-dev.local"));
-        assert_eq!(dev.chain_discriminant, None);
-        assert_eq!(dev.collectors_k, 1);
-        assert_eq!(dev.collectors_redundant_send_r, 1);
-
-        let taira = profile_defaults(GenesisProfile::Iroha3Taira);
-        assert_eq!(taira.chain_id, ChainId::from("iroha3-taira"));
-        assert_eq!(taira.chain_discriminant, Some(369));
-        assert_eq!(taira.collectors_k, 3);
-        assert_eq!(taira.collectors_redundant_send_r, 3);
-
-        let nexus = profile_defaults(GenesisProfile::Iroha3Nexus);
-        assert_eq!(nexus.chain_id, ChainId::from("iroha3-nexus"));
-        assert_eq!(nexus.chain_discriminant, Some(753));
-        assert_eq!(nexus.collectors_k, 5);
-        assert_eq!(nexus.collectors_redundant_send_r, 3);
-    }
-
-    #[test]
-    fn generated_genesis_grants_alice_soracloud_management_permission() {
-        let mut output = BufWriter::new(Vec::new());
-        Args {
-            profile: Some(GenesisProfile::Iroha3Dev),
-            chain_id: None,
-            vrf_seed_hex: None,
-            executor: None,
-            ivm_dir: PathBuf::from("."),
-            genesis_public_key: SAMPLE_GENESIS_ACCOUNT_KEYPAIR.public_key().clone(),
-            mode: None,
-            ivm_gas_limit_per_block: None,
-            consensus_mode: Some(ConsensusModeArg::Permissioned),
-            next_consensus_mode: None,
-            mode_activation_height: None,
-            crypto: CryptoArgs::default(),
-        }
-        .run(&mut output)
-        .expect("genesis generation should succeed");
-        output.flush().expect("flush generated manifest");
-        let manifest: RawGenesisTransaction =
-            norito::json::from_slice(&output.into_inner().expect("manifest bytes"))
-                .expect("generated manifest should parse");
-        let saw_permission = manifest.instructions().any(|instruction| {
-            let Some(GrantBox::Permission(grant)) = instruction.as_any().downcast_ref::<GrantBox>()
-            else {
-                return false;
-            };
-            grant.destination == *ALICE_ID && grant.object.name() == "CanManageSoracloud"
-        });
-        assert!(
-            saw_permission,
-            "generated genesis should grant ALICE_ID CanManageSoracloud"
+    fn npos_requires_explicit_bls_membership_without_rewriting_policy() {
+        let source = |members| {
+            GenesisBuilder::new_without_executor(
+                ChainId::from("explicit-npos-policy"),
+                ".",
+                CryptoAdmissionPolicyV1::new(members).expect("canonical authored list"),
+            )
+            .with_staking_policy(crate::genesis::test_staking_policy())
+            .expect("explicit fixture staking policy")
+            .with_sumeragi_context_parameters(SumeragiGenesisContextParameters::recommended())
+            .build_raw()
+            .expect("explicit source")
+        };
+        let absent = source(vec![Algorithm::Ed25519]);
+        assert!(validate_npos_crypto_policy(absent.clone(), SumeragiConsensusMode::Npos).is_err());
+        let permissioned =
+            validate_npos_crypto_policy(absent.clone(), SumeragiConsensusMode::Permissioned)
+                .unwrap();
+        assert_eq!(
+            permissioned.crypto_admission_policy(),
+            absent.crypto_admission_policy()
         );
+        let present = source(vec![Algorithm::BlsNormal]);
+        let validated =
+            validate_npos_crypto_policy(present.clone(), SumeragiConsensusMode::Npos).unwrap();
+        assert_eq!(
+            validated.crypto_admission_policy(),
+            present.crypto_admission_policy()
+        );
+        assert!(
+            !validated
+                .crypto_admission_policy()
+                .allows(Algorithm::Ed25519)
+        );
+    }
+
+    #[test]
+    fn generator_requires_explicit_policy_and_never_fills_in_control_algorithms() {
+        let key = iroha_crypto::KeyPair::from_seed(vec![0x75; 32], Algorithm::Ed25519);
+        let key_text = key.public_key().to_string();
+        let base = [
+            "generate",
+            "--ivm-dir",
+            ".",
+            "--genesis-public-key",
+            key_text.as_str(),
+        ];
+        assert!(Args::try_parse_from(base).is_err());
+        let mut args = base.to_vec();
+        args.extend(["--allowed-signing", "secp256k1"]);
+        let parsed = Args::try_parse_from(args).expect("explicit canonical algorithm option");
+        let policy = parsed
+            .crypto
+            .into_crypto_admission_policy()
+            .expect("explicit singleton policy");
+        assert_eq!(policy.allowed_algorithms(), &[Algorithm::Secp256k1]);
+        assert!(!policy.allows(Algorithm::Ed25519));
+        assert!(!policy.allows(Algorithm::BlsNormal));
+    }
+
+    #[test]
+    fn generator_rejects_empty_duplicate_or_reversed_lists_without_normalizing() {
+        for allowed_signing in [
+            vec![],
+            vec![Algorithm::Ed25519, Algorithm::Ed25519],
+            vec![Algorithm::Secp256k1, Algorithm::Ed25519],
+        ] {
+            assert!(
+                CryptoArgs { allowed_signing }
+                    .into_crypto_admission_policy()
+                    .is_err()
+            );
+        }
+        let policy = CryptoArgs {
+            allowed_signing: Algorithm::ALL.to_vec(),
+        }
+        .into_crypto_admission_policy()
+        .expect("canonical registry independent of local backend");
+        assert_eq!(policy.allowed_algorithms(), Algorithm::ALL);
     }
 }

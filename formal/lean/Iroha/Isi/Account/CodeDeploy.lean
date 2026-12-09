@@ -1,0 +1,91 @@
+import Iroha.Isi.Account.CodeDeployRotate
+
+/-! Atomic direct deployment with a checked comparison on both the deployment nonce and the
+prior live alias target. The marker is updated only after every nested operation succeeds. -/
+namespace Iroha.Isi.Account.Deploy
+
+def exec (e : Environment) (who : AccountId) (i : Input) : Prog State Unit := do
+  let w ← view
+  require (w.ledger.account who) .notFound
+  Alias.readResult (guardedNamespace e w.fam i.addr)
+  let n ← Alias.readResult (nonce e w.fam who)
+  require (n == i.nonce) .malformed
+  require (n < Code.u64Max) .arithmetic
+  let p ← Alias.readResult (preflight e who i w)
+  ensureSubject who i p
+  rotate e who i p
+  let t ← view
+  require (t.ledger.account who) .notFound
+  setFam (writeNonce t.fam who (n+1))
+
+def Accepted (e : Environment) (who : AccountId) (i : Input) (w t : World State) : Prop :=
+  w.ledger.account who ∧ guardedNamespace e w.fam i.addr = .ok () ∧ nonce e w.fam who = .ok i.nonce ∧
+    i.nonce < Code.u64Max ∧ ∃ p, preflight e who i w = .ok p ∧ ∃ m r,
+      HasSubject who i p w m ∧ Rotated e who i p m r ∧ r.ledger.account who ∧
+      t = {r with fam := writeNonce r.fam who (i.nonce+1)}
+
+theorem ok_iff (e who i w t) : (exec e who i).run w = .ok ((),t) ↔ Accepted e who i w t := by
+  have hu (q : Alias.Check Unit) (u : Unit) (v z : World State) :
+      (Alias.readResult q).run v = .ok (u,z) ↔ q = .ok () ∧ z = v := Alias.readResult_ok .. 
+  have hs (a i p) (u : Unit) (v z : World State) :
+      (ensureSubject a i p).run v = .ok (u,z) ↔ HasSubject a i p v z := ensure_iff ..
+  have hr (env a i p) (u : Unit) (v z : World State) :
+      (rotate env a i p).run v = .ok (u,z) ↔ Rotated env a i p v z := rotate_ok ..
+  isi_ok [exec,Accepted,hu,Alias.readResult_ok,hs,hr]
+  all_goals grind
+
+theorem within (e who i) : (exec e who i).Within bounds := by
+  unfold exec
+  effects [Alias.readResult_within,ensure_within,rotate_within]
+
+theorem authority (e who i w t) (h : (exec e who i).run w = .ok ((),t)) :
+    w.ledger.account who ∧ ContractAlias.manage (aliasWorld w) who i.name = .ok () := by
+  obtain ⟨ha,_,_,_,p,hp,_⟩ := (ok_iff ..).mp h
+  refine ⟨ha,?_⟩
+  unfold preflight at hp
+  cases managed : ContractAlias.manage (aliasWorld w) who i.name with
+  | ok _ => rfl
+  | error err =>
+    cases hr : priorTarget e who i w <;> simp [hr,managed,Bind.bind,Except.bind] at hp
+
+theorem supply (e who i w t) (h : (exec e who i).run w = .ok ((),t)) :
+    t.ledger.supply = w.ledger.supply := (within e who i).supply_eq rfl rfl rfl h
+
+theorem balances (e who i w t) (run : (exec e who i).run w = .ok ((),t))
+    (keys : List AssetKey) (nd : keys.Nodup)
+    (allKeys : ∀ k ∈ touchedKeys ((exec e who i).trace w), k ∈ keys)
+    (backed : w.ledger.Backed keys) (d : AssetDefId) :
+    t.ledger.total d keys = w.ledger.total d keys :=
+  (within e who i).total_eq rfl rfl rfl run nd allKeys backed d
+
+theorem advances (e who i w t) (h : (exec e who i).run w = .ok ((),t)) :
+    nonce e w.fam who = .ok i.nonce ∧ nonce e t.fam who = .ok (i.nonce+1) := by
+  obtain ⟨_,_,hn,hmax,_,_,_,r,_,_,_,rfl⟩ := (ok_iff ..).mp h
+  exact ⟨hn,read_written e r.fam who (i.nonce+1) (by omega)⟩
+
+theorem no_replay (e who i w t) (h : (exec e who i).run w = .ok ((),t)) (other : Input)
+    (old : other.nonce = i.nonce) (u : World State) : (exec e who other).run t ≠ .ok ((),u) := by
+  intro again
+  have h₁ := (advances e who i w t h).2
+  have h₂ := (advances e who other t u again).1
+  rw [h₁, old] at h₂
+  simp at h₂
+
+isi "iroha.instruction.v1::smart_contract_code::CommitContractDeployment" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::CommitContractDeployment",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub fn protected_contract_namespaces(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub fn validate_protected_contract_namespaces(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn ensure_contract_subject_binding(",
+    "crates/iroha_core/src/smartcontracts/code.rs::pub(crate) fn new_direct(address:",
+    "crates/iroha_data_model/src/smart_contract.rs::pub fn direct(deployer:",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::fn activate_contract_instance_authorized(",
+    "crates/iroha_core/src/smartcontracts/isi/world.rs::impl Execute for scode::DeactivateContractInstance",
+    "crates/iroha_core/src/smartcontracts/isi/domain/asset_alias_scope.rs::impl Execute for SetContractAlias"]
+  model := exec
+  characterization := [ok_iff]
+  effects := [within]
+  authority := [authority]
+  conservation := [supply,balances]
+  invariant := [advances,no_replay]
+
+end Iroha.Isi.Account.Deploy

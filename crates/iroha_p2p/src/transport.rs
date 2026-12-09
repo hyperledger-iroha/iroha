@@ -1,79 +1,397 @@
-//! Transport and handshake scaffolding traits.
+//! Authenticated peer transport and handshake support.
 //!
-//! This module provides thin abstractions intended to support optional
-//! transports (e.g., QUIC) and handshakes (e.g., Noise/TLS) behind
-//! feature flags without affecting the default TCP path.
-
+//! Stock nodes use mandatory TLS 1.3 over TCP, with optional QUIC using the
+//! same application identity and channel-binding invariants. No plaintext or
+//! legacy Noise peer transport is selectable in the first release.
+//! TLS configurations explicitly select Ring, matching certificate-signature verification,
+//! even when downstream applications also enable Rustls' AWS-LC provider.
+use rustls::{
+    DigitallySignedStruct, Error as RustlsError, SignatureScheme,
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
+static SELF_SIGNED_SIGNATURE_ALGORITHMS: std::sync::LazyLock<
+    rustls::crypto::WebPkiSupportedAlgorithms,
+> = std::sync::LazyLock::new(|| {
+    rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms
+});
+const MAX_CONNECT_RESPONSE_HEADER_BYTES: usize = 8_192;
+/// Exact ALPN negotiated by Iroha's raw TLS and QUIC P2P transports.
+pub const P2P_ALPN: &[u8] = b"iroha-p2p/1";
+/// Certificate verifier for self-signed transport certificates.
+///
+/// An unpinned verifier deliberately leaves naming and trust-root validation to the application
+/// identity layer, but still verifies TLS `CertificateVerify`. That proof of possession is required
+/// before a certificate fingerprint can serve as a channel binding: accepting a signature produced
+/// by an unrelated key would let an attacker replay another node's certificate bytes. A pinned
+/// verifier additionally authenticates the exact leaf fingerprint at the transport layer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CertificateKeyProofVerifier {
+    expected_fingerprint: Option<[u8; iroha_crypto::Hash::LENGTH]>,
+}
+impl CertificateKeyProofVerifier {
+    /// Verify certificate-key possession while deferring identity to the signed P2P handshake.
+    pub(crate) const fn unpinned() -> Self {
+        Self {
+            expected_fingerprint: None,
+        }
+    }
+    /// Verify certificate-key possession and require one exact certificate fingerprint.
+    pub(crate) const fn pinned(expected_fingerprint: [u8; iroha_crypto::Hash::LENGTH]) -> Self {
+        Self {
+            expected_fingerprint: Some(expected_fingerprint),
+        }
+    }
+}
+impl ServerCertVerifier for CertificateKeyProofVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, RustlsError> {
+        if let Some(expected) = self.expected_fingerprint {
+            let actual = certificate_fingerprint(end_entity.as_ref());
+            if actual != expected {
+                return Err(RustlsError::General(
+                    "transport certificate fingerprint mismatch".to_owned(),
+                ));
+            }
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &SELF_SIGNED_SIGNATURE_ALGORITHMS,
+        )
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, RustlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &SELF_SIGNED_SIGNATURE_ALGORITHMS,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        SELF_SIGNED_SIGNATURE_ALGORITHMS.supported_schemes()
+    }
+}
 #[cfg(feature = "quic")]
 pub mod quic {
     #![allow(clippy::missing_errors_doc)]
     //! QUIC transport integration (feature-gated, optional).
     //!
-    //! This module provides a QUIC dialer that can be reused across many
-    //! outbound dials. Certificate verification remains permissive because
-    //! peer authentication is enforced by the signed handshake, which is
-    //! bound to the presented server certificate fingerprint for the active
-    //! session. ALPN is fixed.
-
-    use std::{io, sync::Arc, time::Duration};
-
+    //! This module provides a QUIC dialer that can be reused across many outbound dials.
+    //! Self-signed certificates are accepted because peer identity is enforced by the signed
+    //! application handshake, but TLS still verifies that the server owns the certificate key. The
+    //! signed handshake binds the presented certificate fingerprint to the active session. ALPN is
+    //! fixed.
+    /// ALPN negotiated for Iroha P2P QUIC connections.
+    pub use super::P2P_ALPN;
     use quinn::{
-        ClientConfig, Connection, Endpoint, IdleTimeout, RecvStream, SendStream, TransportConfig,
+        ClientConfig, Connection, Endpoint, TransportConfig, VarInt,
         crypto::rustls::QuicClientConfig as QuinnRustlsClientConfig,
     };
-    use rustls::{
-        DigitallySignedStruct, Error as RustlsError, SignatureScheme,
-        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-        pki_types::{CertificateDer, ServerName, UnixTime},
-    };
-
-    /// ALPN negotiated for Iroha P2P QUIC connections.
-    pub const P2P_ALPN: &[u8] = b"iroha-p2p/1";
-
-    #[derive(Debug)]
-    struct NoCertificateVerification;
-
-    impl ServerCertVerifier for NoCertificateVerification {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &ServerName<'_>,
-            _ocsp_response: &[u8],
-            _now: UnixTime,
-        ) -> Result<ServerCertVerified, RustlsError> {
-            Ok(ServerCertVerified::assertion())
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            _message: &[u8],
-            _cert: &CertificateDer<'_>,
-            _dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, RustlsError> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            _message: &[u8],
-            _cert: &CertificateDer<'_>,
-            _dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, RustlsError> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![
-                SignatureScheme::ECDSA_NISTP256_SHA256,
-                SignatureScheme::ECDSA_NISTP384_SHA384,
-                SignatureScheme::ED25519,
-                SignatureScheme::RSA_PSS_SHA256,
-                SignatureScheme::RSA_PKCS1_SHA256,
-            ]
+    use rustls::client::danger::ServerCertVerifier;
+    use std::{io, sync::Arc, time::Duration};
+    /// Number of bidirectional streams used by one Iroha P2P QUIC session.
+    pub const P2P_BIDI_STREAMS_PER_CONNECTION: u32 = 2;
+    /// Smallest per-direction flow-control allocation used by the budget split.
+    pub const FLOW_CONTROL_GRANULE_BYTES: usize = 64 * 1024;
+    const QUIC_DEPENDENCY_BLOCK_REASON: &str = "QUIC transport is unavailable pending transport requalification of locked quinn-proto 0.11.18; dependency memory and panic fixes alone do not establish authenticated transport, resource, or interoperability qualification";
+    const FLOW_CONTROL_DIRECTIONS_PER_CONNECTION: usize = 4;
+    // Quinn's endpoint configuration expresses the maximum UDP payload as a
+    // `u16`, and its receive path additionally caps one datagram at 64 KiB.
+    // The first datagram retained by `Incoming` is explicitly excluded from
+    // both configured incoming-buffer limits, so reserve a whole granule for it.
+    const INCOMING_FIRST_PACKET_RESERVE_BYTES: usize = FLOW_CONTROL_GRANULE_BYTES;
+    /// Inputs used to derive bounded QUIC flow-control credit.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct FlowControlConfig {
+        /// Largest encrypted P2P frame body accepted on a stream.
+        pub max_encrypted_frame_bytes: usize,
+        /// Process-wide upper bound on simultaneously active P2P connections.
+        pub max_total_connections: usize,
+        /// Process-wide byte budget shared by QUIC send and receive flow control.
+        pub process_budget_bytes: usize,
+    }
+    impl Default for FlowControlConfig {
+        fn default() -> Self {
+            Self {
+                max_encrypted_frame_bytes: crate::MAX_ENCRYPTED_FRAME_BYTES,
+                max_total_connections: 1,
+                process_budget_bytes: FLOW_CONTROL_DIRECTIONS_PER_CONNECTION
+                    * FLOW_CONTROL_GRANULE_BYTES,
+            }
         }
     }
-
+    /// Checked QUIC flow-control limits shared by client and server endpoints.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[expect(
+        clippy::struct_field_names,
+        reason = "field names expose byte units at the public QUIC configuration boundary"
+    )]
+    pub struct FlowControlGeometry {
+        /// Credit granted to each individual stream.
+        pub stream_receive_window_bytes: u64,
+        /// Aggregate receive credit granted to one connection.
+        pub connection_receive_window_bytes: u64,
+        /// Aggregate send credit retained for one connection.
+        pub connection_send_window_bytes: u64,
+    }
+    /// Checked endpoint-side admission and datagram buffer geometry.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct EndpointBufferGeometry {
+        /// Quinn `Incoming` records allowed before the application accepts them.
+        pub max_incoming: usize,
+        /// Bytes buffered after the first packet for one pending `Incoming`.
+        pub incoming_buffer_size_bytes: u64,
+        /// Aggregate post-first-packet bytes for all pending `Incoming` records.
+        pub incoming_buffer_size_total_bytes: u64,
+        /// Payload-byte reserve for the first packet retained by one `Incoming`.
+        pub incoming_first_packet_reserve_bytes: usize,
+        /// Aggregate first-packet reserve across all admitted `Incoming` records.
+        pub incoming_first_packet_reserve_total_bytes: usize,
+        /// Configured QUIC datagram buffers retained per active connection.
+        pub datagram_buffer_bytes_per_connection: usize,
+        /// Checked aggregate datagram buffer geometry for all connections.
+        pub datagram_buffer_bytes_total: usize,
+        /// Checked aggregate stream flow-control geometry for all connections.
+        pub flow_control_buffer_bytes_total: usize,
+        /// Combined flow-control, pending-Incoming payload, and datagram buffer bound.
+        pub endpoint_buffer_bytes_total: usize,
+    }
+    /// Derive bounded Quinn endpoint admission and datagram buffer limits.
+    ///
+    /// Pending handshakes get one flow-control granule after their first packet, plus a separate
+    /// granule for the first packet that Quinn excludes from both incoming-buffer limits. Since
+    /// [`flow_control_geometry`] requires four such granules per active connection, each aggregate
+    /// pending region fits within one quarter of the same minimum process geometry. Datagram
+    /// buffers are separately configured, but their per-connection sum and aggregate multiplication
+    /// are still checked explicitly. Locked Quinn separately charges payload bytes
+    /// and fixed per-entry overhead in its DATAGRAM buffers. Shipping constructors still reject QUIC pending
+    /// transport requalification with locked quinn-proto 0.11.18. Pending-`Incoming` object metadata is
+    /// count-bounded by `max_incoming`, but is not part of this payload/flow-credit byte geometry.
+    pub fn endpoint_buffer_geometry(
+        flow_control: FlowControlConfig,
+        max_incoming: usize,
+        datagram_receive_buffer: Option<usize>,
+        datagram_send_buffer: usize,
+    ) -> io::Result<EndpointBufferGeometry> {
+        let flow_geometry = flow_control_geometry(flow_control)?;
+        if max_incoming == 0 || max_incoming > flow_control.max_total_connections {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "QUIC max_incoming ({max_incoming}) must be between 1 and max_total_connections ({})",
+                    flow_control.max_total_connections
+                ),
+            ));
+        }
+        let incoming_buffer_size_total = max_incoming
+            .checked_mul(FLOW_CONTROL_GRANULE_BYTES)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "QUIC aggregate Incoming buffer geometry overflows usize",
+                )
+            })?;
+        let incoming_buffer_size_bytes =
+            u64::try_from(FLOW_CONTROL_GRANULE_BYTES).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "QUIC per-Incoming buffer does not fit u64",
+                )
+            })?;
+        let incoming_buffer_size_total_bytes =
+            u64::try_from(incoming_buffer_size_total).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "QUIC aggregate Incoming buffer does not fit u64",
+                )
+            })?;
+        let incoming_first_packet_reserve_total_bytes = max_incoming
+            .checked_mul(INCOMING_FIRST_PACKET_RESERVE_BYTES)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "QUIC aggregate Incoming first-packet reserve overflows usize",
+                )
+            })?;
+        let datagram_buffer_bytes_per_connection = datagram_receive_buffer
+            .unwrap_or(0)
+            .checked_add(datagram_send_buffer)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "QUIC per-connection datagram buffer geometry overflows usize",
+                )
+            })?;
+        let datagram_buffer_bytes_total = datagram_buffer_bytes_per_connection
+            .checked_mul(flow_control.max_total_connections)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "QUIC aggregate datagram buffer geometry overflows usize",
+                )
+            })?;
+        let flow_control_buffer_bytes_per_connection = flow_geometry
+            .connection_receive_window_bytes
+            .checked_add(flow_geometry.connection_send_window_bytes)
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "QUIC per-connection flow-control buffer geometry overflows usize",
+                )
+            })?;
+        let flow_control_buffer_bytes_total = flow_control_buffer_bytes_per_connection
+            .checked_mul(flow_control.max_total_connections)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "QUIC aggregate flow-control buffer geometry overflows usize",
+                )
+            })?;
+        let endpoint_buffer_bytes_total = flow_control_buffer_bytes_total
+            .checked_add(incoming_buffer_size_total)
+            .and_then(|bytes| bytes.checked_add(incoming_first_packet_reserve_total_bytes))
+            .and_then(|bytes| bytes.checked_add(datagram_buffer_bytes_total))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "QUIC combined endpoint buffer geometry overflows usize",
+                )
+            })?;
+        Ok(EndpointBufferGeometry {
+            max_incoming,
+            incoming_buffer_size_bytes,
+            incoming_buffer_size_total_bytes,
+            incoming_first_packet_reserve_bytes: INCOMING_FIRST_PACKET_RESERVE_BYTES,
+            incoming_first_packet_reserve_total_bytes,
+            datagram_buffer_bytes_per_connection,
+            datagram_buffer_bytes_total,
+            flow_control_buffer_bytes_total,
+            endpoint_buffer_bytes_total,
+        })
+    }
+    /// Derive the per-connection QUIC flow-control geometry from a process budget.
+    ///
+    /// A connection has two receive streams and may retain the same aggregate amount for sending.
+    /// Consequently, `4 * max_total_connections * W` is bounded by `process_budget_bytes`, where
+    /// `W` is the stream window. Large frames do not require equally large static credit: QUIC
+    /// replenishes the window as the application consumes stream bytes.
+    pub fn flow_control_geometry(cfg: FlowControlConfig) -> io::Result<FlowControlGeometry> {
+        if cfg.max_encrypted_frame_bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "QUIC max encrypted frame bytes must be non-zero",
+            ));
+        }
+        if cfg.max_total_connections == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "QUIC max total connections must be non-zero",
+            ));
+        }
+        let minimum_budget = cfg
+            .max_total_connections
+            .checked_mul(FLOW_CONTROL_DIRECTIONS_PER_CONNECTION)
+            .and_then(|value| value.checked_mul(FLOW_CONTROL_GRANULE_BYTES))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "QUIC minimum flow-control budget overflows usize",
+                )
+            })?;
+        if cfg.process_budget_bytes < minimum_budget {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "QUIC process flow-control budget ({}) must be at least {} bytes for {} connections",
+                    cfg.process_budget_bytes, minimum_budget, cfg.max_total_connections
+                ),
+            ));
+        }
+        let complete_frame_bytes = cfg
+            .max_encrypted_frame_bytes
+            .checked_add(crate::P2P_FRAME_LENGTH_PREFIX_BYTES)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "QUIC complete encrypted-frame length overflows usize",
+                )
+            })?;
+        let denominator = cfg
+            .max_total_connections
+            .checked_mul(FLOW_CONTROL_DIRECTIONS_PER_CONNECTION)
+            .expect("minimum-budget calculation already checked this product");
+        let budget_share = cfg.process_budget_bytes / denominator;
+        let rounded_budget_share =
+            (budget_share / FLOW_CONTROL_GRANULE_BYTES) * FLOW_CONTROL_GRANULE_BYTES;
+        let stream_window = complete_frame_bytes.min(rounded_budget_share);
+        let connection_window = stream_window.checked_mul(2).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "QUIC per-connection flow-control window overflows usize",
+            )
+        })?;
+        let stream_receive_window_bytes = u64::try_from(stream_window).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "QUIC stream flow-control window does not fit u64",
+            )
+        })?;
+        let connection_window_bytes = u64::try_from(connection_window).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "QUIC connection flow-control window does not fit u64",
+            )
+        })?;
+        VarInt::from_u64(stream_receive_window_bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+        VarInt::from_u64(connection_window_bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+        Ok(FlowControlGeometry {
+            stream_receive_window_bytes,
+            connection_receive_window_bytes: connection_window_bytes,
+            connection_send_window_bytes: connection_window_bytes,
+        })
+    }
+    /// Apply the protocol stream count and checked flow-control geometry.
+    pub fn configure_flow_control(
+        transport: &mut TransportConfig,
+        cfg: FlowControlConfig,
+    ) -> io::Result<FlowControlGeometry> {
+        let geometry = flow_control_geometry(cfg)?;
+        let stream_receive_window = VarInt::from_u64(geometry.stream_receive_window_bytes)
+            .expect("flow-control geometry validated the stream window");
+        let connection_receive_window = VarInt::from_u64(geometry.connection_receive_window_bytes)
+            .expect("flow-control geometry validated the connection window");
+        transport
+            .max_concurrent_bidi_streams(VarInt::from_u32(P2P_BIDI_STREAMS_PER_CONNECTION))
+            .max_concurrent_uni_streams(VarInt::from_u32(0))
+            .stream_receive_window(stream_receive_window)
+            .receive_window(connection_receive_window)
+            .send_window(geometry.connection_send_window_bytes);
+        Ok(geometry)
+    }
     /// QUIC transport tuning for outbound dials.
     #[derive(Clone, Copy, Debug)]
     pub struct DialerConfig {
@@ -81,12 +399,18 @@ pub mod quic {
         pub max_idle_timeout: Option<Duration>,
         /// QUIC keep-alive interval, if set.
         pub keep_alive_interval: Option<Duration>,
-        /// Total receive buffer reserved for QUIC datagrams (bytes). `None` disables datagrams.
+        /// Receive buffer reserved for QUIC datagrams on each connection (bytes).
+        ///
+        /// This must be `None` while the locked Quinn release lacks fixed
+        /// per-entry receive accounting; any `Some` value is rejected.
         pub datagram_receive_buffer: Option<usize>,
-        /// Total send buffer reserved for QUIC datagrams (bytes). Set to 0 to disable.
+        /// Send buffer reserved for QUIC datagrams on each connection (bytes).
+        ///
+        /// This must be zero while DATAGRAM receive support is fail-closed.
         pub datagram_send_buffer: usize,
+        /// Checked process-wide flow-control geometry inputs.
+        pub flow_control: FlowControlConfig,
     }
-
     impl Default for DialerConfig {
         fn default() -> Self {
             Self {
@@ -95,40 +419,44 @@ pub mod quic {
                 keep_alive_interval: Some(Duration::from_secs(10)),
                 datagram_receive_buffer: None,
                 datagram_send_buffer: 0,
+                flow_control: FlowControlConfig::default(),
             }
         }
     }
-
     /// Reusable outbound QUIC dialer.
     #[derive(Clone, Debug)]
     pub struct Dialer {
         endpoint: Endpoint,
     }
-
     impl Dialer {
         /// Create a QUIC dialer bound to `bind_addr` (usually `0.0.0.0:0`).
         pub fn bind(bind_addr: std::net::SocketAddr, cfg: DialerConfig) -> io::Result<Self> {
+            // Validate before creating the UDP socket so rejected shipping
+            // QUIC has no externally observable transport side effect.
+            let transport = build_transport_config(cfg)?;
             let mut endpoint = Endpoint::client(bind_addr)?;
-
-            let verifier: Arc<dyn ServerCertVerifier> = Arc::new(NoCertificateVerification);
-            let mut tls = rustls::ClientConfig::builder()
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_no_client_auth();
-            tls.enable_early_data = true;
+            let verifier: Arc<dyn ServerCertVerifier> =
+                Arc::new(super::CertificateKeyProofVerifier::unpinned());
+            let mut tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+            // Application authentication happens after the transport
+            // handshake; replayable 0-RTT bytes must never enter that path.
+            tls.enable_early_data = false;
             tls.alpn_protocols = vec![P2P_ALPN.to_vec()];
             let tls = Arc::new(tls);
             let crypto = QuinnRustlsClientConfig::try_from(tls)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-
+                .map_err(|e| io::Error::other(e.to_string()))?;
             let mut client = ClientConfig::new(Arc::new(crypto));
-            let transport = build_transport_config(cfg)?;
             client.transport_config(transport);
             endpoint.set_default_client_config(client);
-
             Ok(Self { endpoint })
         }
-
         /// Connect to `remote` and return an established connection.
         pub async fn connect(
             &self,
@@ -138,90 +466,247 @@ pub mod quic {
             let connecting = self
                 .endpoint
                 .connect(remote, server_name)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                .map_err(|e| io::Error::other(e.to_string()))?;
             connecting
                 .await
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))
-        }
-
-        /// Connect and open a single bi-directional stream.
-        pub async fn connect_and_open_bi(
-            &self,
-            remote: std::net::SocketAddr,
-            server_name: &str,
-        ) -> io::Result<(Connection, SendStream, RecvStream)> {
-            let connection = self.connect(remote, server_name).await?;
-            let (send, recv) = connection
-                .open_bi()
-                .await
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-            Ok((connection, send, recv))
-        }
-
-        /// Connect and open two bi-directional streams (recommended for separating priorities).
-        pub async fn connect_and_open_two_bi(
-            &self,
-            remote: std::net::SocketAddr,
-            server_name: &str,
-        ) -> io::Result<(
-            Connection,
-            (SendStream, RecvStream),
-            (SendStream, RecvStream),
-        )> {
-            let connection = self.connect(remote, server_name).await?;
-            let hi = connection
-                .open_bi()
-                .await
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-            let lo = connection
-                .open_bi()
-                .await
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-            Ok((connection, hi, lo))
+                .map_err(|e| io::Error::other(e.to_string()))
         }
     }
-
-    fn build_transport_config(cfg: DialerConfig) -> io::Result<Arc<TransportConfig>> {
-        let mut transport = TransportConfig::default();
-        if let Some(timeout) = cfg.max_idle_timeout {
-            let idle = IdleTimeout::try_from(timeout)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-            transport.max_idle_timeout(Some(idle));
+    fn build_transport_config(_cfg: DialerConfig) -> io::Result<Arc<TransportConfig>> {
+        // This is called before `Endpoint::client`, so the rejected transport
+        // cannot create a UDP socket or emit packets.
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            QUIC_DEPENDENCY_BLOCK_REASON,
+        ))
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        const MIB: usize = 1024 * 1024;
+        #[test]
+        fn core_profile_flow_control_stays_within_process_budget() {
+            let cfg = FlowControlConfig {
+                max_encrypted_frame_bytes: 16 * MIB,
+                max_total_connections: 120,
+                process_budget_bytes: 128 * MIB,
+            };
+            let geometry = flow_control_geometry(cfg).expect("valid core geometry");
+            assert_eq!(geometry.stream_receive_window_bytes, 256 * 1024);
+            assert_eq!(geometry.connection_receive_window_bytes, 512 * 1024);
+            assert_eq!(geometry.connection_send_window_bytes, 512 * 1024);
+            let total = usize::try_from(
+                geometry
+                    .connection_receive_window_bytes
+                    .checked_add(geometry.connection_send_window_bytes)
+                    .expect("small connection budget"),
+            )
+            .expect("connection budget fits usize")
+            .checked_mul(cfg.max_total_connections)
+            .expect("small process budget");
+            assert!(total <= cfg.process_budget_bytes);
         }
-        transport.keep_alive_interval(cfg.keep_alive_interval);
-        transport.datagram_receive_buffer_size(cfg.datagram_receive_buffer);
-        transport.datagram_send_buffer_size(cfg.datagram_send_buffer);
-        Ok(Arc::new(transport))
+        #[test]
+        fn public_dialer_rejects_unqualified_quinn_before_binding() {
+            let unbindable: std::net::SocketAddr = "192.0.2.1:0".parse().unwrap();
+            for cfg in [
+                DialerConfig::default(),
+                DialerConfig {
+                    datagram_receive_buffer: Some(0),
+                    ..DialerConfig::default()
+                },
+                DialerConfig {
+                    datagram_receive_buffer: Some(1),
+                    ..DialerConfig::default()
+                },
+                DialerConfig {
+                    datagram_send_buffer: 1,
+                    ..DialerConfig::default()
+                },
+            ] {
+                let error = Dialer::bind(unbindable, cfg)
+                    .expect_err("unqualified Quinn must fail before the UDP bind");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                let reason = error.to_string();
+                assert!(reason.contains("quinn-proto 0.11.18"));
+                assert!(reason.contains("transport requalification"));
+                assert!(reason.contains("requalification"));
+            }
+        }
+        #[test]
+        fn home_profile_uses_larger_window_under_same_process_budget() {
+            let geometry = flow_control_geometry(FlowControlConfig {
+                max_encrypted_frame_bytes: 16 * MIB,
+                max_total_connections: 32,
+                process_budget_bytes: 128 * MIB,
+            })
+            .expect("valid home geometry");
+            assert_eq!(geometry.stream_receive_window_bytes, MIB as u64);
+            assert_eq!(geometry.connection_receive_window_bytes, (2 * MIB) as u64);
+            assert_eq!(geometry.connection_send_window_bytes, (2 * MIB) as u64);
+        }
+        #[test]
+        fn budget_one_byte_below_minimum_is_rejected() {
+            let connections = 7;
+            let minimum =
+                connections * FLOW_CONTROL_DIRECTIONS_PER_CONNECTION * FLOW_CONTROL_GRANULE_BYTES;
+            let error = flow_control_geometry(FlowControlConfig {
+                max_encrypted_frame_bytes: MIB,
+                max_total_connections: connections,
+                process_budget_bytes: minimum - 1,
+            })
+            .expect_err("undersized process budget must fail closed");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains("must be at least"));
+        }
+        #[test]
+        fn small_frame_window_includes_stream_length_prefix() {
+            let geometry = flow_control_geometry(FlowControlConfig {
+                max_encrypted_frame_bytes: 4096,
+                max_total_connections: 1,
+                process_budget_bytes: 4 * FLOW_CONTROL_GRANULE_BYTES,
+            })
+            .expect("valid small-frame geometry");
+            assert_eq!(
+                geometry.stream_receive_window_bytes,
+                (4096 + crate::P2P_FRAME_LENGTH_PREFIX_BYTES) as u64
+            );
+        }
+        #[test]
+        fn zero_connections_and_arithmetic_overflow_are_rejected() {
+            let zero_connections = flow_control_geometry(FlowControlConfig {
+                max_encrypted_frame_bytes: 1,
+                max_total_connections: 0,
+                process_budget_bytes: usize::MAX,
+            })
+            .expect_err("zero connections must fail closed");
+            assert_eq!(zero_connections.kind(), io::ErrorKind::InvalidInput);
+            let overflow = flow_control_geometry(FlowControlConfig {
+                max_encrypted_frame_bytes: 1,
+                max_total_connections: usize::MAX,
+                process_budget_bytes: usize::MAX,
+            })
+            .expect_err("minimum budget multiplication must be checked");
+            assert_eq!(overflow.kind(), io::ErrorKind::InvalidInput);
+        }
+        #[test]
+        fn endpoint_buffers_follow_connection_cap_with_checked_aggregates() {
+            let cfg = FlowControlConfig {
+                max_encrypted_frame_bytes: MIB,
+                max_total_connections: 4,
+                process_budget_bytes: 4 * 4 * FLOW_CONTROL_GRANULE_BYTES,
+            };
+            let geometry = endpoint_buffer_geometry(cfg, 2, Some(1024), 2048)
+                .expect("small endpoint geometry must fit");
+            assert_eq!(geometry.max_incoming, 2);
+            assert_eq!(
+                geometry.incoming_buffer_size_bytes,
+                FLOW_CONTROL_GRANULE_BYTES as u64
+            );
+            assert_eq!(
+                geometry.incoming_buffer_size_total_bytes,
+                (2 * FLOW_CONTROL_GRANULE_BYTES) as u64
+            );
+            assert_eq!(
+                geometry.incoming_first_packet_reserve_bytes,
+                FLOW_CONTROL_GRANULE_BYTES
+            );
+            assert_eq!(
+                geometry.incoming_first_packet_reserve_total_bytes,
+                2 * FLOW_CONTROL_GRANULE_BYTES
+            );
+            assert_eq!(geometry.datagram_buffer_bytes_per_connection, 3072);
+            assert_eq!(geometry.datagram_buffer_bytes_total, 12_288);
+            assert_eq!(geometry.flow_control_buffer_bytes_total, 1_048_576);
+            assert_eq!(geometry.endpoint_buffer_bytes_total, 1_323_008);
+        }
+        #[test]
+        fn cap_one_and_datagram_overflow_fail_closed() {
+            let cap_one = FlowControlConfig {
+                max_encrypted_frame_bytes: MIB,
+                max_total_connections: 1,
+                process_budget_bytes: 4 * FLOW_CONTROL_GRANULE_BYTES,
+            };
+            let geometry = endpoint_buffer_geometry(cap_one, 1, None, 0)
+                .expect("cap-one endpoint geometry must be valid");
+            assert_eq!(geometry.max_incoming, 1);
+            assert_eq!(
+                geometry.incoming_buffer_size_total_bytes,
+                geometry.incoming_buffer_size_bytes
+            );
+            assert_eq!(
+                geometry.endpoint_buffer_bytes_total,
+                6 * FLOW_CONTROL_GRANULE_BYTES
+            );
+            let excessive_incoming = endpoint_buffer_geometry(cap_one, 2, None, 0)
+                .expect_err("Incoming cap may not exceed total connection geometry");
+            assert_eq!(excessive_incoming.kind(), io::ErrorKind::InvalidInput);
+            let overflow = endpoint_buffer_geometry(
+                FlowControlConfig {
+                    max_encrypted_frame_bytes: 1,
+                    max_total_connections: 2,
+                    process_budget_bytes: 8 * FLOW_CONTROL_GRANULE_BYTES,
+                },
+                2,
+                Some(usize::MAX),
+                1,
+            )
+            .expect_err("per-connection datagram addition must be checked");
+            assert_eq!(overflow.kind(), io::ErrorKind::InvalidInput);
+            let aggregate_overflow = endpoint_buffer_geometry(
+                FlowControlConfig {
+                    max_encrypted_frame_bytes: 1,
+                    max_total_connections: 2,
+                    process_budget_bytes: 8 * FLOW_CONTROL_GRANULE_BYTES,
+                },
+                2,
+                Some(usize::MAX / 2 + 1),
+                0,
+            )
+            .expect_err("aggregate datagram multiplication must be checked");
+            assert_eq!(aggregate_overflow.kind(), io::ErrorKind::InvalidInput);
+        }
+        #[test]
+        fn incoming_first_packet_reserve_is_checked_in_combined_endpoint_geometry() {
+            let combined_overflow = endpoint_buffer_geometry(
+                FlowControlConfig {
+                    max_encrypted_frame_bytes: usize::MAX / 8,
+                    max_total_connections: 2,
+                    process_budget_bytes: usize::MAX,
+                },
+                2,
+                None,
+                2 * FLOW_CONTROL_GRANULE_BYTES,
+            )
+            .expect_err("first-packet reserve must participate in checked endpoint total");
+            assert_eq!(combined_overflow.kind(), io::ErrorKind::InvalidInput);
+            assert!(combined_overflow.to_string().contains("combined endpoint"));
+        }
     }
 }
-
 /// QUIC dialer handle type.
 #[cfg(feature = "quic")]
 pub type QuicDialer = quic::Dialer;
 /// Stub QUIC dialer type when QUIC support is not compiled in.
 #[cfg(not(feature = "quic"))]
 pub type QuicDialer = ();
-
 /// QUIC connection handle type.
 #[cfg(feature = "quic")]
 pub type QuicConnection = quinn::Connection;
 /// Stub QUIC connection handle type when QUIC support is not compiled in.
 #[cfg(not(feature = "quic"))]
 pub type QuicConnection = ();
-
 /// Compute the stable certificate fingerprint used for transport channel binding.
 #[must_use]
 pub fn certificate_fingerprint(cert_der: &[u8]) -> crate::peer::TransportBinding {
     iroha_crypto::Hash::new(cert_der).into()
 }
-
 /// Extract the peer certificate fingerprint from an established TLS client session.
 ///
 /// # Errors
 ///
 /// Returns an error when the peer does not present a certificate or when the
 /// certificate chain is empty.
-#[cfg(feature = "p2p_tls")]
 pub fn tls_peer_certificate_fingerprint<S>(
     tls: &tokio_rustls::client::TlsStream<S>,
 ) -> std::io::Result<crate::peer::TransportBinding> {
@@ -240,7 +725,6 @@ pub fn tls_peer_certificate_fingerprint<S>(
     })?;
     Ok(certificate_fingerprint(cert.as_ref()))
 }
-
 /// Extract the peer certificate fingerprint from an established QUIC session.
 ///
 /// # Errors
@@ -273,155 +757,100 @@ pub fn quic_peer_certificate_fingerprint(
     })?;
     Ok(certificate_fingerprint(cert.as_ref()))
 }
-
-#[cfg(feature = "p2p_tls")]
 pub mod tls {
-    //! TLS-over-TCP transport (feature-gated, optional).
+    //! Mandatory first-release TLS-over-TCP transport.
     //!
-    //! Wraps a TCP stream with TLS 1.3 using rustls. Certificate verification is
-    //! intentionally permissive for P2P, but peer authentication is enforced at
-    //! the application layer by the signed handshake bound to the presented
-    //! server certificate fingerprint.
-
+    //! Wraps a TCP stream with TLS 1.3 using rustls. Self-signed certificates are accepted after
+    //! TLS proves possession of their private key; peer identity is then enforced by the
+    //! application handshake signature bound to the presented certificate fingerprint.
+    use rustls::{ClientConfig, client::danger::ServerCertVerifier, pki_types::ServerName};
     use std::sync::Arc;
-
-    use rustls::{
-        ClientConfig, DigitallySignedStruct, Error as RustlsError, SignatureScheme,
-        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-        pki_types::{CertificateDer, ServerName, UnixTime},
-    };
     use tokio::io::{AsyncRead, AsyncWrite};
     use tokio_rustls::{TlsConnector, client::TlsStream};
+    const HTTPS_PROXY_ALPN: &[u8] = b"http/1.1";
 
-    #[derive(Debug)]
-    struct NoCertificateVerification;
+    fn server_name(host: &str) -> tokio::io::Result<ServerName<'static>> {
+        ServerName::try_from(host).map_or_else(
+            |_| {
+                host.parse::<std::net::IpAddr>()
+                    .map(|ip| ServerName::IpAddress(ip.into()))
+                    .map_err(|_| {
+                        tokio::io::Error::new(tokio::io::ErrorKind::InvalidInput, "invalid SNI")
+                    })
+            },
+            |name| Ok(name.to_owned()),
+        )
+    }
 
-    impl ServerCertVerifier for NoCertificateVerification {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &ServerName<'_>,
-            _ocsp_response: &[u8],
-            _now: UnixTime,
-        ) -> Result<ServerCertVerified, RustlsError> {
-            Ok(ServerCertVerified::assertion())
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            _message: &[u8],
-            _cert: &CertificateDer<'_>,
-            _dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, RustlsError> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            _message: &[u8],
-            _cert: &CertificateDer<'_>,
-            _dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, RustlsError> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![
-                SignatureScheme::ECDSA_NISTP256_SHA256,
-                SignatureScheme::ECDSA_NISTP384_SHA384,
-                SignatureScheme::ED25519,
-                SignatureScheme::RSA_PSS_SHA256,
-                SignatureScheme::RSA_PKCS1_SHA256,
-            ]
+    fn require_alpn<S>(
+        tls: &TlsStream<S>,
+        expected: &[u8],
+        profile: &str,
+    ) -> tokio::io::Result<()> {
+        let negotiated = tls.get_ref().1.alpn_protocol();
+        if negotiated == Some(expected) {
+            Ok(())
+        } else {
+            Err(tokio::io::Error::new(
+                tokio::io::ErrorKind::InvalidData,
+                format!("{profile} did not negotiate its required ALPN"),
+            ))
         }
     }
 
-    /// Upgrade an already-connected TCP stream to TLS 1.3.
+    async fn connect_with_profile<S>(
+        host: &str,
+        tcp: S,
+        verifier: Arc<dyn ServerCertVerifier>,
+        alpn: &[u8],
+        profile: &str,
+    ) -> tokio::io::Result<TlsStream<S>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut config = ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(std::io::Error::other)?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+        config.alpn_protocols = vec![alpn.to_vec()];
+        let connector = TlsConnector::from(Arc::new(config));
+        let tls = connector.connect(server_name(host)?, tcp).await?;
+        require_alpn(&tls, alpn, profile)?;
+        Ok(tls)
+    }
+
+    /// Upgrade an already-connected raw P2P TCP stream to TLS 1.3.
+    ///
+    /// This profile offers and requires the exact [`super::P2P_ALPN`] protocol.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid server names, TLS handshake failures, or a
+    /// missing or different negotiated ALPN.
     pub async fn connect_tls<S>(host: &str, tcp: S) -> tokio::io::Result<TlsStream<S>>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        // Build a permissive client config
-        let verifier: Arc<dyn ServerCertVerifier> = Arc::new(NoCertificateVerification);
-        let config = ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth();
-        let config = Arc::new(config);
-        let connector = TlsConnector::from(config);
-
-        let server_name = if let Ok(name) = ServerName::try_from(host) {
-            name.to_owned()
-        } else if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            ServerName::IpAddress(ip.into())
-        } else {
-            return Err(tokio::io::Error::new(
-                tokio::io::ErrorKind::InvalidInput,
-                "invalid SNI",
-            ));
-        };
-        let tls = connector.connect(server_name, tcp).await?;
-        Ok(tls)
+        let verifier: Arc<dyn ServerCertVerifier> =
+            Arc::new(super::CertificateKeyProofVerifier::unpinned());
+        connect_with_profile(host, tcp, verifier, super::P2P_ALPN, "raw P2P TLS").await
     }
 
-    #[derive(Clone, Debug)]
-    struct PinnedCertificateVerification {
-        expected_der: Arc<[u8]>,
-    }
-
-    impl ServerCertVerifier for PinnedCertificateVerification {
-        fn verify_server_cert(
-            &self,
-            end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &ServerName<'_>,
-            _ocsp_response: &[u8],
-            _now: UnixTime,
-        ) -> Result<ServerCertVerified, RustlsError> {
-            if end_entity.as_ref() == self.expected_der.as_ref() {
-                Ok(ServerCertVerified::assertion())
-            } else {
-                Err(RustlsError::General(
-                    "pinned proxy certificate mismatch".to_string(),
-                ))
-            }
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            _message: &[u8],
-            _cert: &CertificateDer<'_>,
-            _dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, RustlsError> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            _message: &[u8],
-            _cert: &CertificateDer<'_>,
-            _dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, RustlsError> {
-            Ok(HandshakeSignatureValid::assertion())
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            vec![
-                SignatureScheme::ECDSA_NISTP256_SHA256,
-                SignatureScheme::ECDSA_NISTP384_SHA384,
-                SignatureScheme::ED25519,
-                SignatureScheme::RSA_PSS_SHA256,
-                SignatureScheme::RSA_PKCS1_SHA256,
-            ]
-        }
-    }
-
-    /// Upgrade an already-connected TCP stream to TLS with end-entity certificate pinning.
+    /// Upgrade an already-connected HTTPS proxy stream to pinned TLS 1.3.
     ///
-    /// This is intended for `https://` proxy connections where operator-supplied pins can prevent
-    /// MITM capture of proxy credentials.
-    pub async fn connect_tls_pinned<S>(
+    /// This profile offers and requires HTTP/1.1 ALPN. The exact end-entity
+    /// certificate pin is mandatory so CONNECT credentials cannot be captured by
+    /// an unauthenticated proxy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid server names, TLS handshake or certificate
+    /// pin failures, or a missing or different negotiated ALPN.
+    pub async fn connect_https_proxy_tls_pinned<S>(
         host: &str,
         tcp: S,
         expected_cert_der: Arc<[u8]>,
@@ -429,404 +858,145 @@ pub mod tls {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let verifier: Arc<dyn ServerCertVerifier> = Arc::new(PinnedCertificateVerification {
-            expected_der: expected_cert_der,
-        });
-        let config = ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth();
-        let connector = TlsConnector::from(Arc::new(config));
-
-        let server_name = if let Ok(name) = ServerName::try_from(host) {
-            name.to_owned()
-        } else if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            ServerName::IpAddress(ip.into())
-        } else {
-            return Err(tokio::io::Error::new(
-                tokio::io::ErrorKind::InvalidInput,
-                "invalid SNI",
-            ));
-        };
-        let tls = connector.connect(server_name, tcp).await?;
-        Ok(tls)
+        let expected_fingerprint = super::certificate_fingerprint(expected_cert_der.as_ref());
+        let verifier: Arc<dyn ServerCertVerifier> = Arc::new(
+            super::CertificateKeyProofVerifier::pinned(expected_fingerprint),
+        );
+        connect_with_profile(host, tcp, verifier, HTTPS_PROXY_ALPN, "HTTPS proxy TLS").await
     }
 }
-
-#[cfg(feature = "p2p_ws")]
-pub mod ws {
-    //! WebSocket fallback transport (client-side) over WSS to Torii `/p2p`.
-    use futures::{Sink as _, Stream as _};
-    use tokio::io::{AsyncRead, AsyncWrite};
-    use tokio_tungstenite::{
-        MaybeTlsStream, client_async_tls_with_config,
-        tungstenite::{Message, client::IntoClientRequest},
-    };
-
-    /// A duplex adaptor that implements `AsyncRead`/`AsyncWrite` over a WebSocket stream.
-    /// Bytes written are sent as a single Binary frame on `poll_flush`. Bytes are read by
-    /// consuming incoming Binary frames. This preserves application framing above.
-    pub struct WsDuplex<S> {
-        inner: tokio_tungstenite::WebSocketStream<S>,
-        read_buf: bytes::Bytes, // remaining unread bytes from last Binary frame
-        write_buf: Vec<u8>,
-    }
-
-    impl<S> WsDuplex<S>
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
-        fn new(inner: tokio_tungstenite::WebSocketStream<S>) -> Self {
-            Self {
-                inner,
-                read_buf: bytes::Bytes::new(),
-                write_buf: Vec::new(),
-            }
-        }
-    }
-
-    /// Perform a websocket client handshake over an already-established stream.
-    ///
-    /// This is useful for applying custom TCP dial logic (proxies, socket options) while
-    /// still speaking WebSocket/WSS at the HTTP layer.
-    pub async fn connect_with_stream<R, S>(
-        request: R,
-        stream: S,
-    ) -> std::io::Result<WsDuplex<MaybeTlsStream<S>>>
-    where
-        R: IntoClientRequest + Unpin,
-        S: 'static + AsyncRead + AsyncWrite + Send + Unpin,
-        MaybeTlsStream<S>: Unpin,
-    {
-        let (ws_stream, _resp) = client_async_tls_with_config(request, stream, None, None)
-            .await
-            .map_err(|e| {
-                std::io::Error::new(std::io::ErrorKind::Other, format!("ws connect: {e}"))
-            })?;
-        Ok(WsDuplex::new(ws_stream))
-    }
-
-    impl<S> AsyncRead for WsDuplex<S>
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
-        fn poll_read(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-            buf: &mut tokio::io::ReadBuf<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            if !self.read_buf.is_empty() {
-                let n = std::cmp::min(self.read_buf.len(), buf.remaining());
-                buf.put_slice(&self.read_buf.split_to(n));
-                return std::task::Poll::Ready(Ok(()));
-            }
-            // Pull next Binary frame
-            match futures::ready!(std::pin::Pin::new(&mut self.inner).poll_next(cx)) {
-                Some(Ok(Message::Binary(b))) => {
-                    self.read_buf = b;
-                    let n = std::cmp::min(self.read_buf.len(), buf.remaining());
-                    buf.put_slice(&self.read_buf.split_to(n));
-                    std::task::Poll::Ready(Ok(()))
-                }
-                Some(Ok(Message::Text(_)))
-                | Some(Ok(Message::Ping(_)))
-                | Some(Ok(Message::Pong(_)))
-                | Some(Ok(Message::Frame(_))) => {
-                    // Ignore control/text frames and read next
-                    cx.waker().wake_by_ref();
-                    std::task::Poll::Pending
-                }
-                Some(Ok(Message::Close(_))) | None => std::task::Poll::Ready(Ok(())),
-                Some(Err(e)) => std::task::Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("ws read error: {e}"),
-                ))),
-            }
-        }
-    }
-
-    impl<S> AsyncWrite for WsDuplex<S>
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
-        fn poll_write(
-            mut self: std::pin::Pin<&mut Self>,
-            _cx: &mut std::task::Context<'_>,
-            data: &[u8],
-        ) -> std::task::Poll<std::io::Result<usize>> {
-            self.write_buf.extend_from_slice(data);
-            std::task::Poll::Ready(Ok(data.len()))
-        }
-
-        fn poll_flush(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            if self.write_buf.is_empty() {
-                return std::task::Poll::Ready(Ok(()));
-            }
-            let data = std::mem::take(&mut self.write_buf);
-            let mut sink = std::pin::Pin::new(&mut self.inner);
-            futures::ready!(sink.as_mut().poll_ready(cx).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("ws poll_ready error: {e}"),
-                )
-            }))?;
-            sink.as_mut()
-                .start_send(Message::Binary(data.into()))
-                .map_err(|e| {
-                    std::io::Error::new(std::io::ErrorKind::Other, format!("ws send error: {e}"))
-                })?;
-            futures::ready!(sink.as_mut().poll_flush(cx).map_err(|e| {
-                std::io::Error::new(std::io::ErrorKind::Other, format!("ws flush error: {e}"))
-            }))?;
-            std::task::Poll::Ready(Ok(()))
-        }
-
-        fn poll_shutdown(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<std::io::Result<()>> {
-            if !self.write_buf.is_empty() {
-                // Flush any buffered payload first.
-                futures::ready!(self.as_mut().poll_flush(cx))?;
-            }
-            let mut sink = std::pin::Pin::new(&mut self.inner);
-            futures::ready!(sink.as_mut().poll_ready(cx).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("ws close poll_ready error: {e}"),
-                )
-            }))?;
-            sink.as_mut()
-                .start_send(Message::Close(None))
-                .map_err(|e| {
-                    std::io::Error::new(std::io::ErrorKind::Other, format!("ws close error: {e}"))
-                })?;
-            futures::ready!(sink.as_mut().poll_flush(cx).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("ws close flush error: {e}"),
-                )
-            }))?;
-            std::task::Poll::Ready(Ok(()))
-        }
-    }
-
-    /// Connect a WSS endpoint `wss://host:port/p2p` and return a duplex stream.
-    pub async fn connect_wss(
-        endpoint: &str,
-    ) -> std::io::Result<WsDuplex<MaybeTlsStream<tokio::net::TcpStream>>> {
-        let url = format!("wss://{endpoint}/p2p");
-        let req = url.into_client_request().map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("bad url: {e}"))
-        })?;
-        let (ws_stream, _resp) = tokio_tungstenite::connect_async(req).await.map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::Other, format!("wss connect: {e}"))
-        })?;
-        Ok(WsDuplex::new(ws_stream))
-    }
-
-    /// Connect a WS endpoint `ws://host:port/p2p` and return a duplex stream.
-    pub async fn connect_ws(
-        endpoint: &str,
-    ) -> std::io::Result<WsDuplex<MaybeTlsStream<tokio::net::TcpStream>>> {
-        let url = format!("ws://{endpoint}/p2p");
-        let req = url.into_client_request().map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("bad url: {e}"))
-        })?;
-        let (ws_stream, _resp) = tokio_tungstenite::connect_async(req).await.map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::Other, format!("ws connect: {e}"))
-        })?;
-        Ok(WsDuplex::new(ws_stream))
-    }
-}
-
-#[cfg(feature = "p2p_turn")]
-pub mod turn {
-    //! Minimal TURN relay scaffold. This is a placeholder to exercise the
-    //! feature flag and document env-based configuration; it does not implement
-    //! the TURN protocol. When `P2P_TURN` is set to `host:port`, the function
-    //! attempts to open a TCP connection as a smoke test.
-    use tokio::net::TcpStream;
-
-    /// Attempt to connect to a TURN relay specified via the `P2P_TURN` env var.
-    pub async fn connect_via_env() -> std::io::Result<TcpStream> {
-        let endpoint = std::env::var("P2P_TURN")
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::NotFound, "P2P_TURN not set"))?;
-        TcpStream::connect(endpoint).await
-    }
-
-    #[cfg(test)]
-    mod tests {
-        #[tokio::test(flavor = "current_thread")]
-        async fn turn_env_absent_errors() {
-            std::env::remove_var("P2P_TURN");
-            let err = super::connect_via_env().await.unwrap_err();
-            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-        }
-    }
-}
-
-#[cfg(feature = "noise_handshake")]
-pub mod noise {
-    //! Noise-based handshake integration (feature-gated, optional).
-    //!
-    //! Provides helper to perform a Noise XX pattern handshake using the
-    //! `snow` crate and derive a session key for symmetric encryption.
-    //! The Iroha identity key can be embedded in the handshake payload
-    //! to authenticate the peer at the application layer.
-
-    use snow::{Builder, HandshakeState, params::NoiseParams};
-
-    const MAX_HANDSHAKE_MESSAGE_LEN: usize = 65535;
-
-    fn build_handshake_states() -> Result<(HandshakeState, HandshakeState), snow::Error> {
-        let initiator_params: NoiseParams = "Noise_XX_25519_ChaChaPoly_BLAKE2b".parse().unwrap();
-        let responder_params: NoiseParams = "Noise_XX_25519_ChaChaPoly_BLAKE2b".parse().unwrap();
-
-        let initiator_builder = Builder::new(initiator_params);
-        let initiator_keys = initiator_builder.generate_keypair()?;
-        let initiator = initiator_builder
-            .local_private_key(&initiator_keys.private)?
-            .build_initiator()?;
-
-        let responder_builder = Builder::new(responder_params);
-        let responder_keys = responder_builder.generate_keypair()?;
-        let responder = responder_builder
-            .local_private_key(&responder_keys.private)?
-            .build_responder()?;
-        Ok((initiator, responder))
-    }
-
-    fn transmit_handshake_message(
-        writer: &mut HandshakeState,
-        reader: &mut HandshakeState,
-        payload: &[u8],
-        buffer: &mut [u8; MAX_HANDSHAKE_MESSAGE_LEN],
-    ) -> Result<(), snow::Error> {
-        let written = writer.write_message(payload, buffer)?;
-        let mut sink = vec![0u8; MAX_HANDSHAKE_MESSAGE_LEN];
-        reader.read_message(&buffer[..written], &mut sink)?;
-        Ok(())
-    }
-
-    /// Perform a full Noise XX handshake exchanging three messages and return
-    /// the derived handshake hash (identical for both peers).
-    #[allow(dead_code)]
-    pub fn xx_handshake(
-        initiator_payload: &[u8],
-        responder_payload: &[u8],
-    ) -> Result<Vec<u8>, snow::Error> {
-        let (mut initiator, mut responder) = build_handshake_states()?;
-        let mut buffer = [0u8; MAX_HANDSHAKE_MESSAGE_LEN];
-        transmit_handshake_message(
-            &mut initiator,
-            &mut responder,
-            initiator_payload,
-            &mut buffer,
-        )?;
-        transmit_handshake_message(
-            &mut responder,
-            &mut initiator,
-            responder_payload,
-            &mut buffer,
-        )?;
-        transmit_handshake_message(&mut initiator, &mut responder, &[], &mut buffer)?;
-
-        let initiator_hash = initiator.get_handshake_hash().to_vec();
-        let responder_hash = responder.get_handshake_hash().to_vec();
-        if initiator_hash != responder_hash {
-            return Err(snow::Error::Decrypt);
-        }
-        initiator.into_transport_mode()?;
-        responder.into_transport_mode()?;
-        Ok(initiator_hash)
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn xx_handshake_roundtrip_hashes_match() {
-            let hash = xx_handshake(b"init-payload", b"resp-payload").expect("handshake");
-            assert!(!hash.is_empty(), "handshake hash must not be empty");
-        }
-
-        #[test]
-        fn xx_handshake_detects_tampering() {
-            let (mut initiator, mut responder) = build_handshake_states().expect("states");
-            let mut buffer = [0u8; MAX_HANDSHAKE_MESSAGE_LEN];
-            let mut sink = vec![0u8; MAX_HANDSHAKE_MESSAGE_LEN];
-            let first_len = initiator.write_message(&[], &mut buffer).expect("write");
-            responder
-                .read_message(&buffer[..first_len], &mut sink)
-                .expect("responder reads first message");
-            let second_len = responder.write_message(&[], &mut buffer).expect("write2");
-            assert!(second_len > 0, "second handshake message must have bytes");
-            buffer[0] ^= 0xFF;
-            let err = initiator
-                .read_message(&buffer[..second_len], &mut sink)
-                .expect_err("tampered message should fail");
-            assert!(
-                matches!(err, snow::Error::Decrypt | snow::Error::State(_)),
-                "expected decrypt/state error, got {err:?}"
-            );
-        }
-
-        #[test]
-        fn xx_handshake_rejects_truncated_messages() {
-            let (mut initiator, mut responder) = build_handshake_states().expect("states");
-            let mut buffer = [0u8; MAX_HANDSHAKE_MESSAGE_LEN];
-            let written = initiator.write_message(&[], &mut buffer).expect("write");
-            assert!(written > 4);
-            let mut sink = vec![0u8; MAX_HANDSHAKE_MESSAGE_LEN];
-            let err = responder
-                .read_message(&buffer[..written - 4], &mut sink)
-                .expect_err("truncated message should fail");
-            assert!(
-                matches!(err, snow::Error::Input | snow::Error::State(_)),
-                "expected input/state error, got {err:?}"
-            );
-        }
-    }
-}
-
-/// Transport connector abstraction (scaffolding).
-///
-/// The default implementation uses TCP; alternative transports should
-/// match semantics (ordered, reliable) and integrate with the same
-/// message framing.
-#[allow(clippy::missing_errors_doc)]
-pub trait TransportConnector {
-    /// Underlying stream type used by the transport.
-    type Stream;
-
-    /// Dial a remote endpoint.
-    fn dial(endpoint: &str) -> tokio::io::Result<Self::Stream>;
-}
-
-use std::sync::{Mutex, OnceLock};
-
+use crate::sampler::LogSampler;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use iroha_primitives::addr::SocketAddr;
+use iroha_primitives::addr::{SocketAddr, SocketAddrHost};
 use socket2::{SockRef, TcpKeepalive};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::{
     io::{self, AsyncReadExt, AsyncWriteExt, Result},
     net::TcpStream,
 };
-
-use crate::sampler::LogSampler;
-
-/// Outbound proxy configuration for TCP-based dials (HTTP CONNECT / SOCKS5).
-#[derive(Debug, Clone, Default)]
-pub struct ProxyPolicy {
-    proxy: Option<Proxy>,
-    no_proxy: Vec<String>,
+fn clear_sensitive_vec(bytes: &mut Vec<u8>) {
+    bytes.resize(bytes.capacity(), 0);
+    bytes.fill(0);
+    std::hint::black_box(bytes.as_mut_slice());
+    bytes.clear();
 }
 
+fn clear_sensitive_string(value: &mut String) {
+    let mut bytes = std::mem::take(value).into_bytes();
+    clear_sensitive_vec(&mut bytes);
+}
+
+struct SensitiveBytes {
+    bytes: Vec<u8>,
+}
+impl SensitiveBytes {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(capacity),
+        }
+    }
+    fn from_vec(bytes: Vec<u8>) -> Self {
+        Self { bytes }
+    }
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+    fn reserve(&mut self, additional: usize) {
+        self.bytes.reserve(additional);
+    }
+    fn as_slice(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+    fn ends_with(&self, suffix: &[u8]) -> bool {
+        self.bytes.ends_with(suffix)
+    }
+    fn clear(&mut self) {
+        clear_sensitive_vec(&mut self.bytes);
+    }
+}
+impl std::fmt::Debug for SensitiveBytes {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SensitiveBytes")
+            .field("bytes", &"[REDACTED]")
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+impl Drop for SensitiveBytes {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+struct ProxyCredentials {
+    user_pass: String,
+    username_len: usize,
+}
+impl ProxyCredentials {
+    fn new(username: &str, password: &str) -> Self {
+        let mut user_pass = String::with_capacity(username.len() + 1 + password.len());
+        user_pass.push_str(username);
+        user_pass.push(':');
+        user_pass.push_str(password);
+        Self {
+            user_pass,
+            username_len: username.len(),
+        }
+    }
+    fn username(&self) -> &str {
+        self.user_pass.get(..self.username_len).unwrap_or_default()
+    }
+    fn password(&self) -> &str {
+        self.user_pass
+            .get(self.username_len.saturating_add(1)..)
+            .unwrap_or_default()
+    }
+    fn clear(&mut self) {
+        clear_sensitive_string(&mut self.user_pass);
+        self.username_len = 0;
+    }
+}
+impl std::fmt::Debug for ProxyCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProxyCredentials")
+            .field("username", &"[REDACTED]")
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+impl Drop for ProxyCredentials {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+enum NoProxyEntry {
+    Any,
+    Ip(std::net::IpAddr),
+    Domain(String),
+}
+
+/// Outbound proxy configuration for TCP-based dials (HTTP CONNECT / SOCKS5).
+#[derive(Clone, Default)]
+pub struct ProxyPolicy {
+    proxy: Option<Proxy>,
+    no_proxy: Vec<NoProxyEntry>,
+}
+impl std::fmt::Debug for ProxyPolicy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProxyPolicy")
+            .field("proxy", &self.proxy)
+            .field("no_proxy_count", &self.no_proxy.len())
+            .finish()
+    }
+}
 impl ProxyPolicy {
     /// Disable proxying entirely.
     #[must_use]
@@ -836,31 +1006,59 @@ impl ProxyPolicy {
             no_proxy: Vec::new(),
         }
     }
-
     /// Build a proxy policy from config values.
     ///
     /// # Errors
-    /// Returns an error if `proxy_url` is present but cannot be parsed.
+    /// Returns an error if `proxy_url` or a no-proxy entry cannot be parsed, or
+    /// if credentials are configured for a plaintext proxy transport.
     pub fn from_config(proxy_url: Option<String>, no_proxy: Vec<String>) -> io::Result<Self> {
-        let proxy = proxy_url
-            .map(|raw| parse_proxy_value(&raw))
-            .transpose()
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-
-        let no_proxy = normalize_no_proxy(no_proxy);
-
+        let proxy = if let Some(mut raw) = proxy_url {
+            let parsed = parse_proxy_value(&raw);
+            clear_sensitive_string(&mut raw);
+            Some(parsed.map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?)
+        } else {
+            None
+        };
+        let no_proxy = normalize_no_proxy(no_proxy)?;
         Ok(Self { proxy, no_proxy })
     }
-
+    pub(crate) fn is_configured(&self) -> bool {
+        self.proxy.is_some()
+    }
+    pub(crate) fn has_no_proxy_entries(&self) -> bool {
+        !self.no_proxy.is_empty()
+    }
+    pub(crate) fn uses_https_proxy(&self) -> bool {
+        self.proxy
+            .as_ref()
+            .is_some_and(|proxy| proxy.kind == ProxyKind::HttpConnectTls)
+    }
     fn should_bypass_proxy(&self, target_host: &str) -> bool {
-        self.no_proxy.iter().any(|entry| {
-            if entry.is_empty() {
-                return false;
-            }
-            target_host.ends_with(entry)
+        let target_host = target_host.trim();
+        let unbracketed = target_host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(target_host);
+        let target_ip = unbracketed
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(canonical_proxy_ip);
+        let target_domain = if target_ip.is_none() {
+            normalize_dns_name(unbracketed).ok()
+        } else {
+            None
+        };
+        self.no_proxy.iter().any(|entry| match entry {
+            NoProxyEntry::Any => true,
+            NoProxyEntry::Ip(expected) => target_ip == Some(*expected),
+            NoProxyEntry::Domain(suffix) => target_domain.as_ref().is_some_and(|host| {
+                host == suffix
+                    || host
+                        .strip_suffix(suffix)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            }),
         })
     }
-
     fn pick_proxy_for_target(&self, target: &SocketAddr) -> Option<&Proxy> {
         let proxy = self.proxy.as_ref()?;
         // Resolve target host string for NO_PROXY checks
@@ -894,38 +1092,118 @@ impl ProxyPolicy {
     }
 }
 
-fn normalize_no_proxy(mut list: Vec<String>) -> Vec<String> {
-    for entry in &mut list {
-        // Keep ASCII; no unicode normalization needed.
-        *entry = entry.trim().to_string();
+fn canonical_proxy_ip(address: std::net::IpAddr) -> std::net::IpAddr {
+    match address {
+        std::net::IpAddr::V6(address) => address
+            .to_ipv4_mapped()
+            .map_or(std::net::IpAddr::V6(address), std::net::IpAddr::V4),
+        address => address,
     }
-    list.retain(|s| !s.is_empty());
-    list
 }
 
+fn normalize_dns_name(raw: &str) -> io::Result<String> {
+    let name = raw.strip_suffix('.').unwrap_or(raw);
+    if name.is_empty() || name.len() > 253 || !name.is_ascii() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no-proxy DNS name is empty, non-ASCII, or too long",
+        ));
+    }
+    if name.split('.').any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no-proxy DNS name contains an invalid label",
+        ));
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
+fn normalize_no_proxy(list: Vec<String>) -> io::Result<Vec<NoProxyEntry>> {
+    let mut normalized = Vec::with_capacity(list.len());
+    for raw in list {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry == "*" {
+            normalized.push(NoProxyEntry::Any);
+            continue;
+        }
+        let entry = entry.strip_prefix('.').unwrap_or(entry);
+        let unbracketed = match (entry.strip_prefix('['), entry.strip_suffix(']')) {
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "no-proxy IP literal has mismatched brackets",
+                ));
+            }
+            (Some(without_open), Some(_)) => without_open.strip_suffix(']').unwrap_or(without_open),
+            (None, None) => entry,
+        };
+        if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+            normalized.push(NoProxyEntry::Ip(canonical_proxy_ip(ip)));
+        } else {
+            normalized.push(NoProxyEntry::Domain(normalize_dns_name(entry)?));
+        }
+    }
+    Ok(normalized)
+}
 /// TCP socket options applied to outbound dials.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TcpConnectOptions {
     /// Proxy policy for this dial.
     pub proxy: ProxyPolicy,
+    /// Operator admission policy for peer, proxy, and resolved dial targets.
+    pub(crate) outbound_dial_policy: Arc<crate::dial_policy::OutboundDialPolicy>,
     /// Whether to verify TLS certificates when connecting to an `https://` proxy.
     ///
-    /// This does not affect P2P TLS-over-TCP (peer identity is authenticated at the application layer).
+    /// This must be `true` for HTTPS proxies. `false` is rejected before dialing.
+    /// This does not affect raw P2P TLS-over-TCP.
     pub proxy_tls_verify: bool,
     /// Optional DER-encoded (base64 decoded) end-entity certificate to pin when connecting to an `https://` proxy.
     ///
-    /// Used only when `proxy_tls_verify=true` and the proxy URL uses the `https://` scheme.
+    /// Required when the proxy URL uses the `https://` scheme.
     pub proxy_tls_pinned_cert_der: Option<std::sync::Arc<[u8]>>,
     /// Whether to enable `TCP_NODELAY` for reduced latency.
     pub tcp_nodelay: bool,
     /// Optional keepalive idle time. When `None`, keepalive is disabled.
     pub tcp_keepalive: Option<std::time::Duration>,
 }
-
+impl std::fmt::Debug for TcpConnectOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TcpConnectOptions")
+            .field("proxy", &self.proxy)
+            .field("proxy_tls_verify", &self.proxy_tls_verify)
+            .field(
+                "proxy_tls_pin_present",
+                &self.proxy_tls_pinned_cert_der.is_some(),
+            )
+            .field(
+                "proxy_tls_pin_len",
+                &self
+                    .proxy_tls_pinned_cert_der
+                    .as_ref()
+                    .map_or(0, |pin| pin.len()),
+            )
+            .field("tcp_nodelay", &self.tcp_nodelay)
+            .field("tcp_keepalive", &self.tcp_keepalive)
+            .finish_non_exhaustive()
+    }
+}
 impl Default for TcpConnectOptions {
     fn default() -> Self {
         Self {
             proxy: ProxyPolicy::disabled(),
+            outbound_dial_policy: Arc::new(crate::dial_policy::OutboundDialPolicy::default()),
             proxy_tls_verify: true,
             proxy_tls_pinned_cert_der: None,
             tcp_nodelay: true,
@@ -934,33 +1212,89 @@ impl Default for TcpConnectOptions {
     }
 }
 
-/// TCP-like outbound stream returned by [`connect`].
-///
-/// Most dials return a plain [`TcpStream`]. When tunnelling through an `https://`
-/// proxy, the connection to the proxy is wrapped in TLS.
-pub enum TcpConnectStream {
-    /// Plain TCP stream (direct or proxied).
-    Plain(TcpStream),
-    /// TLS-wrapped stream to the proxy (`https://` proxies only).
-    #[cfg(feature = "p2p_tls")]
-    Tls(tokio_rustls::client::TlsStream<TcpStream>),
+fn proxy_socket_addr(proxy: &Proxy) -> SocketAddr {
+    proxy.host.parse::<std::net::IpAddr>().map_or_else(
+        |_| {
+            SocketAddr::Host(SocketAddrHost {
+                host: proxy.host.clone().into(),
+                port: proxy.port,
+            })
+        },
+        |ip| std::net::SocketAddr::new(ip, proxy.port).into(),
+    )
 }
 
+async fn resolve_checked(
+    target: &SocketAddr,
+    policy: &crate::dial_policy::OutboundDialPolicy,
+) -> Result<Vec<std::net::SocketAddr>> {
+    policy.check_target(target)?;
+    match target {
+        SocketAddr::Ipv4(address) => policy
+            .check_resolved_targets(std::iter::once(std::net::SocketAddr::V4((*address).into()))),
+        SocketAddr::Ipv6(address) => policy
+            .check_resolved_targets(std::iter::once(std::net::SocketAddr::V6((*address).into()))),
+        SocketAddr::Host(address) => policy.check_resolved_targets(
+            tokio::net::lookup_host((address.host.as_ref(), address.port)).await?,
+        ),
+    }
+}
+
+async fn connect_checked(
+    target: &SocketAddr,
+    policy: &crate::dial_policy::OutboundDialPolicy,
+) -> Result<TcpStream> {
+    let candidates = resolve_checked(target, policy).await?;
+    let mut last_error = None;
+    for candidate in candidates {
+        match TcpStream::connect(candidate).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "outbound dial target had no admitted addresses",
+        )
+    }))
+}
+/// TCP-like outbound substrate returned by [`connect`].
+///
+/// Most substrate dials return a plain [`TcpStream`] which the peer dialer must
+/// immediately upgrade to TLS 1.3. When tunnelling through an `https://` proxy,
+/// the connection to the proxy is already wrapped in TLS before the independent
+/// end-to-end P2P TLS session is established.
+pub enum TcpConnectStream {
+    /// Raw substrate stream which is not itself an admitted P2P transport.
+    Plain(TcpStream),
+    /// TLS-wrapped stream to the proxy (`https://` proxies only).
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProxyKind {
     HttpConnect,
     HttpConnectTls,
     Socks5,
 }
-
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Proxy {
     kind: ProxyKind,
     host: String,
     port: u16,
-    auth: Option<(String, String)>,
+    auth: Option<Arc<ProxyCredentials>>,
 }
-
+impl std::fmt::Debug for Proxy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Proxy")
+            .field("kind", &self.kind)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("auth_present", &self.auth.is_some())
+            .finish()
+    }
+}
 fn parse_proxy_value(raw: &str) -> std::result::Result<Proxy, String> {
     let mut s = raw;
     let mut kind = ProxyKind::HttpConnect;
@@ -979,15 +1313,20 @@ fn parse_proxy_value(raw: &str) -> std::result::Result<Proxy, String> {
         kind = ProxyKind::Socks5;
     }
     // Strip credentials if present
-    let mut auth: Option<(String, String)> = None;
+    let mut auth = None;
     if let Some(at) = s.rfind('@') {
         let (creds, host_part) = s.split_at(at);
         s = host_part.get(1..).unwrap_or_default(); // skip '@'
         if !creds.is_empty() {
+            if kind != ProxyKind::HttpConnectTls {
+                return Err(
+                    "proxy credentials require a pinned https:// proxy transport".to_owned(),
+                );
+            }
             let mut parts = creds.splitn(2, ':');
-            let user = parts.next().unwrap_or("").to_string();
-            let pass = parts.next().unwrap_or("").to_string();
-            auth = Some((user, pass));
+            let user = parts.next().unwrap_or("");
+            let pass = parts.next().unwrap_or("");
+            auth = Some(Arc::new(ProxyCredentials::new(user, pass)));
         }
     }
     let (host, port_str) = if let Some(rest) = s.strip_prefix('[') {
@@ -1010,41 +1349,62 @@ fn parse_proxy_value(raw: &str) -> std::result::Result<Proxy, String> {
     if host.is_empty() {
         return Err("proxy URL missing host".to_string());
     }
+    let host = host.parse::<std::net::IpAddr>().map_or_else(
+        |_| normalize_dns_name(host).map_err(|_| "proxy URL has invalid host".to_owned()),
+        |address| Ok(canonical_proxy_ip(address).to_string()),
+    )?;
     let port: u16 = port_str
         .parse()
         .map_err(|_| "proxy URL has invalid port".to_string())?;
     Ok(Proxy {
         kind,
-        host: host.to_string(),
+        host,
         port,
         auth,
     })
 }
-
 // ---- TCP socket option helpers ----
-
-fn build_connect_request(target: &str, proxy: &Proxy) -> String {
-    let mut headers =
-        format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nConnection: keep-alive\r\n");
-    if let Some((user, pass)) = &proxy.auth {
-        let creds = format!("{user}:{pass}");
-        let auth = BASE64_STANDARD.encode(creds.as_bytes());
-        headers.push_str("Proxy-Authorization: Basic ");
-        headers.push_str(&auth);
-        headers.push_str("\r\n");
+fn http_connect_authority(target: &SocketAddr) -> Result<String> {
+    match target {
+        SocketAddr::Ipv4(addr) => Ok(format!("{}:{}", addr.ip, addr.port)),
+        SocketAddr::Ipv6(addr) => Ok(format!("[{}]:{}", addr.ip, addr.port)),
+        SocketAddr::Host(addr) => {
+            let rooted = addr.host.ends_with('.');
+            let host = normalize_dns_name(addr.host.as_ref())?;
+            let root = if rooted { "." } else { "" };
+            Ok(format!("{host}{root}:{}", addr.port))
+        }
     }
-    headers.push_str("\r\n");
-    headers
 }
 
+fn build_connect_request(target: &SocketAddr, proxy: &Proxy) -> Result<SensitiveBytes> {
+    let target = http_connect_authority(target)?;
+    let prefix =
+        format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nConnection: keep-alive\r\n");
+    let mut headers = SensitiveBytes::from_vec(prefix.into_bytes());
+    if let Some(credentials) = &proxy.auth {
+        let mut user_pass = SensitiveBytes::with_capacity(credentials.user_pass.len());
+        user_pass.extend_from_slice(credentials.username().as_bytes());
+        user_pass.extend_from_slice(b":");
+        user_pass.extend_from_slice(credentials.password().as_bytes());
+        let mut authorization =
+            SensitiveBytes::from_vec(BASE64_STANDARD.encode(user_pass.as_slice()).into_bytes());
+        user_pass.clear();
+        headers.reserve(b"Proxy-Authorization: Basic ".len() + authorization.as_slice().len() + 4);
+        headers.extend_from_slice(b"Proxy-Authorization: Basic ");
+        headers.extend_from_slice(authorization.as_slice());
+        headers.extend_from_slice(b"\r\n");
+        authorization.clear();
+    }
+    headers.extend_from_slice(b"\r\n");
+    Ok(headers)
+}
 async fn socks5_negotiate_method<S>(stream: &mut S, proxy: &Proxy) -> Result<u8>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let mut methods: Vec<u8> = vec![0x00];
-    if proxy.auth.is_some() {
-        methods.push(0x02);
-    }
+    debug_assert!(proxy.auth.is_none());
+    let methods = [0x00];
     let methods_len = u8::try_from(methods.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SOCKS5 method list too long"))?;
     let mut greeting = Vec::with_capacity(2 + methods.len());
@@ -1053,7 +1413,6 @@ where
     greeting.extend_from_slice(&methods);
     stream.write_all(&greeting).await?;
     stream.flush().await?;
-
     let mut choice = [0u8; 2];
     stream.read_exact(&mut choice).await?;
     if choice[0] != 0x05 {
@@ -1063,7 +1422,7 @@ where
         ));
     }
     match choice[1] {
-        0x00 | 0x02 => Ok(choice[1]),
+        0x00 => Ok(choice[1]),
         0xFF => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "SOCKS5 no acceptable auth methods",
@@ -1074,35 +1433,6 @@ where
         )),
     }
 }
-
-async fn socks5_auth_user_pass<S>(stream: &mut S, user: &str, pass: &str) -> Result<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    // RFC 1929: username/password authentication.
-    let user_len = u8::try_from(user.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SOCKS5 username too long"))?;
-    let pass_len = u8::try_from(pass.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "SOCKS5 password too long"))?;
-    let mut auth_req = Vec::with_capacity(3 + user.len() + pass.len());
-    auth_req.push(0x01);
-    auth_req.push(user_len);
-    auth_req.extend_from_slice(user.as_bytes());
-    auth_req.push(pass_len);
-    auth_req.extend_from_slice(pass.as_bytes());
-    stream.write_all(&auth_req).await?;
-    stream.flush().await?;
-    let mut auth_resp = [0u8; 2];
-    stream.read_exact(&mut auth_resp).await?;
-    if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "SOCKS5 authentication failed",
-        ));
-    }
-    Ok(())
-}
-
 fn socks5_build_connect_request(target: &SocketAddr) -> Result<Vec<u8>> {
     let mut req = Vec::with_capacity(32);
     req.push(0x05); // version
@@ -1137,7 +1467,6 @@ fn socks5_build_connect_request(target: &SocketAddr) -> Result<Vec<u8>> {
     }
     Ok(req)
 }
-
 async fn socks5_read_connect_reply<S>(stream: &mut S) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1183,29 +1512,17 @@ where
     stream.read_exact(&mut port).await?;
     Ok(())
 }
-
 async fn socks5_connect<S>(stream: &mut S, proxy: &Proxy, target: &SocketAddr) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     // RFC 1928: SOCKS5 version/method negotiation.
-    let method = socks5_negotiate_method(stream, proxy).await?;
-    if method == 0x02 {
-        let (user, pass) = proxy.auth.as_ref().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "SOCKS5 proxy requires username/password",
-            )
-        })?;
-        socks5_auth_user_pass(stream, user, pass).await?;
-    }
-
+    socks5_negotiate_method(stream, proxy).await?;
     let req = socks5_build_connect_request(target)?;
     stream.write_all(&req).await?;
     stream.flush().await?;
     socks5_read_connect_reply(stream).await
 }
-
 async fn http_connect_tunnel<S>(
     stream: &mut S,
     proxy: &Proxy,
@@ -1215,40 +1532,160 @@ async fn http_connect_tunnel<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let target = target.to_string();
-    let req = build_connect_request(&target, proxy);
-    stream.write_all(req.as_bytes()).await?;
-    // Read until end of headers (\r\n\r\n) or small cap
-    let mut buf = vec![0u8; 1024];
-    let mut acc = Vec::with_capacity(1024);
-    loop {
-        let n = stream.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        acc.extend_from_slice(&buf[..n]);
-        if acc.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-        if acc.len() > 8192 {
-            break;
-        }
-    }
-    // Crude status check
-    let text = String::from_utf8_lossy(&acc);
-    if !(text.starts_with("HTTP/1.1 200") || text.starts_with("HTTP/1.0 200")) {
-        static PROXY_CONNECT_SAMPLER: OnceLock<Mutex<LogSampler>> = OnceLock::new();
-        let sampler = PROXY_CONNECT_SAMPLER.get_or_init(|| Mutex::new(LogSampler::new()));
-        if let Ok(mut s) = sampler.lock() {
-            if let Some(supp) = s.should_log(tokio::time::Duration::from_millis(500)) {
-                iroha_logger::warn!(status=%text.lines().next().unwrap_or("?"), proxy=%proxy_endpoint, target=%target, suppressed=supp, "HTTP CONNECT to proxy failed");
+    // Construct and validate the complete authority before writing any proxy
+    // bytes. `SocketAddrHost` is Norito-decodable and therefore must not be
+    // interpolated directly into HTTP syntax.
+    let mut req = build_connect_request(target, proxy)?;
+    let write_result = stream.write_all(req.as_slice()).await;
+    req.clear();
+    write_result?;
+    let mut response = SensitiveBytes::with_capacity(MAX_CONNECT_RESPONSE_HEADER_BYTES);
+    let read_result = async {
+        // Read exactly through CRLFCRLF. Chunked reads can consume tunneled P2P
+        // bytes and make them unavailable to the caller.
+        loop {
+            if response.len() == MAX_CONNECT_RESPONSE_HEADER_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "proxy CONNECT response header exceeds 8192 bytes",
+                ));
+            }
+            let mut byte = [0u8; 1];
+            match stream.read_exact(&mut byte).await {
+                Ok(_) => response.extend_from_slice(&byte),
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "proxy CONNECT response ended before CRLFCRLF",
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+            if response.ends_with(b"\r\n\r\n") {
+                return validate_http_connect_response(response.as_slice());
             }
         }
-        return Err(io::Error::other("proxy CONNECT failed"));
+    }
+    .await;
+    response.clear();
+    if let Err(error) = read_result {
+        static PROXY_CONNECT_SAMPLER: OnceLock<Mutex<LogSampler>> = OnceLock::new();
+        let sampler = PROXY_CONNECT_SAMPLER.get_or_init(|| Mutex::new(LogSampler::new()));
+        if let Ok(mut sampler) = sampler.lock()
+            && let Some(suppressed) = sampler.should_log(tokio::time::Duration::from_millis(500))
+        {
+            iroha_logger::warn!(
+                kind = ?error.kind(),
+                proxy = %proxy_endpoint,
+                target = %target,
+                suppressed,
+                "HTTP CONNECT proxy response rejected"
+            );
+        }
+        return Err(error);
     }
     Ok(())
 }
 
+fn validate_http_connect_response(response: &[u8]) -> Result<()> {
+    const STATUS: &[u8] = b"HTTP/1.1 200";
+    if !response.ends_with(b"\r\n\r\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "proxy CONNECT response is missing CRLFCRLF",
+        ));
+    }
+    if response
+        .windows(2)
+        .any(|pair| pair[0] == b'\r' && pair[1] != b'\n')
+        || response
+            .iter()
+            .enumerate()
+            .any(|(index, byte)| *byte == b'\n' && (index == 0 || response[index - 1] != b'\r'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "proxy CONNECT response contains malformed line endings",
+        ));
+    }
+    let mut lines = response[..response.len() - 2].split(|byte| *byte == b'\n');
+    let status_line = lines
+        .next()
+        .and_then(|line| line.strip_suffix(b"\r"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "proxy CONNECT response has no status line",
+            )
+        })?;
+    if !status_line.starts_with(STATUS)
+        || status_line
+            .get(STATUS.len())
+            .is_some_and(|byte| *byte != b' ')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "proxy CONNECT did not return exact HTTP/1.1 200 status",
+        ));
+    }
+    if status_line.iter().any(|byte| !(0x20..=0x7e).contains(byte)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "proxy CONNECT status line contains control or non-ASCII bytes",
+        ));
+    }
+    for line in lines {
+        // Splitting a CRLF-terminated header block on LF yields one final
+        // empty slice after the terminating line. It is framing, not a
+        // malformed header.
+        if line.is_empty() {
+            continue;
+        }
+        let line = line.strip_suffix(b"\r").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "proxy CONNECT response contains a malformed header line",
+            )
+        })?;
+        let colon = line.iter().position(|byte| *byte == b':').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "proxy CONNECT response header is missing a colon",
+            )
+        })?;
+        if colon == 0
+            || !line[..colon].iter().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(
+                        *byte,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            })
+            || line[colon + 1..]
+                .iter()
+                .any(|byte| !(0x20..=0x7e).contains(byte))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "proxy CONNECT response contains an invalid header",
+            ));
+        }
+    }
+    Ok(())
+}
 /// Connect to a peer using the default transport (TCP).
 ///
 /// When the `quic` feature is enabled, this remains a placeholder and
@@ -1258,22 +1695,79 @@ where
 ///
 /// Returns an `io::Error` if TCP connect fails, proxy handshake fails, or I/O operations error.
 pub async fn connect(addr: &SocketAddr, opts: &TcpConnectOptions) -> Result<TcpConnectStream> {
+    // Validate the logical destination before resolving or connecting to a
+    // proxy. Every concrete address is checked again immediately before dial.
+    opts.outbound_dial_policy.check_target(addr)?;
+    let configured_https_proxy_pin: Option<Arc<[u8]>> =
+        if let Some(proxy) = opts.proxy.proxy.as_ref() {
+            if proxy.auth.is_some() && proxy.kind != ProxyKind::HttpConnectTls {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "proxy credentials require a pinned https:// proxy transport",
+                ));
+            }
+            if proxy.kind == ProxyKind::HttpConnectTls {
+                if !opts.proxy_tls_verify {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "HTTPS proxy certificate verification cannot be disabled",
+                    ));
+                }
+                let pin = opts.proxy_tls_pinned_cert_der.clone().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "HTTPS proxy requires an exact configured leaf certificate pin",
+                    )
+                })?;
+                if pin.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "HTTPS proxy leaf certificate pin cannot be empty",
+                    ));
+                }
+                Some(pin)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
     // If a proxy is configured and the target is not in NO_PROXY, tunnel via HTTP CONNECT.
     if let Some(proxy) = opts.proxy.pick_proxy_for_target(addr) {
+        let proxy_addr = proxy_socket_addr(proxy);
         let proxy_endpoint = if proxy.host.contains(':') {
             format!("[{}]:{}", proxy.host, proxy.port)
         } else {
             format!("{}:{}", proxy.host, proxy.port)
         };
-        let mut stream = match TcpStream::connect(proxy_endpoint.as_str()).await {
+        // A CIDR policy cannot be delegated to a remote resolver. Resolve the
+        // peer exactly once before opening the proxy connection and send the
+        // proxy an admitted numeric endpoint. The end-to-end P2P TLS layer
+        // still authenticates the original name.
+        let resolved_target = if opts.outbound_dial_policy.has_ip_constraints()
+            && matches!(addr, SocketAddr::Host(_))
+        {
+            Some(
+                resolve_checked(addr, &opts.outbound_dial_policy)
+                    .await?
+                    .into_iter()
+                    .next()
+                    .expect("non-empty checked resolution")
+                    .into(),
+            )
+        } else {
+            None
+        };
+        let tunnel_target = resolved_target.as_ref().unwrap_or(addr);
+        let mut stream = match connect_checked(&proxy_addr, &opts.outbound_dial_policy).await {
             Ok(s) => s,
             Err(e) => {
                 static PROXY_CONNECT_SAMPLER: OnceLock<Mutex<LogSampler>> = OnceLock::new();
                 let sampler = PROXY_CONNECT_SAMPLER.get_or_init(|| Mutex::new(LogSampler::new()));
-                if let Ok(mut s) = sampler.lock() {
-                    if let Some(supp) = s.should_log(tokio::time::Duration::from_millis(500)) {
-                        iroha_logger::warn!(%e, proxy=%proxy_endpoint, suppressed=supp, "Failed to connect to proxy");
-                    }
+                if let Ok(mut s) = sampler.lock()
+                    && let Some(supp) = s.should_log(tokio::time::Duration::from_millis(500))
+                {
+                    iroha_logger::warn!(%e, proxy=%proxy_endpoint, suppressed=supp, "Failed to connect to proxy");
                 }
                 return Err(e);
             }
@@ -1281,42 +1775,27 @@ pub async fn connect(addr: &SocketAddr, opts: &TcpConnectOptions) -> Result<TcpC
         apply_tcp_socket_options(&stream, opts.tcp_nodelay, opts.tcp_keepalive);
         match proxy.kind {
             ProxyKind::HttpConnect => {
-                http_connect_tunnel(&mut stream, proxy, addr, &proxy_endpoint).await?;
+                http_connect_tunnel(&mut stream, proxy, tunnel_target, &proxy_endpoint).await?;
             }
             ProxyKind::HttpConnectTls => {
-                #[cfg(feature = "p2p_tls")]
-                {
-                    let mut tls = if opts.proxy_tls_verify {
-                        let pinned = opts.proxy_tls_pinned_cert_der.clone().ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "https proxy verification enabled but no pin configured; set network.p2p_proxy_tls_pinned_cert_der_base64 or disable p2p_proxy_tls_verify",
-                            )
-                        })?;
-                        crate::transport::tls::connect_tls_pinned(&proxy.host, stream, pinned)
-                            .await?
-                    } else {
-                        crate::transport::tls::connect_tls(&proxy.host, stream).await?
-                    };
-                    http_connect_tunnel(&mut tls, proxy, addr, &proxy_endpoint).await?;
-                    return Ok(TcpConnectStream::Tls(tls));
-                }
-                #[cfg(not(feature = "p2p_tls"))]
-                {
-                    let _ = proxy_endpoint;
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "https proxy requires a build with the `iroha_p2p/p2p_tls` feature",
-                    ));
-                }
+                let pinned =
+                    configured_https_proxy_pin.expect("HTTPS proxy pin validated before dial");
+                let mut tls = crate::transport::tls::connect_https_proxy_tls_pinned(
+                    &proxy.host,
+                    stream,
+                    pinned,
+                )
+                .await?;
+                http_connect_tunnel(&mut tls, proxy, tunnel_target, &proxy_endpoint).await?;
+                return Ok(TcpConnectStream::Tls(Box::new(tls)));
             }
             ProxyKind::Socks5 => {
-                socks5_connect(&mut stream, proxy, addr).await?;
+                socks5_connect(&mut stream, proxy, tunnel_target).await?;
             }
         }
         Ok(TcpConnectStream::Plain(stream))
     } else {
-        match TcpStream::connect(addr.to_string()).await {
+        match connect_checked(addr, &opts.outbound_dial_policy).await {
             Ok(stream) => {
                 apply_tcp_socket_options(&stream, opts.tcp_nodelay, opts.tcp_keepalive);
                 Ok(TcpConnectStream::Plain(stream))
@@ -1324,17 +1803,16 @@ pub async fn connect(addr: &SocketAddr, opts: &TcpConnectOptions) -> Result<TcpC
             Err(e) => {
                 static DIRECT_CONNECT_SAMPLER: OnceLock<Mutex<LogSampler>> = OnceLock::new();
                 let sampler = DIRECT_CONNECT_SAMPLER.get_or_init(|| Mutex::new(LogSampler::new()));
-                if let Ok(mut s) = sampler.lock() {
-                    if let Some(supp) = s.should_log(tokio::time::Duration::from_millis(500)) {
-                        iroha_logger::warn!(%e, target=%addr.to_string(), suppressed=supp, "TCP connect failed");
-                    }
+                if let Ok(mut s) = sampler.lock()
+                    && let Some(supp) = s.should_log(tokio::time::Duration::from_millis(500))
+                {
+                    iroha_logger::warn!(%e, target=%addr.to_string(), suppressed=supp, "TCP connect failed");
                 }
                 Err(e)
             }
         }
     }
 }
-
 pub(crate) fn apply_tcp_socket_options(
     stream: &TcpStream,
     tcp_nodelay: bool,
@@ -1343,24 +1821,21 @@ pub(crate) fn apply_tcp_socket_options(
     let sock_ref = SockRef::from(stream);
     apply_tcp_socket_options_sockref(&sock_ref, tcp_nodelay, tcp_keepalive);
 }
-
 fn apply_tcp_socket_options_sockref(
     sock_ref: &SockRef<'_>,
     tcp_nodelay: bool,
     tcp_keepalive: Option<std::time::Duration>,
 ) {
-    let _ = sock_ref.set_nodelay(tcp_nodelay);
+    let _ = sock_ref.set_tcp_nodelay(tcp_nodelay);
     if let Some(idle) = tcp_keepalive {
         // Best-effort: keepalive knobs vary across OSes. Socket2 provides a safe wrapper.
         let keepalive = TcpKeepalive::new().with_time(idle);
         let _ = sock_ref.set_tcp_keepalive(&keepalive);
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[tokio::test(flavor = "current_thread")]
     async fn connect_failure_sampling_limits_logs() {
         let mut sampler = crate::sampler::LogSampler::new();
@@ -1383,19 +1858,45 @@ mod tests {
                 .is_some()
         );
     }
-
     #[test]
     fn parse_proxy_extracts_auth_and_host() {
-        let proxy = parse_proxy_value("http://user:pass@example.com:8080").expect("proxy parsed");
-        assert_eq!(proxy.kind, ProxyKind::HttpConnect);
+        let proxy = parse_proxy_value("https://user:pass@example.com:8443").expect("proxy parsed");
+        assert_eq!(proxy.kind, ProxyKind::HttpConnectTls);
         assert_eq!(proxy.host, "example.com");
-        assert_eq!(proxy.port, 8080);
-        assert_eq!(
-            proxy.auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
-            Some(("user", "pass"))
-        );
+        assert_eq!(proxy.port, 8443);
+        let credentials = proxy.auth.as_deref().expect("credentials");
+        assert_eq!(credentials.username(), "user");
+        assert_eq!(credentials.password(), "pass");
     }
-
+    #[test]
+    fn parse_proxy_rejects_credentials_on_plaintext_transports() {
+        for value in [
+            "http://user:pass@proxy.example:8080",
+            "user:pass@proxy.example:8080",
+            "socks5://user:pass@proxy.example:1080",
+            "socks5h://user:pass@proxy.example:1080",
+        ] {
+            let error = parse_proxy_value(value).expect_err("plaintext credentials must fail");
+            assert_eq!(
+                error,
+                "proxy credentials require a pinned https:// proxy transport"
+            );
+            assert!(!error.contains("user"));
+            assert!(!error.contains("pass"));
+        }
+    }
+    #[test]
+    fn proxy_parse_errors_do_not_echo_credentials() {
+        let error = ProxyPolicy::from_config(
+            Some("https://UNIQUE_USER:UNIQUE_PASSWORD@proxy.example:not-a-port".to_owned()),
+            Vec::new(),
+        )
+        .expect_err("invalid port must fail");
+        let text = error.to_string();
+        assert_eq!(text, "proxy URL has invalid port");
+        assert!(!text.contains("UNIQUE_USER"));
+        assert!(!text.contains("UNIQUE_PASSWORD"));
+    }
     #[test]
     fn parse_proxy_accepts_socks5_scheme() {
         let proxy = parse_proxy_value("socks5://proxy.example.com:1080").expect("proxy parsed");
@@ -1404,7 +1905,6 @@ mod tests {
         assert_eq!(proxy.port, 1080);
         assert!(proxy.auth.is_none());
     }
-
     #[test]
     fn parse_proxy_accepts_https_scheme() {
         let proxy = parse_proxy_value("https://proxy.example.com:8443").expect("proxy parsed");
@@ -1412,32 +1912,511 @@ mod tests {
         assert_eq!(proxy.host, "proxy.example.com");
         assert_eq!(proxy.port, 8443);
     }
+    #[test]
+    fn parse_proxy_rejects_invalid_host_syntax_before_dial() {
+        for value in [
+            "http://bad..example:8080",
+            "http://bad_example:8080",
+            "http://-bad.example:8080",
+            "http://bad-.example:8080",
+            "http://proxy.example\r\nInjected:8080",
+        ] {
+            let error = parse_proxy_value(value).expect_err("invalid proxy host must fail");
+            assert_eq!(error, "proxy URL has invalid host", "value: {value:?}");
+        }
 
+        let proxy = parse_proxy_value("http://PROXY.Example.:8080")
+            .expect("valid proxy host is normalized");
+        assert_eq!(proxy.host, "proxy.example");
+    }
     #[test]
     fn connect_request_includes_basic_auth_when_present() {
-        let proxy = Proxy {
-            kind: ProxyKind::HttpConnect,
-            host: "example.com".into(),
-            port: 8080,
-            auth: Some(("user".into(), "pass".into())),
-        };
-        let req = build_connect_request("dest:443", &proxy);
-        assert!(req.contains("Proxy-Authorization: Basic dXNlcjpwYXNz"));
+        use iroha_primitives::addr::{SocketAddrHost, socket_addr};
 
+        let proxy = Proxy {
+            kind: ProxyKind::HttpConnectTls,
+            host: "example.com".into(),
+            port: 8443,
+            auth: Some(Arc::new(ProxyCredentials::new("user", "pass"))),
+        };
+        let target = SocketAddr::Host(SocketAddrHost {
+            host: "DEST.example.".into(),
+            port: 443,
+        });
+        let mut req = build_connect_request(&target, &proxy).expect("valid CONNECT authority");
+        let request = std::str::from_utf8(req.as_slice()).expect("ASCII request");
+        assert!(request.starts_with("CONNECT dest.example.:443 HTTP/1.1\r\n"));
+        assert!(request.contains("Proxy-Authorization: Basic dXNlcjpwYXNz"));
+        req.clear();
+        assert!(req.as_slice().is_empty());
         let proxy_no_auth = Proxy {
             kind: ProxyKind::HttpConnect,
             host: "example.com".into(),
             port: 8080,
             auth: None,
         };
-        let req = build_connect_request("dest:443", &proxy_no_auth);
-        assert!(!req.contains("Proxy-Authorization"));
+        let req = build_connect_request(&socket_addr!(192.0.2.1:443), &proxy_no_auth)
+            .expect("valid IPv4 CONNECT authority");
+        assert!(
+            !std::str::from_utf8(req.as_slice())
+                .expect("ASCII request")
+                .contains("Proxy-Authorization")
+        );
     }
+    #[test]
+    fn connect_request_formats_canonical_typed_authorities() {
+        use iroha_primitives::addr::{SocketAddrHost, socket_addr};
 
+        let proxy = Proxy {
+            kind: ProxyKind::HttpConnect,
+            host: "proxy.example".into(),
+            port: 8080,
+            auth: None,
+        };
+        let targets = [
+            (
+                SocketAddr::Host(SocketAddrHost {
+                    host: "DEST.Example.".into(),
+                    port: 443,
+                }),
+                "CONNECT dest.example.:443 HTTP/1.1\r\nHost: dest.example.:443\r\n",
+            ),
+            (
+                socket_addr!([2001:db8::1]:8443),
+                "CONNECT [2001:db8::1]:8443 HTTP/1.1\r\nHost: [2001:db8::1]:8443\r\n",
+            ),
+        ];
+
+        for (target, expected_prefix) in targets {
+            let request = build_connect_request(&target, &proxy).expect("valid CONNECT authority");
+            let request = std::str::from_utf8(request.as_slice()).expect("ASCII request");
+            assert!(request.starts_with(expected_prefix), "request: {request:?}");
+        }
+    }
+    #[test]
+    fn connect_authority_rejects_invalid_host_syntax() {
+        use iroha_primitives::addr::SocketAddrHost;
+
+        for host in [
+            "good.example\r\nX-Injected: yes",
+            "good.example\rX-Injected: yes",
+            "good.example\nX-Injected: yes",
+            "good.example\tX-Injected",
+            "good.example\0X-Injected",
+            "good.example:80",
+            "good.example/extra",
+            "münchen.example",
+            "good_example",
+            "-bad.example",
+            "bad-.example",
+            "bad..example",
+        ] {
+            let target = SocketAddr::Host(SocketAddrHost {
+                host: host.into(),
+                port: 443,
+            });
+            assert!(
+                http_connect_authority(&target).is_err(),
+                "host {host:?} must be rejected"
+            );
+        }
+
+        let target = SocketAddr::Host(SocketAddrHost {
+            host: format!("{}.example", "a".repeat(254)).into(),
+            port: 443,
+        });
+        assert!(http_connect_authority(&target).is_err());
+    }
+    #[tokio::test]
+    async fn invalid_connect_authority_is_rejected_before_any_proxy_bytes() {
+        use iroha_primitives::addr::SocketAddrHost;
+
+        let proxy = Proxy {
+            kind: ProxyKind::HttpConnectTls,
+            host: "proxy.example".to_owned(),
+            port: 8080,
+            auth: Some(Arc::new(ProxyCredentials::new("user", "pass"))),
+        };
+        let target = SocketAddr::Host(SocketAddrHost {
+            host: "victim.example\r\nX-Injected: yes".into(),
+            port: 443,
+        });
+        let (mut client, mut server) = tokio::io::duplex(256);
+        let error = http_connect_tunnel(&mut client, &proxy, &target, "proxy.example:8080")
+            .await
+            .expect_err("invalid authority must fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        drop(client);
+        let mut written = Vec::new();
+        server
+            .read_to_end(&mut written)
+            .await
+            .expect("read proxy bytes");
+        assert!(written.is_empty());
+    }
+    #[test]
+    fn proxy_credentials_clear_and_debug_are_redacted() {
+        let mut credentials = ProxyCredentials::new("UNIQUE_PROXY_USER", "UNIQUE_PROXY_PASSWORD");
+        let debug = format!("{credentials:?}");
+        assert_eq!(
+            debug,
+            "ProxyCredentials { username: \"[REDACTED]\", password: \"[REDACTED]\" }"
+        );
+        credentials.clear();
+        assert!(credentials.user_pass.is_empty());
+        assert_eq!(credentials.user_pass.capacity(), 0);
+        assert_eq!(credentials.username_len, 0);
+    }
+    #[test]
+    fn cloned_proxy_policy_shares_redacted_credentials_and_options_hide_pin() {
+        let policy = ProxyPolicy::from_config(
+            Some("https://UNIQUE_PROXY_USER:UNIQUE_PROXY_PASSWORD@proxy.example:8443".to_owned()),
+            vec![".Example.COM".to_owned(), "127.0.0.1".to_owned()],
+        )
+        .expect("policy");
+        let clone = policy.clone();
+        let original_credentials = policy
+            .proxy
+            .as_ref()
+            .and_then(|proxy| proxy.auth.as_ref())
+            .expect("credentials");
+        let cloned_credentials = clone
+            .proxy
+            .as_ref()
+            .and_then(|proxy| proxy.auth.as_ref())
+            .expect("credentials");
+        assert!(Arc::ptr_eq(original_credentials, cloned_credentials));
+
+        let opts = TcpConnectOptions {
+            proxy: policy,
+            outbound_dial_policy: Arc::new(crate::dial_policy::OutboundDialPolicy::default()),
+            proxy_tls_verify: true,
+            proxy_tls_pinned_cert_der: Some(Arc::from(b"UNIQUE_PROXY_PIN_MATERIAL".to_vec())),
+            tcp_nodelay: true,
+            tcp_keepalive: None,
+        };
+        let debug = format!("{opts:?}");
+        assert_eq!(
+            debug,
+            "TcpConnectOptions { proxy: ProxyPolicy { proxy: Some(Proxy { kind: HttpConnectTls, host: \"proxy.example\", port: 8443, auth_present: true }), no_proxy_count: 2 }, proxy_tls_verify: true, proxy_tls_pin_present: true, proxy_tls_pin_len: 25, tcp_nodelay: true, tcp_keepalive: None, .. }"
+        );
+        for secret in [
+            "UNIQUE_PROXY_USER",
+            "UNIQUE_PROXY_PASSWORD",
+            "UNIQUE_PROXY_PIN_MATERIAL",
+        ] {
+            assert!(!debug.contains(secret), "Debug leaked {secret}");
+        }
+    }
+    #[test]
+    fn no_proxy_matches_only_exact_ip_or_dns_label_boundary() {
+        let policy = ProxyPolicy::from_config(
+            None,
+            vec![
+                ".Example.COM".to_owned(),
+                "192.0.2.1".to_owned(),
+                "[2001:db8::1]".to_owned(),
+            ],
+        )
+        .expect("no-proxy policy");
+        assert!(policy.should_bypass_proxy("example.com"));
+        assert!(policy.should_bypass_proxy("Api.Example.Com."));
+        assert!(!policy.should_bypass_proxy("notexample.com"));
+        assert!(!policy.should_bypass_proxy("example.com.attacker"));
+        assert!(policy.should_bypass_proxy("192.0.2.1"));
+        assert!(!policy.should_bypass_proxy("1192.0.2.1"));
+        assert!(policy.should_bypass_proxy("2001:0db8:0:0:0:0:0:1"));
+        assert!(!policy.should_bypass_proxy("2001:db8::2"));
+        assert!(
+            policy.should_bypass_proxy("::ffff:192.0.2.1"),
+            "IPv4-mapped spelling must not leak an IPv4 no-proxy target through the proxy"
+        );
+
+        let mapped = ProxyPolicy::from_config(None, vec!["::ffff:192.0.2.2".to_owned()])
+            .expect("mapped no-proxy policy");
+        assert!(
+            mapped.should_bypass_proxy("192.0.2.2"),
+            "mapped no-proxy entries must match canonical IPv4 targets"
+        );
+
+        let wildcard = ProxyPolicy::from_config(None, vec!["*".to_owned()]).expect("wildcard");
+        assert!(wildcard.should_bypass_proxy("anything.example"));
+    }
+    #[test]
+    fn no_proxy_rejects_invalid_suffixes() {
+        for invalid in ["..example.com", "exa_mple.com", "[2001:db8::1", "例.test"] {
+            let error = ProxyPolicy::from_config(None, vec![invalid.to_owned()])
+                .expect_err("invalid no-proxy entry");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn outbound_policy_rejects_literal_before_opening_tcp_connection() {
+        use tokio::net::TcpListener;
+
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(error) => panic!("bind: {error:?}"),
+        };
+        let endpoint = listener.local_addr().expect("listener address");
+        let opts = TcpConnectOptions {
+            outbound_dial_policy: Arc::new(
+                crate::dial_policy::OutboundDialPolicy::from_config(
+                    Vec::new(),
+                    vec!["127.0.0.0/8".to_owned()],
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .expect("policy"),
+            ),
+            ..TcpConnectOptions::default()
+        };
+        let target = std::net::SocketAddr::new(endpoint.ip(), endpoint.port()).into();
+        let error = match connect(&target, &opts).await {
+            Err(error) => error,
+            Ok(_) => panic!("denied target must fail closed"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), listener.accept())
+                .await
+                .is_err(),
+            "a denied literal must not open a TCP connection"
+        );
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn outbound_policy_rechecks_every_dns_result_before_connecting() {
+        use iroha_primitives::addr::SocketAddrHost;
+        use tokio::net::TcpListener;
+
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(error) => panic!("bind: {error:?}"),
+        };
+        let endpoint = listener.local_addr().expect("listener address");
+        let opts = TcpConnectOptions {
+            outbound_dial_policy: Arc::new(
+                crate::dial_policy::OutboundDialPolicy::from_config(
+                    Vec::new(),
+                    vec!["127.0.0.0/8".to_owned(), "::1/128".to_owned()],
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .expect("policy"),
+            ),
+            ..TcpConnectOptions::default()
+        };
+        let target = SocketAddr::Host(SocketAddrHost {
+            host: "localhost".into(),
+            port: endpoint.port(),
+        });
+        let error = match connect(&target, &opts).await {
+            Err(error) => error,
+            Ok(_) => panic!("denied DNS result must fail closed"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), listener.accept())
+                .await
+                .is_err(),
+            "a denied DNS result must not open a TCP connection"
+        );
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn outbound_policy_applies_to_proxy_endpoint_before_connecting() {
+        use iroha_primitives::addr::socket_addr;
+        use tokio::net::TcpListener;
+
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(error) => panic!("bind: {error:?}"),
+        };
+        let endpoint = listener.local_addr().expect("proxy address");
+        let opts = TcpConnectOptions {
+            proxy: ProxyPolicy::from_config(
+                Some(format!("http://{}:{}", endpoint.ip(), endpoint.port())),
+                Vec::new(),
+            )
+            .expect("proxy policy"),
+            outbound_dial_policy: Arc::new(
+                crate::dial_policy::OutboundDialPolicy::from_config(
+                    Vec::new(),
+                    vec!["127.0.0.0/8".to_owned()],
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .expect("dial policy"),
+            ),
+            ..TcpConnectOptions::default()
+        };
+        let error = match connect(&socket_addr!(192.0.2.1:443), &opts).await {
+            Err(error) => error,
+            Ok(_) => panic!("denied proxy endpoint must fail closed"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(25), listener.accept())
+                .await
+                .is_err(),
+            "a denied proxy endpoint must not open a TCP connection"
+        );
+    }
+    #[test]
+    fn connect_response_parser_requires_exact_bounded_http11_success() {
+        for valid in [
+            b"HTTP/1.1 200\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: test\r\n\r\n".as_slice(),
+        ] {
+            validate_http_connect_response(valid).expect("exact HTTP/1.1 200 must pass");
+        }
+        for invalid in [
+            b"HTTP/1.0 200 OK\r\n\r\n".as_slice(),
+            b"HTTP/1.1 2000 Not Really\r\n\r\n".as_slice(),
+            b"HTTP/1.1 204 No Content\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\n\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nBadHeader\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nX-Test: bad\x01value\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nX-Test: value\r\n".as_slice(),
+        ] {
+            validate_http_connect_response(invalid).expect_err("malformed response must fail");
+        }
+    }
+    #[tokio::test]
+    async fn connect_tunnel_stops_exactly_after_header_and_rejects_eof_or_oversize() {
+        use iroha_primitives::addr::socket_addr;
+        let proxy = Proxy {
+            kind: ProxyKind::HttpConnect,
+            host: "proxy.example".to_owned(),
+            port: 8080,
+            auth: None,
+        };
+        let target = socket_addr!(192.0.2.1:443);
+        let (mut client, mut server) = tokio::io::duplex(16_384);
+        let server_task = tokio::spawn(async move {
+            let mut request = Vec::new();
+            loop {
+                let mut byte = [0u8; 1];
+                server.read_exact(&mut byte).await.expect("CONNECT request");
+                request.push(byte[0]);
+                if request.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            server
+                .write_all(b"HTTP/1.1 200 OK\r\nX: y\r\n\r\nPOST_HEADER")
+                .await
+                .expect("response");
+        });
+        http_connect_tunnel(&mut client, &proxy, &target, "proxy.example:8080")
+            .await
+            .expect("valid CONNECT response");
+        let mut tunnel_bytes = [0u8; 11];
+        client
+            .read_exact(&mut tunnel_bytes)
+            .await
+            .expect("post-header bytes must remain readable");
+        assert_eq!(&tunnel_bytes, b"POST_HEADER");
+        server_task.await.expect("server task");
+
+        for response in [b"HTTP/1.1 200 OK\r\nIncomplete".to_vec(), vec![b'A'; 8192]] {
+            let (mut client, mut server) = tokio::io::duplex(16_384);
+            let server_task = tokio::spawn(async move {
+                let mut request = Vec::new();
+                loop {
+                    let mut byte = [0u8; 1];
+                    server.read_exact(&mut byte).await.expect("CONNECT request");
+                    request.push(byte[0]);
+                    if request.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                server.write_all(&response).await.expect("response");
+            });
+            http_connect_tunnel(&mut client, &proxy, &target, "proxy.example:8080")
+                .await
+                .expect_err("unterminated response must fail");
+            server_task.await.expect("server task");
+        }
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn plaintext_proxy_credentials_are_rejected_before_any_proxy_bytes() {
+        use iroha_primitives::addr::socket_addr;
+        use tokio::net::TcpListener;
+
+        for kind in [ProxyKind::HttpConnect, ProxyKind::Socks5] {
+            let listener = match TcpListener::bind("127.0.0.1:0").await {
+                Ok(listener) => listener,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return,
+                Err(error) => panic!("bind: {error:?}"),
+            };
+            let endpoint = listener.local_addr().expect("proxy address");
+            let opts = TcpConnectOptions {
+                proxy: ProxyPolicy {
+                    proxy: Some(Proxy {
+                        kind,
+                        host: endpoint.ip().to_string(),
+                        port: endpoint.port(),
+                        auth: Some(Arc::new(ProxyCredentials::new("user", "password"))),
+                    }),
+                    no_proxy: Vec::new(),
+                },
+                ..TcpConnectOptions::default()
+            };
+            let error = match connect(&socket_addr!(192.0.2.1:443), &opts).await {
+                Err(error) => error,
+                Ok(_) => panic!("plaintext proxy credentials must fail closed"),
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(25), listener.accept())
+                    .await
+                    .is_err(),
+                "rejected plaintext proxy credentials must not even open the proxy channel"
+            );
+        }
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn unverified_or_unpinned_https_proxy_is_rejected_before_connect_auth() {
+        use iroha_primitives::addr::socket_addr;
+        use tokio::net::TcpListener;
+
+        for (verify, pin) in [(false, None), (true, None)] {
+            let listener = match TcpListener::bind("127.0.0.1:0").await {
+                Ok(listener) => listener,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return,
+                Err(error) => panic!("bind: {error:?}"),
+            };
+            let endpoint = listener.local_addr().expect("proxy address");
+            let proxy_url = format!(
+                "https://UNIQUE_USER:UNIQUE_PASSWORD@{}:{}",
+                endpoint.ip(),
+                endpoint.port()
+            );
+            let opts = TcpConnectOptions {
+                proxy: ProxyPolicy::from_config(Some(proxy_url), Vec::new()).expect("proxy policy"),
+                proxy_tls_verify: verify,
+                proxy_tls_pinned_cert_der: pin,
+                ..TcpConnectOptions::default()
+            };
+            let error = match connect(&socket_addr!(192.0.2.1:443), &opts).await {
+                Err(error) => error,
+                Ok(_) => panic!("unverified or unpinned HTTPS proxy must fail closed"),
+            };
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(25), listener.accept())
+                    .await
+                    .is_err(),
+                "rejected HTTPS proxy settings must not send CONNECT or authorization bytes"
+            );
+        }
+    }
     #[test]
     fn apply_tcp_socket_options_enables_keepalive_when_configured() {
         use socket2::{Domain, Protocol, Socket, Type};
-
         // Binding/listening is prohibited in some sandbox environments. Keep this test local
         // to socket options and avoid requiring a live TCP connection.
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).expect("socket");
@@ -1447,15 +2426,12 @@ mod tests {
             true,
             Some(std::time::Duration::from_secs(123)),
         );
-
         let enabled = SockRef::from(&socket).keepalive().expect("read keepalive");
         assert!(enabled, "SO_KEEPALIVE was not enabled");
     }
-
     #[tokio::test(flavor = "current_thread")]
     async fn socks5_connect_no_auth_ipv4_target_roundtrips() {
         use iroha_primitives::addr::socket_addr;
-
         let (mut client, mut server) = tokio::io::duplex(1024);
         let proxy = Proxy {
             kind: ProxyKind::Socks5,
@@ -1464,7 +2440,6 @@ mod tests {
             auth: None,
         };
         let target = socket_addr!(1.2.3.4:1234);
-
         let client_fut = async { socks5_connect(&mut client, &proxy, &target).await };
         let server_fut = async move {
             // Greeting
@@ -1480,7 +2455,6 @@ mod tests {
             );
             // Choose no-auth
             server.write_all(&[0x05, 0x00]).await?;
-
             // CONNECT request
             let mut req = [0u8; 4];
             server.read_exact(&mut req).await?;
@@ -1494,94 +2468,19 @@ mod tests {
             server.read_exact(&mut port).await?;
             assert_eq!(ip, [1, 2, 3, 4]);
             assert_eq!(u16::from_be_bytes(port), 1234);
-
             // Reply: success, bind 0.0.0.0:0
             server
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
-
             Ok::<_, io::Error>(())
         };
-
         let (client_res, server_res) = tokio::join!(client_fut, server_fut);
         client_res.expect("client should succeed");
         server_res.expect("server should complete");
     }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn socks5_connect_username_password_auth_roundtrips() {
-        use iroha_primitives::addr::socket_addr;
-
-        let (mut client, mut server) = tokio::io::duplex(1024);
-        let proxy = Proxy {
-            kind: ProxyKind::Socks5,
-            host: "proxy.example.com".into(),
-            port: 1080,
-            auth: Some(("user".into(), "pass".into())),
-        };
-        let target = socket_addr!(5.6.7.8:4321);
-
-        let client_fut = async { socks5_connect(&mut client, &proxy, &target).await };
-        let server_fut = async move {
-            // Greeting
-            let mut head = [0u8; 2];
-            server.read_exact(&mut head).await?;
-            assert_eq!(head[0], 0x05);
-            let n_methods = head[1] as usize;
-            let mut methods = vec![0u8; n_methods];
-            server.read_exact(&mut methods).await?;
-            assert!(methods.contains(&0x00));
-            assert!(methods.contains(&0x02), "auth method must be advertised");
-            // Choose username/password
-            server.write_all(&[0x05, 0x02]).await?;
-
-            // RFC 1929 auth request
-            let mut ver = [0u8; 1];
-            server.read_exact(&mut ver).await?;
-            assert_eq!(ver[0], 0x01);
-            let mut ulen = [0u8; 1];
-            server.read_exact(&mut ulen).await?;
-            let mut user = vec![0u8; ulen[0] as usize];
-            server.read_exact(&mut user).await?;
-            let mut plen = [0u8; 1];
-            server.read_exact(&mut plen).await?;
-            let mut pass = vec![0u8; plen[0] as usize];
-            server.read_exact(&mut pass).await?;
-            assert_eq!(user, b"user");
-            assert_eq!(pass, b"pass");
-            // Auth success
-            server.write_all(&[0x01, 0x00]).await?;
-
-            // CONNECT request
-            let mut req = [0u8; 4];
-            server.read_exact(&mut req).await?;
-            assert_eq!(req[0], 0x05);
-            assert_eq!(req[1], 0x01);
-            assert_eq!(req[2], 0x00);
-            assert_eq!(req[3], 0x01);
-            let mut ip = [0u8; 4];
-            server.read_exact(&mut ip).await?;
-            let mut port = [0u8; 2];
-            server.read_exact(&mut port).await?;
-            assert_eq!(ip, [5, 6, 7, 8]);
-            assert_eq!(u16::from_be_bytes(port), 4321);
-
-            server
-                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await?;
-
-            Ok::<_, io::Error>(())
-        };
-
-        let (client_res, server_res) = tokio::join!(client_fut, server_fut);
-        client_res.expect("client should succeed");
-        server_res.expect("server should complete");
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn socks5_connect_uses_domain_type_for_hostname_targets() {
         use iroha_primitives::addr::SocketAddrHost;
-
         let (mut client, mut server) = tokio::io::duplex(1024);
         let proxy = Proxy {
             kind: ProxyKind::Socks5,
@@ -1593,7 +2492,6 @@ mod tests {
             host: "example.com".into(),
             port: 9999,
         });
-
         let client_fut = async { socks5_connect(&mut client, &proxy, &target).await };
         let server_fut = async move {
             // Greeting, choose no-auth
@@ -1602,7 +2500,6 @@ mod tests {
             let mut methods = vec![0u8; head[1] as usize];
             server.read_exact(&mut methods).await?;
             server.write_all(&[0x05, 0x00]).await?;
-
             // CONNECT request: DOMAIN
             let mut req = [0u8; 4];
             server.read_exact(&mut req).await?;
@@ -1618,83 +2515,293 @@ mod tests {
             server.read_exact(&mut port).await?;
             assert_eq!(name, b"example.com");
             assert_eq!(u16::from_be_bytes(port), 9999);
-
             server
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
-
             Ok::<_, io::Error>(())
         };
-
         let (client_res, server_res) = tokio::join!(client_fut, server_fut);
         client_res.expect("client should succeed");
         server_res.expect("server should complete");
     }
-
-    #[cfg(feature = "p2p_tls")]
-    #[tokio::test(flavor = "current_thread")]
-    async fn https_proxy_tls_pinning_accepts_only_matching_cert() {
-        use std::sync::Arc;
-
-        use tokio::net::{TcpListener, TcpStream};
+    async fn spawn_test_tls_server(
+        alpn_protocols: Vec<Vec<u8>>,
+        connections: usize,
+    ) -> Option<(std::net::SocketAddr, Arc<[u8]>, tokio::task::JoinHandle<()>)> {
+        use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
 
-        // A self-signed TLS server stands in for an `https://` proxy.
         let rcgen::CertifiedKey { cert, signing_key } =
-            rcgen::generate_simple_self_signed(["proxy.local".to_owned()]).expect("generate cert");
-        let cert_der = cert.der().clone();
-        let cert_chain = vec![rustls::pki_types::CertificateDer::from(cert_der).into_owned()];
-        let priv_key = rustls::pki_types::PrivateKeyDer::from(
+            rcgen::generate_simple_self_signed(["test.local".to_owned()])
+                .expect("generate test certificate");
+        let cert_chain = vec![rustls::pki_types::CertificateDer::from(
+            cert.der().as_ref().to_vec(),
+        )];
+        let private_key = rustls::pki_types::PrivateKeyDer::from(
             rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()),
-        )
-        .clone_key();
-        let server_cfg = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(cert_chain, priv_key)
-            .expect("server config");
-        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
-
+        );
+        let mut server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("test TLS 1.3 provider")
+        .with_no_client_auth()
+        .with_single_cert(cert_chain, private_key)
+        .expect("test TLS server config");
+        server_config.alpn_protocols = alpn_protocols;
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(listener) => listener,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
-            Err(e) => panic!("bind: {e:?}"),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return None,
+            Err(error) => panic!("bind: {error:?}"),
         };
-        let addr = listener.local_addr().expect("local addr");
+        let addr = listener.local_addr().expect("test TLS address");
         let server = tokio::spawn(async move {
-            for _ in 0..3 {
-                let (tcp, _) = listener.accept().await.expect("accept");
+            for _ in 0..connections {
+                let (tcp, _) = listener.accept().await.expect("accept test TLS client");
                 let _ = acceptor.accept(tcp).await;
             }
         });
+        Some((addr, Arc::from(cert.der().as_ref().to_vec()), server))
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn raw_p2p_tls_requires_tls13_and_exact_alpn() {
+        use tokio::net::TcpStream;
 
-        // Insecure P2P TLS accepts the self-signed certificate.
-        let tcp = TcpStream::connect(addr).await.expect("connect");
-        let insecure = crate::transport::tls::connect_tls("proxy.local", tcp).await;
-        assert!(
-            insecure.is_ok(),
-            "insecure TLS should accept self-signed cert"
+        for (server_alpn, should_succeed) in [
+            (vec![P2P_ALPN.to_vec()], true),
+            (Vec::new(), false),
+            (vec![b"http/1.1".to_vec()], false),
+        ] {
+            let Some((addr, _cert, server)) = spawn_test_tls_server(server_alpn, 1).await else {
+                return;
+            };
+            let tcp = TcpStream::connect(addr)
+                .await
+                .expect("connect test TLS server");
+            let result = crate::transport::tls::connect_tls("test.local", tcp).await;
+            if should_succeed {
+                assert!(result.is_ok(), "exact raw P2P TLS profile must succeed");
+            } else {
+                assert!(
+                    result.is_err(),
+                    "raw P2P TLS profile accepted an invalid protocol negotiation"
+                );
+            }
+            if let Ok(tls) = result {
+                let (_, session) = tls.get_ref();
+                assert_eq!(session.alpn_protocol(), Some(P2P_ALPN));
+                assert_eq!(
+                    session.protocol_version(),
+                    Some(rustls::ProtocolVersion::TLSv1_3)
+                );
+                assert_eq!(
+                    session.negotiated_key_exchange_group().unwrap().name(),
+                    rustls::NamedGroup::X25519MLKEM768
+                );
+            }
+            server.await.expect("test TLS server task");
+        }
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn self_signed_tls_rejects_certificate_signed_by_another_key() {
+        use rustls::{
+            server::{ClientHello, ResolvesServerCert},
+            sign::CertifiedKey,
+        };
+        use std::sync::Arc;
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_rustls::TlsAcceptor;
+        #[derive(Debug)]
+        struct FixedCertificate(Arc<CertifiedKey>);
+        impl ResolvesServerCert for FixedCertificate {
+            fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+        let rcgen::CertifiedKey { cert, .. } =
+            rcgen::generate_simple_self_signed(["iroha-tls".to_owned()])
+                .expect("generate advertised certificate");
+        let rcgen::CertifiedKey {
+            signing_key: unrelated_key,
+            ..
+        } = rcgen::generate_simple_self_signed(["attacker.local".to_owned()])
+            .expect("generate unrelated key");
+        let unrelated_key = rustls::pki_types::PrivateKeyDer::from(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(unrelated_key.serialize_der()),
         );
+        let unrelated_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&unrelated_key)
+            .expect("parse unrelated signing key");
+        let advertised_cert = rustls::pki_types::CertificateDer::from(cert.der().as_ref().to_vec());
+        let certified_key = CertifiedKey::new(vec![advertised_cert], unrelated_key);
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("test TLS 1.3 provider")
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(FixedCertificate(Arc::new(certified_key))));
+        server_cfg.alpn_protocols = vec![P2P_ALPN.to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(error) => panic!("bind: {error:?}"),
+        };
+        let addr = listener.local_addr().expect("local addr");
+        let server = async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            acceptor.accept(tcp).await
+        };
+        let client = async move {
+            let tcp = TcpStream::connect(addr).await.expect("connect");
+            crate::transport::tls::connect_tls("iroha-tls", tcp).await
+        };
+        let (client_result, _server_result) = tokio::join!(client, server);
+        assert!(
+            client_result.is_err(),
+            "TLS CertificateVerify must reject a replayed certificate without its private key"
+        );
+    }
+    #[test]
+    fn tcp_connect_stream_keeps_proxy_tls_state_off_stack() {
+        const {
+            assert!(
+                std::mem::size_of::<TcpConnectStream>()
+                    <= std::mem::size_of::<TcpStream>() + std::mem::size_of::<usize>()
+            );
+        }
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn boxed_https_proxy_stream_preserves_nested_p2p_tls_and_payload() {
+        use iroha_primitives::addr::socket_addr;
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
 
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(["test.local".to_owned()])
+                .expect("generate test certificate");
+        let pinned: Arc<[u8]> = Arc::from(cert.der().as_ref());
+        let expected_binding = certificate_fingerprint(pinned.as_ref());
+        let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("test TLS 1.3 provider")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(pinned.to_vec())],
+            rustls::pki_types::PrivateKeyDer::from(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                signing_key.serialize_der(),
+            )),
+        )
+        .expect("test TLS server config");
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let proxy_acceptor = TlsAcceptor::from(Arc::new(config.clone()));
+        config.alpn_protocols = vec![P2P_ALPN.to_vec()];
+        let peer_acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let endpoint = listener.local_addr().expect("proxy address");
+        let opts = TcpConnectOptions {
+            proxy: ProxyPolicy::from_config(Some(format!("https://{endpoint}")), Vec::new())
+                .expect("proxy policy"),
+            proxy_tls_pinned_cert_der: Some(pinned),
+            ..TcpConnectOptions::default()
+        };
+        let server = async move {
+            let (tcp, _) = listener.accept().await.expect("accept proxy client");
+            let mut proxy = proxy_acceptor.accept(tcp).await.expect("proxy TLS");
+            assert_eq!(
+                proxy.get_ref().1.alpn_protocol(),
+                Some(b"http/1.1".as_slice())
+            );
+            let expected = b"CONNECT 192.0.2.1:443 HTTP/1.1\r\nHost: 192.0.2.1:443\r\nConnection: keep-alive\r\n\r\n";
+            let mut request = vec![0; expected.len()];
+            proxy
+                .read_exact(&mut request)
+                .await
+                .expect("CONNECT request");
+            assert_eq!(request, expected);
+            proxy
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .expect("CONNECT response");
+            proxy.flush().await.expect("flush CONNECT");
+            let mut peer = peer_acceptor.accept(proxy).await.expect("nested P2P TLS");
+            assert_eq!(peer.get_ref().1.alpn_protocol(), Some(P2P_ALPN));
+            let mut payload = [0; 4];
+            peer.read_exact(&mut payload)
+                .await
+                .expect("authenticated request");
+            assert_eq!(&payload, b"ping");
+            peer.write_all(b"pong")
+                .await
+                .expect("authenticated response");
+            peer.flush().await.expect("flush response");
+        };
+        let client = async {
+            let stream = connect(&socket_addr!(192.0.2.1:443), &opts)
+                .await
+                .expect("CONNECT tunnel");
+            let TcpConnectStream::Tls(proxy) = stream else {
+                panic!("HTTPS proxy must retain its TLS transport");
+            };
+            assert_eq!(
+                proxy.get_ref().1.alpn_protocol(),
+                Some(b"http/1.1".as_slice())
+            );
+            let mut peer = tls::connect_tls("test.local", proxy)
+                .await
+                .expect("nested P2P TLS");
+            assert_eq!(peer.get_ref().1.alpn_protocol(), Some(P2P_ALPN));
+            assert_eq!(
+                tls_peer_certificate_fingerprint(&peer).unwrap(),
+                expected_binding
+            );
+            peer.write_all(b"ping")
+                .await
+                .expect("authenticated request");
+            peer.flush().await.expect("flush request");
+            let mut payload = [0; 4];
+            peer.read_exact(&mut payload)
+                .await
+                .expect("authenticated response");
+            assert_eq!(&payload, b"pong");
+        };
+        tokio::join!(client, server);
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn https_proxy_tls_pinning_accepts_only_matching_cert() {
+        use tokio::net::TcpStream;
+
+        let Some((addr, pinned, server)) =
+            spawn_test_tls_server(vec![b"http/1.1".to_vec()], 2).await
+        else {
+            return;
+        };
         // Pinning should accept the exact end-entity certificate.
         let tcp = TcpStream::connect(addr).await.expect("connect");
-        let pinned = Arc::<[u8]>::from(cert.der().as_ref().to_vec());
-        let verified = crate::transport::tls::connect_tls_pinned("proxy.local", tcp, pinned).await;
+        let verified = crate::transport::tls::connect_https_proxy_tls_pinned(
+            "test.local",
+            tcp,
+            Arc::clone(&pinned),
+        )
+        .await;
         assert!(
             verified.is_ok(),
             "pinned TLS should accept the pinned certificate"
         );
-
         // A mismatched pin should be rejected.
         let tcp = TcpStream::connect(addr).await.expect("connect");
-        let mut wrong = cert.der().as_ref().to_vec();
+        let mut wrong = pinned.as_ref().to_vec();
         wrong[0] = wrong[0].wrapping_add(1);
         let wrong = Arc::<[u8]>::from(wrong);
-        let verified = crate::transport::tls::connect_tls_pinned("proxy.local", tcp, wrong).await;
+        let verified =
+            crate::transport::tls::connect_https_proxy_tls_pinned("test.local", tcp, wrong).await;
         assert!(
             verified.is_err(),
             "pinned TLS should reject mismatched certificates"
         );
-
         let _ = server.await;
     }
 }

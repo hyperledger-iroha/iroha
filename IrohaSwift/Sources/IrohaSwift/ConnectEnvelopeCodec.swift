@@ -6,6 +6,7 @@ public enum ConnectEnvelopeCodecError: Error, LocalizedError, Sendable, Equatabl
     case encryptFailed
     case invalidKeyLength(expected: Int, actual: Int)
     case invalidSessionIdentifierLength(expected: Int, actual: Int)
+    case unsupportedSignatureAlgorithm(String)
 
     public var errorDescription: String? {
         switch self {
@@ -21,6 +22,8 @@ public enum ConnectEnvelopeCodecError: Error, LocalizedError, Sendable, Equatabl
             return "Connect envelope key must be \(expected) bytes (got \(actual))."
         case let .invalidSessionIdentifierLength(expected, actual):
             return "Connect session identifiers must be \(expected) bytes (got \(actual))."
+        case let .unsupportedSignatureAlgorithm(algorithm):
+            return "Unsupported connect wallet signature algorithm '\(algorithm)'."
         }
     }
 }
@@ -29,10 +32,13 @@ public enum ConnectEnvelopeCodec {
     private static let keyLength = 32
 
     public static func encodeSignResultOk(sequence: UInt64,
-                                          algorithm: String? = nil,
+                                          algorithm: String,
                                           signature: Data) throws -> Data {
+        guard let normalizedAlgorithm = ConnectWalletSignatureAlgorithm.normalize(algorithm) else {
+            throw ConnectEnvelopeCodecError.unsupportedSignatureAlgorithm(algorithm)
+        }
         guard let envelope = NoritoNativeBridge.shared.encodeEnvelopeSignResultOk(sequence: sequence,
-                                                                                  algorithm: algorithm,
+                                                                                  algorithm: normalizedAlgorithm,
                                                                                   signature: signature) else {
             throw mapBridgeFailure()
         }
@@ -100,7 +106,7 @@ public enum ConnectEnvelopeCodec {
 
     public static func encryptSignResultOk(sequence: UInt64,
                                            signature: Data,
-                                           algorithm: String? = nil,
+                                           algorithm: String,
                                            key: Data,
                                            sessionID: Data,
                                            direction: ConnectDirection) throws -> Data {

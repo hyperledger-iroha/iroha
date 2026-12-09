@@ -2,6 +2,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { ed25519 } from "@noble/curves/ed25519.js";
 
 import {
   buildProposeMultisigInstruction,
@@ -12,21 +13,14 @@ import { MultisigSpecBuilder } from "../src/multisig.js";
 import { AccountAddress } from "../src/address.js";
 
 const DOMAIN = "wonderland";
-const ALICE_KEY = Buffer.from(
-  "B935AAF1F4E44B3DB79E5E5A9BA4569E6F3E2310C219F3DDD56D3277828D5480",
-  "hex",
-);
-const BOB_KEY = Buffer.from(
-  "641297079357229F295938A4B5A333DE35069BF47B9D0704E45805713D13C201",
-  "hex",
-);
-const CONTROLLER_KEY = Buffer.from(
-  "B7D3A8A20C1EF77F6C2B7B4AA3AA7B4D52A7B2FAF77F0F45B1A16E7A8E0B3C01",
-  "hex",
-);
-const ALICE_ID = AccountAddress.fromAccount({ publicKey: ALICE_KEY }).toI105();
-const BOB_ID = AccountAddress.fromAccount({ publicKey: BOB_KEY }).toI105();
-const CONTROLLER_ID = AccountAddress.fromAccount({ publicKey: CONTROLLER_KEY,
+const deterministicPublicKey = (seedByte) =>
+  Buffer.from(ed25519.getPublicKey(Buffer.alloc(32, seedByte)));
+const ALICE_KEY = deterministicPublicKey(0x11);
+const BOB_KEY = deterministicPublicKey(0x22);
+const CONTROLLER_KEY = deterministicPublicKey(0x44);
+const ALICE_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALICE_KEY }).toI105();
+const BOB_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: BOB_KEY }).toI105();
+const CONTROLLER_ID = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: CONTROLLER_KEY,
 }).toI105();
 
 const sampleSpec = () =>
@@ -42,6 +36,7 @@ test("multisig propose builder enforces TTL cap", () => {
   assert.throws(
     () =>
       buildProposeMultisigInstruction({
+    proposalNonce: "12".repeat(32),
         accountId: CONTROLLER_ID,
         instructions: [{ Log: { Level: "INFO", message: "hello" } }],
         spec,
@@ -54,6 +49,7 @@ test("multisig propose builder enforces TTL cap", () => {
 test("multisig propose builder accepts TTL at or below cap", () => {
   const spec = sampleSpec();
   const payload = buildProposeMultisigInstruction({
+    proposalNonce: "12".repeat(32),
     accountId: CONTROLLER_ID,
     instructions: [{ Log: { Level: "INFO", message: "hello" } }],
     spec,
@@ -65,6 +61,7 @@ test("multisig propose builder accepts TTL at or below cap", () => {
       payload: {
         Propose: {
           account: CONTROLLER_ID,
+          proposal_nonce: "12".repeat(32),
           instructions: [{ Log: { Level: "INFO", message: "hello" } }],
           transaction_ttl_ms: 30_000,
         },
@@ -78,6 +75,7 @@ test("multisig propose builder requires instructions", () => {
   assert.throws(
     () =>
       buildProposeMultisigInstruction({
+    proposalNonce: "12".repeat(32),
         accountId: CONTROLLER_ID,
         instructions: [],
         spec,
@@ -96,6 +94,7 @@ test("multisig propose builder propagates domain drift", () => {
   assert.throws(
     () =>
       buildProposeMultisigInstruction({
+    proposalNonce: "12".repeat(32),
         accountId: `${CONTROLLER_ID}@banka.dataspace`,
         instructions: [{ Log: { Level: "INFO", message: "hello" } }],
         spec,

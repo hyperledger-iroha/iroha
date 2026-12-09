@@ -1,21 +1,17 @@
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
 //! Integration tests validating multi-signature transaction flows.
-
-use std::{
-    collections::BTreeMap,
-    num::{NonZeroU16, NonZeroU64},
-    time::{Duration, Instant},
-};
-
 use eyre::{Result, WrapErr, eyre};
 use integration_tests::{
     binary_resolver::{iroha_program, prepare_iroha_cli_test_environment},
+    process::{output_with_timeout, process_timeout},
     sandbox,
 };
 use iroha::{
-    client::{Client, MultisigApprovalEntry, MultisigApprovalsListRequest},
+    blocking::Client,
+    client::{
+        MultisigProposalEntry, MultisigProposalsQueryRequest, MultisigProposalsResolveRequest,
+    },
     config::DEFAULT_TRANSACTION_TIME_TO_LIVE,
-    crypto::{ExposedPrivateKey, KeyPair},
+    crypto::{ExposedPrivateKey, KeyPair, Signature},
     data_model::{
         Level,
         account::{MultisigMember, MultisigPolicy},
@@ -24,21 +20,43 @@ use iroha::{
     },
     executor_data_model::isi::multisig::*,
 };
+use iroha_model_base::domain::DomainId;
+use iroha_model_base::metadata::Metadata;
+use iroha_model_base::name::Name;
 use iroha_test_network::*;
 use iroha_test_samples::{
-    ALICE_ID, BOB_ID, BOB_KEYPAIR, CARPENTER_ID, CARPENTER_KEYPAIR, gen_account_in, load_sample_ivm,
+    ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR, CARPENTER_ID, CARPENTER_KEYPAIR, gen_account_in,
 };
 use iroha_torii::{
-    MultisigAccountSelectorDto, MultisigCancelRequestDto, MultisigProposalsGetRequestDto,
-    MultisigProposalsListRequestDto,
+    HEADER_ACCOUNT, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, Method,
+    MultisigAccountSelectorDto, MultisigCancelRequestDto, MultisigProposalsQueryRequestDto,
+    MultisigProposalsResolveRequestDto, Uri, canonical_network_request_signature_message,
+    signature_header_value,
 };
 use norito::json::Value as JsonValue;
 use reqwest::header::CONTENT_TYPE;
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU16, NonZeroU64},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 use tokio::runtime::Runtime;
-
 const DOMAIN_REGISTRATION_RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 const DOMAIN_REGISTRATION_RECOVERY_POLL: Duration = Duration::from_millis(250);
-
+const ACCOUNT_VISIBILITY_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCOUNT_VISIBILITY_POLL: Duration = Duration::from_millis(100);
+const CANONICAL_EXECUTOR: &[u8] = include_bytes!("../../defaults/executor.to");
+fn proposal_nonce(seed: u8) -> MultisigProposalNonce {
+    MultisigProposalNonce::new([seed; 32]).expect("nonzero fixture nonce")
+}
+fn occurrence(
+    client: &Client,
+    account: &AccountId,
+    nonce: MultisigProposalNonce,
+) -> MultisigProposalId {
+    MultisigProposalId::derive(client.client().network_id(), account, &nonce)
+}
 fn start_network(
     builder: NetworkBuilder,
     context: &'static str,
@@ -50,22 +68,19 @@ fn start_network(
     )
     .unwrap()
 }
-
-fn multisig_supported(_client: &Client) -> bool {
-    // Multisig instructions are carried via `CustomInstruction` envelope and are
-    // executed by the core runtime path; they are not guaranteed to appear as
-    // dedicated identifiers in `FindExecutorDataModel`.
-    true
-}
-
-fn upgrade_executor(client: &Client, executor: impl AsRef<str>) -> Result<()> {
-    let upgrade_executor = Upgrade::new(Executor::new(load_sample_ivm(executor)));
+fn upgrade_executor(client: &Client) -> Result<()> {
+    let bytecode = iroha::data_model::transaction::executable::IvmBytecode::from_compiled(
+        CANONICAL_EXECUTOR.to_vec(),
+    );
+    let upgrade_executor = Upgrade::new(Executor::new(bytecode));
     client
-        .submit_blocking(upgrade_executor)
+        .submit(
+            upgrade_executor,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
         .wrap_err("Have you set IvmFuelConfig::Auto?")?;
     Ok(())
 }
-
 fn is_inconclusive_domain_registration_error(err: &eyre::Report) -> bool {
     const NEEDLES: [&str; 4] = [
         "haven't got tx confirmation within",
@@ -78,15 +93,27 @@ fn is_inconclusive_domain_registration_error(err: &eyre::Report) -> bool {
         NEEDLES.iter().any(|needle| text.contains(needle))
     })
 }
-
 fn domain_visible(client: &Client, domain: &DomainId) -> Result<bool> {
-    Ok(client
-        .query(FindDomains::new())
-        .execute_all()?
-        .into_iter()
-        .any(|registered| registered.id() == domain))
-}
+    use iroha::collections::{Collection, ListQuery, field};
 
+    let id = domain.to_string();
+    let page = client.list_page(
+        &Collection::Domains,
+        &ListQuery::new().filter(field("id").eq(id.clone())).limit(1),
+    )?;
+    if page.has_more()
+        || page.items.len() > 1
+        || page
+            .items
+            .iter()
+            .any(|row| row.get("id").and_then(JsonValue::as_str) != Some(id.as_str()))
+    {
+        return Err(eyre!(
+            "exact domain collection returned an unexpected row or continuation"
+        ));
+    }
+    Ok(!page.items.is_empty())
+}
 fn wait_for_domain_visibility(
     client: &Client,
     domain: &DomainId,
@@ -94,43 +121,136 @@ fn wait_for_domain_visibility(
 ) -> Result<bool> {
     let deadline = Instant::now() + timeout;
     let mut last_err = None;
-
     loop {
         match domain_visible(client, domain) {
             Ok(true) => return Ok(true),
             Ok(false) => {}
             Err(err) => last_err = Some(err),
         }
-
         if Instant::now() >= deadline {
             break;
         }
         std::thread::sleep(DOMAIN_REGISTRATION_RECOVERY_POLL);
     }
-
-    if let Some(err) = last_err {
+    last_err.map_or(Ok(false), |err| {
         Err(err).wrap_err_with(|| {
             format!("timed out waiting for multisig test domain `{domain}` visibility")
         })
-    } else {
-        Ok(false)
-    }
+    })
 }
+fn find_account(client: &Client, account_id: &AccountId) -> Result<Option<Account>> {
+    use iroha::collections::{Collection, ListQuery, field};
 
+    let page = client.list_page(
+        &Collection::Accounts,
+        &ListQuery::new()
+            .filter(field("id").eq(account_id.to_string()))
+            .limit(1),
+    )?;
+    if page.has_more() || page.items.len() > 1 {
+        return Err(eyre!(
+            "exact account collection returned unexpected continuation or multiple rows"
+        ));
+    }
+    let Some(row) = page.items.first() else {
+        return Ok(None);
+    };
+    let returned_id = row
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| eyre!("account collection row omitted its identity"))?;
+    if AccountId::parse_encoded(returned_id)? != *account_id {
+        return Err(eyre!("exact account collection returned another account"));
+    }
+    let account = client
+        .client()
+        .query_single(FindAccountById::new(account_id.clone()))?;
+    if account.id() != account_id {
+        return Err(eyre!("exact account query returned another account"));
+    }
+    Ok(Some(account))
+}
+fn wait_for_account_visibility(
+    client: &Client,
+    account_id: &AccountId,
+    context: &str,
+) -> Result<Account> {
+    let deadline = Instant::now() + ACCOUNT_VISIBILITY_TIMEOUT;
+    let mut last_error = None;
+    while Instant::now() < deadline {
+        match find_account(client, account_id) {
+            Ok(Some(account)) => return Ok(account),
+            Ok(None) => {}
+            Err(err) => last_error = Some(err),
+        }
+        std::thread::sleep(ACCOUNT_VISIBILITY_POLL);
+    }
+    last_error.map_or_else(
+        || {
+            Err(eyre!(
+                "timed out waiting for account `{account_id}` visibility after {context}"
+            ))
+        },
+        |err| {
+            Err(err).wrap_err_with(|| {
+                format!("timed out waiting for account `{account_id}` visibility after {context}")
+            })
+        },
+    )
+}
+fn wait_for_account_metadata_value(
+    client: &Client,
+    account_id: &AccountId,
+    key: &Name,
+    context: &str,
+) -> Result<Json> {
+    let deadline = Instant::now() + ACCOUNT_VISIBILITY_TIMEOUT;
+    let mut last_error = None;
+    let mut last_seen = None;
+    while Instant::now() < deadline {
+        match find_account(client, account_id) {
+            Ok(Some(account)) => {
+                if let Some(value) = account.metadata().get(key).cloned() {
+                    return Ok(value);
+                }
+                last_seen = Some(format!("{:?}", account.metadata()));
+            }
+            Ok(None) => {
+                last_seen = Some("account not found".to_owned());
+            }
+            Err(err) => last_error = Some(err),
+        }
+        std::thread::sleep(ACCOUNT_VISIBILITY_POLL);
+    }
+    last_error.map_or_else(
+        || {
+            Err(eyre!(
+                "timed out waiting for account `{account_id}` metadata `{key}` after {context}; last seen: {}",
+                last_seen.unwrap_or_else(|| "nothing".to_owned())
+            ))
+        },
+        |err| {
+            Err(err).wrap_err_with(|| {
+                format!(
+                    "timed out waiting for account `{account_id}` metadata `{key}` after {context}"
+                )
+            })
+        },
+    )
+}
 fn register_runtime_domain(network: &Network, client: &Client, domain: &DomainId) -> Result<()> {
     let register_domain =
-        || submit_register_domain_with_network_lease(network, client, Domain::new(domain.clone()));
+        || submit_ensure_domain_for_network(network, client, Domain::new(domain.clone()));
     match register_domain() {
         Ok(()) => Ok(()),
         Err(err) if is_inconclusive_domain_registration_error(&err) => {
             if wait_for_domain_visibility(client, domain, DOMAIN_REGISTRATION_RECOVERY_TIMEOUT)? {
                 return Ok(());
             }
-
-            let retry = client.submit_blocking(Register::domain(Domain::new(domain.clone())));
+            let retry = register_domain();
             match retry {
-                Ok(_) => Ok(()),
-                Err(retry_err)
+                Ok(()) => Ok(()),
+                Err(_)
                     if wait_for_domain_visibility(
                         client,
                         domain,
@@ -146,7 +266,6 @@ fn register_runtime_domain(network: &Network, client: &Client, domain: &DomainId
     }
     .wrap_err_with(|| format!("register multisig test domain `{domain}`"))
 }
-
 fn register_runtime_domain_and_transfer_to_bob(
     network: &Network,
     client: &Client,
@@ -154,15 +273,13 @@ fn register_runtime_domain_and_transfer_to_bob(
 ) -> Result<()> {
     register_runtime_domain(network, client, domain)?;
     client
-        .submit_blocking(Transfer::domain(
-            ALICE_ID.clone(),
-            domain.clone(),
-            BOB_ID.clone(),
-        ))
+        .submit(
+            Transfer::domain(ALICE_ID.clone(), domain.clone(), BOB_ID.clone()),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
         .wrap_err_with(|| format!("transfer multisig test domain `{domain}` to bob"))?;
     Ok(())
 }
-
 fn canonical_multisig_account_id(spec: &MultisigSpec) -> AccountId {
     let members = spec
         .signatories
@@ -180,17 +297,81 @@ fn canonical_multisig_account_id(spec: &MultisigSpec) -> AccountId {
         MultisigPolicy::new(spec.quorum.get(), members).expect("multisig policy should derive");
     AccountId::new_multisig(policy)
 }
-
+fn fund_runtime_signers(
+    client: &Client,
+    accounts: impl IntoIterator<Item = AccountId>,
+) -> Result<()> {
+    let fee_asset_definition = iroha_config::parameters::defaults::nexus::fees::fee_asset_id()
+        .parse::<AssetDefinitionId>()?;
+    let funding_asset = AssetId::new(fee_asset_definition, ALICE_ID.clone());
+    client
+        .submit_all(
+            accounts
+                .into_iter()
+                .map(|id| Transfer::asset_quantity(funding_asset.clone(), 100u32, id)),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .wrap_err("fund multisig runtime signers for transaction fees")?;
+    Ok(())
+}
+fn quoted_transaction(
+    client: &Client,
+    instructions: impl IntoIterator<Item = InstructionBox>,
+) -> Result<SignedTransaction> {
+    let account = client.account_client();
+    let mut payload = account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
+        instructions,
+        FeePaymentIntent::authority(Vec::new(), None),
+        Metadata::default(),
+    ))?;
+    let quote = client
+        .quote_fees(iroha::client::FeeQuoteRequest::AccountSignature { payload: &payload })?;
+    eyre::ensure!(
+        payload
+            .fee_payment
+            .has_same_payer_and_gas_bound(&quote.intent),
+        "multisig transaction fee quote changed the selected payer or gas bound"
+    );
+    payload.fee_payment = quote.intent;
+    account.sign_transaction(payload).map_err(Into::into)
+}
 fn post_torii_app_json<T: norito::json::JsonSerialize + ?Sized>(
     rt: &Runtime,
+    client: &Client,
+    key_pair: &KeyPair,
     endpoint: &str,
     body: &T,
 ) -> Result<JsonValue> {
+    static REQUEST_NONCE: AtomicU64 = AtomicU64::new(0);
     let payload = norito::json::to_vec(body)?;
+    let url = reqwest::Url::parse(endpoint)?;
+    let uri: Uri = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()).parse()?,
+        None => url.path().parse()?,
+    };
+    let timestamp_ms = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    let nonce = format!(
+        "multisig-fixture-{timestamp_ms}-{}",
+        REQUEST_NONCE.fetch_add(1, Ordering::Relaxed),
+    );
+    let message = canonical_network_request_signature_message(
+        client.client().network_id(),
+        &Method::POST,
+        &uri,
+        &payload,
+        timestamp_ms,
+        &nonce,
+    )?;
+    let signature = Signature::try_new(key_pair.private_key(), &message)?;
+    let account_header = client.account_client().authority().to_canonical_hex()?;
     let response_body = rt.block_on(async {
-        let response = reqwest::Client::new()
+        let response = integration_tests::http::client()
             .post(endpoint)
             .header(CONTENT_TYPE, "application/json")
+            .header(HEADER_ACCOUNT, account_header)
+            .header(HEADER_SIGNATURE, signature_header_value(&signature)?)
+            .header(HEADER_TIMESTAMP_MS, timestamp_ms.to_string())
+            .header(HEADER_NONCE, nonce)
             .body(payload)
             .send()
             .await?;
@@ -205,27 +386,29 @@ fn post_torii_app_json<T: norito::json::JsonSerialize + ?Sized>(
     })?;
     norito::json::from_str(&response_body).map_err(Into::into)
 }
-
 fn wait_for_multisig_proposal_status(
     rt: &Runtime,
+    client: &Client,
+    key_pair: &KeyPair,
     torii_base: &str,
     selector: &MultisigAccountSelectorDto,
     proposal_id: &str,
     expected_status: &str,
 ) -> Result<JsonValue> {
-    let endpoint = format!("{torii_base}/v1/multisig/proposals/get");
+    let endpoint = format!("{torii_base}/v1/multisig/proposals/resolve");
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut last_status = None;
     let mut last_error = None;
-
     while Instant::now() < deadline {
         match post_torii_app_json(
             rt,
+            client,
+            key_pair,
             &endpoint,
-            &MultisigProposalsGetRequestDto {
+            &MultisigProposalsResolveRequestDto {
                 selector: selector.clone(),
-                proposal_id: Some(proposal_id.to_owned()),
-                instructions_hash: None,
+                proposal_id: proposal_id.parse()?,
+                include_approvals: false,
             },
         ) {
             Ok(payload) => {
@@ -241,100 +424,35 @@ fn wait_for_multisig_proposal_status(
             }
             Err(err) => last_error = Some(err),
         }
-
         std::thread::sleep(Duration::from_millis(250));
     }
-
-    if let Some(status) = last_status {
-        Err(eyre!(
+    match (last_status, last_error) {
+        (Some(status), _) => Err(eyre!(
             "timed out waiting for multisig proposal `{proposal_id}` status `{expected_status}`; last status `{status}`"
-        ))
-    } else if let Some(err) = last_error {
-        Err(err).wrap_err_with(|| {
+        )),
+        (None, Some(err)) => Err(err).wrap_err_with(|| {
             format!(
                 "timed out waiting for multisig proposal `{proposal_id}` status `{expected_status}`"
             )
-        })
-    } else {
-        Err(eyre!(
+        }),
+        (None, None) => Err(eyre!(
             "timed out waiting for multisig proposal `{proposal_id}` status `{expected_status}`"
-        ))
+        )),
     }
 }
-
-fn wait_for_multisig_cancel_action(
-    rt: &Runtime,
-    torii_base: &str,
-    selector: &MultisigAccountSelectorDto,
-    signer_account_id: &AccountId,
-    proposal_id: &str,
-    expected_action: &str,
-) -> Result<JsonValue> {
-    let endpoint = format!("{torii_base}/v1/multisig/cancel");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut last_action = None;
-    let mut last_error = None;
-
-    while Instant::now() < deadline {
-        match post_torii_app_json(
-            rt,
-            &endpoint,
-            &MultisigCancelRequestDto {
-                selector: selector.clone(),
-                signer_account_id: signer_account_id.clone(),
-                private_key: None,
-                public_key_hex: None,
-                signature_b64: None,
-                creation_time_ms: None,
-                fee_sponsor: None,
-                proposal_id: Some(proposal_id.to_owned()),
-                instructions_hash: None,
-            },
-        ) {
-            Ok(payload) => {
-                let action = payload
-                    .get("action")
-                    .and_then(JsonValue::as_str)
-                    .map(ToOwned::to_owned);
-                if action.as_deref() == Some(expected_action) {
-                    return Ok(payload);
-                }
-                last_action = action;
-                last_error = None;
-            }
-            Err(err) => last_error = Some(err),
-        }
-
-        std::thread::sleep(Duration::from_millis(250));
-    }
-
-    if let Some(action) = last_action {
-        Err(eyre!(
-            "timed out waiting for multisig cancel action `{expected_action}`; last action `{action}`"
-        ))
-    } else if let Some(err) = last_error {
-        Err(err).wrap_err_with(|| {
-            format!("timed out waiting for multisig cancel action `{expected_action}`")
-        })
-    } else {
-        Err(eyre!(
-            "timed out waiting for multisig cancel action `{expected_action}`"
-        ))
-    }
-}
-
-fn cli_envs_for_signatory(
-    client: &Client,
-    account_domain: &DomainId,
-    key_pair: &KeyPair,
-) -> Vec<(&'static str, String)> {
+fn cli_envs_for_signatory(client: &Client, key_pair: &KeyPair) -> Vec<(&'static str, String)> {
     let ttl = client
-        .transaction_ttl
+        .client()
+        .transaction_ttl()
         .unwrap_or(DEFAULT_TRANSACTION_TIME_TO_LIVE);
     vec![
-        ("CHAIN", client.chain.to_string()),
-        ("TORII_URL", client.torii_url.to_string()),
-        ("ACCOUNT_DOMAIN", account_domain.to_string()),
+        ("CHAIN", client.client().chain().to_string()),
+        ("NETWORK_ID", client.client().network_id().to_string()),
+        ("TORII_URL", client.client().endpoint().to_string()),
+        (
+            "ACCOUNT_CHAIN_DISCRIMINANT",
+            client.client().account_chain_discriminant().to_string(),
+        ),
         ("ACCOUNT_PUBLIC_KEY", key_pair.public_key().to_string()),
         (
             "ACCOUNT_PRIVATE_KEY",
@@ -342,12 +460,15 @@ fn cli_envs_for_signatory(
         ),
         (
             "TRANSACTION_STATUS_TIMEOUT_MS",
-            client.transaction_status_timeout.as_millis().to_string(),
+            client
+                .client()
+                .transaction_status_timeout()
+                .as_millis()
+                .to_string(),
         ),
         ("TRANSACTION_TIME_TO_LIVE_MS", ttl.as_millis().to_string()),
     ]
 }
-
 fn multisig_role_suffix(role: &RoleId) -> Option<&str> {
     role.name()
         .as_ref()
@@ -355,65 +476,128 @@ fn multisig_role_suffix(role: &RoleId) -> Option<&str> {
         .rsplit_once('/')
         .map(|(_, suffix)| suffix)
 }
+/// Decode the complete bounded assignment page for a freshly registered signatory.
+fn account_role_ids_from_complete_page(
+    page: iroha::collections::Page<JsonValue>,
+) -> Result<Vec<RoleId>> {
+    eyre::ensure!(
+        page.items.len() <= 64 && page.next_cursor.is_none() && page.total.is_none(),
+        "fresh signatory role page is incomplete, oversized, or supplies an unrequested total"
+    );
+    let roles = page
+        .items
+        .into_iter()
+        .map(|row| {
+            let id = row
+                .get("id")
+                .cloned()
+                .ok_or_else(|| eyre!("account role assignment omitted its exact id"))?;
+            norito::json::from_value::<RoleId>(id).map_err(Into::into)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    eyre::ensure!(
+        roles.windows(2).all(|pair| pair[0] < pair[1]),
+        "account role assignments are duplicated or out of order"
+    );
+    Ok(roles)
+}
+#[test]
+fn account_role_page_preserves_exact_ids_and_rejects_incomplete_assignments() -> Result<()> {
+    use iroha::collections::Page;
 
+    let row = |id: &str| norito::json!({"id": id});
+    let page = |items| Page {
+        items,
+        next_cursor: None,
+        total: None,
+    };
+    let hashed: RoleId = format!(
+        "MULTISIG_SIGNATORY/domain/{}",
+        iroha_crypto::HashOf::new(&*ALICE_ID)
+    )
+    .parse()?;
+    assert_eq!(
+        account_role_ids_from_complete_page(page(vec![row(&hashed.to_string())]))?,
+        vec![hashed]
+    );
+    let roles = account_role_ids_from_complete_page(page(vec![row("a"), row("b")]))?;
+    assert_eq!(roles, vec!["a".parse::<RoleId>()?, "b".parse()?]);
+    for invalid in [
+        page(vec![row("a"), row("a")]),
+        page(vec![row("b"), row("a")]),
+        page(vec![row("")]),
+        page(vec![norito::json!({"other": "a"})]),
+        page(vec![row("a"); 65]),
+        Page {
+            next_cursor: Some("continued".to_owned()),
+            ..page(vec![row("a")])
+        },
+        Page {
+            total: Some(1),
+            ..page(vec![row("a")])
+        },
+    ] {
+        assert!(account_role_ids_from_complete_page(invalid).is_err());
+    }
+    Ok(())
+}
 const COLLECTING_SIGNATURES_STATUS: &str = "COLLECTING_SIGNATURES";
-
-fn collect_authority_multisig_approvals(client: &Client) -> Result<Vec<MultisigApprovalEntry>> {
+fn collect_multisig_proposals(
+    client: &Client,
+    multisig_account_id: &AccountId,
+) -> Result<Vec<MultisigProposalEntry>> {
     let mut cursor = None;
     let mut items = Vec::new();
-
     loop {
         let response =
-            client.post_multisig_approvals_list_for_authority(&MultisigApprovalsListRequest {
-                status: vec![COLLECTING_SIGNATURES_STATUS.to_owned()],
-                operation_type: Vec::new(),
-                requires_my_signature: false,
-                cursor: cursor.clone(),
-                limit: Some(100),
-            })?;
-        items.extend(response.items);
+            client
+                .client()
+                .post_multisig_proposals_query(&MultisigProposalsQueryRequest {
+                    multisig_account_id: Some(multisig_account_id.clone()),
+                    multisig_account_alias: None,
+                    status: vec![COLLECTING_SIGNATURES_STATUS.to_owned()],
+                    cursor: cursor.clone(),
+                    limit: Some(100),
+                })?;
+        items.extend(response.proposals);
         let Some(next_cursor) = response.next_cursor else {
             break;
         };
         cursor = Some(next_cursor);
     }
-
     Ok(items)
 }
-
-fn wait_for_authority_multisig_approvals(
+fn wait_for_multisig_proposals(
     client: &Client,
+    multisig_account_id: &AccountId,
     minimum_count: usize,
-) -> Result<Vec<MultisigApprovalEntry>> {
+) -> Result<Vec<MultisigProposalEntry>> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut last_count = 0_usize;
-
     while Instant::now() < deadline {
-        let approvals = collect_authority_multisig_approvals(client)?;
-        if approvals.len() >= minimum_count {
-            return Ok(approvals);
+        let proposals = collect_multisig_proposals(client, multisig_account_id)?;
+        if proposals.len() >= minimum_count {
+            return Ok(proposals);
         }
-        last_count = approvals.len();
+        last_count = proposals.len();
         std::thread::sleep(Duration::from_millis(250));
     }
-
     Err(eyre!(
-        "timed out waiting for at least {minimum_count} authority-scoped approvals; last count {last_count}"
+        "timed out waiting for at least {minimum_count} proposals for explicit multisig selector; last count {last_count}"
     ))
 }
-
 fn run_multisig_list_all_cli(
+    cli_program: &iroha_test_network::ResolvedProgram,
     client: &Client,
-    account_domain: &DomainId,
     key_pair: &KeyPair,
+    multisig_selector: &str,
     extra_args: &[&str],
 ) -> Result<std::process::Output> {
     let cli_dir = tempfile::tempdir().wrap_err("create CLI working directory")?;
-    let mut command = std::process::Command::new(iroha_program()?);
+    let mut command = cli_program.command()?;
     command
         .current_dir(cli_dir.path())
-        .envs(cli_envs_for_signatory(client, account_domain, key_pair));
-
+        .envs(cli_envs_for_signatory(client, key_pair));
     let mut list_args = Vec::new();
     let mut index = 0;
     while index < extra_args.len() {
@@ -434,50 +618,32 @@ fn run_multisig_list_all_cli(
         list_args.push(arg);
         index += 1;
     }
-
     command
         .arg("ledger")
         .arg("multisig")
         .arg("list")
         .arg("all")
-        .args(list_args)
-        .output()
-        .wrap_err("run `iroha ledger multisig list all`")
+        .arg("--multisig-selector")
+        .arg(multisig_selector)
+        .args(list_args);
+    output_with_timeout(command, process_timeout()).wrap_err("run `iroha ledger multisig list all`")
 }
-
 #[test]
 fn multisig_normal() -> Result<()> {
     multisig_base(TestSuite::normal(), stringify!(multisig_normal))
 }
-
 #[test]
 fn multisig_unauthorized() -> Result<()> {
     multisig_base(TestSuite::unauthorized(), stringify!(multisig_unauthorized))
 }
-
 #[test]
 fn multisig_expires() -> Result<()> {
     multisig_base(TestSuite::expires(), stringify!(multisig_expires))
 }
-
 #[test]
-fn multisig_recursion_normal() -> Result<()> {
-    multisig_recursion_base(TestSuite::normal(), stringify!(multisig_recursion_normal))
+fn nested_multisig_registration_is_rejected() -> Result<()> {
+    multisig_recursion_base(stringify!(nested_multisig_registration_is_rejected))
 }
-
-#[test]
-fn multisig_recursion_unauthorized() -> Result<()> {
-    multisig_recursion_base(
-        TestSuite::unauthorized(),
-        stringify!(multisig_recursion_unauthorized),
-    )
-}
-
-#[test]
-fn multisig_recursion_expires() -> Result<()> {
-    multisig_recursion_base(TestSuite::expires(), stringify!(multisig_recursion_expires))
-}
-
 #[test]
 fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
     let context = stringify!(multisig_cancel_route_persists_canceled_terminal_state);
@@ -486,15 +652,9 @@ fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not support multisig");
-        return Ok(());
-    }
-
     let domain: DomainId = DomainId::try_new("multisig-cancel-terminal", "universal").unwrap();
     register_runtime_domain(&network, &test_client, &domain)
         .wrap_err("register multisig cancel test domain")?;
-
     let spec = MultisigSpec::new(
         BTreeMap::from([(ALICE_ID.clone(), 1), (BOB_ID.clone(), 1)]),
         NonZeroU16::new(2).unwrap(),
@@ -502,28 +662,35 @@ fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
     );
     let multisig_seed_account_id = AccountId::new(KeyPair::random().public_key().clone());
     test_client
-        .submit_blocking::<InstructionBox>(
+        .submit::<InstructionBox>(
             MultisigRegister::with_account(multisig_seed_account_id, domain, spec.clone()).into(),
+            FeePaymentIntent::authority(Vec::new(), None),
         )
         .wrap_err("register multisig account for cancel test")?;
     let multisig_account_id = canonical_multisig_account_id(&spec);
-
     let proposal_key: Name = "cancel_marker".parse().unwrap();
     let instructions = vec![
         SetKeyValue::account(
             multisig_account_id.clone(),
             proposal_key,
-            "still-pending".parse::<Json>().unwrap(),
+            Json::from("still-pending"),
         )
         .into(),
     ];
     let instructions_hash = HashOf::new(&instructions).to_string();
+    let target_id = occurrence(&test_client, &multisig_account_id, proposal_nonce(1));
     test_client
-        .submit_blocking::<InstructionBox>(
-            MultisigPropose::new(multisig_account_id.clone(), instructions, None).into(),
+        .submit::<InstructionBox>(
+            MultisigPropose::new(
+                multisig_account_id.clone(),
+                proposal_nonce(1),
+                instructions,
+                None,
+            )
+            .into(),
+            FeePaymentIntent::authority(Vec::new(), None),
         )
-        .wrap_err("submit target multisig proposal")?;
-
+        .wrap_err("submit tarlookup multisig proposal")?;
     let selector = MultisigAccountSelectorDto {
         multisig_account_id: Some(multisig_account_id.clone()),
         multisig_account_alias: None,
@@ -533,32 +700,29 @@ fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
         .first()
         .expect("network should expose at least one peer")
         .torii_url()
-        .to_string();
-
+        .clone();
     let propose_cancel = post_torii_app_json(
         &rt,
+        &alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client),
+        &BOB_KEYPAIR,
         &format!("{torii_base}/v1/multisig/cancel"),
         &MultisigCancelRequestDto {
             selector: selector.clone(),
             signer_account_id: BOB_ID.clone(),
-            private_key: None,
             public_key_hex: None,
             signature_b64: None,
             creation_time_ms: None,
-            fee_sponsor: None,
-            proposal_id: Some(instructions_hash.clone()),
-            instructions_hash: None,
+            fee_payment: FeePaymentIntent::authority(Vec::new(), None),
+            proposal_nonce: proposal_nonce(2),
+            target_proposal_id: target_id.to_string(),
+            target_instructions_hash: instructions_hash.parse()?,
         },
     )?;
-    assert_eq!(
-        propose_cancel.get("action").and_then(JsonValue::as_str),
-        Some("PROPOSE")
-    );
     assert_eq!(
         propose_cancel
             .get("target_proposal_id")
             .and_then(JsonValue::as_str),
-        Some(instructions_hash.as_str())
+        Some(target_id.to_string().as_str())
     );
     let cancel_proposal_id = propose_cancel
         .get("cancel_proposal_id")
@@ -566,46 +730,52 @@ fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
         .expect("cancel proposal id should be returned")
         .to_owned();
     let target_instructions_hash = instructions_hash.parse().unwrap();
-    let cancel_instructions =
-        vec![MultisigCancel::new(multisig_account_id.clone(), target_instructions_hash).into()];
-    let expected_cancel_proposal_id = HashOf::new(&cancel_instructions).to_string();
+    let cancel_instructions = vec![
+        MultisigCancel::new(
+            multisig_account_id.clone(),
+            target_id,
+            target_instructions_hash,
+        )
+        .into(),
+    ];
+    let cancel_instructions_hash = HashOf::new(&cancel_instructions);
+    let expected_cancel_proposal_id =
+        occurrence(&test_client, &multisig_account_id, proposal_nonce(2));
     assert_eq!(
-        cancel_proposal_id, expected_cancel_proposal_id,
-        "cancel route should report the deterministic cancel proposal hash"
+        cancel_proposal_id,
+        expected_cancel_proposal_id.to_string(),
+        "cancel route must bind the original cancellation nonce"
     );
     alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_blocking::<InstructionBox>(
-            MultisigPropose::new(multisig_account_id.clone(), cancel_instructions, None).into(),
-        )
-        .wrap_err("submit cancel wrapper proposal for cancel route test")?;
-    let approve_cancel = wait_for_multisig_cancel_action(
-        &rt,
-        &torii_base,
-        &selector,
-        &ALICE_ID,
-        &instructions_hash,
-        "APPROVE",
-    )
-    .wrap_err("wait for cancel route to expose approval mode")?;
-    assert_eq!(
-        approve_cancel.get("action").and_then(JsonValue::as_str),
-        Some("APPROVE")
-    );
-    test_client
-        .submit_blocking::<InstructionBox>(
-            MultisigApprove::new(
+        .submit::<InstructionBox>(
+            MultisigPropose::new(
                 multisig_account_id.clone(),
-                expected_cancel_proposal_id.parse().unwrap(),
+                proposal_nonce(2),
+                cancel_instructions,
+                None,
             )
             .into(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .wrap_err("submit cancel wrapper proposal for cancel route test")?;
+    test_client
+        .submit::<InstructionBox>(
+            MultisigApprove::new(
+                multisig_account_id.clone(),
+                expected_cancel_proposal_id,
+                cancel_instructions_hash,
+            )
+            .into(),
+            FeePaymentIntent::authority(Vec::new(), None),
         )
         .wrap_err("submit cancel wrapper approval for cancel route test")?;
-
     let canceled = wait_for_multisig_proposal_status(
         &rt,
+        &test_client,
+        &ALICE_KEYPAIR,
         &torii_base,
         &selector,
-        &instructions_hash,
+        &target_id.to_string(),
         "CANCELED",
     )
     .wrap_err("wait for canceled terminal state")?;
@@ -620,61 +790,58 @@ fn multisig_cancel_route_persists_canceled_terminal_state() -> Result<()> {
             .is_some(),
         "terminal proposal state should expose cancellation time"
     );
-
-    let canceled_list = post_torii_app_json(
+    let canceled_query = post_torii_app_json(
         &rt,
-        &format!("{torii_base}/v1/multisig/proposals/list"),
-        &MultisigProposalsListRequestDto {
+        &test_client,
+        &ALICE_KEYPAIR,
+        &format!("{torii_base}/v1/multisig/proposals/query"),
+        &MultisigProposalsQueryRequestDto {
             selector,
             status: vec!["CANCELED".to_owned()],
+            cursor: None,
+            limit: None,
+            include_approvals: false,
         },
     )?;
-    let proposals = canceled_list
+    let proposals = canceled_query
         .get("proposals")
         .and_then(JsonValue::as_array)
         .expect("canceled proposals array");
     assert!(
         proposals.iter().any(|proposal| {
             proposal.get("proposal_id").and_then(JsonValue::as_str)
-                == Some(instructions_hash.as_str())
+                == Some(target_id.to_string().as_str())
                 && proposal.get("status").and_then(JsonValue::as_str) == Some("CANCELED")
         }),
-        "canceled proposal should remain visible in terminal proposal listings"
+        "canceled proposal should remain visible in terminal proposal queries"
     );
-
     Ok(())
 }
-
 #[test]
 fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
     let context = stringify!(multisig_cli_list_all_resolves_hashed_role_suffixes);
+    let cli_program =
+        iroha_program().wrap_err("resolve `iroha` CLI before creating expiring proposals")?;
     let builder = NetworkBuilder::new().with_min_peers(4);
     let Some((network, _rt)) = start_network(builder, context) else {
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not support multisig");
-        return Ok(());
-    }
-
     let domain: DomainId = DomainId::try_new("multisig-cli-hash-list", "universal").unwrap();
     register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)
         .wrap_err("register multisig CLI test domain")?;
-
-    let signatories = core::iter::repeat_with(|| gen_account_in(&domain))
+    let signatories = core::iter::repeat_with(|| gen_account_in(domain.name()))
         .take(8)
         .collect::<BTreeMap<AccountId, KeyPair>>();
     alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_all_blocking(
+        .submit_all(
             signatories
                 .keys()
-                .cloned()
                 .map(|account_id| Account::new(account_id.clone()))
                 .map(Register::account),
+            FeePaymentIntent::authority(Vec::new(), None),
         )
         .wrap_err("register multisig CLI signatories")?;
-
     let spec = MultisigSpec::new(
         signatories
             .keys()
@@ -686,9 +853,10 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
     );
     let multisig_seed_account_id = AccountId::new(KeyPair::random().public_key().clone());
     alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_blocking::<InstructionBox>(
+        .submit::<InstructionBox>(
             MultisigRegister::with_account(multisig_seed_account_id, domain.clone(), spec.clone())
                 .into(),
+            FeePaymentIntent::authority(Vec::new(), None),
         )
         .wrap_err("register multisig account for CLI hash listing test")?;
     let multisig_account_id = canonical_multisig_account_id(&spec);
@@ -699,16 +867,27 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
         canonical_i105.len() > 128,
         "test precondition failed: multisig account should require a hashed role suffix"
     );
-
     let proposer = signatories
         .iter()
         .next()
         .map(|(account_id, key_pair)| (account_id.clone(), key_pair.clone()))
         .expect("signatory set must not be empty");
-    let proposer_roles = test_client
-        .query(FindRolesByAccountId::new(proposer.0.clone()))
-        .execute_all()
-        .wrap_err("fetch proposer roles after multisig registration")?;
+    // Account assignments use the signed collection endpoint. The fresh
+    // signatory has a finite role set, so require its entire page, not a prefix.
+    let proposer_roles = account_role_ids_from_complete_page(
+        test_client
+            .list_page(
+                &iroha::collections::Collection::AccountRoles(proposer.0.clone()),
+                &iroha::collections::ListQuery::new().limit(64),
+            )
+            .wrap_err("fetch proposer roles after multisig registration")?,
+    )?;
+    let expected_multisig_role: RoleId = format!(
+        "MULTISIG_SIGNATORY/{domain}/{}",
+        iroha_crypto::HashOf::new(&multisig_account_id)
+    )
+    .parse()?;
+    assert!(proposer_roles.contains(&expected_multisig_role));
     assert!(
         proposer_roles
             .iter()
@@ -718,6 +897,7 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
             }),
         "proposer should receive a hashed MULTISIG_SIGNATORY role for the long multisig account"
     );
+    fund_runtime_signers(&test_client, [proposer.0.clone()])?;
     let proposer_client = alt_client(proposer.clone(), &test_client);
     let mut expected_proposal_ids = Vec::new();
     for suffix in ["a", "b", "c"] {
@@ -730,23 +910,28 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
             )
             .into(),
         ];
-        let proposal_id = HashOf::new(&instructions).to_string();
+        let nonce = proposal_nonce(suffix.as_bytes()[0]);
+        let proposal_id = occurrence(&test_client, &multisig_account_id, nonce).to_string();
         proposer_client
-            .submit_blocking::<InstructionBox>(
-                MultisigPropose::new(multisig_account_id.clone(), instructions, None).into(),
+            .submit::<InstructionBox>(
+                MultisigPropose::new(multisig_account_id.clone(), nonce, instructions, None).into(),
+                FeePaymentIntent::authority(Vec::new(), None),
             )
             .wrap_err_with(|| format!("submit multisig proposal `{proposal_id}` for CLI test"))?;
         expected_proposal_ids.push(proposal_id);
     }
-
-    let expected_approvals =
-        wait_for_authority_multisig_approvals(&proposer_client, expected_proposal_ids.len())
-            .wrap_err("wait for authority-scoped approvals before invoking CLI")?;
-
-    let json_output = run_multisig_list_all_cli(
+    let expected_proposals = wait_for_multisig_proposals(
         &proposer_client,
-        &domain,
+        &multisig_account_id,
+        expected_proposal_ids.len(),
+    )
+    .wrap_err("wait for selector-explicit proposals before invoking CLI")?;
+    let multisig_selector = multisig_account_id.to_string();
+    let json_output = run_multisig_list_all_cli(
+        &cli_program,
+        &proposer_client,
         &proposer.1,
+        &multisig_selector,
         &["--output-format", "json"],
     )?;
     assert!(
@@ -755,7 +940,6 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
         json_output.status,
         String::from_utf8_lossy(&json_output.stderr)
     );
-
     let payload: JsonValue = norito::json::from_slice(&json_output.stdout)
         .wrap_err("decode CLI multisig list JSON output")?;
     let proposals = payload
@@ -763,8 +947,8 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
         .expect("CLI multisig list should emit a JSON array");
     assert_eq!(
         proposals.len(),
-        expected_approvals.len(),
-        "CLI JSON output should mirror the authority-scoped approvals page set"
+        expected_proposals.len(),
+        "CLI JSON output should mirror the selector-explicit proposal page set"
     );
     let expected_multisig_id = multisig_account_id.to_string();
     let proposal = proposals
@@ -780,18 +964,18 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
                 "CLI should surface the pending proposal discovered via the hashed role suffix; expected proposal ids {expected_proposal_ids:?}, payload {payload:?}"
             );
         });
-    let expected_entry = expected_approvals
+    let expected_entry = expected_proposals
         .iter()
         .find(|entry| {
             Some(entry.proposal_id.as_str()) == expected_proposal_ids.first().map(String::as_str)
         })
-        .expect("expected approval entry");
+        .expect("expected proposal entry");
     assert!(
         proposals.iter().all(|entry| {
             entry.get("multisig_account_id").and_then(JsonValue::as_str)
                 == Some(expected_multisig_id.as_str())
         }),
-        "every CLI approval entry should resolve through the authority-scoped multisig account id"
+        "every CLI proposal entry should remain bound to the explicit multisig account id"
     );
     assert_eq!(
         proposal.get("status").and_then(JsonValue::as_str),
@@ -805,11 +989,11 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
         proposal.get("proposal_id").and_then(JsonValue::as_str),
         Some(expected_entry.proposal_id.as_str())
     );
-
     let text_output = run_multisig_list_all_cli(
+        &cli_program,
         &proposer_client,
-        &domain,
         &proposer.1,
+        &multisig_selector,
         &["--output-format", "text"],
     )?;
     assert!(
@@ -822,14 +1006,11 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
     let blocks = text.trim().split("\n\n").collect::<Vec<_>>();
     assert_eq!(
         blocks.len(),
-        expected_approvals.len(),
-        "text output should contain one block per approval entry"
+        expected_proposals.len(),
+        "text output should contain one block per proposal entry"
     );
-    let first_text_entry = &expected_approvals[0];
-    assert!(blocks[0].contains(&format!(
-        "multisig_account_id: {}",
-        first_text_entry.multisig_account_id
-    )));
+    let first_text_entry = &expected_proposals[0];
+    assert!(blocks[0].contains(&format!("multisig_account_id: {multisig_account_id}")));
     assert!(blocks[0].contains(&format!("proposal_id: {}", first_text_entry.proposal_id)));
     assert!(blocks[0].contains("status: COLLECTING_SIGNATURES"));
     assert!(blocks[0].contains(&format!(
@@ -840,11 +1021,11 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
         "proposed_at_ms: {}",
         first_text_entry.proposal.proposed_at_ms
     )));
-
     let paged_output = run_multisig_list_all_cli(
+        &cli_program,
         &proposer_client,
-        &domain,
         &proposer.1,
+        &multisig_selector,
         &[
             "--output-format",
             "json",
@@ -877,17 +1058,15 @@ fn multisig_cli_list_all_resolves_hashed_role_suffixes() -> Result<()> {
                 .to_owned()
         })
         .collect::<Vec<_>>();
-    let expected_paged_ids = expected_approvals
+    let expected_paged_ids = expected_proposals
         .iter()
         .skip(1)
         .take(2)
         .map(|entry| entry.proposal_id.clone())
         .collect::<Vec<_>>();
     assert_eq!(paged_ids, expected_paged_ids);
-
     Ok(())
 }
-
 #[test]
 fn multisig_register_materializes_missing_signatory_account() -> Result<()> {
     let context = stringify!(multisig_register_materializes_missing_signatory_account);
@@ -896,19 +1075,60 @@ fn multisig_register_materializes_missing_signatory_account() -> Result<()> {
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not support multisig register");
-        return Ok(());
-    }
-
     let domain: DomainId = DomainId::try_new("multisig-register-materialize", "universal").unwrap();
     register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)?;
-
-    let existing_signer = gen_account_in(&domain);
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_blocking(Register::account(Account::new(existing_signer.0.clone())))?;
-
-    let missing_signer = gen_account_in(&domain);
+    let existing_signer = gen_account_in(domain.name());
+    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit(
+        Register::account(Account::new(existing_signer.0.clone())),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    let missing_signer = gen_account_in(domain.name());
+    let spec = MultisigSpec::new(
+        BTreeMap::from([
+            (existing_signer.0.clone(), 1),
+            (missing_signer.0.clone(), 1),
+        ]),
+        NonZeroU16::new(2).unwrap(),
+        NonZeroU64::MAX,
+    );
+    let seed_account = AccountId::new(KeyPair::random().public_key().clone());
+    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit::<InstructionBox>(
+        MultisigRegister::with_account(seed_account, domain.clone(), spec).into(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    let created_via_key: Name = "iroha:created_via".parse().unwrap();
+    let created = wait_for_account_visibility(
+        &test_client,
+        &missing_signer.0,
+        "multisig register materialization",
+    )?;
+    assert_eq!(
+        created.metadata().get(&created_via_key),
+        Some(&Json::new("multisig")),
+        "materialized signatory should be marked as multisig-created"
+    );
+    Ok(())
+}
+#[test]
+fn multisig_materialized_signatory_can_propose_and_approve() -> Result<()> {
+    let context = stringify!(multisig_materialized_signatory_can_propose_and_approve);
+    let builder = NetworkBuilder::new().with_min_peers(4);
+    let Some((network, _rt)) = start_network(builder, context) else {
+        return Ok(());
+    };
+    let test_client = network.client();
+    let domain: DomainId = DomainId::try_new("multisig-materialized-author", "universal").unwrap();
+    register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)?;
+    let existing_signer = gen_account_in(domain.name());
+    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit(
+        Register::account(Account::new(existing_signer.0.clone())),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    let missing_signer = gen_account_in(domain.name());
+    assert!(
+        find_account(&test_client, &missing_signer.0)?.is_none(),
+        "precondition: missing signatory must not exist before multisig registration"
+    );
     let spec = MultisigSpec::new(
         BTreeMap::from([
             (existing_signer.0.clone(), 1),
@@ -919,29 +1139,108 @@ fn multisig_register_materializes_missing_signatory_account() -> Result<()> {
     );
     let seed_account = AccountId::new(KeyPair::random().public_key().clone());
     alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_blocking::<InstructionBox>(
-            MultisigRegister::with_account(seed_account, domain.clone(), spec).into(),
-        )?;
-
-    let fetch_account = |id: &AccountId| {
-        test_client
-            .query(FindAccounts::new())
-            .execute_all()
-            .ok()
-            .and_then(|accounts| accounts.into_iter().find(|account| account.id() == id))
-    };
+        .submit::<InstructionBox>(
+            MultisigRegister::with_account(seed_account, domain.clone(), spec.clone()).into(),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .wrap_err("register multisig account with one missing signatory")?;
     let created_via_key: Name = "iroha:created_via".parse().unwrap();
-    let created = fetch_account(&missing_signer.0)
-        .expect("missing signatory account should be created during multisig register");
+    let materialized = wait_for_account_visibility(
+        &test_client,
+        &missing_signer.0,
+        "materialized signatory authoring",
+    )?;
     assert_eq!(
-        created.metadata().get(&created_via_key),
+        materialized.metadata().get(&created_via_key),
         Some(&Json::new("multisig")),
         "materialized signatory should be marked as multisig-created"
     );
-
+    assert!(
+        materialized.controller().single_signatory().is_some(),
+        "materialized signatory must remain a single-key authority"
+    );
+    fund_runtime_signers(
+        &test_client,
+        [existing_signer.0.clone(), missing_signer.0.clone()],
+    )?;
+    let multisig_account_id = canonical_multisig_account_id(&spec);
+    let marker: Name = "materialized_author_marker".parse().unwrap();
+    let marker_value = Json::new("materialized-approved");
+    let instructions = vec![
+        SetKeyValue::account(
+            multisig_account_id.clone(),
+            marker.clone(),
+            marker_value.clone(),
+        )
+        .into(),
+    ];
+    let instructions_hash = HashOf::new(&instructions);
+    let nonce = proposal_nonce(1);
+    let proposal_id = occurrence(&test_client, &multisig_account_id, nonce);
+    let proposer_client = alt_client(missing_signer.clone(), &test_client);
+    let propose = MultisigPropose::new(
+        multisig_account_id.clone(),
+        nonce,
+        instructions.clone(),
+        NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS),
+    );
+    let proposal_tx = quoted_transaction(&proposer_client, [propose.into()])?;
+    assert_eq!(
+        proposal_tx.authority().subject_id(),
+        missing_signer.0.subject_id(),
+        "proposal transaction authority subject must match materialized proposer"
+    );
+    assert!(
+        proposal_tx
+            .authority()
+            .controller()
+            .single_signatory()
+            .is_some(),
+        "proposal transaction authority must stay single-key: {}",
+        proposal_tx.authority()
+    );
+    proposer_client
+        .submit_transaction_and_wait(&proposal_tx)
+        .wrap_err("materialized signatory should submit multisig proposal")?;
+    assert!(
+        find_account(&test_client, &multisig_account_id)?
+            .and_then(|account| account.metadata().get(&marker).cloned())
+            .is_none(),
+        "proposal alone must not execute before quorum approval"
+    );
+    let approver_client = alt_client(existing_signer.clone(), &test_client);
+    let approve: InstructionBox =
+        MultisigApprove::new(multisig_account_id.clone(), proposal_id, instructions_hash).into();
+    let approve_tx = quoted_transaction(&approver_client, [approve])?;
+    assert_eq!(
+        approve_tx.authority().subject_id(),
+        existing_signer.0.subject_id(),
+        "approval transaction authority subject must match existing approver"
+    );
+    assert!(
+        approve_tx
+            .authority()
+            .controller()
+            .single_signatory()
+            .is_some(),
+        "approval transaction authority must stay single-key: {}",
+        approve_tx.authority()
+    );
+    approver_client
+        .submit_transaction_and_wait(&approve_tx)
+        .wrap_err("existing signatory should approve materialized proposal")?;
+    let executed = wait_for_account_metadata_value(
+        &test_client,
+        &multisig_account_id,
+        &marker,
+        "materialized signatory multisig execution",
+    )?;
+    assert_eq!(
+        executed, marker_value,
+        "multisig quorum should execute the proposed metadata write"
+    );
     Ok(())
 }
-
 #[test]
 fn multisig_register_by_non_signatory_materializes_missing_signatory_account() -> Result<()> {
     let context =
@@ -951,25 +1250,20 @@ fn multisig_register_by_non_signatory_materializes_missing_signatory_account() -
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not support multisig register");
-        return Ok(());
-    }
-
     let domain: DomainId =
         DomainId::try_new("multisig-register-rejected-materialize", "universal").unwrap();
     register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)?;
-
-    let existing_signer = gen_account_in(&domain);
-    let non_signatory = gen_account_in(&domain);
+    let existing_signer = gen_account_in(domain.name());
+    let non_signatory = gen_account_in(domain.name());
     let register_accounts: [InstructionBox; 2] = [
         Register::account(Account::new(existing_signer.0.clone())).into(),
         Register::account(Account::new(non_signatory.0.clone())).into(),
     ];
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_all_blocking(register_accounts)?;
-
-    let missing_signer = gen_account_in(&domain);
+    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit_all(
+        register_accounts,
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    let missing_signer = gen_account_in(domain.name());
     let spec = MultisigSpec::new(
         BTreeMap::from([
             (existing_signer.0.clone(), 1),
@@ -980,26 +1274,26 @@ fn multisig_register_by_non_signatory_materializes_missing_signatory_account() -
     );
     let seed_account = AccountId::new(KeyPair::random().public_key().clone());
     let register = MultisigRegister::with_account(seed_account, domain.clone(), spec);
+    fund_runtime_signers(&test_client, [non_signatory.0.clone()])?;
     alt_client(non_signatory, &test_client)
-        .submit_blocking::<InstructionBox>(register.into())
+        .submit::<InstructionBox>(
+            register.into(),
+            iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
         .expect("non-signatory should register multisig without a separate grant");
-
     let created_via_key: Name = "iroha:created_via".parse().unwrap();
-    let created = test_client
-        .query(FindAccounts::new())
-        .execute_all()?
-        .into_iter()
-        .find(|account| account.id() == &missing_signer.0)
-        .expect("missing signatory account should be created during multisig register");
+    let created = wait_for_account_visibility(
+        &test_client,
+        &missing_signer.0,
+        "non-signatory multisig register materialization",
+    )?;
     assert_eq!(
         created.metadata().get(&created_via_key),
         Some(&Json::new("multisig")),
         "materialized signatory should be marked as multisig-created"
     );
-
     Ok(())
 }
-
 #[test]
 fn multisig_register_materializes_missing_signatory_account_after_executor_upgrade() -> Result<()> {
     let context =
@@ -1009,24 +1303,19 @@ fn multisig_register_materializes_missing_signatory_account_after_executor_upgra
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not support multisig register");
-        return Ok(());
-    }
-
     let domain: DomainId =
         DomainId::try_new("multisig-register-materialize-upgraded", "universal").unwrap();
     register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)?;
     // This regression targets multisig account materialization after the executor
     // upgrade. Keep the domain bootstrap on the pre-upgrade executor so the test
     // stays scoped to the multisig path rather than unrelated domain admission.
-    upgrade_executor(&test_client, "executor_with_admin")?;
-
-    let existing_signer = gen_account_in(&domain);
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_blocking(Register::account(Account::new(existing_signer.0.clone())))?;
-
-    let missing_signer = gen_account_in(&domain);
+    upgrade_executor(&test_client)?;
+    let existing_signer = gen_account_in(domain.name());
+    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit(
+        Register::account(Account::new(existing_signer.0.clone())),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    let missing_signer = gen_account_in(domain.name());
     let spec = MultisigSpec::new(
         BTreeMap::from([
             (existing_signer.0.clone(), 1),
@@ -1036,27 +1325,23 @@ fn multisig_register_materializes_missing_signatory_account_after_executor_upgra
         NonZeroU64::MAX,
     );
     let seed_account = AccountId::new(KeyPair::random().public_key().clone());
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_blocking::<InstructionBox>(
-            MultisigRegister::with_account(seed_account, domain.clone(), spec).into(),
-        )?;
-
+    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit::<InstructionBox>(
+        MultisigRegister::with_account(seed_account, domain.clone(), spec).into(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )?;
     let created_via_key: Name = "iroha:created_via".parse().unwrap();
-    let created = test_client
-        .query(FindAccounts::new())
-        .execute_all()?
-        .into_iter()
-        .find(|account| account.id() == &missing_signer.0)
-        .expect("missing signatory account should be created during multisig register");
+    let created = wait_for_account_visibility(
+        &test_client,
+        &missing_signer.0,
+        "post-upgrade multisig register materialization",
+    )?;
     assert_eq!(
         created.metadata().get(&created_via_key),
         Some(&Json::new("multisig")),
         "materialized signatory should be marked as multisig-created"
     );
-
     Ok(())
 }
-
 #[test]
 fn multisig_register_by_non_signatory_materializes_missing_signatory_account_after_executor_upgrade()
 -> Result<()> {
@@ -1068,28 +1353,23 @@ fn multisig_register_by_non_signatory_materializes_missing_signatory_account_aft
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not support multisig register");
-        return Ok(());
-    }
-
     let domain: DomainId =
         DomainId::try_new("multisig-register-rejected-upgraded", "universal").unwrap();
     register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)?;
     // Keep domain bootstrap outside the upgraded executor so this test continues
     // to isolate the post-upgrade multisig register behavior it actually covers.
-    upgrade_executor(&test_client, "executor_with_admin")?;
-
-    let existing_signer = gen_account_in(&domain);
-    let non_signatory = gen_account_in(&domain);
+    upgrade_executor(&test_client)?;
+    let existing_signer = gen_account_in(domain.name());
+    let non_signatory = gen_account_in(domain.name());
     let register_accounts: [InstructionBox; 2] = [
         Register::account(Account::new(existing_signer.0.clone())).into(),
         Register::account(Account::new(non_signatory.0.clone())).into(),
     ];
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_all_blocking(register_accounts)?;
-
-    let missing_signer = gen_account_in(&domain);
+    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit_all(
+        register_accounts,
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    let missing_signer = gen_account_in(domain.name());
     let spec = MultisigSpec::new(
         BTreeMap::from([
             (existing_signer.0.clone(), 1),
@@ -1100,26 +1380,26 @@ fn multisig_register_by_non_signatory_materializes_missing_signatory_account_aft
     );
     let seed_account = AccountId::new(KeyPair::random().public_key().clone());
     let register = MultisigRegister::with_account(seed_account, domain.clone(), spec);
+    fund_runtime_signers(&test_client, [non_signatory.0.clone()])?;
     alt_client(non_signatory, &test_client)
-        .submit_blocking::<InstructionBox>(register.into())
+        .submit::<InstructionBox>(
+            register.into(),
+            iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
         .expect("non-signatory should register multisig without a separate grant");
-
     let created_via_key: Name = "iroha:created_via".parse().unwrap();
-    let created = test_client
-        .query(FindAccounts::new())
-        .execute_all()?
-        .into_iter()
-        .find(|account| account.id() == &missing_signer.0)
-        .expect("missing signatory account should be created during multisig register");
+    let created = wait_for_account_visibility(
+        &test_client,
+        &missing_signer.0,
+        "non-signatory post-upgrade multisig register materialization",
+    )?;
     assert_eq!(
         created.metadata().get(&created_via_key),
         Some(&Json::new("multisig")),
         "materialized signatory should be marked as multisig-created"
     );
-
     Ok(())
 }
-
 #[test]
 fn multisig_add_signatory_materializes_missing_account() -> Result<()> {
     let context = stringify!(multisig_add_signatory_materializes_missing_account);
@@ -1128,62 +1408,70 @@ fn multisig_add_signatory_materializes_missing_account() -> Result<()> {
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not advertise multisig instructions");
-        return Ok(());
-    }
-
     let domain: DomainId = DomainId::try_new("multisig-auto-materialize", "universal").unwrap();
     register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)?;
-
-    let existing_signer = gen_account_in(&domain);
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_blocking(Register::account(Account::new(existing_signer.0.clone())))?;
-
+    let existing_signer = gen_account_in(domain.name());
+    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit(
+        Register::account(Account::new(existing_signer.0.clone())),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
     let spec = MultisigSpec::new(
         BTreeMap::from([(existing_signer.0.clone(), 1)]),
         NonZeroU16::new(1).unwrap(),
         NonZeroU64::MAX,
     );
     let seed_account = AccountId::new(KeyPair::random().public_key().clone());
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_blocking::<InstructionBox>(
-            MultisigRegister::with_account(seed_account.clone(), domain.clone(), spec.clone())
-                .into(),
-        )?;
-
+    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit::<InstructionBox>(
+        MultisigRegister::with_account(seed_account.clone(), domain.clone(), spec.clone()).into(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )?;
     let multisig_account_id = canonical_multisig_account_id(&spec);
-
-    let missing_signer = gen_account_in(&domain);
-    let fetch_account = |id: &AccountId| {
-        test_client
-            .query(FindAccounts::new())
-            .execute_all()
-            .ok()
-            .and_then(|accounts| accounts.into_iter().find(|account| account.id() == id))
-    };
+    let missing_signer = gen_account_in(domain.name());
     assert!(
-        fetch_account(&missing_signer.0).is_none(),
+        find_account(&test_client, &missing_signer.0)?.is_none(),
         "precondition: missing signatory must not exist"
     );
-
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_blocking::<InstructionBox>(
-            AddSignatory::new(multisig_account_id, missing_signer.1.public_key().clone()).into(),
-        )?;
-
+    // Domain ownership does not authorize controller mutation. The existing
+    // one-of-one member proposes and approves the exact AddSignatory instruction.
+    fund_runtime_signers(&test_client, [existing_signer.0.clone()])?;
+    let signer_client = alt_client(existing_signer, &test_client);
+    let instructions = vec![
+        AddSignatory::new(
+            multisig_account_id.clone(),
+            missing_signer.1.public_key().clone(),
+        )
+        .into(),
+    ];
+    let instructions_hash = HashOf::new(&instructions);
+    let nonce = proposal_nonce(1);
+    let proposal_id = occurrence(&test_client, &multisig_account_id, nonce);
+    signer_client.submit::<InstructionBox>(
+        MultisigPropose::new(
+            multisig_account_id.clone(),
+            nonce,
+            instructions,
+            NonZeroU64::new(DEFAULT_MULTISIG_TTL_MS),
+        )
+        .into(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )?;
+    signer_client.submit::<InstructionBox>(
+        MultisigApprove::new(multisig_account_id, proposal_id, instructions_hash).into(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )?;
     let created_via_key: Name = "iroha:created_via".parse().unwrap();
-    let created = fetch_account(&missing_signer.0)
-        .expect("missing signatory account should be created by add-signatory");
+    let created = wait_for_account_visibility(
+        &test_client,
+        &missing_signer.0,
+        "multisig add-signatory materialization",
+    )?;
     assert_eq!(
         created.metadata().get(&created_via_key),
         Some(&Json::new("multisig")),
         "materialized account should be marked as multisig-created"
     );
-
     Ok(())
 }
-
 #[test]
 fn multisig_add_signatory_rejected_does_not_materialize_missing_account() -> Result<()> {
     let context = stringify!(multisig_add_signatory_rejected_does_not_materialize_missing_account);
@@ -1192,68 +1480,49 @@ fn multisig_add_signatory_rejected_does_not_materialize_missing_account() -> Res
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not support multisig register");
-        return Ok(());
-    }
-
     let domain: DomainId =
         DomainId::try_new("multisig-add-rejected-materialize", "universal").unwrap();
     register_runtime_domain_and_transfer_to_bob(&network, &test_client, &domain)?;
-
-    let existing_signer = gen_account_in(&domain);
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_blocking(Register::account(Account::new(existing_signer.0.clone())))?;
-
+    let existing_signer = gen_account_in(domain.name());
+    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit(
+        Register::account(Account::new(existing_signer.0.clone())),
+        iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )?;
     let seed_account = AccountId::new(KeyPair::random().public_key().clone());
     let spec = MultisigSpec::new(
         BTreeMap::from([(existing_signer.0.clone(), 1)]),
         NonZeroU16::new(1).unwrap(),
         NonZeroU64::MAX,
     );
-    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client)
-        .submit_blocking::<InstructionBox>(
-            MultisigRegister::with_account(seed_account.clone(), domain.clone(), spec.clone())
-                .into(),
-        )?;
-
+    alt_client((BOB_ID.clone(), BOB_KEYPAIR.clone()), &test_client).submit::<InstructionBox>(
+        MultisigRegister::with_account(seed_account.clone(), domain.clone(), spec.clone()).into(),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )?;
     let multisig_account_id = canonical_multisig_account_id(&spec);
-
-    let missing_signer = gen_account_in(&domain);
-    let ghost_authority = gen_account_in(&domain);
+    let missing_signer = gen_account_in(domain.name());
+    let ghost_authority = gen_account_in(domain.name());
     assert!(
-        test_client
-            .query(FindAccounts::new())
-            .execute_all()?
-            .into_iter()
-            .all(|account| account.id() != &ghost_authority.0),
+        find_account(&test_client, &ghost_authority.0)?.is_none(),
         "precondition: authority account must not exist on ledger"
     );
     let _err = alt_client(ghost_authority, &test_client)
-        .submit_blocking::<InstructionBox>(
+        .submit::<InstructionBox>(
             AddSignatory::new(multisig_account_id, missing_signer.1.public_key().clone()).into(),
+            FeePaymentIntent::authority(Vec::new(), None),
         )
         .expect_err("missing authority must not add signatory");
-
-    let missing_found = test_client
-        .query(FindAccounts::new())
-        .execute_all()?
-        .into_iter()
-        .any(|account| account.id() == &missing_signer.0);
+    let missing_found = find_account(&test_client, &missing_signer.0)?.is_some();
     assert!(
         !missing_found,
         "rejected add-signatory must not materialize missing accounts"
     );
-
     Ok(())
 }
-
 struct TestSuite {
     domain: DomainId,
     unauthorized_target_opt: Option<AccountId>,
     transaction_ttl_ms_opt: Option<u64>,
 }
-
 impl TestSuite {
     fn new(
         domain: DomainId,
@@ -1271,30 +1540,24 @@ impl TestSuite {
         let domain = DomainId::try_new("kingdom", "universal").unwrap();
         // Make some changes to the multisig account itself
         let unauthorized_target_opt = None;
-        // Semi-permanently valid
+        // The normal scenario uses a finite one-hour proposal lifetime.
         let transaction_ttl_ms_opt = None;
-
         Self::new(domain, unauthorized_target_opt, transaction_ttl_ms_opt)
     }
-
     fn unauthorized() -> Self {
         let domain = DomainId::try_new("kingdom", "universal").unwrap();
         // A target account that is not present on-ledger, ensuring the proposal execution fails
         // on final validation instead of mutating unrelated account metadata.
         let unauthorized_target_opt = Some(AccountId::new(KeyPair::random().public_key().clone()));
-
         Self::new(domain, unauthorized_target_opt, None)
     }
-
     fn expires() -> Self {
         let domain = DomainId::try_new("kingdom", "universal").unwrap();
         // Expires after 1 sec
         let transaction_ttl_ms_opt = Some(1_000);
-
         Self::new(domain, None, transaction_ttl_ms_opt)
     }
 }
-
 /// # Scenario
 ///
 /// 1. Signatories are populated and ready to join a multisig account
@@ -1305,48 +1568,51 @@ impl TestSuite {
 ///     - Quorum reached: authenticated
 ///     - Transaction has not expired
 ///     - Every instruction validated against the multisig account: authorized
-/// 6. Either execution or expiration on approval deletes the transaction entry
-#[expect(clippy::cast_possible_truncation, clippy::too_many_lines)]
+/// 6. Execution or expiration records a terminal occurrence and removes its active entry;
+///    a rejected approval rolls back and retains the active proposal.
+#[expect(clippy::cast_possible_truncation)]
 fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
     const N_SIGNATORIES: usize = 5;
-
     let TestSuite {
         domain,
         unauthorized_target_opt,
         transaction_ttl_ms_opt,
     } = suite;
-
     let builder = NetworkBuilder::new();
     let Some((network, _rt)) = start_network(builder, context) else {
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not advertise multisig instructions");
-        return Ok(());
-    }
-
     // Assume some domain registered after genesis
     register_runtime_domain(&network, &test_client, &domain)
         .wrap_err("register multisig test domain")?;
-
     // Populate residents in the domain
-    let mut residents = core::iter::repeat_with(|| gen_account_in(&domain))
+    let mut residents = core::iter::repeat_with(|| gen_account_in(domain.name()))
         .take(1 + N_SIGNATORIES)
         .collect::<BTreeMap<AccountId, KeyPair>>();
     test_client
-        .submit_all_blocking(
+        .submit_all(
+            residents
+                .keys()
+                .map(|id| Account::new(id.clone()))
+                .map(Register::account),
+            FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .wrap_err("register multisig test residents")?;
+    let non_signatory = residents.pop_first().unwrap();
+    let fee_asset_definition = iroha_config::parameters::defaults::nexus::fees::fee_asset_id()
+        .parse::<AssetDefinitionId>()?;
+    let funding_asset = AssetId::new(fee_asset_definition, ALICE_ID.clone());
+    test_client
+        .submit_all(
             residents
                 .keys()
                 .cloned()
-                .map(|id| Account::new(id.clone()))
-                .map(Register::account),
+                .map(|id| Transfer::asset_quantity(funding_asset.clone(), 100u32, id)),
+            FeePaymentIntent::authority(Vec::new(), None),
         )
-        .wrap_err("register multisig test residents")?;
-
-    let non_signatory = residents.pop_first().unwrap();
+        .wrap_err("fund multisig signatories for transaction fees")?;
     let mut signatories = residents;
-
     let spec = MultisigSpec::new(
         signatories
             .keys()
@@ -1363,7 +1629,7 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
             .unwrap(),
         transaction_ttl_ms_opt
             .and_then(NonZeroU64::new)
-            .unwrap_or(NonZeroU64::MAX),
+            .unwrap_or_else(|| NonZeroU64::new(60 * 60 * 1_000).unwrap()),
     );
     let multisig_account_key = KeyPair::random();
     let multisig_seed_account_id = AccountId::new(multisig_account_key.public_key().clone());
@@ -1372,36 +1638,33 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
         domain.clone(),
         spec.clone(),
     );
-
     alt_client(
         (CARPENTER_ID.clone(), CARPENTER_KEYPAIR.clone()),
         &test_client,
     )
-    .submit_blocking::<InstructionBox>(register_multisig_account.into())
+    .submit::<InstructionBox>(
+        register_multisig_account.into(),
+        iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    )
     .expect("multisig account should be registered by an arbitrary account");
     let resident_ids: Vec<AccountId> = core::iter::once(non_signatory.0.clone())
         .chain(signatories.keys().cloned())
         .collect();
-    let accounts_after_register = test_client
-        .query(FindAccounts::new())
-        .execute_all()
-        .wrap_err("fetch accounts after multisig registration")?;
     for resident_id in resident_ids {
-        let account = accounts_after_register
-            .iter()
-            .find(|account| account.id() == &resident_id)
-            .expect("resident account should remain materialized after multisig registration");
+        let account = test_client
+            .client()
+            .query_single(FindAccountById::new(resident_id.clone()))
+            .wrap_err("fetch exact resident after multisig registration")?;
+        assert_eq!(account.id(), &resident_id);
         assert!(
             account.controller().single_signatory().is_some(),
             "resident account unexpectedly became multisig: {}",
             account.id()
         );
     }
-
     // All but the first signatory approve the proposal.
     let _non_approving_signatory = signatories.pop_first().unwrap();
     let multisig_account_id = canonical_multisig_account_id(&spec);
-
     let key: Name = "success_marker".parse().unwrap();
     let transaction_target = unauthorized_target_opt
         .as_ref()
@@ -1411,32 +1674,45 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
         SetKeyValue::account(
             transaction_target.clone(),
             key.clone(),
-            "congratulations".parse::<Json>().unwrap(),
+            Json::from("congratulations"),
         )
         .into(),
     ];
     let instructions_hash = HashOf::new(&instructions);
-
+    let nonce = proposal_nonce(1);
+    let proposal_id = occurrence(&test_client, &multisig_account_id, nonce);
     let proposer = signatories.pop_last().unwrap();
     let mut approvers = signatories.into_iter();
-
-    let propose = MultisigPropose::new(multisig_account_id.clone(), instructions, None);
+    let propose = MultisigPropose::new(multisig_account_id.clone(), nonce, instructions, None);
     let proposer_client = alt_client(proposer.clone(), &test_client);
     let proposer_account = test_client
-        .query(FindAccounts::new())
-        .execute_all()?
-        .into_iter()
-        .find(|account| account.id() == &proposer.0)
-        .expect("proposer account must exist before multisig proposal");
+        .client()
+        .query_single(FindAccountById::new(proposer.0.clone()))?;
+    assert_eq!(proposer_account.id(), &proposer.0);
     assert!(
         proposer_account.controller().single_signatory().is_some(),
         "proposer account unexpectedly became multisig before proposal: {}",
         proposer_account.id()
     );
-    let proposal_tx = proposer_client.build_transaction_from_items(
-        core::iter::once::<InstructionBox>(propose.into()),
-        Metadata::default(),
-    );
+    let proposal_tx = {
+        let account = proposer_client.account_client();
+        let mut payload =
+            account.prepare_transaction(iroha::client::AccountTransactionDraft::new(
+                core::iter::once::<InstructionBox>(propose.into()),
+                FeePaymentIntent::authority(Vec::new(), None),
+                Metadata::default(),
+            ))?;
+        let quote = proposer_client
+            .quote_fees(iroha::client::FeeQuoteRequest::AccountSignature { payload: &payload })?;
+        eyre::ensure!(
+            payload
+                .fee_payment
+                .has_same_payer_and_gas_bound(&quote.intent),
+            "multisig proposal fee quote changed the selected payer or gas bound"
+        );
+        payload.fee_payment = quote.intent;
+        account.sign_transaction(payload)?
+    };
     assert_eq!(
         proposal_tx.authority().subject_id(),
         proposer.0.subject_id(),
@@ -1452,31 +1728,35 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
         proposal_tx.authority()
     );
     proposer_client
-        .submit_transaction_blocking(&proposal_tx)
+        .submit_transaction_and_wait(&proposal_tx)
         .wrap_err("submit multisig proposal")?;
-
     // Allow time to elapse to test the expiration
     if let Some(ms) = transaction_ttl_ms_opt {
         std::thread::sleep(Duration::from_millis(ms))
     }
     test_client
-        .submit_blocking(Log::new(Level::DEBUG, "Just ticking time".to_string()))
+        .submit(
+            Log::new(Level::DEBUG, "Just ticking time".to_string()),
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
         .wrap_err("tick time after multisig proposal")?;
-
     let approve: InstructionBox =
-        MultisigApprove::new(multisig_account_id.clone(), instructions_hash).into();
-
+        MultisigApprove::new(multisig_account_id.clone(), proposal_id, instructions_hash).into();
     // Approve once to see if the proposal expires
     let approver = approvers.next().unwrap();
     alt_client(approver, &test_client)
-        .submit_blocking::<InstructionBox>(approve.clone())
+        .submit::<InstructionBox>(
+            approve.clone(),
+            iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
         .wrap_err("submit first multisig approval")?;
-
     // Subsequent approvals should succeed unless the proposal is expired
     for _ in 0..(N_SIGNATORIES - 4) {
         let approver = approvers.next().unwrap();
-        let res =
-            alt_client(approver, &test_client).submit_blocking::<InstructionBox>(approve.clone());
+        let res = alt_client(approver, &test_client).submit::<InstructionBox>(
+            approve.clone(),
+            iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        );
         match &transaction_ttl_ms_opt {
             None => {
                 res.unwrap();
@@ -1486,25 +1766,39 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
             }
         }
     }
-
-    let fetch_account = |id: &AccountId| {
-        test_client
-            .query(FindAccounts::new())
-            .execute_all()
-            .ok()
-            .and_then(|accounts| accounts.into_iter().find(|account| account.id() == id))
-    };
+    let fetch_account = |id: &AccountId| find_account(&test_client, id);
     // Check that the multisig transaction has not yet executed
+    let account_before_quorum = fetch_account(&transaction_target)?;
+    if unauthorized_target_opt.is_none() {
+        assert!(
+            account_before_quorum.is_some(),
+            "registered multisig target must remain visible before quorum"
+        );
+    }
     assert!(
-        fetch_account(&transaction_target)
+        account_before_quorum
             .and_then(|account| account.metadata().get(&key).cloned())
             .is_none(),
         "instructions shouldn't execute without enough approvals"
     );
-
+    let expected_proposal_id = proposal_id.to_string();
+    let expected_instructions_hash = hex::encode(instructions_hash.as_ref());
+    if transaction_ttl_ms_opt.is_none() {
+        let collecting = collect_multisig_proposals(&proposer_client, &multisig_account_id)?;
+        let pending = collecting
+            .iter()
+            .find(|entry| entry.proposal_id == expected_proposal_id)
+            .ok_or_else(|| eyre!("exact proposal occurrence missing before quorum"))?;
+        assert_eq!(pending.status, COLLECTING_SIGNATURES_STATUS);
+        assert_eq!(pending.instructions_hash, expected_instructions_hash);
+        assert_eq!(pending.proposal.proposal_nonce, nonce);
+    }
     // The last approve to proceed to validate and execute the instructions
     let approver = approvers.next().unwrap();
-    let res = alt_client(approver, &test_client).submit_blocking::<InstructionBox>(approve.clone());
+    let res = alt_client(approver, &test_client).submit::<InstructionBox>(
+        approve.clone(),
+        iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+    );
     match (&transaction_ttl_ms_opt, &unauthorized_target_opt) {
         (None, None) => {
             res.unwrap();
@@ -1513,32 +1807,70 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
             let _err = res.unwrap_err();
         }
     }
-
     // Check if the multisig transaction has executed
-    let res = fetch_account(&transaction_target)
+    let res = fetch_account(&transaction_target)?
         .and_then(|account| account.metadata().get(&key).cloned());
     match (&transaction_ttl_ms_opt, &unauthorized_target_opt) {
         (None, None) => {
-            res.unwrap();
+            let actual = match res {
+                Some(value) => value,
+                None => wait_for_account_metadata_value(
+                    &test_client,
+                    &transaction_target,
+                    &key,
+                    "multisig quorum execution",
+                )?,
+            };
+            assert_eq!(actual, Json::from("congratulations"));
         }
         _ => {
             assert!(res.is_none());
         }
     }
-
-    // Check if the transaction entry is deleted
-    let res = fetch_account(&multisig_account_id).and_then(|account| {
-        account
-            .metadata()
-            .get(format!("multisig/proposals/{instructions_hash}").as_str())
-            .cloned()
-    });
-    // Proposals are removed once quorum processing runs, including unauthorized execution failures.
-    assert!(res.is_none());
-
+    fetch_account(&multisig_account_id)?
+        .ok_or_else(|| eyre!("registered multisig account missing after quorum processing"))?;
+    let collecting = collect_multisig_proposals(&proposer_client, &multisig_account_id)?;
+    let still_collecting = collecting
+        .iter()
+        .any(|entry| entry.proposal_id == expected_proposal_id);
+    let resolved = proposer_client.client().post_multisig_proposals_resolve(
+        &MultisigProposalsResolveRequest {
+            multisig_account_id: Some(multisig_account_id.clone()),
+            multisig_account_alias: None,
+            proposal_id: expected_proposal_id.clone(),
+        },
+    )?;
+    assert_eq!(resolved.proposal_id, expected_proposal_id);
+    assert_eq!(resolved.instructions_hash, expected_instructions_hash);
+    assert_eq!(resolved.proposal.proposal_nonce, nonce);
+    match (&transaction_ttl_ms_opt, &unauthorized_target_opt) {
+        (None, None) => {
+            assert!(
+                !still_collecting,
+                "executed occurrence must leave the active set"
+            );
+            assert_eq!(resolved.status, "FINALIZED");
+            assert!(resolved.terminal_at_ms.is_some());
+            assert!(resolved.terminal_entrypoint_hash.is_some());
+        }
+        (Some(_), _) => {
+            assert!(
+                !still_collecting,
+                "expired occurrence must leave the active set"
+            );
+            assert_eq!(resolved.status, "EXPIRED");
+            assert!(resolved.terminal_at_ms.is_some());
+        }
+        (None, Some(_)) => {
+            // Failed execution rolls the approval transaction back, retaining the proposal.
+            assert!(still_collecting);
+            assert_eq!(resolved.status, COLLECTING_SIGNATURES_STATUS);
+            assert!(resolved.terminal_at_ms.is_none());
+            assert!(resolved.terminal_entrypoint_hash.is_none());
+        }
+    }
     Ok(())
 }
-
 /// # Scenario
 ///
 /// ```
@@ -1550,36 +1882,27 @@ fn multisig_base(suite: TestSuite, context: &'static str) -> Result<()> {
 ///    /       /  \     / | \
 ///   0       1    2   3  4  5 <--- personal signatories
 /// ```
-fn multisig_recursion_base(suite: TestSuite, context: &'static str) -> Result<()> {
-    let _ = suite;
-
+fn multisig_recursion_base(context: &'static str) -> Result<()> {
     let builder = NetworkBuilder::new();
     let Some((network, _rt)) = start_network(builder, context) else {
         return Ok(());
     };
     let test_client = network.client();
-    if !multisig_supported(&test_client) {
-        eprintln!("skipping {context}: executor does not advertise multisig instructions");
-        return Ok(());
-    }
-
     let wonderland = "wonderland";
     let signatories = core::iter::repeat_with(|| gen_account_in(wonderland))
         .take(6)
         .collect::<BTreeMap<AccountId, KeyPair>>();
     let wonderland_domain = DomainId::try_new(wonderland, "universal").unwrap();
-    test_client.submit_all_blocking(
+    test_client.submit_all(
         signatories
             .keys()
-            .cloned()
             .map(|id| Account::new(id.clone()))
             .map(Register::account),
+        FeePaymentIntent::authority(Vec::new(), None),
     )?;
-
     let mut sigs = signatories.clone();
     let sigs_345 = sigs.split_off(signatories.keys().nth(3).unwrap());
     let sigs_12 = sigs.split_off(signatories.keys().nth(1).unwrap());
-
     let register_ms_account = |sigs: Vec<&AccountId>| -> Result<AccountId> {
         let spec = MultisigSpec::new(
             sigs.iter().copied().map(|id| (id.clone(), 1)).collect(),
@@ -1598,14 +1921,15 @@ fn multisig_recursion_base(suite: TestSuite, context: &'static str) -> Result<()
             spec.clone(),
         );
         test_client
-            .submit_blocking::<InstructionBox>(register.into())
+            .submit::<InstructionBox>(
+                register.into(),
+                iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+            )
             .wrap_err("register multisig account in recursion setup")?;
         Ok(canonical_multisig_account_id(&spec))
     };
-
     let msa_12 = register_ms_account(sigs_12.keys().collect())?;
     let msa_345 = register_ms_account(sigs_345.keys().collect())?;
-
     let spec_with_nested_signatory = MultisigSpec::new(
         BTreeMap::from([(msa_12, 1), (msa_345, 1)]),
         NonZeroU16::new(2).unwrap(),
@@ -1618,17 +1942,18 @@ fn multisig_recursion_base(suite: TestSuite, context: &'static str) -> Result<()
         spec_with_nested_signatory,
     );
     let err = test_client
-        .submit_blocking::<InstructionBox>(register_nested.into())
+        .submit::<InstructionBox>(
+            register_nested.into(),
+            iroha::data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
         .expect_err("nested multisig signatories must be rejected");
     let msg = format!("{err:#}");
     assert!(
         msg.contains("single-key account"),
         "expected nested-signatory rejection to mention single-key requirement, got: {msg}"
     );
-
     Ok(())
 }
-
 #[test]
 fn reserved_roles() {
     let builder = NetworkBuilder::new();
@@ -1636,52 +1961,38 @@ fn reserved_roles() {
         return;
     };
     let test_client = network.client();
-
     let account_in_another_domain = gen_account_in("garden_of_live_flowers").0;
     let register = {
         let other_domain = "garden_of_live_flowers";
         let role = format!(
             "MULTISIG_SIGNATORY/{}/{}",
             other_domain,
-            account_in_another_domain.signatory()
+            account_in_another_domain.expect_single_signatory()
         )
         .parse()
         .unwrap();
         Register::role(Role::new(role, ALICE_ID.clone()))
     };
-
-    let _err = test_client.submit_blocking(register).expect_err(
-        "role with this name shouldn't be registered by anyone other than the domain owner",
-    );
+    let _err = test_client
+        .submit(
+            register,
+            iroha_data_model::transaction::FeePaymentIntent::authority(Vec::new(), None),
+        )
+        .expect_err(
+            "role with this name shouldn't be registered by anyone other than the domain owner",
+        );
 }
-
 fn alt_client(signatory: (AccountId, KeyPair), base_client: &Client) -> Client {
-    Client {
-        account: signatory.0,
-        key_pair: signatory.1,
-        ..base_client.clone()
-    }
+    integration_tests::sync::rebind_blocking_client(base_client, |client| {
+        client.account = signatory.0;
+        client.key_pair = signatory.1;
+    })
 }
-
-#[expect(dead_code)]
-fn debug_account(account_id: &AccountId, client: &Client) {
-    let account = client
-        .query(FindAccounts)
-        .execute_all()
-        .unwrap()
-        .into_iter()
-        .find(|account| account.id() == account_id)
-        .unwrap();
-
-    eprintln!("{account:#?}");
-}
-
 #[test]
 fn inconclusive_domain_registration_error_matches_queue_timeout() {
     let err = eyre!("transaction queued for too long");
     assert!(is_inconclusive_domain_registration_error(&err));
 }
-
 #[test]
 fn inconclusive_domain_registration_error_ignores_rejections() {
     let err = eyre!("domain registration rejected");

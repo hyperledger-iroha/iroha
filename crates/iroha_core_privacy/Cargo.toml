@@ -1,0 +1,95 @@
+[package]
+name = "iroha_core_privacy"
+edition.workspace = true
+version.workspace = true
+authors.workspace = true
+description = "State-free native privacy engines and execution proofs for Iroha"
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["simd"]
+# Enable runtime-admitted CPU arithmetic and SHA-3; scalar results are identical.
+simd = ["fastpq_prover/simd"]
+privacy-release-evidence = ["iroha_data_model/privacy-exact12-conformance"]
+test-utils = ["dep:rand_chacha"]
+# Opt-in diagnostic: measures the transparent FASTPQ replay prover, which
+# `fastpq_prover` exposes only under its `dev-tools` feature. It enables no
+# protocol behaviour and is required only by the test target below.
+fastpq-replay-measurement = ["fastpq_prover/dev-tools"]
+
+[dependencies]
+# Explicit deterministic fixture algorithm; production entropy uses the system RNG.
+rand_chacha = { version = "0.10.0", optional = true }
+shake = { version = "0.1.0", default-features = false, features = ["zeroize"] }
+iroha_allocation = { workspace = true }
+norito = { workspace = true, default-features = false, features = ["node-codec"] }
+iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api"] }
+iroha_crypto = { workspace = true, default-features = false, features = ["consensus", "pqc", "json"] }
+iroha_model_base = { workspace = true }
+iroha_schema = { workspace = true }
+ivm_abi = { workspace = true }
+ivm = { workspace = true }
+mv = { workspace = true }
+soranet_pq = { workspace = true }
+iroha_zkp_halo2 = { path = "../iroha_zkp_halo2" }
+# Bounded-integer execution STARK behind the RaceV1 execution-proof adapter.
+iroha_execution_stark = { path = "../iroha_execution_stark" }
+fastpq_isi = { path = "../fastpq_isi" }
+iroha_fhe = { path = "../iroha_fhe", default-features = false }
+fastpq_prover = { path = "../fastpq_prover" }
+orchard = { version = "=0.16.0", default-features = false, features = ["circuit", "multicore", "std", "zeroize"] }
+incrementalmerkletree = "=0.9.0"
+curve25519-dalek = "5.0.0"
+p256 = { version = "0.14.0", default-features = false, features = ["std", "ecdsa", "pkcs8", "hash2curve"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "getrandom", "rand_core", "zeroize"] }
+rand = { workspace = true }
+rand_core = { workspace = true }
+sha2 = { version = "0.11.1", default-features = false, features = ["alloc"] }
+sha3 = { version = "0.12.0", default-features = false, features = ["zeroize", "alloc"] }
+blake2 = { workspace = true }
+blake3 = "1.8.2"
+hex = { workspace = true }
+rayon = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tracing = { workspace = true }
+zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "std"] }
+
+# macOS admits the existing immutable Metal bundle and bounded deterministic
+# transform backend. Other targets keep their driverless dependency defaults;
+# explicit fastpq-gpu consumers still own CUDA toolkit selection.
+[target.'cfg(target_os = "macos")'.dependencies]
+fastpq_prover = { path = "../fastpq_prover", features = ["fastpq-gpu"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.4", features = ["fs", "process"] }
+
+[dev-dependencies]
+rand_chacha = "0.10.0"
+# Diagnostics only: the X509 prover observation and its tests record phase
+# trees. Production builds of this crate do not link the recorder.
+iroha_measurement = { workspace = true }
+# Test builds only: structurally valid Exact12 role samples for the dispatch tests.
+iroha_data_model = { workspace = true, default-features = false, features = ["transparent_api", "privacy-exact12-conformance"] }
+tempfile = { workspace = true }
+x509-parser = { version = "0.18.0", default-features = false, features = ["verify"] }
+
+[[test]]
+name = "fastpq_phase_tree_measurement"
+path = "tests/fastpq_phase_tree_measurement.rs"
+required-features = ["fastpq-replay-measurement"]
+
+# Development-only measurement of the State commitment candidates of ZK
+# delivery plan task G.2. TODO(G.3): remove with the prototypes.
+[[test]]
+name = "state_commitment_candidates_measurement"
+path = "tests/state_commitment_candidates_measurement.rs"
+required-features = ["fastpq-replay-measurement"]

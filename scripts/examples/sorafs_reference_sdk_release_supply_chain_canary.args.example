@@ -1,0 +1,24 @@
+# Supply the reviewed deployment's source root and public trust tuple.
+# generated-at-unix must equal the oldest validated source timestamp.
+--kind
+supply_chain
+--out
+dist/sorafs-reference-sdk-release-supply-chain-canary.json
+--deployment-id
+reference-sdk-release-20260701
+--environment
+production
+--generated-at-unix
+1800699880
+--now-unix
+1800700000
+--release-manifest-digest-hex
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+--supply-chain-source-root
+/var/tmp/sorafs/reference-sdk-supply-chain-source
+--provenance-certificate-identity
+https://github.com/hyperledger/iroha/.github/workflows/sorafs-cli-release.yml@refs/tags/sorafs-cli-v1.0.0
+--provenance-oidc-issuer
+https://token.actions.githubusercontent.com
+--provenance-verification-public-key-hex
+1111111111111111111111111111111111111111111111111111111111111111

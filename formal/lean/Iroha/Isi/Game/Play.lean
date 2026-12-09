@@ -1,0 +1,192 @@
+import Iroha.Isi.Game.JoinSession
+
+/-! `StartGameSessionV1`, `CommitGameCheckpointV1` and `ChallengeGameSessionV1`. All three are
+submitted by anybody: the retained wallets and gameplay keys, not the transaction authority, carry
+the required signatures. -/
+
+namespace Iroha.Isi.Game
+variable {A : Type}
+
+/-! ## Start -/
+
+def startGuards (ctx : Ctx A) (s : Session) : Guards :=
+  [ (s.phase == .lobby && decide (s.manifest.minPlayers ≤ s.players.length) &&
+      !(decide (s.players.length < s.manifest.maxPlayers) && decide (ctx.height ≤ s.deadline)),
+      .policy),
+    (s.admission.valid ctx.crypto.sizes, .policy),
+    (decide (s.players.length ≤ 255), .arithmetic) ]
+
+def started (ctx : Ctx A) (s : Session) (root deadline : Nat) : Session :=
+  { s with
+    rosterHash := ctx.crypto.rosterHash s.network s.id s.admission
+    checkpoint := some ⟨⟨s.id, s.epoch, 0, ctx.crypto.initialTranscript s.network, root, false⟩, []⟩
+    phase := .playing
+    deadline := deadline
+    commitments := s.players.map fun _ => none
+    reveals := s.players.map fun _ => none }
+
+def start (ctx : Ctx A) (id : Nat) : Prog (State A) Unit := do
+  let s ← load id
+  checkAll (startGuards ctx s)
+  let root ← expect (ctx.crypto.initialRoot s.network s.manifest s.players.length) .policy
+  let d ← expect (ctx.deadline 300) .arithmetic
+  save ctx (started ctx s root d)
+
+theorem start_ok {ctx : Ctx A} {id : Nat} {w w' : World (State A)} {u : Unit} :
+    (start ctx id).run w = .ok (u, w') ↔
+      ∃ s root d, w.fam.sessions id = some s ∧ Passed (startGuards ctx s) ∧
+        ctx.crypto.initialRoot s.network s.manifest s.players.length = some root ∧
+        ctx.deadline 300 = some d ∧ Savable ctx w.fam (started ctx s root d) ∧
+        w' = { w with fam := stored w.fam (sealed ctx (started ctx s root d)) } := by
+  unfold start
+  simp only [bind_ok_iff, load_ok, checkAll_ok, expect_ok_iff, save_ok]
+  constructor
+  · rintro ⟨s, _, ⟨hs, rfl⟩, _, _, ⟨hg, rfl⟩, r, _, ⟨hr, rfl⟩, d, _, ⟨hd, rfl⟩, hv, rfl⟩
+    exact ⟨s, r, d, hs, hg, hr, hd, hv, rfl⟩
+  · rintro ⟨s, r, d, hs, hg, hr, hd, hv, rfl⟩
+    exact ⟨s, w, ⟨hs, rfl⟩, (), w, ⟨hg, rfl⟩, r, w, ⟨hr, rfl⟩, d, w, ⟨hd, rfl⟩, hv, rfl⟩
+
+theorem start_within (ctx : Ctx A) (id : Nat) : (start ctx id).Within Effects.tables := by
+  unfold start
+  exact .bind (load_within id) fun _ => .bind (checkAll_within _) fun _ =>
+    .bind (.expect _ _) fun _ => .bind (.expect _ _) fun _ => save_within rfl ctx _
+
+/-- A full lobby may start before its deadline, a partial one only after it. -/
+theorem start_bounds {ctx : Ctx A} {id : Nat} {w w' : World (State A)}
+    (h : (start ctx id).run w = .ok ((), w')) :
+    ∃ s, w.fam.sessions id = some s ∧ s.phase = .lobby ∧
+      s.manifest.minPlayers ≤ s.players.length ∧
+      (s.manifest.maxPlayers ≤ s.players.length ∨ s.deadline < ctx.height) := by
+  obtain ⟨s, r, d, hs, hg, _⟩ := start_ok.1 h
+  simp only [startGuards, passed_cons, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq,
+    Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not, Nat.not_lt, Nat.not_le] at hg
+  exact ⟨s, hs, hg.1.1.1, hg.1.1.2, hg.1.2⟩
+
+theorem start_permissionless (ctx : Ctx A) (id : Nat) (w : World (State A)) {s : Session}
+    {r d : Nat} (hs : w.fam.sessions id = some s) (hg : Passed (startGuards ctx s))
+    (hr : ctx.crypto.initialRoot s.network s.manifest s.players.length = some r)
+    (hd : ctx.deadline 300 = some d) (hv : Savable ctx w.fam (started ctx s r d)) :
+    ∃ w', (start ctx id).run w = .ok ((), w') :=
+  ⟨_, start_ok.2 ⟨s, r, d, hs, hg, hr, hd, hv, rfl⟩⟩
+
+isi "iroha.instruction.v1::game::StartGameSessionV1" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for StartGameSessionV1"]
+  model := start
+  characterization := [start_ok]
+  effects := [start_within]
+  authority := [start_permissionless]
+  invariant := [start_bounds]
+
+/-! ## Checkpoints -/
+
+structure CheckpointArgs where
+  id : Nat
+  checkpoint : SignedCheckpoint
+  frontier : Option Frontier
+  deriving DecidableEq
+
+/-- Resumption certifies exactly the newly completed forced batch, in a new epoch. -/
+def resumes (s : Session) (tick : Nat) : Bool :=
+  tick == s.nextTick &&
+  (s.batches.getLast?).any (fun b => decide (b.start + s.manifest.batchTicks ≤ u32Max) &&
+    b.start + s.manifest.batchTicks == tick && b.epoch + 1 == s.epoch) &&
+  s.checkpoint.all (fun old => decide (old.body.tick < tick)) &&
+  s.commitments.all (·.isNone)
+
+def checkpointValid (ctx : Ctx A) (s : Session) (c : SignedCheckpoint) : Bool :=
+  c.body.session == s.id && c.body.epoch == s.epoch &&
+  decide (s.nextTick ≤ c.body.tick ∧ c.body.tick ≤ s.manifest.maxTicks) &&
+  (c.body.terminal || c.body.tick % s.manifest.batchTicks == 0) &&
+  s.checkpoint.all (fun old => old.body.tick != c.body.tick || old.body == c.body) &&
+  ctx.crypto.joint s.players c.sigs (ctx.crypto.checkpointHash s.network c.body)
+
+def frontierValid (ctx : Ctx A) (s : Session) (c : Checkpoint) (x : Frontier) : Bool :=
+  x.session == s.id && x.epoch == s.epoch && x.start == c.tick && x.parent == c.transcript &&
+  x.commitments.length == s.players.length && !c.terminal &&
+  ctx.crypto.joint s.players x.sigs
+    (ctx.crypto.frontierHash s.network x.session x.epoch x.start x.parent x.commitments)
+
+def checkpointGuards (ctx : Ctx A) (s : Session) (a : CheckpointArgs) : Guards :=
+  [ (s.phase == .playing || (s.phase == .selecting && decide (ctx.height ≤ s.deadline)) ||
+      s.phase == .commit, .policy),
+    (s.phase != .commit || resumes s a.checkpoint.body.tick, .policy),
+    (checkpointValid ctx s a.checkpoint, .verification),
+    (a.frontier.all (frontierValid ctx s a.checkpoint.body), .verification),
+    (s.pending.all (fun old => a.checkpoint.body.tick != old.start || a.frontier == some old),
+      .policy) ]
+
+def checkpointDeadline (ctx : Ctx A) (s : Session) : Option Nat :=
+  if s.phase = .commit then ctx.deadline 300 else some s.deadline
+
+/-- The successor: forced play resumes, and a terminal certificate of a playing session is sealed
+for proof. A challenge window stays fixed even when a terminal certificate arrives. -/
+def checkpointed (s : Session) (a : CheckpointArgs) (d : Nat) : Session :=
+  let phase := if s.phase = .commit then .playing else s.phase
+  { s with
+    nextTick := a.checkpoint.body.tick
+    checkpoint := some a.checkpoint
+    pending := a.frontier
+    deadline := d
+    phase := if phase = .playing ∧ a.checkpoint.body.terminal = true then .proof else phase }
+
+def commitCheckpoint (ctx : Ctx A) (a : CheckpointArgs) : Prog (State A) Unit := do
+  let s ← load a.id
+  checkAll (checkpointGuards ctx s a)
+  let d ← expect (checkpointDeadline ctx s) .arithmetic
+  save ctx (checkpointed s a d)
+
+theorem commitCheckpoint_ok {ctx : Ctx A} {a : CheckpointArgs} {w w' : World (State A)} {u : Unit} :
+    (commitCheckpoint ctx a).run w = .ok (u, w') ↔
+      ∃ s d, w.fam.sessions a.id = some s ∧ Passed (checkpointGuards ctx s a) ∧
+        checkpointDeadline ctx s = some d ∧ Savable ctx w.fam (checkpointed s a d) ∧
+        w' = { w with fam := stored w.fam (sealed ctx (checkpointed s a d)) } := by
+  unfold commitCheckpoint
+  simp only [bind_ok_iff, load_ok, checkAll_ok, expect_ok_iff, save_ok]
+  constructor
+  · rintro ⟨s, _, ⟨hs, rfl⟩, _, _, ⟨hg, rfl⟩, d, _, ⟨hd, rfl⟩, hv, rfl⟩
+    exact ⟨s, d, hs, hg, hd, hv, rfl⟩
+  · rintro ⟨s, d, hs, hg, hd, hv, rfl⟩
+    exact ⟨s, w, ⟨hs, rfl⟩, (), w, ⟨hg, rfl⟩, d, w, ⟨hd, rfl⟩, hv, rfl⟩
+
+theorem commitCheckpoint_within (ctx : Ctx A) (a : CheckpointArgs) :
+    (commitCheckpoint ctx a).Within Effects.tables := by
+  unfold commitCheckpoint
+  exact .bind (load_within a.id) fun _ => .bind (checkAll_within _) fun _ =>
+    .bind (.expect _ _) fun _ => save_within rfl ctx _
+
+/-- A checkpoint is signed by every original participant and never moves the history backwards. -/
+theorem commitCheckpoint_authority {ctx : Ctx A} {a : CheckpointArgs} {w w' : World (State A)}
+    (h : (commitCheckpoint ctx a).run w = .ok ((), w')) :
+    ∃ s, w.fam.sessions a.id = some s ∧ a.checkpoint.body.epoch = s.epoch ∧
+      s.nextTick ≤ a.checkpoint.body.tick ∧
+      ctx.crypto.joint s.players a.checkpoint.sigs
+        (ctx.crypto.checkpointHash s.network a.checkpoint.body) = true := by
+  obtain ⟨s, d, hs, hg, _⟩ := commitCheckpoint_ok.1 h
+  simp only [checkpointGuards, passed_cons, checkpointValid, Bool.and_eq_true, beq_iff_eq,
+    decide_eq_true_eq] at hg
+  obtain ⟨_, _, ⟨⟨⟨⟨⟨_, h2⟩, h3⟩, _⟩, _⟩, h6⟩, _⟩ := hg
+  exact ⟨s, hs, h2, h3.1, h6⟩
+
+/-- Certified pending controls can neither be discarded nor replaced. -/
+theorem commitCheckpoint_pending {ctx : Ctx A} {a : CheckpointArgs} {w w' : World (State A)}
+    (h : (commitCheckpoint ctx a).run w = .ok ((), w')) :
+    ∃ s, w.fam.sessions a.id = some s ∧
+      ∀ old, s.pending = some old → a.checkpoint.body.tick = old.start → a.frontier = some old := by
+  obtain ⟨s, d, hs, hg, _⟩ := commitCheckpoint_ok.1 h
+  refine ⟨s, hs, fun old ho ht => ?_⟩
+  simp only [checkpointGuards, passed_cons, ho, Option.all_some, Bool.or_eq_true, bne_iff_ne,
+    beq_iff_eq] at hg
+  exact hg.2.2.2.2.1.resolve_left (fun hne => hne ht)
+
+isi "iroha.instruction.v1::game::CommitGameCheckpointV1" where
+  rust := ["crates/iroha_core/src/smartcontracts/isi/game.rs::impl Execute for CommitGameCheckpointV1",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_checkpoint",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn validate_frontier",
+    "crates/iroha_core/src/smartcontracts/isi/game.rs::fn verify_joint"]
+  model := commitCheckpoint
+  characterization := [commitCheckpoint_ok]
+  effects := [commitCheckpoint_within]
+  authority := [commitCheckpoint_authority]
+  invariant := [commitCheckpoint_pending]
+
+end Iroha.Isi.Game

@@ -1,113 +1,306 @@
-//! Norito-encoded consensus message types shared across Sumeragi implementations.
+//! Norito-encoded consensus types shared across Sumeragi components.
 //!
-//! These types cover QC voting (prepare/commit/new-view), evidence, VRF
-//! commit/reveal envelopes, and optional reliable broadcast
-//! helpers. They are split out of `iroha_core` so that other crates (e.g.,
-//! Torii, genesis tooling, or test harnesses) can construct and inspect
-//! consensus payloads without depending on the core runtime crate.
+//! These types cover committee geometry, signed consensus genesis parameters and height
+//! context identities, the signed RS16 layout, operator diagnostics, SORA Nexus fee and
+//! settlement receipts, and execution witnesses. The consensus state machine, messages and
+//! original-row availability verification live in `iroha_sumeragi`; certified block proofs
+//! and execution commitments are owned by [`crate::sumeragi_finality`].
+use super::Header as BlockHeader;
+use iroha_sumeragi::availability::{DataAvailabilityLayout, recommended_data_availability_layout};
 
-use core::fmt;
-use std::{string::String, vec::Vec};
-
-use iroha_crypto::{Hash, HashOf};
-use iroha_schema::{
-    EnumMeta, EnumVariant, Ident, IntoSchema, MetaMap, Metadata, TypeId, UnnamedFieldsMeta,
-};
-use norito::codec::{Decode, DecodeAll, Encode};
-
-use super::{BlockSignature, Header as BlockHeader};
+use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use crate::{
+    account::AccountId,
+    asset::AssetDefinitionId,
     fastpq::{FastpqTransitionBatch, TransferTranscriptBundle},
-    nexus::{DataSpaceId, LaneId, LaneRelayEnvelope},
-    peer::PeerId,
-    transaction::TransactionSubmissionReceipt,
+    nexus::{FeeDebitSource, PublicLaneValidatorRecord},
 };
-
-/// Wire protocol version for consensus messages defined here.
-pub const PROTO_VERSION: u32 = 2;
-
-/// Mode tag for classic permissioned Sumeragi used in handshakes and hashing domains.
-pub const PERMISSIONED_TAG: &str = "iroha2-consensus::permissioned-sumeragi@v1";
-/// Mode tag for `NPoS` Sumeragi used in handshakes and hashing domains.
-pub const NPOS_TAG: &str = "iroha2-consensus::npos-sumeragi@v1";
-
+use core::{fmt, num::NonZeroU64};
+use iroha_crypto::{Hash, HashOf};
+use iroha_model_base::{
+    peer::PeerId,
+    topology::{DataSpaceId, LaneId, is_valid_committee_size},
+};
+use iroha_primitives::numeric::{Numeric, Quantity};
+use iroha_schema::IntoSchema;
+use norito::codec::{Decode, DecodeAll, Encode};
+use std::{string::String, vec::Vec};
+mod context_json;
+/// Canonical genesis/handshake fingerprint projection.
+pub mod fingerprint;
+mod root_scope;
+pub use root_scope::SumeragiRootScope;
+mod root_fees;
+pub use root_fees::{RootFeeExemptions, RootFeePolicy, RootFeePolicyError};
+mod monetary_json;
+pub use monetary_json::{
+    AdmittedPublicLaneStakingPolicy, AdmittedRootFeePolicy, MonetaryJsonAdmissionError,
+    PublicLaneStakingPolicyCustody, RootFeePolicyCustody,
+};
+mod staking_policy;
+pub use staking_policy::{PublicLaneStakingPolicy, PublicLaneStakingPolicyError};
 /// Height alias for consensus.
 pub type Height = u64;
 /// View/round number alias.
 pub type View = u64;
 /// Validator index within the active set.
 pub type ValidatorIndex = u32;
+/// Permissioned Sumeragi handshake and domain-separation tag.
+pub const PERMISSIONED_TAG: &str = "iroha3-consensus::permissioned-sumeragi@v1";
+/// `NPoS` Sumeragi handshake and domain-separation tag.
+pub const NPOS_TAG: &str = "iroha3-consensus::npos-sumeragi@v1";
+/// BLS domain selected by a permissioned genesis.
+pub const PERMISSIONED_BLS_DOMAIN: &str = "bls-iroha3:permissioned-sumeragi:v1";
+/// BLS domain selected by an `NPoS` genesis.
+pub const NPOS_BLS_DOMAIN: &str = "bls-iroha3:npos-sumeragi:v1";
+/// Consensus-wide upper bound for the canonical result-bearing block wire.
+///
+/// This is the protocol authority shared by execution-commitment admission and
+/// durable canonical-block storage. It deliberately matches the first-release
+/// Kura hard limit; runtime configuration may select a lower bound but must
+/// never admit a larger consensus value.
+pub const MAX_EXECUTED_BLOCK_WIRE_BYTES: u64 = 256 * 1024 * 1024;
+/// Canonical Nexus/AMX context commitment for the repository's recommended
+/// single-lane defaults and no staged public-lane validators.
+///
+/// `iroha_config` owns the projection and pins this value with a golden test.
+/// Keeping the bytes here lets configuration-independent genesis builders emit
+/// a valid signed template without introducing a data-model/config cycle.
+pub const RECOMMENDED_NEXUS_AMX_CONTEXT_HASH: [u8; 32] = [
+    231, 161, 166, 216, 153, 187, 211, 62, 70, 14, 8, 105, 153, 41, 123, 52, 236, 134, 0, 253, 43,
+    129, 43, 198, 55, 143, 49, 67, 65, 188, 225, 47,
+];
+/// Canonical V1 boot execution-policy identity emitted by the recommended genesis template.
+///
+/// Genesis materialization replaces this template value with the identity derived from the
+/// complete staged runtime policy before signing. Startup never treats it as a fallback.
+pub const RECOMMENDED_EXECUTION_POLICY_HASH: [u8; 32] = [
+    63, 148, 116, 83, 117, 143, 142, 233, 11, 44, 102, 67, 122, 18, 143, 194, 45, 147, 196, 210,
+    224, 202, 96, 194, 97, 216, 40, 183, 224, 184, 151, 195,
+];
+pub use crate::parameter::system::ConsensusMode;
+impl ConsensusMode {
+    /// Return the canonical handshake and signing-domain tag for this mode.
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Permissioned => PERMISSIONED_TAG,
+            Self::Npos => NPOS_TAG,
+        }
+    }
+    /// Return the canonical BLS domain for this mode.
+    #[must_use]
+    pub const fn bls_domain(self) -> &'static str {
+        match self {
+            Self::Permissioned => PERMISSIONED_BLS_DOMAIN,
+            Self::Npos => NPOS_BLS_DOMAIN,
+        }
+    }
+}
+/// A validator and its consensus vote at one height.
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::ValidatorPower")]
+pub struct ValidatorPower {
+    /// Validator identity and consensus public key.
+    pub validator: PeerId,
+    /// Consensus vote count. The native protocol requires this to be exactly one.
+    pub power: u64,
+}
+/// Genesis-selected transport inputs needed to construct every Sumeragi
+/// height context.
+///
+/// The value is embedded in the signed consensus-genesis parameters. Live
+/// startup must reject a genesis which omits it; it must never reconstruct
+/// these fields from a node's mutable runtime configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode, IntoSchema, DeriveJsonSerialize)]
+#[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::SumeragiGenesisContextParameters")]
+pub struct SumeragiGenesisContextParameters {
+    /// Immutable execution scope and native root-instance kind selected by signed genesis.
+    pub root_scope: SumeragiRootScope,
+    /// Mandatory deterministic data-availability layout for proposal bodies.
+    pub da_layout: DataAvailabilityLayout,
+    /// Canonical commitment to the staged Nexus/AMX consensus context.
+    ///
+    /// This binds enabled state, lane geometry and visibility, dataspace and
+    /// routing policy, deterministic AMX budgets, and active public-lane
+    /// validator records after staged genesis execution.
+    pub nexus_amx_context_hash: [u8; 32],
+    /// Canonical V1 identity of every process-local policy input which can affect execution.
+    pub execution_policy_hash: [u8; 32],
+}
+impl SumeragiGenesisContextParameters {
+    /// Recommended profile emitted by programmatic genesis builders.
+    ///
+    /// This value is serialized into, fingerprinted by, and signed with the
+    /// genesis block. It is not a live-node fallback.
+    #[must_use]
+    pub const fn recommended() -> Self {
+        Self {
+            root_scope: SumeragiRootScope::Global,
+            da_layout: recommended_data_availability_layout(),
+            nexus_amx_context_hash: RECOMMENDED_NEXUS_AMX_CONTEXT_HASH,
+            execution_policy_hash: RECOMMENDED_EXECUTION_POLICY_HASH,
+        }
+    }
+    /// Validate the signed context parameters using the same structural rules
+    /// enforced for a full height context.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::InvalidDataAvailabilityLayout`] for a zero
+    /// limit or an encoding/shard mismatch, and rejects zero or non-canonical
+    /// policy commitments.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.root_scope.validate()?;
+        if self.nexus_amx_context_hash == [0; 32]
+            || <[u8; Hash::LENGTH]>::from(Hash::prehashed(self.nexus_amx_context_hash))
+                != self.nexus_amx_context_hash
+        {
+            return Err(ValidationError::InvalidNexusAmxContextHash);
+        }
+        if self.execution_policy_hash == [0; 32]
+            || <[u8; Hash::LENGTH]>::from(Hash::prehashed(self.execution_policy_hash))
+                != self.execution_policy_hash
+        {
+            return Err(ValidationError::InvalidExecutionPolicyHash);
+        }
+        self.da_layout
+            .validate()
+            .map_err(|_| ValidationError::InvalidDataAvailabilityLayout)
+    }
+}
+/// Canonical staged active-lane record committed by genesis metadata.
+pub type GenesisActiveNexusLaneRecord = ((LaneId, AccountId), PublicLaneValidatorRecord);
+/// Typed identity of the native frozen chain parameters.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[repr(transparent)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::HeightContextId")]
+pub struct HeightContextId(
+    /// Norito hash of the context's semantic identity projection.
+    pub HashOf<crate::sumeragi_finality::ChainParamsRecord>,
+);
+/// Invalid signed consensus metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValidationError {
+    /// A private root names the universal dataspace instead of a distinct child scope.
+    InvalidRootScope,
+    /// RS16 dimensions or resource bounds are invalid.
+    InvalidDataAvailabilityLayout,
+    /// The staged Nexus commitment is not a canonical nonzero hash.
+    InvalidNexusAmxContextHash,
+    /// The staged execution-policy commitment is not a canonical nonzero hash.
+    InvalidExecutionPolicyHash,
+}
+impl fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidRootScope => "invalid Sumeragi root scope",
+            Self::InvalidDataAvailabilityLayout => "invalid data-availability layout",
+            Self::InvalidNexusAmxContextHash => "invalid Nexus context hash",
+            Self::InvalidExecutionPolicyHash => "invalid execution-policy hash",
+        })
+    }
+}
+impl std::error::Error for ValidationError {}
+/// Build deterministic signed-genesis context parameters for unit tests.
+#[cfg(test)]
+pub(crate) fn test_genesis_context_parameters() -> SumeragiGenesisContextParameters {
+    SumeragiGenesisContextParameters::recommended()
+}
 
 /// Canonical consensus parameters included in the genesis fingerprint.
 ///
 /// These parameters are encoded with Norito (binary) in a fixed order to
 /// guarantee determinism across peers and platforms.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::ConsensusGenesisParams")]
 pub struct ConsensusGenesisParams {
-    /// Maximal amount of time a leader waits before proposing (ms).
-    pub block_time_ms: u64,
-    /// Maximal amount of time to reach commit (ms).
-    pub commit_time_ms: u64,
-    /// Minimum finality floor enforced for timing (ms).
-    pub min_finality_ms: u64,
-    /// Allowed clock drift (ms) for transaction admission.
-    pub max_clock_drift_ms: u64,
-    /// Number of aggregators (collectors) targeted per block.
-    pub collectors_k: u16,
-    /// Redundant send fanout per validator (distinct collectors).
-    pub redundant_send_r: u8,
+    /// Signed, immutable interval between block-production opportunities.
+    pub block_cadence_ms: NonZeroU64,
     /// Block sizing: max transactions per block.
-    pub block_max_transactions: u64,
-    /// Data availability enabled (RBC transport; consensus does not gate on DA).
-    pub da_enabled: bool,
-    /// Epoch length in blocks (`NPoS` mode; 0 in permissioned).
-    pub epoch_length_blocks: u64,
-    /// BLS domain separation string used for QC-vote signatures.
-    pub bls_domain: String,
-    /// Optional NPoS-specific configuration captured at genesis.
-    #[norito(default)]
-    pub npos: Option<NposGenesisParams>,
+    pub block_max_transactions: NonZeroU64,
+    /// Type-safe mode-specific signed consensus parameters.
+    pub mode: ConsensusGenesisModeParams,
+    /// Explicit global consensus protocol revision.
+    pub protocol_version: u32,
+    /// Required signed inputs for constructing Sumeragi height contexts.
+    pub sumeragi_context: SumeragiGenesisContextParameters,
 }
-
+/// Type-safe first-release consensus mode carrier.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::ConsensusGenesisModeParams")]
+pub enum ConsensusGenesisModeParams {
+    /// Permissioned consensus has no election parameters.
+    Permissioned,
+    /// Nominated proof-of-stake consensus and its signed election inputs.
+    Npos(NposGenesisParams),
+}
+impl ConsensusGenesisParams {
+    /// Validate every frozen first-release consensus input before fingerprinting or use.
+    ///
+    /// # Errors
+    /// Returns a diagnostic for unsupported protocol revisions, invalid Sumeragi
+    /// context geometry, or invalid `NPoS` election parameters.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.protocol_version != u32::from(crate::sumeragi::PROTOCOL_VERSION) {
+            return Err(format!(
+                "unsupported consensus protocol version {}",
+                self.protocol_version
+            ));
+        }
+        self.sumeragi_context
+            .validate()
+            .map_err(|error| format!("invalid Sumeragi genesis context: {error}"))?;
+        if let ConsensusGenesisModeParams::Npos(npos) = &self.mode {
+            npos.validate().map_err(str::to_owned)?;
+        }
+        Ok(())
+    }
+}
 /// `NPoS`-specific consensus parameters hashed into the genesis fingerprint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::NposGenesisParams")]
 pub struct NposGenesisParams {
-    /// Target block time for `NPoS` mode (ms).
-    pub block_time_ms: u64,
-    /// Proposal timeout window (ms).
-    pub timeout_propose_ms: u64,
-    /// Prevote aggregation timeout (ms).
-    pub timeout_prevote_ms: u64,
-    /// Precommit aggregation timeout (ms).
-    pub timeout_precommit_ms: u64,
-    /// Commit finalization timeout (ms).
-    pub timeout_commit_ms: u64,
-    /// Data-availability timeout (ms).
-    pub timeout_da_ms: u64,
-    /// Aggregator fallback timeout (ms).
-    pub timeout_aggregator_ms: u64,
-    /// Number of aggregators (K) per round.
-    pub k_aggregators: u16,
-    /// Redundant send fanout (distinct aggregators contacted over time).
-    pub redundant_send_r: u8,
-    /// Deterministic epoch seed for PRF-based leader and collector selection.
+    /// Non-zero epoch length in blocks.
+    pub epoch_length_blocks: NonZeroU64,
+    /// Deterministic epoch seed for PRF-based leader and validator selection.
     pub epoch_seed: [u8; 32],
-    /// VRF commit window length in blocks.
-    pub vrf_commit_window_blocks: u64,
-    /// VRF reveal window length in blocks.
-    pub vrf_reveal_window_blocks: u64,
-    /// Maximum validators to elect for the next epoch (0 = unlimited).
+    /// Exact bounded `3f + 1` ceiling for the next epoch committee.
     pub max_validators: u32,
     /// Minimum self-bond required for validator eligibility.
-    pub min_self_bond: u64,
+    pub min_self_bond: Quantity,
     /// Minimum nomination bond required for delegators.
-    pub min_nomination_bond: u64,
-    /// Maximum nominator concentration percentage.
-    pub max_nominator_concentration_pct: u8,
-    /// Seat allocation variance band percentage.
-    pub seat_band_pct: u8,
-    /// Maximum correlation percentage across validator entities.
-    pub max_entity_correlation_pct: u8,
+    pub min_nomination_bond: Quantity,
     /// Finality margin in blocks before activating a newly elected set.
     pub finality_margin_blocks: u64,
     /// Evidence retention horizon in blocks.
@@ -117,482 +310,623 @@ pub struct NposGenesisParams {
     /// Slashing delay in blocks before evidence penalties apply.
     pub slashing_delay_blocks: u64,
 }
-
-/// Consensus certificate phases (BLS-only).
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-#[norito(tag = "phase", content = "detail", rename_all = "snake_case")]
-pub enum CertPhase {
-    /// Prepare/lock certificate for a proposal.
-    Prepare = 1,
-    /// Commit QC for finalization.
-    Commit = 2,
-    /// New-view certificate for view change.
-    NewView = 3,
-}
-
-impl TypeId for CertPhase {
-    fn id() -> Ident {
-        "CertPhase".to_owned()
-    }
-}
-
-impl IntoSchema for CertPhase {
-    fn type_name() -> Ident {
-        "CertPhase".to_owned()
-    }
-
-    fn update_schema_map(metamap: &mut MetaMap) {
-        let variants = vec![
-            EnumVariant {
-                tag: "Prepare".to_owned(),
-                discriminant: CertPhase::Prepare as u8,
-                ty: None,
-            },
-            EnumVariant {
-                tag: "Commit".to_owned(),
-                discriminant: CertPhase::Commit as u8,
-                ty: None,
-            },
-            EnumVariant {
-                tag: "NewView".to_owned(),
-                discriminant: CertPhase::NewView as u8,
-                ty: None,
-            },
-        ];
-        metamap.insert::<Self>(Metadata::Enum(EnumMeta { variants }));
-    }
-}
-
-/// Reference to an existing QC header for embedding in proposals.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct QcRef {
-    /// Height of the certified block.
-    pub height: Height,
-    /// View in which the certificate was formed.
-    pub view: View,
-    /// Epoch index (0 in permissioned mode).
-    pub epoch: u64,
-    /// Block hash certified by the certificate.
-    pub subject_block_hash: HashOf<BlockHeader>,
-    /// Phase certified by the certificate.
-    pub phase: CertPhase,
-}
-
-/// Block header fields essential for consensus (proposal header subset).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode, IntoSchema)]
-pub struct ConsensusBlockHeader {
-    /// Parent block hash.
-    pub parent_hash: HashOf<BlockHeader>,
-    /// Merkle root of included transactions.
-    pub tx_root: Hash,
-    /// State commitment after executing the block.
-    pub state_root: Hash,
-    /// Proposer index within the active validator set.
-    pub proposer: ValidatorIndex,
-    /// Block height.
-    pub height: Height,
-    /// Consensus view/round number.
-    pub view: View,
-    /// Epoch index for `NPoS`. Zero in permissioned builds.
-    pub epoch: u64,
-    /// Embedded reference to the highest QC known to the proposer.
-    pub highest_qc: QcRef,
-}
-
-/// Proposal message with payload commitment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode, IntoSchema)]
-pub struct Proposal {
-    /// Proposal header (consensus-relevant subset).
-    pub header: ConsensusBlockHeader,
-    /// Hash of the full block payload (DA). Used for availability tracking.
-    pub payload_hash: Hash,
-}
-
-/// QC vote over a specific block and phase (BLS-only).
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct QcVote {
-    /// Target phase (`Prepare`, `Commit`, `NewView`).
-    pub phase: CertPhase,
-    /// Hash of the block being voted on.
-    pub block_hash: HashOf<BlockHeader>,
-    /// Parent state root bound into the QC vote.
-    pub parent_state_root: Hash,
-    /// Post-state root bound into the QC vote.
-    pub post_state_root: Hash,
-    /// Block height of the subject.
-    pub height: Height,
-    /// View number of the vote.
-    pub view: View,
-    /// Epoch index for `NPoS`; 0 in permissioned.
-    pub epoch: u64,
-    /// Highest known QC for `NewView` votes (advisory; not signed).
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub highest_qc: Option<QcRef>,
-    /// Signer index within the active validator set.
-    pub signer: ValidatorIndex,
-    /// BLS signature over the canonical QC-vote preimage.
-    pub bls_sig: Vec<u8>,
-}
-
-/// BLS aggregate signature envelope with signer bitmap for constant-size certificates.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct QcAggregate {
-    /// Compact signer bitmap (LSB-first).
-    pub signers_bitmap: Vec<u8>,
-    /// BLS12-381 aggregate signature bytes (compressed).
-    pub bls_aggregate_signature: Vec<u8>,
-}
-
-/// QC certifying a phase for a block.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct Qc {
-    /// Phase certified by this certificate.
-    pub phase: CertPhase,
-    /// Block hash certified by the certificate.
-    pub subject_block_hash: HashOf<BlockHeader>,
-    /// Parent state root bound into the QC.
-    pub parent_state_root: Hash,
-    /// Post-state root bound into the QC.
-    pub post_state_root: Hash,
-    /// Height of the subject block.
-    pub height: Height,
-    /// View in which the certificate was formed.
-    pub view: View,
-    /// Epoch index.
-    pub epoch: u64,
-    /// Consensus mode tag used to domain-separate signatures.
-    pub mode_tag: String,
-    /// Highest known QC that justifies a `NewView` QC (advisory; not signed).
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub highest_qc: Option<QcRef>,
-    /// Stable hash of the validator set that produced the certificate.
-    pub validator_set_hash: HashOf<Vec<PeerId>>,
-    /// Version of the validator-set hashing scheme.
-    pub validator_set_hash_version: u16,
-    /// Ordered validator set used when assembling the certificate.
-    pub validator_set: Vec<PeerId>,
-    /// Aggregate signature and signer bitmap.
-    pub aggregate: QcAggregate,
-}
-
-/// Evidence kinds for slashing or governance penalties.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
-pub enum EvidenceKind {
-    /// Same (height, view) prepare vote on different blocks
-    DoublePrepare = 0,
-    /// Same (height, view) commit vote on different blocks
-    DoubleCommit = 1,
-    /// Invalid QC
-    InvalidQc = 2,
-    /// Invalid proposal
-    InvalidProposal = 3,
-    /// Transaction censorship proof (submission receipts).
-    Censorship = 4,
-}
-
-/// Evidence payloads.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
-pub enum EvidencePayload {
-    /// Two votes by the same signer for the same (phase, height, view, epoch)
-    /// on different block hashes.
-    DoubleVote {
-        /// First observed vote.
-        v1: QcVote,
-        /// Second observed vote.
-        v2: QcVote,
-    },
-    /// A QC considered invalid by local checks.
-    InvalidQc {
-        /// The certificate flagged as invalid.
-        certificate: Qc,
-        /// Human-readable reason describing the invalidity.
-        reason: String,
-    },
-    /// A proposal considered invalid by local checks.
-    InvalidProposal {
-        /// The proposal flagged as invalid.
-        proposal: Proposal,
-        /// Human-readable reason describing the invalidity.
-        reason: String,
-    },
-    /// Evidence that a transaction was submitted but not proposed/committed.
-    Censorship {
-        /// Transaction hash referenced by the receipts.
-        tx_hash: HashOf<crate::transaction::SignedTransaction>,
-        /// Signed submission receipts from validators.
-        receipts: Vec<TransactionSubmissionReceipt>,
-    },
-}
-
-/// Evidence wrapper.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, IntoSchema)]
-pub struct Evidence {
-    /// High-level classification of the evidence.
-    pub kind: EvidenceKind,
-    /// Detailed payload carrying the offending material.
-    pub payload: EvidencePayload,
-}
-
-impl TypeId for EvidenceKind {
-    fn id() -> Ident {
-        "EvidenceKind".to_owned()
-    }
-}
-
-impl IntoSchema for EvidenceKind {
-    fn type_name() -> Ident {
-        "EvidenceKind".to_owned()
-    }
-
-    fn update_schema_map(metamap: &mut MetaMap) {
-        let variants = vec![
-            EnumVariant {
-                tag: "DoublePrepare".to_owned(),
-                discriminant: EvidenceKind::DoublePrepare as u8,
-                ty: None,
-            },
-            EnumVariant {
-                tag: "DoubleCommit".to_owned(),
-                discriminant: EvidenceKind::DoubleCommit as u8,
-                ty: None,
-            },
-            EnumVariant {
-                tag: "InvalidQc".to_owned(),
-                discriminant: EvidenceKind::InvalidQc as u8,
-                ty: None,
-            },
-            EnumVariant {
-                tag: "InvalidProposal".to_owned(),
-                discriminant: EvidenceKind::InvalidProposal as u8,
-                ty: None,
-            },
-            EnumVariant {
-                tag: "Censorship".to_owned(),
-                discriminant: EvidenceKind::Censorship as u8,
-                ty: None,
-            },
-        ];
-        metamap.insert::<Self>(Metadata::Enum(EnumMeta { variants }));
-    }
-}
-
-impl TypeId for EvidencePayload {
-    fn id() -> Ident {
-        "EvidencePayload".to_owned()
-    }
-}
-
-impl IntoSchema for EvidencePayload {
-    fn type_name() -> Ident {
-        "EvidencePayload".to_owned()
-    }
-
-    fn update_schema_map(metamap: &mut MetaMap) {
-        if metamap.contains_key::<Self>() {
-            return;
+impl NposGenesisParams {
+    /// Validate signed `NPoS` election and reconfiguration inputs.
+    ///
+    /// # Errors
+    /// Returns a stable diagnostic when a seed, bond, or
+    /// reconfiguration bound is invalid.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.epoch_seed == [0; 32] {
+            return Err("epoch_seed must not be all zero");
         }
-        metamap.insert::<Self>(Metadata::Tuple(UnnamedFieldsMeta { types: vec![] }));
+        if usize::try_from(self.max_validators)
+            .ok()
+            .is_none_or(|count| !is_valid_committee_size(count))
+        {
+            return Err("max_validators must be a bounded 3f + 1 committee size (4..=31)");
+        }
+        if self.min_self_bond.is_zero() || self.min_nomination_bond.is_zero() {
+            return Err("NPoS minimum bond values must be greater than zero");
+        }
+        if self.finality_margin_blocks == 0
+            || self.evidence_horizon_blocks == 0
+            || self.activation_lag_blocks == 0
+            || self.slashing_delay_blocks == 0
+        {
+            return Err("NPoS finality and reconfiguration bounds must be greater than zero");
+        }
+        let accountability_window = self
+            .evidence_horizon_blocks
+            .checked_add(self.slashing_delay_blocks)
+            .ok_or("NPoS evidence-and-slashing window overflows u64")?;
+        let retained_roster_window = self
+            .epoch_length_blocks
+            .get()
+            .checked_mul(3)
+            .ok_or("NPoS three-epoch evidence capacity window overflows u64")?;
+        if accountability_window > retained_roster_window {
+            return Err(
+                "evidence_horizon_blocks + slashing_delay_blocks must not exceed three epoch lengths",
+            );
+        }
+        Ok(())
     }
 }
+/// Bounded original native signed evidence, without transported authority state.
+///
+/// Decode validates canonical native framing and pair ordering. Historical authority,
+/// signatures and offender attribution must be verified independently before admission.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, IntoSchema, DeriveJsonSerialize)]
+#[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::Evidence")]
+pub struct Evidence {
+    /// One exact canonical native evidence frame; no proposal body is permitted.
+    pub native: Vec<u8>,
+}
+impl Evidence {
+    /// Canonicalize paired original artifacts and retain their bounded native frame.
+    ///
+    /// # Errors
+    /// Native shape, bound or canonical serialization failure.
+    pub fn from_native(
+        native: &iroha_sumeragi::message::Evidence,
+    ) -> Result<Self, iroha_sumeragi::message::CodecError> {
+        let mut canonical = native.clone();
+        Self::canonicalize_pairs(&mut canonical)?;
+        Ok(Self {
+            native: canonical.encode()?,
+        })
+    }
 
+    /// Decode the exact bounded native frame, rejecting a reversed pair.
+    ///
+    /// # Errors
+    /// Malformed framing, oversized artifacts, proposal bodies or noncanonical order.
+    pub fn decode_native(
+        &self,
+    ) -> Result<iroha_sumeragi::message::Evidence, iroha_sumeragi::message::CodecError> {
+        Self::decode_native_frame(self.native_frame())
+    }
+
+    /// Decode borrowed original frame bytes through the sole canonical proof validator.
+    ///
+    /// This creates no replacement owned Evidence or source buffer. Decoded native
+    /// artifacts and pair-comparison scratch keep their existing independent custody.
+    /// Historical signer authority is not supplied by this syntax operation.
+    ///
+    /// # Errors
+    /// Preserves the same bounded framing, artifact and pair-order error as `decode_native`.
+    pub fn decode_native_frame(
+        bytes: &[u8],
+    ) -> Result<iroha_sumeragi::message::Evidence, iroha_sumeragi::message::CodecError> {
+        // Enter before native decoding, cloning or pair comparison. Nested
+        // canonical kernels capture their original causes within this same root;
+        // preserving this typed result also preserves structural error categories.
+        // TODO: fund the complete decoded graph, clone and pair-encoding scratch.
+        norito::core::classify_decode_attempt(|| {
+            Ok((|| {
+                let native = iroha_sumeragi::message::Evidence::decode(bytes)?;
+                let mut canonical = native.clone();
+                Self::canonicalize_pairs(&mut canonical)?;
+                if canonical != native {
+                    return Err(iroha_sumeragi::message::CodecError::Norito(
+                        "native evidence artifact pair is not in canonical frame order".into(),
+                    ));
+                }
+                Ok(native)
+            })())
+        })
+        .expect("the enclosing observer returns the unchanged typed result")
+    }
+
+    /// Borrow the original canonical native evidence bytes.
+    #[must_use]
+    pub fn native_frame(&self) -> &[u8] {
+        &self.native
+    }
+
+    fn canonicalize_pairs(
+        native: &mut iroha_sumeragi::message::Evidence,
+    ) -> Result<(), iroha_sumeragi::message::CodecError> {
+        use iroha_sumeragi::message::{CodecError, Evidence as NativeEvidence};
+        fn order<T: norito::NoritoSerialize>(
+            first: &mut T,
+            second: &mut T,
+        ) -> Result<(), CodecError> {
+            let left = canonical_pair_frame(first)?;
+            let right = canonical_pair_frame(second)?;
+            if left > right {
+                core::mem::swap(first, second);
+            }
+            Ok(())
+        }
+        native.check_limits()?;
+        match native {
+            NativeEvidence::ProposalEquivocation(first, second) => {
+                order(first.as_mut(), second.as_mut())
+            }
+            NativeEvidence::VoteEquivocation(first, second) => order(first, second),
+            NativeEvidence::TimeoutEquivocation(first, second) => {
+                order(first.as_mut(), second.as_mut())
+            }
+            NativeEvidence::ConflictingCertificates(first, second) => order(first, second),
+            NativeEvidence::InvalidProposal { .. } => Ok(()),
+        }
+    }
+}
+// One canonical pair-order writer. The original fixed flags, schema, header,
+// padding and checksum are unchanged; the exact counted output is fallible.
+// TODO: retain these actual output allocations in the operation's finite pool.
+fn canonical_pair_frame<T: norito::NoritoSerialize>(
+    value: &T,
+) -> Result<Vec<u8>, iroha_sumeragi::message::CodecError> {
+    use iroha_sumeragi::message::{CodecError, MAX_EVIDENCE_FRAME_BYTES};
+    use norito::core::BoundedEncodeError;
+    norito::core::classify_decode_attempt(|| {
+        let _flags = norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+        match norito::core::to_bytes_bounded(value, MAX_EVIDENCE_FRAME_BYTES) {
+            Ok(bytes) => Ok(Ok(bytes)),
+            Err(BoundedEncodeError::FrameTooLarge {
+                encoded_bytes,
+                max_bytes,
+            }) => Ok(Err(CodecError::TooLarge {
+                len: encoded_bytes,
+                max: max_bytes,
+            })),
+            Err(BoundedEncodeError::AllocationFailed { bytes }) => {
+                // The bounded writer attempted this exact original layout.
+                // Its checked protocol cap fits u64 on every supported target.
+                Err(norito::Error::AllocationFailed {
+                    bytes: bytes as u64,
+                })
+            }
+            Err(BoundedEncodeError::Serialization(error)) => Err(error),
+        }
+    })
+    .map_err(CodecError::from)?
+}
+
+#[derive(Decode, DeriveJsonDeserialize)]
+#[norito(deny_unknown_fields)]
+struct EvidenceWire {
+    native: Vec<u8>,
+}
+impl<'de> norito::core::DeserializePayload<'de> for Evidence {
+    fn deserialize(archived: &'de norito::core::Archived<Self>) -> Self {
+        Self::try_deserialize(archived).expect("canonical native evidence invariant")
+    }
+    fn try_deserialize(
+        archived: &'de norito::core::Archived<Self>,
+    ) -> Result<Self, norito::core::Error> {
+        let wire =
+            <EvidenceWire as norito::core::DeserializePayload>::try_deserialize(archived.cast())?;
+        let evidence = Self {
+            native: wire.native,
+        };
+        evidence
+            .decode_native()
+            .map_err(norito::core::Error::from)?;
+        Ok(evidence)
+    }
+}
+impl norito::json::JsonDeserialize for Evidence {
+    fn json_deserialize(
+        parser: &mut norito::json::Parser<'_>,
+    ) -> Result<Self, norito::json::Error> {
+        let wire = <EvidenceWire as norito::json::JsonDeserialize>::json_deserialize(parser)?;
+        let evidence = Self {
+            native: wire.native,
+        };
+        evidence.decode_native().map_err(|error| match error {
+            iroha_sumeragi::message::CodecError::Resource(resource) => {
+                norito::json::Error::from_decode_resource(resource.into_error())
+            }
+            other => norito::json::Error::Message(other.to_string()),
+        })?;
+        Ok(evidence)
+    }
+}
 impl Ord for Evidence {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        let left = self.encode();
-        let right = other.encode();
-        left.cmp(&right)
+        self.native.cmp(&other.native)
     }
 }
-
 impl PartialOrd for Evidence {
     fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
+/// One offender resolved from the exact historical native committee.
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito(deny_unknown_fields)]
+#[norito_schema(name = "iroha_data_model::block::consensus::EvidenceOffender")]
+pub struct EvidenceOffender {
+    /// Equal-weight signer index in the authenticated historical committee.
+    pub signer: u32,
+    /// Original historical peer bound to that signer index.
+    pub peer_id: PeerId,
+    /// Exact creation-time monetary binding for a lane signer; absent for root reports or
+    /// lane members whose original creation had no genuine positive staking custody.
+    pub lane_stake: Option<crate::sumeragi_lanes::SumeragiLaneStakeBinding>,
+}
+
+/// Original root-chain execution cut that admitted one native lane report.
+/// Native subject heights remain in [`EvidenceAttribution::height`]; none of these fields
+/// asserts a global occurrence height for the offence.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito(deny_unknown_fields)]
+#[norito_schema(name = "iroha_data_model::block::consensus::LaneEvidenceScope")]
+pub struct LaneEvidenceScope {
+    /// Physical lane selected by the independently authenticated creation record.
+    pub lane: LaneId,
+    /// Exact original incarnation, independent of later lane-ID reuse.
+    pub incarnation: [u8; 32],
+    /// Creation height on the root carrier chain, not a signed native offence height.
+    pub created_at: u64,
+    /// Original parent of the root carrier that first admitted this report.
+    pub admission_parent_height: u64,
+    /// Canonical carrier hash of that original parent.
+    pub admission_parent_hash: HashOf<BlockHeader>,
+    /// Native root consensus hash of that original parent.
+    pub admission_parent_core_hash: [u8; 32],
+    /// Certified original execution result of that parent.
+    pub admission_parent_result: [u8; 32],
+}
+
+/// Clock and historical authority of an independently admitted consensus or SCCP report.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+#[norito_schema(name = "iroha_data_model::block::consensus::EvidenceScope")]
+#[allow(
+    variant_size_differences,
+    reason = "keep fixed historical scope inline and Copy; boxing adds an unadmitted allocation"
+)]
+pub enum EvidenceScope {
+    /// The executing State's root instance; its signed height uses the carrier clock.
+    Root,
+    /// A pinned native lane instance, authenticated beneath an original root execution cut.
+    Lane(LaneEvidenceScope),
+    /// SCCP generation attribution uses the retained generation start height, never signed X.height.
+    SccpGeneration {
+        /// Retained native committee generation.
+        generation: u64,
+    },
+}
+
+/// Independently authenticated historical attribution retained with a committed report.
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito(deny_unknown_fields)]
+#[norito_schema(name = "iroha_data_model::block::consensus::EvidenceAttribution")]
+pub struct EvidenceAttribution {
+    /// Distinguishes root, lane and SCCP generation liability clocks and original custody.
+    pub scope: EvidenceScope,
+    /// Exact native consensus instance.
+    pub instance: [u8; 32],
+    /// Native offence height, or the immutable SCCP generation start height.
+    /// SCCP never substitutes the attacker-controlled signed X.height for this liability height.
+    pub height: u64,
+    /// Scheduling epoch bound by the signatures; SCCP retains this QC field as unverified DATA.
+    pub epoch: u64,
+    /// Native authenticated epoch context, or the unverified signed SCCP QC context field.
+    /// SCCP authority comes from the independently retained generation, never this field.
+    pub context_id: [u8; 32],
+    /// Historical signing generation, independently resolved from state.
+    pub authority_generation: [u8; 32],
+    /// Exact original offenders in increasing signer-index order.
+    pub offenders: Vec<EvidenceOffender>,
+    /// Whether admission established conflicting finalized values.
+    pub safety_violation: bool,
+}
+
+/// Closed penalty lifecycle for one committed evidence record.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Decode, Encode, DeriveJsonSerialize, DeriveJsonDeserialize,
+)]
+#[norito(
+    tag = "status",
+    content = "details",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::EvidencePenaltyStatus")]
+#[derive(iroha_schema::IntoSchema)]
+pub enum EvidencePenaltyStatus {
+    /// The immutable consensus penalty delay has not elapsed.
+    Pending,
+    /// Consensus applied the penalty at the stated canonical block height.
+    Applied {
+        /// Canonical height that applied the penalty.
+        height: Height,
+    },
+}
+impl EvidencePenaltyStatus {
+    /// Return whether this status can no longer produce a penalty action.
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+}
+/// Closed committed evidence material: native consensus reports or native SCCP forgery.
+///
+/// The outer [`EvidenceRecord`] retains admission-time attribution and penalty timing for both.
+/// There is no fallback from a bare native record and no synthetic conversion of SCCP forgery
+/// into another consensus fault kind.
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+#[norito_schema(name = "iroha_data_model::block::consensus::RecordedEvidenceV1")]
+#[derive(iroha_schema::IntoSchema)]
+pub enum RecordedEvidenceV1 {
+    /// Original native consensus evidence, using its existing bounded representation.
+    #[codec(index = 0)]
+    Native(Evidence),
+    /// Original SCCP certificate with immutable admitted generation attribution.
+    ///
+    /// Box ownership keeps the native evidence stack shell small. The canonical v1
+    /// binary field includes Norito's owned-value length prefix; the closed JSON
+    /// `kind`/`value` representation contains the record directly.
+    #[codec(index = 1)]
+    SccpForgery(Box<crate::sccp::native::SccpForgeryRecordV1>),
+}
+
 /// Persisted evidence entry annotated with commit metadata.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
+///
+/// Every record has already been admitted by a committed block. Node-local
+/// pending observations use no data-model representation and never enter WSV.
+/// Shortened records are rejected instead of receiving implicit penalty state.
+/// Penalty state admits only pending and finality-applied records. Governance cannot
+/// cancel mandatory consensus penalties; unsupported states fail canonical decoding.
+/// Endpoint JSON still uses a purpose-built audit projection; this closed JSON
+/// layout is reserved for canonical state snapshots.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Decode, Encode, DeriveJsonSerialize, DeriveJsonDeserialize,
+)]
+#[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::EvidenceRecord")]
+#[derive(iroha_schema::IntoSchema)]
 pub struct EvidenceRecord {
-    /// Slashing material captured for governance processing.
-    pub evidence: Evidence,
+    /// Closed admitted material retained for the mandatory consensus penalty pipeline.
+    pub evidence: RecordedEvidenceV1,
+    /// Required attribution authenticated independently at original evidence admission.
+    pub attribution: EvidenceAttribution,
     /// Block height at which this evidence record was appended to WSV.
     pub recorded_at_height: Height,
     /// Consensus view (round) of the block carrying the record.
     pub recorded_at_view: View,
     /// Block creation timestamp in milliseconds since UNIX epoch.
     pub recorded_at_ms: u64,
-    /// Whether a penalty was already applied for this evidence record.
-    #[norito(default)]
-    pub penalty_applied: bool,
-    /// Whether governance cancelled penalty application for this evidence record.
-    #[norito(default)]
-    pub penalty_cancelled: bool,
-    /// Block height at which the penalty was cancelled, if any.
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub penalty_cancelled_at_height: Option<Height>,
-    /// Block height at which the penalty was applied, if any.
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub penalty_applied_at_height: Option<Height>,
+    /// Exact pending or applied penalty state.
+    pub penalty_status: EvidencePenaltyStatus,
 }
-
-/// Membership snapshot exported through `/v1/sumeragi/status`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiMembershipStatus {
-    /// Height associated with the snapshot.
-    #[norito(default)]
-    pub height: u64,
-    /// View associated with the snapshot.
-    #[norito(default)]
-    pub view: u64,
-    /// Epoch associated with the snapshot.
-    #[norito(default)]
-    pub epoch: u64,
-    /// Deterministic roster hash for `(height, view, epoch)`.
-    #[norito(default)]
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub view_hash: Option<[u8; 32]>,
-}
-
-/// Membership mismatch snapshot exported through `/v1/sumeragi/status`.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiMembershipMismatchStatus {
-    /// Peers currently flagged for membership mismatches.
-    #[norito(default)]
-    pub active_peers: Vec<PeerId>,
-    /// Last peer observed with a mismatch (best-effort).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub last_peer: Option<PeerId>,
-    /// Height associated with the last mismatch (best-effort).
-    #[norito(default)]
-    pub last_height: u64,
-    /// View associated with the last mismatch (best-effort).
-    #[norito(default)]
-    pub last_view: u64,
-    /// Epoch associated with the last mismatch (best-effort).
-    #[norito(default)]
-    pub last_epoch: u64,
-    /// Local membership hash observed during the last mismatch (best-effort).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub last_local_hash: Option<[u8; 32]>,
-    /// Remote membership hash observed during the last mismatch (best-effort).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub last_remote_hash: Option<[u8; 32]>,
-    /// Milliseconds since UNIX epoch when the last mismatch was recorded.
-    #[norito(default)]
-    pub last_timestamp_ms: u64,
-}
-
-/// Aggregated per-lane commitment summary reported by Sumeragi status.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiLaneCommitment {
-    /// Block height associated with the commitment.
-    pub block_height: u64,
-    /// Numeric lane identifier.
-    pub lane_id: LaneId,
-    /// Number of transactions attributed to the lane.
-    pub tx_count: u64,
-    /// Total RBC chunks allocated to the lane.
-    pub total_chunks: u64,
-    /// Total RBC payload bytes allocated to the lane.
-    pub rbc_bytes_total: u64,
-    /// Total TEU allocated to the lane.
-    pub teu_total: u64,
-    /// Block hash anchoring the commitment.
-    pub block_hash: HashOf<BlockHeader>,
-}
-
-/// Aggregated per-dataspace commitment summary reported by Sumeragi status.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiDataspaceCommitment {
-    /// Block height associated with the commitment.
-    pub block_height: u64,
-    /// Numeric lane identifier.
-    pub lane_id: LaneId,
-    /// Numeric dataspace identifier.
-    pub dataspace_id: DataSpaceId,
-    /// Number of transactions attributed to the dataspace.
-    pub tx_count: u64,
-    /// Total RBC chunks allocated to the dataspace.
-    pub total_chunks: u64,
-    /// Total RBC payload bytes allocated to the dataspace.
-    pub rbc_bytes_total: u64,
-    /// Total TEU allocated to the dataspace.
-    pub teu_total: u64,
-    /// Block hash anchoring the commitment.
-    pub block_hash: HashOf<BlockHeader>,
-}
-
 /// Deterministic settlement receipt emitted for audit and reconciliation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
+#[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::LaneSettlementReceipt")]
 pub struct LaneSettlementReceipt {
     /// Caller-specified identifier linking the receipt to the originating transaction.
     pub source_id: [u8; 32],
-    /// Local gas-token amount debited from the payer (micro units).
-    pub local_amount_micro: u128,
-    /// XOR amount booked immediately after inclusion (micro units).
-    pub xor_due_micro: u128,
-    /// XOR amount expected post-haircut (micro units).
-    pub xor_after_haircut_micro: u128,
-    /// Safety margin consumed by this receipt (`xor_due_micro - xor_after_haircut_micro`).
-    pub xor_variance_micro: u128,
+    /// Exact local gas-token amount debited from the payer.
+    pub local_amount: Quantity,
+    /// Exact XOR amount booked immediately after inclusion.
+    pub xor_due: Quantity,
+    /// Exact XOR amount expected post-haircut.
+    pub xor_after_haircut: Quantity,
+    /// Safety margin consumed by this receipt (`xor_due - xor_after_haircut`).
+    pub xor_variance: Quantity,
     /// UTC timestamp in milliseconds when the receipt was generated.
     pub timestamp_ms: u64,
 }
-
+/// Exact deterministic inputs used by the actual Nexus settlement.
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::NexusFeeScheduleInputs")]
+pub struct NexusFeeScheduleInputs {
+    /// Serialized signed transaction payload length used for fee metering.
+    pub tx_bytes_len: u64,
+    /// Number of native instructions included in the transaction fee calculation.
+    pub instruction_count: u64,
+    /// Gas units used by the transaction.
+    pub gas_used: u64,
+    /// Base fee from `root_fees_v1.base_fee`.
+    pub base_fee: Quantity,
+    /// Per-byte fee from `root_fees_v1.per_byte_fee`.
+    pub per_byte_fee: Quantity,
+    /// Per-instruction fee from `root_fees_v1.per_instruction_fee`.
+    pub per_instruction_fee: Quantity,
+    /// Per-gas-unit fee from `root_fees_v1.per_gas_unit_fee`.
+    pub per_gas_unit_fee: Quantity,
+}
+/// Actual native settlement performed for one Nexus charge.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::block::consensus::NexusFeeSettlementV1")]
+#[norito(
+    tag = "kind",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum NexusFeeSettlementV1 {
+    /// The charged global fee asset and its total supply were actually burned.
+    Burn,
+}
+/// Versioned Nexus fee receipt committed by a finalized lane block.
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+)]
+#[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::NexusFeeReceipt")]
+pub struct NexusFeeReceipt {
+    /// Receipt format version.
+    pub version: u16,
+    /// Source transaction hash/id.
+    pub source_id: [u8; 32],
+    /// DPN dataspace that finalized the source transaction.
+    pub dataspace_id: DataSpaceId,
+    /// DPN lane that finalized the source transaction.
+    pub lane_id: LaneId,
+    /// DPN block height that finalized the source transaction.
+    pub block_height: u64,
+    /// Exact account or sponsor-program vault charged by settlement.
+    pub debit_source: FeeDebitSource,
+    /// Canonical fee asset definition charged by settlement.
+    pub fee_asset_id: AssetDefinitionId,
+    /// Immutable sponsor-program revision charged by this receipt, when sponsored.
+    #[norito(required)]
+    pub program_revision: Option<u64>,
+    /// Proof-bound cross-lane spend lease, when relay settlement is used.
+    #[norito(required)]
+    pub lease_id: Option<Hash>,
+    /// Exact nonzero fee amount actually settled by this execution output.
+    pub fee_amount: Quantity,
+    /// Native balance/supply effect that completed before receipt publication.
+    pub settlement: NexusFeeSettlementV1,
+    /// Fee schedule inputs needed to recompute [`Self::fee_amount`].
+    pub schedule: NexusFeeScheduleInputs,
+}
+impl NexusFeeReceipt {
+    /// Clean-break receipt version carrying typed debit sources and canonical assets.
+    pub const VERSION: u16 = 2;
+}
+#[path = "nexus_fee_receipt.rs"]
+mod nexus_fee_receipt;
+pub use nexus_fee_receipt::MAX_NEXUS_FEE_RECEIPT_BYTES;
 /// Liquidity profile applied when computing XOR conversions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
 #[norito(tag = "profile", content = "state")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::LaneLiquidityProfile")]
 pub enum LaneLiquidityProfile {
     /// Deep pools with negligible slippage.
     Tier1,
@@ -601,14 +935,23 @@ pub enum LaneLiquidityProfile {
     /// Thin pools or credit-constrained venues.
     Tier3,
 }
-
 /// Volatility bucket applied when computing the safety margin.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, IntoSchema, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    Default,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
 #[norito(tag = "bucket", content = "state")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::LaneVolatilityClass")]
 pub enum LaneVolatilityClass {
     /// Normal operating conditions.
     #[default]
@@ -618,13 +961,21 @@ pub enum LaneVolatilityClass {
     /// Dislocated markets requiring maximal margin.
     Dislocated,
 }
-
 /// Swap metadata describing the deterministic conversion parameters.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
+#[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::LaneSwapMetadata")]
 pub struct LaneSwapMetadata {
     /// Basis-point safety margin applied on top of the TWAP.
     pub epsilon_bps: u16,
@@ -632,56 +983,29 @@ pub struct LaneSwapMetadata {
     pub twap_window_seconds: u32,
     /// Liquidity profile guiding haircut selection.
     pub liquidity_profile: LaneLiquidityProfile,
-    /// Human-readable TWAP value (`local_token / XOR`) captured as a decimal string.
-    pub twap_local_per_xor: String,
+    /// Canonical exact TWAP value (`local_token / XOR`).
+    pub twap_local_per_xor: Numeric,
     /// Volatility bucket recorded when applying the epsilon.
-    #[norito(default)]
     pub volatility_class: LaneVolatilityClass,
 }
-
-/// Aggregated per-lane settlement commitment captured within a block.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct LaneBlockCommitment {
-    /// Block height associated with the commitment.
-    pub block_height: u64,
-    /// Numeric lane identifier.
-    pub lane_id: LaneId,
-    /// Numeric dataspace identifier.
-    pub dataspace_id: DataSpaceId,
-    /// Number of transactions contributing settlement receipts.
-    pub tx_count: u64,
-    /// Total local gas-token amount recorded in the block (micro units).
-    pub total_local_micro: u128,
-    /// Total XOR due immediately after inclusion (micro units).
-    pub total_xor_due_micro: u128,
-    /// Total XOR expected after applying liquidity haircuts (micro units).
-    pub total_xor_after_haircut_micro: u128,
-    /// Aggregate difference between the XOR debited and the post-haircut expectation (micro units).
-    pub total_xor_variance_micro: u128,
-    /// Deterministic metadata describing the conversion parameters.
-    #[norito(default)]
-    pub swap_metadata: Option<LaneSwapMetadata>,
-    /// Deterministic receipts contributing to the commitment.
-    #[norito(default)]
-    pub receipts: Vec<LaneSettlementReceipt>,
-}
-
 impl<'a> norito::core::DecodeFromSlice<'a> for LaneSwapMetadata {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
         decode_from_slice_canonical(bytes)
     }
 }
-
 /// Runtime-upgrade governance hook snapshot.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::block::consensus::SumeragiRuntimeUpgradeHook")]
 pub struct SumeragiRuntimeUpgradeHook {
     /// Whether runtime-upgrade instructions are allowed.
     pub allow: bool,
@@ -694,14 +1018,19 @@ pub struct SumeragiRuntimeUpgradeHook {
     #[norito(default)]
     pub allowed_ids: Vec<String>,
 }
-
 /// Governance manifest readiness snapshot for a lane.
-#[allow(missing_copy_implementations)]
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::block::consensus::SumeragiLaneGovernance")]
 pub struct SumeragiLaneGovernance {
     /// Numeric lane identifier.
     pub lane_id: LaneId,
@@ -730,1451 +1059,111 @@ pub struct SumeragiLaneGovernance {
     #[norito(default)]
     pub runtime_upgrade: Option<SumeragiRuntimeUpgradeHook>,
 }
-
-/// DA availability reason reported by `/v1/sumeragi/status`.
-#[allow(missing_copy_implementations)]
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+/// Current `NPoS` epoch schedule for operator diagnostics.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, DeriveJsonSerialize, DeriveJsonDeserialize,
 )]
-#[norito(tag = "kind", content = "detail", rename_all = "snake_case")]
-pub enum SumeragiDaGateReason {
-    /// No gate currently blocking commit/finalize.
-    #[default]
-    None,
-    /// Missing local data required to validate the pending block.
-    MissingLocalData,
-    /// Manifest is missing for the pending commitment.
-    ManifestMissing,
-    /// Manifest hash mismatched the commitment.
-    ManifestHashMismatch,
-    /// Manifest could not be read from disk.
-    ManifestReadFailed,
-    /// Manifest spool could not be scanned.
-    ManifestSpoolScan,
+#[norito(deny_unknown_fields)]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::SumeragiNposDiagnostics")]
+pub struct SumeragiNposDiagnostics {
+    /// Length of the active epoch in blocks.
+    pub epoch_length_blocks: NonZeroU64,
+    /// Non-zero epoch seed used for deterministic leader and validator election.
+    pub epoch_seed: [u8; 32],
 }
-
-/// Which DA availability condition was satisfied most recently.
-#[allow(missing_copy_implementations)]
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-#[norito(tag = "kind", content = "detail", rename_all = "snake_case")]
-pub enum SumeragiDaGateSatisfaction {
-    /// No condition has been satisfied yet.
-    #[default]
-    None,
-    /// Missing local data was recovered.
-    MissingDataRecovered,
-}
-
-/// Snapshot of DA availability tracking counters for `/v1/sumeragi/status`.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiDaGateStatus {
-    /// Most recent reason that reported missing availability evidence.
-    pub reason: SumeragiDaGateReason,
-    /// Most recent condition that satisfied availability tracking.
-    pub last_satisfied: SumeragiDaGateSatisfaction,
-    /// Count of times local data was missing.
-    pub missing_local_data_total: u64,
-    /// Count of times the manifest guard reported missing/invalid manifests.
-    #[norito(default)]
-    pub manifest_guard_total: u64,
-}
-
-/// Snapshot of missing-block fetch attempts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiMissingBlockFetchStatus {
-    /// Total fetch evaluations after QC-first arrival (including backoff/no-target cases).
-    pub total: u64,
-    /// Target count on the most recent fetch attempt.
-    pub last_targets: u64,
-    /// Dwell time in milliseconds observed before the most recent fetch attempt.
-    pub last_dwell_ms: u64,
-}
-
-/// Snapshot of kura persistence failures and retries.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiKuraStoreStatus {
-    /// Total times a block failed to enqueue for persistence.
-    pub failures_total: u64,
-    /// Total times kura persistence retries were exhausted for a block.
-    pub abort_total: u64,
-    /// Total times a block reached the staging phase before persistence.
-    #[norito(default)]
-    pub stage_total: u64,
-    /// Total times a staged commit was rolled back before WSV application.
-    #[norito(default)]
-    pub rollback_total: u64,
-    /// Height of the last staged block (best-effort).
-    #[norito(default)]
-    pub stage_last_height: u64,
-    /// View of the last staged block (best-effort).
-    #[norito(default)]
-    pub stage_last_view: u64,
-    /// Hash of the last staged block (best-effort).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub stage_last_hash: Option<HashOf<BlockHeader>>,
-    /// Height of the last staged commit rolled back (best-effort).
-    #[norito(default)]
-    pub rollback_last_height: u64,
-    /// View of the last staged commit rolled back (best-effort).
-    #[norito(default)]
-    pub rollback_last_view: u64,
-    /// Hash of the last staged commit rolled back (best-effort).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub rollback_last_hash: Option<HashOf<BlockHeader>>,
-    /// Reason label for the last rollback (best-effort).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub rollback_last_reason: Option<String>,
-    /// Total times Highest/Locked QC were reset after a kura abort.
-    #[norito(default)]
-    pub lock_reset_total: u64,
-    /// Height associated with the last lock reset (best-effort).
-    #[norito(default)]
-    pub lock_reset_last_height: u64,
-    /// View associated with the last lock reset (best-effort).
-    #[norito(default)]
-    pub lock_reset_last_view: u64,
-    /// Hash associated with the last lock reset (best-effort).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub lock_reset_last_hash: Option<HashOf<BlockHeader>>,
-    /// Reason label for the last lock reset (best-effort).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub lock_reset_last_reason: Option<String>,
-    /// Last observed retry attempt count.
-    pub last_retry_attempt: u64,
-    /// Last observed retry backoff in milliseconds.
-    pub last_retry_backoff_ms: u64,
-    /// Height of the last block that failed to persist (best-effort).
-    pub last_height: u64,
-    /// View of the last block that failed to persist (best-effort).
-    pub last_view: u64,
-    /// Hash of the last block that failed to persist (best-effort).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub last_hash: Option<HashOf<BlockHeader>>,
-}
-
-/// Session evicted from the RBC store due to TTL or capacity enforcement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiRbcEvictedSession {
-    /// Block hash associated with the evicted session.
-    pub block_hash: HashOf<BlockHeader>,
-    /// Block height for the evicted session.
-    pub height: u64,
-    /// View index for the evicted session.
-    pub view: u64,
-}
-
-impl Default for SumeragiRbcEvictedSession {
-    fn default() -> Self {
-        Self {
-            block_hash: HashOf::from_untyped_unchecked(Hash::prehashed([0; Hash::LENGTH])),
-            height: 0,
-            view: 0,
+impl SumeragiNposDiagnostics {
+    /// Validate cross-field invariants that scalar wire types cannot express.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable reason when the epoch seed is zero.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.epoch_seed == [0; 32] {
+            return Err("NPoS diagnostics epoch seed must be non-zero");
         }
+        Ok(())
     }
 }
-
-/// Snapshot of the RBC on-disk store state.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+/// Operator and lane diagnostics returned by `/v1/sumeragi/diagnostics`.
+///
+/// This payload deliberately excludes reducer phase, height, view, leader, certificates, mode, and
+/// timing. `/v1/sumeragi/status` is the sole source of authoritative consensus state.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Encode, Decode, DeriveJsonSerialize, DeriveJsonDeserialize,
 )]
-pub struct SumeragiRbcStoreStatus {
-    /// Current number of persisted RBC sessions on disk.
-    pub sessions: u64,
-    /// Current persisted RBC payload bytes on disk.
-    pub bytes: u64,
-    /// Current RBC store pressure level (0 = normal, 1 = soft limit, 2 = hard limit).
-    pub pressure_level: u8,
-    /// Total number of times proposal assembly was deferred due to RBC store pressure.
-    pub backpressure_deferrals_total: u64,
-    /// Total number of RBC sessions evicted due to TTL or capacity enforcement.
-    pub evictions_total: u64,
-    /// Most recent RBC sessions evicted due to TTL or capacity enforcement (bounded list).
-    #[norito(default)]
-    pub recent_evictions: Vec<SumeragiRbcEvictedSession>,
-    /// Total number of RBC persist requests dropped due to full async queues.
-    #[norito(default)]
-    pub persist_drops_total: u64,
-}
-
-/// Per-peer RBC payload mismatch counters.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[norito(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "operator diagnostics expose independent queue-pressure flags"
 )]
-pub struct SumeragiRbcMismatchEntry {
-    /// Peer associated with the mismatch counts.
-    pub peer_id: PeerId,
-    /// Count of RBC chunk digest mismatches attributed to the peer.
-    pub chunk_digest_mismatch_total: u64,
-    /// Count of payload-hash mismatches attributed to the peer.
-    pub payload_hash_mismatch_total: u64,
-    /// Count of chunk-root mismatches attributed to the peer.
-    pub chunk_root_mismatch_total: u64,
-    /// Timestamp (ms since UNIX epoch) when the last mismatch was recorded.
-    pub last_timestamp_ms: u64,
-}
-
-/// Snapshot of RBC mismatch counters.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiRbcMismatchStatus {
-    /// Per-peer mismatch counters.
-    #[norito(default)]
-    pub entries: Vec<SumeragiRbcMismatchEntry>,
-}
-
-/// Snapshot of pending (pre-INIT) RBC stashes.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiPendingRbcEntry {
-    /// Block hash associated with the pending session.
-    pub block_hash: HashOf<BlockHeader>,
-    /// Block height for the pending session.
-    pub height: u64,
-    /// View index for the pending session.
-    pub view: u64,
-    /// Number of chunk frames currently buffered.
-    pub chunks: u64,
-    /// Total chunk payload bytes buffered.
-    pub bytes: u64,
-    /// Number of READY frames buffered.
-    #[norito(default)]
-    pub ready: u64,
-    /// Number of DELIVER frames buffered.
-    #[norito(default)]
-    pub deliver: u64,
-    /// Chunk frames dropped for this session due to caps.
-    #[norito(default)]
-    pub dropped_chunks: u64,
-    /// Chunk payload bytes dropped for this session due to caps.
-    #[norito(default)]
-    pub dropped_bytes: u64,
-    /// READY frames dropped for this session due to caps.
-    #[norito(default)]
-    pub dropped_ready: u64,
-    /// DELIVER frames dropped for this session due to caps.
-    #[norito(default)]
-    pub dropped_deliver: u64,
-    /// Approximate age (ms) since the first pending message was recorded.
-    #[norito(default)]
-    pub age_ms: u64,
-}
-
-impl Default for SumeragiPendingRbcEntry {
-    fn default() -> Self {
-        Self {
-            block_hash: HashOf::from_untyped_unchecked(Hash::prehashed([0; Hash::LENGTH])),
-            height: 0,
-            view: 0,
-            chunks: 0,
-            bytes: 0,
-            ready: 0,
-            deliver: 0,
-            dropped_chunks: 0,
-            dropped_bytes: 0,
-            dropped_ready: 0,
-            dropped_deliver: 0,
-            age_ms: 0,
-        }
-    }
-}
-
-/// Aggregated pending RBC stash telemetry.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiPendingRbcStatus {
-    /// Current pending sessions awaiting INIT.
-    pub sessions: u64,
-    /// Maximum pending sessions retained (hard cap).
-    pub session_cap: u64,
-    /// Aggregate pending chunk frames across sessions.
-    pub chunks: u64,
-    /// Aggregate pending chunk payload bytes across sessions.
-    pub bytes: u64,
-    /// Configured per-session chunk cap.
-    pub max_chunks_per_session: u64,
-    /// Configured per-session byte cap.
-    pub max_bytes_per_session: u64,
-    /// Configured TTL (milliseconds) before pending entries expire.
-    pub ttl_ms: u64,
-    /// Total pending frames dropped across all reasons.
-    #[norito(default)]
-    pub drops_total: u64,
-    /// Total pending frames dropped due to cap/session-cap enforcement.
-    #[norito(default)]
-    pub drops_cap_total: u64,
-    /// Aggregate payload/signature bytes dropped due to caps.
-    #[norito(default)]
-    pub drops_cap_bytes_total: u64,
-    /// Total pending frames dropped due to TTL expiry.
-    #[norito(default)]
-    pub drops_ttl_total: u64,
-    /// Aggregate payload/signature bytes dropped due to TTL expiry.
-    #[norito(default)]
-    pub drops_ttl_bytes_total: u64,
-    /// Total pending bytes dropped across all reasons.
-    #[norito(default)]
-    pub drops_bytes_total: u64,
-    /// Total pending sessions evicted (TTL expiry or stash-cap eviction).
-    #[norito(default)]
-    pub evicted_total: u64,
-    /// Total READY frames stashed before processing.
-    #[norito(default)]
-    pub stash_ready_total: u64,
-    /// READY frames stashed because INIT has not arrived yet.
-    #[norito(default)]
-    pub stash_ready_init_missing_total: u64,
-    /// READY frames stashed because the commit roster is missing.
-    #[norito(default)]
-    pub stash_ready_roster_missing_total: u64,
-    /// READY frames stashed because the commit roster hash mismatched.
-    #[norito(default)]
-    pub stash_ready_roster_hash_mismatch_total: u64,
-    /// READY frames stashed while the commit roster is unverified.
-    #[norito(default)]
-    pub stash_ready_roster_unverified_total: u64,
-    /// Total DELIVER frames stashed before processing.
-    #[norito(default)]
-    pub stash_deliver_total: u64,
-    /// DELIVER frames stashed because INIT has not arrived yet.
-    #[norito(default)]
-    pub stash_deliver_init_missing_total: u64,
-    /// DELIVER frames stashed because the commit roster is missing.
-    #[norito(default)]
-    pub stash_deliver_roster_missing_total: u64,
-    /// DELIVER frames stashed because the commit roster hash mismatched.
-    #[norito(default)]
-    pub stash_deliver_roster_hash_mismatch_total: u64,
-    /// DELIVER frames stashed while the commit roster is unverified.
-    #[norito(default)]
-    pub stash_deliver_roster_unverified_total: u64,
-    /// Chunk frames stashed before INIT arrives.
-    #[norito(default)]
-    pub stash_chunk_total: u64,
-    /// Pending sessions with per-session drop counters.
-    #[norito(default)]
-    pub entries: Vec<SumeragiPendingRbcEntry>,
-}
-
-/// Block-sync roster selection counters exposed via Sumeragi status.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiBlockSyncRosterStatus {
-    /// Total times a commit certificate hint was used.
-    #[norito(default)]
-    pub commit_qc_hint_total: u64,
-    /// Total times a validator-checkpoint hint was used.
-    #[norito(default)]
-    pub checkpoint_hint_total: u64,
-    /// Total times commit-certificate history was used.
-    #[norito(default)]
-    pub commit_qc_history_total: u64,
-    /// Total times validator-checkpoint history was used.
-    #[norito(default)]
-    pub checkpoint_history_total: u64,
-    /// Total times a roster sidecar was used.
-    #[norito(default)]
-    pub roster_sidecar_total: u64,
-    /// Total times a commit-roster journal snapshot was used.
-    #[norito(default)]
-    pub commit_roster_journal_total: u64,
-    /// Block-sync drops due to missing/invalid roster proofs.
-    #[norito(default)]
-    pub drop_missing_total: u64,
-    /// Block-sync `ShareBlocks` drops without a matching request.
-    #[norito(default)]
-    pub drop_unsolicited_share_blocks_total: u64,
-}
-
-/// View-change cause counters surfaced via `/v1/sumeragi/status`.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiViewChangeCauseStatus {
-    /// Total view changes triggered after commit failures (with QC quorum).
-    #[norito(default)]
-    pub commit_failure_total: u64,
-    /// Total view changes triggered after quorum timeouts/missing commits.
-    #[norito(default)]
-    pub quorum_timeout_total: u64,
-    /// Total view changes triggered after stake-quorum timeouts (`NPoS` only).
-    #[norito(default)]
-    pub stake_quorum_timeout_total: u64,
-    /// Total view changes triggered after roster-unavailability recovery.
-    #[norito(default)]
-    pub roster_unavailable_total: u64,
-    /// Total view changes triggered after DA availability aborts (unused when DA is advisory).
-    #[norito(default)]
-    pub da_gate_total: u64,
-    /// Total view changes triggered after censorship evidence reaches quorum.
-    #[norito(default)]
-    pub censorship_evidence_total: u64,
-    /// Total view changes triggered after missing payloads exceeded dwell.
-    #[norito(default)]
-    pub missing_payload_total: u64,
-    /// Total view changes triggered after missing or stale QCs.
-    #[norito(default)]
-    pub missing_qc_total: u64,
-    /// Total view changes triggered after validation rejects before voting.
-    #[norito(default)]
-    pub validation_reject_total: u64,
-    /// Last recorded view-change cause label (if any).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub last_cause: Option<String>,
-    /// Milliseconds since UNIX epoch when the last cause was recorded.
-    #[norito(default)]
-    pub last_cause_timestamp_ms: u64,
-    /// Milliseconds since UNIX epoch when a commit-failure cause was last recorded.
-    #[norito(default)]
-    pub last_commit_failure_timestamp_ms: u64,
-    /// Milliseconds since UNIX epoch when a quorum-timeout cause was last recorded.
-    #[norito(default)]
-    pub last_quorum_timeout_timestamp_ms: u64,
-    /// Milliseconds since UNIX epoch when a stake-quorum-timeout cause was last recorded.
-    #[norito(default)]
-    pub last_stake_quorum_timeout_timestamp_ms: u64,
-    /// Milliseconds since UNIX epoch when a roster-unavailable cause was last recorded.
-    #[norito(default)]
-    pub last_roster_unavailable_timestamp_ms: u64,
-    /// Milliseconds since UNIX epoch when a DA-gate cause was last recorded.
-    #[norito(default)]
-    pub last_da_gate_timestamp_ms: u64,
-    /// Milliseconds since UNIX epoch when a censorship-evidence cause was last recorded.
-    #[norito(default)]
-    pub last_censorship_evidence_timestamp_ms: u64,
-    /// Milliseconds since UNIX epoch when a missing-payload cause was last recorded.
-    #[norito(default)]
-    pub last_missing_payload_timestamp_ms: u64,
-    /// Milliseconds since UNIX epoch when a missing-QC cause was last recorded.
-    #[norito(default)]
-    pub last_missing_qc_timestamp_ms: u64,
-    /// Milliseconds since UNIX epoch when a validation-reject cause was last recorded.
-    #[norito(default)]
-    pub last_validation_reject_timestamp_ms: u64,
-}
-
-/// Validation-gate reject counters and last-occurrence snapshot.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiValidationRejectStatus {
-    /// Total rejects recorded before voting.
-    #[norito(default)]
-    pub total: u64,
-    /// Stateless validation rejects (header, timestamps, genesis checks).
-    #[norito(default)]
-    pub stateless_total: u64,
-    /// Execution/stateful validation rejects (transaction execution, DA availability checks).
-    #[norito(default)]
-    pub execution_total: u64,
-    /// Prev-block hash mismatch rejects.
-    #[norito(default)]
-    pub prev_hash_total: u64,
-    /// Prev-block height mismatch rejects.
-    #[norito(default)]
-    pub prev_height_total: u64,
-    /// Topology/roster mismatch rejects.
-    #[norito(default)]
-    pub topology_total: u64,
-    /// Last recorded reason label (best-effort).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub last_reason: Option<String>,
-    /// Last rejected block height (best-effort).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub last_height: Option<u64>,
-    /// Last rejected block view (best-effort).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub last_view: Option<u64>,
-    /// Last rejected block hash (best-effort).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub last_block: Option<HashOf<BlockHeader>>,
-    /// Milliseconds since UNIX epoch when the last reject was recorded.
-    #[norito(default)]
-    pub last_timestamp_ms: u64,
-}
-
-/// Peer consensus-key policy reject counters and last-occurrence snapshot.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiPeerKeyPolicyStatus {
-    /// Total peer-key policy rejects recorded.
-    #[norito(default)]
-    pub total: u64,
-    /// Rejects due to missing HSM binding when required.
-    #[norito(default)]
-    pub missing_hsm_total: u64,
-    /// Rejects due to disallowed public-key algorithm.
-    #[norito(default)]
-    pub disallowed_algorithm_total: u64,
-    /// Rejects due to disallowed HSM provider.
-    #[norito(default)]
-    pub disallowed_provider_total: u64,
-    /// Rejects due to activation height violating lead-time policy.
-    #[norito(default)]
-    pub lead_time_violation_total: u64,
-    /// Rejects due to activation height being in the past.
-    #[norito(default)]
-    pub activation_in_past_total: u64,
-    /// Rejects due to expiry occurring before activation.
-    #[norito(default)]
-    pub expiry_before_activation_total: u64,
-    /// Rejects due to identifier collisions for the same public key.
-    #[norito(default)]
-    pub identifier_collision_total: u64,
-    /// Last recorded reject reason (best-effort).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub last_reason: Option<String>,
-    /// Milliseconds since UNIX epoch when the last reject was recorded.
-    #[norito(default)]
-    pub last_timestamp_ms: u64,
-}
-
-/// Consensus message drop/deferral counter entry.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiConsensusMessageHandlingEntry {
-    /// Message kind label (e.g., `block_created`).
-    pub kind: String,
-    /// Handling outcome label (e.g., `dropped` or `deferred`).
-    pub outcome: String,
-    /// Drop/deferral reason label.
-    pub reason: String,
-    /// Total observed for the `(kind,outcome,reason)` tuple.
-    pub total: u64,
-}
-
-/// Consensus message drop/deferral counters surfaced via Sumeragi status.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiConsensusMessageHandlingStatus {
-    /// Per-kind drop/deferral counters (best-effort).
-    #[norito(default)]
-    pub entries: Vec<SumeragiConsensusMessageHandlingEntry>,
-}
-
-/// Vote validation drop entry with roster context.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiVoteValidationDropEntry {
-    /// Drop reason label.
-    pub reason: String,
-    /// Vote height.
-    pub height: u64,
-    /// Vote view.
-    pub view: u64,
-    /// Vote epoch.
-    pub epoch: u64,
-    /// Signer index from the vote payload.
-    pub signer_index: u32,
-    /// Peer ID resolved from the validation roster (if any).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub peer_id: Option<PeerId>,
-    /// Validator roster hash used for validation (if any).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub roster_hash: Option<HashOf<Vec<PeerId>>>,
-    /// Validator roster length used for validation (if known).
-    pub roster_len: u32,
-    /// Block hash referenced by the vote.
-    pub block_hash: HashOf<BlockHeader>,
-    /// Milliseconds since UNIX epoch when the drop was recorded.
-    pub timestamp_ms: u64,
-}
-
-/// Aggregated count for a vote-validation drop reason.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiVoteValidationDropReasonCount {
-    /// Drop reason label.
-    pub reason: String,
-    /// Total drops recorded for the reason.
-    pub total: u64,
-}
-
-/// Aggregated vote validation drops for a peer/roster hash pairing.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiVoteValidationDropPeerEntry {
-    /// Peer associated with the drop counts.
-    pub peer_id: PeerId,
-    /// Validator roster hash used for validation (if any).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub roster_hash: Option<HashOf<Vec<PeerId>>>,
-    /// Validator roster length used for validation (if known).
-    pub roster_len: u32,
-    /// Total drops recorded for this peer/roster pairing.
-    pub total: u64,
-    /// Per-reason drop counters.
-    #[norito(default)]
-    pub reasons: Vec<SumeragiVoteValidationDropReasonCount>,
-    /// Height associated with the last drop.
-    pub last_height: u64,
-    /// View associated with the last drop.
-    pub last_view: u64,
-    /// Epoch associated with the last drop.
-    pub last_epoch: u64,
-    /// Milliseconds since UNIX epoch when the last drop was recorded.
-    pub last_timestamp_ms: u64,
-}
-
-/// Vote validation drop snapshot surfaced via Sumeragi status.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiVoteValidationDropStatus {
-    /// Total vote validation drops recorded.
-    #[norito(default)]
-    pub total: u64,
-    /// Recent drop entries (newest-first, bounded).
-    #[norito(default)]
-    pub entries: Vec<SumeragiVoteValidationDropEntry>,
-    /// Aggregated drop counters per peer/roster pairing.
-    #[norito(default)]
-    pub peer_entries: Vec<SumeragiVoteValidationDropPeerEntry>,
-}
-
-/// Deterministic consensus configuration caps captured alongside status snapshots.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-#[allow(clippy::struct_excessive_bools)] // Independent capability toggles are kept explicit for the status surface.
-pub struct SumeragiConsensusCapsStatus {
-    /// Number of collectors (K).
-    pub collectors_k: u16,
-    /// Redundant send fanout (r).
-    pub redundant_send_r: u8,
-    /// Data availability enabled (RBC + availability QC gating).
-    pub da_enabled: bool,
-    /// Maximum RBC chunk size in bytes.
-    pub rbc_chunk_max_bytes: u64,
-    /// RBC payload encoding.
-    pub rbc_encoding: RbcEncoding,
-    /// RS16 data shards per stripe (`0` when plain chunking is active).
-    pub rbc_rs16_data_shards: u16,
-    /// RS16 parity shards per stripe (`0` when plain chunking is active).
-    pub rbc_rs16_parity_shards: u16,
-    /// RBC session TTL in milliseconds.
-    pub rbc_session_ttl_ms: u64,
-    /// Hard cap on persisted RBC sessions.
-    pub rbc_store_max_sessions: u32,
-    /// Soft cap on persisted RBC sessions.
-    pub rbc_store_soft_sessions: u32,
-    /// Hard cap on persisted RBC payload bytes.
-    pub rbc_store_max_bytes: u64,
-    /// Soft cap on persisted RBC payload bytes.
-    pub rbc_store_soft_bytes: u64,
-}
-
-/// Queue depth snapshot for Sumeragi worker-loop channels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiWorkerQueueDepths {
-    /// Vote channel depth.
-    #[norito(default)]
-    pub vote_rx: u64,
-    /// Block payload channel depth.
-    #[norito(default)]
-    pub block_payload_rx: u64,
-    /// RBC chunk channel depth.
-    #[norito(default)]
-    pub rbc_chunk_rx: u64,
-    /// Block channel depth.
-    #[norito(default)]
-    pub block_rx: u64,
-    /// Consensus control channel depth.
-    #[norito(default)]
-    pub consensus_rx: u64,
-    /// Lane relay channel depth.
-    #[norito(default)]
-    pub lane_relay_rx: u64,
-    /// Background post channel depth.
-    #[norito(default)]
-    pub background_rx: u64,
-}
-
-/// Per-queue totals for worker-loop diagnostics.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiWorkerQueueTotals {
-    /// Vote channel total.
-    #[norito(default)]
-    pub vote_rx: u64,
-    /// Block payload channel total.
-    #[norito(default)]
-    pub block_payload_rx: u64,
-    /// RBC chunk channel total.
-    #[norito(default)]
-    pub rbc_chunk_rx: u64,
-    /// Block channel total.
-    #[norito(default)]
-    pub block_rx: u64,
-    /// Consensus control channel total.
-    #[norito(default)]
-    pub consensus_rx: u64,
-    /// Lane relay channel total.
-    #[norito(default)]
-    pub lane_relay_rx: u64,
-    /// Background post channel total.
-    #[norito(default)]
-    pub background_rx: u64,
-}
-
-/// Worker-loop queue diagnostics (drops/blocking).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiWorkerQueueDiagnostics {
-    /// Total count of blocking enqueues per queue.
-    #[norito(default)]
-    pub blocked_total: SumeragiWorkerQueueTotals,
-    /// Total time spent blocked (ms) per queue.
-    #[norito(default)]
-    pub blocked_ms_total: SumeragiWorkerQueueTotals,
-    /// Maximum block duration (ms) per queue.
-    #[norito(default)]
-    pub blocked_max_ms: SumeragiWorkerQueueTotals,
-    /// Total count of dropped enqueues per queue.
-    #[norito(default)]
-    pub dropped_total: SumeragiWorkerQueueTotals,
-}
-
-/// Worker-loop diagnostics exposed by `/v1/sumeragi/status`.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiWorkerLoopStatus {
-    /// Last observed worker-loop stage label.
-    #[norito(default)]
-    pub stage: String,
-    /// Timestamp (ms since UNIX epoch) when the stage was last updated.
-    #[norito(default)]
-    pub stage_started_ms: u64,
-    /// Duration of the most recent worker iteration in milliseconds.
-    #[norito(default)]
-    pub last_iteration_ms: u64,
-    /// Queue depth snapshot for worker-loop channels.
-    #[norito(default)]
-    pub queue_depths: SumeragiWorkerQueueDepths,
-    /// Queue enqueue diagnostics (drops/blocking).
-    #[norito(default)]
-    pub queue_diagnostics: SumeragiWorkerQueueDiagnostics,
-}
-
-/// Commit inflight diagnostics exposed by `/v1/sumeragi/status`.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiCommitInflightStatus {
-    /// Whether a commit job is currently in flight.
-    #[norito(default)]
-    pub active: bool,
-    /// Inflight commit id (best-effort).
-    #[norito(default)]
-    pub id: u64,
-    /// Block height associated with the inflight commit.
-    #[norito(default)]
-    pub height: u64,
-    /// View associated with the inflight commit.
-    #[norito(default)]
-    pub view: u64,
-    /// Block hash associated with the inflight commit.
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub block_hash: Option<HashOf<BlockHeader>>,
-    /// Timestamp (ms since UNIX epoch) when the inflight commit was enqueued.
-    #[norito(default)]
-    pub started_ms: u64,
-    /// Milliseconds elapsed since the inflight commit started (best-effort).
-    #[norito(default)]
-    pub elapsed_ms: u64,
-    /// Configured inflight timeout in milliseconds.
-    #[norito(default)]
-    pub timeout_ms: u64,
-    /// Total inflight timeouts observed.
-    #[norito(default)]
-    pub timeout_total: u64,
-    /// Timestamp (ms since UNIX epoch) of the last inflight timeout.
-    #[norito(default)]
-    pub last_timeout_timestamp_ms: u64,
-    /// Duration (ms) of the last inflight timeout.
-    #[norito(default)]
-    pub last_timeout_elapsed_ms: u64,
-    /// Height associated with the last inflight timeout.
-    #[norito(default)]
-    pub last_timeout_height: u64,
-    /// View associated with the last inflight timeout.
-    #[norito(default)]
-    pub last_timeout_view: u64,
-    /// Block hash associated with the last inflight timeout.
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub last_timeout_block_hash: Option<HashOf<BlockHeader>>,
-    /// Total number of pacemaker pauses caused by inflight commits.
-    #[norito(default)]
-    pub pause_total: u64,
-    /// Total number of pacemaker resumes following inflight completion.
-    #[norito(default)]
-    pub resume_total: u64,
-    /// Timestamp (ms since UNIX epoch) when the current pause began.
-    #[norito(default)]
-    pub paused_since_ms: u64,
-    /// Queue depth snapshot recorded when the inflight pause started.
-    #[norito(default)]
-    pub pause_queue_depths: SumeragiWorkerQueueDepths,
-    /// Queue depth snapshot recorded when the inflight pause ended.
-    #[norito(default)]
-    pub resume_queue_depths: SumeragiWorkerQueueDepths,
-}
-
-/// Commit-pipeline timing snapshot exposed by `/v1/sumeragi/status`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiCommitPipelineStatus {
-    /// End-to-end time spent in the most recent commit-pipeline run.
-    #[norito(default)]
-    pub last_total_ms: u64,
-    /// Time spent validating/finalizing candidate blocks before gating.
-    #[norito(default)]
-    pub last_validation_ms: u64,
-    /// Time spent rebuilding cached QCs from votes.
-    #[norito(default)]
-    pub last_qc_rebuild_ms: u64,
-    /// Time spent in validation/availability gate checks.
-    #[norito(default)]
-    pub last_gate_ms: u64,
-    /// Time spent finalizing pending blocks into the commit worker.
-    #[norito(default)]
-    pub last_finalize_ms: u64,
-    /// Time spent draining finished commit results.
-    #[norito(default)]
-    pub last_drain_results_ms: u64,
-    /// Sum of QC verification subtotals across drained commit results.
-    #[norito(default)]
-    pub last_drain_qc_verify_ms: u64,
-    /// Sum of persistence subtotals across drained commit results.
-    #[norito(default)]
-    pub last_drain_persist_ms: u64,
-    /// Sum of Kura store subtotals across drained commit results.
-    #[norito(default)]
-    pub last_drain_kura_store_ms: u64,
-    /// Sum of state-apply subtotals across drained commit results.
-    #[norito(default)]
-    pub last_drain_state_apply_ms: u64,
-    /// Sum of state-commit subtotals across drained commit results.
-    #[norito(default)]
-    pub last_drain_state_commit_ms: u64,
-    /// EMA of end-to-end commit-pipeline time.
-    #[norito(default)]
-    pub ema_total_ms: u64,
-    /// EMA of validation time.
-    #[norito(default)]
-    pub ema_validation_ms: u64,
-    /// EMA of gate time.
-    #[norito(default)]
-    pub ema_gate_ms: u64,
-    /// EMA of finalize time.
-    #[norito(default)]
-    pub ema_finalize_ms: u64,
-}
-
-/// DELIVER-to-next-proposal gap snapshot exposed by `/v1/sumeragi/status`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiRoundGapStatus {
-    /// Most recent elapsed time from first accepted DELIVER to local state commit.
-    #[norito(default)]
-    pub last_deliver_to_state_commit_ms: u64,
-    /// Most recent elapsed time from local state commit to pacemaker unblock.
-    #[norito(default)]
-    pub last_state_commit_to_next_propose_ms: u64,
-    /// Most recent elapsed time from first accepted DELIVER to pacemaker unblock.
-    #[norito(default)]
-    pub last_deliver_to_next_propose_ms: u64,
-    /// EMA of DELIVER-to-state-commit.
-    #[norito(default)]
-    pub ema_deliver_to_state_commit_ms: u64,
-    /// EMA of state-commit-to-next-propose.
-    #[norito(default)]
-    pub ema_state_commit_to_next_propose_ms: u64,
-    /// EMA of DELIVER-to-next-propose.
-    #[norito(default)]
-    pub ema_deliver_to_next_propose_ms: u64,
-}
-
-/// Latest commit-quorum signature tally exposed by `/v1/sumeragi/status`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiCommitQuorumStatus {
-    /// Block height associated with the tally.
-    #[norito(default)]
-    pub height: u64,
-    /// View associated with the tally.
-    #[norito(default)]
-    pub view: u64,
-    /// Block hash associated with the tally.
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub block_hash: Option<HashOf<BlockHeader>>,
-    /// Total signatures present on the block.
-    #[norito(default)]
-    pub signatures_present: u64,
-    /// Signatures counted toward the commit quorum.
-    #[norito(default)]
-    pub signatures_counted: u64,
-    /// Signatures contributed by set-B validators.
-    #[norito(default)]
-    pub signatures_set_b: u64,
-    /// Required commit quorum size.
-    #[norito(default)]
-    pub signatures_required: u64,
-    /// Timestamp (ms since UNIX epoch) when the tally was recorded.
-    #[norito(default)]
-    pub last_updated_ms: u64,
-}
-
-/// Latest commit QC summary exposed by `/v1/sumeragi/status`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiQcStatus {
-    /// Block height certified by the commit QC.
-    #[norito(default)]
-    pub height: u64,
-    /// View associated with the commit QC.
-    #[norito(default)]
-    pub view: u64,
-    /// Epoch associated with the commit QC.
-    #[norito(default)]
-    pub epoch: u64,
-    /// Block hash certified by the commit QC.
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub block_hash: Option<HashOf<BlockHeader>>,
-    /// Stable hash of the validator set that produced the QC.
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub validator_set_hash: Option<HashOf<Vec<PeerId>>>,
-    /// Number of validators in the recorded set.
-    #[norito(default)]
-    pub validator_set_len: u64,
-    /// Total signatures attached to the QC.
-    #[norito(default)]
-    pub signatures_total: u64,
-}
-
-/// Effective `NPoS` timeout values (ms) exposed via `/v1/sumeragi/status`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiNposTimeoutsStatus {
-    /// Proposal timeout (ms).
-    #[norito(default)]
-    pub propose_ms: u64,
-    /// Prevote aggregation timeout (ms).
-    #[norito(default)]
-    pub prevote_ms: u64,
-    /// Precommit aggregation timeout (ms).
-    #[norito(default)]
-    pub precommit_ms: u64,
-    /// Commit finalization timeout (ms).
-    #[norito(default)]
-    pub commit_ms: u64,
-    /// Data-availability timeout (ms).
-    #[norito(default)]
-    pub da_ms: u64,
-    /// Aggregator fallback timeout (ms).
-    #[norito(default)]
-    pub aggregator_ms: u64,
-    /// Execution timeout (ms).
-    #[norito(default)]
-    pub exec_ms: u64,
-    /// Witness collection timeout (ms).
-    #[norito(default)]
-    pub witness_ms: u64,
-}
-
-/// Observational `NPoS` repair fanout stake-coverage snapshot.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiNposRepairCoverageStatus {
-    /// Last height for which a repair fanout selection was recorded.
-    #[norito(default)]
-    pub last_repair_height: u64,
-    /// Last view for which a repair fanout selection was recorded.
-    #[norito(default)]
-    pub last_repair_view: u64,
-    /// Operator-facing reason label for the latest repair selection.
-    #[norito(default)]
-    pub reason: String,
-    /// Number of peers selected for the latest repair fanout.
-    #[norito(default)]
-    pub selected_repair_peer_count: u64,
-    /// Required stake quorum threshold in basis points.
-    #[norito(default)]
-    pub required_stake_quorum_bps: u16,
-    /// Selected repair fanout stake coverage in basis points.
-    #[norito(default)]
-    pub selected_stake_coverage_bps: u16,
-    /// Whether the latest selected fanout reached the stake quorum threshold.
-    #[norito(default)]
-    pub reached_stake_quorum_coverage: bool,
-}
-
-/// Compact Norito payload returned by Torii for `/v1/sumeragi/status`.
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiStatusWire {
-    /// Current runtime mode tag.
-    #[norito(default)]
-    pub mode_tag: String,
-    /// Staged mode tag if activation is pending.
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub staged_mode_tag: Option<String>,
-    /// Activation height for staged mode (if any).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub staged_mode_activation_height: Option<u64>,
-    /// Blocks elapsed since activation height passed without applying the staged mode (if any).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub mode_activation_lag_blocks: Option<u64>,
-    /// Whether runtime mode flips are currently allowed by configuration.
-    #[norito(default)]
-    pub mode_flip_kill_switch: bool,
-    /// Whether the last flip attempt was blocked (e.g., by kill switch).
-    #[norito(default)]
-    pub mode_flip_blocked: bool,
-    /// Total successful runtime mode flips.
-    #[norito(default)]
-    pub mode_flip_success_total: u64,
-    /// Total failed mode flip attempts.
-    #[norito(default)]
-    pub mode_flip_fail_total: u64,
-    /// Total mode flip attempts blocked by configuration.
-    #[norito(default)]
-    pub mode_flip_blocked_total: u64,
-    /// Timestamp (ms since UNIX epoch) of the last attempted flip, if any.
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub last_mode_flip_timestamp_ms: Option<u64>,
-    /// Last recorded flip error (if any).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub last_mode_flip_error: Option<String>,
-    /// Consensus handshake caps derived from runtime configuration (if computed).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub consensus_caps: Option<SumeragiConsensusCapsStatus>,
-    /// Effective minimum finality floor (ms).
-    #[norito(default)]
-    pub effective_min_finality_ms: u64,
-    /// Effective block time (ms).
-    #[norito(default)]
-    pub effective_block_time_ms: u64,
-    /// Effective commit time (ms).
-    #[norito(default)]
-    pub effective_commit_time_ms: u64,
-    /// Effective pacing factor (basis points, `10_000` = 1.0x).
-    #[norito(default)]
-    pub effective_pacing_factor_bps: u64,
-    /// Effective commit quorum timeout (ms).
-    #[norito(default)]
-    pub effective_commit_quorum_timeout_ms: u64,
-    /// Effective availability timeout (ms).
-    #[norito(default)]
-    pub effective_availability_timeout_ms: u64,
-    /// Effective pacemaker interval (ms).
-    #[norito(default)]
-    pub effective_pacemaker_interval_ms: u64,
-    /// Effective `NPoS` timeouts (ms) when in `NPoS` mode.
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub effective_npos_timeouts: Option<SumeragiNposTimeoutsStatus>,
-    /// Effective collector count (K) for the active mode.
-    #[norito(default)]
-    pub effective_collectors_k: u64,
-    /// Effective redundant send fanout (r) for the active mode.
-    #[norito(default)]
-    pub effective_redundant_send_r: u64,
-    /// Current leader index (topology position).
-    pub leader_index: u64,
-    /// `HighestQC` height.
-    pub highest_qc_height: u64,
-    /// `HighestQC` view.
-    pub highest_qc_view: u64,
-    /// `HighestQC` subject block hash when available.
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub highest_qc_subject: Option<HashOf<BlockHeader>>,
-    /// `LockedQC` height.
-    pub locked_qc_height: u64,
-    /// `LockedQC` view.
-    pub locked_qc_view: u64,
-    /// `LockedQC` subject block hash when available.
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub locked_qc_subject: Option<HashOf<BlockHeader>>,
-    /// Latest commit QC summary (best-effort).
-    #[norito(default)]
-    pub commit_qc: SumeragiQcStatus,
-    /// Latest commit quorum signature tally (best-effort).
-    #[norito(default)]
-    pub commit_quorum: SumeragiCommitQuorumStatus,
-    /// Total view-change proofs accepted (advanced the proof chain).
-    #[norito(default)]
-    pub view_change_proof_accepted_total: u64,
-    /// Total view-change proofs ignored as stale/outdated.
-    #[norito(default)]
-    pub view_change_proof_stale_total: u64,
-    /// Total view-change proofs rejected due to validation failures.
-    #[norito(default)]
-    pub view_change_proof_rejected_total: u64,
-    /// Total local view-change suggestions emitted.
-    #[norito(default)]
-    pub view_change_suggest_total: u64,
-    /// Total view changes installed locally (proof advanced).
-    #[norito(default)]
-    pub view_change_install_total: u64,
-    /// View-change cause counters and last occurrence (best-effort).
-    #[norito(default)]
-    pub view_change_causes: SumeragiViewChangeCauseStatus,
-    /// Total gossip fallback invocations.
-    pub gossip_fallback_total: u64,
-    /// Total proposals dropped due to locked QC gate.
-    pub block_created_dropped_by_lock_total: u64,
-    /// Total proposals rejected due to hint mismatches.
-    pub block_created_hint_mismatch_total: u64,
-    /// Total proposals rejected due to payload/header mismatches.
-    pub block_created_proposal_mismatch_total: u64,
-    /// Consensus message drop/deferral counters (best-effort).
-    #[norito(default)]
-    pub consensus_message_handling: SumeragiConsensusMessageHandlingStatus,
-    /// Vote validation drop snapshot (best-effort).
-    #[norito(default)]
-    pub vote_validation_drops: SumeragiVoteValidationDropStatus,
-    /// Total blocks rejected by the validation gate before voting.
-    #[norito(default)]
-    pub validation_reject_total: u64,
-    /// Last validation-reject reason label (best-effort).
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub validation_reject_reason: Option<String>,
-    /// Validation gate reject breakdown and last-occurrence snapshot.
-    #[norito(default)]
-    pub validation_rejects: SumeragiValidationRejectStatus,
-    /// Peer consensus-key policy rejects and last-occurrence snapshot.
-    #[norito(default)]
-    pub peer_key_policy: SumeragiPeerKeyPolicyStatus,
-    /// Block-sync roster selection counters.
-    #[norito(default)]
-    pub block_sync_roster: SumeragiBlockSyncRosterStatus,
-    /// Total pacemaker proposal attempts deferred due to transaction queue backpressure.
-    pub pacemaker_backpressure_deferrals_total: u64,
-    /// Total commit-pipeline executions triggered by the pacemaker tick loop.
-    #[norito(default)]
-    pub commit_pipeline_tick_total: u64,
-    /// Total DA deadline reschedules that moved transactions into later slots.
-    #[norito(default)]
-    pub da_reschedule_total: u64,
-    /// Missing-block fetch counters after QC-first arrivals.
-    #[norito(default)]
-    pub missing_block_fetch: SumeragiMissingBlockFetchStatus,
-    /// Total QCs deferred because payload was missing locally.
-    #[norito(default)]
-    pub qc_deferred_missing_payload_total: u64,
-    /// Total deferred QCs resolved after payload arrival.
-    #[norito(default)]
-    pub qc_deferred_resolved_total: u64,
-    /// Total deferred QCs expired after bounded retries.
-    #[norito(default)]
-    pub qc_deferred_expired_total: u64,
-    /// Bounded missing-QC reacquire attempts before rotating views.
-    #[norito(default)]
-    pub consensus_missing_qc_reacquire_attempt_total: u64,
-    /// Missing-QC reacquire attempts that triggered recovery before rotation.
-    #[norito(default)]
-    pub consensus_missing_qc_reacquire_success_total: u64,
-    /// Missing-QC reacquire windows exhausted before controlled rotation.
-    #[norito(default)]
-    pub consensus_missing_qc_reacquire_exhausted_total: u64,
-    /// Forced leader self-proposal attempts under missing-QC liveness watchdog.
-    #[norito(default)]
-    pub consensus_forced_proposal_attempt_total: u64,
-    /// Forced leader self-proposal attempts that assembled a proposal.
-    #[norito(default)]
-    pub consensus_forced_proposal_success_total: u64,
-    /// Range-pull escalations requested by dependency recovery.
-    #[norito(default)]
-    pub blocksync_range_pull_escalation_total: u64,
-    /// Range-pull recoveries that succeeded.
-    #[norito(default)]
-    pub blocksync_range_pull_success_total: u64,
-    /// Range-pull recoveries that expired without progress.
-    #[norito(default)]
-    pub blocksync_range_pull_failure_total: u64,
-    /// Range-pull recovery tiers exhausted before broader recovery.
-    #[norito(default)]
-    pub blocksync_range_pull_candidate_exhausted_total: u64,
-    /// Committed-edge conflicts reclassified as obsolete/non-actionable dependencies.
-    #[norito(default)]
-    pub committed_edge_conflict_obsolete_total: u64,
-    /// Repeated roster-sidecar mismatch tuples reclassified as obsolete/non-actionable.
-    #[norito(default)]
-    pub roster_sidecar_mismatch_obsolete_total: u64,
-    /// DA availability telemetry and last-satisfied snapshot.
-    #[norito(default)]
-    pub da_gate: SumeragiDaGateStatus,
-    /// Kura persistence snapshot.
-    #[norito(default)]
-    pub kura_store: SumeragiKuraStoreStatus,
-    /// RBC store snapshot.
-    #[norito(default)]
-    pub rbc_store: SumeragiRbcStoreStatus,
-    /// Per-peer RBC payload mismatch counters.
-    #[norito(default)]
-    pub rbc_mismatch: SumeragiRbcMismatchStatus,
-    /// Pending RBC stash snapshot.
-    #[norito(default)]
-    pub pending_rbc: SumeragiPendingRbcStatus,
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::SumeragiDiagnosticsStatus")]
+pub struct SumeragiDiagnosticsStatus {
     /// Current transaction queue depth.
     pub tx_queue_depth: u64,
     /// Configured transaction queue capacity.
     pub tx_queue_capacity: u64,
+    /// Estimated retained transaction queue bytes.
+    pub tx_queue_retained_bytes: u64,
+    /// Configured retained transaction queue byte budget.
+    pub tx_queue_max_retained_bytes: u64,
     /// Whether the transaction queue is saturated.
     pub tx_queue_saturated: bool,
-    /// Epoch length in blocks (`NPoS` mode; zero when not applicable).
-    #[norito(default)]
-    pub epoch_length_blocks: u64,
-    /// Commit window deadline offset from epoch start (blocks; zero when not applicable).
-    #[norito(default)]
-    pub epoch_commit_deadline_offset: u64,
-    /// Reveal window deadline offset from epoch start (blocks; zero when not applicable).
-    #[norito(default)]
-    pub epoch_reveal_deadline_offset: u64,
-    /// PRF epoch seed used for deterministic leader/collector selection.
+    /// Whether saturation is caused by transaction count.
+    pub tx_queue_saturated_by_count: bool,
+    /// Whether saturation is caused by retained bytes.
+    pub tx_queue_saturated_by_bytes: bool,
+    /// Whether the oldest queued transaction exceeded the age budget.
+    pub tx_queue_saturated_by_age: bool,
+    /// Oldest queued transaction age in milliseconds.
+    pub tx_queue_oldest_queued_age_ms: u64,
+    /// `NPoS`-only diagnostics; absent in permissioned mode.
     #[norito(skip_serializing_if = "Option::is_none")]
     #[norito(default)]
-    pub prf_epoch_seed: Option<[u8; 32]>,
-    /// Height associated with the recorded PRF context.
-    pub prf_height: u64,
-    /// View associated with the recorded PRF context.
-    pub prf_view: u64,
-    /// Latest epoch index for which VRF penalties were recorded.
-    pub vrf_penalty_epoch: u64,
-    /// Number of validators that committed without revealing in the latest epoch snapshot.
-    pub vrf_committed_no_reveal_total: u64,
-    /// Number of validators that neither committed nor revealed in the latest epoch snapshot.
-    pub vrf_no_participation_total: u64,
-    /// Number of validators that revealed after the reveal window in the latest epoch snapshot.
-    pub vrf_late_reveals_total: u64,
-    /// Total consensus penalties applied (evidence-driven).
-    #[norito(default)]
-    pub consensus_penalties_applied_total: u64,
-    /// Consensus evidence records pending activation before penalties apply.
-    #[norito(default)]
-    pub consensus_penalties_pending: u64,
-    /// Total VRF penalties applied.
-    #[norito(default)]
-    pub vrf_penalties_applied_total: u64,
-    /// VRF penalty snapshots pending activation.
-    #[norito(default)]
-    pub vrf_penalties_pending: u64,
-    /// Deterministic membership snapshot.
-    #[norito(default)]
-    pub membership: SumeragiMembershipStatus,
-    /// Membership mismatch snapshot.
-    #[norito(default)]
-    pub membership_mismatch: SumeragiMembershipMismatchStatus,
-    /// Aggregated lane-level commitment snapshots.
-    #[norito(default)]
-    pub lane_commitments: Vec<SumeragiLaneCommitment>,
-    /// Aggregated dataspace-level commitment snapshots.
-    #[norito(default)]
-    pub dataspace_commitments: Vec<SumeragiDataspaceCommitment>,
-    /// Aggregated lane-level settlement commitments.
-    #[norito(default)]
-    pub lane_settlement_commitments: Vec<LaneBlockCommitment>,
-    /// Relay envelopes capturing lane block headers, QCs, DA digests, and settlement proofs.
-    #[norito(default)]
-    pub lane_relay_envelopes: Vec<LaneRelayEnvelope>,
+    pub npos: Option<SumeragiNposDiagnostics>,
     /// Count of lanes that still require a governance manifest.
-    #[norito(default)]
     pub lane_governance_sealed_total: u32,
-    /// Aliases of lanes that remain sealed (manifest missing).
-    #[norito(default)]
+    /// Aliases of lanes that remain sealed.
     pub lane_governance_sealed_aliases: Vec<String>,
     /// Governance manifest readiness per lane.
-    #[norito(default)]
     pub lane_governance: Vec<SumeragiLaneGovernance>,
-    /// Worker-loop stage and queue depth snapshot.
-    #[norito(default)]
-    pub worker_loop: SumeragiWorkerLoopStatus,
-    /// Commit inflight diagnostics snapshot.
-    #[norito(default)]
-    pub commit_inflight: SumeragiCommitInflightStatus,
-    /// Commit-pipeline budget snapshot.
-    #[norito(default)]
-    pub commit_pipeline: SumeragiCommitPipelineStatus,
-    /// DELIVER-to-next-proposal gap snapshot.
-    #[norito(default)]
-    pub round_gap: SumeragiRoundGapStatus,
-    /// Observational `NPoS` repair fanout coverage, present only when locally recorded.
-    #[norito(skip_serializing_if = "Option::is_none")]
-    #[norito(default)]
-    pub npos_repair_coverage: Option<SumeragiNposRepairCoverageStatus>,
 }
-
-/// Entry describing a QC snapshot used by `/v1/sumeragi/qc`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiQcEntry {
-    /// Certified block height.
-    pub height: Height,
-    /// View in which the QC was formed.
-    pub view: View,
-    /// Subject block hash if known.
-    #[norito(skip_serializing_if = "Option::is_none")]
-    pub subject_block_hash: Option<HashOf<BlockHeader>>,
-}
-
-/// Norito payload returned by Torii for `/v1/sumeragi/qc`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-pub struct SumeragiQcSnapshot {
-    /// `HighestQC` snapshot.
-    pub highest_qc: SumeragiQcEntry,
-    /// `LockedQC` snapshot.
-    pub locked_qc: SumeragiQcEntry,
-}
-
 /// Minimal execution witness KV pair for SBV-AM prototypes.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::block::consensus::ExecKv")]
 pub struct ExecKv {
     /// Raw key bytes.
     pub key: Vec<u8>,
     /// Raw value bytes.
     pub value: Vec<u8>,
 }
-
 /// Execution witness containing reads and writes for SMT recomputation.
-#[derive(Clone, Debug, PartialEq, Eq, Default, Decode, Encode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Clone,
+    Debug,
+    PartialEq,
+    Eq,
+    Default,
+    Decode,
+    Encode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::block::consensus::ExecWitness")]
 pub struct ExecWitness {
     /// Witnessed reads during execution (key,value).
     pub reads: Vec<ExecKv>,
@@ -2185,9 +1174,9 @@ pub struct ExecWitness {
     /// FASTPQ transition batches prepared for prover ingestion.
     pub fastpq_batches: Vec<FastpqTransitionBatch>,
 }
-
 /// Execution witness message bound to a specific block and round. Used on-wire.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, IntoSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode, IntoSchema, norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::block::consensus::ExecWitnessMsg")]
 pub struct ExecWitnessMsg {
     /// Hash of the block the witness applies to.
     pub block_hash: HashOf<BlockHeader>,
@@ -2200,249 +1189,24 @@ pub struct ExecWitnessMsg {
     /// The execution witness payload.
     pub witness: ExecWitness,
 }
-
-/// VRF commit (`NPoS` only).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode)]
-pub struct VrfCommit {
-    /// Epoch index to which the commit applies.
-    pub epoch: u64,
-    /// Hiding commitment to the reveal.
-    pub commitment: [u8; 32],
-    /// Signer index within the validator set.
-    pub signer: ValidatorIndex,
-}
-
-/// VRF reveal (`NPoS` only).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode)]
-pub struct VrfReveal {
-    /// Epoch index to which the reveal applies.
-    pub epoch: u64,
-    /// Revealed preimage value.
-    pub reveal: [u8; 32],
-    /// Signer index within the validator set.
-    pub signer: ValidatorIndex,
-}
-
-/// Reconfiguration payload (permissioned governance path).
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
-pub struct Reconfig {
-    /// New validator roster (ordered deterministically).
-    pub new_roster: Vec<PeerId>,
-    /// First height at which the new set becomes active.
-    pub activation_height: Height,
-}
-
-/// RBC payload encoding used for chunk distribution.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode, Default)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
-)]
-#[norito(tag = "encoding", content = "state", rename_all = "snake_case")]
-pub enum RbcEncoding {
-    /// Raw payload chunking without parity shards.
-    #[default]
-    Plain,
-    /// RS16 stripe encoding with parity shards.
-    Rs16,
-}
-
-impl RbcEncoding {
-    /// Stable operator-facing label for the encoding.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Plain => "plain",
-            Self::Rs16 => "rs16",
-        }
-    }
-}
-
-/// RBC init message for payload distribution scaffolding.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
-pub struct RbcInit {
-    /// Subject block hash.
-    pub block_hash: HashOf<BlockHeader>,
-    /// Height.
-    pub height: Height,
-    /// View.
-    pub view: View,
-    /// Epoch.
-    pub epoch: u64,
-    /// Commit roster snapshot for this RBC session.
-    pub roster: Vec<PeerId>,
-    /// Hash of the Norito-encoded roster snapshot.
-    pub roster_hash: Hash,
-    /// Total chunk count for the payload.
-    pub total_chunks: u32,
-    /// Payload chunk encoding.
-    pub encoding: RbcEncoding,
-    /// Configured shard/chunk size in bytes.
-    pub chunk_size_bytes: u32,
-    /// Canonical payload size before any RS16 padding.
-    pub payload_size_bytes: u64,
-    /// Data shards per RS16 stripe (`0` for plain chunking).
-    pub data_shards: u16,
-    /// Parity shards per RS16 stripe (`0` for plain chunking).
-    pub parity_shards: u16,
-    /// SHA-256 digests for each chunk (indexed by chunk position).
-    pub chunk_digests: Vec<[u8; 32]>,
-    /// Payload hash commitment (optional, when leader is also proposer).
-    pub payload_hash: Hash,
-    /// Merkle root of chunk digests for integrity proofs.
-    pub chunk_root: Hash,
-    /// Full block header used to recover signed payloads without `BlockCreated`.
-    pub block_header: BlockHeader,
-    /// Leader signature over the block header.
-    pub leader_signature: BlockSignature,
-}
-
-/// RBC payload chunk.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
-pub struct RbcChunk {
-    /// Subject block hash.
-    pub block_hash: HashOf<BlockHeader>,
-    /// Height.
-    pub height: Height,
-    /// View.
-    pub view: View,
-    /// Epoch.
-    pub epoch: u64,
-    /// Chunk index (0-based).
-    pub idx: u32,
-    /// Chunk bytes.
-    pub bytes: Vec<u8>,
-}
-
-/// Request the RBC INIT scaffold for a specific `(block_hash, height, view)` session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Decode, Encode)]
-pub struct RbcInitRequest {
-    /// Subject block hash.
-    pub block_hash: HashOf<BlockHeader>,
-    /// Height.
-    pub height: Height,
-    /// View.
-    pub view: View,
-}
-
-/// Request missing RBC payload chunks for a specific `(block_hash, height, view)` session.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
-pub struct RbcChunkRequest {
-    /// Subject block hash.
-    pub block_hash: HashOf<BlockHeader>,
-    /// Height.
-    pub height: Height,
-    /// View.
-    pub view: View,
-    /// Missing encoded chunk indices requested from the peer.
-    pub missing_indices: Vec<u32>,
-}
-
-/// RBC READY signal.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
-pub struct RbcReady {
-    /// Subject block hash.
-    pub block_hash: HashOf<BlockHeader>,
-    /// Height.
-    pub height: Height,
-    /// View.
-    pub view: View,
-    /// Epoch.
-    pub epoch: u64,
-    /// Hash of the roster snapshot used to validate READY signatures.
-    pub roster_hash: Hash,
-    /// Merkle root of chunk digests for integrity proofs.
-    pub chunk_root: Hash,
-    /// Sender index within the active set.
-    pub sender: ValidatorIndex,
-    /// Signature authenticating the sender for this READY.
-    pub signature: Vec<u8>,
-}
-
-/// READY signature included with RBC DELIVER to seed quorum recovery.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
-pub struct RbcReadySignature {
-    /// Sender index within the active set.
-    pub sender: ValidatorIndex,
-    /// Signature authenticating the sender for this READY.
-    pub signature: Vec<u8>,
-}
-
-/// RBC DELIVER notification.
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
-pub struct RbcDeliver {
-    /// Subject block hash.
-    pub block_hash: HashOf<BlockHeader>,
-    /// Height.
-    pub height: Height,
-    /// View.
-    pub view: View,
-    /// Epoch.
-    pub epoch: u64,
-    /// Hash of the roster snapshot used to validate DELIVER signatures.
-    pub roster_hash: Hash,
-    /// Merkle root of chunk digests for integrity proofs.
-    pub chunk_root: Hash,
-    /// Sender index within the active set.
-    pub sender: ValidatorIndex,
-    /// Signature authenticating the sender for this DELIVER.
-    pub signature: Vec<u8>,
-    /// READY signatures observed by the sender for this session.
-    pub ready_signatures: Vec<RbcReadySignature>,
-}
-
-#[cfg(feature = "sumeragi-multiproof")]
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
-pub struct BlockMultiproof {
-    pub reads: Vec<ReadNode>,
-    pub read_keys: Vec<Vec<u8>>, // canonical bytes for keys
-    pub writes: Vec<WriteEntry>,
-    pub per_tx_read_index: Option<Vec<TxReadSpan>>,
-    pub proof_aux: Vec<u8>,
-}
-
-#[cfg(feature = "sumeragi-multiproof")]
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
-pub struct ReadNode {
-    /// Opaque encoding of a Verkle/SMT node needed for verification
-    pub node_bytes: Vec<u8>,
-}
-
-#[cfg(feature = "sumeragi-multiproof")]
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
-pub struct WriteEntry {
-    pub key: Vec<u8>,
-    pub value_bytes: Vec<u8>,
-    pub pre_version: u64,
-    pub new_version: u64,
-}
-
-#[cfg(feature = "sumeragi-multiproof")]
-#[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
-pub struct TxReadSpan {
-    /// start index (inclusive) into `BlockMultiproof::read_keys`
-    pub start: u32,
-    /// end index (exclusive)
-    pub end: u32,
-}
-
 // --- Helpers for Norito slice decoding bridges ---
 fn decode_from_slice_canonical<T>(bytes: &[u8]) -> Result<(T, usize), norito::core::Error>
 where
     T: DecodeAll + Encode,
 {
-    let mut slice: &[u8] = bytes;
-    let value = T::decode_all(&mut slice)
+    let _canonical_flags =
+        norito::core::DecodeFlagsGuard::enter(norito::core::default_encode_flags());
+    let (value, used) = norito::core::decode_field_prefix::<T>(bytes)
         .map_err(|e| norito::core::Error::Message(format!("codec decode error: {e}")))?;
     let canonical = value.encode();
-    if bytes.len() < canonical.len() {
+    if used != canonical.len() || bytes.len() < used {
         return Err(norito::core::Error::LengthMismatch);
     }
-    if bytes[..canonical.len()] != canonical {
+    if bytes[..used] != canonical {
         return Err(norito::core::Error::Message("payload mismatch".into()));
     }
-    Ok((value, canonical.len()))
+    Ok((value, used))
 }
-
 macro_rules! impl_decode_from_slice_via_codec {
     ($t:ty) => {
         impl<'a> norito::core::DecodeFromSlice<'a> for $t {
@@ -2452,518 +1216,26 @@ macro_rules! impl_decode_from_slice_via_codec {
         }
     };
 }
-
-impl_decode_from_slice_via_codec!(QcRef);
-impl_decode_from_slice_via_codec!(ConsensusBlockHeader);
-impl_decode_from_slice_via_codec!(Proposal);
-impl_decode_from_slice_via_codec!(QcVote);
-impl_decode_from_slice_via_codec!(QcAggregate);
-impl_decode_from_slice_via_codec!(Qc);
 impl_decode_from_slice_via_codec!(ExecKv);
 impl_decode_from_slice_via_codec!(ExecWitness);
-impl_decode_from_slice_via_codec!(Evidence);
-impl_decode_from_slice_via_codec!(EvidencePayload);
-impl_decode_from_slice_via_codec!(EvidenceKind);
 impl_decode_from_slice_via_codec!(ExecWitnessMsg);
-impl_decode_from_slice_via_codec!(VrfCommit);
-impl_decode_from_slice_via_codec!(VrfReveal);
-impl_decode_from_slice_via_codec!(Reconfig);
-impl_decode_from_slice_via_codec!(RbcInit);
-impl_decode_from_slice_via_codec!(RbcChunk);
-impl_decode_from_slice_via_codec!(RbcReady);
-impl_decode_from_slice_via_codec!(RbcReadySignature);
-impl_decode_from_slice_via_codec!(RbcDeliver);
-#[cfg(feature = "sumeragi-multiproof")]
-impl_decode_from_slice_via_codec!(BlockMultiproof);
-#[cfg(feature = "sumeragi-multiproof")]
-impl_decode_from_slice_via_codec!(ReadNode);
-#[cfg(feature = "sumeragi-multiproof")]
-impl_decode_from_slice_via_codec!(WriteEntry);
-#[cfg(feature = "sumeragi-multiproof")]
-impl_decode_from_slice_via_codec!(TxReadSpan);
 impl_decode_from_slice_via_codec!(ConsensusGenesisParams);
 impl_decode_from_slice_via_codec!(NposGenesisParams);
-impl_decode_from_slice_via_codec!(SumeragiMembershipStatus);
-impl_decode_from_slice_via_codec!(SumeragiLaneCommitment);
-impl_decode_from_slice_via_codec!(SumeragiDataspaceCommitment);
+impl_decode_from_slice_via_codec!(SumeragiNposDiagnostics);
+impl_decode_from_slice_via_codec!(SumeragiDiagnosticsStatus);
 impl_decode_from_slice_via_codec!(SumeragiRuntimeUpgradeHook);
 impl_decode_from_slice_via_codec!(SumeragiLaneGovernance);
-impl_decode_from_slice_via_codec!(SumeragiStatusWire);
-
-// Provide nicer `Debug` rendering for validator indices in test snapshots.
-impl fmt::Display for CertPhase {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            CertPhase::Prepare => "Prepare",
-            CertPhase::Commit => "Commit",
-            CertPhase::NewView => "NewView",
-        };
-        f.write_str(s)
-    }
-}
-
 impl<'a> norito::core::DecodeFromSlice<'a> for LaneSettlementReceipt {
     fn decode_from_slice(bytes: &'a [u8]) -> Result<(Self, usize), norito::core::Error> {
-        let mut input = bytes;
-        let value = <Self as DecodeAll>::decode_all(&mut input)?;
-        let consumed = bytes.len() - input.len();
-        Ok((value, consumed))
+        decode_from_slice_canonical(bytes)
     }
 }
+#[cfg(test)]
+#[path = "consensus_model_tests.rs"]
+mod tests;
 
 #[cfg(test)]
-mod tests {
-    use std::num::NonZeroU64;
+mod parameter_tests;
 
-    use iroha_crypto::{Algorithm, KeyPair, MerkleTree, SignatureOf};
-    use norito::core::DecodeFromSlice;
-
-    use super::*;
-
-    fn dummy_hash() -> HashOf<BlockHeader> {
-        HashOf::from_untyped_unchecked(Hash::prehashed([0u8; 32]))
-    }
-
-    fn sample_roster() -> Vec<PeerId> {
-        (0..3)
-            .map(|_| {
-                PeerId::new(
-                    KeyPair::random_with_algorithm(Algorithm::BlsNormal)
-                        .public_key()
-                        .clone(),
-                )
-            })
-            .collect()
-    }
-
-    fn roster_hash(roster: &[PeerId]) -> Hash {
-        Hash::new(roster.to_vec().encode())
-    }
-
-    fn sample_qc_ref() -> QcRef {
-        QcRef {
-            height: 4,
-            view: 1,
-            epoch: 1,
-            subject_block_hash: dummy_hash(),
-            phase: CertPhase::Prepare,
-        }
-    }
-
-    fn sample_consensus_header() -> ConsensusBlockHeader {
-        ConsensusBlockHeader {
-            parent_hash: dummy_hash(),
-            tx_root: Hash::new(b"tx_root"),
-            state_root: Hash::new(b"state_root"),
-            proposer: 1,
-            height: 6,
-            view: 3,
-            epoch: 1,
-            highest_qc: sample_qc_ref(),
-        }
-    }
-
-    fn sample_proposal() -> Proposal {
-        Proposal {
-            header: sample_consensus_header(),
-            payload_hash: Hash::new(b"payload"),
-        }
-    }
-
-    fn sample_reconfig() -> Reconfig {
-        let peers = (0..2)
-            .map(|_| PeerId::new(KeyPair::random().public_key().clone()))
-            .collect();
-        Reconfig {
-            new_roster: peers,
-            activation_height: 42,
-        }
-    }
-
-    fn sample_rbc_init() -> RbcInit {
-        let roster = sample_roster();
-        let roster_hash = roster_hash(&roster);
-        let chunk_digests = vec![[0x11; 32], [0x22; 32], [0x33; 32]];
-        let chunk_root = MerkleTree::<[u8; 32]>::from_hashed_leaves_sha256(chunk_digests.clone())
-            .root()
-            .map(Hash::from)
-            .expect("chunk root");
-        let block_header = BlockHeader::new(
-            NonZeroU64::new(6).expect("block height must be non-zero"),
-            None,
-            None,
-            None,
-            0,
-            3,
-        );
-        let leader_key = KeyPair::random_with_algorithm(Algorithm::BlsNormal);
-        let (_, leader_private) = leader_key.into_parts();
-        let leader_signature = BlockSignature::new(
-            0,
-            SignatureOf::from_hash(&leader_private, block_header.hash()),
-        );
-        RbcInit {
-            block_hash: block_header.hash(),
-            height: 6,
-            view: 3,
-            epoch: 1,
-            roster,
-            roster_hash,
-            total_chunks: 3,
-            encoding: RbcEncoding::Plain,
-            chunk_size_bytes: 128,
-            payload_size_bytes: 257,
-            data_shards: 0,
-            parity_shards: 0,
-            chunk_digests,
-            payload_hash: Hash::new(b"payload_hash"),
-            chunk_root,
-            block_header,
-            leader_signature,
-        }
-    }
-
-    fn sample_rbc_chunk() -> RbcChunk {
-        RbcChunk {
-            block_hash: dummy_hash(),
-            height: 6,
-            view: 3,
-            epoch: 1,
-            idx: 1,
-            bytes: vec![1, 2, 3, 4],
-        }
-    }
-
-    fn sample_rbc_init_request() -> RbcInitRequest {
-        RbcInitRequest {
-            block_hash: dummy_hash(),
-            height: 6,
-            view: 3,
-        }
-    }
-
-    fn sample_rbc_chunk_request() -> RbcChunkRequest {
-        RbcChunkRequest {
-            block_hash: dummy_hash(),
-            height: 6,
-            view: 3,
-            missing_indices: vec![0, 2, 5],
-        }
-    }
-
-    fn sample_rbc_ready() -> RbcReady {
-        let roster = sample_roster();
-        RbcReady {
-            block_hash: dummy_hash(),
-            height: 6,
-            view: 3,
-            epoch: 1,
-            roster_hash: roster_hash(&roster),
-            chunk_root: Hash::prehashed([0xAA; Hash::LENGTH]),
-            sender: 2,
-            signature: vec![0x10, 0x11],
-        }
-    }
-
-    fn sample_rbc_deliver() -> RbcDeliver {
-        let roster = sample_roster();
-        RbcDeliver {
-            block_hash: dummy_hash(),
-            height: 6,
-            view: 3,
-            epoch: 1,
-            roster_hash: roster_hash(&roster),
-            chunk_root: Hash::prehashed([0xAA; Hash::LENGTH]),
-            sender: 2,
-            signature: vec![0x21, 0x22],
-            ready_signatures: vec![RbcReadySignature {
-                sender: 1,
-                signature: vec![0x31, 0x32],
-            }],
-        }
-    }
-
-    fn sample_vrf_commit() -> VrfCommit {
-        VrfCommit {
-            epoch: 7,
-            commitment: [0xAB; 32],
-            signer: 5,
-        }
-    }
-
-    fn sample_vrf_reveal() -> VrfReveal {
-        VrfReveal {
-            epoch: 7,
-            reveal: [0xCD; 32],
-            signer: 5,
-        }
-    }
-
-    #[test]
-    fn qc_roundtrip_encode_decode() {
-        let roster = sample_roster();
-        let highest = sample_qc_ref();
-        let cert = Qc {
-            phase: CertPhase::NewView,
-            subject_block_hash: highest.subject_block_hash,
-            parent_state_root: Hash::prehashed([0u8; Hash::LENGTH]),
-            post_state_root: Hash::prehashed([0u8; Hash::LENGTH]),
-            height: highest.height,
-            view: 7,
-            epoch: 0,
-            mode_tag: PERMISSIONED_TAG.to_string(),
-            highest_qc: Some(highest),
-            validator_set_hash: HashOf::new(&roster),
-            validator_set_hash_version: 1,
-            validator_set: roster,
-            aggregate: QcAggregate {
-                signers_bitmap: vec![0xAA, 0x01],
-                bls_aggregate_signature: vec![1, 2, 3],
-            },
-        };
-        let bytes = cert.encode();
-        let dec = Qc::decode(&mut &bytes[..]).expect("decode certificate");
-        assert_eq!(cert, dec);
-    }
-
-    #[test]
-    fn exec_witness_roundtrip_codec() {
-        let w = ExecWitness {
-            reads: vec![ExecKv {
-                key: b"key:read".to_vec(),
-                value: b"value-pre".to_vec(),
-            }],
-            writes: vec![ExecKv {
-                key: b"key:write".to_vec(),
-                value: b"value-post".to_vec(),
-            }],
-            fastpq_transcripts: Vec::new(),
-            fastpq_batches: Vec::new(),
-        };
-        let bytes = w.encode();
-        let dec = ExecWitness::decode(&mut &bytes[..]).expect("decode witness");
-        assert_eq!(w, dec);
-    }
-
-    #[test]
-    fn rbc_repair_requests_roundtrip_codec() {
-        let init_request = sample_rbc_init_request();
-        let init_bytes = init_request.encode();
-        let init_decoded =
-            RbcInitRequest::decode(&mut &init_bytes[..]).expect("decode RBC init request");
-        assert_eq!(init_request, init_decoded);
-
-        let chunk_request = sample_rbc_chunk_request();
-        let chunk_bytes = chunk_request.encode();
-        let chunk_decoded =
-            RbcChunkRequest::decode(&mut &chunk_bytes[..]).expect("decode RBC chunk request");
-        assert_eq!(chunk_request, chunk_decoded);
-    }
-
-    #[test]
-    fn evidence_roundtrip_codec() {
-        let roster = sample_roster();
-        let ev = Evidence {
-            kind: EvidenceKind::InvalidQc,
-            payload: EvidencePayload::InvalidQc {
-                certificate: Qc {
-                    phase: CertPhase::Commit,
-                    subject_block_hash: dummy_hash(),
-                    parent_state_root: Hash::new(b"parent_root"),
-                    post_state_root: Hash::new(b"post_root"),
-                    height: 12,
-                    view: 3,
-                    epoch: 0,
-                    mode_tag: PERMISSIONED_TAG.to_string(),
-                    highest_qc: None,
-                    validator_set_hash: HashOf::new(&roster),
-                    validator_set_hash_version: 1,
-                    validator_set: roster,
-                    aggregate: QcAggregate {
-                        signers_bitmap: vec![0xFF],
-                        bls_aggregate_signature: vec![4, 5, 6],
-                    },
-                },
-                reason: "test".to_string(),
-            },
-        };
-        let bytes = ev.encode();
-        let dec = Evidence::decode(&mut &bytes[..]).expect("decode evidence");
-        assert_eq!(ev, dec);
-    }
-
-    #[test]
-    fn censorship_evidence_roundtrip_codec() {
-        let key_pair = KeyPair::random();
-        let payload = crate::transaction::TransactionSubmissionReceiptPayload {
-            tx_hash: HashOf::from_untyped_unchecked(Hash::prehashed([0xAA; 32])),
-            submitted_at_ms: 10,
-            submitted_at_height: 2,
-            signer: key_pair.public_key().clone(),
-        };
-        let receipt = crate::transaction::TransactionSubmissionReceipt::sign(payload, &key_pair);
-        let tx_hash = receipt.payload.tx_hash;
-        let ev = Evidence {
-            kind: EvidenceKind::Censorship,
-            payload: EvidencePayload::Censorship {
-                tx_hash,
-                receipts: vec![receipt],
-            },
-        };
-        let bytes = ev.encode();
-        let dec = Evidence::decode(&mut &bytes[..]).expect("decode censorship evidence");
-        assert_eq!(ev, dec);
-    }
-
-    #[test]
-    fn evidence_record_roundtrip() {
-        let ev = Evidence {
-            kind: EvidenceKind::DoublePrepare,
-            payload: EvidencePayload::DoubleVote {
-                v1: QcVote {
-                    phase: CertPhase::Prepare,
-                    block_hash: dummy_hash(),
-                    parent_state_root: Hash::prehashed([0u8; Hash::LENGTH]),
-                    post_state_root: Hash::prehashed([0u8; Hash::LENGTH]),
-                    height: 10,
-                    view: 1,
-                    epoch: 0,
-                    highest_qc: None,
-                    signer: 2,
-                    bls_sig: vec![],
-                },
-                v2: QcVote {
-                    phase: CertPhase::Prepare,
-                    block_hash: dummy_hash(),
-                    parent_state_root: Hash::prehashed([0u8; Hash::LENGTH]),
-                    post_state_root: Hash::prehashed([0u8; Hash::LENGTH]),
-                    height: 10,
-                    view: 1,
-                    epoch: 0,
-                    highest_qc: None,
-                    signer: 2,
-                    bls_sig: vec![],
-                },
-            },
-        };
-        let rec = EvidenceRecord {
-            evidence: ev,
-            recorded_at_height: 11,
-            recorded_at_view: 2,
-            recorded_at_ms: 1_689_000,
-            penalty_applied: false,
-            penalty_cancelled: false,
-            penalty_cancelled_at_height: None,
-            penalty_applied_at_height: None,
-        };
-        let bytes = rec.encode();
-        let dec = EvidenceRecord::decode(&mut &bytes[..]).expect("decode evidence record");
-        assert_eq!(rec, dec);
-    }
-
-    #[test]
-    fn rbc_ready_decode_from_slice_matches_encode() {
-        let ready = RbcReady {
-            block_hash: dummy_hash(),
-            height: 5,
-            view: 1,
-            epoch: 0,
-            roster_hash: Hash::prehashed([0xAA; Hash::LENGTH]),
-            chunk_root: Hash::prehashed([0u8; Hash::LENGTH]),
-            sender: 2,
-            signature: vec![9, 9, 9],
-        };
-        let canonical = ready.encode();
-        let (decoded, used) =
-            RbcReady::decode_from_slice(&canonical).expect("decode_from_slice ready");
-        assert_eq!(ready, decoded);
-        assert_eq!(used, canonical.len());
-    }
-
-    #[test]
-    fn proposal_roundtrip_codec() {
-        let prop = sample_proposal();
-        let bytes = prop.encode();
-        let dec = Proposal::decode(&mut &bytes[..]).expect("decode proposal");
-        assert_eq!(prop, dec);
-    }
-
-    #[test]
-    fn qc_vote_roundtrip_codec_and_decode_from_slice() {
-        let vote = QcVote {
-            phase: CertPhase::Commit,
-            block_hash: dummy_hash(),
-            parent_state_root: Hash::new(b"parent_root"),
-            post_state_root: Hash::new(b"post_root"),
-            height: 7,
-            view: 2,
-            epoch: 0,
-            highest_qc: None,
-            signer: 3,
-            bls_sig: vec![0x01, 0x02],
-        };
-        let bytes = vote.encode();
-        let dec = QcVote::decode(&mut &bytes[..]).expect("decode qc vote");
-        assert_eq!(vote, dec);
-        let (slice_dec, used) =
-            QcVote::decode_from_slice(&bytes).expect("decode_from_slice qc vote");
-        assert_eq!(vote, slice_dec);
-        assert_eq!(used, bytes.len());
-    }
-
-    #[test]
-    fn vrf_commit_roundtrip_codec() {
-        let commit = sample_vrf_commit();
-        let bytes = commit.encode();
-        let dec = VrfCommit::decode(&mut &bytes[..]).expect("decode vrf commit");
-        assert_eq!(commit, dec);
-    }
-
-    #[test]
-    fn vrf_reveal_roundtrip_codec() {
-        let reveal = sample_vrf_reveal();
-        let bytes = reveal.encode();
-        let dec = VrfReveal::decode(&mut &bytes[..]).expect("decode vrf reveal");
-        assert_eq!(reveal, dec);
-    }
-
-    #[test]
-    fn reconfig_roundtrip_codec() {
-        let reconfig = sample_reconfig();
-        let bytes = reconfig.encode();
-        let dec = Reconfig::decode(&mut &bytes[..]).expect("decode reconfig");
-        assert_eq!(reconfig, dec);
-    }
-
-    #[test]
-    fn rbc_init_roundtrip_codec() {
-        let init = sample_rbc_init();
-        let bytes = init.encode();
-        let dec = RbcInit::decode(&mut &bytes[..]).expect("decode rbc init");
-        assert_eq!(init, dec);
-    }
-
-    #[test]
-    fn rbc_chunk_roundtrip_codec() {
-        let chunk = sample_rbc_chunk();
-        let bytes = chunk.encode();
-        let dec = RbcChunk::decode(&mut &bytes[..]).expect("decode rbc chunk");
-        assert_eq!(chunk, dec);
-    }
-
-    #[test]
-    fn rbc_ready_roundtrip_codec() {
-        let ready = sample_rbc_ready();
-        let bytes = ready.encode();
-        let dec = RbcReady::decode(&mut &bytes[..]).expect("decode rbc ready");
-        assert_eq!(ready, dec);
-    }
-
-    #[test]
-    fn rbc_deliver_roundtrip_codec() {
-        let deliver = sample_rbc_deliver();
-        let bytes = deliver.encode();
-        let dec = RbcDeliver::decode(&mut &bytes[..]).expect("decode rbc deliver");
-        assert_eq!(deliver, dec);
-    }
-}
+#[cfg(test)]
+mod captured_consensus_schema_tests;

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { createServer } from "node:net";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
-  ToriiClient,
+  LocalSigningContext,
+  NetworkId,
+  ToriiClient as BaseToriiClient,
   ValidationErrorCode,
   canonicalRequestSignatureMessage,
   generateKeyPair,
@@ -11,258 +13,238 @@ import {
 } from "../src/index.js";
 import { AccountAddress } from "../src/address.js";
 
-test("ToriiClient attaches canonical signing headers for app endpoints", async () => {
+const AUTH_ALIAS = "operator-1@hbl.sbp";
+const NETWORK_ID = NetworkId.fromBytes(Buffer.alloc(32, 0xa5));
+const LOCAL_SIGNING_CONTEXT = new LocalSigningContext(NETWORK_ID, 753);
+
+class ToriiClient extends BaseToriiClient {
+  constructor(baseUrl, options = {}) {
+    super(baseUrl, { localSigningContext: LOCAL_SIGNING_CONTEXT, ...options });
+  }
+}
+
+test("ToriiClient emits an exact ASCII alias credential and a verifiable signature", async () => {
   const captured = [];
   const fetchImpl = async (url, init) => {
     captured.push({ url, init });
-    return new Response(JSON.stringify({ items: [], total: 0 }), {
+    return new Response(JSON.stringify({ items: [], next_cursor: null }), {
       status: 200,
       headers: { "content-type": "application/json" },
     });
   };
-  markFetchSupportsRawUtf8Headers(fetchImpl);
-  const client = new ToriiClient("https://localhost:8080", {
-    fetchImpl,
-  });
-  const { privateKey, publicKey } = generateKeyPair({ seed: Buffer.alloc(32, 9) });
-  const accountId = AccountAddress.fromAccount({ publicKey }).toI105(369);
+  const client = new ToriiClient("https://localhost:8080", { fetchImpl });
+  const { privateKey, publicKey } = generateKeyPair({ algorithm: "ed25519", seed: Buffer.alloc(32, 9) });
+  const targetAccountId = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105(369);
 
-  await client.listAccountAssets(accountId, {
-    canonicalAuth: { accountId, privateKey },
-    limit: 1,
-  });
+  await client.accountAssets(targetAccountId).list(
+    { limit: 1 },
+    { canonicalAuth: { accountId: AUTH_ALIAS, privateKey } },
+  );
 
   assert.equal(captured.length, 1);
   const { url, init } = captured[0];
-  assert.equal(init.headers["X-Iroha-Account"], accountId);
-  assert.deepEqual(init.__irohaRawUtf8Headers, {
-    "X-Iroha-Account": accountId,
-  });
-  const signatureB64 = init.headers["X-Iroha-Signature"];
-  assert.ok(typeof signatureB64 === "string" && signatureB64.length > 0);
-  const timestampMs = Number(init.headers["X-Iroha-Timestamp-Ms"]);
-  const nonce = init.headers["X-Iroha-Nonce"];
-  assert.ok(Number.isFinite(timestampMs));
-  assert.ok(typeof nonce === "string" && nonce.length > 0);
+  assert.equal(init.headers["X-Iroha-Account"], AUTH_ALIAS);
+  const retiredRawHeaderInitKey = ["__iroha", "RawUtf8Headers"].join("");
+  assert.equal(Object.hasOwn(init, retiredRawHeaderInitKey), false);
+  assert.deepEqual(Object.keys(init).sort(), [
+    "body",
+    "headers",
+    "method",
+    "redirect",
+    "signal",
+  ]);
+  assert.equal(init.redirect, "error");
 
   const parsed = new URL(url);
+  const timestampMs = Number(init.headers["X-Iroha-Timestamp-Ms"]);
+  const nonce = init.headers["X-Iroha-Nonce"];
   const message = canonicalRequestSignatureMessage({
+    networkId: NETWORK_ID,
     method: init.method,
     path: parsed.pathname,
     query: parsed.search ? parsed.search.slice(1) : "",
-    body: "",
+    body: init.body,
     timestampMs,
     nonce,
   });
-  const signature = Buffer.from(signatureB64, "base64");
-  assert.ok(verifyEd25519(message, signature, publicKey));
+  const signature = Buffer.from(init.headers["X-Iroha-Signature"], "base64");
+  assert.equal(verifyEd25519(message, signature, publicKey), true);
 });
 
-test("ToriiClient canonical auth uses raw Node transport for UTF-8 account headers", async (t) => {
-  const { privateKey, publicKey } = generateKeyPair({ seed: Buffer.alloc(32, 10) });
-  const accountId = AccountAddress.fromAccount({ publicKey }).toI105(369);
-  const requests = [];
-  const server = createServer({ allowHalfOpen: true }, (socket) => {
-    const chunks = [];
-    let responded = false;
-    const tryRespond = () => {
-      if (responded) {
-        return;
-      }
-      const request = Buffer.concat(chunks);
-      const headerTerminator = request.indexOf(Buffer.from("\r\n\r\n", "ascii"));
-      if (headerTerminator === -1) {
-        return;
-      }
-      const headerBlock = request.subarray(0, headerTerminator).toString("latin1");
-      const contentLengthMatch = /(?:^|\r\n)content-length:\s*(\d+)/iu.exec(headerBlock);
-      const contentLength = contentLengthMatch ? Number.parseInt(contentLengthMatch[1], 10) : 0;
-      const totalLength = headerTerminator + 4 + contentLength;
-      if (request.length < totalLength) {
-        return;
-      }
-      responded = true;
-      requests.push(request.subarray(0, totalLength));
-      const responseBody = Buffer.from(
-        JSON.stringify({
-          session_id: "sess_utf8",
-          account_id: accountId,
-          exit_class: "standard",
-          relay_endpoint: "/dns/torii.exit.example/udp/9443/quic",
-          lease_secs: 600,
-          expires_at_ms: 1_700_000_000_000,
-          connected_at_ms: 1_699_999_400_000,
-          meter_family: "soranet.vpn.standard",
-          route_pushes: [],
-          excluded_routes: [],
-          dns_servers: ["1.1.1.1"],
-          tunnel_addresses: ["10.208.0.2/32"],
-          mtu_bytes: 1280,
-          helper_ticket_hex: "ab".repeat(32),
-          bytes_in: 123,
-          bytes_out: 456,
-          status: "active",
-        }),
-        "utf8",
-      );
-      socket.end(
-        Buffer.concat([
-          Buffer.from(
-            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
-            "ascii",
-          ),
-          Buffer.from(responseBody.length.toString(16), "ascii"),
-          Buffer.from("\r\n", "ascii"),
-          responseBody,
-          Buffer.from("\r\n0\r\n\r\n", "ascii"),
-        ]),
-      );
-    };
-    socket.on("data", (chunk) => {
-      chunks.push(Buffer.from(chunk));
-      tryRespond();
+test("ToriiClient transports an exact canonical I105 credential as canonical hex", async () => {
+  const captured = [];
+  const fetchImpl = async (url, init) => {
+    captured.push({ url, init });
+    return new Response(JSON.stringify({ items: [], next_cursor: null }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
     });
-  });
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
-  });
-  t.after(
-    () =>
-      new Promise((resolve, reject) => {
-        server.close((error) => {
-          if (error) {
-            reject(error);
-            return;
-          }
-          resolve();
-        });
-      }),
-  );
-  const address = server.address();
-  assert(address && typeof address === "object");
-  let fetchCalled = false;
-  const client = new ToriiClient(`http://127.0.0.1:${address.port}`, {
-    allowInsecure: true,
-    fetchImpl: async () => {
-      fetchCalled = true;
-      throw new Error("fetch should not run");
-    },
-  });
+  };
+  const client = new ToriiClient("https://localhost:8080", { fetchImpl });
+  const { privateKey, publicKey } = generateKeyPair({ algorithm: "ed25519", seed: Buffer.alloc(32, 10) });
+  const accountId = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105(369);
 
-  const session = await client.createVpnSession(
-    { exitClass: "standard" },
+  await client.accountAssets(accountId).list(
+    { limit: 1 },
     { canonicalAuth: { accountId, privateKey } },
   );
 
-  assert.equal(fetchCalled, false);
-  assert.equal(requests.length, 1);
-  const request = requests[0];
-  assert.ok(
-    request.includes(Buffer.from(`X-Iroha-Account: ${accountId}\r\n`, "utf8")),
-    "expected raw request to carry the UTF-8 account header bytes",
+  assert.equal(captured.length, 1);
+  assert.equal(
+    captured[0].init.headers["X-Iroha-Account"],
+    AccountAddress.parseEncoded(accountId).address.canonicalHex(),
   );
-  assert.ok(
-    request.includes(Buffer.from("X-Iroha-Signature: ", "ascii")),
-    "expected canonical signature header on the raw request",
-  );
-  const headerTerminator = request.indexOf(Buffer.from("\r\n\r\n", "ascii"));
-  assert.notEqual(headerTerminator, -1);
-  assert.deepEqual(
-    JSON.parse(request.subarray(headerTerminator + 4).toString("utf8")),
-    { exit_class: "standard" },
-  );
-  assert.equal(session.sessionId, "sess_utf8");
-  assert.equal(session.accountId, accountId);
 });
 
-test("ToriiClient canonical auth rejects UTF-8 account headers when no supported transport is available", async () => {
-  const client = new ToriiClient("wss://localhost:8080", {
-    fetchImpl: async () =>
-      new Response(JSON.stringify({ items: [], total: 0 }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
-  });
-  const { privateKey, publicKey } = generateKeyPair({ seed: Buffer.alloc(32, 11) });
-  const accountId = AccountAddress.fromAccount({ publicKey }).toI105();
+test("ToriiClient rejects every noncanonical canonical-auth credential before fetch", async () => {
+  let fetchCalls = 0;
+  const fetchImpl = async () => {
+    fetchCalls += 1;
+    throw new Error("fetch must not run for invalid canonical auth");
+  };
+  const client = new ToriiClient("https://localhost:8080", { fetchImpl });
+  const { privateKey, publicKey } = generateKeyPair({ algorithm: "ed25519", seed: Buffer.alloc(32, 11) });
+  const targetAccountId = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105();
+  const invalidCredentials = [
+    ` ${AUTH_ALIAS}`,
+    `${AUTH_ALIAS} `,
+    "Operator-1@hbl.sbp",
+    "operator-1@HBL.SBP",
+    "opérator-1@hbl.sbp",
+    "operator-1%40hbl.sbp",
+    Buffer.from(AUTH_ALIAS, "utf8").toString("base64"),
+  ];
 
-  await assert.rejects(
-    () =>
-      client.listAccountAssets(accountId, {
-        canonicalAuth: { accountId, privateKey },
-        limit: 1,
-      }),
-    (error) =>
-      error?.name === "ValidationError" &&
-      error?.code === ValidationErrorCode.INVALID_OBJECT &&
-      error?.path === "canonicalAuth.accountId" &&
-      /raw utf-8 header support/i.test(error.message),
-  );
+  for (const accountId of invalidCredentials) {
+    await assert.rejects(
+      () =>
+        client.accountAssets(targetAccountId).list(
+          { limit: 1 },
+          { canonicalAuth: { accountId, privateKey } },
+        ),
+      (error) =>
+        error?.name === "ValidationError" &&
+        error?.code === ValidationErrorCode.INVALID_OBJECT &&
+        error?.path === "canonicalAuth.accountId" &&
+        /exact canonical I105 account or ASCII account alias/u.test(error.message),
+      accountId,
+    );
+  }
+  assert.equal(fetchCalls, 0);
 });
 
 test("ToriiClient canonical auth accepts byte-array private keys", async () => {
   const captured = [];
   const fetchImpl = async (url, init) => {
     captured.push({ url, init });
-    return new Response(JSON.stringify({ items: [], total: 0 }), {
+    return new Response(JSON.stringify({ items: [], next_cursor: null }), {
       status: 200,
       headers: { "content-type": "application/json" },
     });
   };
-  markFetchSupportsRawUtf8Headers(fetchImpl);
-  const client = new ToriiClient("https://localhost:8080", {
-    fetchImpl,
-  });
-  const { privateKey, publicKey } = generateKeyPair({ seed: Buffer.alloc(32, 3) });
-  const accountId = AccountAddress.fromAccount({ publicKey }).toI105();
+  const client = new ToriiClient("https://localhost:8080", { fetchImpl });
+  const { privateKey, publicKey } = generateKeyPair({ algorithm: "ed25519", seed: Buffer.alloc(32, 3) });
+  const targetAccountId = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105();
 
-  await client.listAccountAssets(accountId, {
-    canonicalAuth: { accountId, privateKey: Array.from(privateKey) },
-    limit: 1,
-  });
+  await client.accountAssets(targetAccountId).list(
+    { limit: 1 },
+    { canonicalAuth: { accountId: AUTH_ALIAS, privateKey: Array.from(privateKey) } },
+  );
 
   assert.equal(captured.length, 1);
-  const { url, init } = captured[0];
-  const parsed = new URL(url);
-  const timestampMs = Number(init.headers["X-Iroha-Timestamp-Ms"]);
-  const nonce = init.headers["X-Iroha-Nonce"];
-  assert.ok(Number.isFinite(timestampMs));
-  assert.ok(typeof nonce === "string" && nonce.length > 0);
-  const message = canonicalRequestSignatureMessage({
-    method: init.method,
-    path: parsed.pathname,
-    query: parsed.search ? parsed.search.slice(1) : "",
-    body: "",
-    timestampMs,
-    nonce,
+  assert.equal(captured[0].init.headers["X-Iroha-Account"], AUTH_ALIAS);
+});
+
+test("ToriiClient uses its configured signer for optional account reads", async () => {
+  const captured = [];
+  const fetchImpl = async (url, init) => {
+    captured.push({ url: new URL(url), init });
+    return new Response(JSON.stringify({ items: [], next_cursor: null }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  const privateKey = Buffer.alloc(32, 12);
+  const targetAccountId = "target-1@hbl.sbp";
+  const client = new ToriiClient("https://localhost:8080", {
+    fetchImpl,
+    canonicalRequestAuth: { accountId: AUTH_ALIAS, privateKey },
   });
-  const signature = Buffer.from(init.headers["X-Iroha-Signature"], "base64");
-  assert.ok(verifyEd25519(message, signature, publicKey));
+
+  await client.accountAssets(targetAccountId).list();
+  await client.accountTransactions(targetAccountId).list();
+  await client.accountPermissions(targetAccountId).list();
+
+  assert.deepEqual(
+    captured.map(({ url }) => url.pathname),
+    [
+      `/v1/accounts/${encodeURIComponent(targetAccountId)}/assets/query`,
+      `/v1/accounts/${encodeURIComponent(targetAccountId)}/transactions/query`,
+      `/v1/accounts/${encodeURIComponent(targetAccountId)}/permissions/query`,
+    ],
+  );
+  for (const { init } of captured) {
+    assert.equal(init.headers["X-Iroha-Account"], AUTH_ALIAS);
+    assert.ok(init.headers["X-Iroha-Signature"]);
+    assert.ok(init.headers["X-Iroha-Timestamp-Ms"]);
+    assert.ok(init.headers["X-Iroha-Nonce"]);
+    assert.equal(init.redirect, "error");
+  }
+});
+
+test("ToriiClient permits explicit anonymous optional account reads", async () => {
+  const captured = [];
+  const fetchImpl = async (url, init) => {
+    captured.push({ url: new URL(url), init });
+    return new Response(JSON.stringify({ items: [], next_cursor: null }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  const privateKey = Buffer.alloc(32, 13);
+  const targetAccountId = "target-2@hbl.sbp";
+  const client = new ToriiClient("https://localhost:8080", {
+    fetchImpl,
+    canonicalRequestAuth: { accountId: AUTH_ALIAS, privateKey },
+  });
+
+  await client.accountAssets(targetAccountId).list({}, { canonicalAuth: null });
+  await client.accountTransactions(targetAccountId).list({}, { canonicalAuth: null });
+  await client.accountPermissions(targetAccountId).list({}, { canonicalAuth: null });
+
+  assert.equal(captured.length, 3);
+  for (const { init } of captured) {
+    assert.equal(init.headers["X-Iroha-Account"], undefined);
+    assert.equal(init.headers["X-Iroha-Signature"], undefined);
+    assert.equal(init.headers["X-Iroha-Timestamp-Ms"], undefined);
+    assert.equal(init.headers["X-Iroha-Nonce"], undefined);
+    assert.equal(init.redirect, undefined);
+  }
 });
 
 test("ToriiClient canonical auth rejects non-byte private key arrays", async () => {
   const client = new ToriiClient("https://localhost:8080", {
-    fetchImpl: async () =>
-      new Response(JSON.stringify({ items: [], total: 0 }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }),
+    fetchImpl: async () => {
+      throw new Error("fetch must not run");
+    },
   });
-  const { publicKey } = generateKeyPair({ seed: Buffer.alloc(32, 7) });
-  const accountId = AccountAddress.fromAccount({ publicKey }).toI105();
+  const { publicKey } = generateKeyPair({ algorithm: "ed25519", seed: Buffer.alloc(32, 7) });
+  const targetAccountId = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey }).toI105();
 
   await assert.rejects(
     () =>
-      client.listAccountAssets(accountId, {
-        canonicalAuth: { accountId, privateKey: [256] },
-        limit: 1,
-      }),
-    (error) => error?.name === "ValidationError" && /privateKey\[0\]/i.test(error.message),
+      client.accountAssets(targetAccountId).list(
+        { limit: 1 },
+        { canonicalAuth: { accountId: AUTH_ALIAS, privateKey: [256] } },
+      ),
+    (error) => error?.name === "ValidationError" && /privateKey\[0\]/u.test(error.message),
   );
 });
 
-function markFetchSupportsRawUtf8Headers(fetchImpl) {
-  fetchImpl.__irohaSupportsRawUtf8Headers = true;
-  return fetchImpl;
-}
+test("ToriiClient canonical auth has no raw-header or socket transport escape hatch", () => {
+  const source = readFileSync(new URL("../src/toriiClient.js", import.meta.url), "utf8");
+  assert.equal(source.includes(["__iroha", "RawUtf8Headers"].join("")), false);
+  assert.equal(source.includes(["__iroha", "SupportsRawUtf8Headers"].join("")), false);
+  assert.doesNotMatch(source, /node:(?:net|tls)/u);
+  assert.equal(source.includes(["performNode", "RawUtf8Request"].join("")), false);
+});

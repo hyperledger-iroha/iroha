@@ -11,57 +11,62 @@ on:
           - profiling
           - glibc
           - alpine
-          - iroha3-taira
         default: glibc
       checkout_ref:
         description: "The branch, tag or SHA to checkout"
         required: true
         type: string
         default: main
-      tag_suffix:
-        description: "Optional image tag suffix for the Taira image. Defaults to the checked-out short SHA."
-        required: false
-        type: string
-      push_latest:
-        description: "Also push the rolling `taira-latest` tags for the Taira image"
-        required: false
-        type: boolean
-        default: false
 
 env:
-  DEFAULTS_DIR: defaults
-  WASM_TARGET_DIR: wasm/target/prebuilt
+  IROHA_CI_IMAGE: ${{ vars.IROHA_CI_IMAGE }}
+  IROHA_RUST_BUILDER_IMAGE: ${{ vars.IROHA_RUST_BUILDER_IMAGE }}
+  IROHA_RUNTIME_IMAGE: ${{ vars.IROHA_RUNTIME_IMAGE }}
+  IROHA_MUSL_BUILDER_IMAGE: ${{ vars.IROHA_MUSL_BUILDER_IMAGE }}
+  IROHA_MUSL_RUNTIME_IMAGE: ${{ vars.IROHA_MUSL_RUNTIME_IMAGE }}
 
 jobs:
-  build_wasm_libs:
-    if: ${{ inputs.image_type != 'iroha3-taira' }}
+  ci_image:
+    uses: ./.github/workflows/ci_image_preflight.yml
+    permissions:
+      contents: read
+
+  release-feature-graph:
     runs-on: ubuntu-latest
-    container:
-      image: hyperledger/iroha2-ci:nightly-2025-05-08
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.event.inputs.checkout_ref }}
-      - name: Build wasm libs
-        run: ./scripts/build_wasm.sh libs
-      - name: Upload wasm libs to reuse in other jobs
-        uses: actions/upload-artifact@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f
         with:
-          name: wasm-libs
-          path: ${{ env.WASM_TARGET_DIR }}/libs
-          retention-days: 1
+          toolchain: 1.99.1
+      - name: Enforce reviewed shipping feature graphs
+        run: python3 -I -S scripts/check_release_feature_graph.py
 
   image:
-    needs: build_wasm_libs
-    if: ${{ inputs.image_type != 'iroha3-taira' }}
+    needs: [release-feature-graph, ci_image]
     runs-on: [self-hosted, Linux, iroha2]
     container:
-      image: hyperledger/iroha2-ci:nightly-2025-05-08
+      image: ${{ needs.ci_image.outputs.image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.event.inputs.checkout_ref }}
+      - name: Validate digest-pinned Docker base images
+        run: |
+          python3 scripts/validate_release_image_bases.py \
+            --builder "$IROHA_RUST_BUILDER_IMAGE" \
+            --runtime "$IROHA_RUNTIME_IMAGE"
+          python3 scripts/validate_release_image_bases.py \
+            --builder "$IROHA_CI_IMAGE" \
+            --runtime "$IROHA_CI_IMAGE"
+      - name: Validate digest-pinned musl base images
+        if: ${{ inputs.image_type == 'alpine' }}
+        run: |
+          python3 scripts/validate_release_image_bases.py \
+            --builder "$IROHA_MUSL_BUILDER_IMAGE" \
+            --runtime "$IROHA_MUSL_RUNTIME_IMAGE"
       - name: Resolve checkout metadata
         id: checkout_meta
         shell: bash
@@ -71,19 +76,12 @@ jobs:
           if git_tag="$(git describe --tags --exact-match 2>/dev/null)"; then
             echo "tag=$git_tag" >>"$GITHUB_OUTPUT"
           fi
-      - name: Download wasm libs
-        uses: actions/download-artifact@v4
-        with:
-          name: wasm-libs
-          path: ${{ env.DEFAULTS_DIR }}/libs
-      - name: Move the default executor
-        run: mv ${{ env.DEFAULTS_DIR }}/libs/default_executor.wasm ${{ env.DEFAULTS_DIR }}/executor.wasm
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Login to Soramitsu Harbor
-        uses: docker/login-action@v3
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6
         with:
           registry: docker.soramitsu.co.jp
           username: ${{ secrets.HARBOR_USERNAME }}
@@ -91,19 +89,21 @@ jobs:
       - name: Set up Docker Buildx
         id: buildx
         if: always()
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
         with:
-          version: latest
-          install: true
+          version: v0.34.1
 
       # glibc
       - name: Build and push iroha:glibc image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         if: ${{ inputs.image_type == 'glibc' }}
         with:
           push: true
-          tags: docker.soramitsu.co.jp/iroha2/iroha:glibc-${{ steps.checkout_meta.outputs.sha }}
+          tags: docker.soramitsu.co.jp/iroha3/iroha:glibc-${{ steps.checkout_meta.outputs.sha }}
           labels: commit=${{ steps.checkout_meta.outputs.sha }}
+          build-args: |
+            "IROHA_RUST_BUILDER_IMAGE=${{ env.IROHA_RUST_BUILDER_IMAGE }}"
+            "IROHA_RUNTIME_IMAGE=${{ env.IROHA_RUNTIME_IMAGE }}"
           context: .
 
       # Profiling
@@ -121,13 +121,15 @@ jobs:
           TAG=${RELEASE_VERSION#$PREFIX}
           echo "TAG=$TAG" >>$GITHUB_ENV
       - name: Build and push iroha:profiling-tag-sha image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         if: ${{ inputs.image_type == 'profiling' }}
         with:
           push: true
-          tags: docker.soramitsu.co.jp/iroha2/iroha:profiling-${{ env.TAG }}-${{ steps.checkout_meta.outputs.sha }}
+          tags: docker.soramitsu.co.jp/iroha3/iroha:profiling-${{ env.TAG }}-${{ steps.checkout_meta.outputs.sha }}
           labels: commit=${{ steps.checkout_meta.outputs.sha }}
           build-args: |
+            "IROHA_RUST_BUILDER_IMAGE=${{ env.IROHA_RUST_BUILDER_IMAGE }}"
+            "IROHA_RUNTIME_IMAGE=${{ env.IROHA_RUNTIME_IMAGE }}"
             "PROFILE=profiling"
             "RUSTFLAGS=-C force-frame-pointers=on"
             "FEATURES=profiling"
@@ -137,161 +139,13 @@ jobs:
       # Alpine (difference from glibc is the use of Dockerfile.musl)
       - name: Build and push iroha:alpine-sha image
         if: ${{ inputs.image_type == 'alpine' }}
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
           push: true
-          tags: docker.soramitsu.co.jp/iroha2/iroha:alpine-${{ steps.checkout_meta.outputs.sha }}
+          tags: docker.soramitsu.co.jp/iroha3/iroha:alpine-${{ steps.checkout_meta.outputs.sha }}
           labels: commit=${{ steps.checkout_meta.outputs.sha }}
           file: Dockerfile.musl
-          context: .
-
-  taira_image:
-    if: ${{ inputs.image_type == 'iroha3-taira' }}
-    runs-on: ubuntu-latest
-    container:
-      image: hyperledger/iroha2-ci:nightly-2025-05-08
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.checkout_ref }}
-
-      - name: Resolve checkout metadata
-        id: checkout_meta
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
-          echo "short_sha=$(git rev-parse --short=12 HEAD)" >>"$GITHUB_OUTPUT"
-
-      - name: Login to DockerHub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Login to Soramitsu Harbor
-        id: harbor_login
-        continue-on-error: true
-        uses: docker/login-action@v3
-        with:
-          registry: docker.soramitsu.co.jp
-          username: ${{ secrets.HARBOR_USERNAME }}
-          password: ${{ secrets.HARBOR_TOKEN }}
-
-      - name: Set up Docker Buildx
-        id: buildx
-        uses: docker/setup-buildx-action@v3
-        with:
-          version: latest
-          install: true
-
-      - name: Resolve Taira image tags
-        id: tags
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          raw_suffix="${{ inputs.tag_suffix }}"
-          if [[ -z "$raw_suffix" ]]; then
-            raw_suffix="${{ steps.checkout_meta.outputs.short_sha }}"
-          fi
-
-          suffix="$(printf '%s' "$raw_suffix" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._-]+/-/g; s/^-+//; s/-+$//')"
-          if [[ -z "$suffix" ]]; then
-            echo "resolved tag suffix is empty" >&2
-            exit 1
-          fi
-
-          {
-            echo "dockerhub_tags<<EOF"
-            echo "hyperledger/iroha:taira-$suffix"
-            if [[ "${{ inputs.push_latest }}" == "true" ]]; then
-              echo "hyperledger/iroha:taira-latest"
-            fi
-            echo "EOF"
-            echo "harbor_tags<<EOF"
-            echo "docker.soramitsu.co.jp/iroha3/iroha:taira-$suffix"
-            if [[ "${{ inputs.push_latest }}" == "true" ]]; then
-              echo "docker.soramitsu.co.jp/iroha3/iroha:taira-latest"
-            fi
-            echo "EOF"
-          } >>"$GITHUB_OUTPUT"
-
-      - name: Build local Taira smoke image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          load: true
-          tags: local/taira-validator:smoke
           build-args: |
-            "CONFIG_PROFILE=taira"
-            "FEATURES=embedded-soracloud-runtime"
-            "CARGO_BUILD_JOBS=1"
-            "BINARIES=irohad"
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Smoke Taira image default entrypoint
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cid="$(docker run -d --rm \
-            --name taira-validator-smoke \
-            -e IROHA_TAIRA_GENESIS=/config/genesis.json \
-            -v "$PWD/defaults/kagami/iroha3-taira/config.toml:/config/config.toml:ro" \
-            -v "$PWD/defaults/kagami/iroha3-taira/genesis.json:/config/genesis.json:ro" \
-            local/taira-validator:smoke)"
-
-          cleanup() {
-            local status=$?
-            if [[ $status -ne 0 ]]; then
-              docker logs "$cid" || true
-            fi
-            docker stop "$cid" >/dev/null || true
-            return $status
-          }
-          trap cleanup EXIT
-
-          for _ in $(seq 1 60); do
-            if docker exec "$cid" curl -fsS http://127.0.0.1:8080/v1/mcp >/dev/null; then
-              exit 0
-            fi
-            sleep 1
-          done
-
-          echo "timed out waiting for /v1/mcp on smoke container" >&2
-          exit 1
-
-      - name: Build and push Taira validator image to Docker Hub
-        uses: docker/build-push-action@v6
-        with:
+            "IROHA_MUSL_BUILDER_IMAGE=${{ env.IROHA_MUSL_BUILDER_IMAGE }}"
+            "IROHA_MUSL_RUNTIME_IMAGE=${{ env.IROHA_MUSL_RUNTIME_IMAGE }}"
           context: .
-          push: true
-          tags: ${{ steps.tags.outputs.dockerhub_tags }}
-          labels: commit=${{ steps.checkout_meta.outputs.sha }}
-          build-args: |
-            "CONFIG_PROFILE=taira"
-            "FEATURES=embedded-soracloud-runtime"
-            "CARGO_BUILD_JOBS=1"
-            "BINARIES=irohad"
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-      - name: Build and push Taira validator image to Harbor
-        if: ${{ steps.harbor_login.outcome == 'success' }}
-        continue-on-error: true
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: ${{ steps.tags.outputs.harbor_tags }}
-          labels: commit=${{ steps.checkout_meta.outputs.sha }}
-          build-args: |
-            "CONFIG_PROFILE=taira"
-            "FEATURES=embedded-soracloud-runtime"
-            "CARGO_BUILD_JOBS=1"
-            "BINARIES=irohad"
-          cache-from: type=gha
-          cache-to: type=gha,mode=max

@@ -1,10 +1,13 @@
 package org.hyperledger.iroha.android.client;
 
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import org.hyperledger.iroha.android.address.PublicKeyCodec;
 
 /** Minimal JSON parser for RAM-LFE program-policy, execute, and verify payloads. */
 public final class RamLfeJsonParser {
@@ -22,42 +25,52 @@ public final class RamLfeJsonParser {
           expectObject(itemValues.get(i), "ram-lfe program policy list.items[" + i + "]");
       items.add(
           new RamLfeProgramPolicySummary(
-              requiredString(
+              requiredExactString(
                   item.get("program_id"),
                   "ram-lfe program policy list.items[" + i + "].program_id"),
-              requiredString(
+              requiredExactString(
                   item.get("owner"), "ram-lfe program policy list.items[" + i + "].owner"),
-              Boolean.TRUE.equals(item.get("active")),
-              requiredString(
+              asBoolean(
+                  item.get("active"), "ram-lfe program policy list.items[" + i + "].active"),
+              requiredPublicKeyLiteral(
                   item.get("resolver_public_key"),
                   "ram-lfe program policy list.items[" + i + "].resolver_public_key"),
-              requiredString(
+              requiredPublicKeyLiteral(
+                      item.get("output_opening_public_key"),
+                      "ram-lfe program policy list.items[" + i + "].output_opening_public_key"),
+              RamLfeJsonParser.requiredBackend(
                   item.get("backend"), "ram-lfe program policy list.items[" + i + "].backend"),
-              normalizedMode(
-                  requiredString(
-                      item.get("verification_mode"),
-                      "ram-lfe program policy list.items[" + i + "].verification_mode")),
-              optionalString(item.get("input_encryption")),
-              optionalString(item.get("input_encryption_public_parameters")),
-	              item.get("input_encryption_public_parameters_decoded") == null
-	                  ? null
-	                  : parseBfvPublicParameters(
-	                      expectObject(
-	                          item.get("input_encryption_public_parameters_decoded"),
+              RamLfeJsonParser.requiredVerificationMode(
+                  item.get("verification_mode"),
+                  "ram-lfe program policy list.items[" + i + "].verification_mode"),
+              optionalExactString(
+                  item.get("input_encryption"),
+                  "ram-lfe program policy list.items[" + i + "].input_encryption"),
+              optionalExactHex(
+                  item.get("input_encryption_public_parameters"),
+                  "ram-lfe program policy list.items["
+                      + i
+                      + "].input_encryption_public_parameters"),
+              item.get("input_encryption_public_parameters_decoded") == null
+                  ? null
+                  : parseBfvPublicParameters(
+                      expectObject(
+                          item.get("input_encryption_public_parameters_decoded"),
                           "ram-lfe program policy list.items["
                               + i
                               + "].input_encryption_public_parameters_decoded"),
-	                      "ram-lfe program policy list.items["
-	                          + i
-	                          + "].input_encryption_public_parameters_decoded"),
-	              optionalString(item.get("note")),
-	              item.get("proof_verifier") == null
-	                  ? null
-	                  : parseProofVerifier(
-	                      expectObject(
-	                          item.get("proof_verifier"),
-	                          "ram-lfe program policy list.items[" + i + "].proof_verifier"),
-	                      "ram-lfe program policy list.items[" + i + "].proof_verifier")));
+                      "ram-lfe program policy list.items["
+                          + i
+                          + "].input_encryption_public_parameters_decoded"),
+              optionalString(
+                  item.get("note"), "ram-lfe program policy list.items[" + i + "].note"),
+              item.get("proof_verifier") == null
+                  ? null
+                  : parseProofVerifier(
+                      expectObject(
+                          item.get("proof_verifier"),
+                          "ram-lfe program policy list.items[" + i + "].proof_verifier"),
+                      "ram-lfe program policy list.items[" + i + "].proof_verifier")));
     }
     final long total =
         root.containsKey("total")
@@ -69,40 +82,52 @@ public final class RamLfeJsonParser {
   public static RamLfeExecuteResponse parseExecuteResponse(final byte[] payload) {
     final Map<String, Object> root =
         expectObject(parse(payload, "ram-lfe execute response"), "ram-lfe execute response");
+    for (final String field : root.keySet()) {
+      switch (field) {
+        case "program_id": case "opaque_hash": case "receipt_hash":
+        case "output_ciphertext": case "output_hash": case "associated_data_hash":
+        case "executed_at_ms": case "expires_at_ms": case "backend":
+        case "verification_mode": case "receipt":
+          break;
+        default:
+          throw new IllegalStateException("ram-lfe execute response." + field + " is not supported");
+      }
+    }
     return new RamLfeExecuteResponse(
-        requiredString(root.get("program_id"), "ram-lfe execute response.program_id"),
-        requiredString(root.get("opaque_hash"), "ram-lfe execute response.opaque_hash"),
-        requiredString(root.get("receipt_hash"), "ram-lfe execute response.receipt_hash"),
-        canonicalizeHex(
-            requiredString(root.get("output_hex"), "ram-lfe execute response.output_hex"),
-            "ram-lfe execute response.output_hex"),
-        requiredString(root.get("output_hash"), "ram-lfe execute response.output_hash"),
-        requiredString(
+        requiredExactString(root.get("program_id"), "ram-lfe execute response.program_id"),
+        canonicalizeExactHash32(root.get("opaque_hash"), "ram-lfe execute response.opaque_hash"),
+        canonicalizeExactHash32(root.get("receipt_hash"), "ram-lfe execute response.receipt_hash"),
+        canonicalizeExactHex(
+            root.get("output_ciphertext"),
+            "ram-lfe execute response.output_ciphertext"),
+        canonicalizeExactHash32(root.get("output_hash"), "ram-lfe execute response.output_hash"),
+        canonicalizeExactHash32(
             root.get("associated_data_hash"), "ram-lfe execute response.associated_data_hash"),
         asLong(root.get("executed_at_ms"), "ram-lfe execute response.executed_at_ms"),
         root.containsKey("expires_at_ms")
             ? asOptionalLong(root.get("expires_at_ms"), "ram-lfe execute response.expires_at_ms")
             : null,
-        requiredString(root.get("backend"), "ram-lfe execute response.backend"),
-        normalizedMode(
-            requiredString(
-                root.get("verification_mode"), "ram-lfe execute response.verification_mode")),
+        RamLfeJsonParser.requiredBackend(root.get("backend"), "ram-lfe execute response.backend"),
+        RamLfeJsonParser.requiredVerificationMode(
+            root.get("verification_mode"), "ram-lfe execute response.verification_mode"),
         expectObject(root.get("receipt"), "ram-lfe execute response.receipt"));
   }
 
   public static RamLfeReceiptVerifyResponse parseReceiptVerifyResponse(final byte[] payload) {
     final Map<String, Object> root =
-        expectObject(parse(payload, "ram-lfe receipt verify response"), "ram-lfe receipt verify response");
+        expectObject(
+            parse(payload, "ram-lfe receipt verify response"), "ram-lfe receipt verify response");
     return new RamLfeReceiptVerifyResponse(
-        Boolean.TRUE.equals(root.get("valid")),
-        requiredString(root.get("program_id"), "ram-lfe receipt verify response.program_id"),
-        requiredString(root.get("backend"), "ram-lfe receipt verify response.backend"),
-        normalizedMode(
-            requiredString(
-                root.get("verification_mode"),
-                "ram-lfe receipt verify response.verification_mode")),
-        requiredString(root.get("output_hash"), "ram-lfe receipt verify response.output_hash"),
-        requiredString(
+        asBoolean(root.get("valid"), "ram-lfe receipt verify response.valid"),
+        requiredExactString(
+            root.get("program_id"), "ram-lfe receipt verify response.program_id"),
+        RamLfeJsonParser.requiredBackend(
+            root.get("backend"), "ram-lfe receipt verify response.backend"),
+        RamLfeJsonParser.requiredVerificationMode(
+            root.get("verification_mode"), "ram-lfe receipt verify response.verification_mode"),
+        canonicalizeExactHash32(
+            root.get("output_hash"), "ram-lfe receipt verify response.output_hash"),
+        canonicalizeExactHash32(
             root.get("associated_data_hash"),
             "ram-lfe receipt verify response.associated_data_hash"),
         root.containsKey("output_hash_matches")
@@ -110,7 +135,7 @@ public final class RamLfeJsonParser {
                 root.get("output_hash_matches"),
                 "ram-lfe receipt verify response.output_hash_matches")
             : null,
-        optionalString(root.get("error")));
+        optionalString(root.get("error"), "ram-lfe receipt verify response.error"));
   }
 
   private static Object parse(final byte[] payload, final String context) {
@@ -135,7 +160,7 @@ public final class RamLfeJsonParser {
   @SuppressWarnings("unchecked")
   private static List<Object> asArrayOrEmpty(final Object value, final String path) {
     if (value == null) {
-      return List.of();
+      return Collections.emptyList();
     }
     if (!(value instanceof List<?> list)) {
       throw new IllegalStateException(path + " must be a JSON array");
@@ -144,21 +169,80 @@ public final class RamLfeJsonParser {
   }
 
   private static String requiredString(final Object value, final String path) {
-    final String string = optionalString(value);
-    if (string == null || string.isBlank()) {
+    final String string = optionalString(value, path);
+    if (string == null || string.trim().isEmpty()) {
       throw new IllegalStateException(path + " must be a non-empty string");
     }
     return string.trim();
   }
 
-  private static String optionalString(final Object value) {
+  private static String requiredExactString(final Object value, final String path) {
+    final String string = optionalString(value, path);
+    if (string == null || string.trim().isEmpty()) {
+      throw new IllegalStateException(path + " must be a non-empty string");
+    }
+    if (!string.trim().equals(string)) {
+      throw new IllegalStateException(path + " must not contain surrounding whitespace");
+    }
+    return string;
+  }
+
+  static String requiredBackend(final Object value, final String path) {
+    final String string = requiredExactString(value, path);
+    try {
+      IdentifierReceiptCanonicalEncoder.backendTag(string);
+    } catch (IllegalArgumentException error) {
+      throw new IllegalStateException(path + " must be a supported RAM-LFE backend", error);
+    }
+    return string;
+  }
+
+  static String requiredVerificationMode(final Object value, final String path) {
+    final String string = requiredExactString(value, path);
+    try {
+      IdentifierReceiptCanonicalEncoder.verificationModeTag(string);
+    } catch (IllegalArgumentException error) {
+      throw new IllegalStateException(path + " must be signed or proof", error);
+    }
+    return string;
+  }
+
+  private static String requiredPublicKeyLiteral(final Object value, final String path) {
+    final String string = requiredExactString(value, path);
+    if (PublicKeyCodec.decodePublicKeyLiteral(string) == null) {
+      throw new IllegalStateException(path + " must be a valid public key literal");
+    }
+    return string;
+  }
+
+  private static String optionalExactString(final Object value, final String path) {
     if (value == null) {
       return null;
     }
-    return value instanceof String string ? string : String.valueOf(value);
+    return requiredExactString(value, path);
+  }
+
+  private static String optionalExactHex(final Object value, final String path) {
+    if (value == null) {
+      return null;
+    }
+    return canonicalizeExactHex(value, path);
+  }
+
+  private static String optionalString(final Object value, final String path) {
+    if (value == null) {
+      return null;
+    }
+    if (!(value instanceof String string)) {
+      throw new IllegalStateException(path + " must be a string");
+    }
+    return string;
   }
 
   private static long asLong(final Object value, final String path) {
+    if (value instanceof String string) {
+      return new BigInteger(string).longValue();
+    }
     if (!(value instanceof Number number)) {
       throw new IllegalStateException(path + " must be a number");
     }
@@ -173,6 +257,13 @@ public final class RamLfeJsonParser {
       return null;
     }
     return asLong(value, path);
+  }
+
+  private static boolean asBoolean(final Object value, final String path) {
+    if (!(value instanceof Boolean bool)) {
+      throw new IllegalStateException(path + " must be a boolean");
+    }
+    return bool;
   }
 
   private static Boolean asOptionalBoolean(final Object value, final String path) {
@@ -194,6 +285,35 @@ public final class RamLfeJsonParser {
       throw new IllegalArgumentException(context + " must contain an even number of hex characters");
     }
     return trimmed.toLowerCase(Locale.ROOT);
+  }
+
+  private static String canonicalizeExactHex(final Object value, final String context) {
+    String hex = requiredExactString(value, context);
+    if (hex.startsWith("0x") || hex.startsWith("0X")) {
+      hex = hex.substring(2);
+    }
+    if (hex.isEmpty() || (hex.length() & 1) == 1 || !hex.matches("(?i)[0-9a-f]+")) {
+      throw new IllegalArgumentException(context + " must contain an even number of hex characters");
+    }
+    return hex.toLowerCase(Locale.ROOT);
+  }
+
+  private static String canonicalizeExactHash32(final Object value, final String context) {
+    String body = requiredExactString(value, context);
+    if (body.toLowerCase(Locale.ROOT).startsWith("hash:")) {
+      body = body.substring("hash:".length());
+    }
+    final int suffixIndex = body.indexOf('#');
+    if (suffixIndex >= 0) {
+      body = body.substring(0, suffixIndex);
+    }
+    if (body.startsWith("0x") || body.startsWith("0X")) {
+      body = body.substring(2);
+    }
+    if (body.length() != 64 || !body.matches("(?i)[0-9a-f]{64}")) {
+      throw new IllegalArgumentException(context + " must contain 32 bytes");
+    }
+    return body.toLowerCase(Locale.ROOT);
   }
 
   private static String canonicalizeHex32(final String value, final String context) {
@@ -228,19 +348,21 @@ public final class RamLfeJsonParser {
         new IdentifierBfvPublicParameters.PublicKey(
             asLongList(publicKey.get("b"), context + ".public_key.b"),
             asLongList(publicKey.get("a"), context + ".public_key.a")),
-        Math.toIntExact(asLong(root.get("max_input_bytes"), context + ".max_input_bytes")));
+        Math.toIntExact(asLong(root.get("max_input_bytes"), context + ".max_input_bytes")),
+        root.get("norito_length_encoding") instanceof String
+            ? (String) root.get("norito_length_encoding")
+            : null);
   }
 
   private static RamLfeProofVerifierMetadata parseProofVerifier(
       final Map<String, Object> root, final String context) {
     return new RamLfeProofVerifierMetadata(
-        requiredString(root.get("proof_backend"), context + ".proof_backend"),
-        requiredString(root.get("circuit_id"), context + ".circuit_id"),
-        canonicalizeHex32(
-            requiredString(
-                root.get("public_inputs_schema_hash"), context + ".public_inputs_schema_hash"),
-            context + ".public_inputs_schema_hash"),
-        requiredString(root.get("verifying_key_bytes_b64"), context + ".verifying_key_bytes_b64"));
+        requiredExactString(root.get("proof_backend"), context + ".proof_backend"),
+        requiredExactString(root.get("circuit_id"), context + ".circuit_id"),
+        canonicalizeExactHash32(
+            root.get("public_inputs_schema_hash"), context + ".public_inputs_schema_hash"),
+        requiredExactString(
+            root.get("verifying_key_bytes_b64"), context + ".verifying_key_bytes_b64"));
   }
 
   private static List<Long> asLongList(final Object value, final String path) {

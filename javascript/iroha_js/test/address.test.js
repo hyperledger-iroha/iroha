@@ -10,13 +10,20 @@ import {
   AccountAddress,
   AccountAddressError,
   AccountAddressErrorCode,
-  canonicalizeDomainLabel,
   curveIdFromAlgorithm,
   decodeI105AccountAddress,
   encodeI105AccountAddress,
   inspectAccountId,
-  configureCurveSupport,
 } from "../src/address.js";
+import * as sourceAddressModule from "../src/address.js";
+import {
+  AccountAddress as DistAccountAddress,
+  AccountAddressError as DistAccountAddressError,
+  AccountAddressErrorCode as DistAccountAddressErrorCode,
+} from "../dist/address.js";
+import * as distAddressModule from "../dist/address.js";
+import * as sourceCurveRegistry from "../src/curveRegistry.js";
+import * as distCurveRegistry from "../dist/curveRegistry.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -57,21 +64,6 @@ function hexToBytes(hex) {
   return out;
 }
 
-function parseCanonicalHexFixture(encoded) {
-  try {
-    return AccountAddress.fromCanonicalBytes(hexToBytes(String(encoded)));
-  } catch (error) {
-    if (error instanceof AccountAddressError) {
-      throw error;
-    }
-    throw new AccountAddressError(
-      AccountAddressErrorCode.INVALID_HEX_ADDRESS,
-      "invalid canonical hex account address",
-      { cause: error },
-    );
-  }
-}
-
 const DEFAULT_PUBLIC_KEY = hexToBytes(
   "641297079357229F295938A4B5A333DE35069BF47B9D0704E45805713D13C201",
 );
@@ -97,87 +89,305 @@ const SM2_PUBLIC_KEY = hexToBytes(
 const MULTISIG_CANONICAL_HEX =
   "0x0a010100030003010001002068f4b6017d0f876a55c80a82b8388a54aad264d367269e2de8be079c935b5f9601000100207ea0e3bd52e207c9d3b0eba65c0704e66fca2d8e165a175218b174fc4160e4130100020020884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b";
 const MULTISIG_CANONICAL_BYTES = hexToBytes(MULTISIG_CANONICAL_HEX);
+const WRONG_CLASS_SINGLE_I105 =
+  "sora3uｵﾔDﾗﾎmXヱ5uxbｻAｸiRB1vﾚｾｿvSHﾅﾕgﾚｼUFPPﾜinｳﾆﾓRSJS4M";
 
-test("configureCurveSupport validates options and gating toggles", () => {
-  configureCurveSupport();
-  try {
-    for (const value of [null, [], "allow"]) {
-      assert.throws(
-        () => configureCurveSupport(value),
-        (error) =>
-          error instanceof TypeError &&
-          /configureCurveSupport options must be an object/.test(error.message),
-      );
-    }
-    assert.throws(
-      () => configureCurveSupport({ allowMlDsa: "yes" }),
-      (error) =>
-        error instanceof TypeError &&
-        /options\.allowMlDsa must be a boolean/.test(error.message),
-    );
-    assert.throws(
-      () => configureCurveSupport({ allowGost: 1 }),
-      (error) =>
-        error instanceof TypeError &&
-        /options\.allowGost must be a boolean/.test(error.message),
-    );
-    assert.throws(
-      () => configureCurveSupport({ allowSm2: "true" }),
-      (error) =>
-        error instanceof TypeError &&
-        /options\.allowSm2 must be a boolean/.test(error.message),
-    );
-    assert.throws(
-      () => configureCurveSupport({ allowMlDsa: true, allowBls: true, extra: true }),
-      (error) =>
-        error instanceof TypeError &&
-        /unsupported fields: extra/.test(error.message),
-    );
+function singleKeyCanonicalBytes(tag, curve, publicKey, declaredLength = publicKey.length) {
+  const lengthBytes =
+    tag === 0x00
+      ? [declaredLength]
+      : [(declaredLength >> 8) & 0xff, declaredLength & 0xff];
+  return Buffer.concat([
+    Buffer.from([0x02, tag, curve, ...lengthBytes]),
+    Buffer.from(publicKey),
+  ]);
+}
 
-    assert.throws(
-      () =>
-        AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
-          algorithm: "ml-dsa",
-        }),
-      (error) =>
-        error instanceof AccountAddressError &&
-        error.code === AccountAddressErrorCode.UNSUPPORTED_ALGORITHM,
-    );
+function oneMemberMultisigCanonicalBytes(curve, publicKey) {
+  const length = publicKey.length;
+  return Buffer.concat([
+    Buffer.from([
+      0x0a,
+      0x01,
+      0x01,
+      0x00,
+      0x01,
+      0x00,
+      0x01,
+      curve,
+      0x00,
+      0x01,
+      (length >> 8) & 0xff,
+      length & 0xff,
+    ]),
+    Buffer.from(publicKey),
+  ]);
+}
 
-    configureCurveSupport({ allowMlDsa: true });
-    assert.throws(
-      () =>
-        AccountAddress.fromAccount({
-          publicKey: ML_DSA_PUBLIC_KEY,
-          algorithm: "ml-dsa",
-        }).toI105(),
-      (error) =>
-        error instanceof AccountAddressError &&
-        error.code === AccountAddressErrorCode.KEY_PAYLOAD_TOO_LONG,
+test("the complete V1 curve registry is deterministic and has no mutable gate", () => {
+  for (const registry of [sourceCurveRegistry, distCurveRegistry]) {
+    assert.equal("CURVE_PUBLIC_KEY_LENGTH" in registry, false);
+    assert.equal(Object.isFrozen(registry.CURVE_REGISTRY), true);
+    assert.equal(
+      registry.CURVE_REGISTRY.every((entry) => Object.isFrozen(entry)),
+      true,
     );
-    const mlDsaAddress = new AccountAddress(
+  }
+  for (const addressModule of [sourceAddressModule, distAddressModule]) {
+    assert.equal("configureCurveSupport" in addressModule, false);
+    const singleMlDsaAddress = addressModule.AccountAddress.fromAccount({
+      publicKey: ML_DSA_PUBLIC_KEY,
+      algorithm: "ml-dsa",
+    });
+    assert.ok(singleMlDsaAddress.toI105().startsWith("sora"));
+    const mlDsaAddress = new addressModule.AccountAddress(
       { version: 0, classId: 1, normVersion: 1, extFlag: false },
       {
         tag: 1,
         version: 1,
         threshold: 1,
         members: [
-          { curve: curveIdFromAlgorithm("ml-dsa"), weight: 1, publicKey: ML_DSA_PUBLIC_KEY },
+          { curve: addressModule.curveIdFromAlgorithm("ml-dsa"), weight: 1, publicKey: ML_DSA_PUBLIC_KEY },
         ],
       },
     );
     assert.ok(mlDsaAddress.toI105().startsWith("sora"));
-    assert.throws(
-      () =>
-        AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
-          algorithm: "gost512a",
-        }),
-      (error) =>
-        error instanceof AccountAddressError &&
-        error.code === AccountAddressErrorCode.UNSUPPORTED_ALGORITHM,
+  }
+});
+
+test("ML-DSA single-key controllers use the canonical extended wire form", () => {
+  for (const [label, addressModule] of [
+    ["src", sourceAddressModule],
+    ["dist", distAddressModule],
+  ]) {
+      const address = addressModule.AccountAddress.fromAccount({
+        publicKey: ML_DSA_PUBLIC_KEY,
+        algorithm: "ml-dsa",
+      });
+      const canonical = Buffer.from(address.canonicalBytes());
+      assert.deepEqual(
+        Array.from(canonical.subarray(0, 5)),
+        [0x02, 0x02, 0x02, 0x07, 0xa0],
+        `${label} emits header, extended tag, ML-DSA curve, and u16 length`,
+      );
+      assert.equal(canonical.length, 5 + ML_DSA_PUBLIC_KEY.length, `${label} wire length`);
+      assert.deepEqual(
+        canonical.subarray(5),
+        Buffer.from(ML_DSA_PUBLIC_KEY),
+        `${label} preserves the public key`,
+      );
+
+      const decoded = addressModule.AccountAddress.fromCanonicalBytes(canonical);
+      assert.deepEqual(
+        Buffer.from(decoded.canonicalBytes()),
+        canonical,
+        `${label} canonical round-trip`,
+      );
+      const i105 = address.toI105();
+      const decodedI105 = addressModule.AccountAddress.fromI105(i105);
+      assert.deepEqual(
+        Buffer.from(decodedI105.canonicalBytes()),
+        canonical,
+        `${label} I105 canonical round-trip`,
+      );
+      assert.equal(decodedI105.toI105(), i105, `${label} I105 text round-trip`);
+  }
+});
+
+test("canonical decoding rejects reserved headers and controller class mismatches", () => {
+  for (const [label, addressModule] of [
+    ["src", sourceAddressModule],
+    ["dist", distAddressModule],
+  ]) {
+    const compactSingle = Buffer.from(
+      addressModule.AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY }).canonicalBytes(),
     );
-  } finally {
-    configureCurveSupport();
+    for (let version = 1; version <= 0b111; version += 1) {
+      const reserved = Buffer.from(compactSingle);
+      reserved[0] = (version << 5) | 0x02;
+      assert.throws(
+        () => addressModule.AccountAddress.fromCanonicalBytes(reserved),
+        (error) =>
+          error instanceof addressModule.AccountAddressError &&
+          error.code === addressModule.AccountAddressErrorCode.INVALID_HEADER_VERSION,
+        `${label} rejects reserved address version ${version}`,
+      );
+    }
+    for (const normVersion of [0, 2, 3]) {
+      const reserved = Buffer.from(compactSingle);
+      reserved[0] = normVersion << 1;
+      assert.throws(
+        () => addressModule.AccountAddress.fromCanonicalBytes(reserved),
+        (error) =>
+          error instanceof addressModule.AccountAddressError &&
+          error.code === addressModule.AccountAddressErrorCode.INVALID_NORM_VERSION,
+        `${label} rejects reserved normalization version ${normVersion}`,
+      );
+    }
+
+    const compactWrongClass = Buffer.from(compactSingle);
+    compactWrongClass[0] = 0x0a;
+    const multisigWrongClass = Buffer.from(MULTISIG_CANONICAL_BYTES);
+    multisigWrongClass[0] = 0x02;
+    for (const [name, canonical] of [
+      ["compact single", compactWrongClass],
+      ["multisig", multisigWrongClass],
+    ]) {
+      assert.throws(
+        () => addressModule.AccountAddress.fromCanonicalBytes(canonical),
+        (error) =>
+          error instanceof addressModule.AccountAddressError &&
+          error.code === addressModule.AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
+        `${label} rejects ${name} header/controller mismatch`,
+      );
+    }
+
+      const extendedWrongClass = Buffer.from(
+        addressModule.AccountAddress.fromAccount({
+          publicKey: ML_DSA_PUBLIC_KEY,
+          algorithm: "ml-dsa",
+        }).canonicalBytes(),
+      );
+      extendedWrongClass[0] = 0x0a;
+      assert.throws(
+        () => addressModule.AccountAddress.fromCanonicalBytes(extendedWrongClass),
+        (error) =>
+          error instanceof addressModule.AccountAddressError &&
+          error.code === addressModule.AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
+        `${label} rejects extended ML-DSA header/controller mismatch`,
+      );
+
+    assert.throws(
+      () => addressModule.AccountAddress.fromI105(WRONG_CLASS_SINGLE_I105, 753),
+      (error) =>
+        error instanceof addressModule.AccountAddressError &&
+        error.code === addressModule.AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
+      `${label} rejects checksum-valid wrong-class I105`,
+    );
+
+    assert.throws(
+      () => new addressModule.AccountAddress(
+        { version: 1, classId: 0, normVersion: 1, extFlag: false },
+        { tag: 0, curve: 1, publicKey: DEFAULT_PUBLIC_KEY },
+      ),
+      (error) =>
+        error instanceof addressModule.AccountAddressError &&
+        error.code === addressModule.AccountAddressErrorCode.INVALID_HEADER_VERSION,
+      `${label} public constructor cannot emit a reserved header`,
+    );
+  }
+});
+
+test("ML-DSA key validation rejects non-protocol shapes at shared address boundaries", () => {
+  const invalidLengths = [32, 1_312, 1_951, 1_953, 2_592];
+  for (const [label, addressModule] of [
+    ["src", sourceAddressModule],
+    ["dist", distAddressModule],
+  ]) {
+      for (const length of invalidLengths) {
+        const publicKey = new Uint8Array(length).fill(0x5a);
+        assert.throws(
+          () =>
+            addressModule.AccountAddress.fromAccount({
+              publicKey,
+              algorithm: "ml-dsa",
+            }),
+          (error) =>
+            error instanceof addressModule.AccountAddressError &&
+            error.code === addressModule.AccountAddressErrorCode.INVALID_PUBLIC_KEY,
+          `${label} construction rejects ${length}-byte ML-DSA`,
+        );
+
+        const tag = length <= 0xff ? 0x00 : 0x02;
+        const canonical = singleKeyCanonicalBytes(tag, 0x02, publicKey);
+        assert.throws(
+          () => addressModule.AccountAddress.fromCanonicalBytes(canonical),
+          (error) =>
+            error instanceof addressModule.AccountAddressError &&
+            error.code === addressModule.AccountAddressErrorCode.INVALID_PUBLIC_KEY,
+          `${label} decode rejects ${length}-byte ML-DSA`,
+        );
+      }
+
+      const allZero = new Uint8Array(ML_DSA_PUBLIC_KEY.length);
+      for (const [boundary, action] of [
+        [
+          "construction",
+          () =>
+            addressModule.AccountAddress.fromAccount({
+              publicKey: allZero,
+              algorithm: "ml-dsa",
+            }),
+        ],
+        [
+          "decode",
+          () =>
+            addressModule.AccountAddress.fromCanonicalBytes(
+              singleKeyCanonicalBytes(0x02, 0x02, allZero),
+            ),
+        ],
+        [
+          "shared validator",
+          () => addressModule.validatePublicKeyForCurve(0x02, allZero, "test public key"),
+        ],
+      ]) {
+        assert.throws(
+          action,
+          (error) =>
+            error instanceof addressModule.AccountAddressError &&
+            error.code === addressModule.AccountAddressErrorCode.INVALID_PUBLIC_KEY &&
+            /all-zero/u.test(error.message),
+          `${label} ${boundary} rejects all-zero ML-DSA`,
+        );
+      }
+  }
+});
+
+test("single-key and multisig wire decoders enforce canonical ML-DSA shapes", () => {
+  for (const [label, addressModule] of [
+    ["src", sourceAddressModule],
+    ["dist", distAddressModule],
+  ]) {
+      const compactEd25519 = singleKeyCanonicalBytes(0x00, 0x01, DEFAULT_PUBLIC_KEY);
+      assert.deepEqual(
+        Buffer.from(
+          addressModule.AccountAddress.fromCanonicalBytes(compactEd25519).canonicalBytes(),
+        ),
+        compactEd25519,
+        `${label} retains the compact single-key form`,
+      );
+
+      const shortExtended = singleKeyCanonicalBytes(0x02, 0x01, DEFAULT_PUBLIC_KEY);
+      assert.throws(
+        () => addressModule.AccountAddress.fromCanonicalBytes(shortExtended),
+        (error) =>
+          error instanceof addressModule.AccountAddressError &&
+          error.code === addressModule.AccountAddressErrorCode.INVALID_LENGTH &&
+          /must exceed 255 bytes/u.test(error.message),
+        `${label} rejects a short key encoded with the extended tag`,
+      );
+
+      const validMultisig = oneMemberMultisigCanonicalBytes(0x02, ML_DSA_PUBLIC_KEY);
+      assert.deepEqual(
+        Buffer.from(
+          addressModule.AccountAddress.fromCanonicalBytes(validMultisig).canonicalBytes(),
+        ),
+        validMultisig,
+        `${label} accepts a nonzero ML-DSA multisig member`,
+      );
+
+      const allZeroMultisig = oneMemberMultisigCanonicalBytes(
+        0x02,
+        new Uint8Array(ML_DSA_PUBLIC_KEY.length),
+      );
+      assert.throws(
+        () => addressModule.AccountAddress.fromCanonicalBytes(allZeroMultisig),
+        (error) =>
+          error instanceof addressModule.AccountAddressError &&
+          error.code === addressModule.AccountAddressErrorCode.INVALID_PUBLIC_KEY &&
+          /all-zero/u.test(error.message),
+        `${label} rejects an all-zero ML-DSA multisig member`,
+      );
   }
 });
 
@@ -221,7 +431,7 @@ test("multisig policies enforce core validation rules", () => {
 });
 
 test("account address golden vectors round-trip", () => {
-  const address = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
 
   const canonical = address.canonicalHex();
@@ -244,7 +454,7 @@ test("account address golden vectors round-trip", () => {
 });
 
 test("decodeI105AccountAddress accepts live canonical I105 literals", () => {
-  const address = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const decoded = decodeI105AccountAddress(DEFAULT_PUBLIC_KEY_I105, {
     expectDiscriminant: 753,
@@ -255,7 +465,7 @@ test("decodeI105AccountAddress accepts live canonical I105 literals", () => {
 });
 
 test("mixed canonical I105 literals round-trip to the original ed25519 payload", () => {
-  const address = AccountAddress.fromAccount({ publicKey: AMBIGUOUS_ED25519_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: AMBIGUOUS_ED25519_PUBLIC_KEY,
   });
   assert.equal(address.canonicalHex(), "0x02000120bc717326224e4b4119298e7b1db8133cb27d6cdf6b3e04d75a6d27b29a34c1cf");
   assert.equal(address.toI105(), AMBIGUOUS_ED25519_I105);
@@ -275,13 +485,13 @@ test("parseEncoded rejects fullwidth-sentinel i105 literals", () => {
     () => AccountAddress.parseEncoded(noncanonical, 753),
     (error) =>
       error instanceof AccountAddressError &&
-      error.code === AccountAddressErrorCode.MISSING_I105_SENTINEL,
+      error.code === AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
   );
   assert.throws(
     () => decodeI105AccountAddress(noncanonical, { expectDiscriminant: 753 }),
     (error) =>
       error instanceof AccountAddressError &&
-      error.code === AccountAddressErrorCode.MISSING_I105_SENTINEL,
+      error.code === AccountAddressErrorCode.UNSUPPORTED_ADDRESS_FORMAT,
   );
 });
 
@@ -296,7 +506,7 @@ test("i105 format rejects noncanonical fullwidth kana payloads", () => {
 });
 
 test("account address rejects extension flag", () => {
-  const address = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const bytes = Uint8Array.from(address.canonicalBytes());
   bytes[0] |= 0x01;
@@ -310,8 +520,38 @@ test("account address rejects extension flag", () => {
   );
 });
 
+test("canonical address bytes honor binary views without coercing array entries", () => {
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY });
+  const canonical = address.canonicalBytes();
+  const arrayBuffer = canonical.buffer.slice(
+    canonical.byteOffset,
+    canonical.byteOffset + canonical.byteLength,
+  );
+  assert.equal(
+    AccountAddress.fromCanonicalBytes(arrayBuffer).canonicalHex(),
+    address.canonicalHex(),
+  );
+
+  const padded = new Uint8Array(canonical.length + 2);
+  padded.set(canonical, 1);
+  const view = new DataView(padded.buffer, 1, canonical.length);
+  assert.equal(
+    AccountAddress.fromCanonicalBytes(view).canonicalHex(),
+    address.canonicalHex(),
+  );
+
+  assert.throws(
+    () => AccountAddress.fromCanonicalBytes(Array.from(canonical, String)),
+    /byte array entries must be integers between 0 and 255/,
+  );
+  assert.throws(
+    () => AccountAddress.fromCanonicalBytes(address.canonicalHex()),
+    /canonical address bytes must be binary data/,
+  );
+});
+
 test("selector-prefixed noncanonical payloads are rejected", () => {
-  const selectorFree = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const selectorFree = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const baseCanonical = Array.from(selectorFree.canonicalBytes());
   const prefixedLocal = [baseCanonical[0], 0x01];
@@ -319,25 +559,15 @@ test("selector-prefixed noncanonical payloads are rejected", () => {
     prefixedLocal.push(index + 1);
   }
   prefixedLocal.push(...baseCanonical.slice(1));
-  const digestStart = 2; // header (0) + domain tag (1)
-  const truncated = Uint8Array.from(
-    prefixedLocal.slice(0, digestStart + 8).concat(prefixedLocal.slice(digestStart + 12)),
-  );
 
   assert.throws(
     () => AccountAddress.fromCanonicalBytes(Uint8Array.from(prefixedLocal)),
-    (error) => {
-      assert(error instanceof AccountAddressError);
-      assert.ok(
-        error.code === AccountAddressErrorCode.UNEXPECTED_TRAILING_BYTES ||
-          error.code === AccountAddressErrorCode.UNKNOWN_CURVE ||
-          error.code === AccountAddressErrorCode.LOCAL_DIGEST_TOO_SHORT,
-      );
-      return true;
-    },
+    (error) =>
+      error instanceof AccountAddressError &&
+      error.code === AccountAddressErrorCode.UNKNOWN_CURVE,
   );
 
-  const literal = `0x${Buffer.from(truncated).toString("hex")}`;
+  const literal = `0x${Buffer.from(prefixedLocal).toString("hex")}`;
   assert.throws(
     () => inspectAccountId(literal),
     (error) =>
@@ -358,7 +588,7 @@ test("parseEncoded rejects non-string address literals", () => {
 });
 
 test("parseEncoded rejects canonical hex literals", () => {
-  const address = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const canonical = address.canonicalHex();
   const rawHex = canonical.replace(/^0x/i, "");
@@ -374,7 +604,7 @@ test("parseEncoded rejects canonical hex literals", () => {
 
 test("displayFormats exposes immutable i105 UI hints", () => {
   const address = AccountAddress.fromAccount({
-    publicKey: DEFAULT_PUBLIC_KEY,
+    algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const formats = address.displayFormats();
   assert.equal(formats.chainDiscriminant, 753);
@@ -403,42 +633,133 @@ test("fromAccount rejects unsupported domain and registryId options", () => {
   }
 });
 
-test("canonicalizeDomainLabel enforces STD3 hyphen rules while allowing punycode", () => {
-  const punycode = canonicalizeDomainLabel("xn--exmple-cua");
-  assert.equal(punycode, "xn--exmple-cua");
+test("AccountAddress exposes no domain-normalization compatibility API", () => {
+  for (const addressModule of [sourceAddressModule, distAddressModule]) {
+    assert.equal("canonicalizeDomainLabel" in addressModule, false);
+    assert.equal("INVALID_DOMAIN_LABEL" in addressModule.AccountAddressErrorCode, false);
+  }
+});
 
-  for (const invalid of ["-leading", "trailing-", "ab--cd"]) {
-    assert.throws(
-      () => canonicalizeDomainLabel(invalid),
-      (error) =>
-        error instanceof AccountAddressError &&
-        error.code === AccountAddressErrorCode.INVALID_DOMAIN_LABEL,
-    );
+test("fromAccount rejects control and Unicode-confusable curve algorithm aliases in src and dist", () => {
+  const sdkVariants = [
+    {
+      AccountAddress,
+      AccountAddressError,
+      AccountAddressErrorCode,
+    },
+    {
+      AccountAddress: DistAccountAddress,
+      AccountAddressError: DistAccountAddressError,
+      AccountAddressErrorCode: DistAccountAddressErrorCode,
+    },
+  ];
+  const algorithms = [
+    "",
+    "   ",
+    " ed25519",
+    "ed25519 ",
+    "\u00A0ed25519",
+    "ed25519\u00A0",
+    "\u2003ed25519",
+    "ed25519\u2003",
+    "future-curve",
+    "ed 25519",
+    "ed\t25519",
+    "ed.25519",
+    "ed/25519",
+    "ed@25519",
+    "ed#25519",
+    "ed\u200B25519",
+    "\u0435d25519",
+    "secp256\u212A1",
+    "ml\uFF0Ddsa",
+    "MLDSA44",
+    "MLDSA87",
+    "gost256\u0430",
+  ];
+
+  for (const sdk of sdkVariants) {
+    for (const algorithm of algorithms) {
+      assert.throws(
+        () => sdk.AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY, algorithm }),
+        (error) =>
+          error instanceof sdk.AccountAddressError &&
+          error.code === sdk.AccountAddressErrorCode.UNKNOWN_ALGORITHM,
+      );
+    }
+  }
+});
+
+test("curve registry accepts only exact canonical V1 algorithm labels in src and dist", () => {
+  for (const addressModule of [sourceAddressModule, distAddressModule]) {
+    for (const [algorithm, curveId] of [
+      ["ed25519", 1],
+      ["ml-dsa", 2],
+      ["ml-dsa-87", 16],
+      ["aigis-sig2-sm3", 17],
+      ["bls_normal", 3],
+      ["secp256k1", 4],
+      ["bls_small", 5],
+      ["gost3410-2012-256-paramset-a", 10],
+      ["gost3410-2012-256-paramset-b", 11],
+      ["gost3410-2012-256-paramset-c", 12],
+      ["gost3410-2012-512-paramset-a", 13],
+      ["gost3410-2012-512-paramset-b", 14],
+      ["sm2", 15],
+    ]) {
+      assert.equal(addressModule.curveIdFromAlgorithm(algorithm), curveId);
+      assert.equal(addressModule.curveIdToAlgorithm(curveId), algorithm);
+    }
+    for (const algorithm of [
+      "ED25519",
+      "ed-25519",
+      "secp",
+      "SECP256K1",
+      "bls-normal",
+      "BLS_NORMAL",
+      "mldsa",
+      "ml_dsa",
+      "mldsa65",
+      "ML-DSA-65",
+      "gost256a",
+      "gost512b",
+      "GOST3410-2012-256-PARAMSET-A",
+      "sm-2",
+      "SM2",
+    ]) {
+      assert.throws(
+        () => addressModule.curveIdFromAlgorithm(algorithm),
+        (error) =>
+          error instanceof addressModule.AccountAddressError &&
+          error.code === addressModule.AccountAddressErrorCode.UNKNOWN_ALGORITHM,
+        algorithm,
+      );
+    }
   }
 });
 
 test("fromAccount accepts buffer sources and rejects invalid hex strings", () => {
-  const base = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const base = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const arrayBuffer = DEFAULT_PUBLIC_KEY.buffer.slice(
     DEFAULT_PUBLIC_KEY.byteOffset,
     DEFAULT_PUBLIC_KEY.byteOffset + DEFAULT_PUBLIC_KEY.byteLength,
   );
-  const asArrayBuffer = AccountAddress.fromAccount({ publicKey: arrayBuffer,
+  const asArrayBuffer = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: arrayBuffer,
   });
   assert.deepEqual(
     Buffer.from(asArrayBuffer.canonicalBytes()),
     Buffer.from(base.canonicalBytes()),
   );
   const dataView = new DataView(arrayBuffer);
-  const asDataView = AccountAddress.fromAccount({ publicKey: dataView,
+  const asDataView = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: dataView,
   });
   assert.deepEqual(Buffer.from(asDataView.canonicalBytes()), Buffer.from(base.canonicalBytes()));
 
   for (const invalid of ["abc", "zz", "0x123g"]) {
     assert.throws(
       () =>
-        AccountAddress.fromAccount({ publicKey: invalid,
+        AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: invalid,
         }),
       (error) => error instanceof TypeError && /hex string inputs/.test(error.message),
     );
@@ -451,7 +772,7 @@ test("fromAccount rejects numeric arrays with out-of-range bytes", () => {
     mutator(bytes);
     assert.throws(
       () =>
-        AccountAddress.fromAccount({ publicKey: bytes,
+        AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: bytes,
         }),
       (error) =>
         error instanceof TypeError &&
@@ -478,7 +799,7 @@ test("fromAccount rejects numeric arrays with out-of-range bytes", () => {
 });
 
 test("displayFormats validates chain discriminant input", () => {
-  const address = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const coerced = address.displayFormats("753");
   assert.equal(coerced.chainDiscriminant, 753);
@@ -498,125 +819,29 @@ test("displayFormats validates chain discriminant input", () => {
   );
 });
 
-test("configureCurveSupport gates optional curves at encode/decode time", () => {
-  configureCurveSupport();
-  try {
-    const secpAddress = AccountAddress.fromAccount({
-      publicKey: SECP256K1_PUBLIC_KEY,
-      algorithm: "secp256k1",
-    });
-    const secpI105 = secpAddress.toI105();
-    const { address: parsedSecp } = AccountAddress.parseEncoded(secpI105);
-    assert.deepEqual(
-      Buffer.from(parsedSecp.canonicalBytes()),
-      Buffer.from(secpAddress.canonicalBytes()),
-    );
-
-    assert.throws(
-      () =>
-        AccountAddress.fromAccount({ publicKey: GOST256_PUBLIC_KEY,
-          algorithm: "gost256a",
-        }),
-      (error) =>
-        error instanceof AccountAddressError &&
-        error.code === AccountAddressErrorCode.UNSUPPORTED_ALGORITHM,
-    );
-
-    configureCurveSupport({ allowGost: true });
-    const gostAddress = AccountAddress.fromAccount({ publicKey: GOST256_PUBLIC_KEY,
-      algorithm: "gost256a",
-    });
-    const gostI105 = gostAddress.toI105();
-    const { address: parsedGost } = AccountAddress.parseEncoded(gostI105);
-    assert.deepEqual(
-      Buffer.from(parsedGost.canonicalBytes()),
-      Buffer.from(gostAddress.canonicalBytes()),
-    );
-
-    configureCurveSupport();
-    assert.throws(
-      () => AccountAddress.parseEncoded(gostI105),
-      (error) =>
-        error instanceof AccountAddressError &&
-        error.code === AccountAddressErrorCode.UNSUPPORTED_ALGORITHM,
-    );
-
-    assert.throws(
-      () =>
-        AccountAddress.fromAccount({ publicKey: SM2_PUBLIC_KEY,
-          algorithm: "sm2",
-        }),
-      (error) =>
-        error instanceof AccountAddressError &&
-        error.code === AccountAddressErrorCode.UNSUPPORTED_ALGORITHM,
-    );
-
-    configureCurveSupport({ allowSm2: true });
-    const sm2Address = AccountAddress.fromAccount({ publicKey: SM2_PUBLIC_KEY,
-      algorithm: "sm2",
-    });
-    const sm2I105 = sm2Address.toI105();
-    const { address: parsed } = AccountAddress.parseEncoded(sm2I105);
+test("every V1 curve round-trips without process-wide configuration", () => {
+  for (const [algorithm, publicKey] of [
+    ["secp256k1", SECP256K1_PUBLIC_KEY],
+    ["gost3410-2012-256-paramset-a", GOST256_PUBLIC_KEY],
+    ["ml-dsa-87", Buffer.alloc(2592, 0xa5)],
+    ["aigis-sig2-sm3", Buffer.alloc(1312, 0xa5)],
+    ["sm2", SM2_PUBLIC_KEY],
+    ["bls_normal", BLS_NORMAL_PUBLIC_KEY],
+    ["bls_small", BLS_SMALL_PUBLIC_KEY],
+  ]) {
+    const address = AccountAddress.fromAccount({ publicKey, algorithm });
+    const encoded = address.toI105();
+    const { address: parsed } = AccountAddress.parseEncoded(encoded);
     assert.deepEqual(
       Buffer.from(parsed.canonicalBytes()),
-      Buffer.from(sm2Address.canonicalBytes()),
+      Buffer.from(address.canonicalBytes()),
+      algorithm,
     );
-
-    configureCurveSupport();
-    assert.throws(
-      () => AccountAddress.parseEncoded(sm2I105),
-      (error) =>
-        error instanceof AccountAddressError &&
-        error.code === AccountAddressErrorCode.UNSUPPORTED_ALGORITHM,
-    );
-
-    assert.throws(
-      () =>
-        AccountAddress.fromAccount({
-          publicKey: BLS_NORMAL_PUBLIC_KEY,
-          algorithm: "bls_normal",
-        }),
-      (error) =>
-        error instanceof AccountAddressError &&
-        error.code === AccountAddressErrorCode.UNSUPPORTED_ALGORITHM,
-    );
-
-    configureCurveSupport({ allowBls: true });
-    const blsNormalAddress = AccountAddress.fromAccount({
-      publicKey: BLS_NORMAL_PUBLIC_KEY,
-      algorithm: "bls_normal",
-    });
-    const blsSmallAddress = AccountAddress.fromAccount({
-      publicKey: BLS_SMALL_PUBLIC_KEY,
-      algorithm: "bls_small",
-    });
-    const blsNormalI105 = blsNormalAddress.toI105();
-    const blsSmallI105 = blsSmallAddress.toI105();
-    const { address: parsedBlsNormal } = AccountAddress.parseEncoded(blsNormalI105);
-    const { address: parsedBlsSmall } = AccountAddress.parseEncoded(blsSmallI105);
-    assert.deepEqual(
-      Buffer.from(parsedBlsNormal.canonicalBytes()),
-      Buffer.from(blsNormalAddress.canonicalBytes()),
-    );
-    assert.deepEqual(
-      Buffer.from(parsedBlsSmall.canonicalBytes()),
-      Buffer.from(blsSmallAddress.canonicalBytes()),
-    );
-
-    configureCurveSupport();
-    assert.throws(
-      () => AccountAddress.parseEncoded(blsNormalI105),
-      (error) =>
-        error instanceof AccountAddressError &&
-        error.code === AccountAddressErrorCode.UNSUPPORTED_ALGORITHM,
-    );
-  } finally {
-    configureCurveSupport();
   }
 });
 
 test("i105 helper exports mirror instance methods", () => {
-  const address = AccountAddress.fromAccount({ publicKey: ALT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALT_PUBLIC_KEY,
   });
   const canonicalBytes = address.canonicalBytes();
   const encoded = encodeI105AccountAddress(canonicalBytes);
@@ -640,7 +865,7 @@ test("decodeI105AccountAddress enforces string input", () => {
 });
 
 test("encodeI105AccountAddress rejects invalid options", () => {
-  const address = AccountAddress.fromAccount({ publicKey: DEFAULT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const canonicalBytes = address.canonicalBytes();
   for (const value of [null, [], "full"]) {
@@ -659,7 +884,7 @@ test("encodeI105AccountAddress rejects invalid options", () => {
 });
 
 test("i105 prefix mismatch raises", () => {
-  const address = AccountAddress.fromAccount({ publicKey: new Uint8Array(32).fill(1),
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: DEFAULT_PUBLIC_KEY,
   });
   const i105 = address.toI105(5);
   assert.throws(
@@ -673,7 +898,7 @@ test("i105 prefix mismatch raises", () => {
 });
 
 test("toI105 enforces prefix bounds and type", () => {
-  const address = AccountAddress.fromAccount({ publicKey: ALT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALT_PUBLIC_KEY,
   });
   for (const value of [-1, 0x1_0000, ""]) {
     assert.throws(
@@ -720,7 +945,7 @@ test("parseEncoded rejects malformed i105 literals", () => {
 });
 
 test("inspectAccountId enforces option shape", () => {
-  const address = AccountAddress.fromAccount({ publicKey: ALT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALT_PUBLIC_KEY,
   });
   const literal = address.toI105();
   for (const options of [null, [], "prefix"]) {
@@ -736,7 +961,6 @@ test("inspectAccountId enforces option shape", () => {
       /unsupported fields: foo/.test(error.message),
   );
   const inspected = inspectAccountId(literal, { expectDiscriminant: 753, chainDiscriminant: 753 });
-  assert.equal(inspected.detectedFormat.kind, "i105");
   assert.equal(inspected.i105.chainDiscriminant, 753);
   assert.throws(
     () => inspectAccountId(literal, { chainDiscriminant: "bad" }),
@@ -747,7 +971,7 @@ test("inspectAccountId enforces option shape", () => {
 });
 
 test("inspectAccountId rejects invalid expectDiscriminant values", () => {
-  const address = AccountAddress.fromAccount({ publicKey: ALT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALT_PUBLIC_KEY,
   });
   const literal = address.toI105();
   for (const value of ["abc", [], {}, -1, 0x1_0000]) {
@@ -759,26 +983,24 @@ test("inspectAccountId rejects invalid expectDiscriminant values", () => {
     );
   }
   const inspected = inspectAccountId(literal, { expectDiscriminant: 753 });
-  assert.equal(inspected.detectedFormat.chainDiscriminant, 753);
+  assert.equal(inspected.i105.chainDiscriminant, 753);
 });
 
 test("inspectAccountId preserves detected i105 prefix when rendering outputs", () => {
-  const address = AccountAddress.fromAccount({ publicKey: ALT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALT_PUBLIC_KEY,
   });
   const literal = address.toI105(7);
   const summary = inspectAccountId(literal);
-  assert.equal(summary.detectedFormat.chainDiscriminant, 7);
   assert.equal(summary.i105.chainDiscriminant, 7);
   assert.equal(summary.i105.value, literal);
 
   const overridden = inspectAccountId(literal, { chainDiscriminant: 99 });
-  assert.equal(overridden.detectedFormat.chainDiscriminant, 7);
   assert.equal(overridden.i105.chainDiscriminant, 99);
   assert.equal(overridden.i105.value, address.toI105(99));
 });
 
 test("fromI105 normalizes expectedPrefix inputs", () => {
-  const address = AccountAddress.fromAccount({ publicKey: ALT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALT_PUBLIC_KEY,
   });
   const i105 = address.toI105(8);
 
@@ -797,7 +1019,7 @@ test("fromI105 normalizes expectedPrefix inputs", () => {
 });
 
 test("fromAccountId parses canonical account ids with an expected prefix", () => {
-  const address = AccountAddress.fromAccount({ publicKey: ALT_PUBLIC_KEY,
+  const address = AccountAddress.fromAccount({ algorithm: "ed25519", publicKey: ALT_PUBLIC_KEY,
   });
   const accountId = address.toI105(8);
 
@@ -941,14 +1163,10 @@ test("account address compliance vectors", () => {
 function matchesExpectedError(error, expected, caseId) {
   assert(error instanceof AccountAddressError, `${caseId}: unexpected error type ${error}`);
   const normalized = normalizeError(error);
-  let actualKind = normalized.kind;
-  if (actualKind === "UnsupportedAddressFormat" && expected.kind === "ChecksumMismatch") {
-     actualKind = "ChecksumMismatch";
-  }
   assert.equal(
-    actualKind,
+    normalized.kind,
     expected.kind,
-    `${caseId}: error kind mismatch (${actualKind} vs ${expected.kind})`,
+    `${caseId}: error kind mismatch (${normalized.kind} vs ${expected.kind})`,
   );
   if (normalized.kind === "UnexpectedNetworkPrefix") {
     if (normalized.expected !== undefined) {
@@ -979,8 +1197,6 @@ function normalizeError(error) {
   switch (error.code) {
     case AccountAddressErrorCode.CHECKSUM_MISMATCH:
       return { kind: "ChecksumMismatch" };
-    case AccountAddressErrorCode.INVALID_HEX_ADDRESS:
-      return { kind: "InvalidHexAddress" };
     case AccountAddressErrorCode.INVALID_LENGTH:
       return { kind: "InvalidLength" };
     case AccountAddressErrorCode.INVALID_I105_CHAR:

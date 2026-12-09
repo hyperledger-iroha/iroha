@@ -1,151 +1,91 @@
-//! Benchmarks for Kura block size and storage characteristics.
-#![allow(clippy::all, clippy::pedantic, clippy::nursery, clippy::restriction)]
-#![allow(clippy::all)]
-#![allow(clippy::disallowed_types)]
-use std::fs;
-
-use criterion::Criterion;
-use iroha_config::{
-    base::WithOrigin,
-    parameters::{
-        actual::{Kura as Config, LaneConfig},
-        defaults::kura::BLOCKS_IN_MEMORY,
-    },
-};
-#[allow(clippy::disallowed_types)]
+//! Strict startup journal scans and canonical storage of an originally executed native chain.
+use criterion::{BatchSize, Criterion, Throughput};
 use iroha_core::{
-    block::*,
-    kura::BlockStore,
-    prelude::*,
-    query::store::LiveQueryStore,
-    state::{State, World},
-    sumeragi::network_topology::Topology,
+    kura::{BlockIndex, BlockStore, Kura},
+    state::World,
+    sumeragi::test_chain::{CertifiedTestChain, TestChainConfig},
 };
-use iroha_crypto::KeyPair;
-use iroha_data_model::prelude::*;
-use iroha_test_samples::gen_account_in;
-use tokio::runtime::Builder;
+use std::hint::black_box;
 
-fn measure_block_size_for_n_executors(n_executors: u32) {
-    let dir = tempfile::tempdir().expect("Could not create tempfile.");
-    let cfg = Config {
-        // Use Fast mode for benches to avoid strict full-scan on empty stores.
-        init_mode: iroha_config::kura::InitMode::Fast,
-        debug_output_new_blocks: false,
-        blocks_in_memory: BLOCKS_IN_MEMORY,
-        store_dir: WithOrigin::inline(dir.path().to_path_buf()),
-        max_disk_usage_bytes: iroha_config::parameters::defaults::kura::MAX_DISK_USAGE_BYTES,
-        merge_ledger_cache_capacity:
-            iroha_config::parameters::defaults::kura::MERGE_LEDGER_CACHE_CAPACITY,
-        fsync_mode: iroha_config::kura::FsyncMode::Batched,
-        fsync_interval: iroha_config::parameters::defaults::kura::FSYNC_INTERVAL,
-        block_sync_roster_retention:
-            iroha_config::parameters::defaults::kura::BLOCK_SYNC_ROSTER_RETENTION,
-        roster_sidecar_retention:
-            iroha_config::parameters::defaults::kura::ROSTER_SIDECAR_RETENTION,
-    };
-    let chain_id = ChainId::from("00000000-0000-0000-0000-000000000000");
-    let (kura, _) = iroha_core::kura::Kura::new(&cfg, &LaneConfig::default()).unwrap();
-    // Use a lightweight, test-friendly handle that doesn't require a running Tokio runtime
-    let query_handle = LiveQueryStore::start_test();
-    let state = Box::new(State::new(
-        World::new(),
-        kura,
-        query_handle,
-        #[cfg(feature = "telemetry")]
-        <_>::default(),
-    ));
+fn startup_index_scan(c: &mut Criterion) {
+    const HEIGHTS: usize = 100_000;
+    let directory = tempfile::tempdir().expect("temporary index journal");
+    let canonical = Kura::canonical_storage_path(directory.path());
+    let mut store = BlockStore::new(&canonical);
+    store
+        .create_files_if_they_do_not_exist()
+        .expect("create journals");
 
-    let (alice_id, alice_keypair) = gen_account_in("test");
-    let (bob_id, _bob_keypair) = gen_account_in("test");
-    let xor_id = iroha_data_model::asset::AssetDefinitionId::new(
-        DomainId::try_new("test", "universal").unwrap(),
-        "xor".parse().unwrap(),
-    );
-    let alice_xor_id = AssetId::new(xor_id, alice_id.clone());
-    let transfer = Transfer::asset_numeric(
-        alice_xor_id,
-        iroha_primitives::numeric::Numeric::new(10, 0),
-        bob_id,
-    );
-    let tx = TransactionBuilder::new(chain_id.clone(), alice_id.clone())
-        .with_instructions([transfer])
-        .sign(alice_keypair.private_key());
-    let (max_clock_drift, tx_limits) = {
-        let state_view = state.world.view();
-        let params = state_view.parameters();
-        (params.sumeragi().max_clock_drift(), params.transaction())
-    };
-    let crypto_cfg = state.crypto();
-    let tx = AcceptedTransaction::accept(
-        tx,
-        &chain_id,
-        max_clock_drift,
-        tx_limits,
-        crypto_cfg.as_ref(),
-    )
-    .expect("Failed to accept Transaction.");
-    let peer_key_pair = KeyPair::random();
-    let peer_id = PeerId::new(peer_key_pair.public_key().clone());
-    let topology = Topology::new(vec![peer_id]);
-    let mut block: Box<ValidBlock> = {
-        let unverified_block = BlockBuilder::new(vec![tx])
-            .chain(0, state.view().latest_block().as_deref())
-            .sign(peer_key_pair.private_key())
-            .unpack(|_| {});
-
-        let mut state_block = Box::new(state.block(unverified_block.header()));
-        let block = unverified_block
-            .validate_and_record_transactions(state_block.as_mut())
-            .unpack(|_| {});
-        state_block.commit().unwrap();
-        Box::new(block)
-    };
-
-    for _ in 1..n_executors {
-        block.sign(&peer_key_pair, &topology);
+    // Only journal access is timed. The synthetic offsets need no matching bodies.
+    let mut wire = Vec::with_capacity(HEIGHTS * 16);
+    for height in 0..HEIGHTS as u64 {
+        wire.extend_from_slice(&(height * 1024).to_le_bytes());
+        wire.extend_from_slice(&1024_u64.to_le_bytes());
     }
-    let mut block_store = BlockStore::new(dir.path());
-    block_store.create_files_if_they_do_not_exist().unwrap();
-    block_store
-        .append_block_to_chain(block.as_ref().as_ref())
-        .unwrap();
-
-    let metadata = fs::metadata(dir.path().join("blocks.data")).unwrap();
-    let file_size = metadata.len();
-    println!("For {n_executors} executors: {file_size} bytes");
+    std::fs::write(canonical.join("blocks.index"), wire).expect("seed index journal");
+    let mut indices = vec![BlockIndex::default(); HEIGHTS];
+    let mut group = c.benchmark_group("kura_startup_index_scan");
+    group.throughput(Throughput::Elements(HEIGHTS as u64));
+    group.bench_function("100k_heights", |b| {
+        b.iter(|| {
+            store
+                .read_block_indices(0, &mut indices)
+                .expect("read entire index");
+            black_box(&indices);
+        });
+    });
+    group.finish();
 }
 
-fn measure_block_size(_criterion: &mut Criterion) {
+fn native_canonical_storage(c: &mut Criterion) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("benchmark runtime");
+    let _entered = runtime.enter();
+    let mut chain = CertifiedTestChain::start(TestChainConfig::new(World::default(), 1_000))
+        .expect("original executed genesis");
+    chain.commit(Vec::new());
+    let genesis = chain.genesis();
+    let committed = chain.committed(2);
+    let block = committed.block();
+    c.bench_function("kura_native_canonical_wire", |b| {
+        b.iter(|| black_box(block.encode_wire().expect("canonical executed block")));
+    });
+    c.bench_function("kura_native_append_canonical_block", |b| {
+        b.iter_batched(
+            || {
+                let directory = tempfile::tempdir().expect("benchmark storage directory");
+                let mut store = BlockStore::new(directory.path());
+                store
+                    .create_files_if_they_do_not_exist()
+                    .expect("create storage");
+                store
+                    .append_block_to_chain(genesis)
+                    .expect("original genesis prefix");
+                (directory, store)
+            },
+            |(_directory, mut store)| {
+                store
+                    .append_block_to_chain(block)
+                    .expect("append original executed block");
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
+fn main() {
+    // Fixture execution uses the same stack allowance as native runtime tests.
     std::thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(|| {
-            let rt = Builder::new_multi_thread()
-                .enable_all()
-                .thread_stack_size(64 * 1024 * 1024)
-                .build()
-                .unwrap();
-            let _guard = rt.enter();
-            println!("File size of a block with 1 transaction with 1 Transfer instruction is:",);
-            for max_faults in 0_u32..5_u32 {
-                let n_executors = 3 * max_faults + 1;
-                measure_block_size_for_n_executors(n_executors);
-            }
+            let mut criterion = Criterion::default().configure_from_args();
+            startup_index_scan(&mut criterion);
+            native_canonical_storage(&mut criterion);
+            criterion.final_summary();
         })
-        .unwrap()
+        .expect("benchmark worker")
         .join()
-        .unwrap();
-}
-
-/// Entry point for the benchmark binary.
-fn main() {
-    // Silence IVM banner if any path constructs it under the hood during this bench.
-    #[allow(unused_imports)]
-    {
-        use ivm::set_banner_enabled;
-        set_banner_enabled(false);
-    }
-    let mut c = Criterion::default().configure_from_args();
-    measure_block_size(&mut c);
-    c.final_summary();
+        .expect("benchmark worker completed");
 }

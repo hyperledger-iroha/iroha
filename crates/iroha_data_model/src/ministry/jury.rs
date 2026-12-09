@@ -2,32 +2,40 @@
 //!
 //! This module implements the data-level deliverables for roadmap item
 //! **MINFO-5 — Policy jury voting toolkit**.  It provides deterministic
-//! sortition manifests plus sealed commit / reveal ballots so governance
-//! clients can prove juror selection and ballot integrity before admitting
-//! policy votes to the ledger.
+//! sortition manifests plus sealed commit / reveal ballots so governance clients can prove juror
+//! selection and ballot integrity before admitting policy votes to the ledger.
+use crate::{Decode, Encode};
 
-use std::collections::BTreeSet;
-
+use crate::{DeriveJsonDeserialize, DeriveJsonSerialize};
 use blake2::digest::Digest;
 use iroha_crypto::Blake2b256;
 use iroha_schema::IntoSchema;
+use std::collections::BTreeSet;
 use thiserror::Error;
-
-use crate::{Decode, Encode};
 /// Schema version tag for [`PolicyJuryBallotCommitV1`].
 pub const POLICY_JURY_BALLOT_COMMIT_VERSION_V1: u16 = 1;
 /// Schema version tag for [`PolicyJuryBallotRevealV1`].
 pub const POLICY_JURY_BALLOT_REVEAL_VERSION_V1: u16 = 1;
 /// Schema version tag for [`PolicyJurySortitionV1`].
 pub const POLICY_JURY_SORTITION_VERSION_V1: u16 = 1;
-
+const POLICY_JURY_BALLOT_COMMITMENT_DOMAIN_V1: &[u8] =
+    b"iroha.ministry.policy-jury.ballot.commitment.v1";
 /// Vote options available to policy juries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize),
-    norito(tag = "choice", content = "value", rename_all = "kebab-case")
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    crate :: DeriveJsonSerialize,
+    crate :: DeriveJsonDeserialize,
 )]
+#[norito(tag = "choice", content = "value", rename_all = "kebab-case")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::ministry::jury::PolicyJuryVoteChoice")]
 pub enum PolicyJuryVoteChoice {
     /// Vote in favour of the requested policy action.
     Approve,
@@ -36,7 +44,6 @@ pub enum PolicyJuryVoteChoice {
     /// Abstain or return the proposal for more work.
     Abstain,
 }
-
 impl PolicyJuryVoteChoice {
     fn discriminant(self) -> u8 {
         match self {
@@ -46,35 +53,62 @@ impl PolicyJuryVoteChoice {
         }
     }
 }
-
+/// ZK proof references attached to a policy-jury ballot commitment.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
+)]
+#[norito_schema(name = "iroha_data_model::ministry::jury::PolicyJuryZkEnvelope")]
+pub struct PolicyJuryZkEnvelope {
+    /// URI referencing the proof bundle backing the reveal.
+    pub proof_uri: String,
+    /// Optional attached artefacts (e.g., Sigma transcripts).
+    #[norito(default)]
+    pub attachments: Vec<String>,
+}
 /// Ballot channel used for a juror's vote.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(not(feature = "zk-ballot"), derive(Copy))]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
 )]
 #[norito(tag = "mode", content = "value", rename_all = "kebab-case")]
+#[derive(norito::NoritoSchema)]
+#[norito_schema(name = "iroha_data_model::ministry::jury::PolicyJuryBallotMode")]
 pub enum PolicyJuryBallotMode {
     /// Standard plaintext commit → reveal workflow.
     Plaintext,
     /// Commitments reference a ZK proof artifact.
-    #[cfg(feature = "zk-ballot")]
-    ZkEnvelope {
-        /// URI referencing the proof bundle backing the reveal.
-        proof_uri: String,
-        /// Optional attached artefacts (e.g., Sigma transcripts).
-        #[norito(default)]
-        attachments: Vec<String>,
-    },
+    ZkEnvelope(PolicyJuryZkEnvelope),
 }
-
 /// Juror ballot commitment produced during the sealed phase.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::ministry::jury::PolicyJuryBallotCommitV1")]
 pub struct PolicyJuryBallotCommitV1 {
     /// Schema version; must equal [`POLICY_JURY_BALLOT_COMMIT_VERSION_V1`].
     pub version: u16,
@@ -85,14 +119,13 @@ pub struct PolicyJuryBallotCommitV1 {
     /// Stable juror identifier.
     pub juror_id: String,
     /// Blake2b commitment for the juror + choice + nonce tuple.
-    #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))]
+    #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub commitment_blake2b_256: [u8; 32],
     /// UTC timestamp (milliseconds) when the commitment was recorded.
     pub committed_at_unix_ms: u64,
     /// Delivery mode (plaintext vs zk-envelope).
     pub mode: PolicyJuryBallotMode,
 }
-
 impl PolicyJuryBallotCommitV1 {
     /// Validate structural invariants and ensure the reveal matches this commitment.
     ///
@@ -124,15 +157,12 @@ impl PolicyJuryBallotCommitV1 {
                 reveal: reveal.juror_id.clone(),
             });
         }
-        #[cfg(feature = "zk-ballot")]
-        {
-            let expects_zk = matches!(self.mode, PolicyJuryBallotMode::ZkEnvelope { .. });
-            if expects_zk && reveal.zk_proof_uris.is_empty() {
-                return Err(PolicyJuryBallotError::MissingZkEvidence);
-            }
-            if !expects_zk && !reveal.zk_proof_uris.is_empty() {
-                return Err(PolicyJuryBallotError::UnexpectedZkEvidence);
-            }
+        let expects_zk = matches!(&self.mode, PolicyJuryBallotMode::ZkEnvelope(_));
+        if expects_zk && reveal.zk_proof_uris.is_empty() {
+            return Err(PolicyJuryBallotError::MissingZkEvidence);
+        }
+        if !expects_zk && !reveal.zk_proof_uris.is_empty() {
+            return Err(PolicyJuryBallotError::UnexpectedZkEvidence);
         }
         let expected = reveal.compute_commitment();
         if expected != self.commitment_blake2b_256 {
@@ -140,7 +170,6 @@ impl PolicyJuryBallotCommitV1 {
         }
         Ok(())
     }
-
     fn validate(&self) -> Result<(), PolicyJuryBallotError> {
         if self.version != POLICY_JURY_BALLOT_COMMIT_VERSION_V1 {
             return Err(PolicyJuryBallotError::UnsupportedCommitVersion {
@@ -160,13 +189,20 @@ impl PolicyJuryBallotCommitV1 {
         Ok(())
     }
 }
-
 /// Public reveal payload proving the juror's choice and salt.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::ministry::jury::PolicyJuryBallotRevealV1")]
 pub struct PolicyJuryBallotRevealV1 {
     /// Schema version; must equal [`POLICY_JURY_BALLOT_REVEAL_VERSION_V1`].
     pub version: u16,
@@ -179,16 +215,14 @@ pub struct PolicyJuryBallotRevealV1 {
     /// Vote selected by the juror.
     pub choice: PolicyJuryVoteChoice,
     /// Random nonce used when generating the commitment.
-    #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::base64_vec"))]
+    #[norito(json = "crate::json_helpers::base64_vec")]
     pub nonce: Vec<u8>,
     /// UTC timestamp (milliseconds) when the reveal was recorded.
     pub revealed_at_unix_ms: u64,
     /// Optional references to ZK proofs that justify the reveal.
-    #[cfg(feature = "zk-ballot")]
     #[norito(default)]
     pub zk_proof_uris: Vec<String>,
 }
-
 impl PolicyJuryBallotRevealV1 {
     /// Compute the canonical commitment digest tied to this reveal.
     #[must_use]
@@ -201,7 +235,6 @@ impl PolicyJuryBallotRevealV1 {
             &self.nonce,
         )
     }
-
     fn validate(&self) -> Result<(), PolicyJuryBallotError> {
         if self.version != POLICY_JURY_BALLOT_REVEAL_VERSION_V1 {
             return Err(PolicyJuryBallotError::UnsupportedRevealVersion {
@@ -226,7 +259,6 @@ impl PolicyJuryBallotRevealV1 {
         Ok(())
     }
 }
-
 /// Errors surfaced while validating policy jury ballots.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PolicyJuryBallotError {
@@ -289,21 +321,26 @@ pub enum PolicyJuryBallotError {
     #[error("commitment mismatch for juror reveal")]
     CommitmentMismatch,
     /// ZK proof references missing even though the commit expects them.
-    #[cfg(feature = "zk-ballot")]
     #[error("zk ballot requires proof references in the reveal")]
     MissingZkEvidence,
     /// Reveal unexpectedly contained ZK proof references.
-    #[cfg(feature = "zk-ballot")]
     #[error("plain ballots must not reference zk proofs")]
     UnexpectedZkEvidence,
 }
-
 /// Deterministic sortition manifest for a policy jury round.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::ministry::jury::PolicyJurySortitionV1")]
 pub struct PolicyJurySortitionV1 {
     /// Schema version; must equal [`POLICY_JURY_SORTITION_VERSION_V1`].
     pub version: u16,
@@ -314,10 +351,10 @@ pub struct PolicyJurySortitionV1 {
     /// UTC timestamp (milliseconds) when the draw was executed.
     pub drawn_at_unix_ms: u64,
     /// Blake2b digest of the proof-of-personhood snapshot used for sortition.
-    #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))]
+    #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub pop_snapshot_digest_blake2b_256: [u8; 32],
     /// Randomness beacon used for the draw.
-    #[cfg_attr(feature = "json", norito(with = "crate::json_helpers::fixed_bytes"))]
+    #[norito(json = "crate::json_helpers::fixed_bytes")]
     pub randomness_beacon: [u8; 32],
     /// Target committee size.
     pub committee_size: u32,
@@ -328,15 +365,13 @@ pub struct PolicyJurySortitionV1 {
     #[norito(default)]
     pub waitlist: Vec<PolicyJuryWaitlistEntry>,
 }
-
 impl PolicyJurySortitionV1 {
     /// Validate structural invariants for the sortition manifest.
     ///
     /// # Errors
     ///
-    /// Returns [`PolicyJurySortitionError`] when the manifest violates any of
-    /// the structural constraints (version mismatch, duplicate jurors, and so
-    /// on).
+    /// Returns [`PolicyJurySortitionError`] when the manifest violates any of the structural
+    /// constraints (version mismatch, duplicate jurors, and so on).
     pub fn validate(&self) -> Result<(), PolicyJurySortitionError> {
         if self.version != POLICY_JURY_SORTITION_VERSION_V1 {
             return Err(PolicyJurySortitionError::UnsupportedVersion {
@@ -379,8 +414,7 @@ impl PolicyJurySortitionV1 {
                 });
             }
         }
-        let mut expected_rank = 1u32;
-        for entry in &self.waitlist {
+        for (expected_rank, entry) in (1u32..).zip(&self.waitlist) {
             if entry.rank != expected_rank {
                 return Err(PolicyJurySortitionError::WaitlistOutOfOrder {
                     expected: expected_rank,
@@ -392,7 +426,6 @@ impl PolicyJurySortitionV1 {
                     juror_id: entry.juror_id.clone(),
                 });
             }
-            expected_rank += 1;
         }
         if let Some(plan) = self
             .assignments
@@ -420,7 +453,6 @@ impl PolicyJurySortitionV1 {
         Ok(())
     }
 }
-
 /// Sortition validation errors.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PolicyJurySortitionError {
@@ -475,13 +507,20 @@ pub enum PolicyJurySortitionError {
         rank: u32,
     },
 }
-
 /// Primary juror assignment emitted by the sortition workflow.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::ministry::jury::PolicyJuryAssignment")]
 pub struct PolicyJuryAssignment {
     /// Slot number (`0..committee_size`).
     pub slot: u32,
@@ -495,26 +534,41 @@ pub struct PolicyJuryAssignment {
     #[norito(default)]
     pub failover: Option<PolicyJuryFailoverPlan>,
 }
-
 /// Automatic failover plan mapping a slot to the waitlist.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::ministry::jury::PolicyJuryFailoverPlan")]
 pub struct PolicyJuryFailoverPlan {
     /// Waitlist rank that should replace this slot if the juror no-shows.
     pub waitlist_rank: u32,
     /// Additional grace period before escalation is triggered.
     pub escalate_after_secs: u32,
 }
-
 /// Waitlisted juror entry.
-#[derive(Debug, Clone, PartialEq, Eq, Encode, Decode, IntoSchema)]
-#[cfg_attr(
-    feature = "json",
-    derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Encode,
+    Decode,
+    IntoSchema,
+    DeriveJsonSerialize,
+    DeriveJsonDeserialize,
+    norito::NoritoSchema,
 )]
+#[norito_schema(name = "iroha_data_model::ministry::jury::PolicyJuryWaitlistEntry")]
 pub struct PolicyJuryWaitlistEntry {
     /// Rank position (1-indexed, ascending).
     pub rank: u32,
@@ -525,7 +579,6 @@ pub struct PolicyJuryWaitlistEntry {
     /// UTC timestamp (milliseconds) when the waitlist entry expires.
     pub expires_at_unix_ms: u64,
 }
-
 fn canonical_commitment(
     round_id: &str,
     proposal_id: &str,
@@ -534,23 +587,22 @@ fn canonical_commitment(
     nonce: &[u8],
 ) -> [u8; 32] {
     let mut hasher = Blake2b256::new();
-    hasher.update(round_id.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(proposal_id.as_bytes());
-    hasher.update([0u8]);
-    hasher.update(juror_id.as_bytes());
-    hasher.update([0u8]);
+    hasher.update(POLICY_JURY_BALLOT_COMMITMENT_DOMAIN_V1);
+    update_hash_bytes(&mut hasher, round_id.as_bytes());
+    update_hash_bytes(&mut hasher, proposal_id.as_bytes());
+    update_hash_bytes(&mut hasher, juror_id.as_bytes());
     hasher.update([choice.discriminant()]);
-    hasher.update([0u8]);
-    hasher.update(nonce);
+    update_hash_bytes(&mut hasher, nonce);
     let digest = hasher.finalize();
     digest.into()
 }
-
+fn update_hash_bytes(hasher: &mut Blake2b256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn sample_reveal(choice: PolicyJuryVoteChoice) -> PolicyJuryBallotRevealV1 {
         PolicyJuryBallotRevealV1 {
             version: POLICY_JURY_BALLOT_REVEAL_VERSION_V1,
@@ -560,11 +612,9 @@ mod tests {
             choice,
             nonce: vec![0x42; 32],
             revealed_at_unix_ms: 1_738_000_000_000,
-            #[cfg(feature = "zk-ballot")]
             zk_proof_uris: Vec::new(),
         }
     }
-
     fn sample_commit(mode: PolicyJuryBallotMode) -> PolicyJuryBallotCommitV1 {
         let reveal = sample_reveal(PolicyJuryVoteChoice::Approve);
         PolicyJuryBallotCommitV1 {
@@ -577,14 +627,36 @@ mod tests {
             mode,
         }
     }
-
     #[test]
     fn ballot_commit_reveal_roundtrip() {
         let commit = sample_commit(PolicyJuryBallotMode::Plaintext);
         let reveal = sample_reveal(PolicyJuryVoteChoice::Approve);
         commit.verify_reveal(&reveal).expect("roundtrip succeeds");
     }
-
+    #[test]
+    fn ballot_commitment_length_prefixes_defeat_nul_delimiter_collision() {
+        fn legacy_commitment(reveal: &PolicyJuryBallotRevealV1) -> [u8; 32] {
+            let mut hasher = Blake2b256::new();
+            hasher.update(reveal.round_id.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(reveal.proposal_id.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(reveal.juror_id.as_bytes());
+            hasher.update([0u8]);
+            hasher.update([reveal.choice.discriminant()]);
+            hasher.update([0u8]);
+            hasher.update(&reveal.nonce);
+            hasher.finalize().into()
+        }
+        let mut first = sample_reveal(PolicyJuryVoteChoice::Approve);
+        first.round_id = "R\0P".into();
+        first.proposal_id = "Q".into();
+        let mut second = first.clone();
+        second.round_id = "R".into();
+        second.proposal_id = "P\0Q".into();
+        assert_eq!(legacy_commitment(&first), legacy_commitment(&second));
+        assert_ne!(first.compute_commitment(), second.compute_commitment());
+    }
     #[test]
     fn ballot_commit_rejects_mismatched_choice() {
         let commit = sample_commit(PolicyJuryBallotMode::Plaintext);
@@ -593,7 +665,6 @@ mod tests {
         let err = commit.verify_reveal(&reveal).expect_err("mismatch");
         assert!(matches!(err, PolicyJuryBallotError::CommitmentMismatch));
     }
-
     #[test]
     fn sortition_validation_enforces_uniqueness() {
         let manifest = PolicyJurySortitionV1 {
@@ -632,7 +703,6 @@ mod tests {
         };
         manifest.validate().expect("valid manifest");
     }
-
     #[test]
     fn sortition_validation_rejects_duplicate_jurors() {
         let manifest = PolicyJurySortitionV1 {
@@ -663,7 +733,6 @@ mod tests {
             PolicyJurySortitionError::DuplicateJuror { .. }
         ));
     }
-
     #[test]
     fn ballot_reveal_requires_minimum_nonce_length() {
         let commit = sample_commit(PolicyJuryBallotMode::Plaintext);
@@ -675,7 +744,6 @@ mod tests {
             PolicyJuryBallotError::NonceTooShort { length: 4 }
         ));
     }
-
     #[test]
     fn ballot_commit_rejects_round_mismatch() {
         let commit = sample_commit(PolicyJuryBallotMode::Plaintext);
@@ -687,7 +755,6 @@ mod tests {
             PolicyJuryBallotError::RoundMismatch { ref reveal, .. } if reveal == "PJ-2026-03"
         ));
     }
-
     #[test]
     fn sortition_validation_rejects_zero_rank_failover() {
         let manifest = PolicyJurySortitionV1 {
@@ -718,7 +785,6 @@ mod tests {
             PolicyJurySortitionError::InvalidFailoverRank { rank: 0, .. }
         ));
     }
-
     #[test]
     fn sortition_validation_rejects_waitlist_rank_gaps() {
         let manifest = PolicyJurySortitionV1 {
@@ -762,22 +828,18 @@ mod tests {
             }
         ));
     }
-
-    #[cfg(feature = "zk-ballot")]
     #[test]
     fn zk_ballot_commit_requires_proof_references() {
-        let commit = sample_commit(PolicyJuryBallotMode::ZkEnvelope {
+        let commit = sample_commit(PolicyJuryBallotMode::ZkEnvelope(PolicyJuryZkEnvelope {
             proof_uri: "sorafs://proofs/pj-2026-02/juror-1".into(),
             attachments: Vec::new(),
-        });
+        }));
         let reveal = sample_reveal(PolicyJuryVoteChoice::Approve);
         let err = commit
             .verify_reveal(&reveal)
             .expect_err("missing ZK evidence");
         assert!(matches!(err, PolicyJuryBallotError::MissingZkEvidence));
     }
-
-    #[cfg(feature = "zk-ballot")]
     #[test]
     fn plain_ballot_rejects_unexpected_proof_references() {
         let commit = sample_commit(PolicyJuryBallotMode::Plaintext);
@@ -789,3 +851,6 @@ mod tests {
         assert!(matches!(err, PolicyJuryBallotError::UnexpectedZkEvidence));
     }
 }
+
+#[cfg(test)]
+mod captured_jury_schema_tests;

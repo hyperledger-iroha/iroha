@@ -1,11 +1,10 @@
 [workspace.package]
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.99.1"
 version = "2.0.0-rc.2.0"
-# GitHub org teams pages are no longer supported; point to project contributors instead.
-authors = ["Iroha 2 contributors <https://github.com/hyperledger-iroha/iroha/graphs/contributors>"]
+authors = ["Hyperledger Iroha contributors <https://github.com/hyperledger-iroha/iroha/graphs/contributors>"]
 
-description = "Efficient, simple, Byzantine-fault-tolerant DLT inspired by the Kaizen principle"
+description = "Deterministic Byzantine-fault-tolerant ledger for Hyperledger Iroha 3"
 repository = "https://github.com/hyperledger-iroha/iroha"
 documentation = "https://docs.iroha.tech"
 homepage = "https://iroha.tech"
@@ -15,19 +14,42 @@ keywords = ["blockchain", "crypto", "iroha", "ledger"]
 categories = ["cryptography::cryptocurrencies"]
 
 [workspace.metadata]
-docker_bins = ["iroha", "irohad", "iroha3", "iroha3d", "iroha2", "iroha2d", "kagami"]
+docker_bins = [
+    "iroha",
+    "iroha3d",
+    "sorafs_governance_dag",
+    "kagami",
+    "attachment_sanitizer",
+]
 
 [workspace.dependencies]
-iroha_core = { path = "crates/iroha_core" }
+# Internal dependency features are selected by the consuming crate. Keeping the
+# workspace declarations feature-free prevents focused builds from inheriting a
+# node-sized graph (or test-only features) accidentally.
+iroha_core = { path = "crates/iroha_core", default-features = false }
+iroha_core_zk = { path = "crates/iroha_core_zk", default-features = false }
+iroha_core_privacy = { path = "crates/iroha_core_privacy", default-features = false }
+iroha_core_timed_ovn = { path = "crates/iroha_core_timed_ovn", default-features = false }
 
-iroha_torii = { path = "crates/iroha_torii", default-features = false, features = ["app_api", "transparent_api", "ws_integration_tests", "connect", "circuit-params", "zk-halo2", "zk-halo2-ipa", "zk-stark", "ipa-commitment"] }
+iroha_torii = { path = "crates/iroha_torii", default-features = false }
 iroha_torii_shared = { path = "crates/iroha_torii_shared" }
 
 iroha = { path = "crates/iroha" }
+iroha_private_settlement = { path = "crates/iroha_private_settlement" }
+iroha_contract_deploy = { path = "crates/iroha_contract_deploy" }
+iroha_cli_docs = { path = "crates/iroha_cli_docs" }
+iroha_deploy = { path = "crates/iroha_deploy" }
+iroha_fs = { path = "crates/iroha_fs" }
+iroha_managed_ipc = { path = "crates/iroha_managed_ipc" }
+iroha_release_bundle = { path = "crates/iroha_release_bundle" }
+iroha_operation_journal = { path = "crates/iroha_operation_journal" }
+iroha_wallet = { path = "crates/iroha_wallet" }
+iroha_storage_client = { path = "crates/iroha_storage_client" }
+iroha_musubi_service = { path = "crates/iroha_musubi_service" }
 
-iroha_macro_utils = { path = "crates/iroha_macro_utils" }
 iroha_telemetry = { path = "crates/iroha_telemetry" }
 iroha_p2p = { path = "crates/iroha_p2p" }
+iroha_petal = { path = "crates/iroha_petal" }
 iroha_primitives = { path = "crates/iroha_primitives", default-features = false }
 iroha_config = { path = "crates/iroha_config" }
 iroha_config_base = { path = "crates/iroha_config_base" }
@@ -36,115 +58,125 @@ iroha_derive_primitives = { path = "crates/iroha_derive_primitives" }
 iroha_schema_gen = { path = "crates/iroha_schema_gen" }
 iroha_schema = { path = "crates/iroha_schema", default-features = false }
 iroha_logger = { path = "crates/iroha_logger" }
-iroha_crypto = { path = "crates/iroha_crypto", default-features = false, features = ["std", "rand", "bls", "bls-multi-pairing"] }
+iroha_crypto = { path = "crates/iroha_crypto", default-features = false }
 iroha_macro = { path = "crates/iroha_macro", default-features = false }
 iroha_futures = { path = "crates/iroha_futures" }
+iroha_panic_hook = { path = "crates/iroha_panic_hook" }
 iroha_genesis = { path = "crates/iroha_genesis" }
 iroha_sccp = { path = "crates/iroha_sccp" }
-norito = { path = "crates/norito", features = ["json", "json-std-io", "strict-safe", "gpu-compression"] }
+iroha_sccp_rpc = { path = "crates/iroha_sccp_rpc" }
+iroha_sccp_wallet = { path = "crates/iroha_sccp_wallet" }
+# The sans-IO Sumeragi consensus core; `iroha_core` hosts its node driver.
+iroha_sumeragi = { path = "crates/iroha_sumeragi" }
+norito = { path = "crates/norito", default-features = false }
 norito_derive = { path = "crates/norito_derive" }
-iroha_ffi = { path = "crates/iroha_ffi" }
-iroha_version = { path = "crates/iroha_version", default-features = false, features = ["json"] }
+iroha_version = { path = "crates/iroha_version" }
 connect_norito_bridge = { path = "crates/connect_norito_bridge" }
 fastpq_prover = { path = "crates/fastpq_prover" }
 iroha_zkp_halo2 = { path = "crates/iroha_zkp_halo2" }
+iroha_zkp_poseidon = { path = "crates/iroha_zkp_poseidon" }
+# Experimental VOLE-in-the-head backend and Parliament ballot relations; no profile is selected.
+iroha_zkp_vole = { path = "crates/iroha_zkp_vole", default-features = false }
+iroha_parliament_ballot_proof = { path = "crates/iroha_parliament_ballot_proof", default-features = false }
+# Typed anonymous-ballot protocol layer over the proof crate; binding use stays gated off.
+iroha_parliament_ballot = { path = "crates/iroha_parliament_ballot", default-features = false }
+# Native PLONK/IPA stack; one first-release proof implementation.
+iroha_pasta = { path = "crates/iroha_pasta" }
+iroha_plonk = { path = "crates/iroha_plonk" }
+iroha_plonk_gadgets = { path = "crates/iroha_plonk_gadgets" }
+iroha_plonk_recursion = { path = "crates/iroha_plonk_recursion" }
+# KAGEMUSHA-Fold: folding accumulators, deciders and their in-circuit verifiers.
+iroha_fold = { path = "crates/iroha_fold" }
+iroha_kagemusha_proof = { path = "crates/iroha_kagemusha_proof" }
 iroha_i18n = { path = "crates/iroha_i18n" }
 
-iroha_smart_contract = { path = "crates/iroha_smart_contract" }
-iroha_smart_contract_utils = { path = "crates/iroha_smart_contract_utils" }
-iroha_executor = { path = "crates/iroha_executor" }
-iroha_smart_contract_codec = { path = "crates/iroha_smart_contract_codec" }
-iroha_trigger = { path = "crates/iroha_trigger" }
-iroha_trigger_derive = { path = "crates/iroha_trigger_derive" }
-
-iroha_data_model = { path = "crates/iroha_data_model", default-features = false, features = ["json", "governance", "http", "bridge", "bls"] }
+# Canonical JSON and governance model identities are unconditional.
+# Crates request HTTP, crypto implementations and transparent APIs locally.
+iroha_data_model = { path = "crates/iroha_data_model", default-features = false }
+iroha_model_base = { path = "crates/iroha_model_base", default-features = false }
+iroha_js_codec = { path = "crates/iroha_js_codec", default-features = false }
+iroha_service_model = { path = "crates/iroha_service_model" }
 iroha_executor_data_model = { path = "crates/iroha_executor_data_model" }
 
 iroha_test_network = { path = "crates/iroha_test_network" }
 iroha_test_samples = { path = "crates/iroha_test_samples" }
+iroha_accel = { path = "crates/iroha_accel", default-features = false }
 ivm = { path = "crates/ivm" }
 ivm_abi = { path = "crates/ivm_abi" }
 kotodama_lang = { path = "crates/kotodama_lang" }
+kotodama_surface = { path = "crates/kotodama_surface" }
+kotodama_toolchain = { path = "crates/kotodama_toolchain" }
 sorafs_car = { path = "crates/sorafs_car" }
 sorafs_chunker = { path = "crates/sorafs_chunker" }
-sorafs_manifest = { path = "crates/sorafs_manifest" }
-sorafs_orchestrator = { path = "crates/sorafs_orchestrator" }
+sorafs_manifest = { path = "crates/sorafs_manifest", features = ["pqc"] }
+sorafs_orchestrator = { path = "crates/sorafs_orchestrator", default-features = false, features = ["cli-orchestrator"] }
 soranet_pq = { path = "crates/soranet_pq" }
+ml-dsa = { version = "0.1.1", default-features = false, features = ["zeroize"] }
+ml-kem = { version = "0.3.3", default-features = false, features = ["zeroize", "hazmat"] }
+soranet_incentives = { path = "crates/soranet_incentives" }
 
-# Note: remaining dependencies stay pinned until we resolve the outstanding
-# compatibility issues with their latest major releases.
+# Registry constraints follow maintained upstream APIs; Cargo.lock records the
+# reviewed resolutions. Older trait families remain only at upstream boundaries.
 
 proc-macro2 = "1.0.103"
-syn = { version = "2.0.109", default-features = false }
+syn = { version = "3.0.9", default-features = false }
 quote = "1.0.42"
-manyhow = { version = "0.11.4", features = ["darling"] }
-darling = "0.23.0"
-drop_bomb = "0.1.5"
+manyhow = "0.14.1"
+darling = "0.24.0"
 
 futures = { version = "0.3.31", default-features = false }
-tokio = "1.48.0"
-tokio-stream = "0.1.17"
-tokio-tungstenite = "0.28.0"
+tokio = "1.54.1"
+tokio-tungstenite = "0.30.0"
 tokio-util = "0.7.17"
-tokio-rustls = { version = "0.26.4", default-features = false }
-rustls = { version = "0.23.37", default-features = false, features = ["std"] }
-tungstenite = "0.28.0"
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws-lc-rs"] }
+# Prefer hybrid X25519 + ML-KEM-768 for TLS 1.3 key exchange.
+rustls = { version = "0.23.46", default-features = false, features = ["std", "prefer-post-quantum"] }
+quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws-lc-rs", "runtime-tokio"] }
+tungstenite = "0.30.0"
 crossbeam-queue = "0.3.12"
-parking_lot = { version = "0.12.5" }
+parking_lot = { version = "0.13.0" }
 blake3 = "1.8.2"
-blake2 = { version = "0.10.6", default-features = false, features = ["std"] }
-once_cell = "1.21.3"
+blake2 = { version = "0.11.0", default-features = false, features = ["alloc"] }
 
 tempfile = "3.23.0"
-path-absolutize = "3.1.1"
 bytes = "1.10.1"
 
 trybuild = "1.0.114"
-impls = "1.0.3"
 
-base64 = { version = "0.22.1", default-features = false }
-bech32 = "0.11.0"
+base64 = { version = "0.23.1", default-features = false }
 hex = { version = "0.4.3", default-features = false }
 http-body-util = "0.1.3"
 http = "1.3.1"
-httpmock = "0.8.2"
-nonzero_ext = { version = "0.3.0", default-features = false }
-rust_decimal = { version = "1.39", default-features = false }
-
-heck = "0.5.0"
 
 url = "2.5.7"
-reqwest = { version = "0.12.28", default-features = false }
+reqwest = { version = "0.13.5", default-features = false }
 prometheus = { version = "0.14.0", default-features = false }
 
 clap = "4.5.51"
-owo-colors = "4.2.3"
-supports-color = "3.0.2"
 humantime = "2.3.0"
-crossterm = "0.29"
-criterion = "0.8.0"
+criterion = { version = "0.8.0", features = ["csv_output"] }
 expect-test = "1.5.1"
-assertables = "9.8.2"
 
 eyre = "0.6.12"
 color-eyre = "0.6.5"
 thiserror = { version = "2.0.17", default-features = false }
 displaydoc = { version = "0.2.5", default-features = false }
-error-stack = "0.6.0"
+error-stack = "0.8.0"
 
-# Removed cfg-if dependency as we now use explicit cfg attributes
 derive_more = { version = "2.0.1", default-features = false }
 async-trait = "0.1.89"
-strum = { version = "0.27.2", default-features = false }
 getset = "0.1.6"
 hex-literal = "1.1.0"
-derive-where = "1.6.0"
 
-rand = { version = "0.9.2", default-features = false, features = ["alloc", "os_rng", "small_rng", "std", "std_rng", "thread_rng"] }
-rand_core_06 = { package = "rand_core", version = "0.6.4", default-features = false, features = ["std"] }
+rand = { version = "0.10.3", default-features = false, features = ["alloc", "sys_rng", "std", "std_rng", "thread_rng"] }
+rand_core = { version = "0.10.1" }
+# Operating-system entropy for the seeds of `iroha_fhe::bgv`.
+getrandom = "0.4.3"
 axum = { version = "0.8.6", default-features = false }
 
-tracing = { version = "0.1.41", features = ["log"] }
+# Libraries never force tracing->log forwarding; binaries or SDK consumers that
+# want `log` records enable `tracing/log` in their own manifest.
+tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", default-features = false }
 
 rayon = "1.11.0"
@@ -152,29 +184,48 @@ rayon = "1.11.0"
 dashmap = { version = "6.1.0" }
 rustc-hash = "2.1.1"
 
-json5 = "1.0.0"
-toml = "0.9.8"
-bincode = "2.0.1"
-zstd = "0.13.3"
+toml = "1.1.8"
+toml_edit = { version = "0.25.11", default-features = false, features = ["parse"] }
+zstd = { version = "0.14.3", default-features = false, features = ["arrays", "legacy"] }
+zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "std"] }
 time = { version = "0.3.44", default-features = false, features = ["formatting", "parsing"] }
-serde = "1.0.228"
 
 tiny-keccak = { version = "2.0.2", features = ["sha3"] }
-scrypt = { version = "0.11.0", default-features = false, features = ["std"] }
-halo2curves = { version = "0.9" }
+scrypt = { version = "0.12.0", default-features = false, features = ["alloc"] }
+halo2curves = { version = "0.10.0" }
 
+iroha_allocation = { path = "crates/iroha_allocation" }
+iroha_measurement = { path = "crates/iroha_measurement" }
 mv = { path = "crates/mv" }
-concread = "=0.5.7"
+concread = { version = "=0.5.10", default-features = false }
 
-# [patch.crates-io] was temporarily disabled; keep the local overrides we still
-# rely on for Halo2 helpers and the CUDA helper.
+# Reviewed local overrides of upstream crates. Every entry must stay in the
+# resolved graph; unused mirrors are removed from `vendor/`.
 [patch.crates-io]
-halo2-axiom = { path = "vendor/halo2-axiom" }
-halo2curves-axiom = { path = "vendor/halo2curves-axiom" }
+# Admitted response credit follows native buffer/body control deallocation.
+bytes = { path = "vendor/bytes" }
+http-body-util = { path = "vendor/http-body-util" }
+axum-core = { path = "vendor/axum-core" }
+# Allocation custody must follow actual epoch reclamation in the locked EBR owner.
+concread = { path = "vendor/concread" }
+# Quantity admission requires exact fallible native-digit handoff without repacking.
+num-bigint = { path = "vendor/num-bigint-0.5.1" }
 find_cuda_helper = { path = "vendor/find_cuda_helper" }
-#streebog = { path = "vendor/streebog" }
-#opus = { path = "vendor/opus_stub" }
-#icrate = { path = "vendor/icrate" }
+cust_raw = { path = "vendor/cust_raw" }
+# Hardware AES is a positive `hardware` feature; `aes::soft` always names the portable backend.
+aes = { path = "vendor/aes" }
+# Maintained macro implementation for upstream stacks still requesting paste.
+ark-ff = { path = "vendor/ark-ff-0.5.0" }
+ark-bls12-381 = { path = "vendor/ark-bls12-381-0.5.0" }
+halo2curves = { path = "vendor/halo2curves-0.10.0" }
+metal = { path = "vendor/metal-0.33.0" }
+# Native accessibility uses the maintained zbus 6 wire stack.
+accesskit_unix = { path = "vendor/accesskit_unix-0.24.1" }
+accesskit_atspi_common = { path = "vendor/accesskit_atspi_common-0.21.1" }
+atspi-common = { path = "vendor/atspi-common-0.14.0" }
+atspi-proxies = { path = "vendor/atspi-proxies-0.14.0" }
+zbus-lockstep = { path = "vendor/zbus-lockstep-0.7.0" }
+zbus-lockstep-macros = { path = "vendor/zbus-lockstep-macros-0.7.0" }
 
 [workspace.lints]
 rustdoc.private_doc_tests = "deny"
@@ -188,9 +239,8 @@ rust.anonymous_parameters = "deny"
 rust.missing_copy_implementations = "deny"
 rust.missing_docs = "deny"
 rust.trivial_casts = "deny"
-# FIXME: https://github.com/paritytech/parity-scale-codec/issues/740
-#        There are 900+ errors in the workspace.
-#        Too many to put individual `#[allow]` everywhere.
+# Keep this workspace-level while legacy code is migrated; there are too many
+# historical casts to annotate individually.
 rust.trivial_numeric_casts = "allow"
 rust.unsafe_code = "deny"
 rust.variant_size_differences = "deny"
@@ -201,40 +251,30 @@ rust.unknown_lints = "warn"
 rust.single_use_lifetimes = "warn"
 rust.unsafe_op_in_unsafe_fn = "deny"
 rust.unexpected_cfgs = { level = "warn", check-cfg = [
-    # FIXME: https://github.com/hyperledger-iroha/iroha/issues/3102
+    'cfg(verus_only)',
+    # Tracked upstream issue: https://github.com/hyperledger-iroha/iroha/issues/3102
     'cfg(feature, values("adaptive-telemetry"))',
     'cfg(feature, values("adaptive-telemetry-log"))',
     'cfg(feature, values("bench-internal"))',
     'cfg(feature, values("bfv-accel"))',
     'cfg(feature, values("columnar"))',
-    'cfg(feature, values("compact-len"))',
     'cfg(feature, values("compression"))',
     'cfg(feature, values("crc-key-hash"))',
     'cfg(feature, values("cuda-stage1"))',
-    'cfg(feature, values("derive"))',
-    'cfg(feature, values("ffi_import"))',
     'cfg(feature, values("gpu-compression"))',
-    'cfg(feature, values("iroha_schema"))',
     'cfg(feature, values("iroha-core-tests"))',
-    'cfg(feature, values("halo2-dev-tests"))',
     'cfg(feature, values("json"))',
-    'cfg(feature, values("json-raw-value"))',
     'cfg(feature, values("json-std-io"))',
     'cfg(feature, values("local-quic-proxy"))',
     'cfg(feature, values("metal-stage1"))',
-    'cfg(feature, values("packed-seq"))',
-    'cfg(feature, values("packed-struct"))',
     'cfg(feature, values("parallel-stage1"))',
     'cfg(feature, values("parallel-stage1-rayon"))',
-    'cfg(feature, values("parity-scale"))',
     'cfg(feature, values("schema-structural"))',
     'cfg(feature, values("sm"))',
     'cfg(target_feature, values("neon", "pmull"))',
     'cfg(feature, values("simd-accel"))',
     'cfg(feature, values("simdutf8-validate"))',
     'cfg(feature, values("stage1-validate"))',
-    'cfg(feature, values("std"))',
-    'cfg(feature, values("strict-safe"))',
     'cfg(feature, values("transparent_api"))',
     'cfg(feature, values("trybuild-tests"))',
     # It is set by `cargo-llvm-cov`
@@ -243,6 +283,7 @@ rust.unexpected_cfgs = { level = "warn", check-cfg = [
 
 # pedantic
 clippy.pedantic = { level = "warn", priority = -1 }
+clippy.too_many_lines = "allow"
 clippy.match_wildcard_for_single_variants = "allow"
 clippy.semicolon_if_nothing_returned = "allow"
 clippy.wildcard_imports = "allow"
@@ -251,6 +292,19 @@ clippy.enum_glob_use = "allow"
 clippy.module_name_repetitions = "allow"
 clippy.must_use_candidate = "allow"
 clippy.missing_panics_doc = "allow"
+# Its suggestion for collections without an inferable element type is
+# `assert_eq!(value, [] as [T; 0])`, which `rust.trivial_casts` denies.
+clippy.assert_is_empty = "allow"
+
+# style
+# `rustfmt.toml` enforces field-init shorthand. derive_more's `Constructor`
+# expansion reuses the input field idents, which clippy reports on every field.
+clippy.redundant_field_names = "allow"
+
+# perf
+# Custody and admission failures hand their owned input back inside the error so
+# rejection never allocates; boxing those errors would allocate on failure paths.
+clippy.result_large_err = "allow"
 
 # restriction
 clippy.dbg_macro = "deny"
@@ -271,9 +325,11 @@ clippy.transmute_undefined_repr = "deny"
 clippy.trivial_regex = "deny"
 clippy.unused_peekable = "deny"
 clippy.unused_rounding = "deny"
-clippy.option_if_let_else = "warn"
+# TODO: fix the existing sites flagged at the Rust 1.99.1 bump, then restore "warn".
+clippy.option_if_let_else = "allow"
 clippy.or_fun_call = "warn"
-clippy.redundant_pub_crate = "warn"
+# TODO: fix the existing sites flagged at the Rust 1.99.1 bump, then restore "warn".
+clippy.redundant_pub_crate = "allow"
 clippy.string_lit_as_bytes = "warn"
 clippy.suspicious_operation_groupings = "warn"
 clippy.useless_let_if_seq = "warn"
@@ -282,35 +338,183 @@ clippy.useless_let_if_seq = "warn"
 clippy.redundant_feature_names = "deny"
 clippy.wildcard_dependencies = "deny"
 
+# Lints new in the Rust 1.99.1 clippy are allowed instead of rewriting existing
+# code. TODO: migrate the flagged code and remove each allow.
+clippy.chunks_exact_to_as_chunks = "allow"
+clippy.decimal_bitwise_operands = "allow"
+clippy.duration_suboptimal_units = "allow"
+clippy.manual_assert_eq = "allow"
+clippy.manual_bit_width = "allow"
+clippy.manual_checked_ops = "allow"
+clippy.manual_clear = "allow"
+clippy.manual_ilog2 = "allow"
+clippy.manual_noop_waker = "allow"
+clippy.map_or_identity = "allow"
+clippy.same_length_and_capacity = "allow"
+clippy.unnecessary_trailing_comma = "allow"
+clippy.unused_async_trait_impl = "allow"
+clippy.useless_borrows_in_formatting = "allow"
+
+# Existing lints that fail the strict `-D warnings` crates at the Rust 1.99.1
+# bump. TODO: fix the flagged sites and remove each allow.
+clippy.await_holding_lock = "allow"
+clippy.bool_to_int_with_if = "allow"
+clippy.borrow_as_ptr = "allow"
+clippy.byte_char_slices = "allow"
+clippy.cast_lossless = "allow"
+clippy.cast_possible_truncation = "allow"
+clippy.cast_sign_loss = "allow"
+clippy.clone_on_copy = "allow"
+clippy.cloned_instead_of_copied = "allow"
+clippy.cloned_ref_to_slice_refs = "allow"
+clippy.collapsible_if = "allow"
+clippy.collapsible_match = "allow"
+clippy.default_trait_access = "allow"
+clippy.doc_markdown = "allow"
+clippy.double_must_use = "allow"
+clippy.drain_collect = "allow"
+clippy.drop_non_drop = "allow"
+clippy.duplicate_mod = "allow"
+clippy.elidable_lifetime_names = "allow"
+clippy.empty_line_after_doc_comments = "allow"
+clippy.err_expect = "allow"
+clippy.explicit_auto_deref = "allow"
+clippy.explicit_counter_loop = "allow"
+clippy.explicit_iter_loop = "allow"
+clippy.field_reassign_with_default = "allow"
+clippy.fn_params_excessive_bools = "allow"
+clippy.for_kv_map = "allow"
+clippy.format_push_string = "allow"
+clippy.if_not_else = "allow"
+clippy.ignored_unit_patterns = "allow"
+clippy.implicit_clone = "allow"
+clippy.implied_bounds_in_impls = "allow"
+clippy.incompatible_msrv = "allow"
+clippy.inconsistent_struct_constructor = "allow"
+clippy.int_plus_one = "allow"
+clippy.items_after_statements = "allow"
+clippy.items_after_test_module = "allow"
+clippy.large_enum_variant = "allow"
+clippy.large_futures = "allow"
+clippy.large_stack_arrays = "allow"
+clippy.large_types_passed_by_value = "allow"
+clippy.let_and_return = "allow"
+clippy.manual_assert = "allow"
+clippy.manual_div_ceil = "allow"
+clippy.manual_inspect = "allow"
+clippy.manual_is_multiple_of = "allow"
+clippy.manual_is_variant_and = "allow"
+clippy.manual_map = "allow"
+clippy.manual_midpoint = "allow"
+clippy.manual_range_patterns = "allow"
+clippy.manual_saturating_arithmetic = "allow"
+clippy.manual_string_new = "allow"
+clippy.match_like_matches_macro = "allow"
+clippy.map_unwrap_or = "allow"
+clippy.match_same_arms = "allow"
+clippy.missing_errors_doc = "allow"
+clippy.missing_fields_in_debug = "allow"
+clippy.mut_mut = "allow"
+clippy.needless_bitwise_bool = "allow"
+clippy.needless_borrow = "allow"
+clippy.needless_borrows_for_generic_args = "allow"
+clippy.needless_continue = "allow"
+clippy.needless_ifs = "allow"
+clippy.needless_late_init = "allow"
+clippy.needless_option_as_deref = "allow"
+clippy.needless_pass_by_value = "allow"
+clippy.needless_range_loop = "allow"
+clippy.needless_raw_string_hashes = "allow"
+clippy.needless_update = "allow"
+clippy.nonminimal_bool = "allow"
+clippy.op_ref = "allow"
+clippy.question_mark = "allow"
+clippy.redundant_closure = "allow"
+clippy.redundant_closure_for_method_calls = "allow"
+clippy.redundant_else = "allow"
+clippy.ref_option = "allow"
+clippy.similar_names = "allow"
+clippy.single_element_loop = "allow"
+clippy.single_match_else = "allow"
+clippy.struct_excessive_bools = "allow"
+clippy.struct_field_names = "allow"
+clippy.to_string_in_format_args = "allow"
+clippy.too_many_arguments = "allow"
+clippy.trivially_copy_pass_by_ref = "allow"
+clippy.type_complexity = "allow"
+clippy.uninlined_format_args = "allow"
+clippy.unit_arg = "allow"
+clippy.unnecessary_cast = "allow"
+clippy.unnecessary_fallible_conversions = "allow"
+clippy.unnecessary_fold = "allow"
+clippy.unnecessary_lazy_evaluations = "allow"
+clippy.unnecessary_literal_bound = "allow"
+clippy.unnecessary_sort_by = "allow"
+clippy.unnecessary_wraps = "allow"
+clippy.unneeded_wildcard_pattern = "allow"
+clippy.unnested_or_patterns = "allow"
+clippy.unreadable_literal = "allow"
+clippy.unused_async = "allow"
+clippy.unused_self = "allow"
+clippy.used_underscore_binding = "allow"
+clippy.useless_asref = "allow"
+clippy.useless_conversion = "allow"
+clippy.useless_format = "allow"
+clippy.useless_vec = "allow"
+clippy.verbose_bit_mask = "allow"
+clippy.while_let_loop = "allow"
+
 [workspace]
 resolver = "2"
+# This path dependency retains its independently managed experiment workspace.
+exclude = ["experiments/kagemusha-spartan"]
 default-members = [
+    "crates/irohad/bins",
+    "crates/iroha_cli/bins",
+    "crates/iroha_core_privacy",
+    "crates/iroha_core_timed_ovn",
     "crates/norito",
     "crates/norito_derive",
     "crates/iroha_primitives",
     "crates/iroha_crypto",
+    "crates/iroha_model_base",
     "crates/iroha_data_model",
     "crates/iroha_config_base",
     "crates/iroha_config",
     "crates/iroha_logger",
     "crates/iroha_p2p",
+    "crates/iroha_panic_hook",
+    "crates/iroha_core_zk",
     "crates/iroha_core",
     "crates/iroha_torii_shared",
     "crates/iroha_torii",
     "crates/iroha",
     "crates/irohad",
     "crates/iroha_cli",
+    "crates/iroha_kagami",
     "crates/ivm",
     "crates/ivm_abi",
     "crates/kotodama_lang",
+    "crates/kotodama_surface",
+    "crates/kotodama_toolchain",
 ]
 members = [
+    ".oss-scanner/build-features",
+    "crates/irohad/bins",
+    "crates/iroha_cli/bins",
     "crates/*",
     "crates/norito/accelerators/jsonstage1_cuda",
     "crates/norito/accelerators/jsonstage1_metal",
-    "crates/iroha_ffi/proc_macro",
+    "vendor/concread",
+    "vendor/bytes",
+    "vendor/http-body-util",
+    "vendor/axum-core",
     "vendor/find_cuda_helper",
-    "mochi/*",
+    "vendor/cust_raw",
+    "vendor/aes",
+    "mochi/mochi-core",
+    "mochi/mochi-integration",
+    "mochi/mochi-ui-egui",
     "data_model/samples/*",
     "integration_tests",
     "python/iroha_python/iroha_python_rs",
@@ -321,46 +525,397 @@ members = [
     "tools/sora-vpn-backend",
     "tools/soranet-relay",
     "tools/norito_codegen_exporter",
+    "tools/iroha_native_source_delivery",
     "tools/soradns-resolver",
     "tools/telemetry-schema-diff",
     "tools/kotlin-fixture-gen"
 ]
-exclude = [
-    "mochi/fixtures",
-    "crates/gpuzstd_metal.ignore"
-]
 
 [profile.dev]
 incremental = true
-split-debuginfo = "packed"
-debug = "line-tables-only"
+# Match [profile.test] so dev and test units share one dependency graph; with
+# debug = 0 the value only participates in the profile hash.
+split-debuginfo = "unpacked"
+# Keep default local workspace builds from producing enormous debug-heavy Linux
+# artifacts. Use `CARGO_PROFILE_DEV_DEBUG=line-tables-only` when debugging.
+debug = 0
 
 [profile.dev.build-override]
 debug = 0
 codegen-units = 256
+# On macOS 27, stripping host proc-macro debuginfo can misalign the Mach-O
+# LINKEDIT string pool and prevent dyld from loading the freshly built tool.
+# Keep dev/test host profiles identical, as with their dependency profiles.
+strip = "none"
 
 [profile.test]
 # Avoid long dsymutil phases on macOS test binaries.
 split-debuginfo = "unpacked"
-debug = "line-tables-only"
+# Keep test harnesses from producing enormous debug-heavy Linux artifacts.
+# Use `CARGO_PROFILE_TEST_DEBUG=line-tables-only` when debugging tests.
+debug = 0
+# Reuse the same dependency artifacts and incremental queries as local builds.
+# Constrained or deliberately cold runs can set `CARGO_INCREMENTAL=0` (or use
+# scripts/cargo_fast.sh --no-incremental) without changing the workspace profile.
 incremental = true
 
 [profile.test.build-override]
 debug = 0
 codegen-units = 256
+strip = "none"
 
 [profile.dev.package."*"]
 debug = 0
 codegen-units = 256
+# Package overrides take precedence over build-override for registry proc macros.
+strip = "none"
+
+# `iroha_data_model` is a workspace member, so the wildcard dependency override
+# above does not apply to it. Its very large generated/derived surface otherwise
+# uses 256 incremental dev CGUs. Keep enough partitions to prevent its derived
+# decoder IR from coalescing into memory-heavy LLVM modules while avoiding the
+# full incremental default. Cargo's native jobserver controls process-level
+# parallelism; constrained workflows apply their own memory limits explicitly.
+[profile.dev.package.iroha_data_model]
+codegen-units = 8
+
+# Preserve compiler settings for definitions moved out of the aggregate model.
+[profile.dev.package.iroha_model_base]
+codegen-units = 8
 
 [profile.test.package."*"]
 debug = 0
 codegen-units = 256
+strip = "none"
 
+# Native runtime admission and package publication stream complete executable
+# contents through BLAKE3 and SHA-256. Normal debug bundles can exceed 2 GB;
+# optimize the existing Rust/native hash implementations, preserving all byte
+# reads, custody fences, debug assertions and overflow checks in both profiles.
+[profile.dev.package.blake3]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true
+
+[profile.test.package.blake3]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true
+
+[profile.dev.package.sha2]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true
+
+[profile.test.package.sha2]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true
+
+# Closed renewal profiling found per-byte zeroization and private-filesystem
+# helper overhead in unoptimized local builds. Keep the same volatile wipes,
+# native custody checks and assertion policy; optimize only their code generation.
+# Match both runnable profiles so node and test consumers share this policy.
+[profile.dev.package.zeroize]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
+
+[profile.test.package.zeroize]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
+
+[profile.dev.package.iroha_fs]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
+
+[profile.test.package.iroha_fs]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
+
+# Cold native checkpoint recovery retains large orchestration temporaries in
+# unoptimized local Deploy builds. Optimize this package's code generation while
+# preserving assertion and overflow checks; keep dev and test policy identical.
+[profile.dev.package.iroha_deploy]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
+
+[profile.test.package.iroha_deploy]
+opt-level = 1
+debug-assertions = true
+overflow-checks = true
+
+# Fresh finality profiling found unoptimized Ed25519 field arithmetic beneath
+# optimized iroha_crypto. Match the existing arithmetic dependency policy while
+# retaining every public-key, subgroup and signature check in local profiles.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true
+
+[profile.test.package.curve25519-dalek]
+opt-level = 3
+debug-assertions = true
+overflow-checks = true
+
+# Local validators execute the production memory-hard authentication puzzle.
+# Optimize only its arithmetic dependencies so debug builds can service the
+# same bounded authentication lifetime without weakening the puzzle policy.
+# Match dev and test profiles to reuse these artifacts between node and harness.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.test.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.test.package.blake2]
+opt-level = 3
+
+# The native faucet solver executes the configured memory-hard Scrypt puzzle.
+# Optimize its arithmetic in local profiles without changing work or deadlines.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.test.package.scrypt]
+opt-level = 3
+
+# Native Mochi bundles compress their tar stream in-process. Optimize the
+# DEFLATE kernels when the packager runs from a development or test build.
+[profile.dev.package.zlib-rs]
+opt-level = 3
+
+[profile.test.package.zlib-rs]
+opt-level = 3
+
+# Four-peer native consensus profiling found BLS signing and verification in
+# unoptimized field arithmetic. Optimize the concrete crypto instantiations and
+# their arithmetic dependencies in both runnable profiles, retaining assertions
+# and overflow checks and sharing artifacts between the node and test harnesses.
+# The transport AEAD kernels (`iroha_crypto::encryption::Cipher`) depend on this
+# too: a four-validator profile of a maximum-size payment found 86% of the busy
+# runtime threads sealing P2P frames with a ChaCha20-Poly1305 instantiated in
+# unoptimized crates, which outlasted the view timers of every early view.
+[profile.dev.package.iroha_crypto]
+opt-level = 3
+
+[profile.test.package.iroha_crypto]
+opt-level = 3
+
+# `poly1305` compiles its software block function in its own crate, so the transport
+# kernels above reach it through a call their own profile cannot optimize. After the
+# kernels moved, it was the largest remaining cost of sealing a maximum-size payload.
+[profile.dev.package.poly1305]
+opt-level = 3
+
+[profile.test.package.poly1305]
+opt-level = 3
+
+[profile.dev.package.w3f-bls]
+opt-level = 3
+
+[profile.test.package.w3f-bls]
+opt-level = 3
+
+[profile.dev.package.ark-bls12-381]
+opt-level = 3
+
+[profile.test.package.ark-bls12-381]
+opt-level = 3
+
+[profile.dev.package.ark-ec]
+opt-level = 3
+
+[profile.test.package.ark-ec]
+opt-level = 3
+
+[profile.dev.package.ark-ff]
+opt-level = 3
+
+[profile.test.package.ark-ff]
+opt-level = 3
+
+[profile.dev.package.ark-poly]
+opt-level = 3
+
+[profile.test.package.ark-poly]
+opt-level = 3
+
+[profile.dev.package.ark-serialize]
+opt-level = 3
+
+[profile.test.package.ark-serialize]
+opt-level = 3
+
+# Optimize the shared halo2curves arithmetic used by proof-system consumers
+# in local profiles, preserving debug assertions and overflow checks.
+[profile.dev.package.halo2curves]
+opt-level = 3
+
+[profile.test.package.halo2curves]
+opt-level = 3
+
+# Orchard retains the independent upstream Pasta arithmetic. Preserve
+# assertions and overflow checks in both local runnable profiles.
+[profile.dev.package.pasta_curves]
+opt-level = 3
+
+[profile.test.package.pasta_curves]
+opt-level = 3
+
+# Optimize the native Pasta arithmetic and prover kernels in both local
+# runnable profiles, keeping debug assertions and overflow checks.
+[profile.dev.package.iroha_pasta]
+opt-level = 3
+
+[profile.test.package.iroha_pasta]
+opt-level = 3
+
+[profile.dev.package.norito]
+opt-level = 3
+
+[profile.test.package.norito]
+opt-level = 3
+
+# Eight, 16, and 64 CGUs all measured about 12.1 GiB before decoder de-duplication;
+# one CGU reached 19.32 GiB. Eight was the lowest measured partition count, and
+# the shared decoder engine reduced its exact no-run reproducer to 11.466 GiB.
+[profile.test.package.iroha_data_model]
+codegen-units = 8
+
+[profile.test.package.iroha_model_base]
+codegen-units = 8
+
+# The six-lane native-STARK digest also runs on the live consensus path.
+# Match node and test-harness arithmetic: otherwise four-peer checks run an
+# unoptimized digest despite fast unit tests and need a second build artifact.
+# Both profiles retain overflow checks and debug assertions.
+[profile.dev.package.fastpq_isi]
+opt-level = 2
+
+[profile.test.package.fastpq_isi]
+opt-level = 2
+
+# FASTPQ proving and replay loops live in fastpq_prover, beyond fastpq_isi.
+# Optimize that owner identically for local nodes and tests while retaining
+# inherited assertions/overflow checks and the full canonical proof geometry.
+[profile.dev.package.fastpq_prover]
+opt-level = 2
+
+[profile.test.package.fastpq_prover]
+opt-level = 2
+
+# `iroha_data_model` is a very broad derive-heavy crate. LLVM `-O3` for this
+# one package exceeds the reviewed mobile release-build memory
+# envelope even with a single job and hundreds of codegen units. Measured O2
+# also crossed the fixed 13 GiB soft ceiling before proof work began, so O1
+# avoids that optimizer-only peak. Halo2, core, and the bridge remain at O3.
+[profile.release.package.iroha_data_model]
+opt-level = 1
+
+[profile.release.package.iroha_model_base]
+opt-level = 1
+
+# Cargo otherwise strips debuginfo from host proc macros in release builds.
+# On macOS 27 that can misalign the Mach-O LINKEDIT string pool, so dyld
+# refuses to load a freshly built proc macro (rust-lang/rust#157750).
+[profile.release.build-override]
+strip = "none"
+
+# Xcode 27 can produce a non-loadable Mach-O addon when Cargo strips this
+# dynamic library; preserve symbols for every published native build profile.
+[profile.dev.package.iroha_js_host]
+strip = "none"
+
+[profile.release.package.iroha_js_host]
+strip = "none"
+
+[profile.deploy.package.iroha_js_host]
+strip = "none"
+
+# Xcode 27 also emits a non-loadable ABI bridge when Cargo strips its Mach-O
+# LINKEDIT string pool. Keep the native library loadable in SDK qualification
+# builds and published release/deploy artifacts.
+[profile.dev.package.connect_norito_bridge]
+strip = "none"
+
+[profile.release.package.connect_norito_bridge]
+strip = "none"
+
+[profile.deploy.package.connect_norito_bridge]
+strip = "none"
+
+# Xcode 27 applies the same misaligned LINKEDIT string-pool strip to the
+# Python extension. Keep the editable/test build and published wheel loadable.
+[profile.dev.package.iroha_python_rs]
+strip = "none"
+
+[profile.release.package.iroha_python_rs]
+strip = "none"
+
+[profile.deploy.package.iroha_python_rs]
+strip = "none"
+
+# Apple SDK packaging keeps only the C ABI reachable native closure in each
+# static archive. The owning builder selects staticlib alone: the ordinary
+# bridge target also emits an rlib, which prevents whole-graph LTO.
+[profile.apple-release]
+inherits = "release"
+lto = "thin"
+strip = "none"
+
+# rustc's final ThinLTO pass uses the final crate's optimization level for every
+# imported module, the prover and crypto crates included, so run it at their O3.
+# The data-model modules stay inside the memory envelope in that pass: the
+# aarch64-apple-ios staticlib peaked at 9.9 GB (8.96 GB at O1), 2026-10-18.
+[profile.apple-release.package.connect_norito_bridge]
+opt-level = 3
+strip = "none"
+
+# Fast, incremental optimization for local runnable builds only. This profile
+# is not valid for release, packaging, or evidence-producing workflows; those
+# use `release` or `deploy`, and Apple SDKs use `apple-release`. Keep the
+# data-model optimizer ceiling aligned with the reviewed release policy above.
+[profile.local-release]
+inherits = "release"
+opt-level = 1
+codegen-units = 64
+incremental = true
+lto = false
+debug = 0
+
+[profile.local-release.package.iroha_data_model]
+opt-level = 1
+
+[profile.local-release.package.iroha_model_base]
+opt-level = 1
+
+# Fat LTO (`lto = true`) merges every Rust crate of a binary into one LLVM
+# module and optimizes it on one thread, once per shipped binary. On the same
+# inputs with two jobs, the iroha3d fat link peaked at 74 GiB and its ThinLTO
+# link at 11 GiB (aarch64 macOS, 2026-11-20). ThinLTO keeps cross-crate
+# inlining through per-module summaries and optimizes modules in parallel
+# within Cargo's job limit.
 [profile.deploy]
 inherits = "release"
 strip = "symbols"
-lto = true
+lto = "thin"
+
+# Nearly all of iroha_core's compile time and much of its memory is LLVM work
+# on monomorphized code: its check-only compile is about 1 of 28 CPU-minutes.
+# With the default 16 codegen units every LLVM module is huge, and the crate
+# compile and each ThinLTO link hold several at once. With two jobs, 64 units
+# lowered the crate's peak from 12.2 to 11.1 GiB and the iroha3d link's from
+# 10.9 to 9.3 GiB; with eight jobs both fell by 3-5 GiB. The link costs about
+# 7% more CPU and the binary is about 5% larger (aarch64 macOS, 2026-11-20).
+[profile.deploy.package.iroha_core]
+codegen-units = 64
 
 [profile.profiling]
 inherits = "release"

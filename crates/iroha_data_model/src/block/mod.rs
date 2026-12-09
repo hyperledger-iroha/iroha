@@ -1,39 +1,33 @@
 //! This module contains `Block` and related implementations.
 //!
 //! `Block`s are organized into a linear sequence over time (also known as the block chain).
-
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-    convert::TryInto,
-    fmt, format,
-    string::String,
-    time::Duration,
-    vec::Vec,
-};
-
-#[cfg(feature = "transparent_api")]
-use iroha_crypto::Hash;
-use iroha_crypto::{HashOf, MerkleTree, SignatureOf};
-use iroha_data_model_derive::model;
-use iroha_schema::IntoSchema;
-use iroha_version::Version;
-use norito::{
-    codec::{Decode, Encode},
-    core::{
-        Compression, Error as NoritoFrameError, MAGIC, VERSION_MAJOR, VERSION_MINOR,
-        default_encode_flags, hardware_crc64 as norito_crc64,
-    },
-};
-
+#[cfg(any(test, feature = "transparent_api"))]
+use self::execution_output::ExecutionOutputV1;
 use self::proofs::{BlockReceiptProof, ExecutionReceiptProof};
 use crate::da::commitment::{
     DaCommitmentBundle, DaProofPolicy, DaProofPolicyBundle, DaProofScheme,
 };
-
+#[cfg(any(test, feature = "test-fixtures"))]
+use crate::da::pin_intent::DaPinIntentBundle;
+use iroha_crypto::{Hash, HashOf, MerkleTree, SignatureOf};
+use iroha_data_model_derive::model;
+use iroha_schema::IntoSchema;
+use norito::{
+    codec::{Decode, Encode},
+    core::{
+        Compression, Error as NoritoFrameError, VERSION_MAJOR, VERSION_MINOR, default_encode_flags,
+        hardware_crc64 as norito_crc64,
+    },
+};
+#[cfg(any(test, feature = "transparent_api"))]
+use std::collections::{BTreeMap, BTreeSet};
+use std::{convert::TryInto, fmt, string::String, time::Duration, vec::Vec};
 pub mod proofs;
-
-fn enforce_payload_len_limit(len: usize) -> Result<(), NoritoFrameError> {
+/// Finality-verified historical retail activation; not a current-state proof.
+pub mod retail_activation_proof;
+/// Root-relative retail state inclusion; supplied root still needs current finality.
+pub mod retail_state_map_inclusion;
+pub(crate) fn enforce_payload_len_limit(len: usize) -> Result<(), NoritoFrameError> {
     let limit = norito::core::max_archive_len();
     if limit == u64::MAX {
         return Ok(());
@@ -47,87 +41,226 @@ fn enforce_payload_len_limit(len: usize) -> Result<(), NoritoFrameError> {
     }
     Ok(())
 }
-
-#[cfg(feature = "transparent_api")]
+#[cfg(any(test, feature = "transparent_api"))]
 #[doc = "Builder utilities for constructing blocks in transparent API mode."]
 pub mod builder;
-#[doc = "Consensus message types shared by Sumeragi implementations."]
+/// Sumeragi finality proof stored with a committed block.
+pub mod commit_certificate;
+#[doc = "Consensus parameters, height context and diagnostics shared by Sumeragi components."]
 pub mod consensus;
 #[doc = "Durable execution context committed by block headers."]
 pub mod execution_context;
+/// Canonical network and invocation outputs; execution authority remains with finality.
+pub mod execution_output;
 #[doc = "Block header structures and helpers."]
 pub mod header;
+/// Canonical routing and QueuePlan admission input values.
+pub mod lane_admission;
+mod lifecycle_custody;
+mod native_results;
+pub use lifecycle_custody::LifecycleOutputCustody;
+/// Explicit applying output policy and bounded reservation arithmetic.
+pub mod output_budget;
+#[cfg(test)]
+pub(crate) mod output_test_support;
 #[doc = "Payload container types shared between block variants."]
 pub mod payload;
-
-pub use execution_context::{BlockExecutionContextBundle, ExternalExecutionContext};
+mod prepared_signatures;
+pub(crate) mod prepared_source;
+mod proposal;
+mod proposal_prefix;
+mod shared;
+/// Canonical ordered block signatures and original-pool preparation.
+pub mod signatures;
+#[cfg(any(test, feature = "transparent_api"))]
+use crate::fastpq::TransferTranscript;
+use crate::transaction::signed::{SignedTransaction, TransactionEntrypoint};
+pub use commit_certificate::{
+    CertificateAdmissionError, ChargedCertificateParts, CommitCertificate,
+};
+pub use execution_context::{
+    BLOCK_EXECUTION_CONTEXT_BUNDLE_VERSION_V1, BlockExecutionContextBundle,
+    ExternalExecutionContext, ExternalExecutionRouteLeg, ExternalExecutionRouteRole,
+};
 pub use header::{BlockHeader as Header, BlockHeader, BlockSignature};
 pub use payload::{BlockPayload as Payload, BlockPayload, BlockResult};
-
-#[cfg(feature = "transparent_api")]
-use crate::fastpq::TransferTranscript;
-#[cfg(feature = "transparent_api")]
-use crate::transaction::signed::TransactionResult;
-#[cfg(feature = "transparent_api")]
-use crate::transaction::signed::TransactionResultInner;
-use crate::transaction::signed::{SignedTransaction, TransactionEntrypoint};
-#[cfg(feature = "transparent_api")]
-use crate::trigger::TimeTriggerEntrypoint;
-
+pub use prepared_signatures::{PreparedSignatureBlockError, PreparedSignedBlockSignaturesDecode};
+pub use proposal_prefix::{MAX_PROPOSAL_PREFIX_BYTES, ParsedProposalPrefix, parse_proposal_prefix};
+pub use shared::{ReservedSharedSignedBlock, SharedBlockAdmissionError, SharedSignedBlock};
+pub use signatures::{BlockSignatureCustodyError, BlockSignatures, PreparedBlockSignatures};
 #[model]
 mod model {
     use super::*;
-
     /// Block collecting signatures from validators.
-    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Encode, IntoSchema, Decode)]
-    #[cfg_attr(
-        feature = "json",
-        derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+    ///
+    /// Stored and distributed blocks use [`SignedBlock::canonical_wire`]. A block
+    /// cannot use the generic headerless versioned codec, even with inferred types.
+    ///
+    /// ```compile_fail
+    /// use iroha_data_model::block::SignedBlock;
+    /// let _: SignedBlock = iroha_version::codec::decode_exact_versioned(&[]).unwrap();
+    /// ```
+    #[derive(
+        Debug,
+        Clone,
+        PartialEq,
+        Eq,
+        PartialOrd,
+        Ord,
+        Encode,
+        IntoSchema,
+        Decode,
+        crate :: DeriveJsonSerialize,
+        crate :: DeriveJsonDeserialize,
     )]
-    #[norito(decode_from_slice)]
-    #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
+    #[norito(decode_fields, decode_from_slice)]
+    #[derive(norito::NoritoSchema)]
+    #[norito_schema(name = "iroha_data_model::block::model::SignedBlock")]
     pub struct SignedBlock {
         /// Signatures of validators who approved this block.
-        pub(super) signatures: BTreeSet<BlockSignature>,
+        pub(super) signatures: BlockSignatures,
         /// Block payload to be signed.
         pub(super) payload: BlockPayload,
         /// Secondary block state resulting from execution.
         ///
         /// Blocks constructed prior to validation do not carry execution results.
         pub(super) result: Option<BlockResult>,
+        /// Sumeragi finality proof of a committed block (core header, `CommitQC` and the
+        /// preimage of the certified result).
+        ///
+        /// Absent from proposals, from executed blocks before commit and from genesis. It is
+        /// never covered by the block hash (a header hash), the proposal wire or the executed
+        /// block wire hash.
+        pub(super) commit_certificate: Option<CommitCertificate>,
     }
 }
-
 pub use self::model::*;
+/// Failure to atomically install the one full canonical execution-output collection.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SetExecutionOutputsError {
+    /// The proposal's existing immutable commitments differ from its payload.
+    #[error("invalid proposal commitments: {0}")]
+    InvalidProposal(String),
+    /// Output source, ordering, receipt or transcript structure is inconsistent.
+    #[error("invalid execution outputs: {0}")]
+    InvalidOutputs(String),
+    /// The supplied applying policy or exact output costs are invalid.
+    #[error("invalid execution output limits: {0}")]
+    InvalidLimits(String),
+    /// The AXT snapshot is not canonical.
+    #[error("invalid AXT policy snapshot: {0}")]
+    InvalidAxtPolicySnapshot(crate::nexus::AxtPolicySnapshotValidationError),
+    /// Actual canonical serialization failed while checking the complete wire.
+    #[error("cannot encode executed block: {0}")]
+    Encoding(String),
+    /// The actual complete wire exceeds applying policy.
+    #[error("executed block wire is {actual} bytes, above limit {limit}")]
+    ExecutedWireTooLarge {
+        /// Exact canonical wire length including version and frame.
+        actual: u64,
+        /// Explicit applying-policy ceiling.
+        limit: u64,
+    },
+}
+/// Private payload-only forwarding adapter; no extra codec field/frame is introduced.
+#[derive(PartialEq, Eq)]
+struct OutputFieldRef<'a, T>(&'a T);
+impl<T: norito::core::SerializePayload> norito::core::SerializePayload for OutputFieldRef<'_, T> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), NoritoFrameError> {
+        norito::core::SerializePayload::serialize(self.0, writer)
+    }
+    fn encoded_len_hint(&self) -> Option<usize> {
+        norito::core::SerializePayload::encoded_len_hint(self.0)
+    }
+    fn encoded_len_exact(&self) -> Option<usize> {
+        norito::core::SerializePayload::encoded_len_exact(self.0)
+    }
+}
+/// Encode-only borrow of the sole `SignedBlock` layout for pre-mutation sizing and proposal hashing.
+/// No raw source constructor or alternate accepted decoder is exposed.
+#[derive(Encode)]
+struct SignedBlockOutputCandidate<'a> {
+    signatures: OutputFieldRef<'a, BlockSignatures>,
+    payload: OutputFieldRef<'a, BlockPayload>,
+    result: Option<OutputFieldRef<'a, BlockResult>>,
+    /// Always `None`: the executed wire never covers a commit certificate.
+    commit_certificate: Option<OutputFieldRef<'a, CommitCertificate>>,
+}
+impl norito::NoritoSchema for SignedBlockOutputCandidate<'_> {
+    fn nominal_name() -> String {
+        <SignedBlock as norito::NoritoSchema>::nominal_name()
+    }
+    fn frame_name() -> String {
+        <SignedBlock as norito::NoritoSchema>::frame_name()
+    }
+}
+/// Immutable projection with the canonical signed block frame identity and bounded field scratch.
+struct ImmutableBlockPayload<'a>(&'a dyn norito::core::SerializePayload);
+impl norito::NoritoSchema for ImmutableBlockPayload<'_> {
+    fn nominal_name() -> String {
+        SignedBlock::nominal_name()
+    }
+    fn frame_name() -> String {
+        SignedBlock::frame_name()
+    }
+    fn static_frame_name() -> Option<&'static str> {
+        // The projection writes the SignedBlock frame, including on a cold thread.
+        SignedBlock::static_frame_name()
+    }
+}
+impl norito::core::SerializePayload for ImmutableBlockPayload<'_> {
+    fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), NoritoFrameError> {
+        writer.write_immutable_payload(self.0)
+    }
+}
+const _: () = assert!(
+    norito::core::Header::SIZE.is_multiple_of(align_of::<ImmutableBlockPayload<'static>>())
+);
+
+/// Original proposal and merge inputs retained unchanged after a rejected lane merge.
+pub type MergeEntrypointsRejection = (
+    SignedBlock,
+    Vec<TransactionEntrypoint>,
+    Vec<ExternalExecutionContext>,
+    &'static str,
+);
 
 impl SignedBlock {
+    /// Version of the single canonical block wire: a version byte, Norito header and payload.
+    pub const WIRE_VERSION: u8 = 1;
+
     /// Create new block with a given signature
     ///
     /// # Warning
     ///
     /// All transactions are categorized as valid
-    #[cfg(feature = "transparent_api")]
+    #[cfg(any(test, feature = "transparent_api"))]
     pub fn presigned(
         signature: BlockSignature,
         header: BlockHeader,
         transactions: Vec<SignedTransaction>,
     ) -> SignedBlock {
+        let external_entrypoints = transactions
+            .into_iter()
+            .map(TransactionEntrypoint::from)
+            .collect();
         SignedBlock {
-            signatures: [signature].into_iter().collect(),
+            signatures: BlockSignatures::try_from_iter([signature])
+                .expect("single block signature"),
             payload: BlockPayload {
                 header,
-                transactions,
-                external_entrypoints: Vec::new(),
+                external_entrypoints,
                 execution_context: None,
                 da_commitments: None,
                 da_proof_policies: None,
                 da_pin_intents: None,
-                previous_roster_evidence: None,
+                npos_consensus_effects: None,
+                global_beacon_pulse: None,
             },
             result: None,
+            commit_certificate: None,
         }
     }
-
     /// Create a block with a given signature and an explicit DA commitment bundle.
     ///
     /// The caller is responsible for ensuring `header.da_commitments_hash` matches the supplied
@@ -139,187 +272,758 @@ impl SignedBlock {
         transactions: Vec<SignedTransaction>,
         da_commitments: Option<DaCommitmentBundle>,
     ) -> SignedBlock {
+        let da_commitments = da_commitments.filter(|bundle| !bundle.is_empty());
+        let external_entrypoints = transactions
+            .into_iter()
+            .map(TransactionEntrypoint::from)
+            .collect();
         SignedBlock {
-            signatures: [signature].into_iter().collect(),
+            signatures: BlockSignatures::try_from_iter([signature])
+                .expect("single block signature"),
             payload: BlockPayload {
                 header,
-                transactions,
-                external_entrypoints: Vec::new(),
+                external_entrypoints,
                 execution_context: None,
                 da_commitments,
                 da_proof_policies: None,
                 da_pin_intents: None,
-                previous_roster_evidence: None,
+                npos_consensus_effects: None,
+                global_beacon_pulse: None,
             },
             result: None,
+            commit_certificate: None,
         }
     }
-
-    /// Create a block with a given signature and payload.
+    /// Create a block with no block signature: a Sumeragi proposal, authenticated by the
+    /// certified consensus header that binds its bytes rather than by a block signature.
     #[cfg(feature = "transparent_api")]
-    pub fn presigned_with_payload(signature: BlockSignature, payload: BlockPayload) -> SignedBlock {
+    #[must_use]
+    pub fn unsigned_with_payload(mut payload: BlockPayload) -> SignedBlock {
+        payload.da_commitments = payload.da_commitments.filter(|bundle| !bundle.is_empty());
+        payload.da_pin_intents = payload.da_pin_intents.filter(|bundle| !bundle.is_empty());
         SignedBlock {
-            signatures: [signature].into_iter().collect(),
+            signatures: BlockSignatures::default(),
             payload,
             result: None,
+            commit_certificate: None,
         }
     }
-
-    /// Set this block's transaction results and update the Merkle roots accordingly.
+    /// Create a block with a given signature and payload.
     #[cfg(feature = "transparent_api")]
-    pub fn set_transaction_results(
-        &mut self,
-        time_triggers: Vec<TimeTriggerEntrypoint>,
-        hashes: &[HashOf<TransactionEntrypoint>],
-        results: Vec<TransactionResultInner>,
-    ) {
-        self.set_transaction_results_with_transcripts(
-            time_triggers,
-            hashes,
-            results,
-            BTreeMap::new(),
-            Vec::new(),
-            None,
-        );
+    pub fn presigned_with_payload(
+        signature: BlockSignature,
+        mut payload: BlockPayload,
+    ) -> SignedBlock {
+        payload.da_commitments = payload.da_commitments.filter(|bundle| !bundle.is_empty());
+        payload.da_pin_intents = payload.da_pin_intents.filter(|bundle| !bundle.is_empty());
+        SignedBlock {
+            signatures: BlockSignatures::try_from_iter([signature])
+                .expect("single block signature"),
+            payload,
+            result: None,
+            commit_certificate: None,
+        }
     }
-
-    /// Set this block's transaction results, including any FASTPQ transfer transcripts, and update the Merkle roots accordingly.
-    #[cfg(feature = "transparent_api")]
-    pub fn set_transaction_results_with_transcripts(
+    /// Atomically install actual typed outputs and their one checked Merkle cache.
+    ///
+    /// This validates structural source ownership and explicit applying-policy costs.
+    /// It does not authenticate execution, callbacks, State policy or finality. Every
+    /// proposal commitment, header byte and signature remains unchanged. The actual
+    /// fragment count is supplied by the execution owner, never inferred from leaves.
+    ///
+    /// # Errors
+    /// Rejects malformed proposal/output structure, noncanonical policy, or any
+    /// row/aggregate/complete-wire limit before changing this block.
+    #[cfg(any(test, feature = "transparent_api"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_execution_outputs(
         &mut self,
-        time_triggers: Vec<TimeTriggerEntrypoint>,
-        hashes: &[HashOf<TransactionEntrypoint>],
-        results: Vec<TransactionResultInner>,
+        outputs: Vec<ExecutionOutputV1>,
+        committed_fragment_count: u64,
         fastpq_transcripts: BTreeMap<Hash, Vec<TransferTranscript>>,
         axt_envelopes: Vec<crate::nexus::AxtEnvelopeRecord>,
-        axt_policy_snapshot: Option<crate::nexus::AxtPolicySnapshot>,
-    ) {
-        let result_hashes = results.iter().map(TransactionResult::hash_from_inner);
-
-        // Merkle tree over all entrypoints (external transactions first, then time triggers).
-        let merkle = MerkleTree::from_iter(hashes.to_owned());
-
-        // Ensure the consensus merkle root covering only external transactions remains intact.
-        let external_entrypoints: Vec<TransactionEntrypoint> =
-            self.external_entrypoints_cloned().collect();
-        let external_hashes = external_entrypoints.iter().map(TransactionEntrypoint::hash);
-        let external_merkle: MerkleTree<TransactionEntrypoint> =
-            external_hashes.collect::<MerkleTree<_>>();
-        let external_root = external_merkle.root();
-        if self.payload.header.merkle_root.is_none() {
-            // Allow tests that construct raw headers without setting merkle roots.
-            self.payload.header.merkle_root = external_root;
-        } else {
-            debug_assert_eq!(
-                self.payload.header.merkle_root, external_root,
-                "consensus merkle root must equal the tree over external transactions"
-            );
-        }
-
-        let result_merkle: MerkleTree<TransactionResult> = result_hashes.collect();
-        let transaction_results = results.into_iter().map(TransactionResult::from).collect();
-        self.payload.header.result_merkle_root = result_merkle.root();
-        let axt_policy_snapshot =
-            axt_policy_snapshot.map(crate::nexus::AxtPolicySnapshot::with_computed_version);
-        self.result = Some(BlockResult {
-            external_entrypoints,
-            time_triggers,
-            merkle,
-            result_merkle,
-            transaction_results,
+        axt_policy_snapshot: crate::nexus::AxtPolicySnapshot,
+        axt_transitioned_dataspaces: BTreeSet<iroha_model_base::topology::DataSpaceId>,
+        limits: &output_budget::ExecutionOutputLimits,
+    ) -> Result<(), SetExecutionOutputsError> {
+        self.set_execution_outputs_measured(
+            outputs,
+            committed_fragment_count,
             fastpq_transcripts,
             axt_envelopes,
             axt_policy_snapshot,
-        });
+            axt_transitioned_dataspaces,
+            limits,
+        )
+        .map(drop)
     }
-
-    /// Incrementally update a single transaction result at `index`.
-    #[cfg(feature = "transparent_api")]
-    pub fn update_transaction_result(
+    /// [`Self::set_execution_outputs`], also returning the installed block's
+    /// [`Self::executed_block_wire_identity`] when the complete-wire check measured it.
+    ///
+    /// Unmetered callers size the certificate-free candidate with the immutable stream that
+    /// hashes it: its length is the counted frame plus the version byte, so every limit check
+    /// sees the same values in the same order, and its hash is the identity of the installed
+    /// block (the result moves in unchanged and its custody is not encoded). The stream holds
+    /// no complete payload or frame buffer. A refused traversal, a decode-limit scope or
+    /// bounded encode work keeps the original counting pass and returns `None`; the caller
+    /// then measures the identity itself.
+    ///
+    /// # Errors
+    /// Exactly those of [`Self::set_execution_outputs`], in the same order.
+    #[cfg(any(test, feature = "transparent_api"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_execution_outputs_measured(
         &mut self,
-        index: usize,
-        result: &TransactionResultInner,
-    ) -> bool {
-        use crate::transaction::signed::TransactionResult;
-
-        let Some(result_state) = self.result.as_mut() else {
-            return false;
+        outputs: Vec<ExecutionOutputV1>,
+        committed_fragment_count: u64,
+        fastpq_transcripts: BTreeMap<Hash, Vec<TransferTranscript>>,
+        axt_envelopes: Vec<crate::nexus::AxtEnvelopeRecord>,
+        axt_policy_snapshot: crate::nexus::AxtPolicySnapshot,
+        axt_transitioned_dataspaces: BTreeSet<iroha_model_base::topology::DataSpaceId>,
+        limits: &output_budget::ExecutionOutputLimits,
+    ) -> Result<Option<(u64, Hash)>, SetExecutionOutputsError> {
+        self.validate_proposal_commitments()
+            .map_err(SetExecutionOutputsError::InvalidProposal)?;
+        self.validate_output_rows(&outputs, &fastpq_transcripts)
+            .map_err(SetExecutionOutputsError::InvalidOutputs)?;
+        axt_policy_snapshot
+            .validate()
+            .map_err(SetExecutionOutputsError::InvalidAxtPolicySnapshot)?;
+        limits
+            .validate_outputs(&outputs)
+            .map_err(SetExecutionOutputsError::InvalidLimits)?;
+        let output_merkle = outputs.iter().map(payload::output_leaf_hash).collect();
+        let result = BlockResult {
+            outputs,
+            output_merkle,
+            committed_fragment_count,
+            fastpq_transcripts,
+            axt_envelopes,
+            axt_policy_snapshot,
+            axt_transitioned_dataspaces,
+            lifecycle_custody: LifecycleOutputCustody::default(),
         };
-        if index >= result_state.transaction_results.len() {
-            return false;
+        let candidate = SignedBlockOutputCandidate {
+            signatures: OutputFieldRef(&self.signatures),
+            payload: OutputFieldRef(&self.payload),
+            result: Some(OutputFieldRef(&result)),
+            commit_certificate: None,
+        };
+        let measured = (!norito::core::decode_limits_active()
+            && !norito::core::encode_work_accounting_active())
+        .then(|| Self::hash_immutable_block(&candidate, u64::MAX).ok())
+        .flatten();
+        let frame_len = match measured {
+            // The measured wire carries the version byte the counted frame omits.
+            Some((wire_len, _)) => usize::try_from(wire_len - 1).map_err(|_| {
+                SetExecutionOutputsError::Encoding("executed wire length overflows usize".into())
+            })?,
+            None => norito::canonical_frame_len(&candidate)
+                .map_err(|error| SetExecutionOutputsError::Encoding(error.to_string()))?,
+        };
+        let actual = u64::try_from(frame_len)
+            .ok()
+            .and_then(|len| len.checked_add(1))
+            .ok_or_else(|| {
+                SetExecutionOutputsError::Encoding("executed wire length overflows u64".into())
+            })?;
+        let limit = limits
+            .max_executed_wire_bytes
+            .min(consensus::MAX_EXECUTED_BLOCK_WIRE_BYTES);
+        if actual > limit {
+            return Err(SetExecutionOutputsError::ExecutedWireTooLarge { actual, limit });
         }
-
-        result_state.transaction_results[index] = TransactionResult::from(result.clone());
-        let hash = TransactionResult::hash_from_inner(result);
-        result_state.result_merkle.update_typed_leaf(index, hash);
-        self.payload.header.result_merkle_root = result_state.result_merkle.root();
-        true
+        enforce_payload_len_limit(frame_len.saturating_sub(norito::core::Header::SIZE))
+            .map_err(|error| SetExecutionOutputsError::Encoding(error.to_string()))?;
+        self.result = Some(result);
+        Ok(measured)
     }
-
-    /// Produce Merkle proofs for the specified transaction entrypoint hash when available.
-    #[must_use]
-    pub fn proofs_for_entry_hash(
+    /// Revalidate exact complete executed wire at the publication/proof boundary.
+    ///
+    /// Attachment does not freeze signatures or authenticate execution. Callers must
+    /// check the final bytes again after signature changes and bind them to actual finality.
+    /// # Errors
+    /// Rejects invalid source/output/cache/policy or row, aggregate, protocol or wire limits.
+    pub fn validate_execution_outputs(
         &self,
-        entry_hash: &HashOf<TransactionEntrypoint>,
-    ) -> Option<crate::block::proofs::BlockProofs> {
-        let result_state = self.result.as_ref()?;
-        let (idx, _) = self
-            .entrypoint_hashes()
-            .enumerate()
-            .find(|(_, hash)| hash == entry_hash)?;
-        let idx_u32: u32 = idx.try_into().ok()?;
-
-        let entry_merkle_proof = result_state.merkle.get_proof(idx_u32)?;
-        let entry_proof = BlockReceiptProof::new(*entry_hash, entry_merkle_proof);
-
-        let external_count = self.external_entrypoint_count();
-        let entry_root = if idx < external_count {
-            self.payload.header.merkle_root?
-        } else {
-            self.full_entry_merkle_root()?
+        limits: &output_budget::ExecutionOutputLimits,
+    ) -> Result<(), SetExecutionOutputsError> {
+        self.validate_output_merkle_cache()
+            .map_err(|error| SetExecutionOutputsError::InvalidOutputs(error.to_string()))?;
+        limits
+            .validate_outputs(self.execution_outputs())
+            .map_err(SetExecutionOutputsError::InvalidLimits)?;
+        let candidate = SignedBlockOutputCandidate {
+            signatures: OutputFieldRef(&self.signatures),
+            payload: OutputFieldRef(&self.payload),
+            result: self.result.as_ref().map(OutputFieldRef),
+            commit_certificate: None,
         };
-
-        let result_root = self.payload.header.result_merkle_root;
-        let result_proof = if result_root.is_some() {
-            let tx_result = result_state.transaction_results.get(idx)?;
-            let result_hash = tx_result.hash();
-            let proof = result_state.result_merkle.get_proof(idx_u32)?;
-            Some(ExecutionReceiptProof::new(result_hash, proof))
-        } else {
-            None
-        };
-
-        Some(crate::block::proofs::BlockProofs {
-            block_height: self.payload.header.height(),
-            entry_hash: *entry_hash,
-            entry_root,
-            entry_proof,
-            result_root,
-            result_proof,
+        let frame_len = norito::canonical_frame_len(&candidate)
+            .map_err(|error| SetExecutionOutputsError::Encoding(error.to_string()))?;
+        let actual = u64::try_from(frame_len)
+            .ok()
+            .and_then(|len| len.checked_add(1))
+            .ok_or_else(|| {
+                SetExecutionOutputsError::Encoding("executed wire length overflows u64".into())
+            })?;
+        let limit = limits
+            .max_executed_wire_bytes
+            .min(consensus::MAX_EXECUTED_BLOCK_WIRE_BYTES);
+        if actual > limit {
+            return Err(SetExecutionOutputsError::ExecutedWireTooLarge { actual, limit });
+        }
+        enforce_payload_len_limit(frame_len.saturating_sub(norito::core::Header::SIZE))
+            .map_err(|error| SetExecutionOutputsError::Encoding(error.to_string()))?;
+        Ok(())
+    }
+    /// Replace the embedded AXT policy snapshot for adversarial validation fixtures.
+    ///
+    /// Production block construction must use
+    /// [`Self::set_execution_outputs`], which rejects
+    /// non-canonical snapshots.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn replace_axt_policy_snapshot_for_testing(
+        &mut self,
+        snapshot: crate::nexus::AxtPolicySnapshot,
+    ) -> Option<crate::nexus::AxtPolicySnapshot> {
+        self.result
+            .as_mut()
+            .map(|result| core::mem::replace(&mut result.axt_policy_snapshot, snapshot))
+    }
+    /// Number of successful execution fragments recorded with this block result.
+    #[inline]
+    pub fn committed_fragment_count(&self) -> Option<u64> {
+        self.result
+            .as_ref()
+            .map(|result| result.committed_fragment_count)
+    }
+    /// Produce a network-input proof joined to its exact typed Network output.
+    /// The output position and complete input position are independent indices.
+    #[must_use]
+    pub fn network_execution_proof(
+        &self,
+        input_hash: &HashOf<TransactionEntrypoint>,
+    ) -> Option<proofs::BlockProofs> {
+        self.validate_output_merkle_cache().ok()?;
+        let input_index = u32::try_from(
+            self.network_input_hashes()
+                .position(|hash| hash == *input_hash)?,
+        )
+        .ok()?;
+        let (output_index, _) = self.network_execution_output_at(input_index)?;
+        let output = self
+            .execution_outputs()
+            .get(usize::try_from(output_index).ok()?)?
+            .clone();
+        let tree = self.network_input_merkle_tree();
+        Some(proofs::BlockProofs {
+            block_height: self.header().height(),
+            block_hash: self.hash(),
+            executed_block_wire_hash: self.executed_block_wire_hash().ok()?,
+            entry_hash: *input_hash,
+            entry_commitment: tree.commitment()?,
+            entry_proof: BlockReceiptProof::new(*input_hash, tree.get_proof(input_index)?),
+            output_commitment: self.output_merkle_commitment()?,
+            output_proof: ExecutionReceiptProof::new(output, self.output_proof(output_index)?),
             fastpq_transcripts: self.fastpq_transcripts().clone(),
         })
     }
-
     /// Whether execution results are attached to this block.
     #[inline]
     #[must_use]
     pub fn has_results(&self) -> bool {
         self.result.is_some()
     }
+    /// Whether this block is in the exact resultless shape accepted as a consensus proposal.
+    ///
+    /// Execution outputs are absent from a canonical proposal. The full output collection is part of
+    /// the encoded block and therefore must not be supplied by proposal ingress. A proposal never
+    /// carries a commit certificate either.
+    #[inline]
+    #[must_use]
+    pub fn is_resultless_proposal(&self) -> bool {
+        self.result.is_none() && self.commit_certificate.is_none()
+    }
+    /// Return the canonical resultless proposal corresponding to this block.
+    ///
+    /// Clone the checked original proposal prefix, signatures, and proposal-only header without
+    /// cloning execution outputs that the returned proposal must omit.
+    ///
+    /// The commit certificate is removed as well: a proposal never carries finality.
+    ///
+    /// Entrypoints appended from merged lane blocks (`specs/sumeragi_lanes.md` §4.3) are execution
+    /// inputs, not proposal content: they are removed and the header roots recomputed.
+    /// # Errors
+    /// Rejects an impossible merged suffix, malformed context alignment, encoding error,
+    /// or an original proposal larger than the active archive limit.
+    pub fn canonical_resultless_proposal(&self) -> Result<Self, NoritoFrameError> {
+        let proposal = proposal::Proposal::new(self)?;
+        proposal.checked_payload_len()?;
+        Ok(proposal.materialize())
+    }
 
+    /// Borrow the original proposal's header after projecting any executed lane suffix.
+    ///
+    /// Certified lane expansion changes execution roots. Source custody must bind the
+    /// original proposal roots instead, without cloning its transactions or evidence.
+    /// This projection establishes no signature, lane or execution authority.
+    ///
+    /// # Errors
+    /// Rejects an impossible merged suffix, malformed context alignment or encoding error.
+    pub fn canonical_resultless_header(&self) -> Result<BlockHeader, NoritoFrameError> {
+        Ok(proposal::Proposal::new(self)?.shape().0)
+    }
+
+    /// The lane merge section this block carries, if any.
+    #[must_use]
+    pub fn lane_merge(&self) -> Option<&crate::sumeragi_lanes::SumeragiLaneMergeSection> {
+        self.payload
+            .execution_context
+            .as_ref()
+            .and_then(|context| context.lane_merge.as_ref())
+    }
+
+    /// Number of trailing entrypoints that come from merged lane blocks.
+    #[must_use]
+    pub fn merged_entrypoint_count(&self) -> usize {
+        self.lane_merge()
+            .map_or(0, |section| {
+                usize::try_from(section.merged_count).unwrap_or(usize::MAX)
+            })
+            .min(self.payload.external_entrypoints.len())
+    }
+
+    /// The execution block of a proposal that merges lane blocks: `merged` appended to the
+    /// entrypoints (with their `contexts`), the merged count recorded and the header roots
+    /// recomputed. The proposal is recovered with [`Self::canonical_resultless_proposal`].
+    ///
+    /// # Errors
+    /// The block is not a resultless proposal with a lane merge section and no merged
+    /// entrypoints yet, or `contexts` does not align with `merged`. Rejection returns
+    /// the original proposal, merged inputs, contexts, and reason without mutation.
+    #[expect(
+        clippy::result_large_err,
+        reason = "refusal returns the original proposal and input owners without allocating"
+    )]
+    pub fn with_merged_entrypoints(
+        mut self,
+        merged: Vec<TransactionEntrypoint>,
+        contexts: Vec<ExternalExecutionContext>,
+    ) -> Result<Self, MergeEntrypointsRejection> {
+        // All protocol validation precedes mutation. A rejected merge returns the
+        // same proposal and both original input vectors, without cloning a graph.
+        let check = (|| {
+            if !self.is_resultless_proposal() {
+                return Err("only a resultless proposal takes merged entrypoints");
+            }
+            if merged.len() != contexts.len() {
+                return Err("merged entrypoints and contexts differ in length");
+            }
+            let count = u32::try_from(merged.len()).map_err(|_| "too many merged entrypoints")?;
+            let context = self
+                .payload
+                .execution_context
+                .as_ref()
+                .ok_or("the block carries no lane merge section")?;
+            let section = context
+                .lane_merge
+                .as_ref()
+                .ok_or("the block carries no lane merge section")?;
+            if section.merged_count != 0 {
+                return Err("the block already carries merged entrypoints");
+            }
+            if context.external.len() != self.payload.external_entrypoints.len() {
+                return Err("existing contexts do not align with the entrypoints");
+            }
+            Ok(count)
+        })();
+        let count = match check {
+            Ok(count) => count,
+            Err(reason) => return Err((self, merged, contexts, reason)),
+        };
+        let context = self
+            .payload
+            .execution_context
+            .as_mut()
+            .expect("checked context");
+        context
+            .lane_merge
+            .as_mut()
+            .expect("checked merge section")
+            .merged_count = count;
+        context.external.extend(contexts);
+        self.payload.external_entrypoints.extend(merged);
+        Self::refresh_entrypoint_roots(&mut self.payload);
+        Ok(self)
+    }
+
+    fn refresh_entrypoint_roots(payload: &mut BlockPayload) {
+        let mut merkle = iroha_crypto::MerkleTree::<TransactionEntrypoint>::default();
+        for entrypoint in &payload.external_entrypoints {
+            merkle.add(entrypoint.hash());
+        }
+        payload.header.merkle_root = merkle.root();
+        payload
+            .header
+            .set_execution_context_hash(payload.execution_context.as_ref().map(HashOf::new));
+    }
+    /// Compare the exact canonical resultless proposals while borrowing both source graphs.
+    ///
+    /// Both proposals undergo real canonical payload counting and the active archive-limit
+    /// check before comparison. All signatures and all eight payload fields participate;
+    /// only the execution result is ignored. This avoids whole-proposal encoding buffers,
+    /// but instruction equality can still allocate each instruction's encoded payload.
+    ///
+    /// # Errors
+    /// Returns a serialization or length error, including an exceeded active archive limit,
+    /// from either resultless proposal. Callers must not treat two errors as equality.
+    pub fn checked_resultless_proposal_eq(&self, other: &Self) -> Result<bool, NoritoFrameError> {
+        let original = proposal::Proposal::new(self)?;
+        let candidate = proposal::Proposal::new(other)?;
+        let original_len = original.checked_payload_len()?;
+        let candidate_len = candidate.checked_payload_len()?;
+        Ok(original_len == candidate_len && original.same_content(&candidate))
+    }
+    fn checked_raw_resultless_payload_len(&self) -> Result<usize, NoritoFrameError> {
+        let proposal = SignedBlockOutputCandidate {
+            signatures: OutputFieldRef(&self.signatures),
+            payload: OutputFieldRef(&self.payload),
+            result: None,
+            commit_certificate: None,
+        };
+        let _flags = norito::core::DecodeFlagsGuard::enter(default_encode_flags());
+        let payload_len = norito::core::encoded_payload_len(&proposal)?;
+        // Match the canonical writer's payload-length conversion and archive ceiling.
+        u64::try_from(payload_len).map_err(|_| NoritoFrameError::LengthMismatch)?;
+        enforce_payload_len_limit(payload_len)?;
+        Ok(payload_len)
+    }
+    /// Exact byte length of this block's canonical resultless, certificate-free proposal wire.
+    ///
+    /// Counts the checked original proposal prefix without cloning transactions, execution context,
+    /// signatures or allocating a complete encoded payload. Includes the version and header.
+    ///
+    /// # Errors
+    /// A serialization, length overflow or active archive-limit error.
+    pub fn resultless_proposal_wire_len(&self) -> Result<usize, NoritoFrameError> {
+        proposal::Proposal::new(self)?
+            .checked_payload_len()?
+            .checked_add(1 + norito::core::Header::SIZE)
+            .ok_or(NoritoFrameError::LengthMismatch)
+    }
+
+    /// Write the canonical resultless, certificate-free proposal while borrowing this block.
+    ///
+    /// Executed and certified blocks project to their original proposal without copying the
+    /// source graph. The writer can use an exact original-pool allocation or a comparison sink.
+    /// Encoding and archive limits are checked before writing the first byte. A writer error
+    /// may leave a prefix; the caller retains and resets its own destination before retrying.
+    ///
+    /// # Errors
+    /// A serialization, archive-limit or destination I/O error.
+    pub fn write_resultless_proposal_wire<W: std::io::Write + ?Sized>(
+        &self,
+        writer: &mut W,
+    ) -> Result<(), NoritoFrameError> {
+        let proposal = proposal::Proposal::new(self)?;
+        if !norito::core::decode_limits_active() && !norito::core::encode_work_accounting_active() {
+            // The checksum pass already measures the complete immutable frame. Emit the
+            // version only after its payload fits, then stream into the caller's own backing.
+            let mut started = false;
+            let result = {
+                let _flags = norito::core::DecodeFlagsGuard::enter(default_encode_flags());
+                let mut destination = &mut *writer;
+                let mut encoder = norito::core::Encoder::new(&mut destination);
+                norito::core::write_frame_with_prefix(
+                    &ImmutableBlockPayload(&proposal),
+                    &mut encoder,
+                    |out, frame_len| {
+                        enforce_payload_len_limit(frame_len - norito::core::Header::SIZE)?;
+                        started = true;
+                        out.write_all(&[Self::WIRE_VERSION])?;
+                        Ok(())
+                    },
+                )
+            };
+            // A failed measurement has written nothing. Preserve the original preflight
+            // and serializer error order. A destination refusal can never replay a prefix.
+            if started || result.is_ok() {
+                return result;
+            }
+        }
+        proposal.checked_payload_len()?;
+        writer.write_all(&[Self::WIRE_VERSION])?;
+        norito::core::write_canonical_to_writer(&proposal, writer)
+    }
+
+    /// Compare this exact borrowed resultless proposal with its canonical complete wire.
+    ///
+    /// The canonical encoder writes directly into a byte-comparison sink; this does not copy
+    /// the payload, decode a second block, or omit signatures or proposal context fields.
+    ///
+    /// # Errors
+    /// Returns canonical encoding or archive-limit errors. A differing frame returns false.
+    pub fn matches_resultless_proposal_wire(&self, wire: &[u8]) -> Result<bool, NoritoFrameError> {
+        if !self.is_resultless_proposal() || wire.first() != Some(&Self::WIRE_VERSION) {
+            return Ok(false);
+        }
+        let proposal = SignedBlockOutputCandidate {
+            signatures: OutputFieldRef(&self.signatures),
+            payload: OutputFieldRef(&self.payload),
+            result: None,
+            commit_certificate: None,
+        };
+        Self::matches_proposal_wire(&proposal, wire, || {
+            self.checked_raw_resultless_payload_len()
+        })
+    }
+
+    /// Compare an execution block with its original signed proposal, projecting any lane
+    /// suffix and removing execution results and the commit certificate.
+    ///
+    /// # Errors
+    /// Returns the original projection, archive-limit or serialization error, including
+    /// when the offered bytes differ before the end of the proposal.
+    pub fn matches_original_proposal_wire(&self, wire: &[u8]) -> Result<bool, NoritoFrameError> {
+        let proposal = proposal::Proposal::new(self)?;
+        Self::matches_proposal_wire(&proposal, wire, || proposal.checked_payload_len())
+    }
+
+    fn matches_proposal_wire(
+        proposal: &impl norito::NoritoSerialize,
+        wire: &[u8],
+        preflight: impl FnOnce() -> Result<usize, NoritoFrameError>,
+    ) -> Result<bool, NoritoFrameError> {
+        struct Compare<'a> {
+            expected: &'a [u8],
+            position: usize,
+            equal: bool,
+        }
+        impl std::io::Write for Compare<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let end = self
+                    .position
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+                self.equal &= self.expected.get(self.position..end) == Some(bytes);
+                self.position = end;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let version_matches = wire.first() == Some(&Self::WIRE_VERSION);
+        let expected = wire.get(1..).unwrap_or_default();
+        let compare_exact = version_matches
+            && !norito::core::decode_limits_active()
+            && !norito::core::encode_work_accounting_active();
+        let exact = compare_exact.then(|| norito::verify_exact_canonical_frame(proposal, expected));
+        if let Some(Ok(())) = exact {
+            // Every field, the header, padding, checksum and end of frame matched. The
+            // verified header therefore gives the actual payload size, even for a padded type.
+            let len = norito::core::Header::read(expected)?.length;
+            enforce_payload_len_limit(
+                usize::try_from(len).map_err(|_| NoritoFrameError::LengthMismatch)?,
+            )?;
+            return Ok(true);
+        }
+        // An early mismatch cannot vouch for later fields or the size. Preserve the
+        // original counting error and its priority; metered callers perform every pass.
+        preflight()?;
+        if let Some(Err(error)) = exact
+            && !matches!(error, NoritoFrameError::NonCanonicalEncoding)
+        {
+            return Err(error);
+        }
+        let mut compare = Compare {
+            expected,
+            position: 0,
+            equal: version_matches,
+        };
+        norito::core::write_canonical_to_writer(proposal, &mut compare)?;
+        Ok(compare.equal && compare.position == compare.expected.len())
+    }
+    /// Consume the original block and discard its execution result and finality certificate.
+    ///
+    /// This restores the original proposal prefix and signatures without cloning any
+    /// nested transaction or consensus evidence allocation.
+    /// # Errors
+    /// Returns the unchanged original block and the same malformed-suffix, encoding or
+    /// archive-limit error before mutating any part of the source graph.
+    #[expect(
+        clippy::result_large_err,
+        reason = "refusal must return the original graph without allocating an error box"
+    )]
+    pub fn into_resultless_proposal(mut self) -> Result<Self, (Self, NoritoFrameError)> {
+        // Perform the fallible borrowed projection once. Inherited codec counters must
+        // not be rechecked after the caller loses its original owner.
+        let prepared_shape = (|| {
+            let projection = proposal::Proposal::new(&self)?;
+            projection.checked_payload_len()?;
+            Ok::<_, NoritoFrameError>(projection.shape())
+        })();
+        let (header, keep, context_keep) = match prepared_shape {
+            Ok(shape) => shape,
+            Err(error) => return Err((self, error)),
+        };
+        self.payload.header = header;
+        self.payload.external_entrypoints.truncate(keep);
+        if let (Some(context), Some(keep)) = (self.payload.execution_context.as_mut(), context_keep)
+        {
+            context.external.truncate(keep);
+            if let Some(merge) = context.lane_merge.as_mut() {
+                merge.merged_count = 0;
+            }
+        }
+        self.result = None;
+        self.commit_certificate = None;
+        Ok(self)
+    }
+    /// Sumeragi finality proof attached to this committed block, if any.
+    #[inline]
+    #[must_use]
+    pub fn commit_certificate(&self) -> Option<&CommitCertificate> {
+        self.commit_certificate.as_ref()
+    }
+    /// Attach (or with `None`, remove) the Sumeragi finality proof and return the previous one.
+    ///
+    /// Neither the block hash, the canonical proposal wire nor the executed block wire hash
+    /// changes. This setter grants neither finality nor allocation authority. Core verifies
+    /// the exact committee and result independently; production publication also requires
+    /// original-pool admission of the immutable certificate storage.
+    pub fn set_commit_certificate(
+        &mut self,
+        certificate: Option<CommitCertificate>,
+    ) -> Option<CommitCertificate> {
+        core::mem::replace(&mut self.commit_certificate, certificate)
+    }
+    /// Builder form of [`Self::set_commit_certificate`].
+    #[must_use]
+    pub fn with_commit_certificate(mut self, certificate: Option<CommitCertificate>) -> Self {
+        self.commit_certificate = certificate;
+        self
+    }
+    /// Hash the canonical resultless proposal wire.
+    ///
+    /// # Errors
+    /// Returns [`NoritoFrameError`] if the canonical Norito header cannot be emitted.
+    pub fn canonical_proposal_wire_hash(&self) -> Result<Hash, NoritoFrameError> {
+        let mut codec_error = None;
+        let hash = Hash::new_from_writer(|writer| {
+            self.write_resultless_proposal_wire(writer)
+                .map_err(|error| {
+                    codec_error = Some(error);
+                    std::io::Error::other("canonical proposal encoding failed")
+                })
+        });
+        if let Some(error) = codec_error {
+            return Err(error);
+        }
+        hash.map_err(NoritoFrameError::from)
+    }
+    /// Hash this exact canonical block wire, including deterministic execution results.
+    ///
+    /// The commit certificate is excluded (the wire is hashed with it cleared): the certified
+    /// execution result commits to this hash, so the certificate cannot be part of it.
+    ///
+    /// # Errors
+    /// Returns [`NoritoFrameError`] if the canonical Norito header cannot be emitted.
+    pub fn executed_block_wire_hash(&self) -> Result<Hash, NoritoFrameError> {
+        self.executed_block_wire_identity().map(|(_, hash)| hash)
+    }
+    /// The byte length and hash of this exact canonical block wire without the node-local
+    /// commit certificate (the pair a certified execution result commits to), computed by
+    /// borrowing the block and streaming its canonical wire without a complete encoded buffer.
+    ///
+    /// # Errors
+    /// Returns [`NoritoFrameError`] if the canonical Norito header cannot be emitted.
+    pub fn executed_block_wire_identity(&self) -> Result<(u64, Hash), NoritoFrameError> {
+        let candidate = SignedBlockOutputCandidate {
+            signatures: OutputFieldRef(&self.signatures),
+            payload: OutputFieldRef(&self.payload),
+            result: self.result.as_ref().map(OutputFieldRef),
+            commit_certificate: None,
+        };
+        // Retain the ordinary source and all original passes under a caller's codec limits.
+        if norito::core::decode_limits_active() || norito::core::encode_work_accounting_active() {
+            return Self::hash_executed_projection(&candidate);
+        }
+        match Self::hash_immutable_block(&candidate, norito::core::max_archive_len()) {
+            // A different traversal during measurement cannot supply lengths. Discard the
+            // partial digest and let the ordinary stream determine the exact outcome.
+            Err(NoritoFrameError::LengthMismatch) => Self::hash_executed_projection(&candidate),
+            result => result,
+        }
+    }
+    fn hash_immutable_block(
+        block: &dyn norito::core::SerializePayload,
+        max_payload_len: u64,
+    ) -> Result<(u64, Hash), NoritoFrameError> {
+        Self::hash_block_projection(&ImmutableBlockPayload(block), max_payload_len)
+    }
+    pub(crate) fn hash_executed_projection(
+        candidate: &impl norito::NoritoSerialize,
+    ) -> Result<(u64, Hash), NoritoFrameError> {
+        Self::hash_block_projection(candidate, norito::core::max_archive_len())
+    }
+    fn hash_block_projection(
+        candidate: &impl norito::NoritoSerialize,
+        max_payload_len: u64,
+    ) -> Result<(u64, Hash), NoritoFrameError> {
+        let mut wire_len = Ok(0);
+        let hash = Hash::new_from_writer(|writer| {
+            wire_len = norito::core::write_canonical_with_checked_prefix(
+                candidate,
+                writer,
+                &[Self::WIRE_VERSION],
+                max_payload_len,
+            );
+            if wire_len.is_err() {
+                return Err(std::io::Error::other("canonical block encoding failed"));
+            }
+            Ok(())
+        });
+        let len = u64::try_from(wire_len?).map_err(|_| NoritoFrameError::LengthMismatch)?;
+        Ok((len, hash.map_err(NoritoFrameError::from)?))
+    }
     #[inline]
     pub(crate) fn result_ref(&self) -> &BlockResult {
         self.result
             .as_ref()
             .expect("block results are unavailable; block not validated")
     }
-
     /// Block header
     #[inline]
     pub fn header(&self) -> BlockHeader {
         self.payload.header
     }
-
+    /// Replace the header without rebuilding body Merkle material for adversarial fixtures.
+    ///
+    /// This is intentionally available only to data-model tests and the
+    /// existing `test-fixtures` feature. Production block construction must
+    /// use the validated builders and result-attachment APIs.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn replace_header_for_testing(&mut self, header: BlockHeader) -> BlockHeader {
+        core::mem::replace(&mut self.payload.header, header)
+    }
+    /// Replace DA sidecars without canonicalizing empty bundles for adversarial fixtures.
+    ///
+    /// This is intentionally available only to data-model tests and the
+    /// existing `test-fixtures` feature. Production block construction
+    /// canonicalizes empty sidecars to absence.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn replace_da_sidecars_for_testing(
+        &mut self,
+        da_commitments: Option<DaCommitmentBundle>,
+        da_pin_intents: Option<DaPinIntentBundle>,
+    ) -> (Option<DaCommitmentBundle>, Option<DaPinIntentBundle>) {
+        (
+            core::mem::replace(&mut self.payload.da_commitments, da_commitments),
+            core::mem::replace(&mut self.payload.da_pin_intents, da_pin_intents),
+        )
+    }
     /// Signatures of peers which approved this block.
     #[inline]
     pub fn signatures(
@@ -327,22 +1031,66 @@ impl SignedBlock {
     ) -> impl ExactSizeIterator<Item = &BlockSignature> + DoubleEndedIterator {
         self.signatures.iter()
     }
+    /// Whether the canonical ordered signatures retain this exact original finite pool.
+    /// This proves physical collection/leaf custody only, never finality or full graph funding.
+    pub fn signatures_admitted_to(&self, budget: &iroha_allocation::AllocationBudget) -> bool {
+        self.signatures.admitted_to(budget)
+    }
+    /// Prepare the exact empty local-construction signature leaf in the original pool.
+    ///
+    /// Canonical wire bytes, header, payload and all original transaction children are unchanged.
+    /// An already admitted same-pool leaf is retained without allocating or replacing its control.
+    /// This proves only signature-leaf physical custody, never availability or execution authority.
+    /// Ordinary remote decoding and validator admission remain mandatory.
+    ///
+    /// # Errors
+    /// Returns the exact original allocation/control refusal without moving this block. Rejects
+    /// signed, executed, certified or foreign-pool profiles without changing their original graph.
+    #[cfg(feature = "transparent_api")]
+    pub fn prepare_local_unsigned_signature_custody(
+        &mut self,
+        budget: &iroha_allocation::AllocationBudget,
+    ) -> Result<(), BlockSignatureCustodyError> {
+        if !self.is_resultless_proposal() {
+            return Err(BlockSignatureCustodyError::UnsignedProfile);
+        }
+        self.signatures.prepare_local_unsigned(budget)
+    }
 
+    /// Whether the two blocks retain one identical prepared signature collection owner.
+    /// This identity establishes no execution, availability or finality authorization.
+    pub fn same_signature_custody(&self, other: &Self) -> bool {
+        BlockSignatures::ptr_eq(&self.signatures, &other.signatures)
+    }
     /// Calculate block hash
     #[inline]
     pub fn hash(&self) -> HashOf<BlockHeader> {
         self.payload.header.hash()
     }
-
-    /// Add additional signature to this block
+    /// Fallibly add additional signature to this block.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`iroha_crypto::Error::Signing`] when the configured signing
+    /// backend rejects the private-key material or finalized block header hash.
+    #[cfg(feature = "transparent_api")]
+    pub fn try_sign(
+        &mut self,
+        private_key: &iroha_crypto::PrivateKey,
+        signatory: usize,
+    ) -> Result<(), iroha_crypto::Error> {
+        self.signatures.try_insert(BlockSignature::new(
+            signatory as u64,
+            SignatureOf::try_from_hash(private_key, self.payload.header.hash())?,
+        ))?;
+        Ok(())
+    }
+    /// Add additional signature to this block.
     #[cfg(feature = "transparent_api")]
     pub fn sign(&mut self, private_key: &iroha_crypto::PrivateKey, signatory: usize) {
-        self.signatures.insert(BlockSignature::new(
-            signatory as u64,
-            SignatureOf::from_hash(private_key, self.payload.header.hash()),
-        ));
+        self.try_sign(private_key, signatory)
+            .expect("signing should succeed for a valid private key and finalized block header");
     }
-
     /// Add signature to the block
     ///
     /// # Errors
@@ -355,11 +1103,9 @@ impl SignedBlock {
                 "Duplicate signature".to_owned(),
             ));
         }
-
-        self.signatures.insert(signature);
+        self.signatures.try_insert(signature)?;
         Ok(())
     }
-
     /// Replace signatures without verification
     ///
     /// # Errors
@@ -368,12 +1114,11 @@ impl SignedBlock {
     #[cfg(feature = "transparent_api")]
     pub fn replace_signatures(
         &mut self,
-        signatures: BTreeSet<BlockSignature>,
-    ) -> Result<BTreeSet<BlockSignature>, iroha_crypto::Error> {
+        signatures: BlockSignatures,
+    ) -> Result<BlockSignatures, iroha_crypto::Error> {
         if signatures.is_empty() {
             return Err(iroha_crypto::Error::Signing("Signatures empty".to_owned()));
         }
-
         signatures.iter().map(BlockSignature::index).try_fold(
             BTreeSet::new(),
             |mut acc, elem| {
@@ -382,15 +1127,17 @@ impl SignedBlock {
                         "{elem}: Duplicate signature"
                     )));
                 }
-
                 Ok(acc)
             },
         )?;
-
+        if !self.signatures.permits_replacement(&signatures) {
+            return Err(iroha_crypto::Error::Signing(
+                "block signature replacement changed original custody".into(),
+            ));
+        }
         Ok(core::mem::replace(&mut self.signatures, signatures))
     }
-
-    /// Creates genesis block signed with the genesis private key (and not signed by any peer).
+    /// Creates a canonical resultless genesis proposal signed with the genesis private key.
     ///
     /// `da_commitments` lets the caller embed a [`DaCommitmentBundle`] into the genesis payload once
     /// DA receipts are available during block assembly.
@@ -400,7 +1147,31 @@ impl SignedBlock {
         confidential_features: Option<crate::confidential::ConfidentialFeatureDigest>,
         da_commitments: Option<DaCommitmentBundle>,
     ) -> SignedBlock {
-        Self::genesis_with_da_proof_policies(
+        Self::try_genesis(
+            transactions,
+            private_key,
+            confidential_features,
+            da_commitments,
+        )
+        .expect("genesis block signing should succeed for non-empty transactions and valid key material")
+    }
+    /// Try to create a canonical resultless genesis proposal signed with the genesis private key.
+    ///
+    /// `da_commitments` lets the caller embed a [`DaCommitmentBundle`] into the genesis payload once
+    /// DA receipts are available during block assembly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`iroha_crypto::Error::Signing`] when the transaction set is
+    /// empty or the configured signing backend rejects the private-key material
+    /// or finalized genesis header hash.
+    pub fn try_genesis(
+        transactions: Vec<SignedTransaction>,
+        private_key: &iroha_crypto::PrivateKey,
+        confidential_features: Option<crate::confidential::ConfidentialFeatureDigest>,
+        da_commitments: Option<DaCommitmentBundle>,
+    ) -> Result<SignedBlock, iroha_crypto::Error> {
+        Self::try_genesis_with_da_proof_policies(
             transactions,
             private_key,
             confidential_features,
@@ -408,95 +1179,87 @@ impl SignedBlock {
             None,
         )
     }
-
-    /// Creates genesis block signed with the genesis private key, overriding DA proof policies.
+    /// Try to create a canonical resultless genesis proposal signed with the genesis private key,
+    /// overriding DA proof policies.
     ///
     /// `da_commitments` lets the caller embed a [`DaCommitmentBundle`] into the genesis payload once
     /// DA receipts are available during block assembly.
-    pub fn genesis_with_da_proof_policies(
+    ///
+    /// # Errors
+    ///
+    /// Returns [`iroha_crypto::Error::Signing`] when the transaction set is
+    /// empty or the configured signing backend rejects the private-key material
+    /// or finalized genesis header hash.
+    pub fn try_genesis_with_da_proof_policies(
         transactions: Vec<SignedTransaction>,
         private_key: &iroha_crypto::PrivateKey,
         confidential_features: Option<crate::confidential::ConfidentialFeatureDigest>,
         da_commitments: Option<DaCommitmentBundle>,
         da_proof_policies: Option<DaProofPolicyBundle>,
-    ) -> SignedBlock {
-        use nonzero_ext::nonzero;
-
+    ) -> Result<SignedBlock, iroha_crypto::Error> {
+        use iroha_primitives::nonzero;
+        let da_commitments = da_commitments.filter(|bundle| !bundle.is_empty());
         let mut entry_merkle = MerkleTree::default();
         for tx in &transactions {
             entry_merkle.add(tx.hash_as_entrypoint());
         }
-        let merkle_root = entry_merkle
-            .root()
-            .expect("Genesis block must have transactions");
-        let result_merkle = MerkleTree::default();
+        let merkle_root = entry_merkle.root().ok_or_else(|| {
+            iroha_crypto::Error::Signing("Genesis block must have transactions".to_owned())
+        })?;
         let creation_time_ms = Self::get_genesis_block_creation_time(&transactions);
         let confidential_features = confidential_features.or(Some(
             crate::confidential::DEFAULT_CONFIDENTIAL_FEATURE_DIGEST,
         ));
-
         let proof_policies = da_proof_policies.unwrap_or_else(|| {
             DaProofPolicyBundle::new(vec![DaProofPolicy {
-                lane_id: crate::nexus::LaneId::SINGLE,
-                dataspace_id: crate::nexus::DataSpaceId::UNIVERSAL,
+                lane_id: iroha_model_base::topology::LaneId::SINGLE,
+                dataspace_id: iroha_model_base::topology::DataSpaceId::UNIVERSAL,
                 alias: "default".to_string(),
-                proof_scheme: DaProofScheme::MerkleSha256,
+                proof_scheme: DaProofScheme::SorafsPorBlake3,
             }])
         });
         let proof_policy_hash = HashOf::new(&proof_policies);
-
+        let da_commitments_hash = da_commitments
+            .as_ref()
+            .and_then(DaCommitmentBundle::merkle_commitment);
         let header = BlockHeader {
             height: nonzero!(1_u64),
             prev_block_hash: None,
             merkle_root: Some(merkle_root),
-            result_merkle_root: result_merkle.root(),
             da_proof_policies_hash: Some(proof_policy_hash),
-            da_commitments_hash: None,
+            da_commitments_hash,
             da_pin_intents_hash: None,
-            prev_roster_evidence_hash: None,
+            npos_effects_hash: None,
+            global_beacon_pulse_hash: None,
             execution_context_hash: None,
             creation_time_ms,
             view_change_index: 0,
             confidential_features,
-            sccp_commitment_root: None,
         };
-
-        let signature = BlockSignature::new(0, SignatureOf::from_hash(private_key, header.hash()));
+        let signature =
+            BlockSignature::new(0, SignatureOf::try_from_hash(private_key, header.hash())?);
         let external_entrypoints: Vec<TransactionEntrypoint> = transactions
-            .iter()
-            .cloned()
+            .into_iter()
             .map(TransactionEntrypoint::from)
             .collect();
         let payload = BlockPayload {
             header,
-            transactions,
-            external_entrypoints: external_entrypoints.clone(),
+            external_entrypoints,
             execution_context: None,
-            da_commitments: None,
+            da_commitments,
             da_proof_policies: Some(proof_policies),
             da_pin_intents: None,
-            previous_roster_evidence: None,
+            npos_consensus_effects: None,
+            global_beacon_pulse: None,
         };
-
-        let result = BlockResult {
-            external_entrypoints,
-            time_triggers: Vec::new(),
-            merkle: entry_merkle,
-            result_merkle,
-            transaction_results: Vec::new(),
-            fastpq_transcripts: BTreeMap::new(),
-            axt_envelopes: Vec::new(),
-            axt_policy_snapshot: None,
-        };
-        let mut block = SignedBlock {
-            signatures: [signature].into_iter().collect(),
+        Ok(SignedBlock {
+            signatures: BlockSignatures::try_from_iter([signature])
+                .map_err(|error| iroha_crypto::Error::Signing(error.to_string()))?,
             payload,
-            result: Some(result),
-        };
-        block.set_da_commitments(da_commitments);
-        block
+            result: None,
+            commit_certificate: None,
+        })
     }
-
     /// Serialize this block into a canonical Norito wire frame (version byte + header + payload).
     ///
     /// # Errors
@@ -504,28 +1267,50 @@ impl SignedBlock {
     pub fn encode_wire(&self) -> Result<Vec<u8>, NoritoFrameError> {
         self.canonical_wire().map(SignedBlockWire::into_vec)
     }
-
+    /// Length and hash of this complete canonical stored frame, including its certificate.
+    /// This streams the original graph without allocating another payload or frame vector.
+    /// Unlike the execution-result identity, this identity also binds the node-local certificate.
+    ///
+    /// # Errors
+    /// Canonical encoding failure or an encoded length that does not fit in `u64`.
+    pub fn canonical_wire_identity(&self) -> Result<(u64, Hash), NoritoFrameError> {
+        // The checksum pass already measures the complete frame, including any
+        // certificate. Stored identity has no additional executed-payload size cap.
+        // On an error retain the original preflight and its refusal order.
+        if !norito::core::decode_limits_active()
+            && !norito::core::encode_work_accounting_active()
+            && let Ok(identity) = Self::hash_immutable_block(self, u64::MAX)
+        {
+            return Ok(identity);
+        }
+        let length = norito::canonical_frame_len(self)?
+            .checked_add(1)
+            .and_then(|length| u64::try_from(length).ok())
+            .ok_or(NoritoFrameError::LengthMismatch)?;
+        let mut codec_error = None;
+        let hash = Hash::new_from_writer(|writer| {
+            writer.write_all(&[Self::WIRE_VERSION])?;
+            norito::core::write_canonical_to_writer(self, writer).map_err(|error| {
+                codec_error = Some(error);
+                std::io::Error::other("canonical stored block encoding failed")
+            })
+        });
+        if let Some(error) = codec_error {
+            return Err(error);
+        }
+        hash.map(|hash| (length, hash))
+            .map_err(NoritoFrameError::from)
+    }
     /// Obtain the canonical Norito wire helper for inspecting or framing this block.
     ///
     /// # Errors
-    /// Returns [`NoritoFrameError`] if the Norito header cannot be emitted with the collected
-    /// encode flags.
+    /// Returns [`NoritoFrameError`] if the Norito header cannot be emitted with the V1 layout
+    /// flags.
     pub fn canonical_wire(&self) -> Result<SignedBlockWire, NoritoFrameError> {
-        let payload = encode_signed_block_payload(self);
-        let version = self.version();
-
-        let mut versioned = Vec::with_capacity(1 + payload.len());
-        versioned.push(version);
-        versioned.extend_from_slice(&payload);
-
-        let mut frame = Vec::with_capacity(1 + norito::core::Header::SIZE + payload.len());
-        frame.push(version);
-        write_signed_block_header(&payload, &mut frame)?;
-        frame.extend_from_slice(&payload);
-
-        Ok(SignedBlockWire { frame, versioned })
+        let frame = norito::encode_canonical_with_prefix(self, &[Self::WIRE_VERSION])?;
+        enforce_payload_len_limit(frame.len() - (1 + norito::core::Header::SIZE))?;
+        Ok(SignedBlockWire { frame })
     }
-
     fn get_genesis_block_creation_time(transactions: &[SignedTransaction]) -> u64 {
         let latest_txn_time = transactions
             .iter()
@@ -539,108 +1324,89 @@ impl SignedBlock {
             .expect("INTERNAL BUG: Unix timestamp exceedes u64::MAX")
     }
 }
-
 impl fmt::Display for SignedBlock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.header())
     }
 }
-
-impl iroha_version::Version for SignedBlock {
-    fn version(&self) -> u8 {
-        1
-    }
-
-    fn supported_versions() -> std::ops::Range<u8> {
-        1..2
-    }
-}
-
-impl iroha_version::codec::EncodeVersioned for SignedBlock {
-    fn encode_versioned(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(1);
-        bytes.push(self.version());
-        let payload = norito::codec::encode_adaptive(self);
-        bytes.extend(payload);
-        bytes
-    }
-}
-
-impl iroha_version::codec::DecodeVersioned for SignedBlock {
-    fn decode_all_versioned(input: &[u8]) -> iroha_version::error::Result<Self> {
-        decode_versioned_signed_block_inner(input, input)
-    }
-}
-
 #[cfg(feature = "http")]
 pub mod stream {
     //! Blocks for streaming API.
-
-    use std::{io::Write, num::NonZeroU64, sync::Arc};
-
+    pub use self::model::*;
+    use super::*;
     use iroha_schema::IntoSchema;
     use norito::{
         codec::{Decode, Encode},
-        core::{Error as NoritoError, NoritoSerialize},
+        core::{Error as NoritoError, SerializePayload},
     };
-
-    pub use self::model::*;
-    use super::*;
-
+    use std::num::NonZeroU64;
     #[model]
     mod model {
-        use std::num::NonZeroU64;
-
         use super::*;
-
+        use std::num::NonZeroU64;
         /// Request sent to subscribe to blocks stream starting from the given height.
-        #[derive(Debug, Clone, Copy, Decode, Encode, IntoSchema)]
-        #[cfg_attr(
-            feature = "json",
-            derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+        #[derive(
+            Debug,
+            Clone,
+            Copy,
+            Decode,
+            Encode,
+            IntoSchema,
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
         )]
         #[repr(transparent)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(name = "iroha_data_model::block::stream::model::BlockSubscriptionRequest")]
         pub struct BlockSubscriptionRequest(pub NonZeroU64);
-
         /// Message sent by the stream producer containing block.
-        #[derive(Debug, Clone, Decode, Encode, IntoSchema)]
-        #[cfg_attr(
-            feature = "json",
-            derive(crate::DeriveJsonSerialize, crate::DeriveJsonDeserialize)
+        #[derive(
+            Debug,
+            Clone,
+            Decode,
+            Encode,
+            IntoSchema,
+            crate :: DeriveJsonSerialize,
+            crate :: DeriveJsonDeserialize,
         )]
         #[repr(transparent)]
+        #[derive(norito::NoritoSchema)]
+        #[norito_schema(name = "iroha_data_model::block::stream::model::BlockMessage")]
         pub struct BlockMessage(pub SignedBlock);
     }
-
     impl From<BlockMessage> for SignedBlock {
         fn from(source: BlockMessage) -> Self {
             source.0
         }
     }
-
     /// Message sent by the stream producer containing block by shared ownership
     /// without requiring an additional clone of the block data.
     #[derive(Debug, Clone)]
     #[repr(transparent)]
-    pub struct BlockMessageSend(pub Arc<SignedBlock>);
+    pub struct BlockMessageSend(pub SharedSignedBlock);
 
-    impl NoritoSerialize for BlockMessageSend {
-        fn schema_hash() -> [u8; 16] {
-            <BlockMessage as NoritoSerialize>::schema_hash()
+    #[derive(Encode)]
+    struct BorrowedBlockMessage<'a>(OutputFieldRef<'a, SignedBlock>);
+    impl norito::NoritoSchema for BlockMessageSend {
+        fn nominal_name() -> String {
+            "iroha_data_model::block::stream::BlockMessageSend".to_owned()
         }
-
-        fn serialize<W: Write>(&self, writer: W) -> Result<(), NoritoError> {
-            // Serialize as a BlockMessage wrapper to keep schema and layout consistent
-            let msg = BlockMessage(self.0.as_ref().clone());
-            NoritoSerialize::serialize(&msg, writer)
+        fn frame_name() -> String {
+            <BlockMessage as norito::NoritoSchema>::frame_name()
         }
     }
 
+    impl SerializePayload for BlockMessageSend {
+        fn serialize(&self, writer: &mut norito::core::Encoder<'_>) -> Result<(), NoritoError> {
+            // The sole BlockMessage layout, borrowed from the original funded graph.
+            let msg = BorrowedBlockMessage(OutputFieldRef(self.0.as_ref()));
+            SerializePayload::serialize(&msg, writer)
+        }
+    }
     /// Exports common structs and enums from this module.
     pub mod prelude {
         pub use super::{BlockMessage, BlockMessageSend, BlockSubscriptionRequest};
     }
-
     impl BlockSubscriptionRequest {
         /// Create a new [`BlockSubscriptionRequest`].
         pub fn new(height: NonZeroU64) -> Self {
@@ -648,17 +1414,13 @@ pub mod stream {
         }
     }
 }
-
 pub mod error {
     //! Module containing errors that can occur during instruction evaluation
-
     pub use self::model::*;
     use super::*;
-
     #[model]
     mod model {
         use super::*;
-
         /// The reason for rejecting a transaction with new blocks.
         #[derive(
             Debug,
@@ -673,7 +1435,6 @@ pub mod error {
             Encode,
             IntoSchema,
         )]
-        #[cfg_attr(any(feature = "ffi_export", feature = "ffi_import"), ffi_type)]
         pub enum BlockRejectionReason {
             /// Block was rejected during consensus.
             ConsensusBlockRejection,
@@ -719,84 +1480,53 @@ pub mod error {
             DaProofPolicyMismatch,
             /// DA shard cursor was missing or regressed.
             DaShardCursorViolation,
+            /// Deterministic `NPoS` effects did not match the signed block header or local validation.
+            NposEffectsMismatch,
         }
     }
 
-    #[cfg(feature = "json")]
-    impl norito::json::FastJsonWrite for BlockRejectionReason {
-        fn write_json(&self, out: &mut String) {
+    impl BlockRejectionReason {
+        fn json_label(self) -> &'static str {
             match self {
-                BlockRejectionReason::ConsensusBlockRejection => {
-                    norito::json::write_json_string("ConsensusBlockRejection", out);
-                }
-                BlockRejectionReason::ContainsCommittedTransactions => {
-                    norito::json::write_json_string("ContainsCommittedTransactions", out);
-                }
-                BlockRejectionReason::EmptyBlock => {
-                    norito::json::write_json_string("EmptyBlock", out);
-                }
-                BlockRejectionReason::PrevBlockHashMismatch => {
-                    norito::json::write_json_string("PrevBlockHashMismatch", out);
-                }
-                BlockRejectionReason::PrevBlockHeightMismatch => {
-                    norito::json::write_json_string("PrevBlockHeightMismatch", out);
-                }
-                BlockRejectionReason::MerkleRootMismatch => {
-                    norito::json::write_json_string("MerkleRootMismatch", out);
-                }
-                BlockRejectionReason::TransactionValidationFailed => {
-                    norito::json::write_json_string("TransactionValidationFailed", out);
-                }
-                BlockRejectionReason::TopologyMismatch => {
-                    norito::json::write_json_string("TopologyMismatch", out);
-                }
-                BlockRejectionReason::InsufficientBlockSignatures => {
-                    norito::json::write_json_string("InsufficientBlockSignatures", out);
-                }
-                BlockRejectionReason::UnknownBlockSignatory => {
-                    norito::json::write_json_string("UnknownBlockSignatory", out);
-                }
-                BlockRejectionReason::InactiveConsensusKey => {
-                    norito::json::write_json_string("InactiveConsensusKey", out);
-                }
-                BlockRejectionReason::InvalidBlockSignature => {
-                    norito::json::write_json_string("InvalidBlockSignature", out);
-                }
-                BlockRejectionReason::ProxyTailSignatureMissing => {
-                    norito::json::write_json_string("ProxyTailSignatureMissing", out);
-                }
-                BlockRejectionReason::LeaderSignatureMissing => {
-                    norito::json::write_json_string("LeaderSignatureMissing", out);
-                }
-                BlockRejectionReason::OtherSignatureError => {
-                    norito::json::write_json_string("OtherSignatureError", out);
-                }
-                BlockRejectionReason::InvalidGenesis => {
-                    norito::json::write_json_string("InvalidGenesis", out);
-                }
-                BlockRejectionReason::BlockInThePast => {
-                    norito::json::write_json_string("BlockInThePast", out);
-                }
-                BlockRejectionReason::BlockInTheFuture => {
-                    norito::json::write_json_string("BlockInTheFuture", out);
-                }
-                BlockRejectionReason::TransactionInTheFuture => {
-                    norito::json::write_json_string("TransactionInTheFuture", out);
-                }
-                BlockRejectionReason::ConfidentialFeatureDigestMismatch => {
-                    norito::json::write_json_string("ConfidentialFeatureDigestMismatch", out);
-                }
-                BlockRejectionReason::DaProofPolicyMismatch => {
-                    norito::json::write_json_string("DaProofPolicyMismatch", out);
-                }
-                BlockRejectionReason::DaShardCursorViolation => {
-                    norito::json::write_json_string("DaShardCursorViolation", out);
-                }
+                Self::ConsensusBlockRejection => "ConsensusBlockRejection",
+                Self::ContainsCommittedTransactions => "ContainsCommittedTransactions",
+                Self::EmptyBlock => "EmptyBlock",
+                Self::PrevBlockHashMismatch => "PrevBlockHashMismatch",
+                Self::PrevBlockHeightMismatch => "PrevBlockHeightMismatch",
+                Self::MerkleRootMismatch => "MerkleRootMismatch",
+                Self::TransactionValidationFailed => "TransactionValidationFailed",
+                Self::TopologyMismatch => "TopologyMismatch",
+                Self::InsufficientBlockSignatures => "InsufficientBlockSignatures",
+                Self::UnknownBlockSignatory => "UnknownBlockSignatory",
+                Self::InactiveConsensusKey => "InactiveConsensusKey",
+                Self::InvalidBlockSignature => "InvalidBlockSignature",
+                Self::ProxyTailSignatureMissing => "ProxyTailSignatureMissing",
+                Self::LeaderSignatureMissing => "LeaderSignatureMissing",
+                Self::OtherSignatureError => "OtherSignatureError",
+                Self::InvalidGenesis => "InvalidGenesis",
+                Self::BlockInThePast => "BlockInThePast",
+                Self::BlockInTheFuture => "BlockInTheFuture",
+                Self::TransactionInTheFuture => "TransactionInTheFuture",
+                Self::ConfidentialFeatureDigestMismatch => "ConfidentialFeatureDigestMismatch",
+                Self::DaProofPolicyMismatch => "DaProofPolicyMismatch",
+                Self::DaShardCursorViolation => "DaShardCursorViolation",
+                Self::NposEffectsMismatch => "NposEffectsMismatch",
             }
         }
     }
 
-    #[cfg(feature = "json")]
+    impl norito::json::FastJsonWrite for BlockRejectionReason {
+        fn write_json(&self, out: &mut String) {
+            norito::json::write_json_string(self.json_label(), out);
+        }
+        fn write_json_to(
+            &self,
+            out: &mut dyn norito::json::JsonWriteSink,
+        ) -> Result<(), norito::json::BoundedJsonError> {
+            norito::json::write_json_string_to(self.json_label(), out)
+        }
+    }
+
     impl norito::json::JsonDeserialize for BlockRejectionReason {
         fn json_deserialize(
             parser: &mut norito::json::Parser<'_>,
@@ -833,14 +1563,13 @@ pub mod error {
                 }
                 "DaProofPolicyMismatch" => Ok(BlockRejectionReason::DaProofPolicyMismatch),
                 "DaShardCursorViolation" => Ok(BlockRejectionReason::DaShardCursorViolation),
+                "NposEffectsMismatch" => Ok(BlockRejectionReason::NposEffectsMismatch),
                 other => Err(norito::json::Error::unknown_field(other)),
             }
         }
     }
-
     impl std::error::Error for BlockRejectionReason {}
 }
-
 impl fmt::Display for error::BlockRejectionReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -906,162 +1635,47 @@ impl fmt::Display for error::BlockRejectionReason {
             error::BlockRejectionReason::DaShardCursorViolation => {
                 f.write_str("DA shard cursor regression or unknown lane")
             }
+            error::BlockRejectionReason::NposEffectsMismatch => {
+                f.write_str("NPoS consensus effects mismatch")
+            }
         }
     }
 }
+// SignedBlockWire places its payload immediately after the version and header.
+// Its typed Norito frame must have zero alignment padding on every target.
+const _: () = assert!(norito::core::Header::SIZE.is_multiple_of(align_of::<SignedBlock>()));
 
-/// Prefix versioned [`SignedBlock`] bytes with a Norito header using the default
-/// framing flags. The returned buffer contains the original version byte
-/// followed by the framed payload.
-///
-/// # Errors
-///
-/// Returns [`NoritoFrameError::LengthMismatch`] if `versioned` is empty. Propagates
-/// header validation and synthesis failures from the internal
-/// `validate_signed_block_header` and `write_signed_block_header` helpers.
-pub fn frame_versioned_signed_block_bytes(versioned: &[u8]) -> Result<Vec<u8>, NoritoFrameError> {
-    if versioned.is_empty() {
-        return Err(NoritoFrameError::LengthMismatch);
-    }
-    let version = versioned[0];
-    let payload = &versioned[1..];
-    enforce_payload_len_limit(payload.len())?;
-
-    if payload.starts_with(MAGIC.as_slice()) {
-        validate_signed_block_header(payload)?;
-        return Ok(versioned.to_vec());
-    }
-
-    let mut out = Vec::with_capacity(1 + norito::core::Header::SIZE + payload.len());
-    out.push(version);
-    write_signed_block_header(payload, &mut out)?;
-    out.extend_from_slice(payload);
-    Ok(out)
-}
-
-/// Canonical wire representation of a [`SignedBlock`], exposing both the framed and bare bytes.
+/// Canonical wire representation of a [`SignedBlock`], owning only its framed bytes.
 #[derive(Clone)]
 pub struct SignedBlockWire {
     frame: Vec<u8>,
-    versioned: Vec<u8>,
 }
-
 impl SignedBlockWire {
-    /// Serialize into an owned `(frame, versioned)` pair, transferring ownership of the buffers.
-    pub fn into_parts(self) -> (Vec<u8>, Vec<u8>) {
-        (self.frame, self.versioned)
-    }
-
     /// Consume the wire representation, returning the framed bytes.
     pub fn into_vec(self) -> Vec<u8> {
         self.frame
     }
-
     /// Borrowing accessor for the framed bytes (version byte + Norito header + payload).
     pub fn as_framed(&self) -> &[u8] {
         &self.frame
     }
-
     /// Clone the framed bytes into an owned vector.
     pub fn to_vec(&self) -> Vec<u8> {
         self.frame.clone()
     }
-
-    /// Extract the bare versioned payload (version discriminator + Norito payload).
-    pub fn as_versioned(&self) -> &[u8] {
-        &self.versioned
-    }
-
     /// Return the version byte encoded in this frame.
     pub fn version(&self) -> u8 {
-        self.versioned
+        self.frame
             .first()
             .copied()
             .expect("canonical wire always contains a version byte")
     }
-
     /// Borrow the Norito payload bytes (without version byte or header).
     pub fn payload(&self) -> &[u8] {
         let header_size = norito::core::Header::SIZE;
         &self.frame[1 + header_size..]
     }
 }
-
-/// Ensure versioned [`SignedBlock`] bytes carry a Norito header. When the
-/// payload is already framed, the returned `bytes` borrow the input slice.
-/// Headerless payloads are rejected.
-///
-/// # Errors
-///
-/// Returns [`NoritoFrameError::LengthMismatch`] when `bytes` is empty. Propagates
-/// header validation failures from `validate_signed_block_header` and issues
-/// encountered while synthesizing the framed payload.
-#[derive(Debug)]
-pub struct DeframedSignedBlockBytes<'a> {
-    /// Versioned bytes with a Norito header prefixing the payload.
-    pub bytes: Cow<'a, [u8]>,
-    /// Versioned bytes without the Norito header (version discriminator + bare payload).
-    pub bare_versioned: Cow<'a, [u8]>,
-}
-
-/// Deframe versioned [`SignedBlock`] bytes, requiring a Norito header.
-///
-/// # Errors
-///
-/// Returns [`NoritoFrameError::LengthMismatch`] when `bytes` is empty and
-/// propagates header validation or synthesis failures.
-pub fn deframe_versioned_signed_block_bytes(
-    bytes: &[u8],
-) -> Result<DeframedSignedBlockBytes<'_>, NoritoFrameError> {
-    if bytes.is_empty() {
-        return Err(NoritoFrameError::LengthMismatch);
-    }
-    let version = bytes[0];
-    let payload = &bytes[1..];
-    if payload.starts_with(MAGIC.as_slice()) {
-        validate_signed_block_header(payload)?;
-        let header_size = norito::core::Header::SIZE;
-        let bare_payload = &payload[header_size..];
-        let mut bare_versioned = Vec::with_capacity(1 + bare_payload.len());
-        bare_versioned.push(version);
-        bare_versioned.extend_from_slice(bare_payload);
-        enforce_payload_len_limit(bare_payload.len())?;
-        Ok(DeframedSignedBlockBytes {
-            bytes: Cow::Borrowed(bytes),
-            bare_versioned: Cow::Owned(bare_versioned),
-        })
-    } else {
-        Err(NoritoFrameError::InvalidMagic)
-    }
-}
-
-fn write_signed_block_header(payload: &[u8], out: &mut Vec<u8>) -> Result<(), NoritoFrameError> {
-    enforce_payload_len_limit(payload.len())?;
-    out.extend_from_slice(MAGIC.as_slice());
-    out.push(VERSION_MAJOR);
-    out.push(VERSION_MINOR);
-    out.extend_from_slice(&<SignedBlock as norito::NoritoSerialize>::schema_hash());
-    out.push(Compression::None as u8);
-    let len = u64::try_from(payload.len()).map_err(|_| NoritoFrameError::LengthMismatch)?;
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&norito_crc64(payload).to_le_bytes());
-
-    #[cfg(debug_assertions)]
-    if norito::debug_trace_enabled() {
-        eprintln!(
-            "write_signed_block_header default_flags=0x{:02x}",
-            default_encode_flags()
-        );
-    }
-    let encode_flags = default_encode_flags();
-    #[cfg(debug_assertions)]
-    if norito::debug_trace_enabled() {
-        eprintln!("write_signed_block_header flags=0x{encode_flags:02x}");
-    }
-    out.push(encode_flags);
-    Ok(())
-}
-
 fn validate_signed_block_header(payload: &[u8]) -> Result<(), NoritoFrameError> {
     let header_size = norito::core::Header::SIZE;
     if payload.len() < header_size {
@@ -1083,7 +1697,7 @@ fn validate_signed_block_header(payload: &[u8]) -> Result<(), NoritoFrameError> 
     }
     let mut schema_bytes = [0u8; 16];
     schema_bytes.copy_from_slice(&payload[6..22]);
-    if schema_bytes != <SignedBlock as norito::NoritoSerialize>::schema_hash() {
+    if schema_bytes != norito::schema::identity::frame_hash::<SignedBlock>() {
         return Err(NoritoFrameError::SchemaMismatch);
     }
     let compression = payload[22];
@@ -1117,13 +1731,14 @@ fn validate_signed_block_header(payload: &[u8]) -> Result<(), NoritoFrameError> 
         return Err(NoritoFrameError::ChecksumMismatch);
     }
     let flags = payload[header_size - 1];
-    let expected_flags = default_encode_flags();
-    if flags != expected_flags {
-        return Err(NoritoFrameError::UnsupportedFeature("layout flag"));
+    norito::core::validate_header_flags(flags)?;
+    if flags != default_encode_flags() {
+        return Err(NoritoFrameError::UnsupportedFeature(
+            "non-canonical signed block wire layout",
+        ));
     }
     Ok(())
 }
-
 #[cfg(test)]
 fn decode_field<T>(bytes: &[u8]) -> Result<(T, &[u8]), NoritoFrameError>
 where
@@ -1132,1688 +1747,97 @@ where
     if bytes.len() < 8 {
         return Err(NoritoFrameError::LengthMismatch);
     }
-
     let mut len_prefix = [0u8; 8];
     len_prefix.copy_from_slice(&bytes[..8]);
     let field_len: usize = u64::from_le_bytes(len_prefix)
         .try_into()
         .map_err(|_| NoritoFrameError::LengthMismatch)?;
-
     let payload = bytes
         .get(8..8 + field_len)
         .ok_or(NoritoFrameError::LengthMismatch)?;
-
     let (value, used) = norito::core::decode_field_canonical::<T>(payload)?;
     if used != field_len {
         return Err(NoritoFrameError::LengthMismatch);
     }
-
     let rest = &bytes[8 + field_len..];
     Ok((value, rest))
 }
-
-/// Decode a versioned [`SignedBlock`] payload produced by the canonical frame
-/// (version byte + Norito header + payload).
+/// Decode the sole canonical framed [`SignedBlock`] wire representation.
+///
+/// Header, version, fixed first-release layout and exact streaming canonical equality are
+/// authenticated by the same owner. Unsupported versions never copy the source frame.
 ///
 /// # Errors
-///
-/// Returns [`iroha_version::error::Error`] if the bytes are malformed, carry an
-/// unsupported version, or fail Norito decoding.
-pub fn decode_versioned_signed_block(
-    bytes: &[u8],
-) -> Result<SignedBlock, iroha_version::error::Error> {
-    use iroha_version::error::Error as VersionError;
-    if bytes.is_empty() {
-        return Err(VersionError::NotVersioned);
-    }
-
-    let deframed = deframe_versioned_signed_block_bytes(bytes)
-        .map_err(|err| VersionError::NoritoCodec(err.to_string()))?;
-
-    decode_versioned_signed_block_inner(deframed.bare_versioned.as_ref(), deframed.bytes.as_ref())
-}
-
-/// Decode a Norito-framed [`SignedBlock`] payload, validating the header before
-/// delegating to [`decode_versioned_signed_block`].
-///
-/// # Errors
-///
-/// Returns [`iroha_version::error::Error`] when the payload is too short to
-/// carry a version tag, fails Norito header validation, or does not decode into
-/// a valid [`SignedBlock`].
+/// Returns the original captured decoder admission error, distinguishing invalid wire bytes
+/// from a caller resource refusal even after the enclosing decoder scope has retired.
 pub fn decode_framed_signed_block(
     bytes: &[u8],
-) -> Result<SignedBlock, iroha_version::error::Error> {
-    use iroha_version::error::Error as VersionError;
-
-    if bytes.len() <= 1 {
-        return Err(VersionError::NotVersioned);
+) -> Result<SignedBlock, norito::core::DecodeAttemptError> {
+    norito::core::classify_decode_attempt(|| {
+        let (version, framed_payload) = borrow_framed_signed_block_payload(bytes)?;
+        decode_framed_versioned_signed_block_inner(version, framed_payload, bytes)
+    })
+}
+fn borrow_framed_signed_block_payload(bytes: &[u8]) -> Result<(u8, &[u8]), NoritoFrameError> {
+    let (&version, framed_payload) = bytes
+        .split_first()
+        .ok_or(NoritoFrameError::LengthMismatch)?;
+    validate_signed_block_header(framed_payload)?;
+    Ok((version, framed_payload))
+}
+fn decode_framed_versioned_signed_block_inner(
+    version: u8,
+    framed_payload: &[u8],
+    source: &[u8],
+) -> Result<SignedBlock, NoritoFrameError> {
+    if version != SignedBlock::WIRE_VERSION {
+        return Err(NoritoFrameError::UnsupportedVersion {
+            found: version,
+            expected: 1,
+        });
     }
-
-    let deframed = deframe_versioned_signed_block_bytes(bytes)
-        .map_err(|err| VersionError::NoritoCodec(err.to_string()))?;
-
-    decode_versioned_signed_block_inner(deframed.bare_versioned.as_ref(), deframed.bytes.as_ref())
+    let view = norito::core::from_bytes_view(framed_payload)?;
+    let block = view.decode::<SignedBlock>()?;
+    // Count using the canonical flags; authenticate the source without a second payload or
+    // source-sized frame allocation. Header and decoder limits have already bounded input.
+    let canonical_len = {
+        let _flags = norito::core::DecodeFlagsGuard::enter(default_encode_flags());
+        norito::core::encoded_payload_len(&block)?
+            .checked_add(1 + norito::core::Header::SIZE)
+            .ok_or(NoritoFrameError::LengthMismatch)?
+    };
+    if canonical_len != source.len() {
+        return Err(NoritoFrameError::NonCanonicalEncoding);
+    }
+    let framed_source = source
+        .strip_prefix(&[version])
+        .ok_or(NoritoFrameError::NonCanonicalEncoding)?;
+    norito::verify_exact_canonical_frame(&block, framed_source)?;
+    Ok(block)
 }
-
-fn encode_signed_block_payload(block: &SignedBlock) -> Vec<u8> {
-    norito::core::reset_decode_state();
-    norito::codec::encode_adaptive(block)
-}
-
-fn decode_versioned_signed_block_inner(
-    bare_versioned: &[u8],
-    raw_for_error: &[u8],
-) -> Result<SignedBlock, iroha_version::error::Error> {
-    iroha_version::codec::decode_exact_versioned_with_raw(bare_versioned, raw_for_error)
-}
-
 pub mod prelude {
     //! For glob-import
     pub use super::{BlockHeader, BlockSignature, SignedBlock, error::BlockRejectionReason};
 }
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;
+
+#[cfg(all(test, feature = "transparent_api"))]
+#[path = "output_attachment_tests.rs"]
+mod output_attachment_tests;
 
 #[cfg(test)]
-mod tests {
-    use std::num::NonZeroU64;
-
-    use iroha_crypto::{Hash, HashOf, Signature};
-    use iroha_version::codec::{DecodeVersioned, EncodeVersioned};
-    use norito::codec::{DecodeAll as _, Encode};
-
-    use super::*;
-    use crate::consensus::PreviousRosterEvidence;
-    // Bring commonly used types referenced in transparent API tests.
-    #[cfg(feature = "transparent_api")]
-    use crate::ValidationFail;
-    #[cfg(feature = "transparent_api")]
-    use crate::transaction::signed::{TransactionEntrypoint, TransactionResultInner};
-    #[cfg(feature = "transparent_api")]
-    use crate::trigger::DataTriggerSequence;
-    #[cfg(feature = "transparent_api")]
-    use crate::trigger::TimeTriggerEntrypoint;
-    use crate::{
-        da::{
-            commitment::{DaCommitmentBundle, DaCommitmentRecord, DaProofScheme, KzgCommitment},
-            pin_intent::{DaPinIntent, DaPinIntentBundle},
-            types::{BlobDigest, RetentionPolicy, StorageTicketId},
-        },
-        nexus::LaneId,
-        query::dsl::{HasProjection, PredicateMarker, SelectorMarker},
-        sorafs::pin_registry::ManifestDigest,
-    };
-
-    fn assert_predicate<T: HasProjection<PredicateMarker>>() {}
-    fn assert_selector<T: HasProjection<SelectorMarker>>() {}
-
-    fn sample_da_bundle() -> DaCommitmentBundle {
-        let record = DaCommitmentRecord::new(
-            LaneId::new(7),
-            1,
-            1,
-            BlobDigest::new([0x11; 32]),
-            ManifestDigest::new([0x22; 32]),
-            DaProofScheme::MerkleSha256,
-            Hash::prehashed([0x33; 32]),
-            Some(KzgCommitment::new([0x44; 48])),
-            Some(Hash::prehashed([0x55; 32])),
-            RetentionPolicy::default(),
-            StorageTicketId::new([0x66; 32]),
-            Signature::from_bytes(&[0x77; 64]),
-        );
-        DaCommitmentBundle::new(vec![record])
-    }
-
-    #[test]
-    fn signed_block_is_empty_without_entrypoints_or_artifacts() {
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-            },
-            result: None,
-        };
-
-        assert!(block.is_empty());
-    }
-
-    #[test]
-    fn block_payload_decodes_legacy_payload_without_execution_context() {
-        #[derive(norito::codec::Encode)]
-        struct LegacyBlockPayload {
-            header: BlockHeader,
-            transactions: Vec<SignedTransaction>,
-            external_entrypoints: Vec<TransactionEntrypoint>,
-            da_commitments: Option<DaCommitmentBundle>,
-            da_proof_policies: Option<DaProofPolicyBundle>,
-            da_pin_intents: Option<DaPinIntentBundle>,
-            previous_roster_evidence: Option<PreviousRosterEvidence>,
-        }
-
-        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 10, 0);
-        let legacy = LegacyBlockPayload {
-            header,
-            transactions: Vec::new(),
-            external_entrypoints: Vec::new(),
-            da_commitments: None,
-            da_proof_policies: None,
-            da_pin_intents: None,
-            previous_roster_evidence: None,
-        };
-        let bytes = legacy.encode();
-        let mut cursor = bytes.as_slice();
-        let decoded =
-            BlockPayload::decode_all(&mut cursor).expect("decode legacy BlockPayload payload");
-
-        assert_eq!(decoded.header, header);
-        assert!(decoded.transactions.is_empty());
-        assert!(decoded.external_entrypoints.is_empty());
-        assert_eq!(decoded.execution_context, None);
-        assert_eq!(decoded.da_commitments, None);
-        assert_eq!(decoded.da_proof_policies, None);
-        assert_eq!(decoded.da_pin_intents, None);
-        assert_eq!(decoded.previous_roster_evidence, None);
-    }
-
-    #[test]
-    #[cfg(feature = "transparent_api")]
-    fn presigned_with_payload_preserves_payload_and_signature() {
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-        let payload = BlockPayload {
-            header,
-            transactions: Vec::new(),
-            external_entrypoints: Vec::new(),
-            execution_context: None,
-            da_commitments: None,
-            da_proof_policies: None,
-            da_pin_intents: None,
-            previous_roster_evidence: None,
-        };
-        let key_pair =
-            iroha_crypto::KeyPair::random_with_algorithm(iroha_crypto::Algorithm::BlsNormal);
-        let signature = BlockSignature::new(
-            0,
-            iroha_crypto::SignatureOf::from_hash(key_pair.private_key(), payload.header.hash()),
-        );
-
-        let block = SignedBlock::presigned_with_payload(signature.clone(), payload.clone());
-
-        assert_eq!(block.header(), payload.header);
-        assert_eq!(block.transactions_vec(), &payload.transactions);
-        assert!(block.signatures().any(|sig| sig == &signature));
-    }
-
-    #[test]
-    fn signed_block_is_not_empty_with_time_triggers() {
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-        let authority = crate::account::AccountId::new(
-            "ed0120EDF6D7B52C7032D03AEC696F2068BD53101528F3C7B6081BFF05A1662D7FC245"
-                .parse()
-                .expect("public key"),
-        );
-        let entrypoint = crate::trigger::TimeTriggerEntrypoint {
-            id: "time_trigger".parse().expect("trigger id parses"),
-            instructions: crate::transaction::ExecutionStep(
-                iroha_primitives::const_vec::ConstVec::new_empty(),
-            ),
-            authority,
-        };
-        let entry_hash = entrypoint.hash_as_entrypoint();
-        let mut entry_merkle = iroha_crypto::MerkleTree::default();
-        entry_merkle.add(entry_hash);
-
-        let result_inner = crate::transaction::signed::TransactionResultInner::Ok(
-            crate::trigger::DataTriggerSequence::default(),
-        );
-        let mut result_merkle = iroha_crypto::MerkleTree::default();
-        result_merkle
-            .add(crate::transaction::signed::TransactionResult::hash_from_inner(&result_inner));
-
-        let result = BlockResult {
-            external_entrypoints: Vec::new(),
-            time_triggers: vec![entrypoint],
-            merkle: entry_merkle,
-            result_merkle,
-            transaction_results: vec![crate::transaction::signed::TransactionResult::from(
-                result_inner,
-            )],
-            fastpq_transcripts: std::collections::BTreeMap::new(),
-            axt_envelopes: Vec::new(),
-            axt_policy_snapshot: None,
-        };
-
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-            },
-            result: Some(result),
-        };
-
-        assert!(!block.is_empty());
-    }
-
-    #[test]
-    fn signed_block_is_not_empty_with_da_commitments() {
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-        let mut block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-            },
-            result: None,
-        };
-
-        block.set_da_commitments(Some(sample_da_bundle()));
-
-        assert!(!block.is_empty());
-    }
-
-    #[test]
-    fn signed_block_is_not_empty_with_da_pin_intents() {
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-        let mut block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-            },
-            result: None,
-        };
-
-        let intent = DaPinIntent::new(
-            LaneId::new(7),
-            9,
-            11,
-            StorageTicketId::new([0xAB; 32]),
-            ManifestDigest::new([0xCD; 32]),
-        );
-        let bundle = DaPinIntentBundle::new(vec![intent]);
-        block.set_da_pin_intents(Some(bundle));
-
-        assert!(!block.is_empty());
-    }
-
-    #[test]
-    fn block_header_has_projection_impls() {
-        assert_predicate::<BlockHeader>();
-        assert_selector::<BlockHeader>();
-    }
-
-    #[test]
-    fn result_merkle_root_does_not_affect_block_hash() {
-        let mut header = BlockHeader {
-            height: NonZeroU64::new(123_456).unwrap(),
-            prev_block_hash: Some(HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
-                b"prev_block_hash",
-            ))),
-            merkle_root: Some(HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
-                b"merkle_root",
-            ))),
-            result_merkle_root: None,
-            da_proof_policies_hash: None,
-            da_commitments_hash: None,
-            da_pin_intents_hash: None,
-            prev_roster_evidence_hash: None,
-            execution_context_hash: None,
-            sccp_commitment_root: None,
-            creation_time_ms: 123_456_789_000,
-            view_change_index: 123,
-            confidential_features: None,
-        };
-        let hash0 = header.hash();
-        header.result_merkle_root = Some(HashOf::from_untyped_unchecked(iroha_crypto::Hash::new(
-            b"result_merkle_root",
-        )));
-        let hash1 = header.hash();
-        assert_eq!(hash0, hash1);
-    }
-
-    #[test]
-    fn block_header_new_and_display() {
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-        assert_eq!(header.to_string(), format!("{} (№1)", header.hash()));
-    }
-
-    #[test]
-    fn genesis_defaults_confidential_digest() {
-        use iroha_crypto::KeyPair;
-
-        use crate::{
-            ChainId, account::AccountId, domain::DomainId, transaction::signed::TransactionBuilder,
-        };
-
-        let chain: ChainId = "genesis-default-conf-digest".parse().expect("chain id");
-        let keypair = KeyPair::random();
-        let _domain: DomainId = DomainId::try_new("genesis", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-        let tx = TransactionBuilder::new(chain, authority).sign(keypair.private_key());
-        let block = SignedBlock::genesis(vec![tx], keypair.private_key(), None, None);
-        assert_eq!(
-            block.header().confidential_features(),
-            Some(crate::confidential::DEFAULT_CONFIDENTIAL_FEATURE_DIGEST)
-        );
-    }
-
-    #[test]
-    fn encode_versioned_prefixes_norito_payload() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-            },
-            result: None,
-        };
-
-        let versioned = block.encode_versioned();
-        assert!(!versioned.is_empty());
-        assert_eq!(versioned[0], block.version());
-        let framed = frame_versioned_signed_block_bytes(&versioned).expect("frame versioned block");
-        let deframed = deframe_versioned_signed_block_bytes(&framed).expect("deframe framed block");
-        assert_eq!(deframed.bare_versioned.as_ref(), versioned.as_slice());
-        assert!(deframed.bytes.as_ref()[1..].starts_with(MAGIC.as_slice()));
-    }
-
-    #[test]
-    fn versioned_block_roundtrip_preserves_instruction_order() {
-        use crate::{
-            ChainId,
-            account::AccountId,
-            parameter::{Parameter, system::SumeragiParameter},
-            transaction::{Executable, signed::TransactionBuilder},
-        };
-
-        let key_pair = iroha_crypto::KeyPair::random();
-        let authority = AccountId::new(key_pair.public_key().clone());
-        let chain: ChainId = "test-chain".parse().expect("chain id");
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-
-        let ordered = vec![
-            crate::isi::InstructionBox::from(crate::isi::SetParameter::new(Parameter::Sumeragi(
-                SumeragiParameter::CommitTimeMs(667),
-            ))),
-            crate::isi::InstructionBox::from(crate::isi::SetParameter::new(Parameter::Sumeragi(
-                SumeragiParameter::MinFinalityMs(100),
-            ))),
-            crate::isi::InstructionBox::from(crate::isi::SetParameter::new(Parameter::Sumeragi(
-                SumeragiParameter::BlockTimeMs(333),
-            ))),
-            crate::isi::InstructionBox::from(crate::isi::SetParameter::new(Parameter::Block(
-                crate::parameter::BlockParameter::MaxTransactions(NonZeroU64::new(10_000).unwrap()),
-            ))),
-        ];
-
-        let tx = TransactionBuilder::new(chain, authority)
-            .with_instructions(ordered.clone())
-            .sign(key_pair.private_key());
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: vec![tx.clone()],
-                external_entrypoints: vec![TransactionEntrypoint::from(tx.clone())],
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-            },
-            result: None,
-        };
-
-        let versioned = block.encode_versioned();
-        let decoded_versioned =
-            SignedBlock::decode_all_versioned(&versioned).expect("decode versioned block");
-        let framed = frame_versioned_signed_block_bytes(&versioned).expect("frame versioned block");
-        let decoded_framed = decode_framed_signed_block(&framed).expect("decode framed block");
-
-        for decoded in [&decoded_versioned, &decoded_framed] {
-            let tx = decoded
-                .transactions_vec()
-                .first()
-                .expect("block must contain one transaction");
-            let Executable::Instructions(actual) = tx.instructions() else {
-                panic!("expected instruction executable after block roundtrip");
-            };
-            let actual = actual.iter().cloned().collect::<Vec<_>>();
-
-            assert_eq!(
-                actual, ordered,
-                "instruction order must survive signed block roundtrip"
-            );
-        }
-    }
-
-    #[test]
-    fn deframe_rejects_payload_exceeding_max_len() {
-        use nonzero_ext::nonzero;
-        const LENGTH_OFFSET: usize = 1 + 4 + 1 + 1 + 16 + 1;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-            },
-            result: None,
-        };
-
-        let versioned = block.encode_versioned();
-        let mut framed =
-            frame_versioned_signed_block_bytes(&versioned).expect("frame versioned payload");
-
-        let limit = norito::core::max_archive_len();
-        let oversized_len = limit
-            .checked_add(1)
-            .expect("max archive len must be finite for tests");
-        // Patch the length field inside the Norito header (after version + magic + major + minor + schema + compression).
-        let length_end = LENGTH_OFFSET + core::mem::size_of::<u64>();
-        framed[LENGTH_OFFSET..length_end].copy_from_slice(&oversized_len.to_le_bytes());
-
-        let err = deframe_versioned_signed_block_bytes(&framed)
-            .expect_err("payload should exceed enforced Norito length cap");
-        match err {
-            NoritoFrameError::ArchiveLengthExceeded {
-                length,
-                limit: enforced,
-            } => {
-                assert_eq!(length, oversized_len);
-                assert_eq!(enforced, limit);
-            }
-            other => panic!("unexpected error: {other}"),
-        }
-    }
-
-    #[test]
-    fn decode_versioned_signed_block_rejects_trailing_bytes() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-            },
-            result: None,
-        };
-
-        let mut versioned = block.encode_versioned();
-        versioned.push(0_u8);
-
-        let err = SignedBlock::decode_all_versioned(versioned.as_slice())
-            .expect_err("decode must report trailing bytes");
-        match err {
-            iroha_version::error::Error::ExtraBytesLeft(remaining) => {
-                assert_eq!(remaining, 1);
-            }
-            iroha_version::error::Error::NoritoCodec(reason) => {
-                assert!(
-                    reason.contains("length mismatch"),
-                    "unexpected norito error: {reason}"
-                );
-            }
-            other => panic!("unexpected error: {other}"),
-        }
-    }
-
-    #[test]
-    fn frame_deframe_versioned_bytes_roundtrip() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-            },
-            result: None,
-        };
-
-        let versioned = block.encode_versioned();
-        let framed = frame_versioned_signed_block_bytes(&versioned).expect("frame versioned block");
-
-        assert!(framed.len() > versioned.len());
-        assert!(framed[1..].starts_with(MAGIC.as_slice()));
-        let deframed = deframe_versioned_signed_block_bytes(&framed).expect("deframe framed block");
-        assert_eq!(deframed.bytes.as_ref(), framed.as_slice());
-        assert_eq!(deframed.bare_versioned.as_ref(), versioned.as_slice());
-        let decoded_framed = decode_framed_signed_block(&framed).expect("decode framed block");
-        assert_eq!(decoded_framed, block);
-
-        let decoded_versioned =
-            SignedBlock::decode_all_versioned(versioned.as_ref()).expect("decode versioned block");
-        assert_eq!(decoded_versioned, block);
-    }
-
-    #[test]
-    fn canonical_wire_matches_framed_payload() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-            },
-            result: None,
-        };
-
-        let versioned = block.encode_versioned();
-        let canonical = block.canonical_wire().expect("canonical wire");
-        let framed = frame_versioned_signed_block_bytes(&versioned).expect("frame versioned block");
-
-        assert_eq!(canonical.version(), block.version());
-        assert_eq!(canonical.as_versioned(), versioned.as_slice());
-        assert_eq!(canonical.as_framed(), framed.as_slice());
-        assert_eq!(canonical.payload(), &versioned[1..]);
-
-        let decoded = decode_framed_signed_block(canonical.as_framed())
-            .expect("decode canonical framed block");
-        assert_eq!(decoded, block);
-    }
-
-    #[test]
-    fn canonical_wire_roundtrips_genesis_block() {
-        use iroha_crypto::KeyPair;
-
-        use crate::{
-            ChainId, account::AccountId, domain::DomainId, transaction::signed::TransactionBuilder,
-        };
-
-        let keypair = KeyPair::random();
-        let chain: ChainId = "genesis-canonical-wire".parse().expect("chain id");
-        let _domain: DomainId = DomainId::try_new("genesis", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-        let tx = TransactionBuilder::new(chain, authority)
-            .with_instructions(core::iter::empty::<crate::isi::InstructionBox>())
-            .sign(keypair.private_key());
-        let block = SignedBlock::genesis(vec![tx], keypair.private_key(), None, None);
-
-        let wire = block.canonical_wire().expect("canonical wire");
-        assert_eq!(wire.version(), block.version());
-        assert!(wire.as_framed()[1..].starts_with(MAGIC.as_slice()));
-
-        let deframed =
-            deframe_versioned_signed_block_bytes(wire.as_framed()).expect("deframe framed");
-        assert_eq!(deframed.bytes.as_ref(), wire.as_framed());
-        assert_eq!(deframed.bare_versioned.as_ref(), wire.as_versioned());
-
-        let decoded =
-            decode_framed_signed_block(wire.as_framed()).expect("decode canonical framed genesis");
-        assert_eq!(decoded, block);
-    }
-
-    #[test]
-    fn set_da_commitments_updates_header_hash() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-            },
-            result: None,
-        };
-
-        assert!(block.payload.header.da_commitments_hash().is_none());
-
-        let record = DaCommitmentRecord::new(
-            LaneId::new(1),
-            2,
-            3,
-            BlobDigest::new([0xAA; 32]),
-            ManifestDigest::new([0xBB; 32]),
-            DaProofScheme::MerkleSha256,
-            Hash::prehashed([0xCC; 32]),
-            Some(KzgCommitment::new([0xDD; 48])),
-            Some(Hash::prehashed([0xEE; 32])),
-            RetentionPolicy::default(),
-            StorageTicketId::new([0xFF; 32]),
-            Signature::from_bytes(&[0x11; 64]),
-        );
-        let bundle = DaCommitmentBundle::new(vec![record]);
-        let expected = Some(bundle.canonical_hash());
-        block.set_da_commitments(Some(bundle));
-        assert_eq!(block.payload.header.da_commitments_hash(), expected);
-
-        block.set_da_commitments(None);
-        assert!(block.payload.header.da_commitments_hash().is_none());
-    }
-
-    #[test]
-    fn decode_versioned_signed_block_handles_genesis_like_payload() {
-        use iroha_crypto::KeyPair;
-
-        use crate::{
-            ChainId, account::AccountId, domain::DomainId, isi::InstructionBox,
-            transaction::signed::TransactionBuilder,
-        };
-
-        let keypair = KeyPair::random();
-        let chain: ChainId = "genesis-versioned-roundtrip"
-            .parse()
-            .expect("chain id must parse");
-        let _domain: DomainId = DomainId::try_new("genesis", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-
-        let tx1 = TransactionBuilder::new(chain.clone(), authority.clone())
-            .with_instructions(core::iter::empty::<InstructionBox>())
-            .sign(keypair.private_key());
-        let tx2 = TransactionBuilder::new(chain, authority)
-            .with_instructions(core::iter::empty::<InstructionBox>())
-            .sign(keypair.private_key());
-
-        let block = SignedBlock::genesis(vec![tx1, tx2], keypair.private_key(), None, None);
-
-        let versioned = block.encode_versioned();
-        let mut manual_payload = Vec::new();
-        block.encode_to(&mut manual_payload);
-        let mut manual_versioned = Vec::with_capacity(1 + manual_payload.len());
-        manual_versioned.push(block.version());
-        manual_versioned.extend_from_slice(&manual_payload);
-        assert_eq!(
-            manual_versioned, versioned,
-            "canonical encode must be stable"
-        );
-        let decoded = SignedBlock::decode_all_versioned(&versioned)
-            .expect("versioned genesis payload must roundtrip");
-        assert_eq!(decoded, block);
-    }
-
-    #[test]
-    fn decode_versioned_signed_block_accepts_framed_payload() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-            },
-            result: None,
-        };
-
-        let versioned = block.encode_versioned();
-        let framed =
-            frame_versioned_signed_block_bytes(&versioned).expect("frame versioned payload");
-
-        let decoded_from_framed = decode_versioned_signed_block(&framed)
-            .expect("decode framed payload via versioned API");
-        assert_eq!(decoded_from_framed, block);
-
-        let err = decode_versioned_signed_block(&versioned)
-            .expect_err("headerless payloads must be rejected");
-        assert!(matches!(err, iroha_version::error::Error::NoritoCodec(_)));
-    }
-
-    #[test]
-    fn framed_signed_block_uses_default_flags() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-            },
-            result: None,
-        };
-
-        let versioned = block.encode_versioned();
-        let framed = frame_versioned_signed_block_bytes(&versioned).expect("frame payload");
-
-        let header_size = norito::core::Header::SIZE;
-        let flags = framed[1 + header_size - 1];
-        assert_eq!(flags, norito::core::default_encode_flags());
-    }
-
-    #[test]
-    fn signed_block_da_commitments_roundtrip() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-            },
-            result: None,
-        };
-        let bundle = sample_da_bundle();
-        assert!(block.da_commitments().is_none());
-
-        block.set_da_commitments(Some(bundle.clone()));
-        assert_eq!(block.da_commitments().unwrap(), &bundle);
-        assert!(block.header().da_commitments_hash().is_some());
-
-        let encoded = block.encode_versioned();
-        let decoded = SignedBlock::decode_all_versioned(&encoded).expect("decode versioned block");
-        assert_eq!(decoded.da_commitments().unwrap(), &bundle);
-
-        block.set_da_commitments(None);
-        assert!(block.da_commitments().is_none());
-        assert!(block.header().da_commitments_hash().is_none());
-    }
-
-    #[test]
-    fn set_da_pin_intents_updates_header_hash() {
-        use nonzero_ext::nonzero;
-
-        let header = BlockHeader::new(nonzero!(1_u64), None, None, None, 0, 0);
-        let mut block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-            },
-            result: None,
-        };
-
-        assert!(block.payload.header.da_pin_intents_hash().is_none());
-
-        let intent = DaPinIntent::new(
-            LaneId::new(7),
-            9,
-            11,
-            StorageTicketId::new([0xAB; 32]),
-            ManifestDigest::new([0xCD; 32]),
-        );
-        let bundle = DaPinIntentBundle::new(vec![intent]);
-        let expected = bundle
-            .merkle_root()
-            .map(HashOf::<DaPinIntentBundle>::from_untyped_unchecked)
-            .expect("non-empty bundle must have root");
-
-        block.set_da_pin_intents(Some(bundle.clone()));
-        assert_eq!(block.da_pin_intents().unwrap(), &bundle);
-        assert_eq!(block.header().da_pin_intents_hash(), Some(expected));
-
-        block.set_da_pin_intents(None);
-        assert!(block.da_pin_intents().is_none());
-        assert!(block.header().da_pin_intents_hash().is_none());
-    }
-
-    #[test]
-    fn signed_block_previous_roster_evidence_setter_updates_header_hash_and_roundtrips() {
-        use nonzero_ext::nonzero;
-
-        use crate::consensus::{
-            PreviousRosterEvidence, VALIDATOR_SET_HASH_VERSION_V1, ValidatorSetCheckpoint,
-        };
-        use crate::peer::PeerId;
-
-        let kp_a = iroha_crypto::KeyPair::random();
-        let kp_b = iroha_crypto::KeyPair::random();
-        let validator_set = vec![
-            PeerId::new(kp_a.public_key().clone()),
-            PeerId::new(kp_b.public_key().clone()),
-        ];
-
-        let previous_header = BlockHeader::new(nonzero!(1_u64), None, None, None, 1, 0);
-        let previous_hash = previous_header.hash();
-        let evidence = PreviousRosterEvidence {
-            height: previous_header.height().get(),
-            block_hash: previous_hash,
-            validator_checkpoint: ValidatorSetCheckpoint::new(
-                previous_header.height().get(),
-                previous_header.view_change_index(),
-                previous_hash,
-                Hash::new([0xA1; Hash::LENGTH]),
-                Hash::new([0xB2; Hash::LENGTH]),
-                validator_set,
-                vec![0b11],
-                vec![0xCC; 96],
-                VALIDATOR_SET_HASH_VERSION_V1,
-                None,
-            ),
-            stake_snapshot: None,
-        };
-        let expected_hash = HashOf::new(&evidence);
-
-        let header = BlockHeader::new(nonzero!(2_u64), Some(previous_hash), None, None, 2, 0);
-        let mut block = SignedBlock {
-            signatures: BTreeSet::new(),
-            payload: BlockPayload {
-                header,
-                transactions: Vec::new(),
-                external_entrypoints: Vec::new(),
-                execution_context: None,
-                da_commitments: None,
-                da_proof_policies: None,
-                da_pin_intents: None,
-                previous_roster_evidence: None,
-            },
-            result: None,
-        };
-
-        assert!(block.previous_roster_evidence().is_none());
-        assert!(block.header().prev_roster_evidence_hash().is_none());
-
-        block.set_previous_roster_evidence(Some(evidence.clone()));
-        assert_eq!(block.previous_roster_evidence(), Some(&evidence));
-        assert_eq!(
-            block.header().prev_roster_evidence_hash(),
-            Some(expected_hash)
-        );
-
-        let encoded = block.encode_versioned();
-        let decoded =
-            SignedBlock::decode_all_versioned(&encoded).expect("decode versioned signed block");
-        assert_eq!(decoded.previous_roster_evidence(), Some(&evidence));
-        assert_eq!(
-            decoded.header().prev_roster_evidence_hash(),
-            Some(expected_hash)
-        );
-
-        block.set_previous_roster_evidence(None);
-        assert!(block.previous_roster_evidence().is_none());
-        assert!(block.header().prev_roster_evidence_hash().is_none());
-    }
-
-    #[test]
-    fn genesis_can_embed_da_commitments() {
-        use iroha_crypto::KeyPair;
-
-        use crate::{
-            ChainId, account::AccountId, domain::DomainId, isi::InstructionBox,
-            transaction::signed::TransactionBuilder,
-        };
-
-        let keypair = KeyPair::random();
-        let chain: ChainId = "genesis-da-commitments"
-            .parse()
-            .expect("chain id must parse");
-        let _domain: DomainId = DomainId::try_new("genesis", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-        let tx = TransactionBuilder::new(chain, authority)
-            .with_instructions(core::iter::empty::<InstructionBox>())
-            .sign(keypair.private_key());
-        let bundle = sample_da_bundle();
-
-        let block =
-            SignedBlock::genesis(vec![tx], keypair.private_key(), None, Some(bundle.clone()));
-
-        assert_eq!(block.da_commitments().unwrap(), &bundle);
-        assert!(block.header().da_commitments_hash().is_some());
-    }
-
-    #[test]
-    fn genesis_can_override_da_proof_policies() {
-        use iroha_crypto::KeyPair;
-
-        use crate::{
-            ChainId,
-            account::AccountId,
-            da::commitment::{DaProofPolicy, DaProofPolicyBundle, DaProofScheme},
-            domain::DomainId,
-            isi::InstructionBox,
-            nexus::{DataSpaceId, LaneId},
-            transaction::signed::TransactionBuilder,
-        };
-
-        let keypair = KeyPair::random();
-        let chain: ChainId = "genesis-da-proof-policies"
-            .parse()
-            .expect("chain id must parse");
-        let _domain: DomainId = DomainId::try_new("genesis", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-        let tx = TransactionBuilder::new(chain, authority)
-            .with_instructions(core::iter::empty::<InstructionBox>())
-            .sign(keypair.private_key());
-        let bundle = DaProofPolicyBundle::new(vec![DaProofPolicy {
-            lane_id: LaneId::SINGLE,
-            dataspace_id: DataSpaceId::UNIVERSAL,
-            alias: "custom".to_string(),
-            proof_scheme: DaProofScheme::KzgBls12_381,
-        }]);
-        let expected_hash = HashOf::new(&bundle);
-
-        let block = SignedBlock::genesis_with_da_proof_policies(
-            vec![tx],
-            keypair.private_key(),
-            None,
-            None,
-            Some(bundle.clone()),
-        );
-
-        assert_eq!(block.da_proof_policies(), Some(&bundle));
-        assert_eq!(block.header().da_proof_policies_hash(), Some(expected_hash));
-    }
-
-    #[cfg(feature = "transparent_api")]
-    #[test]
-    fn signed_block_has_results_only_after_assignment() {
-        use iroha_crypto::KeyPair;
-
-        use crate::transaction::signed::TransactionEntrypoint;
-
-        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
-        let keypair = KeyPair::random();
-        let mut block = SignedBlock::presigned(
-            BlockSignature::new(
-                0,
-                SignatureOf::from_hash(keypair.private_key(), header.hash()),
-            ),
-            header,
-            Vec::new(),
-        );
-        assert!(!block.has_results(), "fresh blocks must not have results");
-
-        let entry_hashes: &[HashOf<TransactionEntrypoint>] = &[];
-        block.set_transaction_results(Vec::new(), entry_hashes, Vec::new());
-        assert!(
-            block.has_results(),
-            "setting results should mark block as executed"
-        );
-    }
-
-    #[cfg(feature = "transparent_api")]
-    #[test]
-    fn set_transaction_results_records_fastpq_transcripts() {
-        use std::{collections::BTreeMap, num::NonZeroU64};
-
-        use iroha_crypto::{Hash, KeyPair, SignatureOf};
-        use iroha_primitives::numeric::Numeric;
-
-        use crate::{
-            account::AccountId,
-            asset::id::AssetDefinitionId,
-            domain::DomainId,
-            fastpq::{TransferDeltaTranscript, TransferTranscript},
-        };
-
-        fn fixture_account(_domain: &DomainId) -> AccountId {
-            let keypair = KeyPair::random();
-            AccountId::new(keypair.public_key().clone())
-        }
-
-        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
-        let keypair = KeyPair::random();
-        let signature = BlockSignature::new(
-            0,
-            SignatureOf::from_hash(keypair.private_key(), header.hash()),
-        );
-        let mut block = SignedBlock::presigned(signature, header, Vec::new());
-
-        let domain: DomainId = DomainId::try_new("test", "universal").expect("domain id");
-        let from = fixture_account(&domain);
-        let to = fixture_account(&domain);
-        let asset: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("test", "universal").unwrap(),
-            "xor".parse().unwrap(),
-        );
-
-        let delta = TransferDeltaTranscript {
-            from_account: from,
-            to_account: to,
-            asset_definition: asset,
-            amount: Numeric::zero(),
-            from_balance_before: Numeric::zero(),
-            from_balance_after: Numeric::zero(),
-            to_balance_before: Numeric::zero(),
-            to_balance_after: Numeric::zero(),
-            from_merkle_proof: None,
-            to_merkle_proof: None,
-        };
-        let batch_hash = Hash::prehashed([0xAA; Hash::LENGTH]);
-        let transcript = TransferTranscript {
-            batch_hash,
-            deltas: vec![delta],
-            authority_digest: Hash::prehashed([0x11; Hash::LENGTH]),
-            poseidon_preimage_digest: None,
-        };
-
-        let mut transcripts = BTreeMap::new();
-        transcripts.insert(batch_hash, vec![transcript]);
-
-        block.set_transaction_results_with_transcripts(
-            Vec::new(),
-            &[],
-            Vec::new(),
-            transcripts.clone(),
-            Vec::new(),
-            None,
-        );
-
-        assert_eq!(block.fastpq_transcripts(), &transcripts);
-    }
-
-    #[cfg(feature = "transparent_api")]
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn block_proofs_include_fastpq_transcripts() {
-        use std::{collections::BTreeMap, num::NonZeroU64};
-
-        use iroha_crypto::{Hash, KeyPair, SignatureOf};
-        use iroha_primitives::numeric::Numeric;
-
-        use crate::{
-            ChainId,
-            account::AccountId,
-            asset::id::AssetDefinitionId,
-            domain::DomainId,
-            fastpq::{TransferDeltaTranscript, TransferTranscript},
-            transaction::{TransactionResultInner, signed::TransactionBuilder},
-        };
-
-        let keypair = KeyPair::random();
-        let chain: ChainId = "chain".parse().expect("chain id");
-        let _authority_domain: DomainId =
-            DomainId::try_new("chain", "universal").expect("chain domain id");
-        let authority = AccountId::new(KeyPair::random().public_key().clone());
-        let tx =
-            TransactionBuilder::new(chain.clone(), authority.clone()).sign(keypair.private_key());
-        let entry_hash = tx.hash_as_entrypoint();
-        let header = BlockHeader::new(NonZeroU64::new(1).unwrap(), None, None, None, 0, 0);
-        let signature = BlockSignature::new(
-            0,
-            SignatureOf::from_hash(keypair.private_key(), header.hash()),
-        );
-        let mut block = SignedBlock::presigned(signature, header, vec![tx]);
-
-        let asset: AssetDefinitionId = iroha_data_model::asset::AssetDefinitionId::new(
-            DomainId::try_new("chain", "universal").unwrap(),
-            "xor".parse().unwrap(),
-        );
-        let delta = TransferDeltaTranscript {
-            from_account: authority.clone(),
-            to_account: authority,
-            asset_definition: asset,
-            amount: Numeric::zero(),
-            from_balance_before: Numeric::zero(),
-            from_balance_after: Numeric::zero(),
-            to_balance_before: Numeric::zero(),
-            to_balance_after: Numeric::zero(),
-            from_merkle_proof: None,
-            to_merkle_proof: None,
-        };
-        let batch_hash = Hash::prehashed([0xBB; Hash::LENGTH]);
-        let transcript = TransferTranscript {
-            batch_hash,
-            deltas: vec![delta],
-            authority_digest: Hash::prehashed([0x22; Hash::LENGTH]),
-            poseidon_preimage_digest: None,
-        };
-        let mut transcripts = BTreeMap::new();
-        transcripts.insert(batch_hash, vec![transcript]);
-        let binding = crate::nexus::AxtBinding::new([0x11; 32]);
-        let axt_envelope = crate::nexus::AxtEnvelopeRecord {
-            binding,
-            lane: crate::nexus::LaneId::new(2),
-            descriptor: crate::nexus::AxtDescriptor {
-                dsids: vec![crate::DataSpaceId::new(9)],
-                touches: Vec::new(),
-            },
-            touches: Vec::new(),
-            proofs: Vec::new(),
-            handles: Vec::new(),
-            commit_height: Some(1),
-        };
-        let dsid = crate::DataSpaceId::new(9);
-        let policy_snapshot = crate::nexus::AxtPolicySnapshot {
-            version: 0,
-            entries: vec![crate::nexus::AxtPolicyBinding {
-                dsid,
-                policy: crate::nexus::AxtPolicyEntry {
-                    manifest_root: [0xAA; 32],
-                    target_lane: crate::nexus::LaneId::new(2),
-                    min_handle_era: 10,
-                    min_sub_nonce: 5,
-                    current_slot: 7,
-                },
-            }],
-        }
-        .with_computed_version();
-        let expected_policy_snapshot = policy_snapshot.clone();
-
-        block.set_transaction_results_with_transcripts(
-            Vec::new(),
-            &[entry_hash],
-            vec![TransactionResultInner::Ok(
-                crate::trigger::DataTriggerSequence::default(),
-            )],
-            transcripts.clone(),
-            vec![axt_envelope.clone()],
-            Some(policy_snapshot),
-        );
-
-        let proofs = block
-            .proofs_for_entry_hash(&entry_hash)
-            .expect("proofs present");
-        assert_eq!(proofs.fastpq_transcripts, transcripts);
-
-        let bytes = norito::to_bytes(&block).expect("encode block");
-        let decoded: SignedBlock = norito::decode_from_bytes(&bytes).expect("decode block");
-        assert_eq!(
-            decoded.axt_envelopes(),
-            Some(std::slice::from_ref(&axt_envelope))
-        );
-        assert_eq!(
-            decoded.axt_policy_snapshot(),
-            Some(&expected_policy_snapshot)
-        );
-    }
-
-    #[cfg(feature = "transparent_api")]
-    #[test]
-    fn set_transaction_results_updates_merkle_roots_with_time_triggers() {
-        use std::num::NonZeroU64;
-
-        use iroha_crypto::{KeyPair, MerkleTree, SignatureOf};
-        use iroha_primitives::const_vec::ConstVec;
-
-        use crate::{
-            ChainId,
-            account::AccountId,
-            domain::DomainId,
-            transaction::{
-                ExecutionStep,
-                signed::{TransactionBuilder, TransactionResult, TransactionResultInner},
-            },
-            trigger::{DataTriggerSequence, TimeTriggerEntrypoint},
-        };
-
-        let keypair = KeyPair::random();
-        let chain: ChainId = "test-chain".parse().expect("chain id");
-        let _domain: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-
-        let tx =
-            TransactionBuilder::new(chain.clone(), authority.clone()).sign(keypair.private_key());
-        let time_trigger = TimeTriggerEntrypoint {
-            id: "housekeeping".parse().expect("trigger id"),
-            instructions: ExecutionStep(ConstVec::new_empty()),
-            authority: authority.clone(),
-        };
-
-        let external_hash = tx.hash_as_entrypoint();
-        let entry_hashes = vec![external_hash, time_trigger.hash_as_entrypoint()];
-        let expected_consensus_root = MerkleTree::from_iter([external_hash]).root();
-        let expected_entry_root = entry_hashes
-            .iter()
-            .copied()
-            .collect::<MerkleTree<_>>()
-            .root();
-
-        let results_inner = vec![
-            TransactionResultInner::Ok(DataTriggerSequence::default()),
-            TransactionResultInner::Ok(DataTriggerSequence::default()),
-        ];
-        let expected_result_root = {
-            let hashes = results_inner.iter().map(TransactionResult::hash_from_inner);
-            let tree: MerkleTree<TransactionResult> = hashes.collect();
-            tree.root()
-        };
-
-        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
-        let signature = BlockSignature::new(
-            0,
-            SignatureOf::from_hash(keypair.private_key(), header.hash()),
-        );
-        let mut block = SignedBlock::presigned(signature, header, vec![tx]);
-
-        block.set_transaction_results(vec![time_trigger], &entry_hashes, results_inner);
-
-        assert_eq!(block.header().merkle_root(), expected_consensus_root);
-        assert_eq!(
-            block.full_entry_merkle_root(),
-            expected_entry_root,
-            "full entry root should cover time triggers"
-        );
-        assert_eq!(block.header().result_merkle_root(), expected_result_root);
-    }
-
-    #[cfg(feature = "transparent_api")]
-    #[test]
-    fn proofs_for_entry_hash_matches_merkle_roots() {
-        use std::num::NonZeroU64;
-
-        use iroha_crypto::{KeyPair, MerkleTree, SignatureOf};
-
-        use crate::{
-            ChainId,
-            account::AccountId,
-            domain::DomainId,
-            transaction::signed::{TransactionBuilder, TransactionResultInner},
-        };
-
-        let keypair = KeyPair::random();
-        let chain: ChainId = "proof-block".parse().expect("chain id");
-        let _domain: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-
-        let tx =
-            TransactionBuilder::new(chain.clone(), authority.clone()).sign(keypair.private_key());
-        let entry_hash = tx.hash_as_entrypoint();
-
-        let entry_hashes = vec![entry_hash];
-        let results_inner = vec![TransactionResultInner::Ok(
-            crate::trigger::DataTriggerSequence::default(),
-        )];
-
-        let expected_entry_root = entry_hashes
-            .iter()
-            .copied()
-            .collect::<MerkleTree<_>>()
-            .root()
-            .expect("entry root");
-        let expected_result_root = {
-            let result_hashes = results_inner.iter().map(TransactionResult::hash_from_inner);
-            let tree: MerkleTree<TransactionResult> = result_hashes.collect();
-            tree.root().expect("result root")
-        };
-
-        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
-        let signature = BlockSignature::new(
-            0,
-            SignatureOf::from_hash(keypair.private_key(), header.hash()),
-        );
-        let mut block = SignedBlock::presigned(signature, header, vec![tx]);
-        block.set_transaction_results(Vec::new(), &entry_hashes, results_inner);
-
-        let proofs = block
-            .proofs_for_entry_hash(&entry_hash)
-            .expect("proofs should exist");
-        let entry_root = proofs.entry_root;
-        assert_eq!(
-            entry_root,
-            block.header().merkle_root().expect("entry root"),
-            "entry root should match consensus root for external transactions"
-        );
-        assert!(proofs.entry_proof.verify(&entry_root));
-        assert_eq!(entry_root, expected_entry_root);
-
-        let result_root = proofs.result_root.expect("result root");
-        assert_eq!(
-            result_root,
-            block
-                .header()
-                .result_merkle_root()
-                .expect("result root in header")
-        );
-        let result_proof = proofs.result_proof.expect("result proof");
-        assert!(result_proof.verify(&result_root));
-        assert_eq!(result_root, expected_result_root);
-    }
-
-    #[cfg(feature = "transparent_api")]
-    #[test]
-    fn proofs_for_time_trigger_use_extended_root() {
-        use std::num::NonZeroU64;
-
-        use iroha_crypto::{KeyPair, MerkleTree, SignatureOf};
-        use iroha_primitives::const_vec::ConstVec;
-
-        use crate::{
-            ChainId,
-            account::AccountId,
-            domain::DomainId,
-            transaction::{
-                ExecutionStep,
-                signed::{TransactionBuilder, TransactionResult, TransactionResultInner},
-            },
-            trigger::{DataTriggerSequence, TimeTriggerEntrypoint},
-        };
-
-        let keypair = KeyPair::random();
-        let chain: ChainId = "time-proof-block".parse().expect("chain id");
-        let _domain: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-
-        let tx =
-            TransactionBuilder::new(chain.clone(), authority.clone()).sign(keypair.private_key());
-        let time_trigger = TimeTriggerEntrypoint {
-            id: "cleanup".parse().expect("trigger id"),
-            instructions: ExecutionStep(ConstVec::new_empty()),
-            authority: authority.clone(),
-        };
-
-        let external_hash = tx.hash_as_entrypoint();
-        let time_hash = time_trigger.hash_as_entrypoint();
-        let entry_hashes = vec![external_hash, time_hash];
-        let expected_full_root = entry_hashes
-            .iter()
-            .copied()
-            .collect::<MerkleTree<_>>()
-            .root()
-            .expect("full root");
-
-        let results_inner = vec![
-            TransactionResultInner::Ok(DataTriggerSequence::default()),
-            TransactionResultInner::Ok(DataTriggerSequence::default()),
-        ];
-        let expected_result_root = {
-            let result_hashes = results_inner.iter().map(TransactionResult::hash_from_inner);
-            let tree: MerkleTree<TransactionResult> = result_hashes.collect();
-            tree.root().expect("result root")
-        };
-
-        let header = BlockHeader::new(NonZeroU64::new(3).unwrap(), None, None, None, 0, 0);
-        let signature = BlockSignature::new(
-            0,
-            SignatureOf::from_hash(keypair.private_key(), header.hash()),
-        );
-        let mut block = SignedBlock::presigned(signature, header, vec![tx]);
-        block.set_transaction_results(vec![time_trigger], &entry_hashes, results_inner);
-
-        let proofs = block
-            .proofs_for_entry_hash(&time_hash)
-            .expect("time trigger proof exists");
-        let consensus_root = block.header().merkle_root().expect("consensus root");
-        let full_root = block.full_entry_merkle_root().expect("full root");
-        assert_ne!(
-            consensus_root, full_root,
-            "time triggers extend the entrypoint root beyond consensus root"
-        );
-        assert_eq!(
-            proofs.entry_root, full_root,
-            "entry root for time trigger should match extended root"
-        );
-        assert!(proofs.entry_proof.verify(&proofs.entry_root));
-        assert_eq!(proofs.entry_root, expected_full_root);
-
-        let result_root = proofs.result_root.expect("result root");
-        assert_eq!(result_root, expected_result_root);
-        let result_proof = proofs.result_proof.expect("result proof");
-        assert!(result_proof.verify(&result_root));
-    }
-
-    #[cfg(feature = "transparent_api")]
-    #[test]
-    fn proofs_for_entry_hash_missing_returns_none() {
-        use std::num::NonZeroU64;
-
-        use iroha_crypto::{Hash, KeyPair, SignatureOf};
-
-        use crate::{
-            ChainId,
-            account::AccountId,
-            domain::DomainId,
-            transaction::signed::{TransactionBuilder, TransactionResultInner},
-        };
-
-        let keypair = KeyPair::random();
-        let chain: ChainId = "proof-miss".parse().expect("chain id");
-        let _domain: DomainId = DomainId::try_new("wonderland", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-
-        let tx =
-            TransactionBuilder::new(chain.clone(), authority.clone()).sign(keypair.private_key());
-        let entry_hash = tx.hash_as_entrypoint();
-
-        let header = BlockHeader::new(NonZeroU64::new(2).unwrap(), None, None, None, 0, 0);
-        let signature = BlockSignature::new(
-            0,
-            SignatureOf::from_hash(keypair.private_key(), header.hash()),
-        );
-        let mut block = SignedBlock::presigned(signature, header, vec![tx]);
-        block.set_transaction_results(
-            Vec::new(),
-            &[entry_hash],
-            vec![TransactionResultInner::Ok(
-                crate::trigger::DataTriggerSequence::default(),
-            )],
-        );
-
-        let mut missing_bytes = *entry_hash.as_ref();
-        missing_bytes[0] ^= 0xFF;
-        let missing = HashOf::from_untyped_unchecked(Hash::prehashed(missing_bytes));
-        assert!(block.proofs_for_entry_hash(&missing).is_none());
-    }
-
-    #[test]
-    fn canonical_wire_and_deframe_preserve_layout_flags() {
-        use iroha_crypto::KeyPair;
-
-        use crate::{
-            ChainId, account::AccountId, block::deframe_versioned_signed_block_bytes,
-            domain::DomainId, transaction::signed::TransactionBuilder,
-        };
-
-        let keypair = KeyPair::random();
-        let chain: ChainId = "test-chain".parse().expect("chain id");
-        let _domain_id: DomainId = DomainId::try_new("genesis", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-
-        let transaction =
-            TransactionBuilder::new(chain.clone(), authority.clone()).sign(keypair.private_key());
-        let block = SignedBlock::genesis(vec![transaction], keypair.private_key(), None, None);
-
-        let wire = block.canonical_wire().expect("canonical wire");
-        let header_index = 1 + norito::core::Header::SIZE - 1;
-        let header_flags = wire.as_framed()[header_index];
-
-        assert_eq!(header_flags, norito::core::default_encode_flags());
-
-        let versioned = block.encode_versioned();
-        let deframed =
-            deframe_versioned_signed_block_bytes(wire.as_framed()).expect("deframe framed block");
-        assert_eq!(deframed.bare_versioned.as_ref(), versioned.as_slice());
-
-        super::decode_framed_signed_block(wire.as_framed()).expect("decode canonical wire");
-        let err = super::decode_framed_signed_block(&versioned)
-            .expect_err("headerless payloads must be rejected");
-        assert!(matches!(err, iroha_version::error::Error::NoritoCodec(_)));
-    }
-
-    #[test]
-    fn framing_derives_flags_instead_of_reusing_tls_state() {
-        use iroha_crypto::KeyPair;
-
-        use crate::{
-            ChainId, account::AccountId, domain::DomainId, transaction::signed::TransactionBuilder,
-        };
-
-        let keypair = KeyPair::random();
-        let chain: ChainId = "stale-flags".parse().expect("chain id");
-        let _domain_id: DomainId = DomainId::try_new("genesis", "universal").expect("domain id");
-        let authority = AccountId::new(keypair.public_key().clone());
-
-        let transaction =
-            TransactionBuilder::new(chain.clone(), authority.clone()).sign(keypair.private_key());
-        let block = SignedBlock::genesis(vec![transaction], keypair.private_key(), None, None);
-
-        let versioned = block.encode_versioned();
-        let header_index = 1 + norito::core::Header::SIZE - 1;
-        let expected_flags = norito::core::default_encode_flags();
-        let framed =
-            frame_versioned_signed_block_bytes(&versioned).expect("frame versioned payload");
-        assert_eq!(
-            framed[header_index], expected_flags,
-            "Framing must use the canonical fixed layout flags",
-        );
-
-        let deframed =
-            deframe_versioned_signed_block_bytes(&framed).expect("deframe framed payload");
-        assert_eq!(deframed.bare_versioned.as_ref(), versioned.as_slice());
-    }
-
-    #[test]
-    fn decode_field_respects_length_and_consumes_payload() {
-        // Prepare bare Norito payload representing a String value.
-        let value = String::from("field-value");
-        let mut payload = Vec::new();
-        value.encode_to(&mut payload);
-
-        // Prefix the payload with its little-endian length header.
-        let mut input = Vec::with_capacity(8 + payload.len());
-        input.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-        input.extend_from_slice(&payload);
-
-        let (decoded, rest) = super::decode_field::<String>(&input).expect("decode field");
-        assert_eq!(decoded, value);
-        assert!(rest.is_empty());
-    }
-
-    #[cfg(feature = "transparent_api")]
-    #[test]
-    fn update_transaction_result_incremental_matches_full_rebuild() {
-        use nonzero_ext::nonzero;
-
-        // Prepare a small block with a few transactions and empty triggers.
-        let txs: Vec<crate::transaction::signed::SignedTransaction> = Vec::new();
-        let header = BlockHeader::new(nonzero!(2_u64), None, None, None, 0, 0);
-        let mut block = SignedBlock::presigned(
-            BlockSignature::new(
-                0,
-                SignatureOf::from_hash(
-                    iroha_crypto::KeyPair::random().private_key(),
-                    header.hash(),
-                ),
-            ),
-            header,
-            txs,
-        );
-
-        // Seed with 4 entrypoints (2 external hashes, 2 time triggers) and 4 results
-        let tx_hashes: Vec<HashOf<TransactionEntrypoint>> = (0..4)
-            .map(|i| {
-                let byte = u8::try_from(i).expect("transaction index fits in u8");
-                HashOf::<TransactionEntrypoint>::from_untyped_unchecked(iroha_crypto::Hash::new([
-                    byte,
-                ]))
-            })
-            .collect();
-        let results_inner: Vec<TransactionResultInner> = vec![
-            TransactionResultInner::Ok(DataTriggerSequence::default()),
-            TransactionResultInner::Err(
-                crate::transaction::error::TransactionRejectionReason::Validation(
-                    ValidationFail::InternalError("bad_query".into()),
-                ),
-            ),
-            TransactionResultInner::Ok(DataTriggerSequence::default()),
-            TransactionResultInner::Err(
-                crate::transaction::error::TransactionRejectionReason::Validation(
-                    ValidationFail::NotPermitted("no".into()),
-                ),
-            ),
-        ];
-        block.set_transaction_results(
-            Vec::<TimeTriggerEntrypoint>::new(),
-            &tx_hashes,
-            results_inner.clone(),
-        );
-        let root_initial = block.header().result_merkle_root;
-
-        // Update one result incrementally
-        let idx = 1usize;
-        let new_inner = TransactionResultInner::Ok(DataTriggerSequence::default());
-        assert!(block.update_transaction_result(idx, &new_inner));
-        let root_after_inc = block.header().result_merkle_root;
-
-        // Rebuild a fresh block with the updated results and compare roots
-        let mut rebuilt = block.clone();
-        let mut new_results = results_inner;
-        new_results[idx] = new_inner.clone();
-        rebuilt.set_transaction_results(
-            Vec::<TimeTriggerEntrypoint>::new(),
-            &tx_hashes,
-            new_results,
-        );
-        let root_rebuilt = rebuilt.header().result_merkle_root;
-
-        assert_ne!(root_initial, root_after_inc);
-        assert_eq!(root_after_inc, root_rebuilt);
-    }
-}
+#[path = "proposal_wire_hash_tests.rs"]
+mod proposal_wire_hash_tests;
+
+#[cfg(all(test, feature = "transparent_api"))]
+#[path = "executed_wire_identity_tests.rs"]
+mod executed_wire_identity_tests;
+
+#[cfg(all(test, feature = "transparent_api"))]
+mod resultless_owner_tests;
+
+#[cfg(all(test, feature = "transparent_api"))]
+#[path = "local_unsigned_custody_tests.rs"]
+mod local_unsigned_custody_tests;

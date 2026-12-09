@@ -1,6 +1,7 @@
 package org.hyperledger.iroha.android.crypto.keystore;
 
 import java.security.KeyPair;
+import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Objects;
@@ -25,14 +26,25 @@ import org.hyperledger.iroha.android.crypto.keystore.attestation.AttestationVeri
 public final class KeystoreKeyProvider implements IrohaKeyManager.KeyProvider {
 
   private static final byte[] NO_CHALLENGE = new byte[0];
+  private static final String ANDROID_STRONGBOX_UNAVAILABLE_EXCEPTION =
+      "android.security.keystore.StrongBoxUnavailableException";
 
   private final KeystoreBackend backend;
   private final KeyGenParameters parameters;
+  private final IrohaKeyManager.KeySecurityPreference defaultPreference;
   private final Map<CacheKey, KeyAttestation> attestationCache = new ConcurrentHashMap<>();
 
   public KeystoreKeyProvider(final KeystoreBackend backend, final KeyGenParameters parameters) {
+    this(backend, parameters, null);
+  }
+
+  private KeystoreKeyProvider(
+      final KeystoreBackend backend,
+      final KeyGenParameters parameters,
+      final IrohaKeyManager.KeySecurityPreference defaultPreference) {
     this.backend = Objects.requireNonNull(backend, "backend");
     this.parameters = Objects.requireNonNull(parameters, "parameters");
+    this.defaultPreference = defaultPreference;
   }
 
   @Override
@@ -42,32 +54,31 @@ public final class KeystoreKeyProvider implements IrohaKeyManager.KeyProvider {
 
   @Override
   public KeyPair generate(final String alias) throws KeyManagementException {
+    if (defaultPreference != null) {
+      return generateWithOutcome(alias, defaultPreference).keyPair();
+    }
     evictAttestations(alias);
-    final KeyGenerationResult result = backend.generate(alias, parameters);
-    if (parameters.requireStrongBox()
-        && !result.strongBoxBacked()
-        && !backend.metadata().strongBoxBacked()) {
+    if (parameters.requireStrongBox() && !backend.metadata().strongBoxBacked()) {
       throw new KeyManagementException("StrongBox required but backend is not StrongBox-capable");
     }
-    return result.keyPair();
+    final KeyGenerationResult result =
+        generateWithPreferredStrongBoxFallback(alias, parameters);
+    final org.hyperledger.iroha.android.crypto.KeyGenerationOutcome outcome =
+        outcomeFor(alias, result.keyPair());
+    if (parameters.requireStrongBox()
+        && outcome.route()
+            != org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.STRONGBOX) {
+      throw new KeyManagementException(
+          "StrongBox required but backend produced a weaker security level");
+    }
+    return outcome.keyPair();
   }
 
   @Override
   public KeyPair generate(
       final String alias, final org.hyperledger.iroha.android.IrohaKeyManager.KeySecurityPreference preference)
       throws KeyManagementException {
-    evictAttestations(alias);
-    final KeyGenParameters effective = parametersFor(preference);
-    if (effective.requireStrongBox() && !backend.metadata().strongBoxBacked()) {
-      throw new KeyManagementException("StrongBox required but backend is not StrongBox-capable");
-    }
-    final KeyGenerationResult result = backend.generate(alias, effective);
-    if (preference == org.hyperledger.iroha.android.IrohaKeyManager.KeySecurityPreference.STRONGBOX_REQUIRED
-        && !result.strongBoxBacked()) {
-      throw new KeyManagementException(
-          "StrongBox required but backend fell back to a weaker security level");
-    }
-    return result.keyPair();
+    return generateWithOutcome(alias, preference).keyPair();
   }
 
   @Override
@@ -76,21 +87,64 @@ public final class KeystoreKeyProvider implements IrohaKeyManager.KeyProvider {
       throws KeyManagementException {
     evictAttestations(alias);
     final KeyGenParameters effective = parametersFor(preference);
-    final KeyGenerationResult result = backend.generate(alias, effective);
+    if (effective.requireStrongBox() && !backend.metadata().strongBoxBacked()) {
+      throw new KeyManagementException("StrongBox required but backend is not StrongBox-capable");
+    }
+    final KeyGenerationResult result = generateWithPreferredStrongBoxFallback(alias, effective);
+    final org.hyperledger.iroha.android.crypto.KeyGenerationOutcome outcome =
+        outcomeFor(alias, result.keyPair());
+    enforcePreference(preference, outcome);
+    return outcome;
+  }
+
+  private KeyGenerationResult generateWithPreferredStrongBoxFallback(
+      final String alias, final KeyGenParameters effective)
+      throws KeyManagementException {
+    try {
+      return backend.generate(alias, effective);
+    } catch (final KeyManagementException strongBoxFailure) {
+      if (!effective.preferStrongBox()
+          || effective.requireStrongBox()
+          || !isStrongBoxUnavailableFailure(strongBoxFailure)) {
+        throw strongBoxFailure;
+      }
+      final KeyGenParameters fallback =
+          effective.toBuilder().setRequireStrongBox(false).setPreferStrongBox(false).build();
+      try {
+        return backend.generate(alias, fallback);
+      } catch (final KeyManagementException fallbackFailure) {
+        fallbackFailure.addSuppressed(strongBoxFailure);
+        throw fallbackFailure;
+      }
+    }
+  }
+
+  private static boolean isStrongBoxUnavailableFailure(final Throwable failure) {
+    Throwable current = failure;
+    while (current != null) {
+      if (current instanceof StrongBoxUnavailableFailure
+          || ANDROID_STRONGBOX_UNAVAILABLE_EXCEPTION.equals(current.getClass().getName())) {
+        return true;
+      }
+      current = current.getCause();
+    }
+    return false;
+  }
+
+  /** Returns the measured security route for an existing or newly generated key. */
+  @Override
+  public org.hyperledger.iroha.android.crypto.KeyGenerationOutcome outcomeFor(
+      final String alias, final KeyPair keyPair) throws KeyManagementException {
+    final KeyProviderMetadata keyMetadata = backend.keyMetadata(alias, keyPair);
     final org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route route;
-    if (result.strongBoxBacked()) {
+    if (keyMetadata.strongBoxBacked()) {
       route = org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.STRONGBOX;
-    } else if (backend.metadata().hardwareBacked()) {
+    } else if (keyMetadata.hardwareBacked()) {
       route = org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.HARDWARE;
     } else {
       route = org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.SOFTWARE;
     }
-    if (preference == org.hyperledger.iroha.android.IrohaKeyManager.KeySecurityPreference.STRONGBOX_REQUIRED
-        && route != org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.STRONGBOX) {
-      throw new KeyManagementException(
-          "StrongBox required but backend fell back to a weaker security level");
-    }
-    return new org.hyperledger.iroha.android.crypto.KeyGenerationOutcome(result.keyPair(), route);
+    return new org.hyperledger.iroha.android.crypto.KeyGenerationOutcome(keyPair, route);
   }
 
   @Override
@@ -113,6 +167,26 @@ public final class KeystoreKeyProvider implements IrohaKeyManager.KeyProvider {
     return backend.name();
   }
 
+  private static void enforcePreference(
+      final org.hyperledger.iroha.android.IrohaKeyManager.KeySecurityPreference preference,
+      final org.hyperledger.iroha.android.crypto.KeyGenerationOutcome outcome)
+      throws KeyManagementException {
+    if (preference
+            == org.hyperledger.iroha.android.IrohaKeyManager.KeySecurityPreference.STRONGBOX_REQUIRED
+        && outcome.route()
+            != org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.STRONGBOX) {
+      throw new KeyManagementException(
+          "StrongBox required but backend produced a weaker security level");
+    }
+    if (preference
+            == org.hyperledger.iroha.android.IrohaKeyManager.KeySecurityPreference.HARDWARE_REQUIRED
+        && outcome.route()
+            == org.hyperledger.iroha.android.crypto.KeyGenerationOutcome.Route.SOFTWARE) {
+      throw new KeyManagementException(
+          "Hardware-backed key required but backend produced a software key");
+    }
+  }
+
   /** Returns attestation material recorded for {@code alias}, when available. */
   public Optional<KeyAttestation> attestation(final String alias) {
     try {
@@ -123,8 +197,9 @@ public final class KeystoreKeyProvider implements IrohaKeyManager.KeyProvider {
   }
 
   /**
-   * Requests fresh attestation for {@code alias}. Providers that do not support attestation return
-   * {@link Optional#empty()}.
+   * Requests backend-generated attestation for {@code alias}. Android Keystore cannot re-attest an
+   * existing alias with a new challenge; callers must provision a new alias with the challenge in
+   * {@link KeyGenParameters} when fresh evidence is required.
    */
   public Optional<KeyAttestation> generateAttestation(
       final String alias, final byte[] challenge) throws KeyManagementException {
@@ -145,11 +220,11 @@ public final class KeystoreKeyProvider implements IrohaKeyManager.KeyProvider {
     evictAttestationEntry(alias, fingerprint);
     final Optional<KeyAttestation> attestation =
         backend.generateAttestation(alias, normalizedChallenge);
-    if (attestation.isEmpty()) {
+    if (!attestation.isPresent()) {
       throw new KeyManagementException(
           "Attestation challenge is not supported by backend " + backend.name());
     }
-    return attestation.map(att -> cacheAttestation(alias, normalizedChallenge, att));
+    return attestation;
   }
 
   /**
@@ -163,28 +238,51 @@ public final class KeystoreKeyProvider implements IrohaKeyManager.KeyProvider {
       throws AttestationVerificationException {
     Objects.requireNonNull(alias, "alias");
     Objects.requireNonNull(verifier, "verifier");
-    final byte[] challenge = expectedChallenge == null ? NO_CHALLENGE : expectedChallenge.clone();
+    if (expectedChallenge == null || expectedChallenge.length == 0) {
+      throw new AttestationVerificationException(
+          "Expected attestation challenge must be non-empty");
+    }
+    final byte[] challenge = expectedChallenge.clone();
     final Optional<KeyAttestation> attestation;
     try {
-      attestation = fetchAttestation(alias, challenge);
-    } catch (final KeyManagementException ex) {
-      return Optional.empty();
+      attestation = fetchRecordedAttestation(alias);
+    } catch (final KeyManagementException | RuntimeException ex) {
+      throw new AttestationVerificationException(
+          "Failed to obtain challenge-bound attestation material", ex);
     }
-    if (attestation.isEmpty()) {
+    if (!attestation.isPresent()) {
       return Optional.empty();
     }
     try {
-      if (expectedChallenge == null) {
-        return Optional.of(verifier.verify(attestation.get()));
+      final AttestationResult result = verifier.verify(attestation.get(), challenge);
+      final Optional<KeyPair> loadedKey;
+      try {
+        loadedKey = backend.load(alias);
+      } catch (final KeyManagementException | RuntimeException ex) {
+        throw new AttestationVerificationException(
+            "Failed to load the attested alias key", ex);
       }
-      return Optional.of(verifier.verify(attestation.get(), expectedChallenge.clone()));
+      if (loadedKey == null || !loadedKey.isPresent() || loadedKey.get().getPublic() == null) {
+        throw new AttestationVerificationException("Attested alias key is unavailable");
+      }
+      final byte[] aliasPublicKey = loadedKey.get().getPublic().getEncoded();
+      final java.security.PublicKey attestedLeafKey = result.leafCertificate().getPublicKey();
+      final byte[] attestedPublicKey =
+          attestedLeafKey == null ? null : attestedLeafKey.getEncoded();
+      if (aliasPublicKey == null
+          || attestedPublicKey == null
+          || !MessageDigest.isEqual(aliasPublicKey, attestedPublicKey)) {
+        throw new AttestationVerificationException(
+            "Attested leaf public key does not match the alias key");
+      }
+      return Optional.of(result);
     } catch (final AttestationVerificationException ex) {
       evictAttestations(alias);
       throw ex;
     }
   }
 
-  /** Verifies attestation without enforcing a challenge match. */
+  /** Retained for binary compatibility; always fails closed because a challenge is required. */
   @Override
   public Optional<AttestationResult> verifyAttestation(
       final String alias, final AttestationVerifier verifier)
@@ -200,12 +298,13 @@ public final class KeystoreKeyProvider implements IrohaKeyManager.KeyProvider {
 
   /** Returns a copy of this provider with adjusted generation parameters. */
   public KeystoreKeyProvider withParameters(final KeyGenParameters parameters) {
-    return new KeystoreKeyProvider(this.backend, parameters);
+    return new KeystoreKeyProvider(this.backend, parameters, defaultPreference);
   }
 
   /** Returns a copy of this provider tuned for the requested security preference. */
-  public KeystoreKeyProvider withPreference(final org.hyperledger.iroha.android.IrohaKeyManager.KeySecurityPreference preference) {
-    return new KeystoreKeyProvider(this.backend, parametersFor(preference));
+  public KeystoreKeyProvider withPreference(
+      final org.hyperledger.iroha.android.IrohaKeyManager.KeySecurityPreference preference) {
+    return new KeystoreKeyProvider(this.backend, parametersFor(preference), preference);
   }
 
   private KeyGenParameters parametersFor(
@@ -262,13 +361,14 @@ public final class KeystoreKeyProvider implements IrohaKeyManager.KeyProvider {
     if (cached.isPresent()) {
       return cached;
     }
-    if (normalized.length > 0) {
-      final Optional<KeyAttestation> generated = backend.generateAttestation(alias, normalized);
-      if (generated.isPresent()) {
-        return Optional.of(cacheAttestation(alias, normalized, generated.get()));
-      }
-    }
     return backend.attestation(alias).map(att -> cacheAttestation(alias, normalized, att));
+  }
+
+  private Optional<KeyAttestation> fetchRecordedAttestation(final String alias)
+      throws KeyManagementException {
+    // Challenge-bound Android certificates are minted at key provisioning time. Always reread the
+    // recorded chain here so verification cannot consume stale in-memory evidence.
+    return backend.attestation(alias);
   }
 
   private static byte[] fingerprintChallenge(final byte[] challenge) {
@@ -283,7 +383,7 @@ public final class KeystoreKeyProvider implements IrohaKeyManager.KeyProvider {
       if (alias == null) {
         throw new NullPointerException("alias");
       }
-      if (alias.isBlank()) {
+      if (alias.trim().isEmpty()) {
         throw new IllegalArgumentException("alias must not be blank");
       }
       if (challengeFingerprint == null) {
@@ -311,5 +411,17 @@ public final class KeystoreKeyProvider implements IrohaKeyManager.KeyProvider {
       return alias.equals(other.alias)
           && Arrays.equals(challengeFingerprint, other.challengeFingerprint);
     }
+  }
+}
+
+final class StrongBoxUnavailableFailure extends java.security.GeneralSecurityException {
+  private static final long serialVersionUID = 1L;
+
+  StrongBoxUnavailableFailure(final String message) {
+    super(message);
+  }
+
+  StrongBoxUnavailableFailure(final String message, final Throwable cause) {
+    super(message, cause);
   }
 }

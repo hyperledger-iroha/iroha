@@ -156,20 +156,20 @@ public struct ConnectOpen: Codable, Equatable, Sendable {
 }
 
 public struct ConnectApprove: Codable, Equatable, Sendable {
-    public var walletPublicKey: Data
+    public var walletCiphertext: Data
     public var accountID: String
     public var permissions: ConnectPermissions?
     public var proof: ConnectSignInProof?
     public var walletSignature: ConnectWalletSignature
     public var walletMetadata: ConnectWalletMetadata?
 
-    public init(walletPublicKey: Data,
+    public init(walletCiphertext: Data,
                 accountID: String,
                 permissions: ConnectPermissions? = nil,
                 proof: ConnectSignInProof? = nil,
                 walletSignature: ConnectWalletSignature,
                 walletMetadata: ConnectWalletMetadata? = nil) {
-        self.walletPublicKey = walletPublicKey
+        self.walletCiphertext = walletCiphertext
         self.accountID = accountID
         self.permissions = permissions
         self.proof = proof
@@ -221,8 +221,8 @@ public struct ConnectPong: Codable, Equatable, Sendable {
 }
 
 public struct ConnectConstraints: Codable, Equatable, Sendable {
-    public var chainID: String
-    public init(chainID: String) { self.chainID = chainID }
+    public var networkID: NetworkId
+    public init(networkID: NetworkId) { self.networkID = networkID }
 }
 
 public struct ConnectPermissions: Codable, Equatable, Sendable {
@@ -265,17 +265,17 @@ public struct ConnectWalletMetadata: Codable, Equatable, Sendable {
 }
 
 public struct ConnectSignInProof: Codable, Equatable, Sendable {
-    public var domain: String?
-    public var uri: String?
-    public var statement: String?
-    public var issuedAt: String?
-    public var nonce: String?
+    public var domain: String
+    public var uri: String
+    public var statement: String
+    public var issuedAt: String
+    public var nonce: String
 
-    public init(domain: String? = nil,
-                uri: String? = nil,
-                statement: String? = nil,
-                issuedAt: String? = nil,
-                nonce: String? = nil) {
+    public init(domain: String,
+                uri: String,
+                statement: String,
+                issuedAt: String,
+                nonce: String) {
         self.domain = domain
         self.uri = uri
         self.statement = statement
@@ -299,5 +299,16 @@ public struct ConnectWalletSignature: Codable, Equatable, Sendable {
     public init(algorithm: String, signature: Data) {
         self.algorithm = algorithm
         self.signature = signature
+    }
+}
+
+enum ConnectWalletSignatureAlgorithm {
+    static func normalize(_ algorithm: String) -> String? {
+        guard algorithm.unicodeScalars.allSatisfy({ scalar in
+            scalar.value >= 0x20 && scalar.value <= 0x7E
+        }) else {
+            return nil
+        }
+        return SigningAlgorithm.allCases.first { $0.wireName == algorithm }?.wireName
     }
 }

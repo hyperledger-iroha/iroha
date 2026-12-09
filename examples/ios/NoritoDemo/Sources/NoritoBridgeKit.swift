@@ -1,6 +1,7 @@
 // This file is conditionally compiled when NoritoBridge.xcframework is linked.
 #if canImport(NoritoBridge)
 import Foundation
+import Darwin
 import NoritoBridge
 
 @_silgen_name("connect_norito_encode_ciphertext_frame")
@@ -11,8 +12,6 @@ func ffi_decode_frame(_ inp: UnsafePointer<UInt8>, _ inpLen: CUnsignedLong, _ ou
 func ffi_env_sreq_tx(_ seq: UInt64, _ tx: UnsafePointer<UInt8>, _ txLen: CUnsignedLong, _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, _ outLen: UnsafeMutablePointer<CUnsignedLong>) -> Int32
 @_silgen_name("connect_norito_encode_envelope_sign_request_raw")
 func ffi_env_sreq_raw(_ seq: UInt64, _ tag: UnsafePointer<UInt8>, _ tagLen: CUnsignedLong, _ bytes: UnsafePointer<UInt8>, _ bytesLen: CUnsignedLong, _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, _ outLen: UnsafeMutablePointer<CUnsignedLong>) -> Int32
-@_silgen_name("connect_norito_encode_envelope_sign_result_ok")
-func ffi_env_sres_ok(_ seq: UInt64, _ sig: UnsafePointer<UInt8>, _ sigLen: CUnsignedLong, _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, _ outLen: UnsafeMutablePointer<CUnsignedLong>) -> Int32
 @_silgen_name("connect_norito_encode_envelope_sign_result_err")
 func ffi_env_sres_err(_ seq: UInt64, _ code: UnsafePointer<UInt8>, _ codeLen: CUnsignedLong, _ message: UnsafePointer<UInt8>, _ messageLen: CUnsignedLong, _ outPtr: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, _ outLen: UnsafeMutablePointer<CUnsignedLong>) -> Int32
 @_silgen_name("connect_norito_encode_envelope_control_close")
@@ -63,7 +62,7 @@ public final class NoritoBridgeKit {
   public func encodeEnvelopeSignRequestRaw(seq: UInt64, domainTag: String, bytes: Data) throws -> Data {
     var outPtr: UnsafeMutablePointer<UInt8>? = nil; var outLen: CUnsignedLong = 0
     let rc = domainTag.utf8CString.withUnsafeBufferPointer { tb in
-      let td = Data(tb.dropLast())
+      let td = Data(bytes: tb.baseAddress!, count: tb.count - 1)
       return td.withUnsafeBytes { tpb in
         bytes.withUnsafeBytes { bp in
           ffi_env_sreq_raw(seq, tpb.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(td.count), bp.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(bytes.count), &outPtr, &outLen)
@@ -73,19 +72,14 @@ public final class NoritoBridgeKit {
     guard rc == 0, let p = outPtr else { throw NoritoError.ffi(rc) }
     let d = Data(bytes: p, count: Int(outLen)); ffi_free(p); return d
   }
-  public func encodeEnvelopeSignResultOk(seq: UInt64, signature: Data) throws -> Data {
-    var outPtr: UnsafeMutablePointer<UInt8>? = nil; var outLen: CUnsignedLong = 0
-    let rc = signature.withUnsafeBytes { sp in ffi_env_sres_ok(seq, sp.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(signature.count), &outPtr, &outLen) }
-    guard rc == 0, let p = outPtr else { throw NoritoError.ffi(rc) }
-    let d = Data(bytes: p, count: Int(outLen)); ffi_free(p); return d
-  }
+
   public func encodeEnvelopeSignResultErr(seq: UInt64, code: String, message: String) throws -> Data {
     var outPtr: UnsafeMutablePointer<UInt8>? = nil; var outLen: CUnsignedLong = 0
     let rc = code.utf8CString.withUnsafeBufferPointer { cb in
-      let cd = Data(cb.dropLast())
+      let cd = Data(bytes: cb.baseAddress!, count: cb.count - 1)
       return cd.withUnsafeBytes { c in
         message.utf8CString.withUnsafeBufferPointer { mb in
-          let md = Data(mb.dropLast())
+          let md = Data(bytes: mb.baseAddress!, count: mb.count - 1)
           return md.withUnsafeBytes { m in ffi_env_sres_err(seq, c.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(cd.count), m.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(md.count), &outPtr, &outLen) }
         }
       }
@@ -96,7 +90,7 @@ public final class NoritoBridgeKit {
   public func encodeEnvelopeClose(seq: UInt64, who: UInt8, code: UInt16, reason: String, retryable: Bool) throws -> Data {
     var outPtr: UnsafeMutablePointer<UInt8>? = nil; var outLen: CUnsignedLong = 0
     let rc = reason.utf8CString.withUnsafeBufferPointer { rb in
-      let rd = Data(rb.dropLast())
+      let rd = Data(bytes: rb.baseAddress!, count: rb.count - 1)
       return rd.withUnsafeBytes { r in ffi_env_close(seq, who, code, r.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(rd.count), retryable ? 1 : 0, &outPtr, &outLen) }
     }
     guard rc == 0, let p = outPtr else { throw NoritoError.ffi(rc) }
@@ -105,10 +99,10 @@ public final class NoritoBridgeKit {
   public func encodeEnvelopeReject(seq: UInt64, code: UInt16, codeId: String, reason: String) throws -> Data {
     var outPtr: UnsafeMutablePointer<UInt8>? = nil; var outLen: CUnsignedLong = 0
     let rc = codeId.utf8CString.withUnsafeBufferPointer { ib in
-      let id = Data(ib.dropLast())
+      let id = Data(bytes: ib.baseAddress!, count: ib.count - 1)
       return id.withUnsafeBytes { i in
         reason.utf8CString.withUnsafeBufferPointer { rb in
-          let rd = Data(rb.dropLast())
+          let rd = Data(bytes: rb.baseAddress!, count: rb.count - 1)
           return rd.withUnsafeBytes { r in ffi_env_reject(seq, code, i.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(id.count), r.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(rd.count), &outPtr, &outLen) }
         }
       }
@@ -130,34 +124,9 @@ public final class NoritoBridgeKit {
     return String(data: data, encoding: .utf8) ?? "{}"
   }
 
-  // Optional Control frame helpers (via dlsym; throw if unavailable)
-  public func encodeControlOpen(sid: Data, dir: UInt8, seq: UInt64, appPub: Data) throws -> Data {
-    try controlEncode4(name: "connect_norito_encode_control_open", sid: sid, dir: dir, seq: seq, p1: appPub)
-  }
-  public func encodeControlApprove(sid: Data, dir: UInt8, seq: UInt64, walletPub: Data, account: Data? = nil, sig: Data? = nil) throws -> Data {
-    let sym = dlsym(RTLD_DEFAULT, "connect_norito_encode_control_approve")
-    guard let s = sym else { throw NoritoError.ffi(-1) }
-    typealias Fn = @convention(c) (UnsafePointer<UInt8>, UInt8, UInt64, UnsafePointer<UInt8>, CUnsignedLong, UnsafePointer<UInt8>?, CUnsignedLong, UnsafePointer<UInt8>?, CUnsignedLong, UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, UnsafeMutablePointer<CUnsignedLong>) -> Int32
-    let fn = unsafeBitCast(s, to: Fn.self)
-    var outPtr: UnsafeMutablePointer<UInt8>? = nil; var outLen: CUnsignedLong = 0
-    let rc = sid.withUnsafeBytes { sp in
-      walletPub.withUnsafeBytes { wp in
-        (account ?? Data()).withUnsafeBytes { ap in
-          (sig ?? Data()).withUnsafeBytes { sg in
-            fn(sp.bindMemory(to: UInt8.self).baseAddress!, dir, seq,
-               wp.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(walletPub.count),
-               account == nil ? nil : ap.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(account?.count ?? 0),
-               sig == nil ? nil : sg.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(sig?.count ?? 0),
-               &outPtr, &outLen)
-          }
-        }
-      }
-    }
-    guard rc == 0, let p = outPtr else { throw NoritoError.ffi(rc) }
-    let d = Data(bytes: p, count: Int(outLen)); ffi_free(p); return d
-  }
+  // Current Control frame helpers (via dlsym; throw if unavailable)
   public func decodeControlKind(_ frame: Data) throws -> (sid: Data, dir: UInt8, seq: UInt64, kind: UInt16) {
-    guard let sym = dlsym(RTLD_DEFAULT, "connect_norito_decode_control_kind") else { throw NoritoError.ffi(-1) }
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: UInt(bitPattern: -2)), "connect_norito_decode_control_kind") else { throw NoritoError.ffi(-1) }
     typealias Fn = @convention(c) (UnsafePointer<UInt8>, CUnsignedLong, UnsafeMutablePointer<UInt8>, UnsafeMutablePointer<UInt8>, UnsafeMutablePointer<UInt64>, UnsafeMutablePointer<UInt16>) -> Int32
     let fn = unsafeBitCast(sym, to: Fn.self)
     var sidOut = Data(count: 32); var dir: UInt8 = 0; var seq: UInt64 = 0; var kind: UInt16 = 0
@@ -170,29 +139,19 @@ public final class NoritoBridgeKit {
     return (sid: sidOut, dir: dir, seq: seq, kind: kind)
   }
   public func decodeControlOpenPub(_ frame: Data) throws -> Data {
-    guard let sym = dlsym(RTLD_DEFAULT, "connect_norito_decode_control_open_pub") else { throw NoritoError.ffi(-1) }
-    typealias Fn = @convention(c) (UnsafePointer<UInt8>, CUnsignedLong, UnsafeMutablePointer<UInt8>) -> Int32
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: UInt(bitPattern: -2)), "connect_norito_decode_control_mlkem768_open_key") else { throw NoritoError.ffi(-1) }
+    typealias Fn = @convention(c) (UnsafePointer<UInt8>, CUnsignedLong, UnsafeMutablePointer<UInt8>, CUnsignedLong) -> Int32
     let fn = unsafeBitCast(sym, to: Fn.self)
-    var out = Data(count: 32)
+    var out = Data(count: 1184)
     let rc = frame.withUnsafeBytes { fp in
-      out.withUnsafeMutableBytes { op in fn(fp.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(frame.count), op.bindMemory(to: UInt8.self).baseAddress!) }
+      out.withUnsafeMutableBytes { op in fn(fp.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(frame.count), op.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(op.count)) }
     }
     guard rc == 0 else { throw NoritoError.ffi(rc) }
     return out
   }
-  public func decodeControlApprovePub(_ frame: Data) throws -> Data {
-    guard let sym = dlsym(RTLD_DEFAULT, "connect_norito_decode_control_approve_pub") else { throw NoritoError.ffi(-1) }
-    typealias Fn = @convention(c) (UnsafePointer<UInt8>, CUnsignedLong, UnsafeMutablePointer<UInt8>) -> Int32
-    let fn = unsafeBitCast(sym, to: Fn.self)
-    var out = Data(count: 32)
-    let rc = frame.withUnsafeBytes { fp in
-      out.withUnsafeMutableBytes { op in fn(fp.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(frame.count), op.bindMemory(to: UInt8.self).baseAddress!) }
-    }
-    guard rc == 0 else { throw NoritoError.ffi(rc) }
-    return out
-  }
+
   public func decodeControlApproveAccount(_ frame: Data) throws -> Data {
-    guard let sym = dlsym(RTLD_DEFAULT, "connect_norito_decode_control_approve_account") else { throw NoritoError.ffi(-1) }
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: UInt(bitPattern: -2)), "connect_norito_decode_control_approve_account") else { throw NoritoError.ffi(-1) }
     typealias Fn = @convention(c) (UnsafePointer<UInt8>, CUnsignedLong, UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, UnsafeMutablePointer<CUnsignedLong>) -> Int32
     let fn = unsafeBitCast(sym, to: Fn.self)
     var ptr: UnsafeMutablePointer<UInt8>? = nil; var len: CUnsignedLong = 0
@@ -203,19 +162,19 @@ public final class NoritoBridgeKit {
     let d = Data(bytes: p, count: Int(len)); ffi_free(p); return d
   }
   public func decodeControlApproveSig(_ frame: Data) throws -> Data {
-    guard let sym = dlsym(RTLD_DEFAULT, "connect_norito_decode_control_approve_sig") else { throw NoritoError.ffi(-1) }
-    typealias Fn = @convention(c) (UnsafePointer<UInt8>, CUnsignedLong, UnsafeMutablePointer<UInt8>) -> Int32
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: UInt(bitPattern: -2)), "connect_norito_decode_control_approve_signature_bytes") else { throw NoritoError.ffi(-1) }
+    typealias Fn = @convention(c) (UnsafePointer<UInt8>, CUnsignedLong, UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, UnsafeMutablePointer<CUnsignedLong>) -> Int32
     let fn = unsafeBitCast(sym, to: Fn.self)
-    var out = Data(count: 64)
+    var ptr: UnsafeMutablePointer<UInt8>? = nil; var len: CUnsignedLong = 0
     let rc = frame.withUnsafeBytes { fp in
-      out.withUnsafeMutableBytes { op in fn(fp.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(frame.count), op.bindMemory(to: UInt8.self).baseAddress!) }
+      fn(fp.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(frame.count), &ptr, &len)
     }
-    guard rc == 0 else { throw NoritoError.ffi(rc) }
-    return out
+    guard rc == 0, let p = ptr else { throw NoritoError.ffi(rc) }
+    let d = Data(bytes: p, count: Int(len)); ffi_free(p); return d
   }
 
   public func decodeControlApproveAccountJson(_ frame: Data) throws -> String {
-    guard let sym = dlsym(RTLD_DEFAULT, "connect_norito_decode_control_approve_account_json") else { throw NoritoError.ffi(-1) }
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: UInt(bitPattern: -2)), "connect_norito_decode_control_approve_account_json") else { throw NoritoError.ffi(-1) }
     typealias Fn = @convention(c) (UnsafePointer<UInt8>, CUnsignedLong, UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, UnsafeMutablePointer<CUnsignedLong>) -> Int32
     let fn = unsafeBitCast(sym, to: Fn.self)
     var outPtr: UnsafeMutablePointer<UInt8>? = nil; var outLen: CUnsignedLong = 0
@@ -228,7 +187,7 @@ public final class NoritoBridgeKit {
   }
 
   public func decodeControlOpenPermissionsJson(_ frame: Data) throws -> String {
-    guard let sym = dlsym(RTLD_DEFAULT, "connect_norito_decode_control_open_permissions_json") else { throw NoritoError.ffi(-1) }
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: UInt(bitPattern: -2)), "connect_norito_decode_control_open_permissions_json") else { throw NoritoError.ffi(-1) }
     typealias Fn = @convention(c) (UnsafePointer<UInt8>, CUnsignedLong, UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, UnsafeMutablePointer<CUnsignedLong>) -> Int32
     let fn = unsafeBitCast(sym, to: Fn.self)
     var outPtr: UnsafeMutablePointer<UInt8>? = nil; var outLen: CUnsignedLong = 0
@@ -238,7 +197,7 @@ public final class NoritoBridgeKit {
     return String(data: data, encoding: .utf8) ?? "{}"
   }
   public func decodeControlApprovePermissionsJson(_ frame: Data) throws -> String {
-    guard let sym = dlsym(RTLD_DEFAULT, "connect_norito_decode_control_approve_permissions_json") else { throw NoritoError.ffi(-1) }
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: UInt(bitPattern: -2)), "connect_norito_decode_control_approve_permissions_json") else { throw NoritoError.ffi(-1) }
     typealias Fn = @convention(c) (UnsafePointer<UInt8>, CUnsignedLong, UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, UnsafeMutablePointer<CUnsignedLong>) -> Int32
     let fn = unsafeBitCast(sym, to: Fn.self)
     var outPtr: UnsafeMutablePointer<UInt8>? = nil; var outLen: CUnsignedLong = 0
@@ -248,49 +207,24 @@ public final class NoritoBridgeKit {
     return String(data: data, encoding: .utf8) ?? "{}"
   }
 
-  public func encodeControlOpenExt(sid: Data, dir: UInt8, seq: UInt64, appPub: Data, appMetaJson: Data?, chainId: String, permissionsJson: Data?) throws -> Data {
-    guard let sym = dlsym(RTLD_DEFAULT, "connect_norito_encode_control_open_ext") else { throw NoritoError.ffi(-1) }
-    typealias Fn = @convention(c) (UnsafePointer<UInt8>, UInt8, UInt64, UnsafePointer<UInt8>, CUnsignedLong, UnsafePointer<UInt8>?, CUnsignedLong, UnsafePointer<CChar>, UnsafePointer<UInt8>?, CUnsignedLong, UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, UnsafeMutablePointer<CUnsignedLong>) -> Int32
+  public func encodeControlOpenExt(sid: Data, dir: UInt8, seq: UInt64, appPub: Data, nonce: Data, appMetaJson: Data?, networkId: Data, permissionsJson: Data?) throws -> Data {
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: UInt(bitPattern: -2)), "connect_norito_encode_control_open_ext") else { throw NoritoError.ffi(-1) }
+    typealias Fn = @convention(c) (UnsafePointer<UInt8>, UInt8, UInt64, UnsafePointer<UInt8>, CUnsignedLong, UnsafePointer<UInt8>, CUnsignedLong, UnsafePointer<UInt8>?, CUnsignedLong, UnsafePointer<UInt8>, CUnsignedLong, UnsafePointer<UInt8>?, CUnsignedLong, UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, UnsafeMutablePointer<CUnsignedLong>) -> Int32
     let fn = unsafeBitCast(sym, to: Fn.self)
     var outPtr: UnsafeMutablePointer<UInt8>? = nil; var outLen: CUnsignedLong = 0
     let rc = sid.withUnsafeBytes { sp in
       appPub.withUnsafeBytes { ap in
-        (appMetaJson ?? Data()).withUnsafeBytes { mj in
-          (permissionsJson ?? Data()).withUnsafeBytes { pj in
-            chainId.utf8CString.withUnsafeBufferPointer { cb in
+        nonce.withUnsafeBytes { np in
+          networkId.withUnsafeBytes { nb in
+            (appMetaJson ?? Data()).withUnsafeBytes { mj in
+              (permissionsJson ?? Data()).withUnsafeBytes { pj in
               fn(sp.bindMemory(to: UInt8.self).baseAddress!, dir, seq,
                  ap.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(appPub.count),
+                 np.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(nonce.count),
                  appMetaJson == nil ? nil : mj.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(appMetaJson?.count ?? 0),
-                 cb.baseAddress!,
+                 nb.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(networkId.count),
                  permissionsJson == nil ? nil : pj.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(permissionsJson?.count ?? 0),
                  &outPtr, &outLen)
-            }
-          }
-        }
-      }
-    }
-    guard rc == 0, let p = outPtr else { throw NoritoError.ffi(rc) }
-    let d = Data(bytes: p, count: Int(outLen)); ffi_free(p); return d
-  }
-
-  public func encodeControlApproveExt(sid: Data, dir: UInt8, seq: UInt64, walletPub: Data, accountId: String, permissionsJson: Data?, proofJson: Data?, sig: Data) throws -> Data {
-    guard let sym = dlsym(RTLD_DEFAULT, "connect_norito_encode_control_approve_ext") else { throw NoritoError.ffi(-1) }
-    typealias Fn = @convention(c) (UnsafePointer<UInt8>, UInt8, UInt64, UnsafePointer<UInt8>, CUnsignedLong, UnsafePointer<CChar>, UnsafePointer<UInt8>?, CUnsignedLong, UnsafePointer<UInt8>?, CUnsignedLong, UnsafePointer<UInt8>, CUnsignedLong, UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, UnsafeMutablePointer<CUnsignedLong>) -> Int32
-    let fn = unsafeBitCast(sym, to: Fn.self)
-    var outPtr: UnsafeMutablePointer<UInt8>? = nil; var outLen: CUnsignedLong = 0
-    let rc = sid.withUnsafeBytes { sp in
-      walletPub.withUnsafeBytes { wp in
-        (permissionsJson ?? Data()).withUnsafeBytes { pj in
-          (proofJson ?? Data()).withUnsafeBytes { rj in
-            sig.withUnsafeBytes { sg in
-              accountId.utf8CString.withUnsafeBufferPointer { ab in
-                fn(sp.bindMemory(to: UInt8.self).baseAddress!, dir, seq,
-                   wp.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(walletPub.count),
-                   ab.baseAddress!,
-                   permissionsJson == nil ? nil : pj.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(permissionsJson?.count ?? 0),
-                   proofJson == nil ? nil : rj.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(proofJson?.count ?? 0),
-                   sg.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(sig.count),
-                   &outPtr, &outLen)
               }
             }
           }
@@ -300,17 +234,9 @@ public final class NoritoBridgeKit {
     guard rc == 0, let p = outPtr else { throw NoritoError.ffi(rc) }
     let d = Data(bytes: p, count: Int(outLen)); ffi_free(p); return d
   }
-  private func controlEncode4(name: String, sid: Data, dir: UInt8, seq: UInt64, p1: Data) throws -> Data {
-    guard let sym = dlsym(RTLD_DEFAULT, name) else { throw NoritoError.ffi(-1) }
-    typealias Fn = @convention(c) (UnsafePointer<UInt8>, UInt8, UInt64, UnsafePointer<UInt8>, CUnsignedLong, UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>, UnsafeMutablePointer<CUnsignedLong>) -> Int32
-    let fn = unsafeBitCast(sym, to: Fn.self)
-    var outPtr: UnsafeMutablePointer<UInt8>? = nil; var outLen: CUnsignedLong = 0
-    let rc = sid.withUnsafeBytes { sp in
-      p1.withUnsafeBytes { p in fn(sp.bindMemory(to: UInt8.self).baseAddress!, dir, seq, p.bindMemory(to: UInt8.self).baseAddress!, CUnsignedLong(p1.count), &outPtr, &outLen) }
-    }
-    guard rc == 0, let ptr = outPtr else { throw NoritoError.ffi(rc) }
-    let d = Data(bytes: ptr, count: Int(outLen)); ffi_free(ptr); return d
-  }
+
+
+
 }
 #else
 import Foundation

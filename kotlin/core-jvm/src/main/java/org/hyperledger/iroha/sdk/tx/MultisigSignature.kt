@@ -1,7 +1,11 @@
 package org.hyperledger.iroha.sdk.tx
 
+import org.hyperledger.iroha.sdk.address.compactPublicKeyPayload
 import org.hyperledger.iroha.sdk.address.decodePublicKeyLiteral
 import org.hyperledger.iroha.sdk.address.encodePublicKeyMultihash
+import org.hyperledger.iroha.sdk.crypto.Ed25519PublicKeyAdmission
+import org.hyperledger.iroha.sdk.crypto.MlDsaPublicKeyAdmission
+import org.hyperledger.iroha.sdk.crypto.SignatureAdmission
 
 class MultisigSignature private constructor(
     @JvmField val curveId: Int,
@@ -18,7 +22,22 @@ class MultisigSignature private constructor(
         _publicKey = publicKey.copyOf()
         _signature = signature.copyOf()
         require(_publicKey.isNotEmpty()) { "publicKey must not be empty" }
-        require(_signature.isNotEmpty()) { "signature must not be empty" }
+        require(curveId != 0x01 || Ed25519PublicKeyAdmission.isValid(_publicKey)) {
+            "invalid Ed25519 public key: expected a canonical point in the prime-order subgroup"
+        }
+        MlDsaPublicKeyAdmission.rejection(curveId, _publicKey)?.let { throw IllegalArgumentException(it) }
+        require(SignatureAdmission.isValidForCurveId(curveId, _signature)) {
+            when (curveId) {
+                0x01 ->
+                    "invalid Ed25519 signature: expected ${SignatureAdmission.ED25519_SIGNATURE_LENGTH} nonzero bytes"
+                0x02 ->
+                    "invalid ML-DSA-65 signature: expected ${SignatureAdmission.ML_DSA_65_SIGNATURE_LENGTH} nonzero bytes"
+                0x10 ->
+                    "invalid ML-DSA-87 signature: expected ${SignatureAdmission.ML_DSA_87_SIGNATURE_LENGTH} nonzero bytes"
+                0x11 -> "invalid Aigis-Sig2-SM3 signature length or all-zero payload"
+                else -> "signature must not be empty"
+            }
+        }
     }
 
     fun publicKey(): ByteArray = _publicKey.copyOf()
@@ -27,12 +46,7 @@ class MultisigSignature private constructor(
 
     fun publicKeyMultihash(): String = encodePublicKeyMultihash(curveId, _publicKey)
 
-    fun publicKeyNoritoPayload(): ByteArray {
-        val payload = ByteArray(_publicKey.size + 1)
-        payload[0] = algorithmTag.toByte()
-        System.arraycopy(_publicKey, 0, payload, 1, _publicKey.size)
-        return payload
-    }
+    fun publicKeyNoritoPayload(): ByteArray = compactPublicKeyPayload(curveId, _publicKey)
 
     companion object {
         @JvmStatic
@@ -58,6 +72,7 @@ class MultisigSignature private constructor(
             0x0D -> 8
             0x0E -> 9
             0x0F -> 10
+            0x10 -> 11
             else -> -1
         }
     }

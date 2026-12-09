@@ -9,10 +9,21 @@ import org.hyperledger.iroha.android.connect.ConnectCrypto;
 import org.hyperledger.iroha.android.connect.ConnectProtocolException;
 import org.hyperledger.iroha.android.multisig.MultisigSpec;
 import org.hyperledger.iroha.android.nexus.UaidPortfolioQuery;
+import org.hyperledger.iroha.android.testing.TestEd25519Keys;
+import org.hyperledger.iroha.android.testing.TestNetworkIds;
 import org.junit.Test;
 
 /** Regression tests for strict encoded-only account/asset literal handling. */
 public final class AccountLiteralHardCutTests {
+
+  public static void main(final String[] args) throws Exception {
+    final AccountLiteralHardCutTests tests = new AccountLiteralHardCutTests();
+    tests.accountBuildersRejectDomainSuffixedLiterals();
+    tests.accountTargetInstructionsRejectDomainSuffixedLiterals();
+    tests.uaidPortfolioQueryUsesOnlyExactAssetId();
+    tests.connectApprovePreimageRejectsDomainSuffix();
+    System.out.println("[IrohaAndroid] AccountLiteralHardCutTests passed.");
+  }
 
   @Test
   public void accountBuildersRejectDomainSuffixedLiterals() throws Exception {
@@ -51,52 +62,65 @@ public final class AccountLiteralHardCutTests {
   }
 
   @Test
-  public void persistCouncilRejectsDomainSuffixedMembers() throws Exception {
-    final String account = sampleI105(0x33);
-    expectIllegalArgument(
-        () -> PersistCouncilForEpochInstruction.builder().addMember(account + "@banka.dataspace"));
-    expectIllegalArgument(
-        () -> PersistCouncilForEpochInstruction.builder().addAlternate(account + "@banka.dataspace"));
-  }
-
-  @Test
-  public void uaidPortfolioQueryAcceptsAssetSelectorsAndRejectsMalformedSelectors() {
+  public void uaidPortfolioQueryUsesOnlyExactAssetId() {
     final String asset = "61CtjvNd9T3THAR65GsMVHr82Bjc";
-    final UaidPortfolioQuery query =
-        UaidPortfolioQuery.builder().setAsset(asset).setScope("global").build();
-    final String normalizedAsset = query.toQueryParameters().get("asset");
-    final String normalizedScope = query.toQueryParameters().get("scope");
-    assert asset.equals(normalizedAsset) : "asset selector must be preserved";
-    assert "global".equals(normalizedScope) : "scope must be preserved";
+    final UaidPortfolioQuery query = UaidPortfolioQuery.builder().setAssetId(asset).build();
+    final String normalizedAsset = query.toQueryParameters().get("asset_id");
+    assert asset.equals(normalizedAsset) : "asset_id must be preserved";
+    assert query.toQueryParameters().size() == 1 : "only asset_id may be emitted";
 
-    expectIllegalArgument(() -> UaidPortfolioQuery.builder().setAsset("not:an-asset"));
+    expectIllegalArgument(() -> UaidPortfolioQuery.builder().setAssetId(" " + asset));
+    expectIllegalArgument(() -> UaidPortfolioQuery.builder().setAssetId(asset + " "));
   }
 
   @Test
   public void connectApprovePreimageRejectsDomainSuffix() throws Exception {
     final byte[] sessionId = fill(0x10, 32);
-    final byte[] appPublic = fill(0x20, 32);
-    final byte[] walletPublic = fill(0x30, 32);
+    final byte[] appPublic = fill(0x20, 1184);
+    final byte[] walletPublic = fill(0x30, 1088);
+    final byte[] relayAuth = fill(0x55, 32);
     final String account = sampleI105(0x44);
 
     final byte[] preimage =
-        ConnectCrypto.buildApprovePreimage(sessionId, appPublic, walletPublic, account, null, null);
+        ConnectCrypto.buildApprovePreimage(
+            TestNetworkIds.canonical(),
+            sessionId,
+            appPublic,
+            walletPublic,
+            account,
+            null,
+            null,
+            relayAuth);
     final ByteBuffer preimageReader = ByteBuffer.wrap(preimage).order(ByteOrder.LITTLE_ENDIAN);
     assert "iroha-connect|approve|v1".equals(readTaggedUtf8(preimageReader, "domain"))
         : "preimage domain mismatch";
+    assert "ml-kem-768".equals(readTaggedUtf8(preimageReader, "kem")) : "KEM mismatch";
+    assert Arrays.equals(TestNetworkIds.canonical().bytes(), readTagged(preimageReader, "network_id"))
+        : "preimage network id mismatch";
+    assert readTagged(preimageReader, "constraints").length == 32
+        : "preimage constraints hash mismatch";
     assert Arrays.equals(sessionId, readTagged(preimageReader, "sid"))
         : "preimage session id mismatch";
     assert Arrays.equals(appPublic, readTagged(preimageReader, "app_pk"))
         : "preimage app key mismatch";
-    assert Arrays.equals(walletPublic, readTagged(preimageReader, "wallet_pk"))
+    assert Arrays.equals(walletPublic, readTagged(preimageReader, "wallet_ct"))
         : "preimage wallet key mismatch";
     assert account.equals(readTaggedUtf8(preimageReader, "account_id"))
         : "preimage account mismatch";
+    assert Arrays.equals(relayAuth, readTagged(preimageReader, "relay_auth"))
+        : "preimage relay auth mismatch";
     assert !preimageReader.hasRemaining() : "preimage has unexpected trailing fields";
 
     try {
       ConnectCrypto.buildApprovePreimage(
-          sessionId, appPublic, walletPublic, account + "@banka.dataspace", null, null);
+          TestNetworkIds.canonical(),
+          sessionId,
+          appPublic,
+          walletPublic,
+          account + "@banka.dataspace",
+          null,
+          null,
+          relayAuth);
       throw new AssertionError("expected ConnectProtocolException");
     } catch (final ConnectProtocolException expected) {
       assert expected.getMessage().contains("canonical I105 encoded")
@@ -137,9 +161,7 @@ public final class AccountLiteralHardCutTests {
   }
 
   private static String sampleI105(final int fill) throws Exception {
-    final byte[] publicKey = new byte[32];
-    Arrays.fill(publicKey, (byte) fill);
-    return AccountAddress.fromAccount(publicKey, "ed25519")
+    return AccountAddress.fromAccount(TestEd25519Keys.publicKey(fill), "ed25519")
         .toI105(AccountAddress.DEFAULT_I105_DISCRIMINANT);
   }
 }

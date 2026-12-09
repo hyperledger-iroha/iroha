@@ -84,6 +84,24 @@ inline Bn254 bn254_add(Bn254 a, Bn254 b) {
     return sum;
 }
 
+inline ulong bn254_add_small(thread ulong (&limbs)[9], uint idx, ulong value) {
+    if (value == 0UL) {
+        return 0UL;
+    }
+    ulong prior = limbs[idx];
+    limbs[idx] += value;
+    return limbs[idx] < prior ? 1UL : 0UL;
+}
+
+inline void bn254_add_carry_to_limbs(thread ulong (&limbs)[9], uint idx, ulong value) {
+    ulong carry = bn254_add_small(limbs, idx, value);
+    ++idx;
+    while (carry != 0UL && idx < 9U) {
+        carry = bn254_add_small(limbs, idx, carry);
+        ++idx;
+    }
+}
+
 inline Bn254 bn254_sub(Bn254 a, Bn254 b) {
     ulong borrow = 0UL;
     ulong x0 = sub_with_borrow(a.limbs.x, b.limbs.x, borrow);
@@ -104,7 +122,8 @@ inline void bn254_mul_add(
     ulong x,
     ulong y,
     thread ulong &acc,
-    thread ulong &carry
+    thread ulong &carry,
+    thread ulong &carry_hi
 ) {
     ulong lo = x * y;
     ulong hi = mulhi(x, y);
@@ -115,29 +134,34 @@ inline void bn254_mul_add(
     ulong carry1 = sum < carry ? 1UL : 0UL;
 
     acc = sum;
-    carry = hi + carry0 + carry1;
+    ulong next_carry = hi;
+    ulong overflow = 0UL;
+    ulong prior = next_carry;
+    next_carry += carry0;
+    overflow += next_carry < prior ? 1UL : 0UL;
+    prior = next_carry;
+    next_carry += carry1;
+    overflow += next_carry < prior ? 1UL : 0UL;
+    prior = next_carry;
+    next_carry += carry_hi;
+    overflow += next_carry < prior ? 1UL : 0UL;
+    carry = next_carry;
+    carry_hi = overflow;
 }
 
-inline void bn254_montgomery_reduce(thread ulong (&t)[8], thread ulong (&out)[4]) {
+inline void bn254_montgomery_reduce(thread ulong (&t)[9], thread ulong (&out)[4]) {
     for (uint i = 0U; i < 4U; ++i) {
         ulong m = t[i] * BN254_MODULUS_INV;
         ulong carry = 0UL;
+        ulong carry_hi = 0UL;
 
-        bn254_mul_add(m, BN254_MODULUS[0], t[i + 0], carry);
-        bn254_mul_add(m, BN254_MODULUS[1], t[i + 1], carry);
-        bn254_mul_add(m, BN254_MODULUS[2], t[i + 2], carry);
-        bn254_mul_add(m, BN254_MODULUS[3], t[i + 3], carry);
+        bn254_mul_add(m, BN254_MODULUS[0], t[i + 0], carry, carry_hi);
+        bn254_mul_add(m, BN254_MODULUS[1], t[i + 1], carry, carry_hi);
+        bn254_mul_add(m, BN254_MODULUS[2], t[i + 2], carry, carry_hi);
+        bn254_mul_add(m, BN254_MODULUS[3], t[i + 3], carry, carry_hi);
 
-        ulong idx = i + 4U;
-        ulong sum = t[idx] + carry;
-        ulong carry_out = sum < t[idx] ? 1UL : 0UL;
-        t[idx] = sum;
-        while (carry_out != 0UL) {
-            ++idx;
-            ulong prior = t[idx];
-            t[idx] += carry_out;
-            carry_out = t[idx] < prior ? 1UL : 0UL;
-        }
+        bn254_add_carry_to_limbs(t, i + 4U, carry);
+        bn254_add_carry_to_limbs(t, i + 5U, carry_hi);
     }
 
     out[0] = t[4];
@@ -156,25 +180,18 @@ inline void bn254_montgomery_reduce(thread ulong (&t)[8], thread ulong (&out)[4]
 }
 
 inline Bn254 bn254_montgomery_mul(Bn254 a, Bn254 b) {
-    thread ulong t[8] = {0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL};
+    thread ulong t[9] = {0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL, 0UL};
     ulong a_words[4] = {a.limbs.x, a.limbs.y, a.limbs.z, a.limbs.w};
     ulong b_words[4] = {b.limbs.x, b.limbs.y, b.limbs.z, b.limbs.w};
 
     for (uint i = 0U; i < 4U; ++i) {
         ulong carry = 0UL;
+        ulong carry_hi = 0UL;
         for (uint j = 0U; j < 4U; ++j) {
-            bn254_mul_add(a_words[i], b_words[j], t[i + j], carry);
+            bn254_mul_add(a_words[i], b_words[j], t[i + j], carry, carry_hi);
         }
-        ulong idx = i + 4U;
-        ulong sum = t[idx] + carry;
-        ulong carry_out = sum < t[idx] ? 1UL : 0UL;
-        t[idx] = sum;
-        while (carry_out != 0UL) {
-            ++idx;
-            ulong prior = t[idx];
-            t[idx] += carry_out;
-            carry_out = t[idx] < prior ? 1UL : 0UL;
-        }
+        bn254_add_carry_to_limbs(t, i + 4U, carry);
+        bn254_add_carry_to_limbs(t, i + 5U, carry_hi);
     }
 
     thread ulong reduced[4];
@@ -195,7 +212,7 @@ inline Bn254 bn254_from_canonical_value(Bn254 value) {
 }
 
 inline Bn254 bn254_to_canonical(Bn254 value) {
-    thread ulong t[8] = {
+    thread ulong t[9] = {
         value.limbs.x,
         value.limbs.y,
         value.limbs.z,
@@ -204,10 +221,38 @@ inline Bn254 bn254_to_canonical(Bn254 value) {
         0UL,
         0UL,
         0UL,
+        0UL,
     };
     thread ulong out_limbs[4];
     bn254_montgomery_reduce(t, out_limbs);
     return bn254_from_limbs(ulong4(out_limbs[0], out_limbs[1], out_limbs[2], out_limbs[3]));
+}
+
+inline Bn254 bn254_one_montgomery() {
+    return bn254_from_canonical(ulong4(1UL, 0UL, 0UL, 0UL));
+}
+
+inline Bn254 bn254_pow_u64(Bn254 base, ulong exponent) {
+    Bn254 result = bn254_one_montgomery();
+    Bn254 power = base;
+    ulong exp = exponent;
+    while (exp != 0UL) {
+        if ((exp & 1UL) != 0UL) {
+            result = bn254_montgomery_mul(result, power);
+        }
+        power = bn254_montgomery_mul(power, power);
+        exp >>= 1UL;
+    }
+    return result;
+}
+
+inline ulong bn254_bit_reverse_index(ulong index, uint log_size) {
+    ulong reversed = 0UL;
+    for (uint bit = 0U; bit < log_size; ++bit) {
+        reversed = (reversed << 1UL) | (index & 1UL);
+        index >>= 1UL;
+    }
+    return reversed;
 }
 
 kernel void bn254_fft_columns(
@@ -225,13 +270,23 @@ kernel void bn254_fft_columns(
     for (ulong idx = tid; idx < n; idx += threads_per_group) {
         columns[idx] = bn254_from_canonical_value(columns[idx]);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device);
+
+    for (ulong idx = tid; idx < n; idx += threads_per_group) {
+        ulong reversed = bn254_bit_reverse_index(idx, log_size);
+        if (idx < reversed) {
+            Bn254 value = columns[idx];
+            columns[idx] = columns[reversed];
+            columns[reversed] = value;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
 
     ulong stage_span = n >> 1UL;
     for (uint stage = 0U; stage < log_size; ++stage) {
         ulong len = 1UL << (stage + 1U);
         ulong half_len = len >> 1UL;
-        ulong stage_offset = stage_span * stage;
+        ulong stage_offset = (1UL << stage) - 1UL;
         for (ulong pair_idx = tid; pair_idx < stage_span; pair_idx += threads_per_group) {
             ulong block = pair_idx / half_len;
             ulong pair = pair_idx % half_len;
@@ -245,7 +300,7 @@ kernel void bn254_fft_columns(
             columns[idx] = bn254_add(u, v);
             columns[idx + half_len] = bn254_sub(u, v);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_device);
     }
 
     for (ulong idx = tid; idx < n; idx += threads_per_group) {
@@ -275,18 +330,34 @@ kernel void bn254_lde_columns(
     for (ulong idx = tid + trace_len; idx < eval_len; idx += threads_per_group) {
         out[idx] = bn254_zero();
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device);
 
     uint log_len = trace_log + blowup_log;
     ulong stage_span = eval_len >> 1UL;
     Bn254 coset_mont = bn254_from_canonical_value(coset);
-    Bn254 coset_sq = bn254_montgomery_mul(coset_mont, coset_mont);
+    Bn254 coset_stride = bn254_pow_u64(coset_mont, (ulong)threads_per_group);
+    Bn254 coset_power = bn254_pow_u64(coset_mont, (ulong)tid);
+
+    for (ulong idx = tid; idx < trace_len; idx += threads_per_group) {
+        out[idx] = bn254_montgomery_mul(out[idx], coset_power);
+        coset_power = bn254_montgomery_mul(coset_power, coset_stride);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    for (ulong idx = tid; idx < eval_len; idx += threads_per_group) {
+        ulong reversed = bn254_bit_reverse_index(idx, log_len);
+        if (idx < reversed) {
+            Bn254 value = out[idx];
+            out[idx] = out[reversed];
+            out[reversed] = value;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
 
     for (uint stage = 0U; stage < log_len; ++stage) {
         ulong len = 1UL << (stage + 1U);
         ulong half_len = len >> 1UL;
-        ulong stage_offset = stage_span * stage;
-        bool final_stage = (stage + 1U) == log_len;
+        ulong stage_offset = (1UL << stage) - 1UL;
         for (ulong pair_idx = tid; pair_idx < stage_span; pair_idx += threads_per_group) {
             ulong block = pair_idx / half_len;
             ulong pair = pair_idx % half_len;
@@ -297,18 +368,190 @@ kernel void bn254_lde_columns(
             Bn254 twiddle = bn254_from_canonical_value(stage_twiddles[stage_offset + pair]);
             Bn254 u = out[idx];
             Bn254 v = bn254_montgomery_mul(out[idx + half_len], twiddle);
-            if (final_stage) {
-                out[idx] = bn254_montgomery_mul(bn254_add(u, v), coset_mont);
-                out[idx + half_len] = bn254_montgomery_mul(bn254_sub(u, v), coset_sq);
-            } else {
-                out[idx] = bn254_add(u, v);
-                out[idx + half_len] = bn254_sub(u, v);
-            }
+            out[idx] = bn254_add(u, v);
+            out[idx + half_len] = bn254_sub(u, v);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_device);
     }
 
     for (ulong idx = tid; idx < eval_len; idx += threads_per_group) {
         out[idx] = bn254_to_canonical(out[idx]);
+    }
+}
+
+struct Bn254PoseidonArgs {
+    uint batch_count;
+    uint states_per_lane;
+    uint round_count;
+    uint reserved;
+};
+
+struct Bn254PoseidonSlice {
+    uint offset;
+    uint len;
+};
+
+constant uint BN254_POSEIDON_WIDTH = 3U;
+constant uint BN254_POSEIDON_FULL_ROUNDS_HALF = 4U;
+constant uint BN254_POSEIDON_PARTIAL_ROUNDS = 57U;
+constant uint BN254_POSEIDON_TOTAL_ROUNDS =
+    BN254_POSEIDON_FULL_ROUNDS_HALF * 2U + BN254_POSEIDON_PARTIAL_ROUNDS;
+
+inline Bn254 bn254_from_u64(ulong value) {
+    return bn254_from_canonical(ulong4(value, 0UL, 0UL, 0UL));
+}
+
+inline Bn254 bn254_one() {
+    return bn254_from_u64(1UL);
+}
+
+inline Bn254 bn254_pow5(Bn254 value) {
+    Bn254 squared = bn254_montgomery_mul(value, value);
+    Bn254 fourth = bn254_montgomery_mul(squared, squared);
+    return bn254_montgomery_mul(fourth, value);
+}
+
+inline Bn254 bn254_load_limb_value(device const ulong *limbs, ulong index) {
+    ulong base = index * 4UL;
+    return bn254_from_limbs(ulong4(
+        limbs[base],
+        limbs[base + 1U],
+        limbs[base + 2U],
+        limbs[base + 3U]));
+}
+
+inline void bn254_store_limb_value(device ulong *limbs, ulong index, Bn254 value) {
+    ulong base = index * 4UL;
+    limbs[base] = value.limbs.x;
+    limbs[base + 1U] = value.limbs.y;
+    limbs[base + 2U] = value.limbs.z;
+    limbs[base + 3U] = value.limbs.w;
+}
+
+inline Bn254 bn254_poseidon_round_constant(
+    device const ulong *round_constants,
+    uint round,
+    uint word
+) {
+    return bn254_from_canonical_value(
+        bn254_load_limb_value(round_constants, round * BN254_POSEIDON_WIDTH + word));
+}
+
+inline Bn254 bn254_poseidon_mds_coeff(device const ulong *mds, uint row, uint col) {
+    return bn254_from_canonical_value(
+        bn254_load_limb_value(mds, row * BN254_POSEIDON_WIDTH + col));
+}
+
+inline void bn254_poseidon_apply_mds(thread Bn254 (&state)[3], device const ulong *mds) {
+    thread Bn254 next[3] = {bn254_zero(), bn254_zero(), bn254_zero()};
+    for (uint row = 0U; row < BN254_POSEIDON_WIDTH; ++row) {
+        Bn254 acc = bn254_zero();
+        for (uint col = 0U; col < BN254_POSEIDON_WIDTH; ++col) {
+            Bn254 coeff = bn254_poseidon_mds_coeff(mds, row, col);
+            acc = bn254_add(acc, bn254_montgomery_mul(coeff, state[col]));
+        }
+        next[row] = acc;
+    }
+    state[0] = next[0];
+    state[1] = next[1];
+    state[2] = next[2];
+}
+
+inline void bn254_poseidon_permute(
+    thread Bn254 (&state)[3],
+    device const ulong *round_constants,
+    device const ulong *mds
+) {
+    for (uint round = 0U; round < BN254_POSEIDON_FULL_ROUNDS_HALF; ++round) {
+        for (uint word = 0U; word < BN254_POSEIDON_WIDTH; ++word) {
+            state[word] = bn254_pow5(bn254_add(
+                state[word],
+                bn254_poseidon_round_constant(round_constants, round, word)));
+        }
+        bn254_poseidon_apply_mds(state, mds);
+    }
+
+    for (uint idx = 0U; idx < BN254_POSEIDON_PARTIAL_ROUNDS; ++idx) {
+        uint round = BN254_POSEIDON_FULL_ROUNDS_HALF + idx;
+        for (uint word = 0U; word < BN254_POSEIDON_WIDTH; ++word) {
+            state[word] = bn254_add(
+                state[word],
+                bn254_poseidon_round_constant(round_constants, round, word));
+        }
+        state[0] = bn254_pow5(state[0]);
+        bn254_poseidon_apply_mds(state, mds);
+    }
+
+    uint tail_start = BN254_POSEIDON_FULL_ROUNDS_HALF + BN254_POSEIDON_PARTIAL_ROUNDS;
+    for (uint idx = 0U; idx < BN254_POSEIDON_FULL_ROUNDS_HALF; ++idx) {
+        uint round = tail_start + idx;
+        for (uint word = 0U; word < BN254_POSEIDON_WIDTH; ++word) {
+            state[word] = bn254_pow5(bn254_add(
+                state[word],
+                bn254_poseidon_round_constant(round_constants, round, word)));
+        }
+        bn254_poseidon_apply_mds(state, mds);
+    }
+}
+
+inline void bn254_poseidon_absorb_pair(
+    thread Bn254 (&state)[3],
+    Bn254 first,
+    Bn254 second,
+    device const ulong *round_constants,
+    device const ulong *mds
+) {
+    state[0] = bn254_add(state[0], first);
+    state[1] = bn254_add(state[1], second);
+    bn254_poseidon_permute(state, round_constants, mds);
+}
+
+inline Bn254 bn254_poseidon_hash_slice(
+    device const ulong *words,
+    Bn254PoseidonSlice slice,
+    device const ulong *round_constants,
+    device const ulong *mds
+) {
+    thread Bn254 state[3] = {bn254_zero(), bn254_zero(), bn254_zero()};
+    uint cursor = 0U;
+    while (cursor + 1U < slice.len) {
+        ulong word_index = (ulong)slice.offset + (ulong)cursor;
+        Bn254 first = bn254_from_u64(words[word_index]);
+        Bn254 second = bn254_from_u64(words[word_index + 1UL]);
+        bn254_poseidon_absorb_pair(state, first, second, round_constants, mds);
+        cursor += 2U;
+    }
+    if (cursor < slice.len) {
+        Bn254 first = bn254_from_u64(words[(ulong)slice.offset + (ulong)cursor]);
+        bn254_poseidon_absorb_pair(state, first, bn254_one(), round_constants, mds);
+    } else {
+        bn254_poseidon_absorb_pair(state, bn254_one(), bn254_zero(), round_constants, mds);
+    }
+    return bn254_to_canonical(state[0]);
+}
+
+kernel void bn254_poseidon_hash_words(
+    device const ulong *words [[ buffer(0) ]],
+    device const Bn254PoseidonSlice *slices [[ buffer(1) ]],
+    device ulong *outputs [[ buffer(2) ]],
+    device const ulong *round_constants [[ buffer(3) ]],
+    device const ulong *mds [[ buffer(4) ]],
+    constant Bn254PoseidonArgs &args [[ buffer(5) ]],
+    uint3 grid_pos [[ thread_position_in_grid ]]
+) {
+    if (args.batch_count == 0U || args.round_count != BN254_POSEIDON_TOTAL_ROUNDS) {
+        return;
+    }
+    uint states_per_lane = max(args.states_per_lane, 1U);
+    uint processed = 0U;
+    ulong start = (ulong)grid_pos.x * (ulong)states_per_lane;
+    while (processed < states_per_lane) {
+        ulong index = start + (ulong)processed;
+        if (index >= (ulong)args.batch_count) {
+            break;
+        }
+        Bn254 digest = bn254_poseidon_hash_slice(words, slices[index], round_constants, mds);
+        bn254_store_limb_value(outputs, index, digest);
+        ++processed;
     }
 }

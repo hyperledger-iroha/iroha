@@ -1,0 +1,200 @@
+{
+  "generated_at": "2026-10-08T09:49:08Z",
+  "command": "python3 scripts/inventory_serde_usage.py --json specs/norito_json_inventory.json --md specs/norito_json_inventory.md",
+  "root": "iroha",
+  "allowlist": [],
+  "summary": {
+    "total": 18,
+    "flagged": 0,
+    "by_scope": {
+      "test": 16,
+      "prod": 2
+    },
+    "by_category": {
+      "source": 16,
+      "dependency": 2
+    }
+  },
+  "matches": [
+    {
+      "category": "source",
+      "kind": "derive",
+      "path": "crates/ivm/tests/axt_descriptor_builder.rs",
+      "line": 6,
+      "scope": "test",
+      "allowed": true,
+      "reason": "allowed scope",
+      "context": "#[derive(Debug, Clone, json::Serialize, json::Deserialize)]"
+    },
+    {
+      "category": "source",
+      "kind": "derive",
+      "path": "crates/ivm/tests/axt_descriptor_builder.rs",
+      "line": 11,
+      "scope": "test",
+      "allowed": true,
+      "reason": "allowed scope",
+      "context": "#[derive(Debug, Clone, json::Serialize, json::Deserialize)]"
+    },
+    {
+      "category": "dependency",
+      "kind": "dev-dependencies:serde",
+      "path": "crates/norito/Cargo.toml",
+      "line": 38,
+      "scope": "prod",
+      "allowed": true,
+      "reason": "allowlisted crate",
+      "context": "serde = { version = \"1.0.228\", features = [\"derive\"] }"
+    },
+    {
+      "category": "dependency",
+      "kind": "dev-dependencies:serde_json",
+      "path": "crates/norito/Cargo.toml",
+      "line": 39,
+      "scope": "prod",
+      "allowed": true,
+      "reason": "allowlisted crate",
+      "context": "serde_json = \"1.0\""
+    },
+    {
+      "category": "source",
+      "kind": "path",
+      "path": "crates/norito/tests/json_serde_api.rs",
+      "line": 4,
+      "scope": "test",
+      "allowed": true,
+      "reason": "allowed scope",
+      "context": "use serde::Serialize;"
+    },
+    {
+      "category": "source",
+      "kind": "use",
+      "path": "crates/norito/tests/json_serde_api.rs",
+      "line": 4,
+      "scope": "test",
+      "allowed": true,
+      "reason": "allowed scope",
+      "context": "use serde::Serialize;"
+    },
+    {
+      "category": "source",
+      "kind": "derive",
+      "path": "crates/norito/tests/json_serde_api.rs",
+      "line": 6,
+      "scope": "test",
+      "allowed": true,
+      "reason": "allowed scope",
+      "context": "#[derive(Debug, norito::JsonSerialize, Serialize)]"
+    },
+    {
+      "category": "source",
+      "kind": "derive",
+      "path": "crates/norito/tests/json_serde_api.rs",
+      "line": 12,
+      "scope": "test",
+      "allowed": true,
+      "reason": "allowed scope",
+      "context": "#[derive(Debug, norito::JsonSerialize, Serialize)]"
+    },
+    {
+      "category": "source",
+      "kind": "derive",
+      "path": "crates/norito/tests/json_serde_api.rs",
+      "line": 20,
+      "scope": "test",
+      "allowed": true,
+      "reason": "allowed scope",
+      "context": "#[derive(Debug, norito::JsonSerialize, Serialize)]"
+    },
+    {
+      "category": "source",
+      "kind": "serde_json",
+      "path": "crates/norito/tests/json_serde_api.rs",
+      "line": 35,
+      "scope": "test",
+      "allowed": true,
+      "reason": "allowed scope",
+      "context": "serde_json::to_string(value).expect(\"serde compact json\")"
+    },
+    {
+      "category": "source",
+      "kind": "serde_json",
+      "path": "crates/norito/tests/json_serde_api.rs",
+      "line": 39,
+      "scope": "test",
+      "allowed": true,
+      "reason": "allowed scope",
+      "context": "serde_json::to_string_pretty(value).expect(\"serde pretty json\")"
+    },
+    {
+      "category": "source",
+      "kind": "serde_json",
+      "path": "crates/norito/tests/json_value_serde_parity.rs",
+      "line": 5,
+      "scope": "test",
+      "allowed": true,
+      "reason": "allowed scope",
+      "context": "use serde_json::{Map as SerdeMap, Number as SerdeNumber, Value as SerdeValue};"
+    },
+    {
+      "category": "source",
+      "kind": "serde_json",
+      "path": "crates/norito/tests/json_value_serde_parity.rs",
+      "line": 18,
+      "scope": "test",
+      "allowed": true,
+      "reason": "allowed scope",
+      "context": ".expect(\"serde parity corpus keeps u128 values in serde_json's integer range\"),"
+    },
+    {
+      "category": "source",
+      "kind": "serde_json",
+      "path": "crates/norito/tests/json_value_serde_parity.rs",
+      "line": 172,
+      "scope": "test",
+      "allowed": true,
+      "reason": "allowed scope",
+      "context": "serde_json::to_string(&serde_value).expect(\"serde compact json\"),"
+    },
+    {
+      "category": "source",
+      "kind": "serde_json",
+      "path": "crates/norito/tests/json_value_serde_parity.rs",
+      "line": 177,
+      "scope": "test",
+      "allowed": true,
+      "reason": "allowed scope",
+      "context": "serde_json::to_string_pretty(&serde_value).expect(\"serde pretty json\"),"
+    },
+    {
+      "category": "source",
+      "kind": "derive",
+      "path": "crates/soranet_pq/tests/kat_vectors.rs",
+      "line": 104,
+      "scope": "test",
+      "allowed": true,
+      "reason": "allowed scope",
+      "context": "#[derive(Debug, Clone, norito::json::Deserialize)]"
+    },
+    {
+      "category": "source",
+      "kind": "derive",
+      "path": "crates/soranet_pq/tests/kat_vectors.rs",
+      "line": 111,
+      "scope": "test",
+      "allowed": true,
+      "reason": "allowed scope",
+      "context": "#[derive(Debug, Clone, norito::json::Deserialize)]"
+    },
+    {
+      "category": "source",
+      "kind": "derive",
+      "path": "crates/soranet_pq/tests/kat_vectors.rs",
+      "line": 121,
+      "scope": "test",
+      "allowed": true,
+      "reason": "allowed scope",
+      "context": "#[derive(Debug, Clone, norito::json::Deserialize)]"
+    }
+  ]
+}

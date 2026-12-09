@@ -11,6 +11,8 @@ import java.util.Objects;
 import org.hyperledger.iroha.android.telemetry.TelemetryOptions;
 
 public final class ClientConfigManifestLoaderTests {
+  private static final String TEST_NETWORK_ID =
+      "hash:32C903E5B3497E34C2B844EBFE8A39C19E6CF8F95D44C1FFB8BA9DCB42F91149#A2F0";
 
   private final Path tempDir;
 
@@ -22,13 +24,18 @@ public final class ClientConfigManifestLoaderTests {
     final ClientConfigManifestLoaderTests tests = new ClientConfigManifestLoaderTests();
     try {
       tests.loadsToriiAndRetryConfiguration();
-      tests.supportsOfflineJournalQueueWithSeed();
       tests.supportsFilePendingQueueWithRelativePath();
       tests.parsesTelemetryRedaction();
       tests.customizerCanMutateBuilder();
       tests.rejectsFractionalTimeoutMs();
       tests.rejectsFractionalRetryAttempts();
       tests.rejectsOutOfRangeRetryAttempts();
+      tests.rejectsNonStringScalarFields();
+      tests.rejectsMalformedPresentNumericAndBooleanFields();
+      tests.rejectsOutOfDomainNumericValuesInsteadOfUsingDefaults();
+      tests.preservesIntegerAndBooleanStringCompatibility();
+      tests.clientConfigManifestRejectsLegacyChainIdKey();
+      tests.rejectsGenesisPrivacyFingerprintsAsClientProofPolicyAtAnyDepth();
       System.out.println("[IrohaAndroid] ClientConfigManifestLoaderTests passed.");
     } finally {
       tests.cleanup();
@@ -48,6 +55,14 @@ public final class ClientConfigManifestLoaderTests {
     final ClientConfig config = loaded.clientConfig();
 
     assertEquals(URI.create("https://torii.example"), config.baseUri(), "base URI mismatch");
+    assertEquals(
+        TEST_NETWORK_ID,
+        config.localSigningContext().get().networkId().literal(),
+        "local signing network mismatch");
+    assertEquals(
+        TEST_NETWORK_ID,
+        config.toBuilder().build().localSigningContext().get().networkId().literal(),
+        "toBuilder must preserve the local signing network");
     assertEquals(Duration.ofMillis(7_000), config.requestTimeout(), "timeout mismatch");
     assertEquals("IrohaAndroidTests/1.0", config.defaultHeaders().get("User-Agent"), "header missing");
     assertTrue(config.retryPolicy().allowsRetry(2), "retry should allow attempt 2");
@@ -59,38 +74,6 @@ public final class ClientConfigManifestLoaderTests {
     final String expectedDigest =
         ClientConfigManifestLoader.sha256Hex(Files.readAllBytes(manifest));
     assertEquals(expectedDigest, loaded.context().digest(), "digest mismatch");
-  }
-
-  private void supportsOfflineJournalQueueWithSeed() throws Exception {
-    final Path manifest = tempDir.resolve("offline_manifest.json");
-    final Path queueDir = tempDir.resolve("queue");
-    Files.createDirectories(queueDir);
-    final String queuePath = queueDir.resolve("pending.queue").toString();
-    final String seed =
-        Base64.getEncoder().encodeToString("journal-seed-1234".getBytes(StandardCharsets.UTF_8));
-    final String json =
-        """
-        {
-          "torii": {
-            "base_uri": "https://offline.example",
-            "timeout_ms": 5000
-          },
-          "pending_queue": {
-            "kind": "offline_journal",
-            "path": "%s",
-            "key_seed_b64": "%s"
-          },
-          "telemetry": { "enabled": false }
-        }
-        """
-            .formatted(queuePath.replace("\\", "\\\\"), seed);
-    Files.writeString(manifest, json, StandardCharsets.UTF_8);
-
-    final ClientConfig config = ClientConfigManifestLoader.load(manifest).clientConfig();
-    assertNotNull(config.pendingQueue(), "pending queue should be configured");
-    assertTrue(
-        config.pendingQueue().telemetryQueueName().toLowerCase().contains("offline"),
-        "pending queue should be offline journal");
   }
 
   private void supportsFilePendingQueueWithRelativePath() throws Exception {
@@ -168,8 +151,8 @@ public final class ClientConfigManifestLoaderTests {
       throw new AssertionError("expected fractional timeout to be rejected");
     } catch (final IllegalStateException ex) {
       assertTrue(
-          ex.getMessage() == null || ex.getMessage().contains("Fractional"),
-          "error should mention fractional value");
+          ex.getMessage() == null || ex.getMessage().contains("integer"),
+          "error should explain the integer requirement");
     }
   }
 
@@ -192,8 +175,8 @@ public final class ClientConfigManifestLoaderTests {
       throw new AssertionError("expected fractional retry attempt to be rejected");
     } catch (final IllegalStateException ex) {
       assertTrue(
-          ex.getMessage() == null || ex.getMessage().contains("Fractional"),
-          "error should mention fractional value");
+          ex.getMessage() == null || ex.getMessage().contains("integer"),
+          "error should explain the integer requirement");
     }
   }
 
@@ -221,10 +204,187 @@ public final class ClientConfigManifestLoaderTests {
     }
   }
 
+  private void rejectsNonStringScalarFields() throws Exception {
+    final String[] malformed = {
+      manifest("{\"base_uri\":123}", "{\"enabled\":false}", ""),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\",\"sorafs_gateway_uri\":false}",
+          "{\"enabled\":false}",
+          ""),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\",\"sorafs_gateway_uri\":\"\"}",
+          "{\"enabled\":false}",
+          ""),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\",\"default_headers\":{\"X-Test\":7}}",
+          "{\"enabled\":false}",
+          ""),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\",\"default_headers\":{\"X-Test\":null}}",
+          "{\"enabled\":false}",
+          ""),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\"}",
+          "{\"enabled\":false}",
+          ",\"pending_queue\":{\"kind\":true}"),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\"}",
+          "{\"enabled\":false,\"exporter_name\":[]}",
+          "")
+    };
+
+    for (int i = 0; i < malformed.length; i++) {
+      assertRejected("non_string_" + i + ".json", malformed[i]);
+    }
+  }
+
+  private void rejectsMalformedPresentNumericAndBooleanFields() throws Exception {
+    final String[] malformed = {
+      manifest(
+          "{\"base_uri\":\"https://torii.example\",\"timeout_ms\":true}",
+          "{\"enabled\":false}",
+          ""),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\",\"timeout_ms\":\"\"}",
+          "{\"enabled\":false}",
+          ""),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\"}",
+          "{\"enabled\":false}",
+          ",\"retry\":{\"max_attempts\":false}"),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\"}",
+          "{\"enabled\":false}",
+          ",\"retry\":{\"base_delay_ms\":{}}"),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\"}",
+          "{\"enabled\":false}",
+          ",\"retry\":{\"retry_on_network_error\":1}"),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\"}",
+          "{\"enabled\":false}",
+          ",\"retry\":{\"retry_status_codes\":[null]}")
+    };
+
+    for (int i = 0; i < malformed.length; i++) {
+      assertRejected("malformed_scalar_" + i + ".json", malformed[i]);
+    }
+  }
+
+  private void rejectsOutOfDomainNumericValuesInsteadOfUsingDefaults() throws Exception {
+    final String[] malformed = {
+      manifest(
+          "{\"base_uri\":\"https://torii.example\",\"timeout_ms\":-1}",
+          "{\"enabled\":false}",
+          ""),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\"}",
+          "{\"enabled\":false}",
+          ",\"retry\":{\"max_attempts\":0}"),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\"}",
+          "{\"enabled\":false}",
+          ",\"retry\":{\"base_delay_ms\":-1}"),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\"}",
+          "{\"enabled\":false}",
+          ",\"retry\":{\"max_delay_ms\":-1}")
+    };
+
+    for (int i = 0; i < malformed.length; i++) {
+      assertRejected("negative_scalar_" + i + ".json", malformed[i]);
+    }
+  }
+
+  private void preservesIntegerAndBooleanStringCompatibility() throws Exception {
+    final String json =
+        manifest(
+            "{\"base_uri\":\"https://torii.example\",\"timeout_ms\":\"7000\"}",
+            "{\"enabled\":false}",
+            ",\"retry\":{\"max_attempts\":\"3\",\"base_delay_ms\":\"250\","
+                + "\"retry_on_network_error\":\"no\"}");
+    final Path path = tempDir.resolve("string_compatibility.json");
+    Files.writeString(path, json, StandardCharsets.UTF_8);
+
+    final ClientConfig config = ClientConfigManifestLoader.load(path).clientConfig();
+
+    assertEquals(Duration.ofMillis(7_000), config.requestTimeout(), "timeout mismatch");
+    assertTrue(config.retryPolicy().allowsRetry(2), "retry should allow attempt 2");
+    assertFalse(config.retryPolicy().allowsRetry(3), "retry should stop after max attempts");
+    assertFalse(config.retryPolicy().shouldRetryError(1), "network retry should be disabled");
+  }
+
+  public void clientConfigManifestRejectsLegacyChainIdKey() throws Exception {
+    final String[] legacyFields = {"chain", "chainId", "chain_id"};
+    for (final String field : legacyFields) {
+      assertRejected(
+          "legacy_" + field + ".json",
+          manifest(
+              "{\"base_uri\":\"https://torii.example\"}",
+              "{\"enabled\":false}",
+              ",\"" + field + "\":\"test-chain\""));
+    }
+  }
+
+  private void rejectsGenesisPrivacyFingerprintsAsClientProofPolicyAtAnyDepth()
+      throws Exception {
+    final String[] nonAuthoritative = {
+      manifest(
+          "{\"base_uri\":\"https://torii.example\"}",
+          "{\"enabled\":false}",
+          ",\"confidential_features\":{\"zk_policy_hash\":\"00\"}"),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\"}",
+          "{\"enabled\":false}",
+          ",\"genesis\":{\"zk_policy_hash\":\"00\"}"),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\"}",
+          "{\"enabled\":false}",
+          ",\"genesis\":{\"confidentialFeatures\":{}}"),
+      manifest(
+          "{\"base_uri\":\"https://torii.example\"}",
+          "{\"enabled\":false}",
+          ",\"client\":{\"privacy\":{\"zkPolicyHash\":\"00\"}}")
+    };
+
+    for (int i = 0; i < nonAuthoritative.length; i++) {
+      final Path manifest = tempDir.resolve("non_authoritative_privacy_policy_" + i + ".json");
+      Files.writeString(manifest, nonAuthoritative[i], StandardCharsets.UTF_8);
+      try {
+        ClientConfigManifestLoader.load(manifest);
+        throw new AssertionError("expected genesis privacy fingerprint to be rejected");
+      } catch (final IllegalStateException expected) {
+        assertTrue(
+            expected.getMessage() != null
+                && expected.getMessage().contains("/v1/privacy/capabilities"),
+            "error should direct callers to committed privacy capabilities");
+      }
+    }
+  }
+
+  private void assertRejected(final String fileName, final String json) throws Exception {
+    final Path manifest = tempDir.resolve(fileName);
+    Files.writeString(manifest, json, StandardCharsets.UTF_8);
+    try {
+      ClientConfigManifestLoader.load(manifest);
+      throw new AssertionError("expected malformed manifest to be rejected: " + fileName);
+    } catch (final IllegalStateException expected) {
+      // Expected.
+    }
+  }
+
+  private static String manifest(
+      final String torii, final String telemetry, final String extra) {
+    return "{\"torii\":" + torii + ",\"telemetry\":" + telemetry + extra + "}";
+  }
+
   private static String baseManifestJson(final String baseUri, final boolean includeTelemetry) {
     final StringBuilder builder =
         new StringBuilder()
             .append("{\n")
+            .append("  \"network_id\": \"")
+            .append(TEST_NETWORK_ID)
+            .append("\",\n")
             .append("  \"torii\": {\n")
             .append("    \"base_uri\": \"")
             .append(baseUri)

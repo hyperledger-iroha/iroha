@@ -1,0 +1,1021 @@
+//! Verification of complete sources: what is proved, refuted and refused.
+
+use super::{ObligationKind, ObligationStatus, VerificationOptions, VerificationReport};
+
+mod lists;
+mod pages;
+use crate::{
+    compiler::CompilerOptions,
+    session::{CompileRequest, CompilerSession},
+};
+
+fn session() -> CompilerSession {
+    CompilerSession::new(CompilerOptions::default())
+}
+
+fn verify(source: &str) -> VerificationReport {
+    session()
+        .verify(
+            CompileRequest {
+                source,
+                source_name: Some("test.ko"),
+            },
+            &VerificationOptions::default(),
+        )
+        .unwrap_or_else(|diagnostics| panic!("{}", diagnostics.render_human()))
+}
+
+fn describe(report: &VerificationReport) -> String {
+    report
+        .obligations()
+        .map(|(unit, item)| {
+            format!(
+                "{} {} {:?} {} {:?} {:?}\n",
+                unit.name,
+                item.kind.map_or("unsupported", ObligationKind::name),
+                item.status,
+                item.title,
+                item.counterexample,
+                item.detail
+            )
+        })
+        .collect()
+}
+
+#[track_caller]
+fn proved(source: &str) -> VerificationReport {
+    let report = verify(source);
+    assert!(report.is_proved(), "{}", describe(&report));
+    assert!(report.count(ObligationStatus::Proved) > 0);
+    report
+}
+
+#[track_caller]
+fn fails(source: &str, status: ObligationStatus, kind: Option<ObligationKind>, title: &str) {
+    let report = verify(source);
+    assert!(
+        report.obligations().any(|(_, item)| item.status == status
+            && item.kind == kind
+            && item.title.contains(title)),
+        "{}",
+        describe(&report)
+    );
+}
+
+const SAVINGS: &str = r#"
+seiyaku Savings {
+    permission Operator;
+    error enum SavingsError { NotPositive = 1, Insufficient = 2 }
+
+    state StateMap<AccountId, quantity> balances;
+    state quantity total;
+
+    invariant backed(sum(balances) == total);
+
+    hajimari() {
+        total = 0;
+    }
+
+    kotoage fn deposit(AccountId owner, quantity amount) authorize(Operator)
+        requires(amount > 0, SavingsError::NotPositive)
+        ensures(balances.get(owner).unwrap_or(0) == old(balances.get(owner).unwrap_or(0)) + amount)
+        ensures(total == old(total) + amount)
+    {
+        balances[owner] = balances.get(owner).unwrap_or(0) + amount;
+        total = total + amount;
+    }
+
+    kotoage fn move_between(AccountId source, AccountId destination, quantity amount) authorize(Operator)
+        requires(amount > 0, SavingsError::NotPositive)
+        requires(balances.get(source).unwrap_or(0) >= amount, SavingsError::Insufficient)
+        ensures(total == old(total))
+    {
+        balances[source] = balances.get(source).unwrap_or(0) - amount;
+        balances[destination] = balances.get(destination).unwrap_or(0) + amount;
+    }
+}
+"#;
+
+#[test]
+fn the_documented_example_is_proved() {
+    let report = proved(SAVINGS);
+    let kinds: Vec<_> = report
+        .obligations()
+        .filter_map(|(_, item)| item.kind)
+        .collect();
+    assert!(kinds.contains(&ObligationKind::Ensures));
+    assert!(kinds.contains(&ObligationKind::Invariant));
+    for (_, item) in report.obligations() {
+        assert!(item.certificate.as_ref().is_some_and(|c| c.nodes > 0));
+    }
+}
+
+#[test]
+fn a_stale_destination_read_is_refuted_with_a_counterexample() {
+    let source = SAVINGS.replace(
+        "        balances[source] = balances.get(source).unwrap_or(0) - amount;\n        balances[destination] = balances.get(destination).unwrap_or(0) + amount;",
+        "        let received = balances.get(destination).unwrap_or(0) + amount;\n        balances[source] = balances.get(source).unwrap_or(0) - amount;\n        balances[destination] = received;",
+    );
+    let report = verify(&source);
+    let failure = report
+        .obligations()
+        .find(|(_, item)| item.status == ObligationStatus::Refuted)
+        .unwrap_or_else(|| panic!("{}", describe(&report)));
+    assert_eq!(failure.0.name, "move_between");
+    assert_eq!(failure.1.kind, Some(ObligationKind::Invariant));
+    let values = &failure.1.counterexample;
+    let value = |wanted: &str| {
+        values
+            .iter()
+            .find(|(name, _)| name == wanted)
+            .map(|(_, value)| value.clone())
+    };
+    // The bug needs both accounts to be the same.
+    assert_eq!(value("source"), value("destination"), "{values:?}");
+}
+
+#[test]
+fn a_forgotten_total_breaks_the_invariant() {
+    let source = SAVINGS.replace("        total = total + amount;\n", "");
+    fails(
+        &source,
+        ObligationStatus::Refuted,
+        Some(ObligationKind::Invariant),
+        "backed",
+    );
+}
+
+#[test]
+fn building_an_unproved_specification_fails() {
+    let request = |source| CompileRequest {
+        source,
+        source_name: Some("savings.ko"),
+    };
+    session()
+        .build(request(SAVINGS))
+        .unwrap_or_else(|diagnostics| panic!("{}", diagnostics.render_human()));
+    let broken = SAVINGS.replace("        total = total + amount;\n", "");
+    let error = session()
+        .build(request(&broken))
+        .expect_err("a refuted specification must not build");
+    let rendered = error.render_human();
+    assert!(rendered.contains("E_VERIFY_REFUTED"), "{rendered}");
+    assert!(rendered.contains("for example when"), "{rendered}");
+}
+
+#[test]
+fn public_preconditions_are_enforced_and_assumed() {
+    let source = r"
+seiyaku Gate {
+    permission Operator;
+    error enum GateError { TooSmall = 1 }
+    state int level;
+    hajimari() { level = 10; }
+    kotoage fn raise(int by) authorize(Operator)
+        requires(by > 0, GateError::TooSmall)
+        ensures(level > old(level))
+    {
+        level = level + by;
+    }
+}
+";
+    proved(source);
+    let unchecked = source.replace("        requires(by > 0, GateError::TooSmall)\n", "");
+    fails(
+        &unchecked,
+        ObligationStatus::Refuted,
+        Some(ObligationKind::Ensures),
+        "level > old(level)",
+    );
+}
+
+#[test]
+fn private_functions_are_used_through_their_clauses() {
+    let source = r"
+seiyaku Helper {
+    permission Operator;
+    error enum HelperError { Range = 1 }
+    state int total;
+    hajimari() { total = 0; }
+    fn clamp(int _ value, int limit) -> int
+        requires(limit >= 0)
+        ensures(result >= 0 && result <= limit)
+    {
+        if value < 0 { 0 } else { if value > limit { limit } else { value } }
+    }
+    kotoage fn add(int value) authorize(Operator)
+        ensures(total >= old(total) && total <= old(total) + 100)
+    {
+        total = total + clamp(value, limit: 100);
+    }
+}
+";
+    proved(source);
+    let bad_call = source.replace("limit: 100", "limit: 0 - 1");
+    fails(
+        &bad_call,
+        ObligationStatus::Refuted,
+        Some(ObligationKind::Precondition),
+        "clamp",
+    );
+    let bad_body = source.replace("value > limit { limit }", "value > limit { limit + 1 }");
+    fails(
+        &bad_body,
+        ObligationStatus::Refuted,
+        Some(ObligationKind::Ensures),
+        "result",
+    );
+}
+
+#[test]
+fn functions_without_clauses_are_unfolded() {
+    proved(
+        r"
+seiyaku Unfold {
+    permission Operator;
+    state int total;
+    hajimari() { total = 0; }
+    fn twice(int _ value) -> int { value + value }
+    kotoage fn add(int value) authorize(Operator)
+        ensures(total == old(total) + 2 * value)
+    {
+        total += twice(value);
+    }
+}
+",
+    );
+}
+
+#[test]
+fn options_results_and_rejections() {
+    let source = r"
+seiyaku Accounts {
+    permission Operator;
+    error enum AccountError { Missing = 1, Empty = 2 }
+    state StateMap<AccountId, int> points;
+    hajimari() {}
+    kotoage fn spend(AccountId owner, int amount) authorize(Operator) -> Result<int, AccountError>
+        requires(amount > 0, AccountError::Empty)
+        ensures(implies(result.is_ok(), old(points.get(owner)).is_some()))
+        ensures(implies(result.is_err(), points.get(owner) == old(points.get(owner))))
+        ensures(implies(result.is_ok(), points.get(owner).unwrap_or(0) == old(points.get(owner).unwrap_or(0)) - amount))
+    {
+        let current = points.get(owner).ok_or(AccountError::Missing)?;
+        if current < amount { return Result::err(AccountError::Empty); }
+        points[owner] = current - amount;
+        Result::ok(current - amount)
+    }
+    kotoage fn drop(AccountId owner) authorize(Operator) -> int
+        ensures(!points.contains(owner))
+        ensures(result == old(points.get(owner).unwrap_or(0)))
+    {
+        let current = points.get(owner).expect(AccountError::Missing);
+        let _ = points.remove(owner);
+        current
+    }
+}
+";
+    proved(source);
+}
+
+#[test]
+fn quantified_invariants_cover_every_key() {
+    let source = r"
+seiyaku Positive {
+    permission Operator;
+    error enum PositiveError { Negative = 1 }
+    state StateMap<AccountId, int> points;
+    invariant positive(forall(AccountId owner: points.get(owner).unwrap_or(1) > 0));
+    hajimari() {}
+    kotoage fn set(AccountId owner, int value) authorize(Operator)
+        requires(value > 0, PositiveError::Negative)
+    {
+        points[owner] = value;
+    }
+    kotoage fn add(AccountId owner, int value) authorize(Operator)
+        requires(value >= 0, PositiveError::Negative)
+    {
+        points[owner] = points.get(owner).unwrap_or(1) + value;
+    }
+}
+";
+    proved(source);
+    let broken = source.replace(
+        "value >= 0, PositiveError::Negative",
+        "value >= 0 - 5, PositiveError::Negative",
+    );
+    let report = verify(&broken);
+    assert!(!report.is_proved(), "{}", describe(&report));
+}
+
+#[test]
+fn bounded_loops_unroll_or_use_invariants() {
+    proved(
+        r"
+seiyaku Loops {
+    permission Operator;
+    state int total;
+    hajimari() { total = 0; }
+    kotoage fn small() authorize(Operator)
+        ensures(total == old(total) + 6)
+    {
+        for i in range(4) { total += i; }
+    }
+    kotoage fn large() authorize(Operator) -> int
+        ensures(result == 1000)
+    {
+        var count = 0;
+        for i in range(1000) invariant(count == i && i <= 1000) {
+            count += 1;
+        }
+        count
+    }
+}
+",
+    );
+}
+
+#[test]
+fn a_ledger_after_effects_the_model_does_not_follow_may_be_negative() {
+    // The projection counts principal movements only, so after a summarized effectful call a
+    // balance of it may be below zero; only the entry ledger is a nonnegative snapshot.
+    let members = "
+    fn spend(AccountId account, AssetDefinitionId asset)
+        ensures(true)
+    {
+        ledger::asset::burn(account: account, asset_definition: asset, amount: 1);
+    }
+    kotoage fn run(AccountId account, AssetDefinitionId asset) authorize(Operator)
+        ensures(ledger::asset::balance(account: account, asset_definition: asset) >= 0)
+    {
+        spend(account, asset);
+    }";
+    let report = verify(&seiyaku(members));
+    assert!(!report.is_proved(), "{}", describe(&report));
+    let text = describe(&report);
+    assert!(!text.contains("unsupported"), "{text}");
+}
+
+#[test]
+fn ledger_effects_are_the_queued_effects() {
+    let source = r"
+seiyaku Treasury {
+    permission Operator;
+    error enum TreasuryError { Same = 1 }
+    kotoage fn pay(AccountId source, AccountId destination, AssetDefinitionId asset, quantity amount) authorize(Operator)
+        requires(source != destination, TreasuryError::Same)
+        ensures(ledger::asset::balance(account: source, asset_definition: asset) == old(ledger::asset::balance(account: source, asset_definition: asset)) - amount)
+        ensures(ledger::asset::balance(account: destination, asset_definition: asset) == old(ledger::asset::balance(account: destination, asset_definition: asset)) + amount)
+        ensures(ledger::asset::total_supply(asset_definition: asset) == old(ledger::asset::total_supply(asset_definition: asset)))
+    {
+        ledger::asset::transfer(source: source, destination: destination, asset_definition: asset, amount: amount);
+    }
+    kotoage fn issue(AccountId account, AssetDefinitionId asset, quantity amount) authorize(Operator)
+        ensures(ledger::asset::total_supply(asset_definition: asset) == old(ledger::asset::total_supply(asset_definition: asset)) + amount)
+    {
+        ledger::asset::mint(account: account, asset_definition: asset, amount: amount);
+    }
+}
+";
+    proved(source);
+    // A fee taken from the source and credited to nobody is found.
+    let fee = source.replace(
+        "        ledger::asset::transfer(source: source, destination: destination, asset_definition: asset, amount: amount);\n",
+        "        ledger::asset::transfer(source: source, destination: destination, asset_definition: asset, amount: amount);\n        ledger::asset::burn(account: source, asset_definition: asset, amount: 2);\n",
+    );
+    fails(
+        &fee,
+        ObligationStatus::Refuted,
+        Some(ObligationKind::Ensures),
+        "total_supply",
+    );
+    // Without the aliasing check the debit is wrong when both accounts are equal.
+    let aliasing = source.replace(
+        "        requires(source != destination, TreasuryError::Same)\n",
+        "",
+    );
+    fails(
+        &aliasing,
+        ObligationStatus::Refuted,
+        Some(ObligationKind::Ensures),
+        "account: source",
+    );
+}
+
+#[test]
+fn verified_functions_must_not_fault() {
+    let source = r"
+seiyaku Safe {
+    permission Operator;
+    error enum SafeError { Range = 1 }
+    state int total;
+    hajimari() { total = 0; }
+    #[verified]
+    kotoage fn set(int value) authorize(Operator)
+        requires(value >= 0 && value <= 1000, SafeError::Range)
+    {
+        total = value + 1;
+    }
+}
+";
+    proved(source);
+    let unbounded = source.replace(
+        "        requires(value >= 0 && value <= 1000, SafeError::Range)\n",
+        "",
+    );
+    fails(
+        &unbounded,
+        ObligationStatus::Refuted,
+        Some(ObligationKind::Arithmetic),
+        "addition",
+    );
+    let division = source.replace("total = value + 1;", "total = 10 / value;");
+    fails(
+        &division,
+        ObligationStatus::Refuted,
+        Some(ObligationKind::Division),
+        "divisor",
+    );
+}
+
+#[test]
+fn prove_statements_hold_where_they_stand() {
+    proved(
+        r"
+seiyaku Checked {
+    permission Operator;
+    view fn half(int value) authorize(anyone) -> int
+        ensures(result <= 50)
+    {
+        let capped = math::min(value, 100);
+        prove(capped <= 100);
+        capped / 2
+    }
+}
+",
+    );
+    fails(
+        r"
+seiyaku Checked {
+    view fn half(int value) authorize(anyone) -> int {
+        prove(value >= 0);
+        value
+    }
+}
+",
+        ObligationStatus::Refuted,
+        Some(ObligationKind::Prove),
+        "value >= 0",
+    );
+}
+
+/// A fact that only holds when queued effects apply must not justify anything during execution.
+#[test]
+fn commit_facts_do_not_leak_into_execution() {
+    let source = r"
+seiyaku Leak {
+    permission Operator;
+    #[verified]
+    kotoage fn pay(AccountId source, AccountId destination, AssetDefinitionId asset, quantity amount) authorize(Operator) -> int
+        ensures(amount > 0)
+    {
+        ledger::asset::transfer(source: source, destination: destination, asset_definition: asset, amount: amount);
+        let divisor = if amount == 0 { 0 } else { 1 };
+        1 / divisor
+    }
+}
+";
+    let report = verify(source);
+    let status = |kind| {
+        report
+            .obligations()
+            .find(|(_, item)| item.kind == Some(kind))
+            .map(|(_, item)| item.status)
+    };
+    // A zero transfer is refused, so a committed payment is positive …
+    assert_eq!(
+        status(ObligationKind::Ensures),
+        Some(ObligationStatus::Proved),
+        "{}",
+        describe(&report)
+    );
+    // … but the division runs before the transfer is applied.
+    assert_eq!(
+        status(ObligationKind::Division),
+        Some(ObligationStatus::Refuted),
+        "{}",
+        describe(&report)
+    );
+}
+
+#[test]
+fn unmodelled_constructs_are_refused_not_skipped() {
+    fails(
+        r"
+seiyaku Lists {
+    view fn drain() authorize(anyone) -> int
+        ensures(result == 1)
+    {
+        var List<int, 4> items = [1, 2];
+        var total = 0;
+        for item in items {
+            let _ = items.pop();
+            total += item;
+        }
+        total
+    }
+}
+",
+        ObligationStatus::Unsupported,
+        None,
+        "`pop`",
+    );
+}
+
+#[test]
+fn another_seiyaku_makes_the_effect_ledger_arbitrary_but_not_the_state() {
+    // Covered at the machine level by `Ledger::arbitrary`; the raw state API is refused.
+    fails(
+        r#"
+seiyaku Raw {
+    permission Operator;
+    state int total;
+    hajimari() { total = 0; }
+    kotoage fn poke(bytes path, bytes value) authorize(Operator)
+        ensures(total == old(total))
+    {
+        state::set(path: path, value: value);
+    }
+}
+"#,
+        ObligationStatus::Unsupported,
+        None,
+        "state::set",
+    );
+}
+
+#[test]
+fn the_report_is_a_valid_document() {
+    let report = proved(SAVINGS);
+    let document = report.to_json();
+    let text = norito::json::to_string(&document).expect("report serializes");
+    assert!(text.contains("\"iroha.proof_report.v1\""));
+    assert!(text.contains("\"subject\""));
+    assert!(text.contains("Savings::deposit/ensures/0"));
+    assert!(!report.assumptions.is_empty());
+}
+
+/// A seiyaku around the given members.
+fn seiyaku(members: &str) -> String {
+    format!(
+        "seiyaku Subject {{\n    permission Operator;\n    error enum E {{ Bad = 1, Worse = 2 }}\n{members}\n}}\n"
+    )
+}
+
+#[track_caller]
+fn not_proved(members: &str) {
+    let report = verify(&seiyaku(members));
+    assert!(!report.is_proved(), "{}", describe(&report));
+}
+
+/// The placeholder of an inactive payload is no value of its type, so nothing follows from it.
+#[test]
+fn inactive_payloads_carry_no_facts() {
+    for (value, stored) in [
+        ("Option<Color>", "Option::none"),
+        ("Result<int, E>", "Result::ok(3)"),
+    ] {
+        not_proved(&format!(
+            "enum Color {{ Red = 1, Blue = 2 }}
+    state StateMap<int, {value}> slots;
+    hajimari() {{}}
+    kotoage fn put(int key) authorize(Operator) {{
+        slots[key] = {stored};
+        let _ = slots.get(key);
+        prove(1 == 2);
+    }}"
+        ));
+    }
+    proved(&seiyaku(
+        "enum Color { Red = 1, Blue = 2 }
+    state StateMap<int, Option<Color>> slots;
+    hajimari() {}
+    kotoage fn put(int key, Option<Color> value) authorize(Operator)
+        ensures(slots.get(key).unwrap_or(Option::some(Color::Red)) == value)
+        ensures(forall(Option<Color> any: any.is_none() || any == Option::some(Color::Red) || any == Option::some(Color::Blue)))
+    {
+        slots[key] = value;
+    }",
+    ));
+}
+
+#[test]
+fn every_call_proves_the_precondition() {
+    let unspecified = seiyaku(
+        "fn positive(int _ value) -> int requires(value > 0) ensures(result > 0) { value }
+    fn relay(int _ value) -> int { positive(value) }
+    kotoage fn run(int value) authorize(Operator) -> int { relay(value) }",
+    );
+    fails(
+        &unspecified,
+        ObligationStatus::Refuted,
+        Some(ObligationKind::Precondition),
+        "positive",
+    );
+    proved(&unspecified.replace("{ relay(value) }", "{ relay(math::max(value, 1)) }"));
+    // Nothing in the unit calls the helper, so it stands for itself.
+    not_proved(
+        "fn positive(int _ value) -> int requires(value > 0) ensures(result > 0) { value }
+    fn relay(int _ value) -> int { positive(value) }",
+    );
+    // A caller that rules out faults unfolds a helper that does not, and still proves it.
+    fails(
+        &seiyaku(
+            "fn positive(int _ value) -> int requires(value > 0) ensures(result > 0) { value }
+    #[verified]
+    kotoage fn run() authorize(Operator) -> int { positive(0 - 5) }",
+        ),
+        ObligationStatus::Refuted,
+        Some(ObligationKind::Precondition),
+        "positive",
+    );
+}
+
+#[test]
+fn the_error_of_a_public_requires_can_leave_the_function() {
+    let source = seiyaku(
+        "state int total;
+    hajimari() { total = 0; }
+    fn pick(int _ value) -> Result<E, E> {
+        if value > 10 { return Result::err(E::Worse); }
+        Result::ok(E::Bad)
+    }
+    kotoage fn run(int value) authorize(Operator) -> Result<int, E>
+        requires(value > 0, pick(value)?)
+        ensures(result.is_ok())
+    { Result::ok(1) }",
+    );
+    fails(
+        &source,
+        ObligationStatus::Refuted,
+        Some(ObligationKind::Ensures),
+        "result.is_ok()",
+    );
+    proved(&source.replace(
+        "ensures(result.is_ok())",
+        "ensures(result.is_ok() || value > 10)",
+    ));
+}
+
+#[test]
+fn a_rollback_undoes_the_public_checks() {
+    let source = seiyaku(
+        "state int total;
+    hajimari() { total = 0; }
+    fn count() -> E { total = total + 1; E::Bad }
+    kotoage fn run(int value) authorize(Operator) -> Result<int, E>
+        requires(value > 0, count())
+        ensures(total == old(total) - 1)
+    { Result::err(E::Worse) }",
+    );
+    proved(&source);
+    fails(
+        &source.replace("total == old(total) - 1", "total == old(total)"),
+        ObligationStatus::Refuted,
+        Some(ObligationKind::Ensures),
+        "total",
+    );
+}
+
+#[test]
+fn the_error_of_expect_can_leave_the_function() {
+    not_proved(
+        "state StateMap<int, int> slots;
+    hajimari() {}
+    fn pick(int _ value) -> Result<E, E> {
+        if value > 10 { return Result::err(E::Worse); }
+        Result::ok(E::Bad)
+    }
+    kotoage fn run(int key) authorize(Operator) -> Result<int, E>
+        ensures(result.is_ok())
+    {
+        let value = slots.get(key).expect(pick(key)?);
+        Result::ok(value)
+    }",
+    );
+}
+
+/// Values of different types can have the same numeric leaves.
+#[test]
+fn an_operation_on_several_types_is_several_functions() {
+    for (left, right) in [
+        ("string::from(flag)", "string::from(1)"),
+        ("codec::encode(flag)", "codec::encode(1)"),
+        ("json { a: flag }", "json { a: 1 }"),
+        ("json [flag]", "json [1]"),
+        (
+            "json { a: 1.0 }",
+            "json { a: 10000000000000000000000000000 }",
+        ),
+        (
+            r#"json { "a\u{1f}b": 1, "c": 2 }"#,
+            r#"json { "a": 1, "b\u{1f}c": 2 }"#,
+        ),
+        (r#"json { "a,1:b": 1 }"#, r#"json { "a": 1, "b": 1 }"#),
+    ] {
+        not_proved(&format!(
+            "kotoage fn run(bool flag) authorize(Operator)
+        requires(flag, E::Bad)
+    {{
+        let left = {left};
+        let right = {right};
+        prove(left == right);
+    }}"
+        ));
+    }
+    proved(&seiyaku(
+        "kotoage fn run(int value) authorize(Operator) {
+        let left = string::from(value);
+        prove(left == string::from(value));
+    }",
+    ));
+}
+
+#[test]
+fn labelled_arguments_are_evaluated_where_they_are_written() {
+    let source = seiyaku(
+        "state int total;
+    hajimari() { total = 0; }
+    fn count() -> E { total = total + 1; E::Bad }
+    kotoage fn run() authorize(Operator) {
+        total = 0;
+        require(error: count(), condition: total == 1);
+        prove(total == 1);
+        prove(1 == 2);
+    }",
+    );
+    fails(
+        &source,
+        ObligationStatus::Refuted,
+        Some(ObligationKind::Prove),
+        "1 == 2",
+    );
+    proved(&source.replace("        prove(1 == 2);\n", ""));
+    // The rounding scale is not the divisor.
+    not_proved(
+        "kotoage fn run(decimal value, decimal divisor) authorize(Operator) {
+        let rounded = value.div_round(scale: 0, divisor: divisor, mode: Rounding::floor);
+        prove(1 == 2);
+    }",
+    );
+}
+
+/// The default is computed only when the key is absent, wherever its label is written.
+#[test]
+fn a_computed_default_is_lazy() {
+    let source = seiyaku(
+        "state StateMap<int, int> slots;
+    state int total;
+    hajimari() { total = 0; }
+    fn count() -> int { total = total + 1; 7 }
+    kotoage fn run(int key) authorize(Operator)
+        ensures(implies(old(slots.contains(key)), total == old(total)))
+        ensures(implies(!old(slots.contains(key)), total == old(total) + 1))
+    {
+        let value = slots.get_or_insert(key: key, default: count());
+    }",
+    );
+    proved(&source);
+    proved(&source.replace("key: key, default: count()", "default: count(), key: key"));
+    proved(&source.replace("key: key, default: count()", "key, count()"));
+}
+
+#[test]
+fn functions_in_specifications_keep_their_control_flow() {
+    for body in [
+        "let y = if value > 0 { return 1; } else { 2 };
+        y + 10",
+        "var y = 0;
+        let z = if value > 0 { y = 5; 1 } else { 2 };
+        y + z",
+    ] {
+        fails(
+            &seiyaku(&format!(
+                "fn helper(int _ value) -> int {{
+        {body}
+    }}
+    view fn run(int value) authorize(anyone) -> int
+        ensures(implies(value > 0, helper(value) == 11 || helper(value) == 1))
+    {{ 0 }}"
+            )),
+            ObligationStatus::Unsupported,
+            None,
+            "a function used in a specification",
+        );
+    }
+}
+
+/// A block in expression position assigns the variables of the enclosing function.
+#[test]
+fn assignments_inside_expression_blocks_are_kept() {
+    for body in [
+        "let z = if value > 0 { y = 5; 1 } else { 2 };",
+        "match Option::some(value) { Option::some(v) => { if v > 0 { y = 5; } }, Option::none => {} }",
+        "let b = value > 0 && (if value > 1 { y = 5; true } else { y = 5; false });",
+        "let z = value > 0 ? (if value > 1 { y = 5; 1 } else { y = 5; 2 }) : 3;",
+        "for i in range(3) { let z = if value > i { y = 5; 1 } else { 2 }; }",
+    ] {
+        let source = |claim: &str| {
+            seiyaku(&format!(
+                "view fn run(int value) authorize(anyone) -> int
+        ensures({claim})
+    {{
+        var y = 0;
+        {body}
+        return y;
+    }}"
+            ))
+        };
+        proved(&source("result == (value > 0 ? 5 : 0)"));
+        fails(
+            &source("result == 0"),
+            ObligationStatus::Refuted,
+            Some(ObligationKind::Ensures),
+            "",
+        );
+    }
+    // A loop summarized by its invariants forgets what such a block assigns.
+    let summarized = |claim: &str| {
+        format!(
+            "view fn run(int value) authorize(anyone) -> int
+        ensures({claim})
+    {{
+        var y = 0;
+        for i in range(100)
+            invariant(y == 0 || y == 5)
+        {{
+            let z = if value > i {{ y = 5; 1 }} else {{ 2 }};
+        }}
+        return y;
+    }}"
+        )
+    };
+    proved(&seiyaku(&summarized("result == 0 || result == 5")));
+    not_proved(&summarized("result == 0"));
+}
+
+#[test]
+fn numeric_domains_include_their_edges() {
+    let least = "6703903964971298549787012499102923063739682910296196688861780721860882015036773488400937149083451713845015929093243025426876941405973284973216824503042047";
+    not_proved(&format!(
+        "kotoage fn run(decimal value) authorize(Operator) {{
+        prove(value >= 0.0 - {least}.0);
+    }}"
+    ));
+    proved(&seiyaku(&format!(
+        "kotoage fn run(decimal value) authorize(Operator) {{
+        prove(value >= 0.0 - {least}.0 - 1.0);
+    }}"
+    )));
+    // The ceiling of the smallest `int` by -1, and any rounded quotient, may be out of range.
+    for body in [
+        "math::div_ceil(value, 0 - 1)",
+        "decimal::to_int_trunc(decimal::from_int(value).div_round(divisor: decimal::from_int(divisor), scale: value, mode: Rounding::floor))",
+    ] {
+        not_proved(&format!(
+            "#[verified]
+    view fn run(int value, int divisor) authorize(anyone) -> int
+        requires(divisor != 0, E::Bad)
+    {{ {body} }}"
+        ));
+    }
+}
+
+#[test]
+fn a_verified_migration_reads_only_what_it_wrote() {
+    let source = seiyaku(
+        "state int total;
+    state int added;
+    hajimari() { total = 0; added = 0; }
+    #[verified]
+    kaizen() {
+        added = 1;
+        let value = added;
+    }",
+    );
+    assert!(verify(&source).is_proved());
+    fails(
+        &source.replace("        added = 1;\n", ""),
+        ObligationStatus::Unknown,
+        Some(ObligationKind::Presence),
+        "added",
+    );
+}
+
+#[test]
+fn old_in_an_unfolded_helper_is_the_helper_entry() {
+    proved(&seiyaku(
+        "state int total;
+    hajimari() { total = 0; }
+    fn add(int _ amount) {
+        total = total + amount;
+        prove(total == old(total) + amount);
+    }
+    kotoage fn run() authorize(Operator)
+        ensures(total == old(total) + 3)
+    {
+        add(1);
+        add(2);
+    }",
+    ));
+}
+
+/// A counterexample is reported only when the program can produce it.
+#[test]
+fn abstractions_do_not_refute() {
+    for (members, title) in [
+        (
+            "view fn run() authorize(anyone) -> int
+        ensures(result == 10)
+    {
+        var count = 0;
+        for i in range(10) invariant(count >= 0) { count += 1; }
+        count
+    }",
+            "result == 10",
+        ),
+        (
+            "fn positive(int _ value) -> int requires(value > 0) ensures(result > 0) { value }
+    view fn run() authorize(anyone) -> int
+        ensures(result == 1)
+    { positive(1) }",
+            "result == 1",
+        ),
+        (
+            "view fn run() authorize(anyone) -> int
+        ensures(result == 2)
+    { string::len(\"ab\") }",
+            "result == 2",
+        ),
+    ] {
+        fails(
+            &seiyaku(members),
+            ObligationStatus::Unknown,
+            Some(ObligationKind::Ensures),
+            title,
+        );
+    }
+    // An invariant that an iteration breaks is refuted from the state it allows.
+    fails(
+        &seiyaku(
+            "view fn run() authorize(anyone) -> int {
+        var count = 0;
+        for i in range(10) invariant(count <= 5) { count += 1; }
+        count
+    }",
+        ),
+        ObligationStatus::Refuted,
+        Some(ObligationKind::LoopStep),
+        "count <= 5",
+    );
+}
+
+#[test]
+fn a_map_with_boolean_keys_has_two_entries() {
+    proved(&seiyaku(
+        "state StateMap<bool, int> votes;
+    hajimari() {}
+    view fn total() authorize(anyone) -> int
+        ensures(sum(votes) == votes.get(true).unwrap_or(0) + votes.get(false).unwrap_or(0))
+    { 0 }",
+    ));
+}
+
+#[test]
+fn a_negative_quantity_is_the_only_conversion_failure() {
+    proved(&seiyaku(
+        "view fn run() authorize(anyone) -> bool
+        ensures(result)
+    {
+        match quantity::try_from_int(0 - 1) {
+            Result::ok(value) => false,
+            Result::err(fault) => fault == NumericError::NegativeQuantity,
+        }
+    }",
+    ));
+}
+
+/// An alias can be bound to another account between invocations.
+#[test]
+fn invariants_do_not_rest_on_account_aliases() {
+    fails(
+        &seiyaku(
+            "state AccountId owner;
+    invariant owned(owner == AccountId::parse(\"alice@paynet\"));
+    hajimari() { owner = AccountId::parse(\"alice@paynet\"); }",
+        ),
+        ObligationStatus::Unsupported,
+        None,
+        "alias",
+    );
+}

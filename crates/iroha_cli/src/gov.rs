@@ -1,30 +1,29 @@
 //! Governance helpers (app API convenience). Build/submit governance transactions.
-
+mod anonymous_ballot;
+mod anonymous_parliament;
 mod audit;
-mod council;
 mod deploy;
+pub mod parliament;
 mod shared;
+mod sorafs_authority;
 mod vote;
-
-use self::council::{CouncilArgs, CouncilSubcommand};
 use crate::{Run, RunContext};
-use eyre::Result;
-
 pub use audit::AuditDeployArgs;
 pub use deploy::{
-    DeployMetaArgs, EnactArgs, FinalizeArgs, ProposeDeployArgs, ProtectedApplyArgs,
-    ProtectedGetArgs, ProtectedSetArgs,
+    DeployMetaArgs, ProposeDeployArgs, ProtectedApplyArgs, ProtectedGetArgs, ProtectedSetArgs,
 };
+use eyre::Result;
+pub use parliament::ParliamentCommand;
+pub use shared::parse_governance_selector_v1;
 pub use vote::{
     LocksGetArgs, ProposalGetArgs, ReferendumGetArgs, TallyGetArgs, UnlockStatsArgs, VoteArgs,
 };
-
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
     /// Deployment helpers (propose/meta/audit). Propose deployment of IVM bytecode.
     #[command(subcommand)]
     Deploy(DeployCommand),
-    /// Submit a governance ballot; auto-detects referendum mode unless overridden
+    /// Submit a standalone referendum ballot; auto-detects its mode unless overridden.
     Vote(VoteArgs),
     /// Proposal helpers
     #[command(subcommand)]
@@ -32,13 +31,6 @@ pub enum Command {
     /// Lock helpers
     #[command(subcommand)]
     Locks(LocksCommand),
-    /// Get current sortition council or manage council VRF flows.
-    Council {
-        #[command(flatten)]
-        args: CouncilArgs,
-        #[command(subcommand)]
-        action: Option<CouncilSubcommand>,
-    },
     /// Unlock helpers (expired lock stats)
     #[command(subcommand)]
     Unlock(UnlockCommand),
@@ -48,15 +40,22 @@ pub enum Command {
     /// Tally helpers
     #[command(subcommand)]
     Tally(TallyCommand),
-    /// Build a finalize transaction for a referendum (server returns instruction skeleton)
-    Finalize(FinalizeArgs),
-    /// Build an enactment transaction for an approved proposal
-    Enact(EnactArgs),
     /// Protected namespace helpers
     #[command(subcommand)]
     Protected(ProtectedCommand),
+    /// Attempt-based private SORA Parliament helpers.
+    #[command(subcommand)]
+    Parliament(ParliamentCommand),
+    /// Anonymous Parliament ballots: credential-free submission and public board/attempt reads.
+    #[command(subcommand)]
+    AnonymousBallot(anonymous_ballot::AnonymousBallotCommand),
+    /// Drive an anonymous SORA Parliament runtime-upgrade attempt.
+    #[command(subcommand)]
+    AnonymousParliament(anonymous_parliament::Command),
+    /// Exact Parliament-voted SoraFS operating-authority drafts and reads.
+    #[command(subcommand)]
+    SorafsAuthority(sorafs_authority::Command),
 }
-
 impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -64,24 +63,17 @@ impl Run for Command {
             Command::Vote(args) => args.run(context),
             Command::Proposal(cmd) => cmd.run(context),
             Command::Locks(cmd) => cmd.run(context),
-            Command::Council { args, action } => match action {
-                Some(CouncilSubcommand::DeriveVrf(cmd)) => cmd.run(context),
-                Some(CouncilSubcommand::Persist(cmd)) => cmd.run(context),
-                Some(CouncilSubcommand::GenVrf(cmd)) => cmd.run(context),
-                Some(CouncilSubcommand::DeriveAndPersist(cmd)) => cmd.run(context),
-                Some(CouncilSubcommand::Replace(cmd)) => cmd.run(context),
-                None => args.run(context),
-            },
             Command::Unlock(cmd) => cmd.run(context),
             Command::Referendum(cmd) => cmd.run(context),
             Command::Tally(cmd) => cmd.run(context),
-            Command::Finalize(args) => args.run(context),
-            Command::Enact(args) => args.run(context),
             Command::Protected(cmd) => cmd.run(context),
+            Command::Parliament(cmd) => cmd.run(context),
+            Command::AnonymousBallot(cmd) => cmd.run(context),
+            Command::AnonymousParliament(cmd) => cmd.run(context),
+            Command::SorafsAuthority(cmd) => cmd.run(context),
         }
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum DeployCommand {
     /// Propose deployment of IVM bytecode by code/abi hash via governance (build-only; server returns instruction skeleton)
@@ -91,7 +83,6 @@ pub enum DeployCommand {
     /// Audit stored manifests against governance proposals and code storage
     Audit(AuditDeployArgs),
 }
-
 impl Run for DeployCommand {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -101,13 +92,11 @@ impl Run for DeployCommand {
         }
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum ProposalCommand {
     /// Get a governance proposal by id (hex)
     Get(ProposalGetArgs),
 }
-
 impl Run for ProposalCommand {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -115,13 +104,11 @@ impl Run for ProposalCommand {
         }
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum LocksCommand {
     /// Get locks for a referendum id
     Get(LocksGetArgs),
 }
-
 impl Run for LocksCommand {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -129,13 +116,11 @@ impl Run for LocksCommand {
         }
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum ReferendumCommand {
     /// Get a referendum by id
     Get(ReferendumGetArgs),
 }
-
 impl Run for ReferendumCommand {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -143,13 +128,11 @@ impl Run for ReferendumCommand {
         }
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum TallyCommand {
     /// Get a tally snapshot by referendum id
     Get(TallyGetArgs),
 }
-
 impl Run for TallyCommand {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -157,13 +140,11 @@ impl Run for TallyCommand {
         }
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum UnlockCommand {
     /// Show governance unlock sweep stats (expired locks at current height)
     Stats(UnlockStatsArgs),
 }
-
 impl Run for UnlockCommand {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -171,7 +152,6 @@ impl Run for UnlockCommand {
         }
     }
 }
-
 #[derive(clap::Subcommand, Debug)]
 pub enum ProtectedCommand {
     /// Set protected namespaces (custom parameter `gov_protected_namespaces`)
@@ -181,7 +161,6 @@ pub enum ProtectedCommand {
     /// Get protected namespaces (custom parameter `gov_protected_namespaces`)
     Get(ProtectedGetArgs),
 }
-
 impl Run for ProtectedCommand {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
@@ -189,5 +168,37 @@ impl Run for ProtectedCommand {
             ProtectedCommand::Apply(args) => args.run(context),
             ProtectedCommand::Get(args) => args.run(context),
         }
+    }
+}
+
+#[cfg(test)]
+mod cutover_tests {
+    use super::Command;
+    use clap::Parser as _;
+
+    #[derive(clap::Parser, Debug)]
+    struct GovernanceCommandFixture {
+        #[command(subcommand)]
+        command: Command,
+    }
+
+    #[test]
+    fn proposal_backed_finalize_and_enact_commands_are_retired() {
+        for command in ["finalize", "enact"] {
+            let error = GovernanceCommandFixture::try_parse_from(["gov", command])
+                .expect_err("legacy governance command must not parse");
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        }
+    }
+
+    #[test]
+    fn standalone_referendum_vote_command_remains_reachable() {
+        GovernanceCommandFixture::try_parse_from([
+            "gov",
+            "vote",
+            "--referendum-id",
+            "standalone-ref",
+        ])
+        .expect("standalone referendum vote command must remain registered");
     }
 }

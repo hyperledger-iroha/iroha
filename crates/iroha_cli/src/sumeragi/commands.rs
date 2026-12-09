@@ -1,200 +1,153 @@
-use std::path::PathBuf;
-
+//! Typed consensus status and closed evidence audit commands.
+use super::{evidence, status};
+use crate::{Run, RunContext};
 use clap::ValueEnum;
 use eyre::Result;
-
-use crate::{Run, RunContext};
-
-use super::{commit_qc, evidence, rbc, status, telemetry, vrf};
-
 #[derive(clap::Subcommand, Debug)]
 pub enum Command {
-    /// Show consensus status snapshot (leader, `HighestQC`, `LockedQC`)
+    /// Show the consensus status snapshot (round, leader, proxy tail, lock view, heights)
     Status(StatusArgs),
-    /// Show leader index (and PRF context when available)
-    Leader(LeaderArgs),
+    /// Show committed consensus lanes and this node's typed instance status
+    Lanes(LanesArgs),
+    /// Show non-authoritative pipeline, queue, election, and lane diagnostics
+    Diagnostics(DiagnosticsArgs),
     /// Show on-chain Sumeragi parameters snapshot
     Params(ParamsArgs),
-    /// Show current collector indices and peers
-    Collectors(CollectorsArgs),
-    /// Show HighestQC/LockedQC snapshot
-    Qc(QcArgs),
-    /// Show pacemaker timers/config snapshot
-    Pacemaker(PacemakerArgs),
-    /// Show latest per-phase latencies (ms)
-    Phases(PhasesArgs),
-    /// Show aggregated telemetry snapshot (availability, QC, RBC, VRF)
-    Telemetry(TelemetryArgs),
-    /// Evidence helpers (list/count/submit)
+    /// Evidence audit helpers (list/count)
     #[command(subcommand)]
     Evidence(EvidenceCommand),
-    /// RBC helpers (status/sessions)
-    #[command(subcommand)]
-    Rbc(RbcCommand),
-    /// Show VRF penalties for the given epoch
-    VrfPenalties(VrfPenaltiesArgs),
-    /// Show persisted VRF epoch snapshot (seed, participants, penalties)
-    VrfEpoch(VrfEpochArgs),
-    /// Fetch commit QC (if present) for a block hash
-    #[command(subcommand)]
-    CommitQc(CommitQcCommand),
 }
-
-#[derive(clap::Subcommand, Debug)]
-pub enum CommitQcCommand {
-    /// Fetch commit QC (if present) for a block hash
-    Get(CommitQcGetArgs),
-}
-
 #[derive(clap::Subcommand, Debug)]
 pub enum EvidenceCommand {
-    /// List persisted evidence entries
+    /// List committed evidence audit entries
     List(EvidenceListArgs),
     /// Show evidence count
     Count(EvidenceCountArgs),
-    /// Submit hex-encoded evidence payload
-    Submit(EvidenceSubmitArgs),
 }
-
-#[derive(clap::Subcommand, Debug)]
-pub enum RbcCommand {
-    /// Show RBC session/throughput counters
-    Status(RbcStatusArgs),
-    /// Show RBC sessions snapshot
-    Sessions(RbcSessionsArgs),
-}
-
 #[derive(clap::Args, Debug)]
 pub struct StatusArgs {}
-
 #[derive(clap::Args, Debug)]
-pub struct LeaderArgs {}
-
+pub struct LanesArgs {
+    /// Override the configured gateway with an explicitly approved physical-peer Torii URL
+    #[arg(long, value_name = "URL")]
+    pub torii_url: Option<url::Url>,
+}
+#[derive(clap::Args, Debug)]
+pub struct DiagnosticsArgs {}
 #[derive(clap::Args, Debug)]
 pub struct ParamsArgs {}
-
 #[derive(clap::Args, Debug)]
 pub struct EvidenceListArgs {
-    /// Maximum number of entries to return
-    #[arg(long)]
+    /// Maximum number of entries to return (1 through 1000)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000))]
     pub limit: Option<u32>,
-    /// Offset into the evidence list
-    #[arg(long)]
+    /// Offset into the evidence list (0 through 10000)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(..=10_000))]
     pub offset: Option<u32>,
     /// Filter by evidence kind
     #[arg(long, value_enum)]
     pub kind: Option<EvidenceKindArg>,
 }
-
 #[derive(clap::Args, Debug)]
 pub struct EvidenceCountArgs {}
-
-#[derive(clap::Args, Debug)]
-pub struct EvidenceSubmitArgs {
-    /// Hex-encoded Norito evidence payload (0x optional)
-    #[arg(long, conflicts_with = "evidence_hex_file")]
-    pub evidence_hex: Option<String>,
-    /// Path to file containing hex-encoded proof (whitespace ignored)
-    #[arg(long, value_name = "PATH", conflicts_with = "evidence_hex")]
-    pub evidence_hex_file: Option<PathBuf>,
-}
-
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum EvidenceKindArg {
-    DoublePrepare,
-    DoubleCommit,
-    #[value(alias = "invalid-qc")]
-    InvalidQc,
-    InvalidProposal,
+    #[value(name = "NativeSumeragiEvidence")]
+    NativeSumeragiEvidence,
+    /// Recorded SCCP forgery DATA; this command performs no admission verification.
+    #[value(name = "SccpForgeryEvidence")]
+    SccpForgeryEvidence,
 }
-
 impl EvidenceKindArg {
-    pub fn as_str(self) -> &'static str {
+    /// Convert the CLI literal into the closed client query enum.
+    pub const fn into_client(self) -> iroha::client::SumeragiEvidenceKind {
         match self {
-            EvidenceKindArg::DoublePrepare => "DoublePrepare",
-            EvidenceKindArg::DoubleCommit => "DoubleCommit",
-            EvidenceKindArg::InvalidQc => "InvalidQc",
-            EvidenceKindArg::InvalidProposal => "InvalidProposal",
+            EvidenceKindArg::NativeSumeragiEvidence => {
+                iroha::client::SumeragiEvidenceKind::NativeSumeragiEvidence
+            }
+            EvidenceKindArg::SccpForgeryEvidence => {
+                iroha::client::SumeragiEvidenceKind::SccpForgeryEvidence
+            }
         }
     }
 }
-
-#[derive(clap::Args, Debug)]
-pub struct CollectorsArgs {}
-
-#[derive(clap::Args, Debug)]
-pub struct QcArgs {}
-
-#[derive(clap::Args, Debug)]
-pub struct PacemakerArgs {}
-
-#[derive(clap::Args, Debug)]
-pub struct PhasesArgs {}
-
-#[derive(clap::Args, Debug)]
-pub struct TelemetryArgs {}
-
-#[derive(clap::Args, Debug)]
-pub struct RbcStatusArgs {}
-
-#[derive(clap::Args, Debug)]
-pub struct RbcSessionsArgs {}
-
-#[derive(clap::Args, Debug)]
-pub struct VrfPenaltiesArgs {
-    /// Epoch index (decimal or 0x-prefixed hex)
-    #[arg(long, value_name = "EPOCH")]
-    pub epoch: String,
-}
-
-#[derive(clap::Args, Debug)]
-pub struct VrfEpochArgs {
-    /// Epoch index (decimal or 0x-prefixed hex)
-    #[arg(long, value_name = "EPOCH")]
-    pub epoch: String,
-}
-
-#[derive(clap::Args, Debug)]
-pub struct CommitQcGetArgs {
-    /// Block hash for which the commit QC should be fetched
-    #[arg(long)]
-    pub hash: String,
-}
-
 impl Run for Command {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
             Command::Status(args) => status::status(context, args),
-            Command::Leader(args) => status::leader(context, args),
+            Command::Lanes(args) => status::lanes(context, args),
+            Command::Diagnostics(args) => status::diagnostics(context, args),
             Command::Params(args) => status::params(context, args),
-            Command::Collectors(args) => status::collectors(context, args),
-            Command::Qc(args) => status::qc(context, args),
-            Command::Pacemaker(args) => telemetry::pacemaker(context, args),
-            Command::Phases(args) => telemetry::phases(context, args),
-            Command::Telemetry(args) => telemetry::telemetry(context, args),
             Command::Evidence(cmd) => cmd.run(context),
-            Command::Rbc(cmd) => rbc::run(context, cmd),
-            Command::VrfPenalties(args) => vrf::penalties(context, args),
-            Command::VrfEpoch(args) => vrf::epoch(context, args),
-            Command::CommitQc(cmd) => cmd.run(context),
         }
     }
 }
-
-impl Run for CommitQcCommand {
-    fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
-        match self {
-            CommitQcCommand::Get(args) => commit_qc::get(context, args),
-        }
-    }
-}
-
 impl Run for EvidenceCommand {
     fn run<C: RunContext>(self, context: &mut C) -> Result<()> {
         match self {
             EvidenceCommand::List(args) => evidence::list(context, args),
             EvidenceCommand::Count(args) => evidence::count(context, args),
-            EvidenceCommand::Submit(args) => evidence::submit(context, args),
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::{Command, EvidenceKindArg};
+    use clap::{Parser as _, ValueEnum as _};
+
+    #[derive(clap::Parser, Debug)]
+    struct SumeragiCommandFixture {
+        #[command(subcommand)]
+        command: Command,
+    }
+
+    #[test]
+    fn retired_operator_commands_do_not_parse() {
+        for command in ["vrf-penalties", "vrf-epoch", "pacemaker"] {
+            let error =
+                SumeragiCommandFixture::try_parse_from(["sumeragi", command, "--epoch", "1"])
+                    .expect_err("retired operator command must not parse");
+            assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
+        }
+        assert!(SumeragiCommandFixture::try_parse_from(["sumeragi", "status"]).is_ok());
+    }
+
+    #[test]
+    fn evidence_kind_filter_maps_to_the_current_wire_name() {
+        let cases = [
+            (
+                EvidenceKindArg::NativeSumeragiEvidence,
+                "NativeSumeragiEvidence",
+            ),
+            (EvidenceKindArg::SccpForgeryEvidence, "SccpForgeryEvidence"),
+        ];
+        for (kind, expected) in cases {
+            assert_eq!(kind.into_client().as_str(), expected);
+            assert_eq!(
+                kind.to_possible_value()
+                    .expect("evidence kind must have a CLI value")
+                    .get_name(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn evidence_pagination_arguments_enforce_the_server_bounds() {
+        for args in [
+            ["sumeragi", "evidence", "list", "--limit", "0"],
+            ["sumeragi", "evidence", "list", "--limit", "1001"],
+            ["sumeragi", "evidence", "list", "--offset", "10001"],
+        ] {
+            let error = SumeragiCommandFixture::try_parse_from(args)
+                .expect_err("out-of-range evidence pagination must fail locally");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ValueValidation);
+        }
+        assert!(
+            SumeragiCommandFixture::try_parse_from([
+                "sumeragi", "evidence", "list", "--limit", "1000", "--offset", "10000",
+            ])
+            .is_ok()
+        );
     }
 }

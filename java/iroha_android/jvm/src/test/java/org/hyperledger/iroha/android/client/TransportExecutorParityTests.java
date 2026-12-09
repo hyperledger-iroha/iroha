@@ -10,6 +10,7 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -73,6 +74,10 @@ public final class TransportExecutorParityTests {
         assert okHttpResponse.statusCode() == jdkResponse.statusCode() : "status codes should match";
         assert Arrays.equals(okHttpResponse.body(), jdkResponse.body()) : "bodies should match";
         assert "pong".equals(new String(okHttpResponse.body(), StandardCharsets.UTF_8));
+        assert uri.equals(okHttpResponse.finalUri()) : "OkHttp final URI should match the request";
+        assert uri.equals(jdkResponse.finalUri()) : "JDK final URI should match the request";
+        assert !okHttpResponse.redirected() : "OkHttp response should be unredirected";
+        assert !jdkResponse.redirected() : "JDK response should be unredirected";
       } finally {
         okHttp.shutdown();
       }
@@ -96,6 +101,99 @@ public final class TransportExecutorParityTests {
 
       assert response.statusCode() == 200 : "expected 200";
       assert body.contains("data: ok") : "expected streaming body";
+    }
+  }
+
+  @Test
+  public void jdkExecutorAcceptsBodyAtConfiguredLimit() throws Exception {
+    try (MockWebServer server = new MockWebServer()) {
+      server.enqueue(new MockResponse().setResponseCode(200).setBody("12345678"));
+      server.start(InetAddress.getByName("127.0.0.1"), 0);
+
+      final TransportRequest request =
+          TransportRequest.builder()
+              .setMethod("GET")
+              .setUri(server.url("/exact").uri())
+              .setHeaders(Map.of())
+              .setMaximumResponseBytes(8L)
+              .build();
+      final TransportResponse response =
+          new JavaHttpExecutor(JDK_CLIENT).execute(request).get(5, TimeUnit.SECONDS);
+
+      assert Arrays.equals("12345678".getBytes(StandardCharsets.UTF_8), response.body())
+          : "exact-limit response should be accepted";
+    }
+  }
+
+  @Test
+  public void jdkExecutorRejectsRedirectFollowingClientBeforeOneShotDispatch() throws Exception {
+    try (MockWebServer server = new MockWebServer()) {
+      server.start(InetAddress.getByName("127.0.0.1"), 0);
+      final java.net.http.HttpClient unsafeClient =
+          java.net.http.HttpClient.newBuilder()
+              .followRedirects(java.net.http.HttpClient.Redirect.ALWAYS)
+              .build();
+      final TransportRequest request =
+          TransportRequest.builder()
+              .setMethod("POST")
+              .setUri(server.url("/signed").uri())
+              .setBody("signed-bytes".getBytes(StandardCharsets.UTF_8))
+              .build();
+
+      try {
+        new JavaHttpExecutor(unsafeClient).execute(request);
+        throw new AssertionError("redirect-following client must be rejected");
+      } catch (final IllegalArgumentException expected) {
+        assert expected.getMessage().contains("redirects disabled");
+      }
+      assert server.getRequestCount() == 0 : "unsafe client must fail before network dispatch";
+    }
+  }
+
+  @Test
+  public void jdkExecutorRejectsChunkedBodyAboveConfiguredLimit() throws Exception {
+    try (MockWebServer server = new MockWebServer()) {
+      server.enqueue(
+          new MockResponse().setResponseCode(500).setChunkedBody("123456789", 3));
+      server.start(InetAddress.getByName("127.0.0.1"), 0);
+
+      final TransportRequest request =
+          TransportRequest.builder()
+              .setMethod("GET")
+              .setUri(server.url("/overflow").uri())
+              .setHeaders(Map.of())
+              .setMaximumResponseBytes(8L)
+              .build();
+      try {
+        new JavaHttpExecutor(JDK_CLIENT).execute(request).get(5, TimeUnit.SECONDS);
+        throw new AssertionError("oversized chunked response should be rejected");
+      } catch (final ExecutionException expected) {
+        assert hasCauseMessage(expected, "body exceeds the 8-byte limit")
+            : "expected bounded-reader failure";
+      }
+    }
+  }
+
+  @Test
+  public void jdkExecutorRejectsDeclaredBodyAbovePerRequestLimit() throws Exception {
+    try (MockWebServer server = new MockWebServer()) {
+      server.enqueue(new MockResponse().setResponseCode(500).setBody("123456789"));
+      server.start(InetAddress.getByName("127.0.0.1"), 0);
+
+      final TransportRequest request =
+          TransportRequest.builder()
+              .setMethod("GET")
+              .setUri(server.url("/declared-overflow").uri())
+              .setHeaders(Map.of())
+              .setMaximumResponseBytes(8L)
+              .build();
+      try {
+        new JavaHttpExecutor(JDK_CLIENT).execute(request).get(5, TimeUnit.SECONDS);
+        throw new AssertionError("declared oversized response should be rejected");
+      } catch (final ExecutionException expected) {
+        assert hasCauseMessage(expected, "Content-Length 9 exceeds the 8-byte limit")
+            : "expected declared-length precheck failure";
+      }
     }
   }
 
@@ -137,7 +235,9 @@ public final class TransportExecutorParityTests {
                         response.code(),
                         responseBody,
                         response.message(),
-                        response.headers().toMultimap()));
+                        response.headers().toMultimap(),
+                        response.request().url().uri(),
+                        response.priorResponse() != null));
               } catch (final IOException e) {
                 future.completeExceptionally(e);
               }
@@ -183,5 +283,16 @@ public final class TransportExecutorParityTests {
       }
       return output.toString(StandardCharsets.UTF_8);
     }
+  }
+
+  private static boolean hasCauseMessage(final Throwable failure, final String fragment) {
+    Throwable current = failure;
+    while (current != null) {
+      if (current.getMessage() != null && current.getMessage().contains(fragment)) {
+        return true;
+      }
+      current = current.getCause();
+    }
+    return false;
   }
 }

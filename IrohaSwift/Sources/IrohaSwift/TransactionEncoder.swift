@@ -1,10 +1,9 @@
 import Foundation
 
 public enum TransactionInputError: Error, LocalizedError, Equatable {
-    case emptyChainId
-    case invalidChainId(String)
     case emptyAccountId(field: String)
     case malformedAccountId(field: String, value: String)
+    case accountChainDiscriminantMismatch(field: String, expected: UInt16, actual: UInt16)
     case emptyRwaId(field: String)
     case malformedRwaId(field: String, value: String)
     case emptyAssetDefinitionId
@@ -15,18 +14,21 @@ public enum TransactionInputError: Error, LocalizedError, Equatable {
     case malformedLabel(field: String, value: String)
     case emptyAssetId
     case malformedAssetId(String)
+    case invalidGovernanceAbiVersion(UInt16)
+    case invalidGovernanceHashLength(field: String, actual: Int)
+    case invalidGovernanceManifestProvenance(field: String)
+    case invalidGovernanceSelector(field: String, value: String)
+    case governanceOwnerMustEqualAuthority
     case invalidZkBallotPublicInputs(String)
 
     public var errorDescription: String? {
         switch self {
-        case .emptyChainId:
-            return "Chain id must not be empty."
-        case let .invalidChainId(value):
-            return "Chain id must not contain whitespace characters (received '\(value)')."
         case let .emptyAccountId(field):
             return "Account id for \(field) must not be empty."
         case let .malformedAccountId(field, value):
             return "Account id for \(field) must be a canonical bare I105 literal with no whitespace (received '\(value)')."
+        case let .accountChainDiscriminantMismatch(field, expected, actual):
+            return "Account id for \(field) must use chain discriminant \(expected) (received \(actual))."
         case let .emptyRwaId(field):
             return "RWA id for \(field) must not be empty."
         case let .malformedRwaId(field, value):
@@ -34,7 +36,7 @@ public enum TransactionInputError: Error, LocalizedError, Equatable {
         case .emptyAssetDefinitionId:
             return "Asset definition id must not be empty."
         case let .malformedAssetDefinitionId(value):
-            return "Asset definition id must use canonical unprefixed Base58 form (received '\(value)')."
+            return "Asset definition id must use canonical unprefixed Base58 form with optional canonical #dataspace:<id> suffix (received '\(value)')."
         case let .emptyDomainId(field):
             return "Domain id for \(field) must not be empty."
         case let .malformedDomainId(field, value):
@@ -47,10 +49,46 @@ public enum TransactionInputError: Error, LocalizedError, Equatable {
             return "Asset id must not be empty."
         case let .malformedAssetId(value):
             return "Asset id must use canonical unprefixed Base58 form with no whitespace (received '\(value)')."
+        case let .invalidGovernanceAbiVersion(value):
+            return "Governance ABI version must be exactly 1 in the first release (received \(value))."
+        case let .invalidGovernanceHashLength(field, actual):
+            return "Governance \(field) must contain exactly 32 bytes (received \(actual))."
+        case let .invalidGovernanceManifestProvenance(field):
+            return "Governance manifest provenance \(field) must be an exact non-empty string."
+        case let .invalidGovernanceSelector(field, value):
+            return "Governance selector for \(field) must be 1...128 RFC 3986 unreserved ASCII bytes and must not start with a dot (received '\(value)')."
+        case .governanceOwnerMustEqualAuthority:
+            return "A public conviction update must be owned by its transaction authority."
         case let .invalidZkBallotPublicInputs(reason):
             return "Governance ZK public inputs are invalid: \(reason)"
         }
     }
+}
+
+/// Canonicalizes one explicit `DomainId` label without attaching domain state
+/// to an account address.
+func canonicalizeDomainIdLabel(_ raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty,
+          trimmed == raw,
+          trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+          !trimmed.contains("@"),
+          !trimmed.contains("#"),
+          !trimmed.contains("$") else {
+        return nil
+    }
+    let lowered = trimmed.lowercased()
+    for scalar in lowered.unicodeScalars {
+        guard scalar.isASCII else {
+            return nil
+        }
+        let value = scalar.value
+        let isAlphaNum = (value >= 48 && value <= 57) || (value >= 97 && value <= 122)
+        if !isAlphaNum && value != 45 && value != 95 && value != 46 {
+            return nil
+        }
+    }
+    return lowered
 }
 
 struct TransactionInputValidator {
@@ -60,152 +98,221 @@ struct TransactionInputValidator {
     }
 
     struct ValidatedIds {
-        let chainId: String
+        let networkId: NetworkId
         let authorityId: String
         let assetDefinitionId: String?
         let accountIds: [String: String]
     }
 
-    static func validate(chainId: String,
+    static func validate(networkId: NetworkId,
                          authorityId: String,
                          assetDefinitionId: String? = nil,
                          accountIds: [NamedAccountId] = []) throws -> ValidatedIds {
-        let sanitizedChainId = try sanitizeChainId(chainId)
         let sanitizedAuthority = try sanitizeAccountId(authorityId, field: "authority")
         var sanitizedAccounts: [String: String] = [:]
         for account in accountIds {
             sanitizedAccounts[account.field] = try sanitizeAccountId(account.value, field: account.field)
         }
         let sanitizedAssetDefinitionId = try assetDefinitionId.map { try sanitizeAssetDefinitionId($0) }
-        return ValidatedIds(chainId: sanitizedChainId,
+        return ValidatedIds(networkId: networkId,
                             authorityId: sanitizedAuthority,
                             assetDefinitionId: sanitizedAssetDefinitionId,
                             accountIds: sanitizedAccounts)
     }
 
-    private static func sanitizeChainId(_ chainId: String) throws -> String {
-        let trimmed = chainId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw TransactionInputError.emptyChainId
+    static func validateSameChainDiscriminant(authority: String, account: String, field: String) throws {
+        let expected = try AccountAddress.inspectI105NetworkPrefix(authority).chainDiscriminant
+        let actual = try AccountAddress.inspectI105NetworkPrefix(account).chainDiscriminant
+        guard expected == actual else {
+            throw TransactionInputError.accountChainDiscriminantMismatch(
+                field: field, expected: expected, actual: actual
+            )
         }
-        if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
-            throw TransactionInputError.invalidChainId(trimmed)
+    }
+
+    static func sanitizeGovernanceSelector(_ value: String, field: String) throws -> String {
+        guard GovernanceSelectorV1.isValid(value) else {
+            throw TransactionInputError.invalidGovernanceSelector(field: field, value: value)
         }
-        return trimmed
+        return value
     }
 
     static func sanitizeAccountId(_ accountId: String, field: String) throws -> String {
-        let trimmed = accountId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw TransactionInputError.emptyAccountId(field: field)
+        let checked = try requireExactNonEmpty(
+            accountId,
+            empty: .emptyAccountId(field: field),
+            invalid: { .malformedAccountId(field: field, value: $0) }
+        )
+        if checked.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
+            throw TransactionInputError.malformedAccountId(field: field, value: checked)
         }
-        if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
-            throw TransactionInputError.malformedAccountId(field: field, value: trimmed)
-        }
-        if trimmed.contains("@") || trimmed.contains("#") || trimmed.contains("$") {
-            throw TransactionInputError.malformedAccountId(field: field, value: trimmed)
+        if checked.contains("@") || checked.contains("#") || checked.contains("$") {
+            throw TransactionInputError.malformedAccountId(field: field, value: checked)
         }
         do {
-            let address = try AccountAddress.parseEncodedSwiftOnly(trimmed, expectedPrefix: nil)
-            return try address.toI105(networkPrefix: AccountId.defaultNetworkPrefix)
+            let prefix = try AccountAddress.inspectI105NetworkPrefix(checked).chainDiscriminant
+            let address = try AccountAddress.parseCanonicalI105(
+                checked,
+                expectedPrefix: prefix
+            )
+            let canonical = try address.toI105(networkPrefix: prefix)
+            guard canonical.utf8.elementsEqual(checked.utf8) else {
+                throw TransactionInputError.malformedAccountId(field: field, value: checked)
+            }
+            return canonical
+        } catch AccountAddressError.nativeBridgeUnavailable {
+            throw SwiftTransactionEncoderError.nativeBridgeUnavailable
         } catch {
-            throw TransactionInputError.malformedAccountId(field: field, value: trimmed)
+            throw TransactionInputError.malformedAccountId(field: field, value: checked)
         }
     }
 
     static func sanitizeRwaId(_ rwaId: String, field: String) throws -> String {
-        let trimmed = rwaId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw TransactionInputError.emptyRwaId(field: field)
+        let checked = try requireExactNonEmpty(
+            rwaId,
+            empty: .emptyRwaId(field: field),
+            invalid: { .malformedRwaId(field: field, value: $0) }
+        )
+        if checked.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
+            throw TransactionInputError.malformedRwaId(field: field, value: checked)
         }
-        if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
-            throw TransactionInputError.malformedRwaId(field: field, value: trimmed)
-        }
-        let parts = trimmed.split(separator: "$", omittingEmptySubsequences: false)
+        let parts = checked.split(separator: "$", omittingEmptySubsequences: false)
         guard parts.count == 2 else {
-            throw TransactionInputError.malformedRwaId(field: field, value: trimmed)
+            throw TransactionInputError.malformedRwaId(field: field, value: checked)
         }
         let hashPart = String(parts[0])
         let domainPart = String(parts[1])
         let hexScalars = CharacterSet(charactersIn: "0123456789abcdefABCDEF")
         guard hashPart.count == 64, hashPart.unicodeScalars.allSatisfy({ hexScalars.contains($0) }) else {
-            throw TransactionInputError.malformedRwaId(field: field, value: trimmed)
+            throw TransactionInputError.malformedRwaId(field: field, value: checked)
         }
         let sanitizedDomain = try sanitizeDomainId(domainPart, field: field)
         return "\(hashPart.lowercased())$\(sanitizedDomain)"
     }
 
     private static func sanitizeAssetDefinitionId(_ assetDefinitionId: String) throws -> String {
-        let trimmed = assetDefinitionId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw TransactionInputError.emptyAssetDefinitionId
+        let checked = try requireExactNonEmpty(
+            assetDefinitionId,
+            empty: .emptyAssetDefinitionId,
+            invalid: { .malformedAssetDefinitionId($0) }
+        )
+        if checked.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
+            throw TransactionInputError.malformedAssetDefinitionId(checked)
         }
-        if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
-            throw TransactionInputError.malformedAssetDefinitionId(trimmed)
+        let definitionLiteral: String
+        let scopeSuffix: String
+        if let (definition, scope) = parseAssetBalanceScopeSuffix(checked) {
+            definitionLiteral = definition
+            scopeSuffix = scope
+        } else {
+            definitionLiteral = checked
+            scopeSuffix = ""
         }
-        guard AssetDefinitionAddress.looksCanonical(trimmed) else {
-            throw TransactionInputError.malformedAssetDefinitionId(trimmed)
+        guard AssetDefinitionAddress.looksCanonical(definitionLiteral) else {
+            throw TransactionInputError.malformedAssetDefinitionId(checked)
         }
-        if NoritoNativeBridge.shared.blake3Hash(data: Data()) != nil,
-           AssetDefinitionAddress.decode(trimmed) == nil {
-            throw TransactionInputError.malformedAssetDefinitionId(trimmed)
+        if AssetDefinitionAddress.decode(definitionLiteral) == nil {
+            throw TransactionInputError.malformedAssetDefinitionId(checked)
         }
-        return trimmed
+        return definitionLiteral + scopeSuffix
+    }
+
+    private static func parseAssetBalanceScopeSuffix(_ value: String) -> (String, String)? {
+        guard value.contains("#") else {
+            return nil
+        }
+        let marker = "#dataspace:"
+        guard let markerRange = value.range(of: marker) else {
+            return ("", "")
+        }
+        let definition = String(value[..<markerRange.lowerBound])
+        let rawDataspaceId = String(value[markerRange.upperBound...])
+        guard !definition.isEmpty,
+              !rawDataspaceId.contains("#"),
+              isCanonicalUnsignedDecimal(rawDataspaceId),
+              let dataspaceId = UInt64(rawDataspaceId) else {
+            return ("", "")
+        }
+        return (definition, "\(marker)\(dataspaceId)")
+    }
+
+    private static func isCanonicalUnsignedDecimal(_ value: String) -> Bool {
+        guard !value.isEmpty,
+              value == "0" || !value.hasPrefix("0") else {
+            return false
+        }
+        return value.unicodeScalars.allSatisfy { scalar in
+            scalar.value >= 48 && scalar.value <= 57
+        }
     }
 
     static func sanitizeDomainId(_ domainId: String, field: String) throws -> String {
-        let trimmed = domainId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw TransactionInputError.emptyDomainId(field: field)
-        }
-        if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
-            || trimmed.contains("@")
-            || trimmed.contains("#")
-            || trimmed.contains("$")
+        let checked = try requireExactNonEmpty(
+            domainId,
+            empty: .emptyDomainId(field: field),
+            invalid: { .malformedDomainId(field: field, value: $0) }
+        )
+        if checked.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
+            || checked.contains("@")
+            || checked.contains("#")
+            || checked.contains("$")
         {
-            throw TransactionInputError.malformedDomainId(field: field, value: trimmed)
+            throw TransactionInputError.malformedDomainId(field: field, value: checked)
         }
-        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        let parts = checked.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 2,
               !parts[0].isEmpty,
               !parts[1].isEmpty
         else {
-            throw TransactionInputError.malformedDomainId(field: field, value: trimmed)
+            throw TransactionInputError.malformedDomainId(field: field, value: checked)
         }
-        do {
-            let name = try AccountAddress.canonicalizeDomainLabel(String(parts[0]))
-            let dataspace = try AccountAddress.canonicalizeDomainLabel(String(parts[1]))
-            return "\(name).\(dataspace)"
-        } catch {
-            throw TransactionInputError.malformedDomainId(field: field, value: trimmed)
+        guard let name = canonicalizeDomainIdLabel(String(parts[0])),
+              let dataspace = canonicalizeDomainIdLabel(String(parts[1])) else {
+            throw TransactionInputError.malformedDomainId(field: field, value: checked)
         }
+        return "\(name).\(dataspace)"
     }
 
     static func sanitizeLabel(_ label: String, field: String) throws -> String {
-        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw TransactionInputError.emptyLabel(field: field)
-        }
-        if trimmed.count > 32 || trimmed != trimmed.lowercased() {
-            throw TransactionInputError.malformedLabel(field: field, value: trimmed)
+        let checked = try requireExactNonEmpty(
+            label,
+            empty: .emptyLabel(field: field),
+            invalid: { .malformedLabel(field: field, value: $0) }
+        )
+        if checked.count > 32 || checked != checked.lowercased() {
+            throw TransactionInputError.malformedLabel(field: field, value: checked)
         }
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789_-")
-        if trimmed.unicodeScalars.contains(where: { !allowed.contains($0) }) {
-            throw TransactionInputError.malformedLabel(field: field, value: trimmed)
+        if checked.unicodeScalars.contains(where: { !allowed.contains($0) }) {
+            throw TransactionInputError.malformedLabel(field: field, value: checked)
         }
-        return trimmed
+        return checked
     }
 
     private static func sanitizeAssetId(_ assetId: String) throws -> String {
-        let trimmed = assetId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw TransactionInputError.emptyAssetId
-        }
+        let checked = try requireExactNonEmpty(
+            assetId,
+            empty: .emptyAssetId,
+            invalid: { .malformedAssetId($0) }
+        )
         do {
-            return try sanitizeAssetDefinitionId(trimmed)
+            return try sanitizeAssetDefinitionId(checked)
         } catch {
-            throw TransactionInputError.malformedAssetId(trimmed)
+            throw TransactionInputError.malformedAssetId(checked)
         }
+    }
+
+    private static func requireExactNonEmpty(_ value: String,
+                                             empty: TransactionInputError,
+                                             invalid: (String) -> TransactionInputError) throws -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw empty
+        }
+        guard trimmed == value else {
+            throw invalid(value)
+        }
+        return value
     }
 
     static func sanitizeMetadataTarget(_ target: MetadataTarget) throws -> MetadataTarget {
@@ -234,6 +341,7 @@ enum SwiftTransactionEncoderError: Error, LocalizedError, Sendable {
     case nativeBridgeError(NativeBridgeError)
     case unsupportedSigningAlgorithm(SigningAlgorithm)
     case invalidClaimIdentifierReceipt(String)
+    case invalidInput(String)
     case invalidNativeSignedTransaction(String)
 
     public var errorDescription: String? {
@@ -248,73 +356,11 @@ enum SwiftTransactionEncoderError: Error, LocalizedError, Sendable {
             return "Signing algorithm \(algorithm) is not supported by this encoder."
         case let .invalidClaimIdentifierReceipt(reason):
             return "ClaimIdentifier receipt is invalid: \(reason)"
+        case let .invalidInput(reason):
+            return "Transaction input is invalid: \(reason)"
         case let .invalidNativeSignedTransaction(reason):
             return "Native signed transaction is invalid: \(reason)"
         }
-    }
-}
-
-private struct NativeClaimIdentifierExecutionEnvelope: Encodable, Sendable {
-    let programId: String
-    let programDigest: String
-    let backend: String
-    let verificationMode: String
-    let outputHash: String
-    let associatedDataHash: String
-    let executedAtMs: UInt64
-    let expiresAtMs: UInt64?
-
-    private enum CodingKeys: String, CodingKey {
-        case programId = "program_id"
-        case programDigest = "program_digest"
-        case backend
-        case verificationMode = "verification_mode"
-        case outputHash = "output_hash"
-        case associatedDataHash = "associated_data_hash"
-        case executedAtMs = "executed_at_ms"
-        case expiresAtMs = "expires_at_ms"
-    }
-}
-
-private struct NativeClaimIdentifierPayloadEnvelope: Encodable, Sendable {
-    let policyId: String
-    let execution: NativeClaimIdentifierExecutionEnvelope
-    let opaqueId: String
-    let receiptHash: String
-    let uaid: String
-    let accountId: String
-
-    private enum CodingKeys: String, CodingKey {
-        case policyId = "policy_id"
-        case execution
-        case opaqueId = "opaque_id"
-        case receiptHash = "receipt_hash"
-        case uaid
-        case accountId = "account_id"
-    }
-}
-
-private struct NativeClaimIdentifierAttestationEnvelope: Encodable, Sendable {
-    let kind: String
-    let signature: String?
-    let proofBackend: String?
-    let proofB64: String?
-
-    private enum CodingKeys: String, CodingKey {
-        case kind
-        case signature
-        case proofBackend = "proof_backend"
-        case proofB64 = "proof_b64"
-    }
-}
-
-private struct NativeClaimIdentifierReceiptEnvelope: Encodable, Sendable {
-    let payload: NativeClaimIdentifierPayloadEnvelope
-    let attestation: NativeClaimIdentifierAttestationEnvelope
-
-    private enum CodingKeys: String, CodingKey {
-        case payload
-        case attestation
     }
 }
 
@@ -326,169 +372,493 @@ private func encodeVersionedSignedTransaction(_ signedTransaction: Data) -> Data
     return bytes
 }
 
-private func encodeNativeClaimIdentifierReceiptJSON(
-    _ receipt: ToriiIdentifierResolutionReceipt
-) throws -> Data {
+func encodeNativeClaimIdentifierReceiptJSON(_ receipt: ToriiIdentifierResolutionReceipt) throws -> Data {
     do {
         _ = try ToriiIdentifierReceiptCanonicalEncoder.canonicalPayloadBytes(for: receipt)
+        try receipt.requireCurrentOwnerScope()
+        return try JSONEncoder().encode(receipt)
     } catch let ToriiClientError.invalidPayload(message) {
         throw SwiftTransactionEncoderError.invalidClaimIdentifierReceipt(message)
     }
-    let execution = receipt.payload.execution
-
-    let payload = NativeClaimIdentifierPayloadEnvelope(
-        policyId: receipt.payload.policyId,
-        execution: NativeClaimIdentifierExecutionEnvelope(
-            programId: execution.programId,
-            programDigest: execution.programDigest,
-            backend: execution.backend,
-            verificationMode: execution.verificationMode,
-            outputHash: execution.outputHash,
-            associatedDataHash: execution.associatedDataHash,
-            executedAtMs: execution.executedAtMs,
-            expiresAtMs: execution.expiresAtMs
-        ),
-        opaqueId: receipt.payload.opaqueId,
-        receiptHash: receipt.payload.receiptHash,
-        uaid: receipt.payload.uaid,
-        accountId: receipt.payload.accountId
-    )
-    let attestation = NativeClaimIdentifierAttestationEnvelope(
-        kind: receipt.attestation.kind,
-        signature: receipt.attestation.signature,
-        proofBackend: receipt.attestation.proofBackend,
-        proofB64: receipt.attestation.proofB64
-    )
-    return try JSONEncoder().encode(
-        NativeClaimIdentifierReceiptEnvelope(
-            payload: payload,
-            attestation: attestation
-        )
-    )
 }
 
-private enum SetPrimaryAccountAliasSwiftNoritoEncoder {
-    private static let instructionWireName = "identity::SetPrimaryAccountAlias"
-    private static let instructionTypeName = "iroha_data_model::isi::domain_link::SetPrimaryAccountAlias"
-
-    static func encode(chainId: String,
-                       authority: String,
-                       creationTimeMs: UInt64,
-                       ttlMs: UInt64?,
-                       accountId: String,
-                       aliasDomain: String?,
-                       aliasDataspaceId: UInt64,
-                       alias: String,
-                       signingKey: SigningKey) throws -> SignedTransactionEnvelope {
-        let instructionPayload = try encodeInstruction(
-            accountId: accountId,
-            aliasDomain: aliasDomain,
-            aliasDataspaceId: aliasDataspaceId,
-            alias: alias
-        )
-        let transactionPayload = try encodeTransactionPayload(
-            chainId: chainId,
-            authority: authority,
-            creationTimeMs: creationTimeMs,
-            ttlMs: ttlMs,
-            instructionPayload: instructionPayload
-        )
-        let signature = try signingKey.sign(IrohaHash.hash(transactionPayload))
-        let signedTransaction = encodeSignedTransaction(
-            signature: signature,
-            transactionPayload: transactionPayload
-        )
-        let transactionHash = IrohaHash.hash(encodeTransactionEntrypoint(signedTransaction))
-        let norito = encodeVersionedSignedTransaction(signedTransaction)
-        return SignedTransactionEnvelope(
-            norito: norito,
-            signedTransaction: signedTransaction,
-            payload: nil,
-            transactionHash: transactionHash
-        )
-    }
-
-    private static func encodeInstruction(
-        accountId: String,
-        aliasDomain: String?,
-        aliasDataspaceId: UInt64,
-        alias: String
+enum SingleInstructionSwiftNoritoEncoder {
+    static func executableBatchPayload(
+        networkId: NetworkId,
+        authority: String,
+        creationTimeMs: UInt64,
+        ttlMs: UInt64?,
+        nonce: UInt32?,
+        entries: [TransactionBatchEntry],
+        feePayment: FeePaymentIntent,
+        metadata: [String: ToriiJSONValue]
     ) throws -> Data {
-        let accountPayload = try OfflineNorito.encodeAccountId(accountId)
-        let accountAliasPayload = try encodeAccountAlias(
-            aliasDomain: aliasDomain,
-            aliasDataspaceId: aliasDataspaceId,
-            alias: alias
+        guard !entries.isEmpty else {
+            throw ExecutableBatchInputError.emptyBatch
+        }
+        let resolvedTtlMs = ttlMs ?? 100_000
+        guard resolvedTtlMs != 0 else {
+            throw ExecutableBatchInputError.zeroTimeToLive
+        }
+        guard nonce != 0 else {
+            throw ExecutableBatchInputError.zeroNonce
+        }
+        if entries.contains(where: {
+            if case .contractCall = $0 { return true }
+            return false
+        }), feePayment.gasLimit == nil {
+            throw ExecutableBatchInputError.missingGasLimit
+        }
+        let ids = try TransactionInputValidator.validate(
+            networkId: networkId,
+            authorityId: authority
         )
-
-        var instructionPayload = OfflineNoritoWriter()
-        instructionPayload.writeField(accountPayload)
-        instructionPayload.writeField(try OfflineNorito.encodeOption(accountAliasPayload, encode: { $0 }))
-        instructionPayload.writeField(encodeNoneOption())
-
-        let framedInstruction = noritoEncode(typeName: instructionTypeName, payload: instructionPayload.data, flags: 0)
-        var wireInstruction = OfflineNoritoWriter()
-        wireInstruction.writeField(OfflineNorito.encodeString(instructionWireName))
-        wireInstruction.writeField(OfflineNorito.encodeBytesVec(framedInstruction))
-        return wireInstruction.data
+        let executable = try encodeBatchExecutable(entries, expectedNetworkId: networkId)
+        return try encodeTransactionPayloadFields(
+            networkId: ids.networkId,
+            authorityId: ids.authorityId,
+            creationTimeMs: creationTimeMs,
+            executable: executable,
+            ttlMs: resolvedTtlMs,
+            nonce: nonce,
+            feePayment: feePayment,
+            metadata: metadata,
+            layout: .compact
+        )
     }
 
-    private static func encodeAccountAlias(aliasDomain: String?, aliasDataspaceId: UInt64, alias: String) throws -> Data {
-        var payload = OfflineNoritoWriter()
-        payload.writeField(OfflineNorito.encodeString(alias))
-        payload.writeField(try OfflineNorito.encodeOption(aliasDomain, encode: OfflineNorito.encodeString))
-        payload.writeField(OfflineNorito.encodeUInt64(aliasDataspaceId))
-        return payload.data
+    /// `TransactionPayload` in `layout` around an executable that is already
+    /// decoded to its instruction pairs.
+    ///
+    /// `.compact` produces the payload of the current transaction wire. `.dense`
+    /// produces the dense payload (`norito.md`, "Dense layout"); the caller owns
+    /// the choice and it is never inferred from bytes.
+    ///
+    /// TODO(dense-activation): no ledger definition or signed-transaction wire
+    /// version selects the dense layout yet, so no public builder passes it.
+    static func transactionPayload(
+        networkId: NetworkId,
+        authority: String,
+        creationTimeMs: UInt64,
+        ttlMs: UInt64?,
+        nonce: UInt32?,
+        executable: TransactionExecutableWire,
+        feePayment: FeePaymentIntent,
+        metadata: [String: ToriiJSONValue],
+        layout: NoritoWireLayout
+    ) throws -> Data {
+        guard !executable.isEmpty else { throw ExecutableBatchInputError.emptyBatch }
+        if let ttlMs, ttlMs == 0 { throw ExecutableBatchInputError.zeroTimeToLive }
+        if let nonce, nonce == 0 { throw ExecutableBatchInputError.zeroNonce }
+        if executable.requiresGasLimit, feePayment.gasLimit == nil {
+            throw ExecutableBatchInputError.missingGasLimit
+        }
+        // Privacy instructions carry admission evidence and are built only
+        // through `TransactionInstructionFrame`. This path takes opaque pairs,
+        // so it refuses the whole privacy wire namespace.
+        guard !executable.instructionWireNames.contains(where: {
+            $0.hasPrefix(admissionGatedWirePrefix)
+        }) else {
+            throw SwiftTransactionEncoderError.invalidInput(
+                "privacy instructions are built only through their admitted instruction frames"
+            )
+        }
+        let ids = try TransactionInputValidator.validate(
+            networkId: networkId,
+            authorityId: authority
+        )
+        return try encodeTransactionPayloadFields(
+            networkId: ids.networkId,
+            authorityId: ids.authorityId,
+            creationTimeMs: creationTimeMs,
+            executable: try executable.encode(layout: layout),
+            ttlMs: ttlMs,
+            nonce: nonce,
+            feePayment: feePayment,
+            metadata: metadata,
+            layout: layout
+        )
     }
 
-    private static func encodeTransactionPayload(chainId: String,
-                                                 authority: String,
-                                                 creationTimeMs: UInt64,
-                                                 ttlMs: UInt64?,
-                                                 instructionPayload: Data) throws -> Data {
-        let executablePayload = encodeExecutable(instructionPayload: instructionPayload)
-        var transactionPayload = OfflineNoritoWriter()
-        transactionPayload.writeField(OfflineNorito.encodeString(chainId))
-        transactionPayload.writeField(OfflineNorito.encodeString(authority))
-        transactionPayload.writeField(OfflineNorito.encodeUInt64(creationTimeMs))
-        transactionPayload.writeField(executablePayload)
-        transactionPayload.writeField(try OfflineNorito.encodeOption(ttlMs, encode: OfflineNorito.encodeUInt64))
+    /// Wire-ID namespace of the privacy instructions.
+    private static let admissionGatedWirePrefix = "iroha.privacy."
+
+    /// The nine `TransactionPayload` fields in declaration order, each with its
+    /// own length prefix, around an executable already encoded in `layout`.
+    private static func encodeTransactionPayloadFields(
+        networkId: NetworkId,
+        authorityId: String,
+        creationTimeMs: UInt64,
+        executable: Data,
+        ttlMs: UInt64?,
+        nonce: UInt32?,
+        feePayment: FeePaymentIntent,
+        metadata: [String: ToriiJSONValue],
+        layout: NoritoWireLayout
+    ) throws -> Data {
+        var transactionPayload = NoritoLayoutWriter(layout: layout)
+        // `TransactionDomain::Network(NetworkId)`.
+        transactionPayload.writeField(
+            NoritoLayoutCodec.encodeEnum(tag: 0, fields: [networkId.bytes], layout: layout)
+        )
+        transactionPayload.writeField(
+            try CanonicalNorito.encodeAccountId(authorityId, layout: layout)
+        )
+        transactionPayload.writeField(CompactNorito.encodeUInt64(creationTimeMs))
+        transactionPayload.writeField(executable)
+        transactionPayload.writeField(
+            NoritoLayoutCodec.encodeOption(ttlMs, layout: layout, encode: CompactNorito.encodeUInt64)
+        )
+        transactionPayload.writeField(
+            NoritoLayoutCodec.encodeOption(nonce, layout: layout, encode: CompactNorito.encodeUInt32)
+        )
+        transactionPayload.writeField(try feePayment.norito(layout: layout))
+        transactionPayload.writeField(
+            try CanonicalNorito.encodeTransactionMetadata(metadata, layout: layout)
+        )
         transactionPayload.writeField(encodeNoneOption())
-        transactionPayload.writeField(encodeEmptyMetadata())
         return transactionPayload.data
     }
 
-    private static func encodeExecutable(instructionPayload: Data) -> Data {
-        var instructions = OfflineNoritoWriter()
-        instructions.writeLength(1)
-        instructions.writeField(instructionPayload)
-
-        var executable = OfflineNoritoWriter()
-        executable.writeUInt32LE(0)
-        executable.writeField(instructions.data)
-        return executable.data
+    /// Ordinary `Executable::Instructions` payload over exact dynamic instruction frames.
+    static func instructionsPayload(
+        networkId: NetworkId,
+        authority: String,
+        creationTimeMs: UInt64,
+        ttlMs: UInt64?,
+        frames: [TransactionInstructionFrame],
+        feePayment: FeePaymentIntent,
+        nonce: UInt32? = nil,
+        metadata: [String: ToriiJSONValue] = [:]
+    ) throws -> Data {
+        guard !frames.isEmpty else { throw ExecutableBatchInputError.emptyBatch }
+        return try encodeNetworkTransactionPayload(
+            networkId: networkId, authority: authority, creationTimeMs: creationTimeMs,
+            ttlMs: ttlMs, feePayment: feePayment,
+            instructionPayloads: try frames.map { try $0.compactInstructionBoxPayload(expectedNetworkId: networkId) },
+            nonce: nonce, metadata: metadata
+        )
     }
 
-    private static func encodeSignedTransaction(signature: Data,
-                                                transactionPayload: Data) -> Data {
-        var signedTransaction = OfflineNoritoWriter()
-        signedTransaction.writeField(OfflineNorito.encodeConstVec(signature))
+    /// Versioned signed wire and entrypoint hash for an exact payload and its detached signature.
+    static func signedEnvelope(transactionPayload: Data, signature: Data) -> SignedTransactionEnvelope {
+        let signed = encodeCompactSignedTransaction(signature: signature, transactionPayload: transactionPayload)
+        return SignedTransactionEnvelope(
+            norito: encodeVersionedSignedTransaction(signed), signedTransaction: signed, payload: nil,
+            transactionHash: IrohaHash.hash(encodeTransactionEntrypoint(transactionPayload))
+        )
+    }
+
+    /// Bare `SignedTransaction` in `layout` for an exact payload of that layout
+    /// and its detached signature over `IrohaHash.hash(transactionPayload)`.
+    ///
+    /// The signature covers the payload bytes of one layout, so a signature over
+    /// the compact payload never verifies against the dense payload of the same
+    /// transaction. The versioned wire and the entrypoint hash exist for the
+    /// compact layout only (`signedEnvelope`).
+    static func signedTransaction(
+        transactionPayload: Data,
+        signature: Data,
+        layout: NoritoWireLayout
+    ) -> Data {
+        encodeSignedTransaction(
+            signature: signature,
+            transactionPayload: transactionPayload,
+            layout: layout
+        )
+    }
+
+    static func encodeExecutableBatch(
+        networkId: NetworkId,
+        authority: String,
+        creationTimeMs: UInt64,
+        ttlMs: UInt64?,
+        nonce: UInt32?,
+        entries: [TransactionBatchEntry],
+        feePayment: FeePaymentIntent,
+        metadata: [String: ToriiJSONValue],
+        signingKey: SigningKey
+    ) throws -> SignedTransactionEnvelope {
+        let payload = try executableBatchPayload(
+            networkId: networkId, authority: authority, creationTimeMs: creationTimeMs,
+            ttlMs: ttlMs, nonce: nonce, entries: entries, feePayment: feePayment,
+            metadata: metadata
+        )
+        let signature = try signingKey.sign(IrohaHash.hash(payload))
+        let signed = encodeCompactSignedTransaction(
+            signature: signature,
+            transactionPayload: payload
+        )
+        return SignedTransactionEnvelope(
+            norito: encodeVersionedSignedTransaction(signed),
+            signedTransaction: signed,
+            payload: nil,
+            transactionHash: IrohaHash.hash(encodeTransactionEntrypoint(payload))
+        )
+    }
+
+    static func encodeCommitContractDeployment(
+        networkId: NetworkId, authority: String, creationTimeMs: UInt64, ttlMs: UInt64?,
+        expectedDeployNonce: UInt64, contractAddress: String, codeHash: Data,
+        contractAlias: String, leaseExpiryMs: UInt64?, expectedPreviousContractAddress: String?,
+        feePayment: FeePaymentIntent,
+        signingKey: SigningKey
+    ) throws -> SignedTransactionEnvelope {
+        var payload = CanonicalNoritoWriter()
+        payload.writeField(CanonicalNorito.encodeUInt64(expectedDeployNonce))
+        payload.writeField(CanonicalNorito.encodeString(contractAddress))
+        payload.writeField(CanonicalNorito.encodeConstVec(codeHash))
+        payload.writeField(CanonicalNorito.encodeString(contractAlias))
+        payload.writeField(try CanonicalNorito.encodeOption(leaseExpiryMs, encode: CanonicalNorito.encodeUInt64))
+        payload.writeField(try CanonicalNorito.encodeOption(expectedPreviousContractAddress, encode: CanonicalNorito.encodeString))
+        let typeName = "iroha_data_model::isi::smart_contract_code::CommitContractDeployment"
+        let wireId = "iroha.instruction.v1::smart_contract_code::CommitContractDeployment"
+        let framed = noritoEncode(typeName: typeName, payload: payload.data, flags: 0)
+        var wire = CompactNoritoWriter()
+        wire.writeField(CompactNorito.encodeString(wireId))
+        wire.writeField(CompactNorito.encodeBytesVec(framed))
+        let transactionPayload = try encodeNetworkTransactionPayload(
+            networkId: networkId, authority: authority, creationTimeMs: creationTimeMs,
+            ttlMs: ttlMs, feePayment: feePayment, instructionPayload: wire.data
+        )
+        let signature = try signingKey.sign(IrohaHash.hash(transactionPayload))
+        let signed = encodeCompactSignedTransaction(
+            signature: signature,
+            transactionPayload: transactionPayload
+        )
+        return SignedTransactionEnvelope(
+            norito: encodeVersionedSignedTransaction(signed), signedTransaction: signed,
+            payload: nil,
+            transactionHash: IrohaHash.hash(encodeTransactionEntrypoint(transactionPayload))
+        )
+    }
+
+    static func encodeAliasSetupPlan(
+        request: AliasSetupPlanRequestV1,
+        networkId: NetworkId,
+        plan: AliasTransactionPlanV1,
+        bodyEncoder: (AliasTransactionPlanBodyV1) throws -> Data,
+        creationTimeMs: UInt64,
+        ttlMs: UInt64?,
+        feePayment: FeePaymentIntent,
+        signingKey: SigningKey,
+        decodeAndReencode: (String, Data) throws -> DecodedEnsureAliasFrame
+    ) throws -> SignedTransactionEnvelope {
+        guard plan.body.networkId == networkId else {
+            throw AliasSetupModelError.planValidation(["alias.plan.network_mismatch"])
+        }
+        let canonicalBodyNorito = try bodyEncoder(plan.body)
+        guard !canonicalBodyNorito.isEmpty else {
+            throw AliasSetupModelError.planValidation(["alias.plan.body_encoding_empty"])
+        }
+        try AliasPlanVerifier.requireExecutableForRequest(
+            request,
+            plan: plan,
+            canonicalBodyNorito: canonicalBodyNorito,
+            decodeAndReencode: decodeAndReencode
+        )
+        guard creationTimeMs <= plan.body.validUntilMs else {
+            throw AliasSetupModelError.planValidation(["alias.plan.expired"])
+        }
+        let instructionPayloads = plan.body.instructions.map { instruction -> Data in
+            var wire = CompactNoritoWriter()
+            wire.writeField(CompactNorito.encodeString(instruction.wireId))
+            wire.writeField(CompactNorito.encodeBytesVec(instruction.framedPayload))
+            return wire.data
+        }
+        let transactionPayload = try encodeNetworkTransactionPayload(
+            networkId: networkId,
+            authority: plan.body.authority,
+            creationTimeMs: creationTimeMs,
+            ttlMs: ttlMs,
+            feePayment: feePayment,
+            instructionPayloads: instructionPayloads
+        )
+        let signature = try signingKey.sign(IrohaHash.hash(transactionPayload))
+        let signedTransaction = encodeCompactSignedTransaction(
+            signature: signature,
+            transactionPayload: transactionPayload
+        )
+        return SignedTransactionEnvelope(
+            norito: encodeVersionedSignedTransaction(signedTransaction),
+            signedTransaction: signedTransaction,
+            payload: nil,
+            transactionHash: IrohaHash.hash(encodeTransactionEntrypoint(transactionPayload))
+        )
+    }
+
+    static func encodeAliasLifecyclePlan(
+        request: AliasLifecyclePlanRequestV1,
+        networkId: NetworkId,
+        plan: AliasLifecycleTransactionPlanV1,
+        bodyEncoder: (AliasLifecycleTransactionPlanBodyV1) throws -> Data,
+        creationTimeMs: UInt64,
+        ttlMs: UInt64?,
+        feePayment: FeePaymentIntent,
+        signingKey: SigningKey,
+        decodeAndReencode: (String, Data) throws -> DecodedAliasLifecycleFrame
+    ) throws -> SignedTransactionEnvelope? {
+        guard plan.body.networkId == networkId else {
+            throw AliasSetupModelError.planValidation(["alias.lifecycle.plan.network_mismatch"])
+        }
+        let canonicalBodyNorito = try bodyEncoder(plan.body)
+        guard !canonicalBodyNorito.isEmpty else {
+            throw AliasSetupModelError.planValidation(["alias.lifecycle.plan.body_encoding_empty"])
+        }
+        try AliasPlanVerifier.requireExecutableForRequest(
+            request,
+            plan: plan,
+            canonicalBodyNorito: canonicalBodyNorito,
+            decodeAndReencode: decodeAndReencode
+        )
+        guard creationTimeMs <= plan.body.validUntilMs else {
+            throw AliasSetupModelError.planValidation(["alias.lifecycle.plan.expired"])
+        }
+        guard let instruction = plan.body.instruction else { return nil }
+        var wire = CompactNoritoWriter()
+        wire.writeField(CompactNorito.encodeString(instruction.wireId))
+        wire.writeField(CompactNorito.encodeBytesVec(instruction.framedPayload))
+        let transactionPayload = try encodeNetworkTransactionPayload(
+            networkId: networkId,
+            authority: plan.body.authority,
+            creationTimeMs: creationTimeMs,
+            ttlMs: ttlMs,
+            feePayment: feePayment,
+            instructionPayload: wire.data
+        )
+        let signature = try signingKey.sign(IrohaHash.hash(transactionPayload))
+        let signedTransaction = encodeCompactSignedTransaction(
+            signature: signature,
+            transactionPayload: transactionPayload
+        )
+        return SignedTransactionEnvelope(
+            norito: encodeVersionedSignedTransaction(signedTransaction),
+            signedTransaction: signedTransaction,
+            payload: nil,
+            transactionHash: IrohaHash.hash(encodeTransactionEntrypoint(transactionPayload))
+        )
+    }
+
+    private static func encodeNetworkTransactionPayload(
+        networkId: NetworkId,
+        authority: String,
+        creationTimeMs: UInt64,
+        ttlMs: UInt64?,
+        feePayment: FeePaymentIntent,
+        instructionPayload: Data
+
+    ) throws -> Data {
+        try encodeNetworkTransactionPayload(
+            networkId: networkId,
+            authority: authority,
+            creationTimeMs: creationTimeMs,
+            ttlMs: ttlMs ?? 100_000,
+            feePayment: feePayment,
+            instructionPayloads: [instructionPayload],
+
+        )
+    }
+
+    private static func encodeNetworkTransactionPayload(
+        networkId: NetworkId,
+        authority: String,
+        creationTimeMs: UInt64,
+        ttlMs: UInt64?,
+        feePayment: FeePaymentIntent,
+        instructionPayloads: [Data],
+        nonce: UInt32? = nil,
+        metadata: [String: ToriiJSONValue] = [:]
+    ) throws -> Data {
+        if let ttlMs, ttlMs == 0 { throw ExecutableBatchInputError.zeroTimeToLive }
+        if let nonce, nonce == 0 { throw ExecutableBatchInputError.zeroNonce }
+        let ids = try TransactionInputValidator.validate(
+            networkId: networkId,
+            authorityId: authority
+        )
+        let executablePayload = TransactionExecutableWire.encodeInstructions(
+            instructionBoxPayloads: instructionPayloads,
+            layout: .compact
+        )
+        return try encodeTransactionPayloadFields(
+            networkId: ids.networkId,
+            authorityId: ids.authorityId,
+            creationTimeMs: creationTimeMs,
+            executable: executablePayload,
+            ttlMs: ttlMs,
+            nonce: nonce,
+            feePayment: feePayment,
+            metadata: metadata,
+            layout: .compact
+        )
+    }
+
+    private static func encodeBatchExecutable(
+        _ entries: [TransactionBatchEntry],
+        expectedNetworkId: NetworkId
+    ) throws -> Data {
+        var itemPayloads: [Data] = []
+        itemPayloads.reserveCapacity(entries.count)
+        for entry in entries {
+            switch entry {
+            case let .instruction(frame):
+                let instructionBox = try frame.compactInstructionBoxPayload(expectedNetworkId: expectedNetworkId)
+                itemPayloads.append(
+                    TransactionBatchItemWire.encodeInstruction(
+                        instructionBoxPayload: instructionBox,
+                        layout: .compact
+                    )
+                )
+            case let .contractCall(invocation):
+                itemPayloads.append(
+                    try TransactionBatchItemWire.contractCall(invocation).encode(layout: .compact)
+                )
+            }
+        }
+        return TransactionExecutableWire.encodeBatch(itemPayloads: itemPayloads, layout: .compact)
+    }
+
+    private static func encodeCompactSignedTransaction(
+        signature: Data,
+        transactionPayload: Data
+    ) -> Data {
+        encodeSignedTransaction(
+            signature: signature,
+            transactionPayload: transactionPayload,
+            layout: .compact
+        )
+    }
+
+    private static func encodeSignedTransaction(
+        signature: Data,
+        transactionPayload: Data,
+        layout: NoritoWireLayout
+    ) -> Data {
+        // `SignedTransaction.signature` contains the `TransactionSignature`
+        // tuple-newtype. Its sole field wraps the transparent
+        // `SignatureOf<TransactionPayload>`/`Signature` byte-vector payload.
+        var transactionSignature = NoritoLayoutWriter(layout: layout)
+        transactionSignature.writeField(NoritoLayoutCodec.encodeConstVec(signature, layout: layout))
+
+        var signedTransaction = NoritoLayoutWriter(layout: layout)
+        signedTransaction.writeField(transactionSignature.data)
         signedTransaction.writeField(transactionPayload)
-        signedTransaction.writeField(encodeNoneOption())
         signedTransaction.writeField(encodeNoneOption())
         return signedTransaction.data
     }
 
-    private static func encodeTransactionEntrypoint(_ signedTransaction: Data) -> Data {
-        var entrypoint = OfflineNoritoWriter()
+    // The entrypoint hash is defined for the compact layout only.
+    // TODO(dense-activation): the dense `TransactionEntrypoint` hash follows the
+    // kernel definition that selects the dense layout (`norito.md`).
+    private static func encodeTransactionEntrypoint(_ transactionPayload: Data) -> Data {
+        var entrypoint = CompactNoritoWriter()
         entrypoint.writeUInt32LE(0)
-        entrypoint.writeField(signedTransaction)
+        entrypoint.writeField(transactionPayload)
         return entrypoint.data
     }
 
     private static func encodeEmptyMetadata() -> Data {
-        var metadata = OfflineNoritoWriter()
-        metadata.writeLength(0)
+        var metadata = CompactNoritoWriter()
+        metadata.writeUInt64LE(0)
         return metadata.data
     }
 
@@ -498,7 +868,7 @@ private enum SetPrimaryAccountAliasSwiftNoritoEncoder {
 }
 
 struct SwiftTransactionEncoder {
-    private static func bridgeOrThrow(_ body: () throws -> NativeSignedTransaction?) throws -> NativeSignedTransaction {
+    static func bridgeOrThrow(_ body: () throws -> NativeSignedTransaction?) throws -> NativeSignedTransaction {
         guard NoritoNativeBridge.shared.isAvailable else {
             throw SwiftTransactionEncoderError.nativeBridgeUnavailable
         }
@@ -512,7 +882,7 @@ struct SwiftTransactionEncoder {
         }
     }
 
-    private static func wrap(native: NativeSignedTransaction) throws -> SignedTransactionEnvelope {
+    static func wrap(native: NativeSignedTransaction) throws -> SignedTransactionEnvelope {
         guard native.signedBytes.first == signedTransactionWireVersion else {
             throw SwiftTransactionEncoderError.invalidNativeSignedTransaction(
                 "missing version byte \(signedTransactionWireVersion)"
@@ -538,37 +908,34 @@ struct SwiftTransactionEncoder {
     static func encodeTransfer(transfer: TransferRequest,
                                signingKey: SigningKey,
                                creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let ids = try TransactionInputValidator.validate(chainId: transfer.chainId,
-                                                         authorityId: transfer.authority,
-                                                         assetDefinitionId: transfer.assetDefinitionId,
-                                                         accountIds: [.init(field: "destination", value: transfer.destination)])
+        _ = try privateKeyBytes(from: signingKey)
+        let payload = try transferPayload(transfer: transfer, creationTimeMs: creationTimeMs)
+        let signature = try signingKey.sign(IrohaHash.hash(payload))
+        return SingleInstructionSwiftNoritoEncoder.signedEnvelope(transactionPayload: payload, signature: signature)
+    }
+
+    /// One canonical native transfer instruction, with the exact caller memo in signed metadata.
+    static func transferPayload(transfer: TransferRequest, creationTimeMs: UInt64) throws -> Data {
+        let ids = try TransactionInputValidator.validate(networkId: transfer.networkId,
+            authorityId: transfer.authority, assetDefinitionId: transfer.assetDefinitionId,
+            accountIds: [.init(field: "destination", value: transfer.destination)])
         guard let assetDefinitionId = ids.assetDefinitionId else {
             throw TransactionInputError.emptyAssetDefinitionId
         }
-        let destination = ids.accountIds["destination"] ?? transfer.destination
-        let privateKey = try privateKeyBytes(from: signingKey)
-        let feeSponsor: String?
-        if let rawFeeSponsor = transfer.feeSponsor?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawFeeSponsor.isEmpty
-        {
-            feeSponsor = rawFeeSponsor
-        } else {
-            feeSponsor = nil
-        }
-        let native = try bridgeOrThrow {
-            try NoritoNativeBridge.shared.encodeTransfer(chainId: ids.chainId,
-                                                         authority: ids.authorityId,
-                                                         creationTimeMs: creationTimeMs,
-                                                         ttlMs: transfer.ttlMs,
-                                                         nonce: transfer.nonce,
-                                                         assetDefinitionId: assetDefinitionId,
-                                                         quantity: transfer.quantity,
-                                                         destination: destination,
-                                                         feeSponsor: feeSponsor,
-                                                         privateKey: privateKey,
-                                                         algorithm: signingKey.algorithm)
-        }
-        return try wrap(native: native)
+        try TransactionInputValidator.validateSameChainDiscriminant(
+            authority: ids.authorityId,
+            account: ids.accountIds["destination"] ?? transfer.destination,
+            field: "destination"
+        )
+        let frame = try NoritoNativeBridge.shared.encodeTransferInstructionFrame(
+            authority: ids.authorityId, assetDefinitionId: assetDefinitionId,
+            quantity: transfer.quantity, destination: ids.accountIds["destination"] ?? transfer.destination)
+        var metadata: [String: ToriiJSONValue] = [:]
+        if let memo = transfer.description, !memo.isEmpty { metadata["memo"] = .string(memo) }
+        return try SingleInstructionSwiftNoritoEncoder.instructionsPayload(
+            networkId: ids.networkId, authority: ids.authorityId, creationTimeMs: creationTimeMs,
+            ttlMs: transfer.ttlMs ?? 100_000, frames: [frame], feePayment: transfer.feePayment,
+            nonce: transfer.nonce, metadata: metadata)
     }
 
     static func encodeMint(request: MintRequest,
@@ -581,7 +948,7 @@ struct SwiftTransactionEncoder {
     static func encodeMint(request: MintRequest,
                             signingKey: SigningKey,
                             creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let ids = try TransactionInputValidator.validate(chainId: request.chainId,
+        let ids = try TransactionInputValidator.validate(networkId: request.networkId,
                                                          authorityId: request.authority,
                                                          assetDefinitionId: request.assetDefinitionId,
                                                          accountIds: [.init(field: "destination", value: request.destination)])
@@ -589,16 +956,18 @@ struct SwiftTransactionEncoder {
             throw TransactionInputError.emptyAssetDefinitionId
         }
         let destination = ids.accountIds["destination"] ?? request.destination
+        let quantity = try KotodamaNumericV1Codec.decodeQuantityJSON(request.quantity).canonicalString
         let privateKey = try privateKeyBytes(from: signingKey)
         let native = try bridgeOrThrow {
-            try NoritoNativeBridge.shared.encodeMint(chainId: ids.chainId,
+            try NoritoNativeBridge.shared.encodeMint(networkId: ids.networkId,
                                                      authority: ids.authorityId,
                                                      creationTimeMs: creationTimeMs,
                                                      ttlMs: request.ttlMs,
                                                      nonce: request.nonce,
                                                      assetDefinitionId: assetDefinitionId,
-                                                     quantity: request.quantity,
+                                                     quantity: quantity,
                                                      destination: destination,
+                                                     feePaymentJSON: try request.feePayment.canonicalJSONData(),
                                                      privateKey: privateKey,
                                                      algorithm: signingKey.algorithm)
         }
@@ -615,7 +984,7 @@ struct SwiftTransactionEncoder {
     static func encodeBurn(request: BurnRequest,
                             signingKey: SigningKey,
                             creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let ids = try TransactionInputValidator.validate(chainId: request.chainId,
+        let ids = try TransactionInputValidator.validate(networkId: request.networkId,
                                                          authorityId: request.authority,
                                                          assetDefinitionId: request.assetDefinitionId,
                                                          accountIds: [.init(field: "destination", value: request.destination)])
@@ -623,126 +992,20 @@ struct SwiftTransactionEncoder {
             throw TransactionInputError.emptyAssetDefinitionId
         }
         let destination = ids.accountIds["destination"] ?? request.destination
+        let quantity = try KotodamaNumericV1Codec.decodeQuantityJSON(request.quantity).canonicalString
         let privateKey = try privateKeyBytes(from: signingKey)
         let native = try bridgeOrThrow {
-            try NoritoNativeBridge.shared.encodeBurn(chainId: ids.chainId,
+            try NoritoNativeBridge.shared.encodeBurn(networkId: ids.networkId,
                                                      authority: ids.authorityId,
                                                      creationTimeMs: creationTimeMs,
                                                      ttlMs: request.ttlMs,
                                                      nonce: request.nonce,
                                                      assetDefinitionId: assetDefinitionId,
-                                                     quantity: request.quantity,
+                                                     quantity: quantity,
                                                      destination: destination,
+                                                     feePaymentJSON: try request.feePayment.canonicalJSONData(),
                                                      privateKey: privateKey,
                                                      algorithm: signingKey.algorithm)
-        }
-        return try wrap(native: native)
-    }
-
-    static func encodeShield(request: ShieldRequest,
-                             keypair: Keypair,
-                             creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let signingKey = try SigningKey.ed25519(privateKey: keypair.privateKeyBytes)
-        return try encodeShield(request: request, signingKey: signingKey, creationTimeMs: creationTimeMs)
-    }
-
-    static func encodeShield(request: ShieldRequest,
-                             signingKey: SigningKey,
-                             creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let ids = try TransactionInputValidator.validate(chainId: request.chainId,
-                                                         authorityId: request.authority,
-                                                         assetDefinitionId: request.assetDefinitionId,
-                                                         accountIds: [.init(field: "fromAccountId", value: request.fromAccountId)])
-        guard let assetDefinitionId = ids.assetDefinitionId else {
-            throw TransactionInputError.emptyAssetDefinitionId
-        }
-        let fromAccountId = ids.accountIds["fromAccountId"] ?? request.fromAccountId
-        let privateKey = try privateKeyBytes(from: signingKey)
-        let native = try bridgeOrThrow {
-            try NoritoNativeBridge.shared.encodeShield(chainId: ids.chainId,
-                                                       authority: ids.authorityId,
-                                                       creationTimeMs: creationTimeMs,
-                                                       ttlMs: request.ttlMs,
-                                                       assetDefinitionId: assetDefinitionId,
-                                                       fromAccountId: fromAccountId,
-                                                       amount: request.amount,
-                                                       noteCommitment: request.noteCommitment,
-                                                       payloadEphemeral: request.payload.ephemeralPublicKey,
-                                                       payloadNonce: request.payload.nonce,
-                                                       payloadCiphertext: request.payload.ciphertext,
-                                                       privateKey: privateKey,
-                                                       algorithm: signingKey.algorithm)
-        }
-        return try wrap(native: native)
-    }
-
-    static func encodeUnshield(request: UnshieldRequest,
-                               keypair: Keypair,
-                               creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let signingKey = try SigningKey.ed25519(privateKey: keypair.privateKeyBytes)
-        return try encodeUnshield(request: request, signingKey: signingKey, creationTimeMs: creationTimeMs)
-    }
-
-    static func encodeUnshield(request: UnshieldRequest,
-                               signingKey: SigningKey,
-                               creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let ids = try TransactionInputValidator.validate(chainId: request.chainId,
-                                                         authorityId: request.authority,
-                                                         assetDefinitionId: request.assetDefinitionId,
-                                                         accountIds: [.init(field: "toAccountId", value: request.toAccountId)])
-        guard let assetDefinitionId = ids.assetDefinitionId else {
-            throw TransactionInputError.emptyAssetDefinitionId
-        }
-        let destinationAccountId = ids.accountIds["toAccountId"] ?? request.toAccountId
-        let privateKey = try privateKeyBytes(from: signingKey)
-        let proofJSON = try request.proof.encodedJSON()
-        let native = try bridgeOrThrow {
-            try NoritoNativeBridge.shared.encodeUnshield(chainId: ids.chainId,
-                                                         authority: ids.authorityId,
-                                                         creationTimeMs: creationTimeMs,
-                                                         ttlMs: request.ttlMs,
-                                                         assetDefinitionId: assetDefinitionId,
-                                                         destinationAccountId: destinationAccountId,
-                                                         amount: request.publicAmount,
-                                                         inputs: request.flattenedInputs,
-                                                         proofJSON: proofJSON,
-                                                         rootHint: request.rootHint,
-                                                         privateKey: privateKey,
-                                                         algorithm: signingKey.algorithm)
-        }
-        return try wrap(native: native)
-    }
-
-    static func encodeZkTransfer(request: ZkTransferRequest,
-                                 keypair: Keypair,
-                                 creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let signingKey = try SigningKey.ed25519(privateKey: keypair.privateKeyBytes)
-        return try encodeZkTransfer(request: request, signingKey: signingKey, creationTimeMs: creationTimeMs)
-    }
-
-    static func encodeZkTransfer(request: ZkTransferRequest,
-                                 signingKey: SigningKey,
-                                 creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let ids = try TransactionInputValidator.validate(chainId: request.chainId,
-                                                         authorityId: request.authority,
-                                                         assetDefinitionId: request.assetDefinitionId)
-        guard let assetDefinitionId = ids.assetDefinitionId else {
-            throw TransactionInputError.emptyAssetDefinitionId
-        }
-        let privateKey = try privateKeyBytes(from: signingKey)
-        let proofJSON = try request.proof.encodedJSON()
-        let native = try bridgeOrThrow {
-            try NoritoNativeBridge.shared.encodeZkTransfer(chainId: ids.chainId,
-                                                           authority: ids.authorityId,
-                                                           creationTimeMs: creationTimeMs,
-                                                           ttlMs: request.ttlMs,
-                                                           assetDefinitionId: assetDefinitionId,
-                                                           inputs: request.flattenedInputs,
-                                                           outputs: request.flattenedOutputs,
-                                                           proofJSON: proofJSON,
-                                                           rootHint: request.rootHint,
-                                                           privateKey: privateKey,
-                                                           algorithm: signingKey.algorithm)
         }
         return try wrap(native: native)
     }
@@ -759,29 +1022,23 @@ struct SwiftTransactionEncoder {
     static func encodeRegisterZkAsset(request: RegisterZkAssetRequest,
                                       signingKey: SigningKey,
                                       creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let ids = try TransactionInputValidator.validate(chainId: request.chainId,
+        let ids = try TransactionInputValidator.validate(networkId: request.networkId,
                                                          authorityId: request.authority,
                                                          assetDefinitionId: request.assetDefinitionId)
         guard let assetDefinitionId = ids.assetDefinitionId else {
             throw TransactionInputError.emptyAssetDefinitionId
         }
         let privateKey = try privateKeyBytes(from: signingKey)
-        let transferVk = request.transferVerifyingKey?.encodedValue
         let unshieldVk = request.unshieldVerifyingKey?.encodedValue
-        let shieldVk = request.shieldVerifyingKey?.encodedValue
         let native = try bridgeOrThrow {
             try NoritoNativeBridge.shared.encodeRegisterZkAsset(
-                chainId: ids.chainId,
+                networkId: ids.networkId,
                 authority: ids.authorityId,
                 creationTimeMs: creationTimeMs,
                 ttlMs: request.ttlMs,
                 assetDefinitionId: assetDefinitionId,
-                modeCode: request.mode.rawValue,
-                allowShield: request.allowShield,
-                allowUnshield: request.allowUnshield,
-                transferVerifyingKey: transferVk,
                 unshieldVerifyingKey: unshieldVk,
-                shieldVerifyingKey: shieldVk,
+                feePaymentJSON: try request.feePayment.canonicalJSONData(),
                 privateKey: privateKey,
                 algorithm: signingKey.algorithm
             )
@@ -801,7 +1058,7 @@ struct SwiftTransactionEncoder {
     static func encodeMultisigRegister(request: MultisigRegisterRequest,
                                        signingKey: SigningKey,
                                        creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let ids = try TransactionInputValidator.validate(chainId: request.chainId,
+        let ids = try TransactionInputValidator.validate(networkId: request.networkId,
                                                          authorityId: request.authority,
                                                          accountIds: [
                                                             TransactionInputValidator.NamedAccountId(field: "account", value: request.accountId)
@@ -809,12 +1066,13 @@ struct SwiftTransactionEncoder {
         let privateKey = try privateKeyBytes(from: signingKey)
         let specJSON = try request.spec.encodeJSON()
         let native = try bridgeOrThrow {
-            try NoritoNativeBridge.shared.encodeMultisigRegister(chainId: ids.chainId,
+            try NoritoNativeBridge.shared.encodeMultisigRegister(networkId: ids.networkId,
                                                                  authority: ids.authorityId,
                                                                  creationTimeMs: creationTimeMs,
                                                                  ttlMs: request.ttlMs,
                                                                  accountId: ids.accountIds["account"] ?? request.accountId,
                                                                  specJSON: specJSON,
+                                                                 feePaymentJSON: try request.feePayment.canonicalJSONData(),
                                                                  privateKey: privateKey,
                                                                  algorithm: signingKey.algorithm)
         }
@@ -833,8 +1091,11 @@ struct SwiftTransactionEncoder {
     static func encodeClaimIdentifier(request: ClaimIdentifierRequest,
                                       signingKey: SigningKey,
                                       creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
+        guard request.networkId == request.receipt.payload.networkId else {
+            throw SwiftTransactionEncoderError.invalidClaimIdentifierReceipt("Receipt network must equal the independently selected transaction network.")
+        }
         let receiptAccountId = request.receipt.payload.accountId
-        let ids = try TransactionInputValidator.validate(chainId: request.chainId,
+        let ids = try TransactionInputValidator.validate(networkId: request.networkId,
                                                          authorityId: request.authority,
                                                          accountIds: [
                                                             TransactionInputValidator.NamedAccountId(field: "account", value: request.accountId),
@@ -851,12 +1112,13 @@ struct SwiftTransactionEncoder {
         let receiptJSON = try encodeNativeClaimIdentifierReceiptJSON(request.receipt)
         let native = try bridgeOrThrow {
             try NoritoNativeBridge.shared.encodeClaimIdentifier(
-                chainId: ids.chainId,
+                networkId: ids.networkId,
                 authority: ids.authorityId,
                 creationTimeMs: creationTimeMs,
                 ttlMs: request.ttlMs,
                 accountId: canonicalAccountId,
                 receiptJSON: receiptJSON,
+                feePaymentJSON: try request.feePayment.canonicalJSONData(),
                 privateKey: privateKey,
                 algorithm: signingKey.algorithm
             )
@@ -864,37 +1126,31 @@ struct SwiftTransactionEncoder {
         return try wrap(native: native)
     }
 
-    static func encodeSetPrimaryAccountAlias(request: SetPrimaryAccountAliasRequest,
-                                             keypair: Keypair,
-                                             creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let signingKey = try SigningKey.ed25519(privateKey: keypair.privateKeyBytes)
-        return try encodeSetPrimaryAccountAlias(request: request, signingKey: signingKey, creationTimeMs: creationTimeMs)
-    }
-
-    static func encodeSetPrimaryAccountAlias(request: SetPrimaryAccountAliasRequest,
-                                             signingKey: SigningKey,
-                                             creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
+    static func encodeCommitContractDeployment(
+        request: CommitContractDeploymentRequest,
+        signingKey: SigningKey,
+        creationTimeMs: UInt64
+    ) throws -> SignedTransactionEnvelope {
         let ids = try TransactionInputValidator.validate(
-            chainId: request.chainId,
-            authorityId: request.authority,
-            accountIds: [
-                TransactionInputValidator.NamedAccountId(field: "account", value: request.accountId)
-            ]
+            networkId: request.networkId, authorityId: request.authority
         )
-        let accountId = ids.accountIds["account"] ?? request.accountId
-        let alias = try TransactionInputValidator.sanitizeLabel(request.alias, field: "alias")
-        let aliasDomain = try request.aliasDomain.map {
-            try TransactionInputValidator.sanitizeLabel($0, field: "alias_domain")
+        guard request.contractAddress == request.contractAddress.trimmingCharacters(in: .whitespacesAndNewlines),
+              !request.contractAddress.isEmpty,
+              request.contractAlias == request.contractAlias.trimmingCharacters(in: .whitespacesAndNewlines),
+              !request.contractAlias.isEmpty else {
+            throw SwiftTransactionEncoderError.invalidInput("contract address and alias must be exact non-empty strings")
         }
-        return try SetPrimaryAccountAliasSwiftNoritoEncoder.encode(
-            chainId: ids.chainId,
-            authority: ids.authorityId,
-            creationTimeMs: creationTimeMs,
-            ttlMs: request.ttlMs,
-            accountId: accountId,
-            aliasDomain: aliasDomain,
-            aliasDataspaceId: request.aliasDataspaceId,
-            alias: alias,
+        guard request.codeHashHex.count == 64,
+              let codeHash = Data(hexString: request.codeHashHex) else {
+            throw SwiftTransactionEncoderError.invalidInput("codeHashHex must contain exactly 64 hexadecimal characters")
+        }
+        return try SingleInstructionSwiftNoritoEncoder.encodeCommitContractDeployment(
+            networkId: ids.networkId, authority: ids.authorityId, creationTimeMs: creationTimeMs,
+            ttlMs: request.ttlMs, expectedDeployNonce: request.expectedDeployNonce,
+            contractAddress: request.contractAddress, codeHash: codeHash,
+            contractAlias: request.contractAlias, leaseExpiryMs: request.leaseExpiryMs,
+            expectedPreviousContractAddress: request.expectedPreviousContractAddress,
+            feePayment: request.feePayment,
             signingKey: signingKey
         )
     }
@@ -909,13 +1165,13 @@ struct SwiftTransactionEncoder {
     static func encodeSetMetadata(request: SetMetadataRequest,
                                   signingKey: SigningKey,
                                   creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let ids = try TransactionInputValidator.validate(chainId: request.chainId,
+        let ids = try TransactionInputValidator.validate(networkId: request.networkId,
                                                          authorityId: request.authority)
         let target = try TransactionInputValidator.sanitizeMetadataTarget(request.target)
         let privateKey = try privateKeyBytes(from: signingKey)
         let native = try bridgeOrThrow {
             try NoritoNativeBridge.shared.encodeSetKeyValue(
-                chainId: ids.chainId,
+                networkId: ids.networkId,
                 authority: ids.authorityId,
                 creationTimeMs: creationTimeMs,
                 ttlMs: request.ttlMs,
@@ -923,6 +1179,7 @@ struct SwiftTransactionEncoder {
                 objectId: target.objectId,
                 key: request.key,
                 valueJson: request.value.data,
+                feePaymentJSON: try request.feePayment.canonicalJSONData(),
                 privateKey: privateKey,
                 algorithm: signingKey.algorithm
             )
@@ -940,19 +1197,20 @@ struct SwiftTransactionEncoder {
     static func encodeRemoveMetadata(request: RemoveMetadataRequest,
                                      signingKey: SigningKey,
                                      creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let ids = try TransactionInputValidator.validate(chainId: request.chainId,
+        let ids = try TransactionInputValidator.validate(networkId: request.networkId,
                                                          authorityId: request.authority)
         let target = try TransactionInputValidator.sanitizeMetadataTarget(request.target)
         let privateKey = try privateKeyBytes(from: signingKey)
         let native = try bridgeOrThrow {
             try NoritoNativeBridge.shared.encodeRemoveKeyValue(
-                chainId: ids.chainId,
+                networkId: ids.networkId,
                 authority: ids.authorityId,
                 creationTimeMs: creationTimeMs,
                 ttlMs: request.ttlMs,
                 targetKind: target.targetKind,
                 objectId: target.objectId,
                 key: request.key,
+                feePaymentJSON: try request.feePayment.canonicalJSONData(),
                 privateKey: privateKey,
                 algorithm: signingKey.algorithm
             )
@@ -970,22 +1228,21 @@ struct SwiftTransactionEncoder {
     static func encodeProposeDeploy(request: ProposeDeployContractRequest,
                                     signingKey: SigningKey,
                                     creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let ids = try TransactionInputValidator.validate(chainId: request.chainId,
+        let ids = try TransactionInputValidator.validate(networkId: request.networkId,
                                                          authorityId: request.authority)
         let privateKey = try privateKeyBytes(from: signingKey)
-        let windowTuple = request.window.map { ($0.lower, $0.upper) }
         let native = try bridgeOrThrow {
             try NoritoNativeBridge.shared.encodeGovernanceProposeDeploy(
-                chainId: ids.chainId,
+                networkId: ids.networkId,
                 authority: ids.authorityId,
                 creationTimeMs: creationTimeMs,
                 ttlMs: request.ttlMs,
                 contractAddress: request.contractAddress,
-                codeHashHex: request.codeHashHex,
-                abiHashHex: request.abiHashHex,
+                codeHash: request.codeHash,
+                abiHash: request.abiHash,
                 abiVersion: request.abiVersion,
-                window: windowTuple,
-                modeCode: request.mode?.rawValue,
+                manifestProvenance: request.manifestProvenance,
+                feePaymentJSON: try request.feePayment.canonicalJSONData(),
                 privateKey: privateKey,
                 algorithm: signingKey.algorithm
             )
@@ -1004,23 +1261,76 @@ struct SwiftTransactionEncoder {
                                       signingKey: SigningKey,
                                       creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
         let ids = try TransactionInputValidator.validate(
-            chainId: request.chainId,
+            networkId: request.networkId,
             authorityId: request.authority,
             accountIds: [.init(field: "owner", value: request.owner)]
         )
         let owner = ids.accountIds["owner"] ?? request.owner
+        let referendumId = try TransactionInputValidator.sanitizeGovernanceSelector(
+            request.referendumId,
+            field: "referendum_id"
+        )
+        let amount = try KotodamaNumericV1Codec
+            .decodeQuantityJSON(request.amount)
+            .canonicalString
         let privateKey = try privateKeyBytes(from: signingKey)
         let native = try bridgeOrThrow {
             try NoritoNativeBridge.shared.encodeGovernanceCastPlainBallot(
-                chainId: ids.chainId,
+                networkId: ids.networkId,
                 authority: ids.authorityId,
                 creationTimeMs: creationTimeMs,
                 ttlMs: request.ttlMs,
-                referendumId: request.referendumId,
+                referendumId: referendumId,
                 owner: owner,
-                amount: request.amount,
+                amount: amount,
                 durationBlocks: request.durationBlocks,
                 direction: request.direction.rawValue,
+                feePaymentJSON: try request.feePayment.canonicalJSONData(),
+                privateKey: privateKey,
+                algorithm: signingKey.algorithm
+            )
+        }
+        return try wrap(native: native)
+    }
+
+    static func encodeUpdatePlainConviction(request: UpdatePlainConvictionRequest,
+                                            keypair: Keypair,
+                                            creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
+        let signingKey = try SigningKey.ed25519(privateKey: keypair.privateKeyBytes)
+        return try encodeUpdatePlainConviction(request: request, signingKey: signingKey, creationTimeMs: creationTimeMs)
+    }
+
+    static func encodeUpdatePlainConviction(request: UpdatePlainConvictionRequest,
+                                            signingKey: SigningKey,
+                                            creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
+        let ids = try TransactionInputValidator.validate(
+            networkId: request.networkId,
+            authorityId: request.authority,
+            accountIds: [.init(field: "owner", value: request.owner)]
+        )
+        let owner = ids.accountIds["owner"] ?? request.owner
+        guard owner == ids.authorityId else {
+            throw TransactionInputError.governanceOwnerMustEqualAuthority
+        }
+        let referendumId = try TransactionInputValidator.sanitizeGovernanceSelector(
+            request.referendumId,
+            field: "referendum_id"
+        )
+        let amount = try KotodamaNumericV1Codec
+            .decodeQuantityJSON(request.amount)
+            .canonicalString
+        let privateKey = try privateKeyBytes(from: signingKey)
+        let native = try bridgeOrThrow {
+            try NoritoNativeBridge.shared.encodeGovernanceUpdatePlainConviction(
+                networkId: ids.networkId,
+                authority: ids.authorityId,
+                creationTimeMs: creationTimeMs,
+                ttlMs: request.ttlMs,
+                referendumId: referendumId,
+                owner: owner,
+                amount: amount,
+                durationBlocks: request.durationBlocks,
+                feePaymentJSON: try request.feePayment.canonicalJSONData(),
                 privateKey: privateKey,
                 algorithm: signingKey.algorithm
             )
@@ -1038,19 +1348,24 @@ struct SwiftTransactionEncoder {
     static func encodeCastZkBallot(request: CastZkBallotRequest,
                                    signingKey: SigningKey,
                                    creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let ids = try TransactionInputValidator.validate(chainId: request.chainId,
+        let ids = try TransactionInputValidator.validate(networkId: request.networkId,
                                                          authorityId: request.authority)
+        let electionId = try TransactionInputValidator.sanitizeGovernanceSelector(
+            request.electionId,
+            field: "election_id"
+        )
         let privateKey = try privateKeyBytes(from: signingKey)
-        let publicInputs = try normalizeZkBallotPublicInputs(request.publicInputs.data)
+        let publicInputs = try normalizeZkBallotPublicInputs(request.publicInputs)
         let native = try bridgeOrThrow {
             try NoritoNativeBridge.shared.encodeGovernanceCastZkBallot(
-                chainId: ids.chainId,
+                networkId: ids.networkId,
                 authority: ids.authorityId,
                 creationTimeMs: creationTimeMs,
                 ttlMs: request.ttlMs,
-                electionId: request.electionId,
+                electionId: electionId,
                 proofB64: request.proofB64,
                 publicInputs: publicInputs,
+                feePaymentJSON: try request.feePayment.canonicalJSONData(),
                 privateKey: privateKey,
                 algorithm: signingKey.algorithm
             )
@@ -1058,250 +1373,73 @@ struct SwiftTransactionEncoder {
         return try wrap(native: native)
     }
 
-    private static func normalizeZkBallotPublicInputs(_ data: Data) throws -> Data {
-        let decoded: ToriiJSONValue
-        do {
-            decoded = try JSONDecoder().decode(ToriiJSONValue.self, from: data)
-        } catch {
-            throw TransactionInputError.invalidZkBallotPublicInputs("public_inputs_json must be valid JSON.")
-        }
-        guard case let .object(map) = decoded else {
-            throw TransactionInputError.invalidZkBallotPublicInputs("public_inputs_json must be a JSON object.")
-        }
-        var normalized = map
-        try rejectZkBallotPublicInputKey(&normalized,
-                                         key: "durationBlocks",
-                                         canonicalKey: "duration_blocks")
-        try rejectZkBallotPublicInputKey(&normalized,
-                                         key: "root_hint_hex",
-                                         canonicalKey: "root_hint")
-        try rejectZkBallotPublicInputKey(&normalized,
-                                         key: "rootHintHex",
-                                         canonicalKey: "root_hint")
-        try rejectZkBallotPublicInputKey(&normalized,
-                                         key: "rootHint",
-                                         canonicalKey: "root_hint")
-        try rejectZkBallotPublicInputKey(&normalized,
-                                         key: "nullifier_hex",
-                                         canonicalKey: "nullifier")
-        try rejectZkBallotPublicInputKey(&normalized,
-                                         key: "nullifierHex",
-                                         canonicalKey: "nullifier")
-        try normalizeZkBallotPublicInputHex(&normalized, key: "root_hint")
-        try normalizeZkBallotPublicInputHex(&normalized, key: "nullifier")
-        let hasOwner = zkHintPresent(normalized["owner"])
-        let hasAmount = zkHintPresent(normalized["amount"])
-        let hasDuration = zkHintPresent(normalized["duration_blocks"])
-        let hasAnyHint = hasOwner || hasAmount || hasDuration
-        if hasAnyHint && !(hasOwner && hasAmount && hasDuration) {
-            throw TransactionInputError.invalidZkBallotPublicInputs(
-                "lock hints must include owner, amount, duration_blocks"
-            )
-        }
-        try ensureZkBallotOwnerCanonical(normalized)
+    static func normalizeZkBallotPublicInputs(
+        _ inputs: GovernanceZkBallotPublicInputs
+    ) throws -> Data {
         let encoder = JSONEncoder()
         if #available(iOS 11.0, macOS 10.13, *) {
             encoder.outputFormatting.insert(.sortedKeys)
         }
-        return try encoder.encode(ToriiJSONValue.object(normalized))
-    }
-
-    private static func rejectZkBallotPublicInputKey(_ inputs: inout [String: ToriiJSONValue],
-                                                     key: String,
-                                                     canonicalKey: String) throws {
-        guard inputs[key] != nil else { return }
-        throw TransactionInputError.invalidZkBallotPublicInputs(
-            "public_inputs_json must use \(canonicalKey) (unsupported key \(key))"
-        )
-    }
-
-    private static func normalizeZkBallotPublicInputHex(_ inputs: inout [String: ToriiJSONValue],
-                                                        key: String) throws {
-        guard let value = inputs[key] else { return }
-        if case .null = value { return }
-        guard case let .string(raw) = value else {
-            throw TransactionInputError.invalidZkBallotPublicInputs(
-                "\(key) must be 32-byte hex"
-            )
-        }
-        let canonical = try canonicalizeZkBallotHexHint(raw, field: key)
-        inputs[key] = .string(canonical)
-    }
-
-    private static func canonicalizeZkBallotHexHint(_ raw: String, field: String) throws -> String {
-        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let colonIndex = trimmed.firstIndex(of: ":") {
-            let scheme = String(trimmed[..<colonIndex])
-            let rest = String(trimmed[trimmed.index(after: colonIndex)...])
-            if !scheme.isEmpty && scheme.lowercased() != "blake2b32" {
-                throw TransactionInputError.invalidZkBallotPublicInputs(
-                    "\(field) must be 32-byte hex"
-                )
-            }
-            trimmed = rest.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X") {
-            trimmed = String(trimmed.dropFirst(2))
-        }
-        guard trimmed.count == 64, Data(hexString: trimmed) != nil else {
-            throw TransactionInputError.invalidZkBallotPublicInputs(
-                "\(field) must be 32-byte hex"
-            )
-        }
-        return trimmed.lowercased()
-    }
-
-    private static func ensureZkBallotOwnerCanonical(_ inputs: [String: ToriiJSONValue]) throws {
-        guard let value = inputs["owner"] else { return }
-        if case .null = value { return }
-        guard case let .string(owner) = value else {
-            throw TransactionInputError.invalidZkBallotPublicInputs(
-                "owner must be a canonical I105 account id"
-            )
-        }
-        let canonical = try canonicalizeZkBallotOwnerLiteral(owner)
-        if canonical != owner {
-            throw TransactionInputError.invalidZkBallotPublicInputs(
-                "owner must use canonical I105 account id form"
-            )
-        }
-    }
-
-    private static func canonicalizeZkBallotOwnerLiteral(_ raw: String) throws -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed == raw else {
-            throw TransactionInputError.invalidZkBallotPublicInputs(
-                "owner must be a canonical I105 account id"
-            )
-        }
-        if trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
-            throw TransactionInputError.invalidZkBallotPublicInputs(
-                "owner must be a canonical I105 account id"
-            )
-        }
-        if trimmed.contains("@") {
-            throw TransactionInputError.invalidZkBallotPublicInputs(
-                "owner must be a canonical I105 account id"
-            )
-        }
-        let address: AccountAddress
+        let encoded: Data
         do {
-            address = try AccountAddress.parseEncodedSwiftOnly(
-                trimmed,
-                expectedPrefix: 0x02F1
-            )
+            encoded = try encoder.encode(inputs)
+        } catch let ToriiClientError.invalidPayload(reason) {
+            throw TransactionInputError.invalidZkBallotPublicInputs(reason)
         } catch {
             throw TransactionInputError.invalidZkBallotPublicInputs(
-                "owner must be a canonical I105 account id"
+                "public inputs could not be encoded canonically"
             )
         }
-        let i105 = try address.toI105(networkPrefix: 0x02F1)
-        return i105
+        try rejectGovernancePrivateKeyAliases(inJSONData: encoded)
+        return encoded
     }
 
-    private static func zkHintPresent(_ value: ToriiJSONValue?) -> Bool {
-        guard let value else { return false }
-        if case .null = value {
-            return false
-        }
-        return true
-    }
+    private static let governancePrivateKeyAliases: Set<String> = [
+        "private_key", "privateKey", "private_key_hex", "privateKeyHex",
+        "private_key_bytes", "privateKeyBytes", "private_key_seed", "privateKeySeed",
+        "private_key_multihash", "privateKeyMultihash", "private_key_algorithm",
+        "privateKeyAlgorithm",
+    ]
 
-    static func encodeEnactReferendum(request: EnactReferendumRequest,
-                                      keypair: Keypair,
-                                      creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let signingKey = try SigningKey.ed25519(privateKey: keypair.privateKeyBytes)
-        return try encodeEnactReferendum(request: request, signingKey: signingKey, creationTimeMs: creationTimeMs)
-    }
-
-    static func encodeEnactReferendum(request: EnactReferendumRequest,
-                                      signingKey: SigningKey,
-                                      creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let ids = try TransactionInputValidator.validate(chainId: request.chainId,
-                                                         authorityId: request.authority)
-        let privateKey = try privateKeyBytes(from: signingKey)
-        let native = try bridgeOrThrow {
-            try NoritoNativeBridge.shared.encodeGovernanceEnactReferendum(
-                chainId: ids.chainId,
-                authority: ids.authorityId,
-                creationTimeMs: creationTimeMs,
-                ttlMs: request.ttlMs,
-                referendumIdHex: request.referendumIdHex,
-                preimageHashHex: request.preimageHashHex,
-                windowLower: request.window.lower,
-                windowUpper: request.window.upper,
-                privateKey: privateKey,
-                algorithm: signingKey.algorithm
+    static func rejectGovernancePrivateKeyAliases(inJSONData data: Data) throws {
+        let value: Any
+        do {
+            value = try JSONSerialization.jsonObject(with: data)
+        } catch {
+            throw TransactionInputError.invalidZkBallotPublicInputs(
+                "public inputs must be valid JSON"
             )
         }
-        return try wrap(native: native)
+        try rejectGovernancePrivateKeyAliases(in: value, path: "public_inputs")
     }
 
-    static func encodeFinalizeReferendum(request: FinalizeReferendumRequest,
-                                         keypair: Keypair,
-                                         creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let signingKey = try SigningKey.ed25519(privateKey: keypair.privateKeyBytes)
-        return try encodeFinalizeReferendum(request: request, signingKey: signingKey, creationTimeMs: creationTimeMs)
-    }
-
-    static func encodeFinalizeReferendum(request: FinalizeReferendumRequest,
-                                         signingKey: SigningKey,
-                                         creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let ids = try TransactionInputValidator.validate(chainId: request.chainId,
-                                                         authorityId: request.authority)
-        let privateKey = try privateKeyBytes(from: signingKey)
-        let native = try bridgeOrThrow {
-            try NoritoNativeBridge.shared.encodeGovernanceFinalizeReferendum(
-                chainId: ids.chainId,
-                authority: ids.authorityId,
-                creationTimeMs: creationTimeMs,
-                ttlMs: request.ttlMs,
-                referendumId: request.referendumId,
-                proposalIdHex: request.proposalIdHex,
-                privateKey: privateKey,
-                algorithm: signingKey.algorithm
-            )
+    private static func rejectGovernancePrivateKeyAliases(in value: Any,
+                                                           path: String) throws {
+        if let object = value as? [String: Any] {
+            for key in object.keys.sorted() {
+                if governancePrivateKeyAliases.contains(key) {
+                    throw TransactionInputError.invalidZkBallotPublicInputs(
+                        "\(path) does not accept private-key field \(key)"
+                    )
+                }
+                if let nested = object[key] {
+                    try rejectGovernancePrivateKeyAliases(
+                        in: nested,
+                        path: "\(path).\(key)"
+                    )
+                }
+            }
+        } else if let array = value as? [Any] {
+            for (index, nested) in array.enumerated() {
+                try rejectGovernancePrivateKeyAliases(
+                    in: nested,
+                    path: "\(path)[\(index)]"
+                )
+            }
         }
-        return try wrap(native: native)
     }
 
-    static func encodePersistCouncil(request: PersistCouncilRequest,
-                                     keypair: Keypair,
-                                     creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let signingKey = try SigningKey.ed25519(privateKey: keypair.privateKeyBytes)
-        return try encodePersistCouncil(request: request, signingKey: signingKey, creationTimeMs: creationTimeMs)
-    }
-
-    static func encodePersistCouncil(request: PersistCouncilRequest,
-                                     signingKey: SigningKey,
-                                     creationTimeMs: UInt64) throws -> SignedTransactionEnvelope {
-        let memberAccounts = request.members.enumerated().map {
-            TransactionInputValidator.NamedAccountId(field: "members[\($0.offset)]", value: $0.element)
-        }
-        let ids = try TransactionInputValidator.validate(chainId: request.chainId,
-                                                         authorityId: request.authority,
-                                                         accountIds: memberAccounts)
-        let sanitizedMembers = memberAccounts.map { ids.accountIds[$0.field] ?? $0.value }
-        let privateKey = try privateKeyBytes(from: signingKey)
-        let membersJson = try NoritoJSON(sanitizedMembers).data
-        let native = try bridgeOrThrow {
-            try NoritoNativeBridge.shared.encodeGovernancePersistCouncil(
-                chainId: ids.chainId,
-                authority: ids.authorityId,
-                creationTimeMs: creationTimeMs,
-                ttlMs: request.ttlMs,
-                epoch: request.epoch,
-                candidatesCount: request.candidatesCount,
-                derivedBy: request.derivedBy.rawValue,
-                membersJson: membersJson,
-                privateKey: privateKey,
-                algorithm: signingKey.algorithm
-            )
-        }
-        return try wrap(native: native)
-    }
-
-    private static func privateKeyBytes(from signingKey: SigningKey) throws -> Data {
+    static func privateKeyBytes(from signingKey: SigningKey) throws -> Data {
         if signingKey.algorithm != .ed25519 {
             guard NoritoNativeBridge.shared.supportsTransactions(using: signingKey.algorithm) else {
                 throw SwiftTransactionEncoderError.unsupportedSigningAlgorithm(signingKey.algorithm)

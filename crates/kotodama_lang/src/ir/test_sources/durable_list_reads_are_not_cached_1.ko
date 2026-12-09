@@ -1,0 +1,19 @@
+seiyaku DurableLists {
+    permission Operator;
+    state List<int, 4> saved;
+    state int total;
+    hajimari() { saved = []; total = 0; }
+    kotoage fn reads() authorize(Operator) -> int {
+        let first = saved;
+        let second = saved;
+        let a = total;
+        let b = total;
+        first.len() + second.len() + a + b
+    }
+    kotoage fn writes() authorize(Operator) -> int {
+        let List<int, 4> items = [1];
+        saved = items;
+        let copy = saved;
+        copy.len()
+    }
+}

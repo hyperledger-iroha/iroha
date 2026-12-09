@@ -3,8 +3,9 @@
   "endpoint_count": 2,
   "expires_at": 600,
   "issued_at": 120,
+  "network_id_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
   "public_key_hex": "884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b",
-  "signature_hex": "4e1042dc9bf4795cdbeb5f69f18f656ffbdd0ed85b5ba81ebcc92e1bf17a8a7e44272f9509ac4e805d464d670665ccf716fd740784b1282d9add0ae3c0892500",
+  "signature_hex": "9239323ab5299654bb43b3a1ce21c1d5ecf2da97690e67371d7662bdc6cae395ad32c2fbc12c5f4faaa303c946e411408ca7e73ebd9e5884a65038fa8a033602",
   "stream_budget": {
     "burst_bytes": 4500000,
     "max_bytes_per_sec": 9000000,

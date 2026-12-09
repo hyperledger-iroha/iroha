@@ -8,12 +8,10 @@ OUT_DIR="${ROOT_DIR}/dist/soracloud-production-readiness-$(date -u +%Y%m%dT%H%M%
 PREPARE_PORTABLE="auto"
 SKIP_PORTABLE=0
 SKIP_INTEGRATION=0
-MIXED_HOST_INVENTORY=""
 OBSERVABILITY_EVIDENCE=""
 STEP_TIMEOUT_SECONDS="${SORACLOUD_READINESS_STEP_TIMEOUT_SECONDS:-7200}"
 CARGO_TARGET_DIR_OVERRIDE="${SORACLOUD_READINESS_CARGO_TARGET_DIR:-}"
 ISOLATE_CARGO_TARGET=0
-ALLOW_OPEN_BLOCKERS=0
 
 usage() {
   cat <<'USAGE' >&2
@@ -25,12 +23,10 @@ Options:
   --step-timeout-seconds SECONDS    timeout each gate after SECONDS (default: 7200; use 0 to disable)
   --cargo-target-dir DIR            run Cargo gates with this CARGO_TARGET_DIR
   --isolate-cargo-target            run Cargo gates under OUT_DIR/cargo-target to avoid workspace lock contention
-  --allow-open-blockers             exit 0 when runnable gates pass but production-only gates are blocked
   --prepare-portable-assets         prepare verified Debian genericcloud assets when portable env vars are missing
   --no-prepare-portable-assets      require caller-provided IROHA_INROU_PORTABLE_* asset paths
   --skip-portable                   skip PortableVm QEMU smoke even in full profile
   --skip-integration                skip multi-peer integration tests
-  --mixed-host-inventory PATH       run the mixed-host Inrou gate against this inventory in full/load profile
   --observability-evidence PATH     validate production metrics/status/alert/dashboard evidence in full/load profile
   -h, --help                        show this help
 USAGE
@@ -62,10 +58,6 @@ while [ "$#" -gt 0 ]; do
       ISOLATE_CARGO_TARGET=1
       shift
       ;;
-    --allow-open-blockers)
-      ALLOW_OPEN_BLOCKERS=1
-      shift
-      ;;
     --prepare-portable-assets)
       PREPARE_PORTABLE=1
       shift
@@ -81,11 +73,6 @@ while [ "$#" -gt 0 ]; do
     --skip-integration)
       SKIP_INTEGRATION=1
       shift
-      ;;
-    --mixed-host-inventory)
-      [ "$#" -ge 2 ] || { echo "ERROR: --mixed-host-inventory requires a path" >&2; exit 2; }
-      MIXED_HOST_INVENTORY="$2"
-      shift 2
       ;;
     --observability-evidence)
       [ "$#" -ge 2 ] || { echo "ERROR: --observability-evidence requires a path" >&2; exit 2; }
@@ -144,8 +131,6 @@ cat > "$REPORT" <<EOF
 - Workspace: \`${ROOT_DIR}\`
 - Step timeout seconds: \`${STEP_TIMEOUT_SECONDS}\`
 - Cargo target dir: \`${CARGO_TARGET_DIR:-workspace default}\`
-- Allow open blockers: \`${ALLOW_OPEN_BLOCKERS}\`
-- Mixed-host inventory: \`${MIXED_HOST_INVENTORY:-not provided}\`
 - Observability evidence: \`${OBSERVABILITY_EVIDENCE:-not provided}\`
 
 EOF
@@ -296,15 +281,15 @@ run_focused_gates() {
   run_step "config production posture" \
     "env -u LOG_FORMAT cargo test -p iroha_config soracloud_runtime_ --lib -- --nocapture"
   run_step "config fixture posture" \
-    "env -u LOG_FORMAT cargo test -p iroha_config --test fixtures -- --nocapture"
+    "env -u LOG_FORMAT cargo test -p iroha_config --test iroha_config_integration fixtures:: -- --nocapture"
   run_step "torii signed mutation route pressure" \
     "env -u LOG_FORMAT cargo test -p iroha_torii --lib --features app_api,telemetry soracloud_signed_mutation_ -- --nocapture"
   run_step "torii public runtime route pressure" \
     "env -u LOG_FORMAT cargo test -p iroha_torii --lib --features app_api,telemetry soracloud_public_runtime_rate_and_inflight_limits_fail_closed -- --nocapture"
-  run_step "runtime stub production rejection" \
-    "env -u LOG_FORMAT cargo test -p irohad --bin irohad stub_runtime_ -- --nocapture"
-  run_step "embedded runtime manager posture" \
-    "env -u LOG_FORMAT cargo test -p irohad --features embedded-soracloud-runtime --bin irohad manager_config_ -- --nocapture"
+  run_step "runtime implementation hard cut" \
+    "test ! -e crates/irohad/src/soracloud_runtime_stub.rs && ! rg -n 'soracloud_runtime_stub|stub_runtime_' crates/irohad/src crates/irohad/Cargo.toml"
+  run_step "runtime manager posture" \
+    "env -u LOG_FORMAT cargo test -p irohad_lib --lib manager_config_ -- --nocapture"
 }
 
 run_portable_gate() {
@@ -314,7 +299,7 @@ run_portable_gate() {
   fi
   if maybe_prepare_portable_assets; then
     run_step "portable inrou smoke" \
-      "env -u LOG_FORMAT IROHA_INROU_PORTABLE_KERNEL_IMAGE=$(shell_quote "$IROHA_INROU_PORTABLE_KERNEL_IMAGE") IROHA_INROU_PORTABLE_ROOTFS_IMAGE=$(shell_quote "$IROHA_INROU_PORTABLE_ROOTFS_IMAGE") IROHA_INROU_PORTABLE_INITRD_IMAGE=$(shell_quote "${IROHA_INROU_PORTABLE_INITRD_IMAGE:-}") cargo run -p xtask --bin xtask -- soracloud-inrou-smoke portable"
+      "env -u LOG_FORMAT IROHA_INROU_PORTABLE_KERNEL_IMAGE=$(shell_quote "$IROHA_INROU_PORTABLE_KERNEL_IMAGE") IROHA_INROU_PORTABLE_ROOTFS_IMAGE=$(shell_quote "$IROHA_INROU_PORTABLE_ROOTFS_IMAGE") IROHA_INROU_PORTABLE_INITRD_IMAGE=$(shell_quote "${IROHA_INROU_PORTABLE_INITRD_IMAGE:-}") cargo run -p xtask --features dev-tools --bin xtask -- soracloud-inrou-smoke portable"
   else
     block_step "portable inrou smoke" "Portable guest assets are missing; run scripts/ci/prepare_inrou_portable_guest_assets.py --print-env or pass --prepare-portable-assets."
   fi
@@ -335,15 +320,6 @@ run_integration_load_gates() {
     "env -u LOG_FORMAT cargo test -p integration_tests soracloud_hf_shared_lease_prorates_refunds_across_multiple_accounts --test core_api -- --nocapture"
 }
 
-run_mixed_host_gate() {
-  if [ -z "$MIXED_HOST_INVENTORY" ]; then
-    block_step "mixed-host inrou smoke" "No --mixed-host-inventory was provided; public rollout readiness requires the mixed-host Inrou smoke gate against the operator inventory."
-    return
-  fi
-  run_step "mixed-host inrou smoke" \
-    "env -u LOG_FORMAT cargo run -p xtask --bin xtask -- soracloud-inrou-smoke mixed-host --inventory $(shell_quote "$MIXED_HOST_INVENTORY")"
-}
-
 run_observability_gate() {
   if [ -z "$OBSERVABILITY_EVIDENCE" ]; then
     block_step "production observability evidence" "No --observability-evidence was provided; public rollout readiness requires operator evidence for Soracloud metrics, status fields, alerts, and dashboards."
@@ -361,12 +337,10 @@ case "$PROFILE" in
   full)
     run_portable_gate
     run_integration_load_gates
-    run_mixed_host_gate
     run_observability_gate
     ;;
   load)
     run_integration_load_gates
-    run_mixed_host_gate
     run_observability_gate
     ;;
 esac
@@ -374,12 +348,13 @@ esac
 {
   printf "## Summary\n\n"
   if [ "$FAILED" -eq 0 ] && [ "$BLOCKED" -eq 0 ]; then
-    printf "All required Soracloud production readiness gates passed for profile \`%s\`.\n" "$PROFILE"
+    printf "Local Soracloud/Inrou readiness profile \`%s\` passed.\n" "$PROFILE"
   elif [ "$FAILED" -eq 0 ]; then
     printf "All runnable Soracloud readiness gates passed for profile \`%s\`, but production readiness is blocked by missing required gates.\n" "$PROFILE"
   else
     printf "One or more Soracloud production readiness gates failed for profile \`%s\`. Inspect the logs above.\n" "$PROFILE"
   fi
+  printf "\nNative Linux/KVM four-peer qualification and public Taira cutover are separate evidence gates; this local runner does not execute or satisfy them.\n"
   if [ "$BLOCKED" -ne 0 ]; then
     printf "\n### Open Blockers\n\n"
     for blocker in "${OPEN_BLOCKERS[@]}"; do
@@ -392,6 +367,6 @@ esac
 printf 'Soracloud readiness report: %s\n' "$REPORT"
 printf 'Soracloud readiness TSV: %s\n' "$TSV"
 
-if [ "$FAILED" -ne 0 ] || { [ "$BLOCKED" -ne 0 ] && [ "$ALLOW_OPEN_BLOCKERS" -ne 1 ]; }; then
+if [ "$FAILED" -ne 0 ] || [ "$BLOCKED" -ne 0 ]; then
   exit 1
 fi

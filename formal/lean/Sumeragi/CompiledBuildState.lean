@@ -1,0 +1,584 @@
+import Sumeragi.CompiledBuildStateProgram
+import Sumeragi.CompiledOwnProposal
+import Sumeragi.CompiledViewInvariantProgram
+
+/-! # The leader's build state machine and the block store
+
+Theorems over `CompiledBuildStateProgram`, the projection of the reviewed MIR of every
+writer of `Core.view`, `Core.build`, `Core.fresh_build` and `Core.high_tc` onto
+`St = (view, build, fresh_build.is_some(), high_tc)`, and of every writer of
+`Core.blocks` onto `Store`.
+
+**The build invariant.** `Busy s` is "`build ≠ Idle` or `fresh_build` is `Some`". The
+invariant `Inv` says: above view zero, a busy state has a `Core.high_tc` that is either
+the TC of `view − 1` without a PrepareQC, or a TC of view at least `view`. Its corollary
+`Inv.gate` is the statement "while `view = v > 0` and the build is busy, the
+`Core.high_tc` whose view is `v − 1` carries no PrepareQC". The corollary alone is not
+preserved: `on_verified_tc` may store a TC while `awaiting` without advancing the view,
+and the TC it stores then has a view of at least `v` (`newerTc`), which is the second
+disjunct.
+
+* `Step` has one constructor per compiled writer (`CompiledBuildStateProgram.models`);
+  the inlined callees (`request_build`, `wait_for_work`, `request_authoring`,
+  `reset_view`, `restore_round`) are part of their callers' models, and their call
+  sites are checked (`CompiledBuildStateProgram.inlined`).
+* `step_inv`: every step preserves `Inv`. `inv_blank`, `inv_enter`: it holds at
+  `Core::blank` and after every height entry. `restore_inv`: after `restore_round`,
+  given the named hypothesis that the build is idle; `enter_idle` discharges it for the
+  compiled call (`enter_height` runs `reset_view` at bb22, which dominates the call at
+  bb70 with no modeled call between; translator check).
+* `busy_created`: a busy state is created from an idle one only by `propose`, either
+  scheduling at view zero or requesting a build for `TC(view − 1)` without a PrepareQC
+  (`propose_build`). Every other call of `request_build` (`build_tick` from `Scheduled`
+  or `IdleWait`, `wait_for_work`, `on_payload_ready` from `IdleWait`) runs in a busy
+  state at the same view and `high_tc`.
+* `gate_of_reach`: at `request_authoring`, reached from `on_control_witness_built` in a
+  reachable state, `Sent.authored`'s `gate` holds.
+
+**Views.** `Core.view` is written only by `advance_to`, `enter_height` and
+`restore_round` (`CompiledViewInvariantProgram.viewWriters`, the view-invariant writer
+inventory, reused). `advance_to` and `enter_height` call `reset_view` in the block that
+writes the view (`advanceTo`, `enterHeight`; `advanceTo_view` is
+`CompiledViewInvariantProgram.advanceView`). So no build state survives a view change.
+
+**The block store.** `storeReach_keyed`: every `Core.blocks` reached from `Core::blank`'s
+empty map through the compiled insertions (`propose_block` and `on_body`, both keyed by
+`AvailableBody::hash` of the inserted body), `prune_bodies`' retain and
+`flush_pending_apply`'s removal is `Keyed` for the hash function, an uninterpreted
+parameter. -/
+namespace Sumeragi.CompiledBuildState
+
+open CompiledBuildStateProgram CompiledOwnProposalProgram CompiledOwnProposal
+open CompiledJustifyProgram (TcHead)
+
+/-! ## The invariant -/
+
+/-- A build is in progress: `build ≠ Build::Idle` or `fresh_build.is_some()`. -/
+def Busy (s : St) : Prop := s.build ≠ .idle ∨ s.fresh = true
+
+/-- Above view zero a busy state's `Core.high_tc` is `TC(view − 1)` without a PrepareQC, or a
+TC of view at least `view`. -/
+def Inv (s : St) : Prop :=
+  0 < s.view.toNat → Busy s →
+    ∃ tc, s.highTc = some tc ∧
+      ((tc.view.toNat + 1 = s.view.toNat ∧ tc.high = none) ∨ s.view.toNat ≤ tc.view.toNat)
+
+/-- **The view-change statement.** While the build is busy at view `v`, the `Core.high_tc`
+whose view is `v − 1` carries no PrepareQC. -/
+theorem Inv.gate {s : St} (inv : Inv s) (busy : Busy s) :
+    ∀ tc, s.highTc = some tc → tc.view.toNat + 1 = s.view.toNat → tc.high = none := by
+  intro tc high view
+  obtain ⟨tc', high', h⟩ := inv (by omega) busy
+  rw [high] at high'
+  obtain rfl := Option.some.inj high'
+  rcases h with ⟨_, none⟩ | le
+  · exact none
+  · omega
+
+theorem not_busy {s : St} (build : s.build = .idle) (fresh : s.fresh = false) : ¬ Busy s := by
+  rintro (h | h)
+  · exact h build
+  · rw [fresh] at h
+    cases h
+
+theorem busy_of_ne {s : St} (h : s.build ≠ .idle) : Busy s := Or.inl h
+
+theorem inv_idle {s : St} (idle : ¬ Busy s) : Inv s := fun _ b => absurd b idle
+
+theorem inv_zero {s : St} (zero : s.view = 0) : Inv s := fun pos _ => by
+  rw [zero] at pos
+  exact absurd pos (by decide)
+
+/-- The view and `Core.high_tc` are unchanged. -/
+def Frame (s s' : St) : Prop := s'.view = s.view ∧ s'.highTc = s.highTc
+
+theorem Frame.refl (s : St) : Frame s s := ⟨rfl, rfl⟩
+
+theorem Frame.trans {a b c : St} (h₁ : Frame a b) (h₂ : Frame b c) : Frame a c :=
+  ⟨h₂.1.trans h₁.1, h₂.2.trans h₁.2⟩
+
+theorem inv_frame {s s' : St} (inv : Inv s) (frame : Frame s s') (busy : Busy s' → Busy s) : Inv s' := by
+  intro pos b
+  rw [frame.1] at pos
+  rw [frame.1, frame.2]
+  exact inv pos (busy b)
+
+/-! ## Each compiled writer -/
+
+theorem frame_requestBuild (r : RequestIn) (s : St) : Frame s (requestBuild r s) := by
+  unfold requestBuild
+  split <;> exact ⟨rfl, rfl⟩
+
+theorem frame_waitForWork (req : UInt64) (ready tooLarge : Bool) (r : RequestIn) (wake : UInt64)
+    (s : St) : Frame s (waitForWork req ready tooLarge r wake s) := by
+  unfold waitForWork
+  split
+  · split
+    · exact ⟨rfl, rfl⟩
+    · exact (show Frame s { s with fresh := false } from ⟨rfl, rfl⟩).trans (frame_requestBuild r _)
+  · exact ⟨rfl, rfl⟩
+
+theorem frame_buildTick (i : TickIn) (s : St) : Frame s (buildTick i s) := by
+  unfold buildTick
+  repeat' split
+  all_goals first
+    | exact Frame.refl _
+    | exact frame_requestBuild _ _
+    | exact frame_waitForWork _ _ _ _ _ _
+
+theorem frame_onPayloadBuilt (i : BuiltIn) (s : St) : Frame s (onPayloadBuilt i s) := by
+  unfold onPayloadBuilt
+  repeat' split
+  all_goals first
+    | exact Frame.refl _
+    | exact ⟨rfl, rfl⟩
+    | exact frame_waitForWork _ _ _ _ _ _
+
+theorem frame_onPayloadReady (i : ReadyIn) (s : St) : Frame s (onPayloadReady i s) := by
+  unfold onPayloadReady
+  repeat' split
+  all_goals first
+    | exact Frame.refl _
+    | exact ⟨rfl, rfl⟩
+    | exact frame_requestBuild _ _
+
+theorem frame_authoringEffect (a : AuthoringIn) (s : St) : Frame s (authoringEffect a s) := by
+  unfold authoringEffect
+  split <;> exact ⟨rfl, rfl⟩
+
+theorem frame_onControlWitnessBuilt (i : WitnessIn) (a : AuthoringIn) (s : St) :
+    Frame s (onControlWitnessBuilt i a s) := by
+  unfold onControlWitnessBuilt
+  split
+  · exact frame_authoringEffect a s
+  · exact Frame.refl s
+
+theorem frame_blockEffect (b : Option Me) (s : St) : Frame s (blockEffect b s) := by
+  unfold blockEffect
+  split <;> exact ⟨rfl, rfl⟩
+
+theorem frame_reproposeEffect (i : ReproposeIn) (b : Option Me) (s : St) :
+    Frame s (reproposeEffect i b s) := by
+  unfold reproposeEffect
+  split
+  · exact frame_blockEffect b s
+  · exact Frame.refl s
+
+theorem frame_authoredEffect (i : AuthoredIn) (b : Option Me) (s : St) :
+    Frame s (authoredEffect i b s) := by
+  unfold authoredEffect
+  split
+  · exact frame_blockEffect b s
+  · exact Frame.refl s
+
+theorem frame_proposeEffect (i : ProposeIn) (due : UInt64) (r : RequestIn) (b : Option Me) (s : St) :
+    Frame s (proposeEffect i due r b s) := by
+  unfold proposeEffect
+  split
+  · exact ⟨rfl, rfl⟩
+  · exact frame_requestBuild r s
+  · exact frame_blockEffect b s
+  · exact Frame.refl s
+  · exact Frame.refl s
+
+/-- `build_tick` changes the build only from `Scheduled`, `Requested` or `IdleWait`. -/
+theorem grows_buildTick (i : TickIn) (s : St) (b : Busy (buildTick i s)) : Busy s := by
+  cases h : s.build with
+  | idle =>
+    simp only [buildTick, h] at b
+    exact b
+  | scheduled _ => exact busy_of_ne (by rw [h]; simp)
+  | requested _ _ _ => exact busy_of_ne (by rw [h]; simp)
+  | idleWait _ _ => exact busy_of_ne (by rw [h]; simp)
+
+/-- `on_payload_built` changes the build only from `Requested`. -/
+theorem grows_onPayloadBuilt (i : BuiltIn) (s : St) (b : Busy (onPayloadBuilt i s)) : Busy s := by
+  cases h : s.build with
+  | requested _ _ _ => exact busy_of_ne (by rw [h]; simp)
+  | idle =>
+    simp only [onPayloadBuilt, h] at b
+    split at b <;> exact b
+  | scheduled _ => exact busy_of_ne (by rw [h]; simp)
+  | idleWait _ _ => exact busy_of_ne (by rw [h]; simp)
+
+/-- `on_payload_ready` changes the build only from `Requested` or `IdleWait`. -/
+theorem grows_onPayloadReady (i : ReadyIn) (s : St) (b : Busy (onPayloadReady i s)) : Busy s := by
+  cases h : s.build with
+  | idle =>
+    simp only [onPayloadReady, h] at b
+    split at b <;> exact b
+  | scheduled _ => exact busy_of_ne (by rw [h]; simp)
+  | requested _ _ _ => exact busy_of_ne (by rw [h]; simp)
+  | idleWait _ _ => exact busy_of_ne (by rw [h]; simp)
+
+/-- `on_control_witness_built` reaches `request_authoring` only for a requested build. -/
+theorem witnessCalls_requested {i : WitnessIn} {s : St} (h : witnessCalls i s = true) :
+    ∃ r d ready, s.build = .requested r d ready ∧ s.fresh = true := by
+  unfold witnessCalls at h
+  split at h
+  · cases h
+  · split at h
+    · rename_i r d ready hb
+      simp only [Bool.and_eq_true] at h
+      exact ⟨r, d, ready, hb, h.1.1.1⟩
+    · cases h
+
+theorem busy_of_witnessCalls {i : WitnessIn} {s : St} (h : witnessCalls i s = true) : Busy s := by
+  obtain ⟨_, _, _, hb, _⟩ := witnessCalls_requested h
+  exact busy_of_ne (by rw [hb]; simp)
+
+theorem grows_onControlWitnessBuilt (i : WitnessIn) (a : AuthoringIn) (s : St)
+    (b : Busy (onControlWitnessBuilt i a s)) : Busy s := by
+  unfold onControlWitnessBuilt at b
+  split at b
+  · rename_i calls
+    exact busy_of_witnessCalls calls
+  · exact b
+
+theorem grows_blockEffect (e : Option Me) (s : St) (b : Busy (blockEffect e s)) : Busy s := by
+  unfold blockEffect at b
+  split at b
+  · exact b
+  · exact absurd b (not_busy rfl rfl)
+
+theorem grows_reproposeEffect (i : ReproposeIn) (e : Option Me) (s : St)
+    (b : Busy (reproposeEffect i e s)) : Busy s := by
+  unfold reproposeEffect at b
+  split at b
+  · exact grows_blockEffect e s b
+  · exact b
+
+theorem grows_authoredEffect (i : AuthoredIn) (e : Option Me) (s : St)
+    (b : Busy (authoredEffect i e s)) : Busy s := by
+  unfold authoredEffect at b
+  split at b
+  · exact grows_blockEffect e s b
+  · exact b
+
+/-- `propose` schedules only at view zero. -/
+theorem propose_schedule {i : ProposeIn} (h : propose i = .schedule) : i.view = 0 := by
+  unfold propose at h
+  cases he : i.eligible with
+  | none => simp [he] at h
+  | some me =>
+    simp only [he] at h
+    by_cases hz : (i.view == 0) = true
+    · simpa using hz
+    · simp only [hz, Bool.false_eq_true, ite_false] at h
+      repeat' split at h
+      all_goals simp at h
+
+theorem enter_idle (s : St) : ¬ Busy (enterHeight s) := not_busy rfl rfl
+
+theorem idle_restoreRound (r : RestoreIn) {s : St} (idle : ¬ Busy s) : ¬ Busy (restoreRound r s) := by
+  unfold restoreRound
+  split
+  · exact idle
+  · split
+    · exact idle
+    · dsimp only
+      split
+      · exact idle
+      · exact idle
+
+theorem inv_advanceTo (w : UInt64) (awaiting : Bool) {s : St} (inv : Inv s) : Inv (advanceTo w awaiting s) := by
+  unfold advanceTo
+  split
+  · exact inv
+  · split
+    · exact inv
+    · exact inv_idle (not_busy rfl rfl)
+
+theorem inv_storeTc (tc : TcHead) {s : St} (inv : Inv s) : Inv (storeTc tc s) := by
+  unfold storeTc
+  split
+  · rename_i newer
+    intro pos busy
+    obtain ⟨old, hold, h⟩ := inv pos busy
+    refine ⟨tc, rfl, Or.inr ?_⟩
+    rw [hold] at newer
+    simp only [CompiledLearnProgram.newerTc, Option.map_some, Option.all_some, decide_eq_true_eq] at newer
+    have lt : old.view.toNat < tc.view.toNat := UInt64.lt_iff_toNat_lt.mp newer
+    show s.view.toNat ≤ tc.view.toNat
+    rcases h with ⟨hv, _⟩ | hv <;> omega
+  · exact inv
+
+/-! ## Steps and reachability -/
+
+/-- One compiled write of the projected state, by writer (`CompiledBuildStateProgram.models`).
+Each constructor's hypotheses are the observations its model reads. -/
+inductive Step : St → St → Prop where
+  /-- `propose()` (from `advance_to`, `enter_height`, `restore_round`): it reads `Core.view`
+  and `Core.high_tc` itself. -/
+  | propose (s : St) (i : ProposeIn) (view : i.view = s.view) (high : i.highTc = s.highTc)
+      (due : UInt64) (r : RequestIn) (b : Option Me) : Step s (proposeEffect i due r b s)
+  /-- `try_repropose()` → `propose_block`. -/
+  | repropose (s : St) (i : ReproposeIn) (b : Option Me) : Step s (reproposeEffect i b s)
+  /-- `on_payload_authored` → `propose_block`. -/
+  | authored (s : St) (i : AuthoredIn) (b : Option Me) : Step s (authoredEffect i b s)
+  /-- `build_tick()` (from `timers::on_tick`). -/
+  | tick (s : St) (i : TickIn) : Step s (buildTick i s)
+  /-- `on_payload_built`. -/
+  | built (s : St) (i : BuiltIn) : Step s (onPayloadBuilt i s)
+  /-- `on_payload_ready`. -/
+  | ready (s : St) (i : ReadyIn) : Step s (onPayloadReady i s)
+  /-- `on_control_witness_built` → `request_authoring`. -/
+  | witness (s : St) (i : WitnessIn) (a : AuthoringIn) : Step s (onControlWitnessBuilt i a s)
+  /-- `commit_height`'s build reset. -/
+  | commit (s : St) : Step s (commitClear s)
+  /-- `advance_to(w, _)`; `awaiting` is `Core.awaiting`. -/
+  | advance (s : St) (w : UInt64) (awaiting : Bool) : Step s (advanceTo w awaiting s)
+  /-- `enter_height` up to its final `propose`. -/
+  | enter (s : St) : Step s (enterHeight s)
+  /-- `enter_height` → `restore_round` up to its view write. -/
+  | enterRestore (s : St) (r : RestoreIn) : Step s (restoreRound r (enterHeight s))
+  /-- `on_verified_tc`'s store. -/
+  | verifiedTc (s : St) (tc : TcHead) : Step s (storeTc tc s)
+
+/-- **Every step preserves the invariant.** -/
+theorem step_inv {s s' : St} (inv : Inv s) (step : Step s s') : Inv s' := by
+  cases step with
+  | propose i view high due r b =>
+    unfold proposeEffect
+    cases hp : propose i with
+    | schedule => exact inv_zero (show s.view = 0 from view ▸ propose_schedule hp)
+    | build =>
+      obtain ⟨tc, hh, hv, hn⟩ := propose_build hp
+      have frame := frame_requestBuild r s
+      intro _ _
+      refine ⟨tc, frame.2.trans (high ▸ hh), Or.inl ⟨?_, hn⟩⟩
+      rw [frame.1, ← view]
+      exact hv
+    | block body j => exact inv_frame inv (frame_blockEffect b s) (grows_blockEffect b s)
+    | fetch q => exact inv
+    | idle => exact inv
+  | repropose i b => exact inv_frame inv (frame_reproposeEffect i b s) (grows_reproposeEffect i b s)
+  | authored i b => exact inv_frame inv (frame_authoredEffect i b s) (grows_authoredEffect i b s)
+  | tick i => exact inv_frame inv (frame_buildTick i s) (grows_buildTick i s)
+  | built i => exact inv_frame inv (frame_onPayloadBuilt i s) (grows_onPayloadBuilt i s)
+  | ready i => exact inv_frame inv (frame_onPayloadReady i s) (grows_onPayloadReady i s)
+  | witness i a =>
+    exact inv_frame inv (frame_onControlWitnessBuilt i a s) (grows_onControlWitnessBuilt i a s)
+  | commit => exact inv_idle (not_busy rfl rfl)
+  | advance w awaiting => exact inv_advanceTo w awaiting inv
+  | enter => exact inv_idle (enter_idle s)
+  | enterRestore r => exact inv_idle (idle_restoreRound r (enter_idle s))
+  | verifiedTc tc => exact inv_storeTc tc inv
+
+/-- States reachable from `Core::blank` or a height entry through compiled steps. -/
+inductive Reach : St → Prop where
+  | blank : Reach blankSt
+  | entry (s₀ : St) : Reach (enterHeight s₀)
+  | step {s s' : St} (before : Reach s) (step : Step s s') : Reach s'
+
+theorem inv_blank : Inv blankSt := inv_idle (not_busy rfl rfl)
+
+/-- **Fresh height entry.** -/
+theorem inv_enter (s₀ : St) : Inv (enterHeight s₀) := inv_idle (enter_idle s₀)
+
+/-- **Restored entry.** `restore_round` sets `Core.high_tc` and may raise the view without
+calling `reset_view`; the invariant holds afterwards when the build is idle before it
+(`idle`). For the compiled call `enter_idle` discharges `idle` (`Step.enterRestore`). -/
+theorem restore_inv (r : RestoreIn) {s : St} (idle : ¬ Busy s) : Inv (restoreRound r s) :=
+  inv_idle (idle_restoreRound r idle)
+
+/-- **The invariant holds in every reachable state.** -/
+theorem reach_inv {s : St} (reach : Reach s) : Inv s := by
+  induction reach with
+  | blank => exact inv_blank
+  | entry s₀ => exact inv_enter s₀
+  | step _ step ih => exact step_inv ih step
+
+/-- **Where a build starts.** A step that makes an idle state busy is `propose` deciding to
+schedule (view zero) or to request a build for `TC(view − 1)` without a PrepareQC. -/
+theorem busy_created {s s' : St} (step : Step s s') (idle : ¬ Busy s) (busy : Busy s') :
+    ∃ i due r b, s' = proposeEffect i due r b s ∧ i.view = s.view ∧ i.highTc = s.highTc ∧
+      (propose i = .schedule ∧ s.view = 0 ∨
+        propose i = .build ∧ ∃ tc, s.highTc = some tc ∧ tc.view.toNat + 1 = s.view.toNat ∧ tc.high = none) := by
+  cases step with
+  | propose i view high due r b =>
+    refine ⟨i, due, r, b, rfl, view, high, ?_⟩
+    cases hp : propose i with
+    | schedule => exact Or.inl ⟨rfl, view ▸ propose_schedule hp⟩
+    | build =>
+      obtain ⟨tc, hh, hv, hn⟩ := propose_build hp
+      exact Or.inr ⟨rfl, tc, high ▸ hh, view ▸ hv, hn⟩
+    | block body j =>
+      simp only [proposeEffect, hp] at busy
+      exact absurd (grows_blockEffect b s busy) idle
+    | fetch q =>
+      simp only [proposeEffect, hp] at busy
+      exact absurd busy idle
+    | idle =>
+      simp only [proposeEffect, hp] at busy
+      exact absurd busy idle
+  | repropose i b => exact absurd (grows_reproposeEffect i b s busy) idle
+  | authored i b => exact absurd (grows_authoredEffect i b s busy) idle
+  | tick i => exact absurd (grows_buildTick i s busy) idle
+  | built i => exact absurd (grows_onPayloadBuilt i s busy) idle
+  | ready i => exact absurd (grows_onPayloadReady i s busy) idle
+  | witness i a => exact absurd (grows_onControlWitnessBuilt i a s busy) idle
+  | commit => exact absurd busy (not_busy rfl rfl)
+  | advance w awaiting =>
+    exfalso
+    unfold advanceTo at busy
+    split at busy
+    · exact idle busy
+    · split at busy
+      · exact idle busy
+      · exact not_busy rfl rfl busy
+  | enter => exact absurd busy (enter_idle s)
+  | enterRestore r => exact absurd busy (idle_restoreRound r (enter_idle s))
+  | verifiedTc tc =>
+    exfalso
+    unfold storeTc at busy
+    split at busy <;> exact idle busy
+
+/-- **`gate` derived.** When `on_control_witness_built` calls `request_authoring` in a
+reachable state `s`, and `request_authoring` reads `s`'s view and `Core.high_tc` (no modeled
+write runs between; translator check), the TC it may store as justification carries no
+PrepareQC when it is the TC of `view − 1`: `Sent.authored`'s `gate`. -/
+theorem gate_of_reach {s : St} (reach : Reach s) {w : WitnessIn} (calls : witnessCalls w s = true)
+    {a : AuthoringIn} (view : a.view = s.view) (high : a.highTc = s.highTc) :
+    ∀ tc, a.highTc = some tc → tc.view.toNat + 1 = a.view.toNat → tc.high = none := by
+  intro tc htc hv
+  rw [high] at htc
+  rw [view] at hv
+  exact (reach_inv reach).gate (busy_of_witnessCalls calls) tc htc hv
+
+/-- `advance_to`'s view is `CompiledViewInvariantProgram.advanceView` (the view-invariant
+projection of the same block). -/
+theorem advanceTo_view (w : UInt64) (awaiting : Bool) (s : St) :
+    (advanceTo w awaiting s).view.toFin =
+      CompiledViewInvariantProgram.advanceView s.view.toFin w.toFin awaiting := by
+  unfold advanceTo CompiledViewInvariantProgram.advanceView
+  by_cases h : w ≤ s.view
+  · have h' : w.toFin ≤ s.view.toFin := UInt64.le_iff_toFin_le.mp h
+    simp [h, h']
+  · have h' : ¬ w.toFin ≤ s.view.toFin := fun c => h (UInt64.le_iff_toFin_le.mpr c)
+    cases awaiting <;> simp [h, h', resetView]
+
+/-! ## The block store -/
+
+/-- One compiled edit of `Core.blocks`. -/
+inductive StoreStep (hash : Nat → Nat) : Store → Store → Prop where
+  /-- `propose_block`: `put_body(AvailableBody::hash(&block, crypto), block.clone())`. -/
+  | block (st : Store) (b : Nat) : StoreStep hash st (putBody (hash b) b st)
+  /-- `on_body`: `put_body(bh, block)` for `Some(bh) = wanted_body_hash(&block)`. -/
+  | body (st : Store) (i : WantedIn) (b : Nat) : StoreStep hash st (onBody i hash b st)
+  /-- `prune_bodies`: `blocks.retain(|bh, _| keep.contains(bh))`. -/
+  | prune (st : Store) (keep : Nat → Bool) : StoreStep hash st (retainBodies keep st)
+  /-- `flush_pending_apply`: `blocks.remove(&bh)`. -/
+  | flush (st : Store) (k : Nat) : StoreStep hash st (removeBody k st)
+
+/-- Stores reachable from `Core::blank`'s empty map. -/
+inductive StoreReach (hash : Nat → Nat) : Store → Prop where
+  | blank : StoreReach hash emptyStore
+  | step {st st' : Store} (before : StoreReach hash st) (step : StoreStep hash st st') : StoreReach hash st'
+
+theorem keyed_putBody {hash : Nat → Nat} {st : Store} (keyed : Keyed st hash) (b : Nat) :
+    Keyed (putBody (hash b) b st) hash := by
+  intro k x h
+  cases h0 : st (hash b) with
+  | some _ =>
+    simp only [putBody, h0] at h
+    exact keyed k x h
+  | none =>
+    simp only [putBody, h0] at h
+    by_cases hk : k = hash b
+    · simp only [hk, ite_true, Option.some.injEq] at h
+      subst h
+      exact hk.symm
+    · simp only [hk, ite_false] at h
+      exact keyed k x h
+
+theorem wantedBodyHash_some {i : WantedIn} {hash : Nat → Nat} {b bh : Nat}
+    (h : wantedBodyHash i hash b = some bh) : bh = hash b := by
+  unfold wantedBodyHash at h
+  split at h
+  · cases h
+  · split at h
+    · cases h
+    · exact (Option.some.inj h).symm
+
+theorem storeStep_keyed {hash : Nat → Nat} {st st' : Store} (keyed : Keyed st hash)
+    (step : StoreStep hash st st') : Keyed st' hash := by
+  cases step with
+  | block b => exact keyed_putBody keyed b
+  | body i b =>
+    unfold onBody
+    split
+    · exact keyed
+    · rename_i bh hw
+      rw [wantedBodyHash_some hw]
+      exact keyed_putBody keyed b
+  | prune keep =>
+    intro k x h
+    unfold retainBodies at h
+    split at h
+    · exact keyed k x h
+    · cases h
+  | flush k' =>
+    intro k x h
+    unfold removeBody at h
+    split at h
+    · cases h
+    · exact keyed k x h
+
+/-- **`keyed` derived.** Every reachable `Core.blocks` stores each body under its hash. -/
+theorem storeReach_keyed {hash : Nat → Nat} {st : Store} (reach : StoreReach hash st) : Keyed st hash := by
+  induction reach with
+  | blank => intro _ _ h; cases h
+  | step _ step ih => exact storeStep_keyed ih step
+
+/-! ## A fresh build at view 1
+
+From a height entry, `try_form_tc` → `on_verified_tc` stores the TC of view 0 without
+PrepareQC and advances to view 1; `propose` requests a fresh build, the payload is built and
+`on_control_witness_built` calls `request_authoring`, whose `gate` is derived. -/
+namespace Example
+
+def me : Me := ⟨0, 1⟩
+
+/-- The TC of view 0 without PrepareQC. -/
+def tcNoLock : TcHead := ⟨5, 0, true, none⟩
+
+def s0 : St := enterHeight blankSt
+def s1 : St := storeTc tcNoLock s0
+def s2 : St := advanceTo 1 false s1
+def p : ProposeIn := ⟨some me, 1, some tcNoLock, fun _ => none⟩
+def r : RequestIn := ⟨some me, 0, 100⟩
+def s3 : St := proposeEffect p 0 r none s2
+def bi : BuiltIn := ⟨false, 0, false, false, true, false, true, r, 0⟩
+def s4 : St := onPayloadBuilt bi s3
+def w : WitnessIn := ⟨false, 0, false, false⟩
+def a : AuthoringIn := ⟨some me, 1, some tcNoLock⟩
+
+theorem p_builds : propose p = .build := rfl
+
+theorem s4_eq : s4 = ⟨1, .requested 0 u64Max false, true, some tcNoLock⟩ := rfl
+
+theorem reach4 : Reach s4 :=
+  .step (.step (.step (.step (.entry blankSt) (.verifiedTc s0 tcNoLock)) (.advance s1 1 false))
+    (.propose s2 p rfl rfl 0 r none)) (.built s3 bi)
+
+theorem calls4 : witnessCalls w s4 = true := rfl
+
+/-- `gate` at the `request_authoring` of the run, derived from `reach4`. -/
+theorem gate4 : ∀ tc, a.highTc = some tc → tc.view.toNat + 1 = a.view.toNat → tc.high = none :=
+  gate_of_reach reach4 calls4 rfl rfl
+
+theorem stored4 : requestAuthoring a = some (some tcNoLock) := rfl
+
+/-- The store after `on_body` of block body `40` with the hash `b / 10`. -/
+def hash : Nat → Nat := fun b => b / 10
+
+theorem store4 : StoreReach hash (onBody ⟨true, false, true, false, false⟩ hash 40 emptyStore) :=
+  .step .blank (.body _ _ _)
+
+theorem keyed4 : Keyed (onBody ⟨true, false, true, false, false⟩ hash 40 emptyStore) hash :=
+  storeReach_keyed store4
+
+end Example
+
+end Sumeragi.CompiledBuildState

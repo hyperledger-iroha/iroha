@@ -11,7 +11,7 @@ internal object HttpErrorMessageExtractor {
     fun extractRejectCode(headers: Map<String, List<String>>?, headerName: String?): String? {
         if (headers.isNullOrEmpty() || headerName.isNullOrBlank()) return null
         for ((key, values) in headers) {
-            if (key == null || !key.equals(headerName, ignoreCase = true)) continue
+            if (!key.equals(headerName, ignoreCase = true)) continue
             val value = firstNonBlank(values)
             if (value != null) return value
         }
@@ -19,8 +19,28 @@ internal object HttpErrorMessageExtractor {
     }
 
     @JvmStatic
+    fun extractRejectCode(
+        headers: Map<String, List<String>>?,
+        headerName: String?,
+        body: ByteArray?,
+    ): String? {
+        val fromHeader = extractRejectCode(headers, headerName)
+        if (fromHeader != null) return fromHeader
+        if (body == null || body.isEmpty()) return null
+        decodeNoritoErrorEnvelope(body)?.rejectCode?.let { return it }
+        val text = String(body, StandardCharsets.UTF_8).trim()
+        if (text.isEmpty()) return null
+        return try {
+            extractStructuredRejectCode(JsonParser.parse(text))
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    @JvmStatic
     fun extractMessage(body: ByteArray?): String? {
         if (body == null || body.isEmpty()) return null
+        decodeNoritoErrorEnvelope(body)?.message?.let { return truncate(it) }
         val text = String(body, StandardCharsets.UTF_8).trim()
         if (text.isEmpty()) return null
 
@@ -35,6 +55,26 @@ internal object HttpErrorMessageExtractor {
 
         return truncate(text)
     }
+
+    /** `(code, message, rejectCode)` of a Norito-framed error envelope, or `null`. */
+    fun decodeNoritoEnvelope(body: ByteArray): Triple<String, String, String?>? =
+        decodeNoritoErrorEnvelope(body)?.let { Triple(it.code, it.message, it.rejectCode) }
+
+    private fun decodeNoritoErrorEnvelope(body: ByteArray): NoritoErrorEnvelope? {
+        if (!hasNoritoMagic(body)) return null
+        return try {
+            NoritoErrorEnvelope.decode(body)
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    private fun hasNoritoMagic(body: ByteArray): Boolean =
+        body.size >= 4 &&
+            body[0] == 'N'.code.toByte() &&
+            body[1] == 'R'.code.toByte() &&
+            body[2] == 'T'.code.toByte() &&
+            body[3] == '0'.code.toByte()
 
     private fun extractStructuredMessage(value: Any?): String? {
         if (value is String) {
@@ -58,6 +98,39 @@ internal object HttpErrorMessageExtractor {
             if (nested != null) return nested
         }
         return null
+    }
+
+    private fun extractStructuredRejectCode(value: Any?): String? {
+        if (value is List<*>) {
+            for (entry in value) {
+                val nested = extractStructuredRejectCode(entry)
+                if (nested != null) return nested
+            }
+            return null
+        }
+        if (value !is Map<*, *>) return null
+        for (key in arrayOf("reject_code", "rejectCode")) {
+            val direct = coerceNonBlankString(getCaseInsensitiveValue(value, key))
+            if (direct != null) return direct
+        }
+        val details = getCaseInsensitiveValue(value, "details")
+        if (details is Map<*, *>) {
+            for (key in arrayOf("reject_code", "rejectCode")) {
+                val nested = coerceNonBlankString(getCaseInsensitiveValue(details, key))
+                if (nested != null) return nested
+            }
+            val axt = getCaseInsensitiveValue(details, "axt")
+            if (axt is Map<*, *>) {
+                val axtCode = coerceNonBlankString(getCaseInsensitiveValue(axt, "code"))
+                if (axtCode != null) return axtCode
+            }
+        }
+        return null
+    }
+
+    private fun coerceNonBlankString(value: Any?): String? {
+        val text = value?.toString()?.trim() ?: return null
+        return if (text.isEmpty()) null else text
     }
 
     private fun getCaseInsensitiveValue(map: Map<*, *>, candidateKey: String): Any? {

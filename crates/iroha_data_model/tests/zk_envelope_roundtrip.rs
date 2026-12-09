@@ -1,19 +1,12 @@
 //! Norito and JSON roundtrip tests for ZK envelope types.
 use iroha_data_model::zk::{BackendTag, OpenVerifyEnvelope};
-
 #[test]
 fn norito_roundtrip_open_verify_envelope() {
-    if std::env::var("IROHA_RUN_IGNORED").ok().as_deref() != Some("1") {
-        eprintln!(
-            "Skipping: OpenVerifyEnvelope Norito derive packed-struct bug. Set IROHA_RUN_IGNORED=1 to run."
-        );
-        return;
-    }
     let mut vk = [0u8; 32];
     vk[0] = 1;
     vk[31] = 2;
     let env = OpenVerifyEnvelope {
-        backend: BackendTag::Halo2IpaPasta,
+        backend: BackendTag::NativePipaRPasta,
         circuit_id: "poly-open".to_string(),
         vk_hash: vk,
         public_inputs: vec![1, 2, 3, 4, 5],
@@ -23,14 +16,13 @@ fn norito_roundtrip_open_verify_envelope() {
     // Header-framed Norito roundtrip using archived access + deserialize
     let bytes = norito::to_bytes(&env).expect("encode");
     let archived = norito::from_bytes::<OpenVerifyEnvelope>(&bytes).expect("archived");
-    let got = norito::core::NoritoDeserialize::deserialize(archived);
+    let got = archived.deserialize();
     assert_eq!(got, env);
 }
-
 #[test]
 fn json_roundtrip_open_verify_envelope() {
     let env = OpenVerifyEnvelope::new(
-        BackendTag::Halo2IpaPasta,
+        BackendTag::NativePipaRPasta,
         "plonk-std",
         [0u8; 32],
         vec![0xAA, 0xBB],

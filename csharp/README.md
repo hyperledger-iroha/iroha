@@ -1,219 +1,743 @@
-# Hyperledger Iroha C# SDK
+# Hyperledger Iroha SDK for .NET
 
-Preview `.NET 8` SDK for Hyperledger Iroha.
+The C# SDK is the typed .NET 10 client for Hyperledger Iroha 3. This first-release
+surface exposes the V1 protocol directly and removes pre-release wrappers, fallback
+codecs, compatibility modes, and deprecated transport APIs. Parser vocabulary shared
+with other SDKs changes only through coordinated cross-SDK updates.
 
-## Scope
+For operator and protocol documentation, see [docs.iroha.tech](https://docs.iroha.tech/).
+This file focuses on getting a .NET application connected safely.
 
-This initial slice provides the foundation needed for a usable managed SDK:
+Contract-artifact reads and verified-source jobs use `ContractArtifactId(dataspaceId,
+codeHash)` and canonical request credentials. The dataspace is an explicit `ulong`;
+the hash is the lowercase marked hash of the complete `.to` artifact. Responses bind
+both the configured network and requested artifact identity, and bytecode reads verify
+the domain-separated complete-artifact hash. Singular manifest queries use
+`FindContractManifestByArtifactId` with the same identity.
+Singular queries use the current native query discriminants and Norito newtype
+framing. Domain endorsement queries and domain transfer/metadata instructions require the fully qualified `domain.dataspace`
+identity, for example `banka.universal`.
+These operations require the ABI-33 Rust domain validator and exact canonical ASCII
+labels, including admitted IDNA A-labels; raw Unicode and alternate spellings are
+rejected. The native pinned UTS-46 owner also decides underscore and hyphen admission.
+Name encoding uses the ABI-33 Rust NFC validator and requires its dedicated export.
+Names retain exact canonical Unicode spelling within 255 UTF-8 bytes; reserved
+separators, noncanonical NFC and invalid UTF-16 input are rejected before encoding.
+NFT instructions use the same fully qualified domain inside `name$domain.dataspace`.
+Typed transfer, metadata and trigger instructions preserve the native enum struct
+field and the `TriggerId`/`Json` newtype fields; transaction metadata uses that same
+`Json` encoder.
 
-- canonical account-address parsing and I105 rendering
-- Norm v1 domain normalization helpers
-- managed BLAKE2b-256/Iroha hash and Norito framing primitives used by the SDK's transaction path
-- canonical Torii request signing headers
-- a `LedgerClient` plus `TransactionBuilder` that can build, sign, and submit canonical asset/domain/asset-definition/NFT transfer transactions, asset mint/burn transactions, `SetAssetKeyValue`, `RemoveAssetKeyValue`, `SetDomainKeyValue`, `RemoveDomainKeyValue`, `SetAccountKeyValue`, `RemoveAccountKeyValue`, `SetAssetDefinitionKeyValue`, `RemoveAssetDefinitionKeyValue`, `SetNftKeyValue`, `RemoveNftKeyValue`, `SetTriggerKeyValue`, `RemoveTriggerKeyValue`, `MintTriggerRepetitions`, `BurnTriggerRepetitions`, and `ExecuteTrigger` transactions with deterministic hashes and pipeline-status polling
-- typed Torii runtime and account-query models for capabilities, ABI, account pages, explorer account/domain/asset inventory pages and details, explorer QR snapshots, explorer asset-definition econometrics and holder snapshots, explorer block/transaction/instruction pages, details, latest snapshots, health, metrics, and instruction contract-view reads, typed contract metadata/code-bytes/instance/state reads, write-side contract deploy/instance-activate/call/multisig propose/approve helpers, read-only contract-view execution under `/v1/contracts/view`, typed verified-source job submit/status helpers, typed contract code-view reads under `/v1/contracts/code/{code_hash}/contract-view`, asset balances, transaction summaries, permissions, identifier policy listing, identifier resolution, reverse alias lookup, account and contract alias resolution, alias-index lookup, account onboarding, faucet puzzle and claim flows, multisig onboarding, UAID portfolio reads, and space-directory bindings and manifest inventory reads
-- typed Torii VPN and SoraFS helpers for `/v1/vpn/profile`, signed `/v1/vpn/sessions`, `/v1/sorafs/cid/{cid}`, `/v1/sorafs/denylist/catalog`, `/v1/sorafs/denylist/packs/{pack_id}`, and CID content reads under `/sorafs/cid/{cid}/...`
-- low-level `ToriiClient.SubmitSignedQueryAsync(...)`, `OpenEventSseAsync(...)`, and parsed `StreamEventsAsync(...)` helpers plus a managed `SignedQueryBuilder` for the full current singular-query set (`FindExecutorDataModel`, `FindParameters`, `FindAliasesByAccountId`, `FindProofRecordById`, `FindContractManifestByCodeHash`, `FindAbiVersion`, `FindAssetById`, `FindAssetDefinitionById`, `FindTwitterBindingByHash`, `FindDomainEndorsements`, `FindDomainEndorsementPolicy`, `FindDomainCommittee`, `FindDaPinIntentByTicket`, `FindDaPinIntentByManifest`, `FindDaPinIntentByAlias`, `FindDaPinIntentByLaneEpochSequence`, `FindSorafsProviderOwner`, `FindDataspaceNameOwnerById`), a managed `SignedIterableQueryBuilder` for the current fast_dsl iterable subset (`FindDomains`, `FindAccounts`, `FindAssets`, `FindAssetDefinitions`, `FindRepoAgreements`, `FindNfts`, `FindRwas`, `FindTransactions`, `FindRoles`, `FindRoleIds`, `FindPeers`, `FindActiveTriggerIds`, `FindTriggers`, `FindAccountsWithAsset`, `FindPermissionsByAccountId`, `FindRolesByAccountId`, `FindBlocks`, `FindBlockHeaders`, `FindProofRecords`, and cursor `Continue(...)`), and typed `StreamPipelineEventsAsync(...)` / `StreamProofEventsAsync(...)` plus typed explorer block/transaction/instruction SSE projections
-- a managed faucet PoW solver for `scrypt-leading-zero-bits-v1`, plus `ToriiClient` helpers that can fetch the current puzzle and prepare or submit a faucet claim for an account id
-- `ToriiApiException` for non-success HTTP responses, preserving status code, request URI, and response body
-- `IrohaClient`, `LedgerClient`, and `ToriiClient` entry points, with raw JSON helpers still available for uncovered endpoints
-- fixture-backed unit tests against the repo's canonical address vectors
+## Requirements
 
-Broader iterable families beyond the current fast_dsl subset, richer typed event coverage beyond the current pipeline/proof/explorer SSE projections, broader contract admin/lifecycle helpers beyond deploy/activate/call/multisig plus verified-source job helpers, Connect, Nexus, and the remaining parity work are still planned.
+- .NET SDK 10.0.403, as pinned by `global.json`; consumers require .NET 10 or newer
+- A Torii endpoint
+- The exact genesis-derived `NetworkId` for authenticated requests
+- A canonical, domainless I105 account ID and its 32-byte Ed25519 seed for signing
 
-`CreateVpnSessionAsync(...)` and `DeleteVpnSessionAsync(...)` call signed Torii
-routes, so set `ToriiClientOptions.CanonicalRequestCredentials` before using
-those helpers.
+Account construction, parsing, and every operation that admits account identities
+require the packaged ABI-33 Rust bridge for the current runtime identifier. Privacy
+and native SoraFS validation use the same bridge. Transport-only anonymous reads do
+not construct account identities.
 
-For SoraFS content, use `OpenSoraFsCidContentAsync(...)` when you want the raw
-HTTP response/stream, or `GetSoraFsCidContentAsync(...)` when buffering the
-payload into memory is acceptable.
+Identifier policies expose an immutable `ToriiRamFheProfile` through the existing
+`GetIdentifierPoliciesAsync()` response. Its unsigned dimensions, encrypted-input
+mode and exact initializer descriptor hash are validated during decoding; absent
+profiles remain `null`. The profile describes public parameters and does not grant
+execution-proof availability.
 
-## Live Testnet Smoke
+Binding-only IVM verifier labels are retired and rejected. Production proof-backed IVM invocation remains closed until the complete native execution relation and finalized State authority are implemented and qualified.
 
-The integration project is opt-in and can target the public Taira testnet:
+Privacy archive queries and validation run on the caller's ordinary stack. They
+do not create enlarged-stack threads. Native result bounds, owned input snapshots
+and native-buffer cleanup apply on that same call path.
+
+Exact12 capability admission requires authenticated HTTPS Torii reads, the configured
+`NetworkId`, and native validation of the canonical runtime manifest. Its top-level
+network must match the authenticated client. Availability derives from the executable
+compiled tuple and current per-protocol governance; release/deployment diagnostics
+are not runtime prerequisites. The admission token revalidates the exact archive,
+network and local tuple at construction. Offline decoded archives are inspection data and cannot grant admission.
+
+## Add the SDK
+
+From a consuming project after the package is published:
 
 ```bash
-export PATH="$HOME/.dotnet:$PATH"
-export IROHA_CSHARP_RUN_LIVE_TESTS=1
-export IROHA_CSHARP_TORII_BASE_URL=https://taira.sora.org
-cd csharp
-dotnet test tests/Hyperledger.Iroha.Sdk.IntegrationTests/Hyperledger.Iroha.Sdk.IntegrationTests.csproj -c Release
+dotnet add package Hyperledger.Iroha.Sdk --version 0.1.0
 ```
 
-The live smoke currently probes unauthenticated read endpoints:
+Inside this repository, use a project reference:
 
-- `/v1/node/capabilities`
-- `/v1/runtime/abi/active`
-- `/v1/accounts`
-- `/v1/explorer/accounts/{account_id}/qr`
-- `/v1/explorer/accounts`, `/v1/explorer/domains`, `/v1/explorer/asset-definitions`, `/v1/explorer/assets`, `/v1/explorer/nfts`, and `/v1/explorer/rwas` with first-item detail reads when present
-- `/v1/contracts/instances/{ns}` using `universal` by default, with `/v1/contracts/code/{code_hash}`, `/v1/contracts/code-bytes/{code_hash}`, and `/v1/contracts/code/{code_hash}/contract-view` when a code hash is available from that namespace or the override env var below
-- `/v1/identifier-policies`
-- `/v1/vpn/profile`
-- `/v1/sorafs/denylist/catalog`
-- `/v1/sorafs/denylist/packs/{pack_id}` when the catalog is non-empty
-- `/v1/aliases/by_account`
-- `/v1/accounts/faucet/puzzle`
-- `/v1/space-directory/uaids/{uaid}`
-- `/v1/space-directory/uaids/{uaid}/manifests`
+```xml
+<ProjectReference Include="path/to/iroha/csharp/src/Hyperledger.Iroha.Sdk/Hyperledger.Iroha.Sdk.csproj" />
+```
 
-Optional live-smoke environment variables:
+## Five-minute start
 
-- `IROHA_CSHARP_SMOKE_CONTRACT_NAMESPACE` to override the default contract-instance namespace (`universal`)
-- `IROHA_CSHARP_SMOKE_CONTRACT_CODE_HASH` to override the code hash used for `/v1/contracts/code/{code_hash}`, `/v1/contracts/code-bytes/{code_hash}`, and `/v1/contracts/code/{code_hash}/contract-view`
-- `IROHA_CSHARP_SMOKE_SORAFS_CID` and optional `IROHA_CSHARP_SMOKE_SORAFS_PATH` to also probe `/v1/sorafs/cid/{cid}` plus `/sorafs/cid/{cid}/...`
-- `IROHA_CSHARP_CANONICAL_ACCOUNT_ID` plus `IROHA_CSHARP_PRIVATE_KEY_SEED_HEX` to also create and delete a signed VPN session
-
-## Sample
+Anonymous, replay-safe reads need only the endpoint:
 
 ```csharp
 using Hyperledger.Iroha;
+
+using var client = new IrohaClient(new Uri("https://torii.example"));
+var health = await client.Torii.GetHealthAsync(cancellationToken);
+Console.WriteLine(health);
+```
+
+Authenticated routes use canonical request credentials and an exact `NetworkId`:
+
+```csharp
+using System.Security.Cryptography;
+using Hyperledger.Iroha;
+using Hyperledger.Iroha.Http;
 using Hyperledger.Iroha.Torii;
 
-using var client = new IrohaClient(new Uri("https://taira.sora.org"));
+var seed = Convert.FromHexString(seedHex);
 try
 {
-    var capabilities = await client.Torii.GetNodeCapabilitiesAsync();
-    var accounts = await client.Torii.GetAccountsAsync(limit: 5);
-    var aliases = await client.Torii.LookupAliasesByAccountAsync(accounts.Items[0].Id);
-    var faucetPuzzle = await client.Torii.GetAccountFaucetPuzzleAsync();
+    using var credentials = new CanonicalRequestCredentials(accountId, seed);
+    using var client = new IrohaClient(
+        new Uri("https://torii.example"),
+        new ToriiClientOptions
+        {
+            NetworkId = NetworkId.Parse(networkIdFromGenesis),
+            CanonicalRequestCredentials = credentials,
+        });
 
-    Console.WriteLine($"ABI version: {capabilities.AbiVersion}");
-    Console.WriteLine($"First page size: {accounts.Items.Count}");
-    Console.WriteLine($"Alias count for first account: {aliases?.Total ?? 0}");
-    Console.WriteLine($"Faucet puzzle difficulty: {faucetPuzzle.DifficultyBits}");
-
-    // Offline transaction building is available through client.Ledger.
-    // var seedHex = Environment.GetEnvironmentVariable("IROHA_CSHARP_PRIVATE_KEY_SEED_HEX");
-    // if (!string.IsNullOrWhiteSpace(seedHex))
-    // {
-    //     var signed = client.Ledger
-    //         .BuildTransaction("00000042", accounts.Items[0].Id)
-    //         .TransferAsset("62Fk4FPcMuLvW5QjDGNF2a4jAmjM", "1.0000", accounts.Items[0].Id)
-    //         .SetCreationTime(DateTimeOffset.UtcNow)
-    //         .SetTimeToLiveMilliseconds(5_000)
-    //         .SetNonce(1)
-    //         .BuildSigned(Convert.FromHexString(seedHex));
-    //
-    //     Console.WriteLine($"Signed tx hash: {signed.TransactionHashHex}");
-    //     // await client.Ledger.SubmitAsync(signed);
-    //     // var status = await client.Ledger.WaitForAsync(signed.TransactionHashHex);
-    // }
+    var capabilities = await client.Torii.GetNodeCapabilitiesAsync(cancellationToken);
 }
-catch (ToriiApiException exception)
+finally
 {
-    Console.WriteLine($"Torii status: {(int?)exception.StatusCode}");
-    Console.WriteLine(exception.ResponseBody);
+    CryptographicOperations.ZeroMemory(seed);
 }
 ```
 
-## Layout
+`CanonicalRequestCredentials` snapshots the seed, never exposes it through the public
+API, and zeros its owned copy when disposed. `Ed25519KeyPair` follows the same ownership
+model; its deliberately named `ExportPrivateKeySeed()` returns a caller-owned secret
+that must also be zeroed.
 
-- `src/Hyperledger.Iroha.Sdk/` - package source
-- `tests/Hyperledger.Iroha.Sdk.Tests/` - unit and fixture-parity tests
-- `tests/Hyperledger.Iroha.Sdk.IntegrationTests/` - live-network integration test lane
-- `samples/Hyperledger.Iroha.Sdk.Sample/` - minimal sample app
+## Query collections
 
-## Current Ledger Coverage
+Every Torii collection uses one query language and one page envelope
+(`{"items": [...], "next_cursor": ..., "total": ...}`; see
+`specs/torii/collection_queries.md`). `ToriiClient` exposes collections as
+`ToriiCollection<T>` values with typed rows: `Domains`, `Accounts`, `AssetDefinitions`,
+`Nfts`, `Rwas`, `RepoAgreements`, `AccountAssets(accountId)`,
+`AssetHolders(assetDefinitionId)`, `Transactions`, `AccountTransactions(accountId)`,
+`AccountPermissions(accountId)`, `SubscriptionPlans`, `Subscriptions` and
+`UaidManifests(uaid)`. `ContractActivity`, `ContractEvents` and
+`AccountHistory(accountId)` expose history rows as JSON objects with the same
+filter/select/limit/cursor controls. Page envelopes require an explicit
+`next_cursor` (null or a nonempty token) and reject retired or unknown fields.
+Explorer collections use the same API: `ExplorerAccounts`, `ExplorerDomains`,
+`ExplorerAssetDefinitions`, `ExplorerAssets`, `ExplorerNfts`, `ExplorerRwas`,
+`ExplorerBlocks`, `ExplorerTransactions`, `ExplorerLatestTransactions`,
+`ExplorerInstructions` and `ExplorerLatestInstructions`. Their rows retain the
+strict Explorer DTO validation. These bounded feeds have fixed server order,
+accept `Filter`, `Select` (through `.Rows`), `Limit` and `Cursor`, and reject
+`Sort`, `IncludeTotal` and `Aggregate`. Torii defaults to 25 rows and caps
+Explorer pages at 100. An empty page with a cursor still has more work; iterators
+follow it. Detail and event stream methods remain separate.
 
-- `TransactionBuilder.TransferAsset(...)`
-- `TransactionBuilder.MintAsset(...)`
-- `TransactionBuilder.BurnAsset(...)`
-- `TransactionBuilder.SetAssetKeyValue(...)`
-- `TransactionBuilder.RemoveAssetKeyValue(...)`
-- `TransactionBuilder.SetDomainKeyValue(...)`
-- `TransactionBuilder.RemoveDomainKeyValue(...)`
-- `TransactionBuilder.SetAccountKeyValue(...)`
-- `TransactionBuilder.RemoveAccountKeyValue(...)`
-- `TransactionBuilder.SetAssetDefinitionKeyValue(...)`
-- `TransactionBuilder.RemoveAssetDefinitionKeyValue(...)`
-- `SignedQueryBuilder.FindExecutorDataModel(...)`
-- `SignedQueryBuilder.FindParameters(...)`
-- `SignedQueryBuilder.FindAbiVersion(...)`
-- `SignedQueryBuilder.FindAliasesByAccountId(...)`
-- `SignedQueryBuilder.FindProofRecordById(...)`
-- `SignedQueryBuilder.FindAssetById(...)`
-- `SignedQueryBuilder.FindAssetDefinitionById(...)`
-- `SignedQueryBuilder.FindContractManifestByCodeHash(...)`
-- `SignedQueryBuilder.FindTwitterBindingByHash(...)`
-- `SignedQueryBuilder.FindDomainEndorsements(...)`
-- `SignedQueryBuilder.FindDomainEndorsementPolicy(...)`
-- `SignedQueryBuilder.FindDomainCommittee(...)`
-- `SignedQueryBuilder.FindDaPinIntentByTicket(...)`
-- `SignedQueryBuilder.FindDaPinIntentByManifest(...)`
-- `SignedQueryBuilder.FindDaPinIntentByAlias(...)`
-- `SignedQueryBuilder.FindDaPinIntentByLaneEpochSequence(...)`
-- `SignedQueryBuilder.FindSorafsProviderOwner(...)`
-- `SignedQueryBuilder.FindDataspaceNameOwnerById(...)`
-- `SignedIterableQueryBuilder.FindDomains(...)`
-- `SignedIterableQueryBuilder.FindAccounts(...)`
-- `SignedIterableQueryBuilder.FindAssets(...)`
-- `SignedIterableQueryBuilder.FindAssetDefinitions(...)`
-- `SignedIterableQueryBuilder.FindRepoAgreements(...)`
-- `SignedIterableQueryBuilder.FindNfts(...)`
-- `SignedIterableQueryBuilder.FindRwas(...)`
-- `SignedIterableQueryBuilder.FindTransactions(...)`
-- `SignedIterableQueryBuilder.FindRoles(...)`
-- `SignedIterableQueryBuilder.FindRoleIds(...)`
-- `SignedIterableQueryBuilder.FindPeers(...)`
-- `SignedIterableQueryBuilder.FindActiveTriggerIds(...)`
-- `SignedIterableQueryBuilder.FindTriggers(...)`
-- `SignedIterableQueryBuilder.FindAccountsWithAsset(...)`
-- `SignedIterableQueryBuilder.FindPermissionsByAccountId(...)`
-- `SignedIterableQueryBuilder.FindRolesByAccountId(...)`
-- `SignedIterableQueryBuilder.FindBlocks(...)`
-- `SignedIterableQueryBuilder.FindBlockHeaders(...)`
-- `SignedIterableQueryBuilder.FindProofRecords(...)`
-- `SignedIterableQueryBuilder.Continue(...)`
-- `LedgerClient.SubmitAsync(...)`
-- `LedgerClient.SubmitAndWaitAsync(...)`
-- `ToriiClient.GetPipelineTransactionStatusAsync(...)`
-- `ToriiClient.SubmitSignedQueryAsync(...)`
-- `ToriiClient.OpenEventSseAsync(...)`
-- `ToriiClient.StreamEventsAsync(...)`
-- `ToriiClient.StreamPipelineEventsAsync(...)`
-- `ToriiClient.StreamProofEventsAsync(...)`
-- `ToriiClient.OpenExplorerBlocksSseAsync(...)`
-- `ToriiClient.StreamExplorerBlocksAsync(...)`
-- `ToriiClient.GetExplorerBlocksAsync(...)`
-- `ToriiClient.GetExplorerBlockAsync(...)`
-- `ToriiClient.OpenExplorerTransactionsSseAsync(...)`
-- `ToriiClient.StreamExplorerTransactionsAsync(...)`
-- `ToriiClient.GetExplorerTransactionsAsync(...)`
-- `ToriiClient.GetExplorerLatestTransactionsAsync(...)`
-- `ToriiClient.GetExplorerTransactionAsync(...)`
-- `ToriiClient.OpenExplorerInstructionsSseAsync(...)`
-- `ToriiClient.StreamExplorerInstructionsAsync(...)`
-- `ToriiClient.GetExplorerInstructionsAsync(...)`
-- `ToriiClient.GetExplorerLatestInstructionsAsync(...)`
-- `ToriiClient.GetExplorerInstructionAsync(...)`
-- `ToriiClient.GetExplorerHealthAsync(...)`
-- `ToriiClient.GetExplorerMetricsAsync(...)`
+Reads are public; when credentials are configured the request is signed, which only widens
+visibility into restricted dataspaces. Row identity fields (`Id`; `AccountId`, `Asset`,
+`Scope` and `Quantity` for balances; `EntrypointHash`, `BlockHeight` and `BlockIndex` for
+transactions) are always present; every other field may be `null`.
 
-The managed transaction encoder is deterministic and now covers the current asset quantity plus domain, asset, account, and asset-definition metadata slice. The Torii client can also parse generic SSE frames, project the common pipeline, proof, and explorer block/transaction/instruction streams into typed models, read the core explorer JSON endpoints including latest/health/metrics snapshots with typed DTOs, and build/sign the current singular set plus the first fast_dsl iterable-query subset, but broader iterable families, richer instruction families beyond that slice, broader typed event families, and the broader parity surfaces are still open work.
+```csharp
+using Hyperledger.Iroha.Query;
+using Hyperledger.Iroha.Torii;
 
-## Build
+// One page, filtered and sorted. Quantities are exact decimals (never doubles).
+var query = new ListQuery
+{
+    Filter = Filter.Field("scope").Eq("global") & Filter.Field("quantity").Gte(10.5m),
+    Sort = ["-quantity", "account_id"],
+    Limit = 50,
+};
+Page<AssetHolderRow> page = await client.Torii.AssetHolders(assetDefinitionId)
+    .GetPageAsync(query, cancellationToken);
+
+// Every item: the iterator follows next_cursor until the last page.
+await foreach (var holder in client.Torii.AssetHolders(assetDefinitionId)
+    .EnumerateAsync(query, cancellationToken))
+{
+    Console.WriteLine($"{holder.AccountId}: {holder.Quantity}");
+}
+```
+
+- Filters build with `Filter.Field(...)` and combine with `&`, `|` and `!`; parse the text
+  form with `Filter.Parse("owned_by = \"alice\" and quantity >= 10.5")`, or pass text
+  through unchanged with `ListQuery.FilterText`. `ToString()` renders the canonical text
+  and `ToJson()` the canonical JSON form.
+- Decimals are exact: pass `decimal`, `NumericV1` values or decimal strings. Torii rejects
+  fractional JSON numbers, including inside structured literals, and so does the SDK.
+- Object and array literals (`FilterLiteral.Json(...)`, for `metadata.<key>` values) exist
+  only in the JSON form. Collection reads always send JSON, so they work there;
+  `ListQuery.ToQueryString()` and event streams reject them with `invalid_filter`.
+- Sort keys use the text spelling (``"-metadata.`ui-order`"``) in both forms; `Select`,
+  `GroupBy` and filter JSON arguments use raw dotted paths (`"metadata.ui-order"`).
+- Projections (`Select`) and aggregates (`Aggregate`) return partial or computed rows;
+  read them as `JsonObject` through `.Rows`, for example
+  `client.Torii.AssetHolders(id).Rows.GetPageAsync(aggregateQuery)`. Torii executes
+  each collection query once over the caller-visible global state. For collections
+  that support totals and `POST` aggregates, visible rows contribute exactly once
+  even when they span several dataspace routes.
+- `Cursor` resumes after a page (`query with { Cursor = page.NextCursor }`);
+  `IncludeTotal = true` adds `Page<T>.Total`.
+
+`Transactions` (`POST /v1/transactions/query`) and `AccountTransactions(accountId)` are
+history collections. Rows come newest first by `block_height`, then `block_index`, and the
+cursor holds block coordinates, so transactions committed while paging never shift later
+pages. `Sort`, `IncludeTotal` and `Aggregate` would scan the whole history and are rejected
+before dispatch (`invalid_sort`, `invalid_include_total`, `invalid_aggregate`). Each page has
+a bounded scan budget, so a selective filter can return a short or even empty page that
+still has a `NextCursor`; the iterators keep following it until it is `null`. Bounds on
+`block_height` in the filter's top-level `and` also bound the scan, and the list fields
+`asset_ids` and `asset_definition_ids` match element-wise (`=` and `in` keep rows where any
+element matches; `!=` and `not in` rows where none does):
+
+```csharp
+var failed = new ListQuery
+{
+    Filter = Filter.Field("block_height").Gte(1200)
+        & Filter.Field("asset_definition_ids").Eq(assetDefinitionId)
+        & Filter.Field("result_ok").Eq(false),
+};
+await foreach (var transaction in client.Torii.Transactions.EnumerateAsync(failed, cancellationToken))
+{
+    Console.WriteLine($"{transaction.BlockHeight}/{transaction.BlockIndex}: {transaction.EntrypointHash}");
+}
+```
+
+Invalid controls are rejected before any request with `ListQueryException`, and Torii
+rejections arrive as `ToriiApiException`; both derive from `IrohaException` and carry the
+Torii error code:
+
+```csharp
+try
+{
+    await client.Torii.Domains.GetPageAsync(new ListQuery { FilterText = userInput }, cancellationToken);
+}
+catch (IrohaException error) when (error.Code == "invalid_filter")
+{
+    Console.WriteLine($"{error.Message} (hint: {error.Details?.Hint})");
+}
+```
+
+Event streams (`GET /v1/events/sse`) take the same text grammar, restricted to what event
+subscriptions match: the fields `tx_status`, `tx_hash`, `tx_block_height`, `tx_lane_id`,
+`tx_dataspace_id`, `block_status`, `block_height`, `proof_backend`, `proof_call_hash` and
+`proof_envelope_hash`; `=` and `in` combined with `and` and `or`; `not` only over a status
+equality; and `tx_block_height is null`. Torii rejects anything else with `invalid_filter`.
+`StreamEventsAsync` decodes each payload into a `ToriiEvent` record:
+`ToriiTransactionEvent` (`Status` is `Queued`, `Expired`, `Approved` or `Rejected`, with
+`RejectionCode` and `RejectionReason` when rejected), `ToriiBlockEvent`,
+`ToriiPipelineWarningEvent`, `ToriiWitnessEvent`, `ToriiProofVerificationEvent`,
+`ToriiProofPrunedEvent`, `ToriiDataEvent` and `ToriiOtherEvent`. Events the SDK does not
+model arrive as `ToriiUnknownEvent` with the raw payload instead of failing the stream, and a
+terminal `stream_error` frame ends it with `ToriiStreamException`.
+`StreamPipelineEventsAsync` and `StreamProofEventsAsync` keep one event family, and
+`StreamServerSentEventsAsync` returns the raw frames.
+
+```csharp
+var filter = Filter.Field("tx_hash").Eq(transactionHashHex)
+    & Filter.Field("tx_status").In("Approved", "Rejected");
+await foreach (var pipelineEvent in client.Torii.StreamPipelineEventsAsync(filter, cancellationToken))
+{
+    if (pipelineEvent is ToriiTransactionEvent transaction)
+    {
+        Console.WriteLine($"{transaction.Hash}: {transaction.Status} {transaction.RejectionCode}");
+    }
+}
+```
+
+## Prepared onboarding and faucet operations
+
+Prepared operations use the closed `ToriiPreparedOperationBindingV1` contract:
+`schema`, `semantic_hash_hex`, `kind`, `request_id`, and
+`execution_expires_at_unix_ms`. The SDK authenticates the exact wire, signatures,
+metadata and requested fee intent against the caller's network and onboarding
+authority or faucet policy.
+
+`ToriiClient.VerifyAccountOnboardingPreparedTransactionV1` and
+`ToriiClient.VerifyAccountFaucetPreparedTransactionV1` verify retained envelopes
+without HTTP or a current-time check. Supply the independently trusted request or
+claim, binding, network, fee intent and authority/policy; onboarding also requires
+the trusted receipt and its canonical body encoder. `SubmitPreparedAccountOnboardingAsync`
+and `SubmitPreparedAccountFaucetAsync` repeat authentication and reject expired
+operations immediately before HTTP dispatch. Signed transaction TTL must be positive
+and fit within the authenticated deadline. Uncertain submissions are never replayed
+automatically.
+
+## Quote, sign, submit, and wait
+
+The guided ledger flow freezes the transaction draft before awaiting the fee quote,
+verifies that the quote preserves payer and gas invariants, signs that exact snapshot,
+submits it once, and waits for authoritative global finality:
+
+```csharp
+using Hyperledger.Iroha.Transactions;
+
+var transaction = client.Ledger
+    .BuildTransaction(
+        networkId,
+        accountId,
+        FeePaymentIntent.Authority(Array.Empty<FeeChargeLimit>()))
+    .TransferAsset(assetDefinitionId, "1", destinationAccountId)
+    .SetTimeToLiveMilliseconds(30_000)
+    .SetNonce(1);
+
+var submission = await client.Ledger.QuoteSignAndSubmitAsync(
+    transaction,
+    seed,
+    new PipelineSubmitOptions
+    {
+        PollInterval = TimeSpan.FromMilliseconds(250),
+        Timeout = TimeSpan.FromSeconds(30),
+    },
+    cancellationToken);
+
+Console.WriteLine(submission.Transaction.TransactionHashHex);
+```
+
+Do not mutate and reuse a builder as shared concurrent state. The guided flow protects
+an in-flight operation by taking its own snapshot, but a builder remains a simple
+single-operation construction object.
+
+## Errors, cancellation, and transport ownership
+
+- Every SDK error with a stable code derives from `IrohaException` (`Code`, `StatusCode`,
+  `Details`). Non-success HTTP responses throw `ToriiApiException`, which parses the
+  Torii `{code, message, details}` envelope and the `x-iroha-reject-code` header
+  (`RejectCode`) and keeps the request URI and bounded response body.
+- Protocol-shape failures throw `JsonException` or `InvalidDataException` before a DTO
+  reaches application code.
+- Caller cancellation remains `OperationCanceledException`.
+- Pipeline finality expiry throws `TimeoutException`, distinct from caller cancellation.
+- Buffered JSON, text, error, and SoraFS reads have explicit memory limits. Use
+  `OpenSoraFsCidContentAsync` to stream content larger than the buffered limit.
+
+The normal `IrohaClient(Uri, ToriiClientOptions?)` constructor creates and owns a
+no-redirect transport suitable for signed, nonce-bearing operations. This is the
+recommended constructor.
+
+The `HttpClient` overload is for anonymous reads only. The caller retains ownership of
+that client. Supplying bearer or canonical credentials with an injected transport fails
+at construction because the SDK cannot prove that external handlers, redirects, or
+retry policies will not replay an authenticated request. A per-request onboarding token
+must never be present in that client's default headers.
+
+## Typed protocol surface
+
+Use the domain methods on `ToriiClient`, `LedgerClient`, and the dedicated builders.
+The public SDK does not expose arbitrary path + JSON request helpers or raw SSE response
+handles. Typed methods centralize canonical paths, strict JSON rules, response bounds,
+authentication, and validation.
+
+Major first-release areas include:
+
+- accounts, aliases, assets, domains, NFTs, roles, triggers, peers, and blocks;
+- signed iterable queries and canonical transaction submission;
+- fee quotes and sponsor programs;
+- pipeline, data, proof, and explorer event streams;
+- contracts, runtime governance, verifying keys, privacy, VPN, and SoraFS routes.
+
+For an existing public standalone ballot, use
+`TransactionBuilder.UpdatePlainConviction(referendumId, newTotalBond, durationBlocks)`.
+The direct V1 instruction contains only the referendum selector, owner, new total
+bond and requested lock duration. The choice is immutable and read from finalized
+state; a repeated cast is not an update.
+
+`CallContractAsync` validates the canonical nine-field transaction payload against
+the exact caller-trusted network, authority, invocation, metadata and fee before
+returning a draft for local signing. Retired admission-intent layouts are rejected.
+
+## Norito layouts
+
+The Norito codec speaks both V1 payload layouts of
+[`norito.md`](../norito.md#dense-layout-header-minor-1): the current layout (header
+minor `0`) and the dense layout (header minor `1`, flags `0x00`). Dense writes every
+sequence, map and set count and every enum discriminant as a shortest-form varint,
+byte sequences and fixed byte arrays as raw bytes, instruction envelopes as the wire ID
+plus the bare payload with no nested header, and frames without alignment padding.
+Field order, per-value length prefixes, `Option`/`Result`/`bool` tags, fixed-width
+scalars, schema hashes and CRC64 are the same in both.
+
+The layout is always explicit. Nothing infers it from payload bytes:
+
+- A frame declares its layout in the header. `NoritoCodec.ReadLayout(frame)` reads only
+  the minor version and flag byte. `NoritoCodec.EncodeWithLayout(typeName, payload,
+  layout)` writes that header, and `NoritoCodec.DecodeWithLayout(typeName, frame,
+  layout)` accepts a frame only when its header declares exactly `layout`. The
+  flag-typed `Encode`/`Decode` overloads stay current-layout entry points and refuse a
+  dense frame. Unknown minors, any flag on a dense header, padding in a dense frame,
+  truncated input and trailing bytes are rejected.
+- A headerless payload has no header, so its owner names the layout as a
+  `NoritoWireLayout`: `Compact` (minor `0` with `COMPACT_LEN`, the default of every
+  encoder) or `Dense`. `Fixed` (minor `0`, flags `0x00`) is supported for frames only.
+
+For transactions, `TransactionBuilder.BuildSigned(seed)` is unchanged and produces the
+compact, versioned submission envelope. `TransactionBuilder.BuildSignedBare(seed,
+layout)` signs the payload as encoded in `layout` and returns a `BareSignedTransaction`:
+the headerless signed transaction, its payload bytes and the `SigningHash` the
+signature covers. A signature verifies only against the layout it was made in.
+`BareSignedTransaction.Decode(bytes, layout)` and `DecodeFrame(frame)` strictly decode a
+single-signature transaction and require it to re-encode to the same bytes; bytes of the
+other layout are refused, not misread. Decoding checks structure and canonical
+encoding only: it does not verify the signature or admit account identities, and it
+keeps instruction payloads uninterpreted. Multisig signature bundles, signed
+attachments and `IvmProved` executables are refused.
+
+```csharp
+var dense = builder.BuildSignedBare(seed, NoritoWireLayout.Dense);
+var decoded = BareSignedTransaction.Decode(dense.SignedTransactionBytes, NoritoWireLayout.Dense);
+var fromFrame = BareSignedTransaction.DecodeFrame(dense.EncodeFrame()); // header minor 1 selects Dense
+```
+
+No ledger selects the dense layout yet and no transaction wire version names it, so a
+dense transaction has no versioned submission bytes or entrypoint hash, and Torii
+submission stays compact. Managed dense encoders exist for the transaction envelope and
+for the transfer, mint, burn, key-value and trigger instructions. Every other instruction
+type reaches the dense layout through the native bridge
+(`connect_norito_transcode_instruction_v1`), which transcodes its compact frame by wire
+id. Decoding a dense transaction likewise admits each instruction body only as the
+canonical dense payload of the instruction the bridge registers under its wire id; an
+unregistered wire id stays an opaque envelope.
+
+The shared vectors `fixtures/norito_dense/vectors.json` and
+`fixtures/norito_rpc/transaction_fixtures.dense.json` pin the bytes. The vector suite
+needs no native bridge; dense transaction decoding and the typed dense builds do:
 
 ```bash
-export PATH="$HOME/.dotnet:$PATH"
+dotnet test --project tests/Hyperledger.Iroha.Sdk.Tests/Hyperledger.Iroha.Sdk.Tests.csproj -c Release --no-build -- \
+  --filter-class '*NoritoDenseLayoutVectorTests' \
+  --filter-class '*NoritoDenseTransactionFixtureTests' \
+  --filter-class '*TransactionWireCodecTests' \
+  --filter-class '*TransactionBuilderDenseLayoutTests'
+```
+
+## Run the sample
+
+```bash
 cd csharp
+export IROHA_CSHARP_TORII_BASE_URL=https://taira.sora.org
+export IROHA_CSHARP_NETWORK_ID='hash:...#....'
+export IROHA_CSHARP_CANONICAL_ACCOUNT_ID='sora...'
+export IROHA_CSHARP_PRIVATE_KEY_SEED_HEX='...'
+dotnet run --project samples/Hyperledger.Iroha.Sdk.Sample
+```
+
+Treat seed environment variables as local-development inputs. In production,
+use an application secret provider; that software-backed custody path is valid.
+A hardware-backed signing boundary is an optional integration.
+
+## Build and test
+
+Run commands from `csharp/`:
+
+```bash
 dotnet restore Hyperledger.Iroha.Sdk.sln
-dotnet build Hyperledger.Iroha.Sdk.sln -c Release
+dotnet build Hyperledger.Iroha.Sdk.sln -c Release --no-restore -warnaserror
+dotnet test --project tests/Hyperledger.Iroha.Sdk.Tests/Hyperledger.Iroha.Sdk.Tests.csproj -c Release --no-build
+dotnet test --project tests/Hyperledger.Iroha.Sdk.IntegrationTests/Hyperledger.Iroha.Sdk.IntegrationTests.csproj -c Release --no-build
 ```
 
-## Test
+The integration suite is environment-gated; its test project documents the required
+variables. The executable sample lives in `samples/Hyperledger.Iroha.Sdk.Sample`.
+
+`global.json` selects Microsoft.Testing.Platform for the .NET 10 test runner.
+Run from `csharp/` so both the SDK pin and runner selection apply. Native-dependent
+tests require the matching ABI-33 bridge; missing native artifacts fail the suite.
+For focused validation, use the platform's method selector from that directory:
 
 ```bash
-export PATH="$HOME/.dotnet:$PATH"
-cd csharp
-dotnet test Hyperledger.Iroha.Sdk.sln -c Release
+dotnet test --project tests/Hyperledger.Iroha.Sdk.Tests/Hyperledger.Iroha.Sdk.Tests.csproj -c Release --no-build -- --filter-method '*Explorer*'
 ```
+
+The selector matches the fully qualified method name. Use `-c Debug` when
+validating a Debug build. VSTest options such as `--filter` and `--logger` do not
+apply to this runner.
+
+Public model and allocation-admission regressions cover immutable contract bytes
+and RAM-FHE profiles, hostile codec lengths, and caller collections whose counts
+change after admission. Run these focused checks with:
+
+```bash
+dotnet test --project tests/Hyperledger.Iroha.Sdk.Tests/Hyperledger.Iroha.Sdk.Tests.csproj -c Release --no-build -- \
+  --filter-method '*CompiledInterfacesUseRequiredNumericBytesAndImmutableSnapshots' \
+  --filter-method '*TypedProfileIsImmutableAcrossPolicyRecordCopies' \
+  --filter-method '*HostileCompactLengthsCountsAndNestedLengthsAreRejectedBeforeAllocation' \
+  --filter-method '*MutableCollectionCountsCannotExpandAdmittedAllocationBounds'
+```
+
+These controls check the API's ownership and input bounds. Whole-process peak
+allocation and native proving performance require separate measurements.
 
 ## Pack
 
+Package validation expects the native bridge stage to contain the supported runtime
+artifacts. Build or obtain those artifacts, stage them with
+`scripts/package_csharp_native_artifacts.py`, then run:
+
 ```bash
-export PATH="$HOME/.dotnet:$PATH"
-cd csharp
-dotnet pack src/Hyperledger.Iroha.Sdk/Hyperledger.Iroha.Sdk.csproj -c Release
+dotnet pack src/Hyperledger.Iroha.Sdk/Hyperledger.Iroha.Sdk.csproj -c Release --no-build --output artifacts/packages
+CSHARP_SDK_PACKAGE_CONSUMER_RUNTIME_IDENTIFIER=osx-arm64 ../ci/check_csharp_sdk_package_consumer.sh
 ```
+
+Pack the Release build validated above, then run the package-consumer gate with
+the host's supported runtime identifier (`linux-x64`, `linux-arm64`, `osx-x64`,
+`osx-arm64`, or `win-x64`). The gate installs the local NuGet package into a fresh
+consumer through `PackageReference`, verifies its staged native artifact, and
+runs the managed and native smoke checks. It rejects `ProjectReference` so a
+source build cannot substitute for the package being released.
+Run the Windows gate in Git Bash. It writes the native Windows path of the
+verified local package directory into the NuGet configuration.
+
+Repository layout:
+
+- `src/Hyperledger.Iroha.Sdk` — package source
+- `tests/Hyperledger.Iroha.Sdk.Tests` — unit and protocol-contract tests
+- `tests/Hyperledger.Iroha.Sdk.IntegrationTests` — live Torii smoke tests
+- `samples/Hyperledger.Iroha.Sdk.Sample` — minimal executable example
+
+## Kaigi V1
+
+`Hyperledger.Iroha.Kaigi` owns the final managed Kaigi call configuration,
+relay manifest, authorization/usage artifact bundles, and retained record JSON
+projection. Use `TransactionInstruction.CreateKaigi`, `JoinKaigi`, `LeaveKaigi`,
+`EndKaigi`, and `RecordKaigiUsage` to encode canonical Norito InstructionBoxes.
+Private create requires a complete `KaigiAuthorizationArtifactsV1`; private
+join, leave and end pass the same complete bundle type. Usage accepts a
+`KaigiUsageArtifactsV1`. The node determines the call's privacy mode and verifies
+the supplied proof against trusted state.
+
+`KaigiAuthorizationScalarV1` retains exactly 32 little-endian bytes below the
+Pasta Fp modulus, including zero. Commitment and nullifier wrappers each have
+one field. Scalar JSON is an exact 32-element byte array. No hash marker,
+reduction, alias tag, or issued-at timestamp is part of these values. Roster
+roots retain their separate canonical Iroha Hash encoding.
+
+`KaigiRecordV1.FromJson` reads the full retained model, including the original
+`host`, private ownership sequences, current roster, nullifier history and usage
+commitments. It rejects missing/unknown/duplicate fields, noncanonical scalars,
+invalid sequence bounds, effective participant limits, lifecycle mismatches and
+inconsistent roster ownership. Active private records reserve nullifier capacity
+for every live leave and host end. Identity comparisons retain the complete
+controller, including multisig policy, while ignoring network display prefixes. The redacted Torii
+application call view does not provide this retained model. Decoding does not
+verify the response's authenticity, roster root, proof, canonical account order,
+or account-rekey authority; those remain with the trusted ledger and verifier.
+
+Call names and metadata keys use the same ABI-33 Rust NFC validator as general
+transaction Name encoding. Canonical Unicode is retained exactly; there is no
+managed normalization or fallback. Kaigi domains use the same ABI-33 Rust
+UTS-46 validator as other domain instructions, accepting canonical ASCII labels
+including admitted IDNA A-labels and rejecting alternate spellings without
+normalization. Display text supports UTF-8. Account instruction
+encoding covers all eleven published controller curve IDs and complete canonical
+multisig policies with a u16 member count. Address decoding checks key envelopes;
+every public address constructor and parser additionally requires the ABI-33
+Rust address owner for complete key and policy admission. Missing native
+validation raises `NativeBridgeUnavailable`; structural checks cannot admit an
+account by themselves. Canonical I105 parsing rejects surrounding Unicode
+whitespace. Signature verification remains a separate operation.
+The C# SDK does not yet generate Kaigi proofs or expose a native Kaigi prover.
+
+The five transparent instructions and complex private-create bytes are pinned
+against the shared Rust-decoded and re-encoded fixture at
+`python/iroha_python/tests/fixtures/kaigi_instruction_wire_v1.json`. All five
+private actions also match the exact scalar fixture at
+`tests/Hyperledger.Iroha.Sdk.Tests/Fixtures/kaigi_private_instruction_wire_v1.json`.
+The retained
+record fixture at `tests/Hyperledger.Iroha.Sdk.Tests/Fixtures/kaigi_record_v1.json`
+was emitted and round-tripped by the final Rust data-model owner, with its
+participation ledger checked against its roster; SHA-256 is
+`0e54e88cd17476645d0bc88d307e49dc3237d0adda5c652357759ce66b65667d`.
+These are model fixtures with synthetic artifacts, not proof-generation,
+four-validator, hardware or release-qualification evidence.
+
+## Petal Stream optical transport
+
+`Hyperledger.Iroha.Petal` is the managed port of the Rust reference
+`crates/iroha_petal`: an animated, camera-readable frame sequence ("streaming QR"
+in the Sakura-storm look) that moves an opaque byte payload from a screen to a phone.
+The stream carries bytes only; this SDK has no peer-message codec. A KAGEMUSHA
+wallet V1 sender plays one `IPM1` message with its IPM1 kind as the stream `kind`
+([wallet wire §6](../specs/kagemusha_wallet_wire_v1.md)). Frames use format 5
+([Petal Stream spec](../specs/petal_stream.md)): each is a portrait card of
+1024 × 1668 units, a square code with a band of katakana tiles above and below it
+(`PetalLayout.CardHeight`, `SquareTop`). The square carries five independent
+Reed–Solomon lanes of fountain-coded atoms — the 3,376 petals of the field, cut
+into four sectors (`F0`–`F3`, `PetalLanes.Field(sector)`), and the ring dots (`D`,
+which carries the stream beacon every fourth frame) — and on top of every field lane
+a turn lane (`T0`–`T3`, `PetalTurns`): the first 360 lit petals of a sector are
+turned by 0°, 45°, 90° or 135° about their centres, two more bits each, carrying
+four more atoms from the repair range. Each band holds 306 tiles (`PetalLayout.KanaTiles`),
+eight of them pilots with fixed symbols; the other 298 show one of sixteen katakana
+(`PetalGlyphs`) and are light or dark, which carries a polarity lane (`P0`, `P1`) and a
+glyph lane (`K0`, `K1`) per band (`PetalKana`): eight more atoms per band, bound to the
+stream tag, the frame and the lane by a CRC-32C check. Any readable lane of any frame
+adds progress. Reports name the lanes `D` and `0`–`3` (a turn lane by the digit of its
+field lane) and `P0`, `K0`, `P1`, `K1`. Petals inside the `天` are drawn light and the
+others pink, over a faint `天`; a light tile is filled light with its glyph in ink, a dark
+tile is black with its glyph in pink. A payload is released only after its CRC-32C
+matches the beacon.
+
+```csharp
+// Sender: draw frames at the default 12 fps through an IPetalCanvas adapter over the
+// platform canvas (SkiaSharp, MAUI ICanvas, WPF DrawingContext, ...). The whole card is
+// drawn, `side` wide and side · 1668 / 1024 tall, from its top-left corner.
+var player = new PetalFramePlayer(new PetalStreamEncoder(payload, kind: 2));
+player.Draw(canvasAdapter, clock.Elapsed, side: viewWidthInPixels);
+
+// Receiver: feed each camera Y plane (CameraX plane 0, CVPixelBuffer luma).
+var analyzer = new PetalCameraAnalyzer();
+analyzer.PayloadCompleted += (_, done) => Handle(done.Meta.Kind, done.ToArray());
+analyzer.AnalyzeYPlane(yPlane, width, height, rowStride, pixelStride, timestampMs);
+```
+
+`PetalDecoder.Decode` reports `UnsupportedImage`, `NoFinders` or
+`NoOrientation` through `PetalDecodeResult` and never throws on image content.
+Every petal is one bit: its level, normalised by the light and dark levels measured
+at the finders, is compared with a two-means threshold of its sector and colour
+class. When a plain pose leaves a field lane unread, the decoder searches the pose
+for radial lens distortion (`PetalPose.Distortion`), then reads the sectors still
+unread from local levels that rescale every petal by its 32-unit neighbourhood,
+which cancels shadows, glare, banding and veiling light. `PetalScanSession` follows
+the code from frame to frame and also averages the field evidence of up to four
+captures of each of six shown frames to recover missing field lanes. Independently
+decoded headers must agree, and recovered lane headers must name that frame.
+`PetalScanOutcome.Merged` and `PetalScanStats.Merges` and `MergedLanes` report this
+recovery separately from individual captures (`LaneD`, `FieldLanes`); reset and
+stream timeouts discard held evidence. `PetalDecoder.FieldEvidence` and
+`MergeFields` expose the same low-level read.
+
+`PetalTurns.ReadTurns` reads the turn lanes of the field lanes a capture decoded:
+it samples every carrier petal in its own outward frame under a smooth correction
+of the pose, fits the blur under which the petals and their lit neighbours explain
+the image, and gives each carrier the turn whose template matches best once its
+neighbours are subtracted; a turn lane passes only when its Reed–Solomon codeword
+decodes and its CRC-32C check matches the header of the field lane it rides on. A
+camera too soft to resolve the petals' shapes reads no turn lane and loses nothing
+else. The session tries each turn lane once per shown frame (`PetalScanOutcome.Turned`,
+`PetalScanStats.TurnTries` and `TurnLanes`) and, after tries that read nothing,
+passes over the next captures that would try one, at most `TurnBackoff` of them.
+`PetalTurns.ObservedTurns` reports every carrier's decided turn for diagnostics.
+`PetalFrameCells.Turns`, `SetTurns` and `TurnWord`, `PetalLaneData.Turns` and the
+draw list's turned, notched petals (`IPetalCanvas.FillPetal`: the ellipse minus its
+notch, antialiased) expose the turns to senders.
+
+`PetalKana.ReadKana` reads the kana lanes of a capture whose square decoded, under the
+`(tag, frame)` header its lanes name: the square's pose, extended beyond the square,
+places every tile; each band's pilots are found by a coarse search whose reach grows
+with the distance from the square, pick the blur of the glyph templates, correct every
+tile by an affine shift fitted to their offsets, and calibrate the levels that tell
+light tiles from dark ones; each data tile then takes the polarity its level shows and
+the glyph whose template correlates best. A lane passes when its Reed–Solomon codeword
+decodes (with an erasure schedule) into data whose check matches the square's frame,
+the frame after it or the frame before it (a rolling shutter or a stale display can
+show a band from a neighbouring frame). A phone held upright sees both bands; a camera
+that frames only the square reads the square as before. The session reads each band
+once per shown frame (`PetalScanOutcome.Kana`, `PetalScanStats.KanaTries` and
+`KanaLanes`) with its own back-off (`KanaBackoff`). The bands go first: a capture whose
+bands read a kana lane tries the turn lanes too only when its work and the session's last
+turn try fit a 30 fps camera's frame time (`CaptureBudgetMilliseconds`); otherwise the
+turn lanes of that shown frame wait for its next capture, because on a slow phone core a
+turn try costs five tracked decodes and a band try one. The session times its work with
+`Stopwatch`, and the constructor's `workCost` (a `Func<PetalWork, double, double>`) puts
+a model's costs in place of the measured times; `PetalScanStats.SpareTurns` counts the
+captures that had the time. `PetalKana.ObserveBand` reports every tile's decided polarity and
+glyph for diagnostics. `PetalFrameCells.Kana`, `SetKana`, `KanaPolarityWord` and
+`KanaGlyphWord`, `PetalLaneData.Kana`, `PetalRenderer.Render` (the whole card,
+`PetalRenderer.CardHeightPx(size)` pixels tall) and the draw list's tiles
+(`PetalDrawList.Tiles`; `IPetalCanvas.FillRoundedRectangle` for a light tile's fill and
+`IPetalCanvas.StrokePolyline` for the glyph strokes of `PetalDrawList.KanaGlyphStrokes`,
+round caps and joins, `KanaStrokeWidth` wide) expose the bands to senders.
+`PetalScanSession`, `PetalStreamAssembler` and `PetalRenderer`/`PetalDrawList`
+expose the lower layers, and `PetalPng` writes inspection images. Memory and
+work are bounded by `PetalDecodeOptions.MaxPixels` (12 MP) and
+`PetalAssemblerLimits` (64 KiB payloads, 512 pending atoms). Encoder output and the
+software renderer are bit-identical to Rust, turn and kana lanes included, and the
+decoder, the turn reader and the band reader repeat the reference's IEEE double
+operations in the same order. The shared fixtures `fixtures/petal/petal_stream_v5.json`
+and `petal_captures_v5.json` pin both. Run the Petal tests through the same built
+xUnit v3 runner:
+
+```bash
+dotnet tests/Hyperledger.Iroha.Sdk.Tests/bin/Release/net10.0/Hyperledger.Iroha.Sdk.Tests.dll -method '*Petal*' -noLogo -noColor
+```
+
+## Local confidential wallet proofs
+
+`Hyperledger.Iroha.Privacy.ConfidentialProver` owns a clearing native spend key,
+accepts an exact `NetworkId` and `ConfidentialAssetId`, and selects the canonical
+relation and proving key. Use `using` or `Dispose()`. `ProveTransferAsync` and
+`ProveRedemptionAsync` prepare a bounded native job synchronously, consume and clear
+the supplied note/tree owners, and run proving on the ordinary thread pool.
+Disposing the prover rejects future jobs while an accepted job can finish.
+Validation failures before accepting bounded inputs leave those caller owners
+available for explicit disposal. Original caller arrays remain caller-owned.
+
+Supply one or two actual `ConfidentialInputNote` values. Choose
+`ConfidentialTreeEvidence.Commitments(root, leaves)` or
+`ConfidentialTreeEvidence.Paths(root, paths)`; the latter needs exactly one
+16-level path per real input, with no dummy path. The native result is
+self-verified and checked against the requested root, relation and cardinalities.
+
+Persist the private change amount and rho securely **before** proving consumes a
+`ConfidentialChangeNote`. After its leaf index and root are independently
+authenticated, reconstruct the change owner and call `ToInput(leafIndex)`.
+This uses Core's default change diversifier; reusing a nondefault input diversifier
+would produce another owner. `ConfidentialNotes` supplies native-backed default
+diversifier, owner, commitment, root and path helpers without managed cryptography.
+
+Run the two-proof disposable example with the current ABI-33 runtime library
+available to the .NET loader. `ConfidentialProverException.Code == -101` means
+the bridge is missing or lacks the required wallet contract; install the matching
+current native artifact for your runtime identifier before retrying:
+
+```sh
+dotnet run --project samples/ConfidentialRedemption
+```
+
+It uses OS randomness, proves a partial redemption, restores its change opening,
+then proves full redemption after disposing the parent prover. These are local
+proof artifacts. Roots must come from authenticated protocol state, and a proof
+does not submit a transaction or establish ledger authorization. Host execution
+does not qualify all five NuGet runtime assets.
+
+`ResolveIdentifierAsync` requires an encrypted input envelope and a typed
+`ToriiRamLfeOutputOpening` supplied by the policy's independent opening authority.
+The request model has no plaintext input or local encryption fallback. DTO
+validation does not authenticate an opening or make a backend available; Torii
+enforces signatures, context and its current encryption availability boundary.
+
+The Exact12 fixture codec validates the dedicated proof-free X509 request, original
+signed occurrence, ActionStatement projection and materialized statement. Other
+protocols retain their own existing route. The retired inline X509 submission is
+rejected. `TransactionBuilder.PrepareX509Transaction(admission, requestNorito)` freezes an
+otherwise empty builder and the current canonical request in a native opaque owner.
+The returned `PrivacyX509PreparedTransactionV1` exposes copied ordered-intent/action
+digests, ActionStatement and tagged materialized PrivacyStatement. Its `Sign(seed,
+credentialProof)` completes exactly the retained Proof/ActionProof occurrence;
+there is no alternative payload parameter. Use `using`/`Dispose` to release custody.
+
+Capability readiness comes only from the actual compiled implementation. Protocol
+policy is optional: `PolicyCanonicalBytes` retains bounded current limits and any
+scheduled ordinary update. No activation, lifecycle or registration enables use;
+retired activation layouts are rejected. Protocol and consensus policy updates may
+increase or decrease limits within hard bounds; no-op or stale schedules are invalid.
+
+The sealed SDK admission retains authenticated HTTPS origin and exact network.
+The C ABI validates canonical manifests and repeats selected native profile,
+governed context, authority, occurrence and proof-container checks; a raw C archive
+does not authenticate a Torii service. Native buffers use `iroha_privacy_free_buffer`.
+`PrivacyCapabilityUnavailableException` retains the exact selected refusal, including
+`JointSecurityReductionIncomplete`; direct native calls retain the same refusal
+(status -24). No local fixture, mock driver, or wire codec grants availability or
+State authority. TODO: validate this producer with the rebuilt native bridge and
+complete holder-prover, authenticated transport, and full-operation integration
+once the joint security construction is complete.

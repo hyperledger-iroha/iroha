@@ -26,7 +26,7 @@ same assets to keep this directory verified during `cargo test`.
 Build the CLI once:
 
 ```bash
-cargo build -p sorafs_car --bin taikai_car
+cargo build -p sorafs_car --features cli,dev-tools --bin taikai_car
 ```
 
 ## Bundle the sample segment
@@ -111,7 +111,11 @@ The repository ships `sample_config.json` (1080p),
 `sample_config_720p.json` (720p), and `sample_config_audio.json`
 (`audio-stereo`) so publishers can rehearse ladder + audio workflows without
 duplicating payload definitions. Each config uses a distinct CMAF fixture so
-output filenames remain stable across runs.
+output filenames remain stable across runs. The helper loads every config and
+preflights all input/output paths before invoking the bundler; configurations
+whose payload stems would target the same output are rejected instead of
+silently overwriting an earlier rung. Aggregate summaries are published
+atomically and must not alias an input or bundle artifact.
 
 ## Rehydrate from a stored CAR
 
@@ -139,7 +143,7 @@ consumes the bundled artefacts and emits Prometheus metrics used by
 `dashboards/grafana/taikai_viewer.json`:
 
 ```bash
-cargo build -p sorafs_orchestrator --bin taikai_viewer
+cargo build -p sorafs_orchestrator --features cli-orchestrator,dev-tools --bin taikai_viewer
 target/debug/taikai_viewer \
   --segment envelope=artifacts/sample_run/sample_segment_0001.norito,car=artifacts/sample_run/sample_segment_0001.car \
   --segment envelope=artifacts/sample_run/sample_segment_0001_720p.norito,car=artifacts/sample_run/sample_segment_0001_720p.car \
