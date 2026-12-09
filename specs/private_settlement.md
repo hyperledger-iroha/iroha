@@ -137,9 +137,12 @@ hash/path topology and nonzero secret material. The AIR multiplies each of the i
 by each computed-to-public root-byte difference and requires every product
 to be zero. A virtual dummy cannot
 contribute value, and its memo binds the current bundle, leg, slot, and private
-dummy domain. The wallet therefore spends a prior positive output with a fresh
-virtual dummy without bootstrapping another pool or depending on an earlier
-zero output's role memo. Output roles remain recipient, optional payer change,
+dummy domain. The relation permits a prior positive output to be spent with a
+fresh virtual dummy when the caller supplies the note opening, spending
+credential and membership path to the current pool root. The shipped file
+wallet accepts staged witnesses. It does not discover received notes, maintain
+their paths as the pool advances, or retain a spendable change opening after
+reconciliation. Output roles remain recipient, optional payer change,
 and sponsor reimbursement; inactive output slots carry zero value.
 
 `prepare_atomic_private_settlement_funding_note_v1` derives a positive funding
