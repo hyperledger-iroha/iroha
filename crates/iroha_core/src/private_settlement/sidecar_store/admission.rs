@@ -500,6 +500,10 @@ fn committed_state_entitles_upload_v1(
 }
 
 #[cfg(test)]
+#[path = "admission_padding_mask_tests.rs"]
+mod padding_mask_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{

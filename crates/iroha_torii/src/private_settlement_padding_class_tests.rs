@@ -15,6 +15,11 @@
 //! precheck one byte short of the store's capacity (507), or the upload's missing provisional
 //! copy (404). The tests establish that site by checking the earlier gates on the same
 //! committed view and calling the store directly afterwards.
+//!
+//! A class the mask in force excludes is refused twice over: by the Torii mask check on the
+//! request, and behind it by committed-state entitlement, which judges the class of the audit
+//! policy that pool governance authenticates by digest. Each route checks both on the same
+//! committed view.
 
 use super::*;
 use iroha_core::{
@@ -863,6 +868,32 @@ async fn share_route_refuses_a_capsule_class_other_than_the_governed_class() {
         invalid_request()
     );
     assert_eq!(store_files(&directory), empty);
+    // Behind the Torii mask check, committed-state entitlement refuses the same material on its
+    // own: fresh admission stops before the store precheck, whose short capacity would admit
+    // this smaller record, and before the proof. The permitted twin's entitlement holds.
+    {
+        let view = fixture.app.state.view();
+        assert_eq!(
+            recheck_private_settlement_provisional_upload_v1(&view, &excluded),
+            Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible)
+        );
+        assert_eq!(
+            admit_private_settlement_provisional_upload_v1(
+                &view,
+                &short,
+                excluded.clone(),
+                fixture.height,
+            )
+            .map(|_| ()),
+            Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible),
+            "the entitlement refuses before the precheck and the proof"
+        );
+        assert_eq!(
+            recheck_private_settlement_provisional_upload_v1(&view, &twin),
+            Ok(())
+        );
+    }
+    assert_eq!(store_files(&directory), empty);
 
     // No refusal above left a reservation or a sponsor charge: on a store sized exactly to
     // the twin's need, after the wrong-class request, the twin is granted the precheck and
@@ -1023,10 +1054,8 @@ async fn upload_route_refuses_a_capsule_class_other_than_the_governed_class() {
     assert_eq!(upload(&fixture, &runtime, &wide).await, invalid_request());
 
     // A correct-class upload whose class the mask excludes: the Torii mask check.
-    let excluded = certified_upload(
-        &fixture,
-        &class_material(&fixture, &fixture.kib4.policy, &fixture.kib4.installed),
-    );
+    let excluded_material = class_material(&fixture, &fixture.kib4.policy, &fixture.kib4.installed);
+    let excluded = certified_upload(&fixture, &excluded_material);
     assert_eq!(
         excluded
             .payload
@@ -1044,4 +1073,15 @@ async fn upload_route_refuses_a_capsule_class_other_than_the_governed_class() {
         invalid_request()
     );
     assert_eq!(store_files(&directory), empty);
+    // Behind the Torii mask check, committed-state entitlement refuses the same material on its
+    // own, and the permitted twin's entitlement holds at the same view.
+    let view = fixture.app.state.view();
+    assert_eq!(
+        recheck_private_settlement_provisional_upload_v1(&view, &excluded_material),
+        Err(PrivateSettlementSidecarStoreErrorV1::NotAdmissible)
+    );
+    assert_eq!(
+        recheck_private_settlement_provisional_upload_v1(&view, &material),
+        Ok(())
+    );
 }
