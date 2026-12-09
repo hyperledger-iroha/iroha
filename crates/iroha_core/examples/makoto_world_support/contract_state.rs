@@ -1,5 +1,7 @@
 //! Deploy through ordinary signed instructions, then execute against that certified World.
 use super::*;
+#[path = "contract_typed.rs"]
+mod typed_guest;
 #[path = "contract_write.rs"]
 mod writes;
 use iroha_data_model::{
@@ -15,6 +17,7 @@ use iroha_executor_data_model::permission::account::{
 };
 use iroha_model_base::topology::DataSpaceId;
 use std::num::NonZeroU64;
+pub(super) use typed_guest::{capture_fault, seed, seeded, typed};
 const DS: DataSpaceId = DataSpaceId::UNIVERSAL;
 pub(super) fn pointer() -> bool {
     env::args().nth(2).as_deref() == Some("--contract-pointer-state")
@@ -23,7 +26,8 @@ fn missing_grant() -> bool {
     env::args().nth(2).as_deref() == Some("--contract-no-grant")
 }
 pub(super) fn selected() -> bool {
-    writes::selected()
+    typed()
+        || writes::selected()
         || missing_grant()
         || pointer()
         || env::args().nth(2).as_deref() == Some("--contract-state")
@@ -48,6 +52,13 @@ pub(super) fn permission(cfg: &mut TestChainConfig, account: &AccountId) {
         )
         .into(),
     );
+}
+fn slot() -> &'static str {
+    if typed() && typed_guest::native_slot() {
+        "multisig"
+    } else {
+        writes::slot()
+    }
 }
 fn artifact(pointer: bool) -> Result<Vec<u8>> {
     use iroha_data_model::smart_contract::{entrypoint::*, manifest::*};
@@ -77,9 +88,9 @@ fn artifact(pointer: bool) -> Result<Vec<u8>> {
                 nodes: vec![EntrypointValueTypeNodeV1::Unit],
             }),
             authorization: EntrypointAuthorizationV1::Anyone,
-            read_keys: vec![format!("state:{}", writes::slot())],
-            write_keys: if writes::selected() {
-                vec![format!("state:{}", writes::slot())]
+            read_keys: vec![format!("state:{}", slot())],
+            write_keys: if writes::selected() || (typed() && !typed_guest::map()) {
+                vec![format!("state:{}", slot())]
             } else {
                 vec![]
             },
@@ -91,8 +102,12 @@ fn artifact(pointer: bool) -> Result<Vec<u8>> {
         error_messages: vec![],
         error_types: vec![],
         states: vec![ivm::EmbeddedStateDescriptor {
-            name: writes::slot().into(),
-            ty: ivm::EmbeddedStateType::Bool,
+            name: slot().into(),
+            ty: if typed() {
+                typed_guest::declaration()?
+            } else {
+                ivm::EmbeddedStateType::Bool
+            },
         }],
     };
     let metadata = ivm::ProgramMetadata {
@@ -103,14 +118,18 @@ fn artifact(pointer: bool) -> Result<Vec<u8>> {
     let header = code.len();
     code.extend(descriptor.encode_section());
     let payload = if pointer {
-        let name: iroha_model_base::name::Name = writes::slot().parse()?;
+        let name: iroha_model_base::name::Name = slot().parse()?;
         ivm_abi::codec::encode_canonical_norito(&name)?
     } else {
-        let path: iroha_model_base::state_path::StatePath = writes::slot().parse()?;
+        let path: iroha_model_base::state_path::StatePath = slot().parse()?;
         ivm_abi::codec::encode_canonical_norito(&path)?
     };
     let literal =
         ivm::pointer_abi::encode_tlv(ivm::pointer_abi::PointerType::NoritoBytes, &payload)?;
+    if typed() {
+        typed_guest::append(&mut code, header, literal)?;
+        return Ok(code);
+    }
     if writes::selected() {
         writes::append(&mut code, header, literal)?;
         return Ok(code);
@@ -298,6 +317,9 @@ pub(super) fn cases(
         entrypoint: "run".into(),
         arguments: None,
     });
+    if typed() {
+        return typed_guest::execute(chain, keys, id, output, call, &address);
+    }
     if writes::selected() {
         return writes::execute(chain, keys, id, output, call, &address);
     }
