@@ -623,8 +623,16 @@ function decodeController(bytes, cursor) {
       }
       const publicKey = bytes.slice(cursor, end);
       cursor = end;
-      validatePublicKeyShapeForCurve(curve, publicKey, "multisig member public key");
       members.push({ curve, weight, publicKey });
+    }
+    // Rust walks every member's layout and curve before it checks any key
+    // (preflight_multisig_members in decode::controller), then checks each
+    // member's key and then its weight before the next member's.
+    for (const { curve, weight, publicKey } of members) {
+      validatePublicKeyShapeForCurve(curve, publicKey, "multisig member public key");
+      if (weight === 0) {
+        invalidMultisigPolicy("MemberWeightZero", "invalid multisig policy: MemberWeightZero");
+      }
     }
     const normalized = validateAndNormalizeMultisigController({
       tag,

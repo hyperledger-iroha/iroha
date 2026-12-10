@@ -47,6 +47,48 @@ nativeTest("every account constructor and decoder rejects all twelve malformed k
   }
 });
 
+nativeTest("canonical decoders report the fault Rust's decoder reports first", () => {
+  // Each input carries two faults. Rust's AccountAddress::from_canonical_bytes
+  // (decode::controller) checks a curve as it reads it, walks every multisig
+  // member before it checks any key, checks each member's key and then its
+  // weight, then the policy, and reports trailing bytes last.
+  const key = [...Buffer.from(VALID_KEY_HEX, "hex")];
+  const short = new Array(31).fill(7);
+  const { INVALID_LENGTH, INVALID_MULTISIG_POLICY, INVALID_PUBLIC_KEY, UNKNOWN_CURVE } = AccountAddressErrorCode;
+  const cases = [
+    ["unknown curve, then no key length", [0x02, 0x00, 0x63], UNKNOWN_CURVE],
+    ["unknown curve, then a short key", [0x02, 0x00, 0x63, 0x20, 1, 2, 3], UNKNOWN_CURVE],
+    ["unknown curve, then trailing bytes", [0x02, 0x00, 0x63, 0x20, ...key, 0], UNKNOWN_CURVE],
+    ["unknown curve, then a short extended length", [0x02, 0x02, 0x63, 0x00, 0x20, ...key], UNKNOWN_CURVE],
+    ["malformed key, then trailing bytes", [0x02, 0x00, 0x01, 0x1f, ...short, 0], INVALID_PUBLIC_KEY],
+    ["malformed key of member 0, member 1 truncated",
+      [0x0a, 0x01, 0x01, 0, 1, 0, 2, 0x01, 0, 1, 0, 0x1f, ...short, 0x01, 0x00], INVALID_LENGTH],
+    ["unknown curve of member 0, member 1 truncated",
+      [0x0a, 0x01, 0x01, 0, 1, 0, 2, 0x63, 0, 1, 0, 0x20, ...key, 0x01, 0x00], UNKNOWN_CURVE],
+    ["malformed member key, then trailing bytes",
+      [0x0a, 0x01, 0x01, 0, 1, 0, 1, 0x01, 0, 1, 0, 0x1f, ...short, 0], INVALID_PUBLIC_KEY],
+    ["unknown member curve, then trailing bytes",
+      [0x0a, 0x01, 0x01, 0, 1, 0, 1, 0x63, 0, 1, 0, 0x20, ...key, 0], UNKNOWN_CURVE],
+    ["zero threshold, then trailing bytes",
+      [0x0a, 0x01, 0x01, 0, 0, 0, 1, 0x01, 0, 1, 0, 0x20, ...key, 0], INVALID_MULTISIG_POLICY],
+    ["zero weight of member 0, malformed key of member 1",
+      [0x0a, 0x01, 0x01, 0, 1, 0, 2, 0x01, 0, 0, 0, 0x20, ...key, 0x01, 0, 1, 0, 0x1f, ...short], INVALID_MULTISIG_POLICY],
+    ["malformed key of member 0 with zero weight",
+      [0x0a, 0x01, 0x01, 0, 1, 0, 1, 0x01, 0, 0, 0, 0x1f, ...short], INVALID_PUBLIC_KEY],
+  ];
+  for (const [name, bytes, expected] of cases) {
+    const canonical = Uint8Array.from(bytes);
+    assert.throws(
+      () => nativeBinding.accountAddressRender(canonical, 753),
+      (error) => /^([A-Z_][A-Z0-9_]*): /u.exec(error.message)?.[1] === expected,
+      `Rust: ${name}`,
+    );
+    for (const Address of [AccountAddress, DistAccountAddress]) {
+      assert.throws(() => Address.fromCanonicalBytes(canonical), { code: expected }, name);
+    }
+  }
+});
+
 nativeTest("admitted account controller is isolated from caller and property mutation", () => {
   for (const Address of [AccountAddress, DistAccountAddress, PublicAccountAddress]) {
     let forgedReceiverReads = 0;
