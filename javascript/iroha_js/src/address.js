@@ -1,4 +1,5 @@
 import { AccountAddressError, AccountAddressErrorCode } from "./addressErrors.js";
+import { AccountIdLayoutError, encodeAccountController, readAccountControllerPrefix } from "./accountId.js";
 import { curveIdFromAlgorithm, curveIdToAlgorithm, ensureCurveIdEnabled, normalizeBytes } from "./addressPrimitives.js";
 export { AccountAddressError, AccountAddressErrorCode } from "./addressErrors.js";
 "use strict";
@@ -457,6 +458,7 @@ function assertHeaderMatchesController(header, controller) {
   }
 }
 
+// Validation and fault codes stay here; the account-ID owner lays out the bytes.
 function encodeController(controller) {
   if (
     controller.tag === CONTROLLER_TAG_SINGLE ||
@@ -474,19 +476,7 @@ function encodeController(controller) {
         { details: { length: keyBytes.length } },
       );
     }
-    const extended = keyBytes.length > 0xff;
-    const prefixLength = extended ? 4 : 3;
-    const out = new Uint8Array(prefixLength + keyBytes.length);
-    out[0] = extended ? CONTROLLER_TAG_SINGLE_EXTENDED : CONTROLLER_TAG_SINGLE;
-    out[1] = controller.curve;
-    if (extended) {
-      out[2] = (keyBytes.length >> 8) & 0xff;
-      out[3] = keyBytes.length & 0xff;
-    } else {
-      out[2] = keyBytes.length;
-    }
-    out.set(keyBytes, prefixLength);
-    return out;
+    return encodeAccountController({ kind: "single", curve: controller.curve, publicKey: keyBytes });
   }
 
   if (controller.tag === CONTROLLER_TAG_MULTISIG) {
@@ -499,18 +489,9 @@ function encodeController(controller) {
         { details: { count: members.length, limit: MULTISIG_MEMBER_MAX } },
       );
     }
-    const parts = [];
-    parts.push(normalized.tag);
-    parts.push(normalized.version);
-    const threshold = normalized.threshold;
-    parts.push((threshold >> 8) & 0xff, threshold & 0xff);
-    parts.push((members.length >> 8) & 0xff, members.length & 0xff);
-    for (const member of members) {
+    const encodedMembers = members.map((member) => {
       const curve = member.curve ?? CurveId.ED25519;
       ensureCurveIdEnabled(curve, "multisig member");
-      parts.push(curve);
-      const weight = member.weight ?? 0;
-      parts.push((weight >> 8) & 0xff, weight & 0xff);
       const keyBytes = normalizeControllerPublicKeyForCurve(
         curve,
         normalizeBytes(member.publicKey),
@@ -523,131 +504,79 @@ function encodeController(controller) {
           { details: { length: keyBytes.length } },
         );
       }
-      parts.push((keyBytes.length >> 8) & 0xff, keyBytes.length & 0xff);
-      parts.push(...keyBytes);
-    }
-    return Uint8Array.from(parts);
+      return { curve, weight: member.weight ?? 0, publicKey: keyBytes };
+    });
+    return encodeAccountController({
+      kind: "multisig",
+      version: normalized.version,
+      threshold: normalized.threshold,
+      members: encodedMembers,
+    });
   }
 
   throw new AccountAddressError(AccountAddressErrorCode.UNKNOWN_CONTROLLER_TAG, "unsupported controller payload variant");
 }
 
-function decodeController(bytes, cursor) {
-  if (cursor >= bytes.length) {
-    throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-  }
-  const tag = bytes[cursor];
-  cursor += 1;
-  if (tag === CONTROLLER_TAG_SINGLE || tag === CONTROLLER_TAG_SINGLE_EXTENDED) {
-    if (cursor >= bytes.length) {
-      throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
+// The account-ID owner walks the controller in the order Rust's decode::controller
+// does, checking each curve as it reads it; this model maps its layout faults to
+// the address fault codes, then checks keys, the multisig policy and trailing
+// bytes in Rust's order.
+function decodeCanonicalController(canonical) {
+  let read;
+  try {
+    read = readAccountControllerPrefix(canonical, { checkCurve: curveIdFromByte });
+  } catch (error) {
+    if (!(error instanceof AccountIdLayoutError)) {
+      throw error;
     }
-    const curve = bytes[cursor];
-    cursor += 1;
-    const curveId = curveIdFromByte(curve);
-    let length;
-    if (tag === CONTROLLER_TAG_SINGLE_EXTENDED) {
-      if (cursor + 1 >= bytes.length) {
-        throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-      }
-      length = (bytes[cursor] << 8) | bytes[cursor + 1];
-      cursor += 2;
-      if (length <= 0xff) {
-        throw new AccountAddressError(
-          AccountAddressErrorCode.INVALID_LENGTH,
-          "extended single-key payload must exceed 255 bytes",
-          { details: { length } },
-        );
-      }
-    } else {
-      if (cursor >= bytes.length) {
-        throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-      }
-      length = bytes[cursor];
-      cursor += 1;
-    }
-    const end = cursor + length;
-    if (end > bytes.length) {
-      throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-    }
-    const publicKey = bytes.slice(cursor, end);
-    validatePublicKeyShapeForCurve(curveId, publicKey, "controller public key");
-    return [{ tag: CONTROLLER_TAG_SINGLE, curve: curveId, publicKey }, end];
-  }
-
-  if (tag === CONTROLLER_TAG_MULTISIG) {
-    if (cursor >= bytes.length) {
-      throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-    }
-    const version = bytes[cursor];
-    cursor += 1;
-    if (cursor + 1 >= bytes.length) {
-      throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-    }
-    const threshold = (bytes[cursor] << 8) | bytes[cursor + 1];
-    cursor += 2;
-    if (cursor >= bytes.length) {
-      throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-    }
-    if (cursor + 1 >= bytes.length) {
-      throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-    }
-    const memberCount = (bytes[cursor] << 8) | bytes[cursor + 1];
-    cursor += 2;
-    if (memberCount > MULTISIG_MEMBER_MAX) {
+    if (error.reason === "unknown-tag") {
       throw new AccountAddressError(
-        AccountAddressErrorCode.MULTISIG_MEMBER_OVERFLOW,
-        `multisig member overflow: ${memberCount} entries exceeds ${MULTISIG_MEMBER_MAX}`,
-        { details: { count: memberCount, limit: MULTISIG_MEMBER_MAX } },
+        AccountAddressErrorCode.UNKNOWN_CONTROLLER_TAG,
+        `unknown controller payload tag: ${canonical[1]}`,
       );
     }
-    const members = [];
-    for (let index = 0; index < memberCount; index += 1) {
-      if (cursor >= bytes.length) {
-        throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-      }
-      const curve = curveIdFromByte(bytes[cursor]);
-      cursor += 1;
-      if (cursor + 1 >= bytes.length) {
-        throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-      }
-      const weight = (bytes[cursor] << 8) | bytes[cursor + 1];
-      cursor += 2;
-      if (cursor + 1 >= bytes.length) {
-        throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-      }
-      const keyLength = (bytes[cursor] << 8) | bytes[cursor + 1];
-      cursor += 2;
-      const end = cursor + keyLength;
-      if (end > bytes.length) {
-        throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
-      }
-      const publicKey = bytes.slice(cursor, end);
-      cursor = end;
-      members.push({ curve, weight, publicKey });
+    if (error.reason === "short-extended") {
+      const length = (canonical[3] << 8) | canonical[4];
+      throw new AccountAddressError(
+        AccountAddressErrorCode.INVALID_LENGTH,
+        "extended single-key payload must exceed 255 bytes",
+        { details: { length } },
+      );
     }
-    // Rust walks every member's layout and curve before it checks any key
-    // (preflight_multisig_members in decode::controller), then checks each
-    // member's key and then its weight before the next member's.
-    for (const { curve, weight, publicKey } of members) {
+    throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
+  }
+  const { controller: owned, end } = read;
+  let controller;
+  if (owned.kind === "single") {
+    const curve = curveIdFromByte(owned.curve);
+    const publicKey = Uint8Array.from(owned.publicKey);
+    validatePublicKeyShapeForCurve(curve, publicKey, "controller public key");
+    controller = { tag: CONTROLLER_TAG_SINGLE, curve, publicKey };
+  } else {
+    // Rust checks each member's key and then its weight before the next member's.
+    const members = owned.members.map((member) => {
+      const curve = curveIdFromByte(member.curve);
+      const publicKey = Uint8Array.from(member.publicKey);
       validatePublicKeyShapeForCurve(curve, publicKey, "multisig member public key");
-      if (weight === 0) {
+      if (member.weight === 0) {
         invalidMultisigPolicy("MemberWeightZero", "invalid multisig policy: MemberWeightZero");
       }
-    }
-    const normalized = validateAndNormalizeMultisigController({
-      tag,
-      version,
-      threshold,
+      return { curve, weight: member.weight, publicKey };
+    });
+    controller = validateAndNormalizeMultisigController({
+      tag: CONTROLLER_TAG_MULTISIG,
+      version: owned.version,
+      threshold: owned.threshold,
       members,
     });
-    return [normalized, cursor];
   }
-
-  throw new AccountAddressError(
-    AccountAddressErrorCode.UNKNOWN_CONTROLLER_TAG,
-    `unknown controller payload tag: ${tag}`,
-  );
+  if (end !== canonical.length) {
+    throw new AccountAddressError(
+      AccountAddressErrorCode.UNEXPECTED_TRAILING_BYTES,
+      "unexpected trailing bytes in canonical payload",
+    );
+  }
+  return controller;
 }
 
 function curveIdFromByte(value) {
@@ -771,7 +700,7 @@ export class AccountAddress {
     assertNativeCanonicalAddress(canonical);
     ADDRESS_STATE.set(this, {
       header: decodeHeader(canonical[0]),
-      controller: decodeController(canonical, 1)[0],
+      controller: decodeCanonicalController(canonical),
     });
   }
 
@@ -811,15 +740,7 @@ export class AccountAddress {
       throw new AccountAddressError(AccountAddressErrorCode.INVALID_LENGTH, INVALID_ADDRESS_LENGTH_MESSAGE);
     }
     const header = decodeHeader(data[0]);
-    let controllerCursor = 1;
-    const [controller, decodedCursor] = decodeController(data, controllerCursor);
-    controllerCursor = decodedCursor;
-    if (controllerCursor !== data.length) {
-      throw new AccountAddressError(
-        AccountAddressErrorCode.UNEXPECTED_TRAILING_BYTES,
-        "unexpected trailing bytes in canonical payload",
-      );
-    }
+    const controller = decodeCanonicalController(data);
     assertHeaderMatchesController(header, controller);
     assertNativeCanonicalAddress(data);
     return new AccountAddress(header, controller);
@@ -1017,13 +938,7 @@ export function parseCanonicalI105AccountLiteral(input) {
     );
   }
   const header = decodeHeader(canonical[0]);
-  const [controller, cursor] = decodeController(canonical, 1);
-  if (cursor !== canonical.length) {
-    throw new AccountAddressError(
-      AccountAddressErrorCode.UNEXPECTED_TRAILING_BYTES,
-      "unexpected trailing bytes in canonical payload",
-    );
-  }
+  const controller = decodeCanonicalController(canonical);
   assertHeaderMatchesController(header, controller);
   const normalized = concatBytes([
     Uint8Array.of(encodeHeader(header)),

@@ -623,7 +623,7 @@ test("bundle targets retain canonical module ownership and accurate byte invento
     ["toriiClient.js", { modules: 196 }],
     ["transactionCodec.js (browser)", { modules: 108 }],
     ["nexusApp.js (browser)", { modules: 119 }],
-    ["canonicalRequest.js (browser)", { modules: 51 }],
+    ["canonicalRequest.js (browser)", { modules: 52 }],
   ]);
   const { build } = await import("esbuild");
   for (const target of BUNDLE_TARGETS.filter(({ label }) => expected.has(label))) {
