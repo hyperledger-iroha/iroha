@@ -14,11 +14,12 @@ fn checked_zk_stark_keypair() -> iroha_crypto::KeyPair {
     iroha_crypto::KeyPair::try_random().expect("generate checked ZK STARK keypair")
 }
 #[test]
-fn zk_stark_fixture_uses_checked_ed25519_keypair() {
+fn zk_stark_fixture_uses_checked_default_keypair() {
+    // The key signs nothing and is checked only here, so it keeps the default algorithm.
     let key_pair = checked_zk_stark_keypair();
     assert_eq!(
         key_pair.public_key().algorithm(),
-        iroha_crypto::Algorithm::Ed25519
+        iroha_crypto::Algorithm::default()
     );
 }
 fn test_digest(word: u64) -> iroha_data_model::privacy::GoldilocksDigest384V1 {

@@ -22,8 +22,10 @@ fn checked_random_unknown_syscall_keypair() -> KeyPair {
 }
 #[test]
 fn unknown_syscall_fixture_uses_checked_randomness() {
+    // The signer's transaction is executed unchecked on a testing State, where no rule
+    // restricts the algorithm, so it keeps the default.
     let key_pair = checked_random_unknown_syscall_keypair();
-    assert_eq!(key_pair.public_key().algorithm(), Algorithm::Ed25519);
+    assert_eq!(key_pair.public_key().algorithm(), Algorithm::default());
 }
 fn fee_payment_with_gas_limit(limit: u64) -> FeePaymentIntent {
     FeePaymentIntent::authority(Vec::new(), NonZeroU64::new(limit))

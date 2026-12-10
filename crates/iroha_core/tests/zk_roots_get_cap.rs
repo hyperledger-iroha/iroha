@@ -33,8 +33,9 @@ fn checked_random_zk_roots_account_id() -> AccountId {
 }
 #[test]
 fn zk_roots_get_fixture_uses_checked_randomness() {
+    // The key only names a seeded account and signs nothing, so it keeps the default algorithm.
     let key_pair = checked_random_zk_roots_keypair();
-    assert_eq!(key_pair.public_key().algorithm(), Algorithm::Ed25519);
+    assert_eq!(key_pair.public_key().algorithm(), Algorithm::default());
 }
 #[test]
 fn zk_roots_get_respects_cap_and_max() {

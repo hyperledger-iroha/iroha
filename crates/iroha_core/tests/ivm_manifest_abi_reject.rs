@@ -30,8 +30,10 @@ fn checked_random_ivm_manifest_keypair() -> KeyPair {
 }
 #[test]
 fn ivm_manifest_fixture_uses_checked_randomness() {
+    // The signer's transactions are executed unchecked on a testing State, where no rule
+    // restricts the algorithm, so it keeps the default.
     let key_pair = checked_random_ivm_manifest_keypair();
-    assert_eq!(key_pair.public_key().algorithm(), Algorithm::Ed25519);
+    assert_eq!(key_pair.public_key().algorithm(), Algorithm::default());
 }
 fn minimal_contract_interface() -> ivm::EmbeddedContractInterfaceV1 {
     ivm::EmbeddedContractInterfaceV1 {
