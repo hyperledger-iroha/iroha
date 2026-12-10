@@ -301,6 +301,10 @@ most eight weight tables for all 136 queries. When the sum of the canonical
 column deltas fits in 64 bits, their weighted dot product fits in 128 bits and
 can be reduced once. Larger sums use ordinary field arithmetic.
 
+From here to the end of this section, N is the trace length, h is the number of
+extension-field coefficients per boundary polynomial and s is the coefficient
+stride between the quotient blocks; the preceding paragraphs use `h` and `s` for
+the native trace root and its stride on the evaluation coset.
 The sole settlement profile is `IvmPrivateNoteFixed2In3OutMaskedQuotient`.
 Its public marked SHA-256 descriptor digest is
 `8e9db28ccb3d36bd2a8fcb4b2338932df7fb0be94823c3bcbad0537443bd6831`.
@@ -853,8 +857,10 @@ The share route runs these steps in order:
    committed view and repeats the network check and committed-state
    entitlement, padding mask included, of step 2 below
    (`recheck_private_settlement_provisional_upload_v1`), so a receipt or
-   abort committed since step 3 released its view refuses the write and the
-   share with 403 `private_settlement_upload_not_admissible`. The write
+   abort committed since step 3 released its view, or a mask brought into
+   force since then that excludes the class of the leg's audit policy,
+   refuses the write and the share with 403
+   `private_settlement_upload_not_admissible`. The write
    repeats the identity and capacity checks under the store lock and takes
    over exactly that upload's reservation, by digest and ticket. An upload
    that holds no reservation, because its material was durable at the
@@ -892,11 +898,15 @@ The share route runs these steps in order:
    - the governance validates against the leg's audit policy at the
      authority-context height: the policy's recomputed digest, which covers its
      capsule padding class, equals the digest of the revision effective there;
-   - its digest is non-zero and equals the pool's restricted policy digest;
    - the padding mask in force at this committed view permits the class that
-     the authenticated policy body fixes, so from a mask change's effective
-     height no fresh material is admitted in a class it excludes, even under a
-     revision that remains active;
+     the policy body just authenticated fixes. The mask is the current limits
+     of the committed private-settlement policy parameter, or the protocol
+     default, which permits all four classes, when that parameter is absent; a
+     present parameter that does not decode as a valid canonical policy
+     entitles nothing. So from a mask change's effective height no fresh
+     material is admitted in a class it excludes, even under a revision that
+     remains active, and custody already held stays readable;
+   - its digest is non-zero and equals the pool's restricted policy digest;
    - route, pool and asset binding match;
    - the pool does not retire at or before the leg's expiry;
    - the statement spends the current committed head (`old_epoch`, `old_root`);
@@ -1282,7 +1292,9 @@ then stays subject to the unknown-outcome rule above. The low-level Register
 builder (`build_private_settlement_prepare_registration_request_v1`) has no
 finality cursor and applies no height check. Only
 successful Abort execution verified under
-global finality releases the original reservations. A settled bundle returns
+global finality releases original reservations bound to a round; a never-bound
+staged intent refused by one-call preflight can instead be withdrawn locally (see
+the one-call withdrawal below). A settled bundle returns
 its authenticated settlement. The block-start sweep, a height, a missing receipt
 and a rejected carrier leave wallet reservations in place.
 
@@ -1294,8 +1306,9 @@ Native preparation requires the signed retention height to equal the bundle expi
 height plus the authenticated sidecar retention window. A mismatch or arithmetic
 overflow fails before preparation requests a wallet opening or reserves an input.
 
-The one-call request names no capsule class, and its digest preimage contains none;
-the native request file refuses a class field like any other unknown field. Each
+The one-call request names no capsule class, and neither its exact digest nor the
+schema-set digest of an expanded World schema family has one in its preimage; the
+native request file refuses a class field like any other unknown field. Each
 leg's class is the one its governed audit-policy revision fixes, so the legs of one
 bundle may carry different classes; there is no default and no automatic upgrade.
 Before any wallet call, preparation authenticates for every leg the original
@@ -1317,8 +1330,9 @@ the leg's capsule class must equal the class of its original policy, whose diges
 that cut commits, and that cut's mask must permit it, before any proof is reused or
 verified. It validates the leg and charges it once, as it is retained, against
 the per-artifact and cumulative byte budgets. For every other leg it opens the
-governed policy, checks the openings against the selected cut, and asks the wallet
-for `preflight_authorized`: the non-witness inspection of the exact original
+governed policy and checks the openings against the selected cut; after every leg
+has passed, it asks the wallet, in leg order, for `preflight_authorized`: the
+non-witness inspection of the exact original
 authorization that reservation would return. Sizing reads the wallet. The file
 wallet decrypts, decodes and validates the staged authorization under its custody
 lock, with the same terms, opening, original-digest, input-exclusion, signature and
@@ -1359,6 +1373,73 @@ markers in one publication. After interruption, Recover reauthenticates the
 terminal evidence and retries that publication. A repeated reconciliation has
 no effect. A consumed reservation can never be released, and a released
 reservation can never be consumed for the same intent.
+
+After a first-pass mask or fit refusal before any round binding, the wallet
+owner can release the refused intent's staged inputs with
+`OneCallPrivateSettlementOperation::withdraw_refused`. Preparation, run,
+recovery and Abort never call it, and no error, timeout or height implies it.
+After the operation's call lock and call budget it takes the round's proof
+lease; once the lease moves into the native worker that calls the wallet, it is
+held until that worker exits, even if the caller stops waiting. Under the lease
+it rereads the journal, which must show this request's workflow in progress or
+cancelling and its round started or waiting, with no transaction, participant,
+transcript, custody handle or failure. It authenticates the original cut as
+preparation does, reverifies the durable selected context, which it never
+fetches or writes, and requires every prepared-artifact slot to be empty and
+readable. The wallet then decides under its writer lock, without releasing it,
+and requires a record for every ordinal of the intent. If every record is a
+never-bound staged original, it reopens all of them and re-establishes the
+refusal on that material: it authenticates every opening against its leg's
+verified context and every authorization against the terms, intent and ordinal,
+recomputes every exact length, checks every leg's class against its cut's mask
+before any fit, and takes as the decision the first leg whose class its cut's
+mask excludes or, if none is excluded, the first leg that does not fit. If every
+leg is admitted and fits, nothing is released, and no error releases anything;
+no reported byte count enters the decision. Otherwise the wallet publishes, in
+one atomic step, the release of those input exclusions and a marker on every leg
+holding the decision and a disposition digest over the request digest, round,
+original contexts, decision and ordered original identities, and only then
+returns the receipt. If every record is a marker identical to the one this
+invocation recomputes, it returns the same receipt without publishing, which
+covers an acknowledgement lost after the publication, also across a restart. Any
+other state (a missing, mixed, bound, consumed, aborted, differently withdrawn
+or corrupt set) releases nothing, and rows of other intents are untouched. The
+receipt carries the round, the cause, the failing leg, the class and the
+disposition digest, holds no terms, opening or byte count, and authorizes
+nothing. The withdrawal publishes no selected context, prepared leg or journal
+event; the bounded finality-checkpoint acquisition and the wallet's cleanup of
+an interrupted staging write may still write, even when the withdrawal is
+refused. `Withdrawn` maps to the workflow code `BindingMismatch`.
+
+Withdrawal leaves the workflow journal unchanged. An active preparation that
+reaches a withdrawn original returns the wallet's Withdrawn error. A cancelling
+workflow can remain pending under read-only recovery.
+
+Withdrawal retires this intent across requests in this wallet. Its legs cannot
+be staged, opened, sized or reserved again. Reusing a released input requires a
+new intent, explicit authorization and independent context validation. Local
+withdrawal does not certify that an input is unspent on chain.
+
+The wallet's writer lock orders withdrawal against reservation across requests
+that share the intent: a reservation binds its round under that lock before it
+hands out an authorization, so if the reservation wins every row is preserved,
+and if the withdrawal wins a later reservation finds the marker. This holds
+within an intact file wallet and establishes nothing for a copied or rolled-back
+wallet directory. `PrivateSettlementWallet::withdraw_refused` is a required
+method with no default implementation, and a store that cannot withdraw must
+refuse. Its input, `PrivateSettlementWithdrawal`, is the live invocation, which
+a caller cannot construct, clone or keep. An implementation reopens every
+ordinal of the intent from its own authenticated custody under its own exclusive
+lock and obtains a fresh receipt only from `PrivateSettlementWithdrawal::decide`
+over that material. It releases only when every ordinal is a never-bound,
+never-handed-out staged original, and it publishes the release and a marker
+carrying the receipt's redacted parts atomically before it returns that receipt.
+On a complete matching marker set read from its own custody it returns the
+receipt of `PrivateSettlementWithdrawal::replay` without publishing, and in
+every other state it releases nothing. The native session's commands (`Prepare`,
+`Run`, `Prepared`, `Recover`, `Abort`) include no withdrawal; native and
+JavaScript clients withdraw through the Rust operation opened on the same
+wallet, journal and artifact directories.
 
 Within one phase the requests to the four validators of a leg's committee
 overlap, and up to four legs overlap, so at most sixteen requests are in flight.
@@ -1868,8 +1949,9 @@ the sidecar retention window and minimum auditor threshold. The mask does not
 choose a class: each audit-policy revision fixes its own. The mask restricts in
 which classes fresh material is admitted. Share and upload admission and the
 pre-write recheck compare the class that the authenticated policy body fixes with
-the current limits at their committed view, and wallet preparation compares it
-with the mask of the original selected cut; none consults a pending successor.
+the current limits at their committed view, where a committed policy parameter
+that does not decode admits nothing, and wallet preparation compares it with the
+mask of the original selected cut; none consults a pending successor.
 Pool activation and rotation do not consult the mask in this release. The selected-context
 proof authenticates the complete Parameters cell before extracting the extension,
 and the native protocol's exact optional policy row or its absence in the same
