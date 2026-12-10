@@ -1,5 +1,6 @@
 //! Shared curve identifier registry for account controllers and address payloads.
-use iroha_crypto::Algorithm;
+use super::address::AccountAddressError;
+use iroha_crypto::{Algorithm, CryptoOperation, PublicKey};
 use thiserror::Error;
 /// Stable identifier assigned to a canonical signing algorithm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +87,37 @@ impl CurveId {
             _ => return None,
         })
     }
+    /// Admit `key` as a public key of this curve without building an account.
+    ///
+    /// The checks, their order and their errors are those that account
+    /// construction applies to a single-key controller's key (the account
+    /// codec's key decode in `account/address.rs`): the curve's algorithm must
+    /// implement public-key parsing, then the key must decode canonically.
+    /// Each algorithm's canonical relation bounds the key at
+    /// [`iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES`]. Native bridges and SDKs
+    /// call this in place of building an account to validate a key
+    /// (`specs/account_id_commitment.md` section 6.7, key admission).
+    ///
+    /// # Errors
+    ///
+    /// - [`AccountAddressError::UnknownCurve`] for an identifier with no
+    ///   assigned algorithm, as `CurveId::try_from` reports it. Only this
+    ///   module can make such an identifier.
+    /// - [`AccountAddressError::UnsupportedImplementation`] when this build
+    ///   cannot parse the algorithm's public keys.
+    /// - [`AccountAddressError::InvalidPublicKey`] for a key that is not the
+    ///   algorithm's canonical encoding, or a decode-resource variant when an
+    ///   active Norito decode budget refuses the retained key.
+    pub fn admit_public_key(self, key: &[u8]) -> Result<PublicKey, AccountAddressError> {
+        let algorithm = self
+            .try_algorithm()
+            .ok_or(AccountAddressError::UnknownCurve(self.0))?;
+        algorithm
+            .require_implementation(CryptoOperation::ParsePublicKey)
+            .map_err(AccountAddressError::UnsupportedImplementation)?;
+        PublicKey::from_bytes_for_decode(algorithm, key)
+            .map_err(AccountAddressError::from_decode_error)
+    }
 }
 impl TryFrom<u8> for CurveId {
     type Error = CurveRegistryError;
@@ -162,5 +194,149 @@ mod tests {
         assert_eq!(CurveId::try_from(u8::from(small)).unwrap(), small);
         assert_eq!(normal.algorithm(), Algorithm::BlsNormal);
         assert_eq!(small.algorithm(), Algorithm::BlsSmall);
+    }
+
+    use crate::account::{AccountAddress, AccountId};
+    use iroha_crypto::{KeyPair, MAX_PUBLIC_KEY_PAYLOAD_BYTES};
+
+    fn valid_key(algorithm: Algorithm) -> PublicKey {
+        KeyPair::from_seed(b"curve key admission".to_vec(), algorithm)
+            .public_key()
+            .clone()
+    }
+
+    /// Today's account construction of a single-key controller: the canonical
+    /// address bytes that carry `key` under the curve byte `curve`, parsed into
+    /// an account.
+    ///
+    /// TODO(account-id cutover): the embedded-controller layout is deleted at
+    /// the flip (`specs/account_id_commitment.md` section 9.4) and this
+    /// reference with it; the explicit expectations of the tests remain.
+    fn construct_account(curve: u8, key: &[u8]) -> Result<AccountId, AccountAddressError> {
+        let header =
+            AccountAddress::from_account_id(&AccountId::new(valid_key(Algorithm::Ed25519)))
+                .and_then(|address| address.canonical_bytes())
+                .expect("single-key address")[0];
+        let mut bytes = vec![header];
+        if let Ok(length) = u8::try_from(key.len()) {
+            bytes.extend([0x00, curve, length]);
+        } else {
+            let length = u16::try_from(key.len()).expect("key fits the extended controller form");
+            bytes.extend([0x02, curve]);
+            bytes.extend(length.to_be_bytes());
+        }
+        bytes.extend_from_slice(key);
+        AccountAddress::from_canonical_bytes(&bytes)?.to_account_id()
+    }
+
+    /// Admit `key` and check that account construction agrees: the same
+    /// account on success, the same error code and text on refusal.
+    fn admit_as_account_construction_does(
+        curve: CurveId,
+        key: &[u8],
+    ) -> Result<PublicKey, AccountAddressError> {
+        let admitted = curve.admit_public_key(key);
+        match (&admitted, construct_account(curve.as_u8(), key)) {
+            (Ok(public_key), Ok(account)) => {
+                assert_eq!(
+                    AccountId::new(public_key.clone()),
+                    account,
+                    "curve {curve:?}"
+                );
+            }
+            (Err(refusal), Err(construction)) => {
+                assert_eq!(refusal.code(), construction.code(), "curve {curve:?}");
+                assert_eq!(refusal.to_string(), construction.to_string());
+            }
+            (admitted, constructed) => {
+                panic!("curve {curve:?}: admission {admitted:?}, construction {constructed:?}")
+            }
+        }
+        admitted
+    }
+
+    fn expect_invalid_key(result: Result<PublicKey, AccountAddressError>, context: &str) {
+        assert!(
+            matches!(result, Err(AccountAddressError::InvalidPublicKey)),
+            "{context}: {result:?}"
+        );
+    }
+
+    #[test]
+    fn admit_public_key_accepts_each_curves_valid_key() {
+        for &algorithm in Algorithm::ALL {
+            let key = valid_key(algorithm);
+            let curve = CurveId::from_algorithm(algorithm);
+            let admitted = admit_as_account_construction_does(curve, key.to_bytes().1)
+                .unwrap_or_else(|error| panic!("{algorithm}: {error}"));
+            assert_eq!(admitted, key);
+            assert_eq!(admitted.algorithm(), algorithm);
+        }
+    }
+
+    #[test]
+    fn admit_public_key_refuses_wrong_length_wrong_algorithm_and_malformed_keys() {
+        let keys: Vec<(Algorithm, Vec<u8>)> = Algorithm::ALL
+            .iter()
+            .map(|&algorithm| (algorithm, valid_key(algorithm).to_bytes().1.to_vec()))
+            .collect();
+        for (algorithm, valid) in &keys {
+            let curve = CurveId::from_algorithm(*algorithm);
+            let mut extended = valid.clone();
+            extended.push(0);
+            let wrong_length = [
+                Vec::new(),
+                valid[..valid.len() - 1].to_vec(),
+                extended,
+                vec![1; MAX_PUBLIC_KEY_PAYLOAD_BYTES + 1],
+            ];
+            for key in &wrong_length {
+                expect_invalid_key(
+                    admit_as_account_construction_does(curve, key),
+                    &format!("{algorithm}, {} bytes", key.len()),
+                );
+            }
+            // All-zero material of the right length is no canonical key of any
+            // algorithm: no point, prefix, coefficient or identifier encodes it.
+            expect_invalid_key(
+                admit_as_account_construction_does(curve, &vec![0; valid.len()]),
+                &format!("{algorithm}, zero key"),
+            );
+            for (other, key) in keys.iter().filter(|(other, _)| other != algorithm) {
+                expect_invalid_key(
+                    admit_as_account_construction_does(curve, key),
+                    &format!("{other} key under the {algorithm} curve"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn admit_public_key_refuses_an_unassigned_curve_as_account_construction_does() {
+        let key = valid_key(Algorithm::Ed25519);
+        for byte in [0, 6, 9, 18, u8::MAX] {
+            let result = admit_as_account_construction_does(CurveId(byte), key.to_bytes().1);
+            assert!(
+                matches!(result, Err(AccountAddressError::UnknownCurve(found)) if found == byte),
+                "curve byte {byte}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn admit_public_key_reports_a_missing_parser_before_the_key() {
+        // Every parser is present in the test build, which enables each
+        // algorithm's feature; a build without one reports it first.
+        for &algorithm in Algorithm::ALL {
+            let Err(missing) = algorithm.require_implementation(CryptoOperation::ParsePublicKey)
+            else {
+                continue;
+            };
+            let result = CurveId::from_algorithm(algorithm).admit_public_key(&[1; 48]);
+            assert!(
+                matches!(&result, Err(AccountAddressError::UnsupportedImplementation(found)) if *found == missing),
+                "{algorithm}: {result:?}"
+            );
+        }
     }
 }
