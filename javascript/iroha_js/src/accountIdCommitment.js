@@ -5,10 +5,10 @@
 // `header · curve_id · BLAKE2b-384(preimage)` with personalization `iroha:acct:id:v1`.
 //
 // TODO(account-id cutover): this module is internal and nothing imports it yet. `AccountAddress`
-// still encodes the embedded-controller layout through the native host, with its greedy numeric
-// sentinel and no resource bound; the coordinated cutover (native bridge ABI 34) moves account IDs
-// to `AccountIdBytes`, exports it with types, and adopts its section 2.4 text rules in the single
-// codec.
+// still encodes the embedded-controller layout through the native host, which reads a numeric I105
+// sentinel under every canonical reading as the Rust owner does. At the flip (native bridge ABI 34)
+// account IDs move to `AccountIdBytes`, it is exported with types, and the account-ID owner module
+// (`accountId.js`) reads the class from these bytes.
 
 import { blake2b } from "@noble/hashes/blake2.js";
 
