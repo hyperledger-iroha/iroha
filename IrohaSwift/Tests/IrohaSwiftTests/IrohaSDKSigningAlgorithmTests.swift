@@ -25,7 +25,8 @@ final class IrohaSDKSigningAlgorithmTests: XCTestCase {
             (.gost2012_512A, 8, "gost3410-2012-512-paramset-a"),
             (.gost2012_512B, 9, "gost3410-2012-512-paramset-b"),
             (.sm2, 10, "sm2"),
-            (.mlDsa87, 11, "ml-dsa-87")
+            (.mlDsa87, 11, "ml-dsa-87"),
+            (.aigisSig2Sm3, 12, "aigis-sig2-sm3")
         ]
 
         XCTAssertEqual(SigningAlgorithm.allCases.count, expected.count)
