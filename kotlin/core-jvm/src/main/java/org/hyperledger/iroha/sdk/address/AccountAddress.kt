@@ -706,7 +706,7 @@ private fun ensureKnownCurve(curveId: Int, context: String) {
 }
 
 @Throws(AccountAddressException::class)
-private fun encodeI105(prefix: Int, canonical: ByteArray): String {
+internal fun encodeI105(prefix: Int, canonical: ByteArray): String {
     val discriminant = normalizeI105Discriminant(prefix, "i105 discriminant")
     val digits = encodeBaseN(canonical, I105_ALPHABET.size)
     val checksum = i105ChecksumDigits(canonical)
@@ -718,7 +718,7 @@ private fun encodeI105(prefix: Int, canonical: ByteArray): String {
 }
 
 @Throws(AccountAddressException::class)
-private fun decodeI105(encoded: String, expectedDiscriminant: Int?): ByteArray {
+internal fun decodeI105(encoded: String, expectedDiscriminant: Int?): ByteArray {
     val parsed = parseI105SentinelAndPayload(encoded)
         ?: throw AccountAddressException(
             AccountAddressErrorCode.MISSING_I105_SENTINEL,
