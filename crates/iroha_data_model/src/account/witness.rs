@@ -15,28 +15,46 @@
 //! are step A's one conversion of witness bytes into a `PublicKey`: call them
 //! only for the keys a transaction uses, after the binding is checked.
 //!
+//! The owned types have the Norito codec of their section 5.2 layout, whose
+//! decoder checks the framing and the `Algorithm` wire tag and validates no
+//! key, and the JSON form of `AccountController` read without decoding a key
+//! (section 11 item 10; `json`). [`AuthorityWitnessRef::check_structure`] is
+//! step W3.
+//!
 //! TODO(account-id cutover): until then a transaction carries no witness
 //! field: its authority `AccountId` embeds the controller, and the borrowed
 //! view is built from that controller (`MemberSource::Controller`). At the
 //! cutover `SignedTransaction` gains `authority_witness: AuthorityWitness`, the
-//! view borrows it, `AuthorityWitness` gains its Norito codec and the JSON form
-//! of `AccountController` (section 11 item 10), and [`AuthorityWitnessRef::binds`]
-//! compares commitment bytes.
+//! view borrows it, and [`AuthorityWitnessRef::binds`] compares commitment
+//! bytes.
 
 use iroha_crypto::{Algorithm, PublicKey, UnsupportedImplementation, error::ParseError};
+use iroha_schema::IntoSchema;
+use norito::codec::{Decode, Encode};
 use thiserror::Error;
 
 use super::{
     AccountController, AccountId, MultisigMember, MultisigPolicy,
-    commitment::{AccountClass, AccountIdBytes, CommitmentInputError, CommitmentMember},
+    commitment::{
+        AccountClass, AccountIdBytes, CommitmentInputError, CommitmentMember, check_multisig,
+    },
 };
+
+#[cfg(test)]
+mod codec_tests;
+mod json;
 
 /// A transaction authority's controller as algorithm-tagged key bytes.
 ///
-/// Nothing is validated on construction: the bytes are the ones encoded.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// Nothing is validated on construction or by the Norito and JSON decoders:
+/// the bytes are the ones encoded, and step W3
+/// ([`AuthorityWitnessRef::check_structure`]) checks their structure.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Encode, Decode, IntoSchema, norito::NoritoSchema)]
+#[norito(decode_from_slice)]
+#[norito_schema(name = "iroha_data_model::account::witness::AuthorityWitness")]
 pub enum AuthorityWitness {
     /// One key.
+    #[codec(index = 0)]
     Single {
         /// Signing algorithm of the key.
         algorithm: Algorithm,
@@ -44,11 +62,14 @@ pub enum AuthorityWitness {
         key: Vec<u8>,
     },
     /// A multisig policy.
+    #[codec(index = 1)]
     Multisig(AuthorityWitnessPolicy),
 }
 
 /// The policy of a multisig witness, with its members in the order encoded.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Encode, Decode, IntoSchema, norito::NoritoSchema)]
+#[norito(decode_from_slice)]
+#[norito_schema(name = "iroha_data_model::account::witness::AuthorityWitnessPolicy")]
 pub struct AuthorityWitnessPolicy {
     version: u8,
     threshold: u16,
@@ -56,11 +77,36 @@ pub struct AuthorityWitnessPolicy {
 }
 
 /// One member of a multisig witness.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Encode, Decode, IntoSchema, norito::NoritoSchema)]
+#[norito(decode_from_slice)]
+#[norito_schema(name = "iroha_data_model::account::witness::AuthorityWitnessMember")]
 pub struct AuthorityWitnessMember {
     algorithm: Algorithm,
     key: Vec<u8>,
     weight: u16,
+}
+
+/// Why a witness fails step W3 of section 5.3: its structure, checked without
+/// decoding any key.
+///
+/// Admission refuses every one as `MalformedAuthorityWitness`; the variants
+/// only say which rule failed.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum WitnessStructureError {
+    /// A key breaks its algorithm's structural envelope
+    /// (`iroha_crypto::validate_public_key_structure`).
+    #[error("malformed {algorithm} witness key: {reason}")]
+    MalformedKey {
+        /// The key's algorithm.
+        algorithm: Algorithm,
+        /// The envelope rule the key breaks.
+        reason: String,
+    },
+    /// A multisig policy breaks a shape rule of the commitment (section 3.2):
+    /// its version, member count, a member key over 65,535 bytes, member
+    /// order, a weight or the threshold.
+    #[error("malformed multisig witness: {0}")]
+    Policy(CommitmentInputError),
 }
 
 /// Why a witness key cannot become a [`PublicKey`]
@@ -247,6 +293,15 @@ impl AuthorityWitness {
     pub fn single_public_key(&self) -> Result<PublicKey, WitnessKeyError> {
         self.view().single_public_key()
     }
+
+    /// As [`AuthorityWitnessRef::check_structure`].
+    ///
+    /// # Errors
+    ///
+    /// As [`AuthorityWitnessRef::check_structure`].
+    pub fn check_structure(&self) -> Result<(), WitnessStructureError> {
+        self.view().check_structure()
+    }
 }
 
 impl<'a> AuthorityWitnessRef<'a> {
@@ -300,6 +355,39 @@ impl<'a> AuthorityWitnessRef<'a> {
             Self::Multisig(policy) => {
                 let members: Vec<CommitmentMember<'a>> = policy.members().collect();
                 AccountIdBytes::multisig(policy.version, policy.threshold, &members)
+            }
+        }
+    }
+
+    /// Step W3 of section 5.3: the witness's structure, decoding no key.
+    ///
+    /// A single key must pass its algorithm's structural envelope
+    /// (`iroha_crypto::validate_public_key_structure`: the exact length of
+    /// every fixed-length algorithm; for SM2 the identifier prefix, the UTF-8
+    /// identifier, the length and the SEC1 tag). A policy must have version 1,
+    /// 1 to 65,535 members strictly increasing in canonical order (algorithm
+    /// name, then key bytes), non-zero weights and a non-zero threshold at most
+    /// the total weight, checked by the commitment's own shape rules (section
+    /// 3.2), and then every member key must pass its envelope. So a witness
+    /// that passes always has a commitment for step W4.
+    ///
+    /// The verdict needs no cryptographic implementation and is the same in
+    /// every build.
+    ///
+    /// # Errors
+    ///
+    /// [`WitnessStructureError::MalformedKey`] for a key, and
+    /// [`WitnessStructureError::Policy`] for a policy shape rule.
+    pub fn check_structure(&self) -> Result<(), WitnessStructureError> {
+        match self {
+            Self::Single { algorithm, key } => check_key_structure(*algorithm, key),
+            Self::Multisig(policy) => {
+                let members: Vec<CommitmentMember<'a>> = policy.members().collect();
+                check_multisig(policy.version, policy.threshold, &members)
+                    .map_err(WitnessStructureError::Policy)?;
+                members
+                    .iter()
+                    .try_for_each(|member| check_key_structure(member.algorithm, member.key))
             }
         }
     }
@@ -433,6 +521,16 @@ impl CommitmentMember<'_> {
     pub fn public_key(&self) -> Result<PublicKey, WitnessKeyError> {
         witness_public_key(self.algorithm, self.key)
     }
+}
+
+/// Step W3 for one key: its algorithm's structural envelope.
+fn check_key_structure(algorithm: Algorithm, key: &[u8]) -> Result<(), WitnessStructureError> {
+    iroha_crypto::validate_public_key_structure(algorithm, key).map_err(|error| {
+        WitnessStructureError::MalformedKey {
+            algorithm,
+            reason: error.to_string(),
+        }
+    })
 }
 
 /// Decode `key` as a key of `algorithm`, canonically.

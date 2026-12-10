@@ -15,7 +15,8 @@ use iroha_data_model::{
         AccountAddress, AccountAddressError, AccountAlgorithmError, AccountClass,
         AccountController, AccountId, AccountIdBytes, AccountIdBytesError, AccountIdParseError,
         AuthorityWitness, AuthorityWitnessMember, AuthorityWitnessPolicy, CommitmentInputError,
-        CommitmentMember, MultisigMember, MultisigPolicy, commitment, curve::CurveId,
+        CommitmentMember, MultisigMember, MultisigPolicy, WitnessStructureError, commitment,
+        curve::CurveId,
     },
     block::BlockHeader,
     bond::bond_vault_account_id,
@@ -540,6 +541,250 @@ fn admission_vectors_refuse_their_witness_binding() {
             }
             other => panic!("{case_id}: unknown step {other}"),
         }
+    }
+}
+
+/// Length and BLAKE2b-256 of the bare Norito payload (default compact layout)
+/// of every witness the vectors carry: each positive vector's controller and
+/// each admission vector's witness. Computed outside the Rust codec, from the
+/// fixture and the `norito.md` record rules that `witness_record` below also
+/// follows. TODO(account-id cutover): the regenerated fixture
+/// carries these frames itself (section 11 item 10).
+const WITNESS_PAYLOAD_PINS: [(&str, usize, &str); 17] = [
+    (
+        "V1",
+        50,
+        "269c58cc4e09aa72e59af73af8e2430bfc74fbcd2b533c10b688fd389ec3fe3f",
+    ),
+    (
+        "V2",
+        51,
+        "6a74e485e9ac3500415b53ba0ad744cbe53e57884e088118e0356e741c8d9111",
+    ),
+    (
+        "V3",
+        1971,
+        "787128739e07c9d790d435e580e4eb11054cc8cfc1bba22c25727e5f2f63e764",
+    ),
+    (
+        "V4",
+        2611,
+        "f75d0d6d490bca0c5158ae414570535bd219727f44175d09a7e499af1705fc00",
+    ),
+    (
+        "V5",
+        171,
+        "6abaac248e0ec03fbe138c2748b691aab8deb1c62138fff219b5abe25ec72803",
+    ),
+    (
+        "V6",
+        5937,
+        "8f037c77dae40664f63662c0ec04603e22df4007baa015a4b209da11b7c4559d",
+    ),
+    (
+        "V8",
+        5987,
+        "b357012e938f1c9081c91a424877454c7e22ef055cc57d5f786fe49c517f3c46",
+    ),
+    (
+        "V9",
+        274,
+        "28443e8aa81747133cf14228da4867bb07dee969b548620528abb090292009de",
+    ),
+    (
+        "V10",
+        275,
+        "28ba536d75f0d5056857979d3711b29df4187654b1c4a969e429e37027108305",
+    ),
+    (
+        "N13",
+        1971,
+        "787128739e07c9d790d435e580e4eb11054cc8cfc1bba22c25727e5f2f63e764",
+    ),
+    (
+        "N14",
+        51,
+        "6a74e485e9ac3500415b53ba0ad744cbe53e57884e088118e0356e741c8d9111",
+    ),
+    (
+        "N15",
+        5987,
+        "214b38c2eff74f1fdff1adfa1db1caa6901f3cbd790afe9f5df92c093fd1266d",
+    ),
+    (
+        "N16",
+        50,
+        "269c58cc4e09aa72e59af73af8e2430bfc74fbcd2b533c10b688fd389ec3fe3f",
+    ),
+    (
+        "N17",
+        171,
+        "6abaac248e0ec03fbe138c2748b691aab8deb1c62138fff219b5abe25ec72803",
+    ),
+    (
+        "N18",
+        50,
+        "269c58cc4e09aa72e59af73af8e2430bfc74fbcd2b533c10b688fd389ec3fe3f",
+    ),
+    (
+        "N19",
+        171,
+        "6abaac248e0ec03fbe138c2748b691aab8deb1c62138fff219b5abe25ec72803",
+    ),
+    (
+        "N20",
+        50,
+        "068bea6759eafd76f2ad86d1ff6a1c49286515f919f6b199717f353bc3b41459",
+    ),
+];
+
+/// The section 5.2 record from the `norito.md` rules: an enum variant is its
+/// little-endian `u32` tag and its fields, every field is a compact length and
+/// its payload, a sequence count is a little-endian `u64`, `Vec<u8>` is its
+/// count and the raw bytes, and an `Algorithm` (a derived fieldless enum) is its
+/// wire tag, the fixture's `public_key_wire_tag`, as a little-endian `u32`.
+fn witness_record(witness: &AuthorityWitness) -> Vec<u8> {
+    fn varint(mut value: usize, out: &mut Vec<u8>) {
+        while value >= 0x80 {
+            out.push((value as u8) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    }
+    fn field(payload: &[u8], out: &mut Vec<u8>) {
+        varint(payload.len(), out);
+        out.extend_from_slice(payload);
+    }
+    fn key_field(key: &[u8], out: &mut Vec<u8>) {
+        let mut bytes = (key.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(key);
+        field(&bytes, out);
+    }
+    let mut out = Vec::new();
+    match witness {
+        AuthorityWitness::Single { algorithm, key } => {
+            out.extend_from_slice(&0_u32.to_le_bytes());
+            field(&(*algorithm as u32).to_le_bytes(), &mut out);
+            key_field(key, &mut out);
+        }
+        AuthorityWitness::Multisig(policy) => {
+            let mut sequence = (policy.members().len() as u64).to_le_bytes().to_vec();
+            for member in policy.members() {
+                let mut entry = Vec::new();
+                field(&(member.algorithm() as u32).to_le_bytes(), &mut entry);
+                key_field(member.key(), &mut entry);
+                field(&member.weight().to_le_bytes(), &mut entry);
+                field(&entry, &mut sequence);
+            }
+            let mut record = Vec::new();
+            field(&[policy.version()], &mut record);
+            field(&policy.threshold().to_le_bytes(), &mut record);
+            field(&sequence, &mut record);
+            out.extend_from_slice(&1_u32.to_le_bytes());
+            field(&record, &mut out);
+        }
+    }
+    out
+}
+
+/// Every witness the vectors carry, with the step W3 verdict its vector
+/// implies: only N15 (members in wire-tag order) is malformed.
+fn vector_witnesses(root: &Value) -> Vec<(String, AuthorityWitness, bool)> {
+    let mut witnesses = Vec::new();
+    for entry in list(root, "positive") {
+        if entry.get("controller").is_some() {
+            witnesses.push((text(entry, "case_id").to_owned(), witness_of(entry), true));
+        }
+    }
+    for entry in list(root, "negative") {
+        let Some(admission) = (match text(entry, "layer") {
+            "admission" => Some(entry),
+            _ => entry.get("admission"),
+        }) else {
+            continue;
+        };
+        witnesses.push((
+            text(admission, "case_id").to_owned(),
+            admission_witness(root, field(admission, "witness")),
+            text(admission, "expected_step") != "W3",
+        ));
+    }
+    witnesses
+}
+
+#[test]
+fn vector_witnesses_have_their_section_5_2_frames() {
+    use iroha_crypto::blake2::{
+        Blake2b,
+        digest::{Digest, consts::U32},
+    };
+
+    let root = vectors();
+    let witnesses = vector_witnesses(&root);
+    assert_eq!(witnesses.len(), WITNESS_PAYLOAD_PINS.len());
+    for ((case_id, witness, well_formed), (pinned_case, pinned_len, pinned_digest)) in
+        witnesses.iter().zip(WITNESS_PAYLOAD_PINS)
+    {
+        assert_eq!(case_id, pinned_case);
+        let payload = norito::codec::encode_adaptive(witness);
+        assert_eq!(payload, witness_record(witness), "{case_id}");
+        assert_eq!(payload.len(), pinned_len, "{case_id}");
+        assert_eq!(
+            hex::encode(Blake2b::<U32>::digest(&payload)),
+            pinned_digest,
+            "{case_id}"
+        );
+
+        // Both decoders give the witness back, decoding no key.
+        assert_eq!(
+            &norito::codec::decode_adaptive::<AuthorityWitness>(&payload).unwrap(),
+            witness,
+            "{case_id}"
+        );
+        let frame = norito::to_bytes(witness).unwrap();
+        assert_eq!(
+            &norito::core::decode_from_bytes::<AuthorityWitness>(&frame).unwrap(),
+            witness,
+            "{case_id}"
+        );
+        let json = norito::json::to_json(witness).unwrap();
+        assert_eq!(
+            &norito::json::from_str::<AuthorityWitness>(&json).unwrap(),
+            witness,
+            "{case_id}"
+        );
+
+        // Step W3, then a commitment for every witness that passes it.
+        if *well_formed {
+            assert_eq!(witness.check_structure(), Ok(()), "{case_id}");
+            assert!(witness.commitment_id_bytes().is_ok(), "{case_id}");
+        } else {
+            assert_eq!(
+                witness.check_structure(),
+                Err(WitnessStructureError::Policy(
+                    CommitmentInputError::NonCanonicalMemberOrder
+                )),
+                "{case_id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn vector_controllers_have_the_witness_json_form() {
+    // A positive vector's witness and its controller have the same JSON.
+    // Every key decodes in a default-feature build (`controller_of`).
+    let root = vectors();
+    for entry in list(&root, "positive") {
+        if entry.get("controller").is_none() {
+            continue;
+        }
+        let case_id = text(entry, "case_id");
+        assert_eq!(
+            norito::json::to_json(&witness_of(entry)).unwrap(),
+            norito::json::to_json(&controller_of(entry)).unwrap(),
+            "{case_id}"
+        );
     }
 }
 

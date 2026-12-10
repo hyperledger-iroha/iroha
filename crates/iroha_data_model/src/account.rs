@@ -53,7 +53,7 @@ pub use protocol_domains::ProtocolDomain;
 pub use signer_binding::{SignerKeyError, SignerPolicyError};
 pub use witness::{
     AuthorityWitness, AuthorityWitnessMember, AuthorityWitnessPolicy, AuthorityWitnessPolicyRef,
-    AuthorityWitnessRef, WitnessKeyError,
+    AuthorityWitnessRef, WitnessKeyError, WitnessStructureError,
 };
 #[model]
 mod model {
