@@ -452,7 +452,7 @@ mandatory `capsule_padding` field of `PrivateSettlementAuditPolicyBodyV1`: every
 policy names one, there is no default, and the policy digest covers it, so one
 authenticated policy revision fixes one class. Different policies, and so
 different legs of one bundle, can have different classes. The sealer takes the
-class from the authenticated policy; no caller argument, request field, node
+class from its supplied policy; no caller argument, request field, node
 setting or default selects it. Shared capsule validation,
 `PrivateSettlementAuditCapsuleV1::validate_against(policy)`, checks in this
 order: the policy itself (its recomputed body digest), the version, the AAD
@@ -460,8 +460,12 @@ binding (`AuditCapsuleBindingMismatch`), the class, which must equal
 `policy.body.capsule_padding`
 (`PrivateSettlementValidationError::AuditCapsulePaddingPolicyMismatch`), the
 nonce and ciphertext length (`InvalidAuditCapsuleCiphertext`), and the
-wrapped-DEK rows. Every site that accepts a new or retained capsule reaches the
-class check through that function against the authenticated policy: the sealer,
+wrapped-DEK rows. Shared validation recomputes the supplied policy digest and
+checks the capsule against that policy. Admission, selected-context
+verification and authorized historical access bind the policy digest to the
+corresponding governance revision. The low-level sealer checks its supplied
+policy and AAD. Every site that accepts a new or retained capsule reaches the
+class check through that function: the sealer,
 which validates its own output, provisional share material, the certified
 upload, committee leg validation before a Prepare vote, every sidecar record
 read (restart recovery included), opening, the auditor view before it unwraps a
