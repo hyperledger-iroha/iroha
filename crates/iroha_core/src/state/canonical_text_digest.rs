@@ -76,7 +76,7 @@ thread_local! {
 /// # Panics
 /// Exactly when `account.to_string()` panics (its canonical text cannot be formed).
 pub(crate) fn account(account: &AccountId) -> Hash {
-    if account.try_signatory().is_none() {
+    if account.class() != iroha_data_model::account::AccountClass::SingleKey {
         return Hash::new(account.to_string().as_bytes());
     }
     let discriminant = chain_discriminant();
@@ -170,13 +170,19 @@ mod tests {
     use super::*;
     use iroha_crypto::KeyPair;
 
-    fn accounts(count: usize) -> Vec<AccountId> {
+    fn keys(count: usize) -> Vec<KeyPair> {
         (0..count)
             .map(|index| {
                 let seed = vec![u8::try_from(index + 1).expect("small fixture index"); 32];
-                let key = KeyPair::from_seed(seed, iroha_crypto::Algorithm::Ed25519);
-                AccountId::new(key.public_key().clone())
+                KeyPair::from_seed(seed, iroha_crypto::Algorithm::Ed25519)
             })
+            .collect()
+    }
+
+    fn accounts(count: usize) -> Vec<AccountId> {
+        keys(count)
+            .iter()
+            .map(|key| AccountId::new(key.public_key().clone()))
             .collect()
     }
 
@@ -255,14 +261,11 @@ mod tests {
 
     #[test]
     fn multisignature_accounts_are_formatted_afresh_and_never_remembered() {
-        let members = accounts(3)
-            .into_iter()
-            .map(|id| {
-                iroha_data_model::account::MultisigMember::new(
-                    id.try_signatory().expect("single-key fixture").clone(),
-                    1,
-                )
-                .expect("member")
+        let members = keys(3)
+            .iter()
+            .map(|key| {
+                iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                    .expect("member")
             })
             .collect();
         let id = AccountId::new_multisig(

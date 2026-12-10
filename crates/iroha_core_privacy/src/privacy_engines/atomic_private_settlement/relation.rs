@@ -13,7 +13,6 @@ use super::super::ivm_private_note::{
 use iroha_crypto::{Hash, HashOf};
 use iroha_data_model::{
     NetworkId,
-    account::AccountController,
     asset::{AssetBalanceScope, AssetDefinitionId},
     block::BlockHeader,
     nexus::{
@@ -504,18 +503,26 @@ fn validate_output_view_key_authorizations_v1(
         if output.role != expected_body.role || authorization.body != expected_body {
             return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
         }
-        match expected_body.authorized_account.controller() {
-            AccountController::Single(signatory) => {
+        // TODO(account-id cutover): the policy is the authorization's carried
+        // `account_policy`, and one that does not bind the account is refused
+        // here, before any signature.
+        let account_policy = authorization
+            .account_policy()
+            .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
+        match account_policy {
+            None => {
                 let [entry] = authorization.signatures.as_slice() else {
                     return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
                 };
-                if &entry.signer != signatory
-                    || entry.signature.verify(signatory, &expected_body).is_err()
-                {
+                let signatory = expected_body
+                    .authorized_account
+                    .bind_signer_key(&entry.signer)
+                    .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
+                if entry.signature.verify(signatory, &expected_body).is_err() {
                     return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
                 }
             }
-            AccountController::Multisig(policy) => {
+            Some(policy) => {
                 if authorization.signatures.is_empty()
                     || authorization
                         .signatures
@@ -561,18 +568,26 @@ fn validate_payer_input_authorization_v1(
     if authorization.body != expected_body {
         return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
     }
-    match expected_body.payer.controller() {
-        AccountController::Single(signatory) => {
+    // TODO(account-id cutover): the policy is the authorization's carried
+    // `account_policy`, and one that does not bind the payer is refused here,
+    // before any signature.
+    let account_policy = authorization
+        .account_policy()
+        .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
+    match account_policy {
+        None => {
             let [entry] = authorization.signatures.as_slice() else {
                 return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
             };
-            if &entry.signer != signatory
-                || entry.signature.verify(signatory, &expected_body).is_err()
-            {
+            let signatory = expected_body
+                .payer
+                .bind_signer_key(&entry.signer)
+                .map_err(|_| AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)?;
+            if entry.signature.verify(signatory, &expected_body).is_err() {
                 return Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial);
             }
         }
-        AccountController::Multisig(policy) => {
+        Some(policy) => {
             if authorization.signatures.is_empty()
                 || authorization
                     .signatures
@@ -1402,6 +1417,56 @@ mod tests {
         wrong_role.outputs[1].role = PrivateSettlementAuditOutputRoleV1::SponsorReimbursement;
         assert_eq!(
             validate_output_view_key_authorizations_v1(&wrong_role),
+            Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
+        );
+    }
+
+    #[test]
+    fn single_key_authorizations_are_signed_by_the_bound_key_of_their_account() {
+        let fixture = sidecar_fixture();
+        let statement = &fixture.sidecar.payload.statement;
+        let payer = KeyPair::from_seed(vec![0x38; 32], Algorithm::Ed25519);
+        let attacker = KeyPair::from_seed(vec![0xE9; 32], Algorithm::Ed25519);
+        assert_eq!(
+            fixture.plaintext.payer_authorization.account_policy(),
+            Ok(None)
+        );
+        let body = fixture.plaintext.payer_authorization.body.clone();
+        assert_eq!(body.payer, AccountId::new(payer.public_key().clone()));
+        for entry in [
+            // Another key signs the exact body.
+            payer_signature_entry(&attacker, &body),
+            // The payer's key is named, but another key signed.
+            PrivateSettlementAuditPayerSignatureV1::new(
+                payer.public_key().clone(),
+                payer_signature_entry(&attacker, &body).signature.clone(),
+            ),
+        ] {
+            let mut substituted = fixture.plaintext.clone();
+            substituted.payer_authorization =
+                PrivateSettlementAuditPayerAuthorizationV1::new(body.clone(), vec![entry]);
+            assert_eq!(
+                validate_payer_input_authorization_v1(&substituted, &statement.nullifiers),
+                Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
+            );
+        }
+
+        let authorization = &fixture.plaintext.outputs[0].view_key_authorization;
+        assert_eq!(authorization.account_policy(), Ok(None));
+        let body = authorization.body.clone();
+        let named = signature_entry(&attacker, &body);
+        let named_key = authorization.signatures[0].signer.clone();
+        let mut substituted = fixture.plaintext.clone();
+        substituted.outputs[0].view_key_authorization =
+            PrivateSettlementAuditViewKeyAuthorizationV1::new(
+                body,
+                vec![PrivateSettlementAuditViewKeySignatureV1::new(
+                    named_key,
+                    named.signature.clone(),
+                )],
+            );
+        assert_eq!(
+            validate_output_view_key_authorizations_v1(&substituted),
             Err(AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial)
         );
     }

@@ -71,3 +71,69 @@ fn sealed_transaction_commitment_try_sign_matches_compatibility_sign() {
         .verify_signature()
         .expect("fallible sealed commitment signature verifies");
 }
+#[test]
+fn sealed_transaction_commitment_authority_key_is_the_single_key_of_the_authority() {
+    let private_key: iroha_crypto::PrivateKey =
+        "802620CCF31D85E3B32A4BEA59987CE0C78E3B8E2DB93881468AB2435FE45D5C9DCD53"
+            .parse()
+            .unwrap();
+    let public_key = PublicKey::from(private_key.clone());
+    let payload = |authority: AccountId| {
+        SealedTransactionCommitmentPayload::new(
+            test_network_id(0x5C),
+            authority,
+            Hash::prehashed([0x5C; Hash::LENGTH]),
+            1,
+            2,
+            None,
+        )
+    };
+
+    let single = SignedSealedTransactionCommitment::sign(
+        payload(AccountId::new(public_key.clone())),
+        &private_key,
+    );
+    let witness = single.authority_key().expect("single-key authority");
+    let (algorithm, key_bytes) = public_key.to_bytes();
+    assert_eq!(
+        witness,
+        AuthorityWitnessRef::Single {
+            algorithm,
+            key: key_bytes,
+        }
+    );
+    assert!(witness.binds(single.authority()));
+    assert_eq!(witness.single_public_key(), Ok(public_key.clone()));
+    assert!(single.verify_signature().is_ok());
+
+    let other = iroha_crypto::KeyPair::from_seed(vec![0x5C; 32], Algorithm::Ed25519);
+    let signed_by_other = SignedSealedTransactionCommitment::sign(
+        payload(AccountId::new(public_key.clone())),
+        other.private_key(),
+    );
+    assert!(matches!(
+        signed_by_other.verify_signature(),
+        Err(TransactionSignatureError::CryptoError(_))
+    ));
+
+    let policy = MultisigPolicy::new(
+        1,
+        vec![
+            crate::account::MultisigMember::new(public_key, 1).unwrap(),
+            crate::account::MultisigMember::new(other.public_key().clone(), 1).unwrap(),
+        ],
+    )
+    .unwrap();
+    let multisig = SignedSealedTransactionCommitment::sign(
+        payload(AccountId::new_multisig(policy)),
+        &private_key,
+    );
+    assert_eq!(
+        multisig.authority_key(),
+        Err(SignerKeyError::NotSingleKey(AccountClass::Multisig))
+    );
+    assert!(matches!(
+        multisig.verify_signature(),
+        Err(TransactionSignatureError::UnsupportedMultisigAuthority)
+    ));
+}

@@ -1,0 +1,705 @@
+//! Transaction authority witnesses (`specs/account_id_commitment.md` section
+//! 5.2).
+//!
+//! A witness is an authority's controller as algorithm-tagged key bytes. Unlike
+//! [`AccountController`], whose `PublicKey` members decode their points as they
+//! are built, a witness decodes no key: its structure is checked first (step
+//! W3, `iroha_crypto::validate_public_key_structure`), its binding is a hash
+//! over the bytes as given (step W4), and admission builds a `PublicKey` only
+//! for the keys a transaction uses (step A).
+//!
+//! [`AuthorityWitness`] owns the bytes; [`AuthorityWitnessRef`] borrows them,
+//! and is what `SignedTransaction::authority_witness` returns.
+//!
+//! [`AuthorityWitnessRef::single_public_key`] and [`CommitmentMember::public_key`]
+//! are step A's one conversion of witness bytes into a `PublicKey`: call them
+//! only for the keys a transaction uses, after the binding is checked.
+//!
+//! TODO(account-id cutover): until then a transaction carries no witness
+//! field: its authority `AccountId` embeds the controller, and the borrowed
+//! view is built from that controller (`MemberSource::Controller`). At the
+//! cutover `SignedTransaction` gains `authority_witness: AuthorityWitness`, the
+//! view borrows it, `AuthorityWitness` gains its Norito codec and the JSON form
+//! of `AccountController` (section 11 item 10), and [`AuthorityWitnessRef::binds`]
+//! compares commitment bytes.
+
+use iroha_crypto::{Algorithm, PublicKey, UnsupportedImplementation, error::ParseError};
+use thiserror::Error;
+
+use super::{
+    AccountController, AccountId, MultisigMember, MultisigPolicy,
+    commitment::{AccountClass, AccountIdBytes, CommitmentInputError, CommitmentMember},
+};
+
+/// A transaction authority's controller as algorithm-tagged key bytes.
+///
+/// Nothing is validated on construction: the bytes are the ones encoded.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AuthorityWitness {
+    /// One key.
+    Single {
+        /// Signing algorithm of the key.
+        algorithm: Algorithm,
+        /// Key payload without its algorithm tag (`PublicKey::to_bytes`).
+        key: Vec<u8>,
+    },
+    /// A multisig policy.
+    Multisig(AuthorityWitnessPolicy),
+}
+
+/// The policy of a multisig witness, with its members in the order encoded.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AuthorityWitnessPolicy {
+    version: u8,
+    threshold: u16,
+    members: Vec<AuthorityWitnessMember>,
+}
+
+/// One member of a multisig witness.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AuthorityWitnessMember {
+    algorithm: Algorithm,
+    key: Vec<u8>,
+    weight: u16,
+}
+
+/// Why a witness key cannot become a [`PublicKey`]
+/// (`specs/account_id_commitment.md` section 5.3, step A).
+///
+/// Admission refuses each with its own error: [`Self::NotSingleKey`] as
+/// `AuthorityWitnessMismatch` (step W2), [`Self::UnsupportedImplementation`]
+/// as `TransactionSignatureError::UnsupportedImplementation`, and
+/// [`Self::MalformedKey`] as `MalformedAuthorityWitness`.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum WitnessKeyError {
+    /// The witness is a multisig witness, which has no single key.
+    #[error("authority witness is not a single-key witness")]
+    NotSingleKey,
+    /// This build does not implement the key's algorithm. The key may be
+    /// well formed: no build reports a key it cannot decode as malformed.
+    #[error("{0}")]
+    UnsupportedImplementation(UnsupportedImplementation),
+    /// The key bytes do not decode canonically as a key of their algorithm.
+    #[error("malformed {algorithm} witness key: {reason}")]
+    MalformedKey {
+        /// The key's algorithm.
+        algorithm: Algorithm,
+        /// Why the bytes were refused.
+        reason: String,
+    },
+}
+
+/// Borrowed view of a transaction authority's witness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorityWitnessRef<'a> {
+    /// One key.
+    Single {
+        /// Signing algorithm of the key.
+        algorithm: Algorithm,
+        /// Key payload without its algorithm tag.
+        key: &'a [u8],
+    },
+    /// A multisig policy.
+    Multisig(AuthorityWitnessPolicyRef<'a>),
+}
+
+/// Borrowed view of a multisig witness policy.
+///
+/// Two views are equal when their version, threshold and members, in order,
+/// are equal, whatever they borrow from.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthorityWitnessPolicyRef<'a> {
+    version: u8,
+    threshold: u16,
+    members: MemberSource<'a>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MemberSource<'a> {
+    Witness(&'a [AuthorityWitnessMember]),
+    /// Members of a validated policy whose keys were all checked to expose
+    /// their parts when the view was built.
+    ///
+    /// TODO(account-id cutover): the controller embedded in the authority
+    /// `AccountId` goes, and the transaction view borrows its witness
+    /// ([`Self::Witness`]). `AccountController` survives as the controller
+    /// record (`specs/account_id_commitment.md` section 7.1), so this source
+    /// stays for views built from a record.
+    Controller(&'a [MultisigMember]),
+}
+
+impl AuthorityWitnessMember {
+    /// A member with `algorithm`, key payload `key` and `weight`.
+    pub fn new(algorithm: Algorithm, key: Vec<u8>, weight: u16) -> Self {
+        Self {
+            algorithm,
+            key,
+            weight,
+        }
+    }
+
+    /// Signing algorithm of the member key.
+    pub fn algorithm(&self) -> Algorithm {
+        self.algorithm
+    }
+
+    /// Key payload without its algorithm tag.
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+
+    /// Voting weight.
+    pub fn weight(&self) -> u16 {
+        self.weight
+    }
+
+    /// The member as the commitment hashes it.
+    pub fn as_commitment_member(&self) -> CommitmentMember<'_> {
+        CommitmentMember::new(self.algorithm, &self.key, self.weight)
+    }
+}
+
+impl AuthorityWitnessPolicy {
+    /// A policy as encoded. Its shape is checked by admission (step W3) and by
+    /// [`AuthorityWitnessRef::commitment_id_bytes`], not here.
+    pub fn new(version: u8, threshold: u16, members: Vec<AuthorityWitnessMember>) -> Self {
+        Self {
+            version,
+            threshold,
+            members,
+        }
+    }
+
+    /// Policy version.
+    pub fn version(&self) -> u8 {
+        self.version
+    }
+
+    /// Approval weight required.
+    pub fn threshold(&self) -> u16 {
+        self.threshold
+    }
+
+    /// Members in the order encoded.
+    pub fn members(&self) -> &[AuthorityWitnessMember] {
+        &self.members
+    }
+}
+
+impl AuthorityWitness {
+    /// The witness of one key: `algorithm` and its payload `key`.
+    pub fn single(algorithm: Algorithm, key: Vec<u8>) -> Self {
+        Self::Single { algorithm, key }
+    }
+
+    /// The witness of `controller`, copying its key bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`CommitmentInputError::MalformedKey`] when a stored key cannot expose
+    /// its algorithm and payload.
+    pub fn try_from_controller(
+        controller: &AccountController,
+    ) -> Result<Self, CommitmentInputError> {
+        AuthorityWitnessRef::try_from_controller(controller).map(|view| view.to_witness())
+    }
+
+    /// Borrow the witness.
+    pub fn view(&self) -> AuthorityWitnessRef<'_> {
+        match self {
+            Self::Single { algorithm, key } => AuthorityWitnessRef::Single {
+                algorithm: *algorithm,
+                key,
+            },
+            Self::Multisig(policy) => AuthorityWitnessRef::Multisig(AuthorityWitnessPolicyRef {
+                version: policy.version,
+                threshold: policy.threshold,
+                members: MemberSource::Witness(&policy.members),
+            }),
+        }
+    }
+
+    /// As [`AuthorityWitnessRef::class`].
+    pub fn class(&self) -> AccountClass {
+        self.view().class()
+    }
+
+    /// As [`AuthorityWitnessRef::commitment_id_bytes`]; check a binding with
+    /// [`Self::binds`], never by comparing these bytes.
+    ///
+    /// # Errors
+    ///
+    /// As [`AuthorityWitnessRef::commitment_id_bytes`].
+    pub fn commitment_id_bytes(&self) -> Result<AccountIdBytes, CommitmentInputError> {
+        self.view().commitment_id_bytes()
+    }
+
+    /// As [`AuthorityWitnessRef::binds`].
+    pub fn binds(&self, account: &AccountId) -> bool {
+        self.view().binds(account)
+    }
+
+    /// As [`AuthorityWitnessRef::single_public_key`].
+    ///
+    /// # Errors
+    ///
+    /// As [`AuthorityWitnessRef::single_public_key`].
+    pub fn single_public_key(&self) -> Result<PublicKey, WitnessKeyError> {
+        self.view().single_public_key()
+    }
+}
+
+impl<'a> AuthorityWitnessRef<'a> {
+    /// View `controller` as a witness, borrowing its key bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`CommitmentInputError::MalformedKey`] when a stored key cannot expose
+    /// its algorithm and payload.
+    pub fn try_from_controller(
+        controller: &'a AccountController,
+    ) -> Result<Self, CommitmentInputError> {
+        match controller {
+            AccountController::Single(public_key) => {
+                let (algorithm, key) = public_key
+                    .borrowed_parts()
+                    .map_err(|_| CommitmentInputError::MalformedKey)?;
+                Ok(Self::Single { algorithm, key })
+            }
+            AccountController::Multisig(policy) => {
+                AuthorityWitnessPolicyRef::try_from_policy(policy).map(Self::Multisig)
+            }
+        }
+    }
+
+    /// The class of account the witness controls: single key or multisig.
+    pub fn class(&self) -> AccountClass {
+        match self {
+            Self::Single { .. } => AccountClass::SingleKey,
+            Self::Multisig(_) => AccountClass::Multisig,
+        }
+    }
+
+    /// The commitment ID of the witness bytes as given (section 3.2): the
+    /// account ID it binds to from the cutover on.
+    ///
+    /// No key is decoded or checked for structure. Until the cutover no
+    /// `AccountId` is these bytes, so never compare them with an authority:
+    /// check a witness with [`Self::binds`] (`witness.binds(&authority)`) and
+    /// a controller with `AccountId::is_bound_to`
+    /// (`authority.is_bound_to(&controller)`), which keep their meaning
+    /// across the cutover.
+    ///
+    /// # Errors
+    ///
+    /// A [`CommitmentInputError`] for a key over 65,535 bytes or a policy
+    /// that breaks a shape rule, members out of canonical order included.
+    pub fn commitment_id_bytes(&self) -> Result<AccountIdBytes, CommitmentInputError> {
+        match self {
+            Self::Single { algorithm, key } => AccountIdBytes::single_key(*algorithm, key),
+            Self::Multisig(policy) => {
+                let members: Vec<CommitmentMember<'a>> = policy.members().collect();
+                AccountIdBytes::multisig(policy.version, policy.threshold, &members)
+            }
+        }
+    }
+
+    /// Whether this witness binds to `account` (section 5.1).
+    ///
+    /// No key is decoded. Until the cutover the identifier embeds its
+    /// controller, and the witness binds when it is that controller's bytes.
+    ///
+    /// TODO(account-id cutover): `commitment_id_bytes()` equals the ID bytes.
+    pub fn binds(&self, account: &AccountId) -> bool {
+        AuthorityWitnessRef::try_from_controller(account.controller())
+            .is_ok_and(|stored| stored == *self)
+    }
+
+    /// The key of a single-key witness as a [`PublicKey`]: step A of section
+    /// 5.3, the only place a witness key is decoded.
+    ///
+    /// Call it only for a key the transaction uses, after its binding
+    /// ([`Self::binds`]) is checked. The key is decoded canonically: the
+    /// decoded key's payload is the witness bytes, byte for byte.
+    ///
+    /// # Errors
+    ///
+    /// [`WitnessKeyError::NotSingleKey`] for a multisig witness;
+    /// [`WitnessKeyError::UnsupportedImplementation`] when this build does not
+    /// implement the algorithm; [`WitnessKeyError::MalformedKey`] otherwise.
+    pub fn single_public_key(&self) -> Result<PublicKey, WitnessKeyError> {
+        match self {
+            Self::Single { algorithm, key } => witness_public_key(*algorithm, key),
+            Self::Multisig(_) => Err(WitnessKeyError::NotSingleKey),
+        }
+    }
+
+    /// Copy the witness bytes.
+    pub fn to_witness(self) -> AuthorityWitness {
+        match self {
+            Self::Single { algorithm, key } => AuthorityWitness::single(algorithm, key.to_vec()),
+            Self::Multisig(policy) => AuthorityWitness::Multisig(AuthorityWitnessPolicy::new(
+                policy.version,
+                policy.threshold,
+                policy
+                    .members()
+                    .map(|member| {
+                        AuthorityWitnessMember::new(
+                            member.algorithm,
+                            member.key.to_vec(),
+                            member.weight,
+                        )
+                    })
+                    .collect(),
+            )),
+        }
+    }
+}
+
+impl<'a> AuthorityWitnessPolicyRef<'a> {
+    fn try_from_policy(policy: &'a MultisigPolicy) -> Result<Self, CommitmentInputError> {
+        for member in policy.members() {
+            member
+                .public_key()
+                .borrowed_parts()
+                .map_err(|_| CommitmentInputError::MalformedKey)?;
+        }
+        Ok(Self {
+            version: policy.version(),
+            threshold: policy.threshold(),
+            members: MemberSource::Controller(policy.members()),
+        })
+    }
+
+    /// Policy version.
+    pub fn version(&self) -> u8 {
+        self.version
+    }
+
+    /// Approval weight required.
+    pub fn threshold(&self) -> u16 {
+        self.threshold
+    }
+
+    /// Number of members.
+    pub fn member_count(&self) -> usize {
+        match self.members {
+            MemberSource::Witness(members) => members.len(),
+            MemberSource::Controller(members) => members.len(),
+        }
+    }
+
+    /// The member at `index` in the order encoded, or `None` past the end.
+    pub fn member(&self, index: usize) -> Option<CommitmentMember<'a>> {
+        match self.members {
+            MemberSource::Witness(members) => members.get(index).map(witness_member),
+            MemberSource::Controller(members) => members.get(index).map(controller_member),
+        }
+    }
+
+    /// Members in the order encoded.
+    pub fn members(&self) -> impl ExactSizeIterator<Item = CommitmentMember<'a>> + use<'a> {
+        let members = self.members;
+        (0..self.member_count()).map(move |index| match members {
+            MemberSource::Witness(members) => witness_member(&members[index]),
+            MemberSource::Controller(members) => controller_member(&members[index]),
+        })
+    }
+}
+
+impl PartialEq for AuthorityWitnessPolicyRef<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.threshold == other.threshold
+            && self.member_count() == other.member_count()
+            && self.members().eq(other.members())
+    }
+}
+
+impl Eq for AuthorityWitnessPolicyRef<'_> {}
+
+impl CommitmentMember<'_> {
+    /// The member key as a [`PublicKey`]: step A of section 5.3 for a member
+    /// the multisig bundle references, and the only place a member key of a
+    /// witness is decoded.
+    ///
+    /// The key is decoded canonically: the decoded key's payload is the member
+    /// bytes, byte for byte.
+    ///
+    /// # Errors
+    ///
+    /// [`WitnessKeyError::UnsupportedImplementation`] when this build does not
+    /// implement the algorithm; [`WitnessKeyError::MalformedKey`] otherwise.
+    pub fn public_key(&self) -> Result<PublicKey, WitnessKeyError> {
+        witness_public_key(self.algorithm, self.key)
+    }
+}
+
+/// Decode `key` as a key of `algorithm`, canonically.
+fn witness_public_key(algorithm: Algorithm, key: &[u8]) -> Result<PublicKey, WitnessKeyError> {
+    let public_key = PublicKey::from_bytes(algorithm, key)
+        .map_err(|error| witness_key_error(algorithm, error))?;
+    match public_key.borrowed_parts() {
+        Ok((decoded, payload)) if decoded == algorithm && payload == key => Ok(public_key),
+        _ => Err(WitnessKeyError::MalformedKey {
+            algorithm,
+            reason: "the decoded key does not re-encode to the witness bytes".to_owned(),
+        }),
+    }
+}
+
+fn witness_key_error(algorithm: Algorithm, error: ParseError) -> WitnessKeyError {
+    match error {
+        ParseError::UnsupportedImplementation(original) => {
+            WitnessKeyError::UnsupportedImplementation(original)
+        }
+        ParseError::Invalid(reason) => WitnessKeyError::MalformedKey { algorithm, reason },
+    }
+}
+
+fn witness_member(member: &AuthorityWitnessMember) -> CommitmentMember<'_> {
+    member.as_commitment_member()
+}
+
+fn controller_member(member: &MultisigMember) -> CommitmentMember<'_> {
+    let (algorithm, key) = member
+        .public_key()
+        .borrowed_parts()
+        .expect("member keys were checked when the policy view was built");
+    CommitmentMember::new(algorithm, key, member.weight())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroha_crypto::PublicKey;
+
+    /// RFC 8032 section 7.1 TEST 1, TEST 2 and TEST 3 public keys.
+    const RFC8032_TEST1: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const RFC8032_TEST2: &str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+    const RFC8032_TEST3: &str = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025";
+    /// Vectors V1 and V5 of `specs/account_id_commitment.md` section 10.
+    const V1_ID: &str = "0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad797c796e0104e177536156d6a62d923013882c2307bc486e10";
+    const V5_ID: &str = "0c00b291ae61e5412a137f0f10381d4fb2e2c7c42357d7148425d204c390042ce0d4d67682b13a50d03649f1ff5a86b7cc92";
+
+    fn key(text: &str) -> PublicKey {
+        PublicKey::from_bytes(Algorithm::Ed25519, &hex::decode(text).unwrap()).unwrap()
+    }
+
+    fn v5_policy() -> MultisigPolicy {
+        let members = [RFC8032_TEST1, RFC8032_TEST2, RFC8032_TEST3]
+            .map(|text| MultisigMember::new(key(text), 1).unwrap());
+        MultisigPolicy::new(2, members.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn single_key_witness_of_vector_v1() {
+        let account = AccountId::new(key(RFC8032_TEST1));
+        let view = AuthorityWitnessRef::try_from_controller(account.controller()).unwrap();
+        let key_bytes = hex::decode(RFC8032_TEST1).unwrap();
+        assert_eq!(
+            view,
+            AuthorityWitnessRef::Single {
+                algorithm: Algorithm::Ed25519,
+                key: &key_bytes,
+            }
+        );
+        assert_eq!(view.class(), AccountClass::SingleKey);
+        assert_eq!(hex::encode(view.commitment_id_bytes().unwrap()), V1_ID);
+        assert!(view.binds(&account));
+        assert!(!view.binds(&AccountId::new(key(RFC8032_TEST2))));
+        let owned = view.to_witness();
+        assert_eq!(
+            owned,
+            AuthorityWitness::single(Algorithm::Ed25519, key_bytes)
+        );
+        assert_eq!(owned.view(), view);
+        assert_eq!(
+            AuthorityWitness::try_from_controller(account.controller()),
+            Ok(owned)
+        );
+    }
+
+    #[test]
+    fn multisig_witness_of_vector_v5() {
+        let account = AccountId::new_multisig(v5_policy());
+        let view = AuthorityWitnessRef::try_from_controller(account.controller()).unwrap();
+        let AuthorityWitnessRef::Multisig(policy) = view else {
+            panic!("a multisig controller gives a multisig witness");
+        };
+        assert_eq!((policy.version(), policy.threshold()), (1, 2));
+        assert_eq!(policy.member_count(), 3);
+        // Canonical order: algorithm name, then key bytes.
+        let keys: Vec<String> = policy
+            .members()
+            .map(|member| hex::encode(member.key))
+            .collect();
+        assert_eq!(keys, [RFC8032_TEST2, RFC8032_TEST1, RFC8032_TEST3]);
+        assert_eq!(policy.member(1).map(|member| member.weight), Some(1));
+        assert_eq!(policy.member(3), None);
+        assert_eq!(view.class(), AccountClass::Multisig);
+        assert_eq!(hex::encode(view.commitment_id_bytes().unwrap()), V5_ID);
+        assert!(view.binds(&account));
+        assert!(!view.binds(&AccountId::new(key(RFC8032_TEST1))));
+
+        let owned = view.to_witness();
+        assert_eq!(owned.view(), view);
+        assert_eq!(owned.class(), AccountClass::Multisig);
+        assert!(owned.binds(&account));
+        assert_eq!(hex::encode(owned.commitment_id_bytes().unwrap()), V5_ID);
+    }
+
+    #[test]
+    fn a_reordered_witness_neither_binds_nor_commits() {
+        let account = AccountId::new_multisig(v5_policy());
+        let AuthorityWitness::Multisig(policy) =
+            AuthorityWitness::try_from_controller(account.controller()).unwrap()
+        else {
+            panic!("multisig witness");
+        };
+        let mut members = policy.members().to_vec();
+        members.swap(0, 1);
+        let reordered = AuthorityWitness::Multisig(AuthorityWitnessPolicy::new(
+            policy.version(),
+            policy.threshold(),
+            members,
+        ));
+        assert!(!reordered.binds(&account));
+        assert_eq!(
+            reordered.commitment_id_bytes(),
+            Err(CommitmentInputError::NonCanonicalMemberOrder)
+        );
+    }
+
+    #[test]
+    fn a_witness_of_another_class_does_not_bind() {
+        let single = AccountId::new(key(RFC8032_TEST1));
+        let multisig = AccountId::new_multisig(v5_policy());
+        let single_witness = AuthorityWitness::try_from_controller(single.controller()).unwrap();
+        let multisig_witness =
+            AuthorityWitness::try_from_controller(multisig.controller()).unwrap();
+        assert!(!single_witness.binds(&multisig));
+        assert!(!multisig_witness.binds(&single));
+    }
+
+    #[test]
+    fn a_wiped_key_has_no_witness() {
+        let mut account = AccountId::new(key(RFC8032_TEST1));
+        account.zeroize_for_confidential_discard();
+        assert_eq!(
+            AuthorityWitnessRef::try_from_controller(account.controller()),
+            Err(CommitmentInputError::MalformedKey)
+        );
+        let witness =
+            AuthorityWitness::single(Algorithm::Ed25519, hex::decode(RFC8032_TEST1).unwrap());
+        assert!(!witness.binds(&account));
+    }
+
+    #[test]
+    fn witness_keys_round_trip_through_their_controller() {
+        let single = AccountController::single(key(RFC8032_TEST1));
+        let view = AuthorityWitnessRef::try_from_controller(&single).unwrap();
+        assert_eq!(
+            view.single_public_key().as_ref(),
+            Ok(single.single_signatory().unwrap())
+        );
+        assert_eq!(
+            view.to_witness().single_public_key().as_ref(),
+            Ok(single.single_signatory().unwrap())
+        );
+
+        let multisig = AccountController::multisig(v5_policy());
+        let view = AuthorityWitnessRef::try_from_controller(&multisig).unwrap();
+        let AuthorityWitnessRef::Multisig(policy) = view else {
+            panic!("multisig witness");
+        };
+        let decoded: Vec<PublicKey> = policy
+            .members()
+            .map(|member| member.public_key().unwrap())
+            .collect();
+        let stored: Vec<PublicKey> = v5_policy()
+            .members()
+            .iter()
+            .map(|member| member.public_key().clone())
+            .collect();
+        assert_eq!(decoded, stored);
+        assert_eq!(
+            policy.member(1).map(|member| member.public_key()),
+            Some(Ok(stored[1].clone()))
+        );
+    }
+
+    #[test]
+    fn a_multisig_witness_has_no_single_key() {
+        let multisig = AccountController::multisig(v5_policy());
+        let view = AuthorityWitnessRef::try_from_controller(&multisig).unwrap();
+        assert_eq!(view.single_public_key(), Err(WitnessKeyError::NotSingleKey));
+        assert_eq!(
+            view.to_witness().single_public_key(),
+            Err(WitnessKeyError::NotSingleKey)
+        );
+    }
+
+    #[test]
+    fn a_malformed_witness_key_is_refused_at_step_a() {
+        let short = &hex::decode(RFC8032_TEST1).unwrap()[..31];
+        let witness = AuthorityWitnessRef::Single {
+            algorithm: Algorithm::Ed25519,
+            key: short,
+        };
+        assert!(matches!(
+            witness.single_public_key(),
+            Err(WitnessKeyError::MalformedKey {
+                algorithm: Algorithm::Ed25519,
+                ..
+            })
+        ));
+        let member = CommitmentMember::new(Algorithm::Secp256k1, &[0x05; 33], 1);
+        assert!(matches!(
+            member.public_key(),
+            Err(WitnessKeyError::MalformedKey {
+                algorithm: Algorithm::Secp256k1,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn an_unimplemented_algorithm_is_not_a_malformed_key() {
+        let original = UnsupportedImplementation {
+            algorithm: Algorithm::Sm2,
+            operation: iroha_crypto::CryptoOperation::ParsePublicKey,
+        };
+        assert_eq!(
+            witness_key_error(
+                Algorithm::Sm2,
+                ParseError::UnsupportedImplementation(original)
+            ),
+            WitnessKeyError::UnsupportedImplementation(original)
+        );
+        assert_eq!(
+            witness_key_error(Algorithm::Sm2, ParseError::Invalid("bad".to_owned())),
+            WitnessKeyError::MalformedKey {
+                algorithm: Algorithm::Sm2,
+                reason: "bad".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn member_accessors_return_the_encoded_bytes() {
+        let member = AuthorityWitnessMember::new(Algorithm::Sm2, vec![1, 2, 3], 7);
+        assert_eq!(member.algorithm(), Algorithm::Sm2);
+        assert_eq!(member.key(), &[1, 2, 3]);
+        assert_eq!(member.weight(), 7);
+        assert_eq!(
+            member.as_commitment_member(),
+            CommitmentMember::new(Algorithm::Sm2, &[1, 2, 3], 7)
+        );
+        let policy = AuthorityWitnessPolicy::new(1, 7, vec![member.clone()]);
+        assert_eq!(
+            (policy.version(), policy.threshold(), policy.members()),
+            (1, 7, &[member][..])
+        );
+    }
+}

@@ -22,7 +22,7 @@ use crate::{
 };
 use iroha_crypto::{Algorithm, Hash, KeyPair};
 use iroha_data_model::block::BlockHeader;
-use iroha_test_samples::{ALICE_ID, BOB_ID};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
 use mv::{
     BlockRetirement as _,
     storage::{Storage, StorageReadOnly},
@@ -288,7 +288,7 @@ fn all_six_identity_mismatches_reject_either_original_image() {
 
 #[test]
 fn malformed_typed_controller_preserves_exact_inverse_without_new_key_admission() {
-    let mut key = ALICE_ID.expect_single_signatory().clone();
+    let mut key = ALICE_KEYPAIR.public_key().clone();
     key.zeroize_for_confidential_discard();
     let owner = AccountId::new(key);
     let mut world = World::new();

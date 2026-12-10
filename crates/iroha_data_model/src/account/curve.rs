@@ -56,31 +56,35 @@ impl CurveId {
         self.0
     }
     /// Convert the identifier back into an [`Algorithm`].
+    ///
+    /// TODO(account-id cutover): deleted in favour of [`Self::try_algorithm`];
+    /// no path from account ID bytes may reach its panic
+    /// (`specs/account_id_commitment.md` section 2.3).
     pub fn algorithm(self) -> Algorithm {
-        match self.0 {
+        self.try_algorithm()
+            .unwrap_or_else(|| unreachable!("unsupported curve id {}", self.0))
+    }
+    /// The [`Algorithm`] assigned to this identifier, or `None` when none is.
+    ///
+    /// Total over every byte, so it is the reader for curve bytes taken from
+    /// account ID bytes, which parse whether or not their curve is assigned.
+    pub const fn try_algorithm(self) -> Option<Algorithm> {
+        Some(match self.0 {
             1 => Algorithm::Ed25519,
             4 => Algorithm::Secp256k1,
-
             3 => Algorithm::BlsNormal,
-
             5 => Algorithm::BlsSmall,
             2 => Algorithm::MlDsa,
             16 => Algorithm::MlDsa87,
             17 => Algorithm::AigisSig2Sm3,
-
             10 => Algorithm::Gost3410_2012_256ParamSetA,
-
             11 => Algorithm::Gost3410_2012_256ParamSetB,
-
             12 => Algorithm::Gost3410_2012_256ParamSetC,
-
             13 => Algorithm::Gost3410_2012_512ParamSetA,
-
             14 => Algorithm::Gost3410_2012_512ParamSetB,
-
             15 => Algorithm::Sm2,
-            other => unreachable!("unsupported curve id {other}"),
-        }
+            _ => return None,
+        })
     }
 }
 impl TryFrom<u8> for CurveId {
@@ -136,9 +140,15 @@ mod tests {
             assert_eq!(curve.as_u8(), expected);
             assert_eq!(CurveId::try_from(expected).unwrap(), curve);
             assert_eq!(curve.algorithm(), algorithm);
+            assert_eq!(curve.try_algorithm(), Some(algorithm));
         }
         for byte in 0..=u8::MAX {
             assert_eq!(CurveId::try_from(byte).is_ok(), published.contains(&byte));
+            assert_eq!(
+                CurveId(byte).try_algorithm().is_some(),
+                published.contains(&byte),
+                "curve byte {byte}"
+            );
         }
     }
 

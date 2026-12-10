@@ -732,7 +732,7 @@ fn terminal_decode_retry(expired: bool) {
 
 #[test]
 fn outstanding_occurrence_invalidation_preserves_original_decode_refusal() {
-    with_occurrence_fixture(|tx, first, _, account, _| {
+    with_occurrence_fixture(|tx, first, _, account, _, _| {
         let nonce = MultisigProposalNonce::new([0x55; 32]).unwrap();
         let id = MultisigProposalId::derive(&tx.network_id, account, &nonce);
         execute_propose(

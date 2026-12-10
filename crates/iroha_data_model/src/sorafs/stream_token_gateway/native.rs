@@ -140,7 +140,9 @@ impl StreamTokenGatewayPolicyV1 {
         }
         // Different account controllers can still share keys (for example, a single-key
         // operator and a threshold-one observer). Check the underlying bounded key sets too.
-        if !controller_keys(&self.operators).is_disjoint(&controller_keys(&self.observers)) {
+        if !controller_keys(self.operator_controllers())
+            .is_disjoint(&controller_keys(self.observer_controllers()))
+        {
             return Err(StreamTokenGatewayAdmissionErrorV1::BindingMismatch);
         }
         Ok(())
@@ -180,12 +182,46 @@ impl StreamTokenGatewayPolicyV1 {
             && self.valid_from_unix_ms <= execution_unix_ms
             && execution_unix_ms < self.valid_until_unix_ms
     }
+
+    /// Each operator with its controller, in account order
+    /// (`specs/account_id_commitment.md` section 6.2).
+    ///
+    /// TODO(account-id cutover): `operators` becomes a
+    /// `BTreeMap<AccountId, AccountController>` covered by the policy digest,
+    /// policy validation refuses an entry whose `controller.account_id()` is
+    /// not its ID (`StreamTokenGatewayAdmissionErrorV1::BindingMismatch`), and
+    /// this iterates the map. Until then each controller is the one embedded
+    /// in its ID.
+    pub fn operator_controllers(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&AccountId, &AccountController)> {
+        self.operators
+            .iter()
+            .map(|account| (account, account.controller()))
+    }
+
+    /// Each observer with its controller, in account order
+    /// (`specs/account_id_commitment.md` section 6.2).
+    ///
+    /// TODO(account-id cutover): as [`Self::operator_controllers`], for
+    /// `observers`.
+    pub fn observer_controllers(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&AccountId, &AccountController)> {
+        self.observers
+            .iter()
+            .map(|account| (account, account.controller()))
+    }
 }
 
-fn controller_keys(accounts: &BTreeSet<AccountId>) -> BTreeSet<&PublicKey> {
+/// Every key of the given controllers: the single key, or each member key of a
+/// multisig policy.
+fn controller_keys<'a>(
+    controllers: impl Iterator<Item = (&'a AccountId, &'a AccountController)>,
+) -> BTreeSet<&'a PublicKey> {
     let mut keys = BTreeSet::new();
-    for account in accounts {
-        match account.controller() {
+    for (_, controller) in controllers {
+        match controller {
             AccountController::Single(key) => {
                 keys.insert(key);
             }

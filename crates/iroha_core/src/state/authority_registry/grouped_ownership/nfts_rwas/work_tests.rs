@@ -3,7 +3,7 @@ use super::test_support::*;
 use super::*;
 use iroha_crypto::Hash;
 use iroha_data_model::account::{MultisigMember, MultisigPolicy};
-use iroha_test_samples::{ALICE_ID, BOB_ID};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_KEYPAIR};
 use mv::storage::Storage;
 use std::collections::BTreeMap;
 
@@ -23,8 +23,8 @@ fn multisig() -> AccountId {
         MultisigPolicy::new(
             2,
             vec![
-                MultisigMember::new(ALICE_ID.expect_single_signatory().clone(), 1).unwrap(),
-                MultisigMember::new(BOB_ID.expect_single_signatory().clone(), 2).unwrap(),
+                MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+                MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 2).unwrap(),
             ],
         )
         .unwrap(),
@@ -291,7 +291,7 @@ fn both_complete_id_domain_name_hash_operands_precede_equal_or_unequal_keys() {
 #[test]
 fn borrowed_controller_geometry_preserves_every_tag_member_payload_admission() {
     let wide = multisig();
-    let mut key = ALICE_ID.expect_single_signatory().clone();
+    let mut key = ALICE_KEYPAIR.public_key().clone();
     key.zeroize_for_confidential_discard();
     let discarded = AccountId::new(key);
     exact_equality(&*ALICE_ID, &*ALICE_ID, 68, true);
@@ -563,7 +563,7 @@ fn changed_original_sources_precede_stable_work_or_corruption_results() {
 #[test]
 fn unused_record_fields_and_unknown_accounts_domains_add_no_authority() {
     let mut world = fixture();
-    let mut key = ALICE_ID.expect_single_signatory().clone();
+    let mut key = ALICE_KEYPAIR.public_key().clone();
     key.zeroize_for_confidential_discard();
     let discarded = AccountId::new(key);
     let mut nft = world.nfts.view().get(&nft_id()).unwrap().clone();

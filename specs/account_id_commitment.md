@@ -389,7 +389,8 @@ same function.
   signature as soon as they decode them. It gains `account_id()`.
 - `AuthorityWitness` (owned) and `AuthorityWitnessRef<'_>` (borrowed) are new:
   the transaction witness of section 5.2, a controller as algorithm-tagged key
-  bytes that decoding never turns into keys. `AuthorityWitness` gains
+  bytes that decoding never turns into keys. Its `Single` variant is also the
+  key witness of signed queries and sealed commitments (sections 5.5 and 5.6). `AuthorityWitness` gains
   `account_id()` over those bytes, and `SignedTransaction::authority_witness()`
   returns the borrowed view. Consumers check a binding with
   `witness.binds(&authority)` (a controller: `authority.is_bound_to(&controller)`)
@@ -603,26 +604,63 @@ then checks `InsufficientMultisigWeight`.
 ### 5.5 Signed queries
 
 `SignedQuery` (`crates/iroha_data_model/src/query/mod.rs`) gains
-`authority_key: PublicKey` after `payload`, outside `QueryRequestWithAuthority`
-and so outside the signed bytes. Queries stay single-key only, so the witness
-type is a key, not a controller. Its JSON forms (`SignedQueryJson`,
-`SignedQueryCanonicalJson`) gain the same field. `SignedQuery::verify_signature`
-checks, in order: authority class single key (`AuthorityNotSingleKey`); key
-structurally valid for its algorithm (`InvalidSignatureMaterial`);
-`AccountId::new(authority_key) == payload.authority`
-(`AuthorityKeyMismatch`, new); the key decodes canonically
-(`InvalidSignatureMaterial`); then the signature (`InvalidSignature`).
+`authority_key: AuthorityWitness` after `payload`, outside
+`QueryRequestWithAuthority` and so outside the signed bytes. Queries stay
+single-key only: the field is the witness of section 5.2 restricted to its
+`Single` variant, and the order below refuses a `Multisig` value with a named
+error before anything else is read from it.
+
+The field is the raw witness, not a `PublicKey`, because a `PublicKey` field
+validates and decodes its key while the query is Norito-decoded, before any
+check below could run; the raw form keeps the transaction's order of
+structure, binding, then decoding (section 5.3). It is `AuthorityWitness`
+rather than a narrower single-key type because that gives a single-key witness
+one canonical encoding, Norito and JSON, wherever it appears (transactions,
+queries, sealed commitments and the Musubi release envelope), with one
+decoder, one structural check and one commitment function; a narrower type
+would give the same key a second wire form. The `Multisig` variant is not a
+second encoding of a single-key witness: it never binds a single-key ID.
+
+Its JSON forms (`SignedQueryJson`, `SignedQueryCanonicalJson`) gain the same
+field in the `AuthorityWitness` JSON form (section 10, item 10), which for a
+single key is the `PublicKey` spelling read without decoding the key.
+`SignedQuery::verify_signature` checks, in order: authority class single key
+(`AuthorityNotSingleKey`); witness variant `Single` (`AuthorityKeyMismatch`,
+new); key structurally valid for its algorithm
+(`iroha_crypto::validate_public_key_structure`; `InvalidSignatureMaterial`);
+`authority_key.account_id() == payload.authority`, decoding no key
+(`AuthorityKeyMismatch`); the key decodes canonically, which fails for an
+algorithm this build does not implement (`InvalidSignatureMaterial`); then the
+signature (`InvalidSignature`). `SignedQuery::authority_key()` returns the
+borrowed `AuthorityWitnessRef<'_>` once the class, variant, structure and
+binding checks pass; the verifier then decodes it with
+`AuthorityWitnessRef::single_public_key()`.
 
 ### 5.6 Sealed commitments
 
-`SignedSealedTransactionCommitment` gains `authority_key: PublicKey` as its
-last field. Sealed commitments stay single-key only. The commitment's
-entrypoint hash is `HashOf` of the whole entrypoint, so it includes the key,
-as it already includes the signature. Order: protocol class
-(`ProtocolAuthority`), multisig class (`UnsupportedMultisigAuthority`), key
-structure (`MalformedAuthorityWitness`), binding (`AuthorityWitnessMismatch`),
-algorithm admission and implementation, key decoding
-(`MalformedAuthorityWitness`), signature.
+`SignedSealedTransactionCommitment` gains `authority_key: AuthorityWitness` as
+its last field, restricted to the `Single` variant as in section 5.5 and for the
+same reasons. Sealed commitments stay single-key only. The commitment's
+entrypoint hash is `HashOf` of the whole entrypoint, so it includes the
+witness, as it already includes the signature. Order: protocol class
+(`ProtocolAuthority`), multisig class (`UnsupportedMultisigAuthority`), witness
+variant `Single` (`AuthorityWitnessMismatch`, as step W2), key structure
+(`MalformedAuthorityWitness`), binding
+`authority_key.account_id() == payload.authority` (`AuthorityWitnessMismatch`),
+algorithm admission and implementation (`AlgorithmNotPermitted`,
+`UnsupportedImplementation`), key decoding (`MalformedAuthorityWitness`),
+signature. `SignedSealedTransactionCommitment::authority_key()` returns the
+borrowed `AuthorityWitnessRef<'_>` once the class, variant, structure and
+binding checks pass.
+
+Signing attaches the witness. `SignedSealedTransactionCommitment::try_sign`
+derives the public key of the signing key, attaches it as the `Single` witness
+and, before it signs, refuses with `AuthorityWitnessMismatch` when that witness
+does not bind `payload.authority`; no single key binds a multisig or protocol
+authority, so those are refused the same way. Its error type becomes
+`TransactionSignatureError`, which already converts the signing backend's
+`iroha_crypto::Error`. Today `try_sign` signs any payload without this check, so
+the refusal is a behaviour change made at the cutover.
 
 ### 5.7 Size limits
 
@@ -684,28 +722,33 @@ error, never a lookup.
 Normative. "Signed bytes" says whether the witness is inside the bytes the
 signature covers. Every binding failure is reported before any signature is
 verified, and never counts as evidence of signer misbehaviour (no slashing or
-penalty path is reached by a binding failure). Only the transaction witness,
-and the Musubi compact release envelope that rebuilds a transaction, use the
-raw `AuthorityWitness`; every other object carries `PublicKey`,
-`MultisigPolicy` or `AccountController`, which validate keys as they decode,
-because its verifier checks a signature immediately.
+penalty path is reached by a binding failure). The raw `AuthorityWitness` is
+used by the transaction witness, the Musubi compact release envelope that
+rebuilds a transaction, and the single-key witnesses of signed queries and
+sealed commitments (only the `Single` variant), whose orders check a key's
+structure and binding before decoding it (sections 5.5 and 5.6). Every other
+object carries `PublicKey`, `MultisigPolicy` or `AccountController`, which
+validate keys as they decode, because its verifier checks a signature
+immediately.
 
 | Object (owner file) | Witness field | Type | Position | Signed bytes | Checks, in order | Error |
 | --- | --- | --- | --- | --- | --- | --- |
 | `SignedTransaction` (`transaction/signed.rs`) | `authority_witness` | `AuthorityWitness` (section 5.2) | fourth, last | no (in the envelope hash) | section 5.3 | section 5.3 |
-| `SignedQuery` (`query/mod.rs`) | `authority_key` | `PublicKey` | after `payload` | no | section 5.5 | section 5.5 |
-| `SignedSealedTransactionCommitment` | `authority_key` | `PublicKey` | last | no (in the entrypoint hash) | section 5.6 | section 5.6 |
+| `SignedQuery` (`query/mod.rs`) | `authority_key` | `AuthorityWitness`, `Single` variant only (section 5.5) | after `payload` | no | section 5.5 | section 5.5 |
+| `SignedSealedTransactionCommitment` | `authority_key` | `AuthorityWitness`, `Single` variant only (section 5.6) | last | no (in the entrypoint hash) | section 5.6 | section 5.6 |
 | Oracle `Observation` (`oracle/mod.rs`); the same value is retained in `FeeEvidenceWindowProofV1` reference observations (`fee_evidence.rs`) and re-verified by Core (`isi/oracle.rs`), the window-proof query (`query/native_receipts.rs`) and the offline verifier (`validation_fee_rewards_evidence_verify.rs`) | `provider_key` | `PublicKey` | third, after `signature` | no (`HashOf<Observation>` covers it) | provider class single key; key canonical; `AccountId::new(provider_key) == body.provider_id`; signature over `body` | Core: the existing oracle signature error with "oracle provider key does not match the provider", without slashing; fee-evidence verifiers: "reference provider key does not match the provider" |
 | DeFi oracle attestation (`isi/oracle.rs`) | none: `signer_public_key` already present | | | | `AccountId::new(signer_public_key) == provider` replaces the comparison with the provider's controller | existing "DeFi oracle signer must match provider" error |
 | `TicketEnvelopeV1` (`soranet/ticket.rs`) | `issuer_key` | `PublicKey` | after `signature` | no (`TicketSignaturePayloadV1` unchanged) | commitment (existing); issuer class single key; `AccountId::new(issuer_key) == body.issuer_id`; signature | `TicketSignatureError::IssuerKeyMismatch` (replaces `MissingIssuerSignatory`) |
 | `RelayBandwidthProofV1` (`soranet/incentives.rs`) | `verifier_key` | `PublicKey` | after `signature` | no (`RelayBandwidthProofPayloadV1` unchanged) | verifier class single key; `AccountId::new(verifier_key) == verifier_id`; signature | `RelayBandwidthProofSignatureError::VerifierKeyMismatch` (replaces `MissingVerifierSignatory`) |
 | `VpnSignedQuoteV1` (`soranet/vpn.rs`) | `operator_key` | `PublicKey` (Ed25519) | after `signature` | no | operator class single key (`MultisignatureOperator`); clear curve `0x01` (`NonEd25519Operator`); `AccountId::new(operator_key) == body.operator_account_id` (`OperatorKeyMismatch`, new); signature (existing) | `VpnQuoteSignatureError` |
 | `AliasAttestation` (`alias/mod.rs`, verifier in Core `alias/mod.rs`) | `attester_key` | `PublicKey` | last, after `context` | no (preimage over record and attester unchanged) | alias and context (existing); attester class single key; `AccountId::new(attester_key) == attester`; signature | `AliasError::InvalidAttestation("attester key does not match the attester")` |
-| `MusubiNamespaceDelegationV1` (`musubi.rs`), `MusubiSeedIngressReceiptV1` and `MusubiProviderBundleVerificationAttestationV1` (`musubi/archive_validation.rs`) | `signer_policy` | `Option<MultisigPolicy>` | after `approvals` | no (payload signature domains unchanged) | approvals bounded, sorted, unique (existing); the approving account (delegation owner, ingress broker, attesting provider owner) is single key and `signer_policy` absent, with exactly one approval and `AccountId::new(approval.public_key) == account`; or multisig and `signer_policy` present with `AccountId::new_multisig(policy) == account`, every approval key a member; protocol class refused; signatures; weight at least the threshold | the existing Musubi `ParseError` reasons, plus "Musubi approval policy does not bind the account" |
+| `MusubiNamespaceDelegationV1` (`musubi.rs`), `MusubiSeedIngressReceiptV1` and `MusubiProviderBundleVerificationAttestationV1` (`musubi/archive_validation.rs`) | `signer_policy` | `Option<MultisigPolicy>` | after `approvals` | no (payload signature domains unchanged) | approvals bounded, sorted, unique (existing); the approving account (delegation owner, ingress broker, the binding's completion signer) is single key and `signer_policy` absent, with exactly one approval and `AccountId::new(approval.public_key) == account`; or multisig and `signer_policy` present with `AccountId::new_multisig(policy) == account`, every approval key a member; protocol class refused; signatures; weight at least the threshold | the existing Musubi `ParseError` reasons, plus "Musubi approval policy does not bind the account" |
+| `MusubiPublicationRuntimeAuthorizationV1` (`iroha_musubi_service/src/lib.rs`; verified by `verify_with_clock_skew`, signed through `MusubiPublicationRuntimeAuthorizationSigningProviderV1`) | `signer_policy` | `Option<MultisigPolicy>` | after `approvals` | no (the payload signature domain `AUTH_DOMAIN_V1` is unchanged) | payload, clock, operation and request binding (existing); approvals bounded, sorted, unique (existing); the publisher is not protocol class and `signer_policy` is absent for a single-key publisher, present for a multisig one with `AccountId::new_multisig(policy) == publisher`; the approval geometry of the bound policy fits one bounded approval set (today `controller_fits_publication_approval_bound`, read from the ID); single key: exactly one approval and `AccountId::new(approval.public_key) == publisher`; multisig: every approval key a member of the policy; signatures; weight at least the threshold. The signer attaches `signer_policy`: absent for the software single-key signer, which binds its key with `AccountId::bind_signer_key`, and the publisher's policy for a multisig provider | the existing `MusubiPublicationRuntimeTransportErrorV1` codes (`MUSUBI_RUNTIME_AUTHORIZATION_APPROVALS_INVALID`, `MUSUBI_RUNTIME_AUTHORIZATION_CONTROLLER_UNSUPPORTED`, `MUSUBI_RUNTIME_AUTHORIZATION_KEY_MISMATCH`, `MUSUBI_RUNTIME_AUTHORIZATION_SIGNATURE_INVALID`, `MUSUBI_RUNTIME_AUTHORIZATION_THRESHOLD_UNMET`; at signing `MUSUBI_RUNTIME_MULTISIG_AUTH_PROVIDER_REQUIRED` and `MUSUBI_RUNTIME_SIGNER_MISMATCH`), plus `MUSUBI_RUNTIME_AUTHORIZATION_POLICY_MISMATCH` (new) for class, presence and binding |
 | Musubi compact release envelope (`musubi/src/publish.rs`) | `authority_witness` | `AuthorityWitness` | after `multisig_signatures` | no | the rebuilt `SignedTransaction` passes section 5.3 | `PublicationError::InvalidEvidence` |
 | Private-settlement manifest and intent sponsor (`nexus/private_settlement.rs`; checked by `validate_private_settlement_sponsor_v1`) | `sponsor_policy` | `Option<MultisigPolicy>` | after `sponsor` | yes (manifest digest, carrier transaction payload) | sponsor not protocol class; policy present exactly when the sponsor is multisig; `AccountId::new_multisig(policy) == sponsor`; carrier-signer geometry within `PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1` | `PrivateSettlementValidityErrorV1::SponsorWitness` (new) for class, presence and binding; `SponsorQuorum` (existing) for geometry |
 | `PrivateSettlementAuditPayerAuthorizationV1`, `PrivateSettlementAuditViewKeyAuthorizationV1` (`nexus/private_settlement.rs`; verified in `iroha_core_privacy` `atomic_private_settlement/relation.rs`) | `account_policy` | `Option<MultisigPolicy>` | after `signatures` | no (`body` is signed) | authorized account not protocol class; policy present exactly when multisig; single key: one entry with `AccountId::new(entry.signer) == account`; multisig: binding, signers sorted and unique, members; signatures; weight | `AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial` |
-| `StreamTokenGatewayPolicyV1` (`sorafs/stream_token_gateway/native.rs`) | `operators`, `observers` become `BTreeMap<AccountId, AccountController>` | map values | in place of the sets | yes (policy digest) | every `controller.account_id() == id`; account disjointness; key disjointness over the controllers (as today) | `StreamTokenGatewayAdmissionErrorV1::BindingMismatch` |
+| `StreamTokenGatewayPolicyV1` (`sorafs/stream_token_gateway/native.rs`) | `operators`, `observers` become `BTreeMap<AccountId, AccountController>` | map values | in place of the sets | yes (policy digest) | every `controller.account_id() == id`; account disjointness; key disjointness over the controllers (as today); this validation also carries the Check's key disjointness (next row) | `StreamTokenGatewayAdmissionErrorV1::BindingMismatch` |
+| `StreamTokenGatewayCheckV1` (`sorafs/stream_token_gateway/native/check.rs`) | none: membership in the current policy's maps stands in for a witness | | | | stateless `validate_binding`: `expected_operator != expected_observer` only, key disjointness dropped; then Core `roles()`: both IDs members of the current policy's maps (gateway Check rule below) | stateless: `StreamTokenGatewayAdmissionErrorV1::BindingMismatch`; `roles()`: Core `TransitionError::BindingMismatch` |
 | `SignerPurposeBindingV1::MusubiProviderAttestation` (`sorafs_manifest/src/signer/protocol.rs`; irohad `external_software_signer/musubi_subject.rs`, `musubi_attestation.rs`) | `provider_owner_controller`, `completion_signer_controller` | `Vec<u8>`, canonical Norito `AccountController` | each after its account field | yes (governed policy digest) | canonical decode within `MUSUBI_MAX_ACCOUNT_ID_CANONICAL_BYTES_V1`; `account_id()` equals the account bytes; all before any private-key operation; member weights and thresholds then read from these controllers | the daemon's existing invalid-binding refusal |
 | Provider attestation journal (`sorafs_node/src/provider_attestation_journal.rs`) | none | | | | the adapter qualification names the completion signer's `AccountId`, compared byte for byte with the completion evidence's signer; `musubi_provider_attestation_controller_policy_digest_v1` and its digest domain are deleted, because the ID already commits to the controller | `MusubiProviderAttestationSignerBindingErrorV1::InvalidQualification` |
 | `AccountOnboardingPlanReceiptV1` (`iroha/src/client.rs`, Torii `AccountOnboardingPlanReceiptDto`; also the wallet's `verify_trusted_issuer`, `iroha_wallet/src/onboarding.rs`) | `authority_public_key` | `PublicKey` | after `signature` | no | `body.authority` equals the pinned authority; `AccountId::new(authority_public_key) ==` pinned authority; signature | the existing receipt verification failure |
@@ -717,6 +760,49 @@ because its verifier checks a signature immediately.
 | Iroha Connect approval | `account_public_key` | `PublicKey` | after `account_id` | **yes** | section 6.4 | section 6.4 |
 | KAGEMUSHA enrollment and account authorization | `account_public_key` | `PublicKey` (Ed25519) | after `account` | **yes** (originals digest) | section 6.5 | section 6.5 |
 | DA ingest and pin authorizations (`DaIngestAuthorizationV1`) | none: signer entries already carry keys | | | | single-key owner: one entry with `AccountId::new(signer) == owner`; multisig owner: execution reads the record (section 7.1); Torii ingest receives the verified controller from canonical auth (section 6.3) | section 7.1 |
+
+**Gateway Check rule.** At the cutover the stateless
+`StreamTokenGatewayCheckV1::validate_binding` keeps only
+`expected_operator != expected_observer` and drops the disjointness of the two
+accounts' keys: it runs inside `StreamTokenGatewayRequestV1::validate()` before
+any policy is read, and an ID no longer yields its controller. The property is
+carried by the stateful path, because every Check route in Core
+(`evaluate_check` and `evaluate_current_rows`,
+`query/stream_token_gateway/check.rs`) reads the current policy right after
+the stateless validation, `roles()` refuses with `BindingMismatch` unless the
+expected observer is in the policy's `observers` and the expected operator in
+its `operators`, and `StreamTokenGatewayPolicyV1::validate()`, run when a
+policy is configured and whenever a stored policy is read back, refuses a key
+shared between the two maps. No controller is carried in the Check, no second
+copy is stored, and `roles()` gains no check.
+
+- Observable change: a Check naming two different accounts that share a key
+  (for example a single-key operator and a threshold-one multisig observer over
+  that key) is refused today by the stateless check:
+  `StreamTokenGatewayRequestV1::validate()` returns
+  `StreamTokenGatewayAdmissionErrorV1::BindingMismatch`, which Core maps to
+  `TransitionError::Invalid` before it reads the policy, so the instruction fails
+  with `InvalidParameter(SmartContract("stream-token gateway rejected:
+  Invalid"))`. After the cutover the stateless check accepts the pair and Core
+  refuses it at `roles()` with `TransitionError::BindingMismatch` ("stream-token
+  gateway rejected: BindingMismatch"), or earlier with whichever stateful
+  refusal precedes `roles()` on that route (execution binding, floor or network
+  `BindingMismatch`, `Unavailable` for a missing policy, `Conflict` for a stale
+  policy revision or digest). The rejection reason is part of the transaction
+  result, so this is declared under `execution_semantics` (section 9.1). The
+  other callers of `request.validate()`, `iroha_wallet` gateway setup and
+  irohad's native gateway runtime, validate only Configure and Admit actions
+  and see no change.
+- Tests at the cutover: the data-model test
+  `gateway_check_rejects_distinct_accounts_with_shared_controller_keys`
+  (`native/request/tests/check.rs`) is inverted to assert that the stateless
+  check accepts such a pair and still refuses equal IDs. `iroha_core` gains one
+  test that such a Check is refused through the policy route (`evaluate_check`
+  against an installed valid policy, refused with `TransitionError::BindingMismatch`
+  by `roles()`) and one that a policy whose `operators` and `observers` share a
+  key cannot be installed (its Configure is refused through
+  `StreamTokenGatewayPolicyV1::validate()`), so the argument is pinned by
+  tests, not by reading.
 
 Objects whose verifier already holds the key only change the comparison to
 `AccountId::new(key) == id`: configuration parsers that pair an account with a
@@ -939,7 +1025,7 @@ Finalizers that gain a parameter:
 
 | Export | Gains |
 | --- | --- |
-| `connect_norito_committed_transaction_query_finalize_v1` and JNI `nativeFinalizeCommittedTransactionQuery` | the authority public key (`SignedQuery.authority_key`) |
+| `connect_norito_committed_transaction_query_finalize_v1` and JNI `nativeFinalizeCommittedTransactionQuery` | the authority public key, encoded as the single-key witness `SignedQuery.authority_key` |
 | `connect_norito_connect_approval_preimage`, `connect_norito_connect_verify_approval`, `connect_norito_encode_control_mlkem768_approve_with_alg` | the account public key (section 6.4) |
 | `connect_norito_account_read_permission_multisig_finalize`, its payload-hash export and JNI `nativeFinalizeAccountReadPermissionMultisig` | the authority policy (canonical Norito `MultisigPolicy`) and the signer's public key, from which the member index is derived |
 | Python native `TransactionBuilder.build_with_signature` (`python/iroha_python/iroha_python_rs/src/lib.rs`) | the signer public key; `PyAccountId.public_key_hex` is removed |
@@ -1277,7 +1363,7 @@ Per [`first_release_history_cutover.md`](first_release_history_cutover.md):
 | `state_layout` | `fresh_genesis` | Every storage, event and instruction definition containing `AccountId` (including `world.accounts`, so the pinned baseline `specs/runtime_baseline_catalog.json` is regenerated), the new `world.account_controllers`, `NewAccount`, and `MultisigAccountState` and `MultisigSpec` without stored policy fields (section 7.3) |
 | `execution_root` | `fresh_genesis` | World keys, order and root |
 | `genesis` | `fresh_genesis` | Signed genesis manifests and profile literals name accounts by I105 |
-| `execution_semantics` | `fresh_genesis` | Account work geometry in the frozen relations (section 7.1); the per-byte fee basis, payload plus witness (section 5.8); the controller-record gas (section 7.1); the admission order and its multisig member rule (section 5.3); the refusal of implicit protocol and multisig creation and permissionless multisig registration (section 7.3) |
+| `execution_semantics` | `fresh_genesis` | Account work geometry in the frozen relations (section 7.1); the per-byte fee basis, payload plus witness (section 5.8); the controller-record gas (section 7.1); the admission order and its multisig member rule (section 5.3); the refusal of implicit protocol and multisig creation and permissionless multisig registration (section 7.3); the stream-token gateway Check's refusal of two accounts that share a key, moved from the stateless check (`Invalid`) to `roles()` (`BindingMismatch`) (section 6.2, gateway Check rule) |
 | `abi` | `contract_redeployment`, inside Taira's fresh genesis and Minamoto's adoption (section 9.3.3, I10) | Pointer-ABI `AccountId`/`AssetId` payloads, Kotodama literals, the `ACCOUNT_RECOVERY_PROPOSE` signature and so the ABI hash (section 6.6); native bridge ABI 33 to 34 (section 6.7) |
 | `proof` | `fresh_genesis_when_stored` | KAGEMUSHA account digests and enrollment originals digests change value, circuit shapes unchanged (section 6.5); FASTPQ public transfer statements and balance keys encode `AccountId` (`fastpq_prover` `gadgets/public_transfer_statement.rs` `balance_key` and `digest.rs`, through `iroha_data_model::fastpq::transfer_balance_key`), so their values change |
 
@@ -1723,6 +1809,20 @@ when an input key changes; `pytests/scripts/account_id_commitment_vectors_test.p
 runs it and also recomputes every vector with Appendix A. The independent review
 recomputed the first revision's vectors with its own program and found them
 correct.
+
+The QR code of each literal is pinned as well (section 8).
+`fixtures/account/id_commitment_qr_vectors.json` holds the symbol that the
+in-tree encoder renders at level M for every literal below, under both
+sentinels. `account_id_qr_vectors_match_the_fixture` in
+`crates/iroha_torii_shared/src/qr.rs` writes and checks it, and requires each
+symbol's version to equal the one stated here; regenerate it with
+`IROHA_REGENERATE_ACCOUNT_QR_VECTORS=1` when the vectors change.
+`scripts/account_qr_roundtrip.py`, a standard-library reader that shares no code
+with the encoder, decodes each symbol back to the exact UTF-8 bytes of its
+literal (`pytests/scripts/account_qr_roundtrip_test.py`). The same program
+checks a running node: `--torii URL --account LITERAL` fetches
+`GET /v1/explorer/accounts/{account_id}/qr` and compares the decoded bytes, the
+version and the level with the response.
 
 Before producing these the generator reproduced the 31 retired-layout
 encodings of `fixtures/account/address_vectors.json` and

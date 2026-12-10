@@ -2795,3 +2795,73 @@ fn original_preparation_rejects_changed_authorized_fields_and_malformed_openings
         );
     }
 }
+
+#[test]
+fn sponsor_policy_and_validate_sponsor_follow_the_sponsor_controller() {
+    let mut settlement = manifest(2);
+    assert_eq!(settlement.sponsor_policy(), Ok(None));
+    assert_eq!(settlement.validate_sponsor(), Ok(()));
+    let material = settlement.bundle_id_material();
+    assert_eq!(material.sponsor_policy(), Ok(None));
+    assert_eq!(material.validate_sponsor(), Ok(()));
+
+    let members: Vec<_> =
+        (1..=u8::try_from(crate::privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1 + 1).unwrap())
+            .map(|seed| {
+                let keypair = KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519);
+                MultisigMember::new(keypair.public_key().clone(), 1).expect("sponsor member")
+            })
+            .collect();
+    let within = MultisigPolicy::new(2, members.clone()).expect("sponsor policy");
+    settlement.sponsor = AccountId::new_multisig(within.clone());
+    assert_eq!(settlement.sponsor_policy(), Ok(Some(&within)));
+    assert_eq!(settlement.validate_sponsor(), Ok(()));
+    let material = settlement.bundle_id_material();
+    assert_eq!(material.sponsor_policy(), Ok(Some(&within)));
+    assert_eq!(material.validate_sponsor(), Ok(()));
+
+    let beyond = MultisigPolicy::new(
+        u16::try_from(crate::privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1 + 1).unwrap(),
+        members,
+    )
+    .expect("sponsor policy");
+    settlement.sponsor = AccountId::new_multisig(beyond);
+    assert_eq!(
+        settlement.validate_sponsor(),
+        Err(PrivateSettlementValidityErrorV1::SponsorQuorum)
+    );
+    assert_eq!(
+        settlement.bundle_id_material().validate_sponsor(),
+        validate_private_settlement_sponsor_v1(&settlement.sponsor)
+    );
+}
+
+#[test]
+fn audit_authorizations_name_the_policy_of_their_account() {
+    let signing = KeyPair::from_seed(vec![0xC1; 32], Algorithm::Ed25519);
+    let mut payer = placeholder_payer_authorization(&signing);
+    let mut view_key = placeholder_view_key_authorization(&signing);
+    assert_eq!(payer.account_policy(), Ok(None));
+    assert_eq!(view_key.account_policy(), Ok(None));
+    assert_eq!(
+        payer
+            .body
+            .payer
+            .bind_signer_key(&payer.signatures[0].signer),
+        Ok(signing.public_key())
+    );
+
+    let second = KeyPair::from_seed(vec![0xC2; 32], Algorithm::Ed25519);
+    let policy = MultisigPolicy::new(
+        2,
+        vec![
+            MultisigMember::new(signing.public_key().clone(), 1).expect("member"),
+            MultisigMember::new(second.public_key().clone(), 1).expect("member"),
+        ],
+    )
+    .expect("policy");
+    payer.body.payer = AccountId::new_multisig(policy.clone());
+    view_key.body.authorized_account = AccountId::new_multisig(policy.clone());
+    assert_eq!(payer.account_policy(), Ok(Some(&policy)));
+    assert_eq!(view_key.account_policy(), Ok(Some(&policy)));
+}

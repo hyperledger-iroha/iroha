@@ -417,6 +417,41 @@ fn private_context_public_intent_join_rejects_rederived_foreign_commitments() {
     };
     let good = make(vec![first, second]);
     selected.verify_intent(&good, 0).unwrap();
+    // A sponsor whose quorum exceeds the native carrier signing bound is
+    // refused by the sponsor check, which the intent's own validation omits.
+    let members: Vec<_> =
+        (1..=u8::try_from(crate::privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1 + 1).unwrap())
+            .map(|seed| {
+                crate::account::MultisigMember::new(
+                    KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+                        .public_key()
+                        .clone(),
+                    1,
+                )
+                .expect("sponsor member")
+            })
+            .collect();
+    let beyond = crate::account::MultisigPolicy::new(
+        u16::try_from(crate::privacy::PRIVATE_SETTLEMENT_MAX_CARRIER_SIGNERS_V1 + 1).unwrap(),
+        members,
+    )
+    .expect("sponsor policy");
+    let over_quorum = PrivateSettlementProofIntentV1::new(
+        network,
+        selected.pool_cut().height(),
+        9,
+        crate::account::AccountId::new_multisig(beyond),
+        FeePaymentIntent::authority(Vec::new(), None),
+        Hash::new(b"actual reimbursement terms"),
+        0,
+        vec![first, second],
+    )
+    .unwrap();
+    assert_eq!(
+        over_quorum.validate_sponsor(),
+        Err(crate::privacy::PrivateSettlementValidityErrorV1::SponsorQuorum)
+    );
+    assert!(selected.verify_intent(&over_quorum, 0).is_err());
     assert!(selected.verify_intent(&good, 1).is_err());
     assert!(selected.verify_intent(&good, 2).is_err());
     for policy in [false, true] {

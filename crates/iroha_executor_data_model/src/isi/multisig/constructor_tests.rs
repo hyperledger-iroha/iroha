@@ -182,3 +182,76 @@ fn instruction_conversions_preserve_all_five_variants_and_custom_payloads() {
         MultisigInstructionBox::InvalidateOutstanding(invalidate),
     );
 }
+
+fn key(seed: u8) -> iroha_crypto::PublicKey {
+    KeyPair::try_from_seed(vec![seed; 32], Algorithm::Ed25519)
+        .expect("fixture key")
+        .public_key()
+        .clone()
+}
+
+fn policy(threshold: u16, members: &[(u8, u16)]) -> MultisigPolicy {
+    MultisigPolicy::new(
+        threshold,
+        members
+            .iter()
+            .map(|(seed, weight)| MultisigMember::new(key(*seed), *weight).expect("member"))
+            .collect(),
+    )
+    .expect("policy")
+}
+
+#[test]
+fn spec_policy_is_the_policy_of_its_signatories_and_quorum() {
+    let ttl = NonZeroU64::new(5).expect("nonzero TTL");
+    let spec = MultisigSpec::new(
+        BTreeMap::from([(AccountId::new(key(1)), 2), (AccountId::new(key(2)), 1)]),
+        NonZeroU16::new(2).expect("nonzero quorum"),
+        ttl,
+    );
+    let expected = policy(2, &[(1, 2), (2, 1)]);
+    assert_eq!(spec.policy(), Ok(expected.clone()));
+    assert_eq!(spec.account_id(), Ok(AccountId::new_multisig(expected)));
+
+    let multisig_signatory = AccountId::new_multisig(policy(1, &[(3, 1)]));
+    let mut with_multisig = spec.clone();
+    with_multisig
+        .signatories
+        .insert(multisig_signatory.clone(), 1);
+    let refused = Err(MultisigSpecAccountError::Signatory(Box::new(
+        multisig_signatory,
+    )));
+    assert_eq!(with_multisig.policy(), refused);
+    assert_eq!(
+        with_multisig.account_id().map(|_| ()),
+        refused.map(|_: MultisigPolicy| ())
+    );
+
+    let mut unreachable = spec;
+    unreachable.quorum = NonZeroU16::new(4).expect("nonzero quorum");
+    assert!(matches!(
+        unreachable.policy(),
+        Err(MultisigSpecAccountError::Policy(_))
+    ));
+}
+
+#[test]
+fn spec_from_policy_round_trips_through_policy_and_identity() {
+    let ttl = NonZeroU64::new(7).expect("nonzero TTL");
+    let source = policy(3, &[(4, 1), (5, 2), (6, 255)]);
+    let spec = MultisigSpec::from_policy(source.clone(), ttl).expect("weights fit");
+    assert_eq!(spec.transaction_ttl_ms, ttl);
+    assert_eq!(spec.quorum.get(), 3);
+    assert_eq!(spec.signatories.get(&AccountId::new(key(6))), Some(&255));
+    assert_eq!(spec.policy(), Ok(source.clone()));
+    assert_eq!(spec.account_id(), Ok(AccountId::new_multisig(source)));
+
+    assert_eq!(
+        MultisigSpec::from_policy(policy(1, &[(4, 256)]), ttl),
+        Err(MultisigSpecPolicyError::WeightAboveSpecLimit(256))
+    );
+    assert_eq!(
+        MultisigSpecPolicyError::WeightAboveSpecLimit(256).to_string(),
+        "multisig member weight 256 exceeds the signatory weight limit 255"
+    );
+}

@@ -1210,8 +1210,13 @@ pub(crate) fn precheck_register_account(
                 .into(),
             ));
     }
-    ensure_controller_policy(
-        account.controller(),
+    // TODO(account-id cutover): check the controller `NewAccount` carries, in the same change
+    // that makes the controller lookup read `world.account_controllers`: the account is being
+    // registered, so it has no record, and `ensure_account_controller_policy` would refuse
+    // every multisig registration with "account controller is not recorded".
+    ensure_account_controller_policy(
+        &state_transaction.world,
+        account.id(),
         state_transaction
             .crypto_admission_policy()
             .map_err(|message| {
@@ -3192,6 +3197,41 @@ pub(crate) fn ensure_controller_policy(
         ));
     }
     Ok(())
+}
+/// Check the controller of `account` against the canonical chain policy, as
+/// [`ensure_controller_policy`] does. A single-key ID names its algorithm. Until the
+/// cutover any other ID's controller comes from the record lookup, which returns the
+/// controller the ID embeds. No caller's target has a record yet: `Register<Account>` and
+/// ZK-AMS provisioning create the account, and the custody and FX escrow accounts are
+/// protocol accounts, which never have one (see the TODO in the body).
+pub(crate) fn ensure_account_controller_policy(
+    world: &impl crate::state::WorldReadOnly,
+    account: &AccountId,
+    policy: &CryptoAdmissionPolicyV1,
+) -> Result<(), InstructionExecutionError> {
+    if let Ok(algorithm) = account.single_key_algorithm() {
+        if let Some(disallowed) = algorithm_if_disallowed(algorithm, policy.allowed_algorithms()) {
+            return Err(InstructionExecutionError::InvariantViolation(
+                format!("account controller uses signing algorithm {disallowed} which is not permitted by the committed crypto admission policy").into(),
+            ));
+        }
+        return Ok(());
+    }
+    // TODO(account-id cutover): replace this branch in the same change that makes the
+    // lookup read `world.account_controllers`. None of the callers' targets has a record,
+    // so after the cutover it would refuse every multisig `Register<Account>`, every
+    // multisig or protocol ZK-AMS provisioning and every custody and FX escrow check with
+    // "account controller is not recorded". Each caller's refusal from
+    // `specs/account_id_commitment.md` section 7.3 decides these without a record:
+    // `Register<Account>` checks the controller it carries (`NewAccount.controller`),
+    // ZK-AMS provisioning refuses multisig and protocol targets, the custody and escrow
+    // checks are deleted, and an unassigned curve is refused with `UnassignedCurve`. Until
+    // then a multisig ID, or a single-key ID whose key was wiped, is checked through the
+    // controller it embeds, which keeps the malformed-key error.
+    let controller = world.account_controller(account).ok_or_else(|| {
+        InstructionExecutionError::InvariantViolation("account controller is not recorded".into())
+    })?;
+    ensure_controller_policy(controller, policy)
 }
 fn first_disallowed_algorithm(
     controller: &AccountController,

@@ -760,6 +760,23 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
         literals: &[r"iroha:bond:vault:v1"],
     },
     OtherDomains {
+        usage: Use::Seed,
+        reason: "Protocol-account domains of the data model's registry (account/protocol_domains.rs, specs/account_id_commitment.md section 2.2) whose deriving owners are outside this scan: configuration profiles, the localnet and SORA network genesis builders, and contract subjects from the account-ID cutover. Each derives a key-less, non-signing account identifier from its owner's fields; none commits State content or grants signing authority",
+        literals: &[
+            r"iroha:config:profile:keyless-role:v1",
+            r"iroha:config:profile:protocol-custody:v1",
+            r"iroha:contract-subject:v1",
+            r"iroha:localnet:gas-custody:v1",
+            r"iroha:localnet:stream-token-reserve-custody:v1",
+            r"iroha:localnet:stream-token-reserve-treasury:v1",
+        ],
+    },
+    OtherDomains {
+        usage: Use::Seed,
+        reason: "Personalization of the account-ID commitment (account/commitment.rs, specs/account_id_commitment.md section 3.1): the digest that ends every 50-byte account identifier, over a controller or a protocol account's fields. It derives identifiers only; it commits no State content, and until the account-ID cutover nothing on the wire or in State uses it",
+        literals: &[r"iroha:acct:id:v1"],
+    },
+    OtherDomains {
         usage: Use::ResultBinding,
         reason: "Domain tags of the execution result R, of the certified block identity and of lane results: they bind the listed roots and the fields of the listed protocol carriers, and commit no State content of their own",
         literals: &[

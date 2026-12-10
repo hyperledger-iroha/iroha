@@ -82,9 +82,7 @@ pub fn allows_unregistered_authority_with_selection(
 ) -> bool {
     executable_self_registers_authority(executable, authority)
         || (crate::smartcontracts::isi::sccp::keepalive::is_standalone(executable)
-            && authority
-                .try_signatory()
-                .is_some_and(|key| key.algorithm() == iroha_crypto::Algorithm::Ed25519))
+            && authority.single_key_algorithm() == Ok(iroha_crypto::Algorithm::Ed25519))
         || matches!(
             executable,
             Executable::Instructions(instructions)
@@ -190,6 +188,34 @@ mod tests {
             .into(),
         );
         assert!(!allows_unregistered_authority(&log, &authority));
+    }
+
+    #[test]
+    fn a_standalone_keepalive_admits_only_an_absent_ed25519_authority() {
+        use iroha_data_model::account::{MultisigMember, MultisigPolicy};
+        let keepalive = Executable::Instructions(
+            vec![InstructionBox::from(
+                iroha_data_model::isi::chain::Keepalive {},
+            )]
+            .into(),
+        );
+        assert!(allows_unregistered_authority(&keepalive, &account(1)));
+        let secp256k1 =
+            KeyPair::try_from_seed(vec![2; 32], Algorithm::Secp256k1).expect("deterministic seed");
+        assert!(!allows_unregistered_authority(
+            &keepalive,
+            &AccountId::new(secp256k1.public_key().clone())
+        ));
+        let ed25519 =
+            KeyPair::try_from_seed(vec![3; 32], Algorithm::Ed25519).expect("deterministic seed");
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![MultisigMember::new(ed25519.public_key().clone(), 1).expect("member")],
+            )
+            .expect("policy"),
+        );
+        assert!(!allows_unregistered_authority(&keepalive, &multisig));
     }
 
     #[test]

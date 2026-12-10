@@ -11,7 +11,7 @@ use self::{
 };
 use crate::{
     NetworkId,
-    account::{Account, AccountId},
+    account::{Account, AccountId, AuthorityWitnessRef, SignerKeyError},
     asset::{
         definition::AssetDefinition,
         id::{AssetDefinitionId, AssetId},
@@ -3387,6 +3387,32 @@ impl SignedQuery {
     pub fn authority(&self) -> &AccountId {
         &self.payload.authority
     }
+    /// The authority's key as algorithm-tagged bytes, once its structure is
+    /// checked and it is bound to [`Self::authority`]
+    /// (`specs/account_id_commitment.md` sections 5.5 and 6.2). Always
+    /// [`AuthorityWitnessRef::Single`]; no key is decoded.
+    ///
+    /// A verifier maps the error before anything else: a non-single-key class
+    /// to [`SignedQueryValidationError::AuthorityNotSingleKey`],
+    /// [`SignerKeyError::MalformedKey`] to
+    /// [`SignedQueryValidationError::InvalidSignatureMaterial`] and, from the
+    /// cutover, a mismatch to `AuthorityKeyMismatch`. It then decodes the key
+    /// with [`AuthorityWitnessRef::single_public_key`]
+    /// (`InvalidSignatureMaterial`) and verifies the signature under it.
+    ///
+    /// TODO(account-id cutover): checks the carried `authority_key` bytes with
+    /// [`AccountId::bind_signer_witness`]. Until then the view borrows the key
+    /// embedded in the authority, so only the class can fail.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerKeyError::NotSingleKey`] for a multisig or protocol authority,
+    /// and from the cutover [`SignerKeyError::MalformedKey`] and
+    /// [`SignerKeyError::KeyMismatch`] for bytes that are not the authority's
+    /// key.
+    pub fn authority_key(&self) -> Result<AuthorityWitnessRef<'_>, SignerKeyError> {
+        self.payload.authority.embedded_signer_witness()
+    }
     /// Get the request that was signed
     pub fn request(&self) -> &QueryRequest {
         &self.payload.request
@@ -3403,11 +3429,14 @@ impl SignedQuery {
     /// or the signature does not authenticate the complete payload.
     pub fn verify_signature(&self) -> Result<(), SignedQueryValidationError> {
         let QuerySignature(signature) = &self.signature;
+        // TODO(account-id cutover): verify the carried `authority_key`, read
+        // through `Self::authority_key`, in the section 5.5 order (class,
+        // variant, structure, binding, decoding, signature).
         let signatory = self
             .payload
             .authority
-            .try_signatory()
-            .ok_or(SignedQueryValidationError::AuthorityNotSingleKey)?;
+            .embedded_signer_key()
+            .map_err(|_| SignedQueryValidationError::AuthorityNotSingleKey)?;
         verify_query_signature_for_signer(signature, signatory, &self.payload)
     }
 }
@@ -3728,6 +3757,51 @@ mod candidate {
                 Err(error) => error,
             };
             assert_eq!(error, SignedQueryValidationError::AuthorityNotSingleKey);
+        }
+        #[test]
+        fn authority_key_is_the_single_key_of_the_authority() {
+            let signed_query = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
+                FindExecutorDataModel,
+            ))
+            .with_test_authority(ALICE_ID.clone())
+            .sign(&ALICE_KEYPAIR);
+            let witness = signed_query.authority_key().expect("single-key authority");
+            assert!(witness.binds(signed_query.authority()));
+            assert_eq!(
+                witness.single_public_key(),
+                Ok(ALICE_KEYPAIR.public_key().clone())
+            );
+            signed_query
+                .verify_signature()
+                .expect("the query verifies under the same key");
+            // Another key signs a query naming the authority.
+            let other_signer = QueryRequest::Singular(SingularQueryBox::FindExecutorDataModel(
+                FindExecutorDataModel,
+            ))
+            .with_test_authority(ALICE_ID.clone())
+            .sign(&BOB_KEYPAIR);
+            assert_eq!(
+                other_signer.verify_signature(),
+                Err(SignedQueryValidationError::InvalidSignature)
+            );
+
+            let mut payload = signed_query.payload;
+            payload.authority = multisig_authority();
+            let multisig = SignedQueryCandidate {
+                signature: signed_query.signature,
+                payload,
+            }
+            .into_signed();
+            assert_eq!(
+                multisig.authority_key(),
+                Err(crate::account::SignerKeyError::NotSingleKey(
+                    crate::account::AccountClass::Multisig
+                ))
+            );
+            assert_eq!(
+                multisig.verify_signature(),
+                Err(SignedQueryValidationError::AuthorityNotSingleKey)
+            );
         }
     }
 }

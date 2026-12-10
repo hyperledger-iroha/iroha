@@ -106,6 +106,7 @@ fn build(inputs: &Inputs<'_>) -> Result<RawGenesisTransaction> {
             iroha_crypto::Algorithm::Ed25519,
             iroha_crypto::Algorithm::Secp256k1,
             iroha_crypto::Algorithm::BlsNormal,
+            iroha_crypto::Algorithm::MlDsa,
         ])
         .expect("explicit canonical genesis producer policy"),
     )

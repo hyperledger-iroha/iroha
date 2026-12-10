@@ -17621,7 +17621,7 @@
         }
       },
       {
-        "reason": "Not limits: the name contains a limit word. They are witness key tags and widths; schema versions, a billing period, key prefixes and digest domains of the reserve ledgers (the word RESERVE names the ledger); path delimiters; refusal codes and texts and JSON-RPC error codes; a trait flag and a telemetry-sampler flag; reserved aliases, flag bits, metadata keys, prefixes and type names; a role tag, a query-parameter name, a description text and the name of an environment variable; and the stage and status counts of the reserve telemetry.",
+        "reason": "Not limits: the name contains a limit word. They are witness key tags and widths; schema versions, a billing period, key prefixes, digest domains and protocol-account domains of the reserve ledgers (the word RESERVE names the ledger); path delimiters; refusal codes and texts and JSON-RPC error codes; a trait flag and a telemetry-sampler flag; reserved aliases, flag bits, metadata keys, prefixes and type names; a role tag, a query-parameter name, a description text and the name of an environment variable; and the stage and status counts of the reserve telemetry.",
         "files": [
           {
             "path": "crates/iroha_data_model/src/smart_contract/entrypoint.rs",
@@ -17809,6 +17809,28 @@
             ],
             "exprs": {
               "SAMPLER_RESERVED": "1"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/account/protocol_domains.rs",
+            "symbols": [
+              "LOCALNET_STREAM_TOKEN_RESERVE_CUSTODY",
+              "LOCALNET_STREAM_TOKEN_RESERVE_TREASURY"
+            ],
+            "exprs": {
+              "LOCALNET_STREAM_TOKEN_RESERVE_CUSTODY": "ProtocolDomain::new( b\"iroha:localnet:stream-token-reserve-custody:v1\", \"iroha_deploy localnet/service_authorities.rs\", )",
+              "LOCALNET_STREAM_TOKEN_RESERVE_TREASURY": "ProtocolDomain::new( b\"iroha:localnet:stream-token-reserve-treasury:v1\", \"iroha_deploy localnet/service_authorities.rs\", )"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/account/protocol_domains/test_fixtures.rs",
+            "symbols": [
+              "CLIENT_RESERVE_CUSTODY",
+              "CORE_RESERVE_CUSTODY"
+            ],
+            "exprs": {
+              "CLIENT_RESERVE_CUSTODY": "ProtocolDomain::new( b\"iroha:sorafs:client-reserve-custody-test:v1\", \"iroha client/reserve.rs tests\", )",
+              "CORE_RESERVE_CUSTODY": "ProtocolDomain::new( b\"iroha:sorafs:test-reserve-custody:v1\", \"iroha_core smartcontracts/isi/sorafs_reserve.rs tests\", )"
             }
           }
         ]
@@ -20652,7 +20674,7 @@
         ]
       },
       {
-        "reason": "Identity and asset shapes: multisig controller members, implicit account creations per transaction, asset name, description and address text lengths, the transfer-control reason length, and FI context assertion capsules and platform request envelopes. FI carriers are unauthenticated candidates until their native verifier succeeds; their byte caps do not authenticate ledger state. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached.",
+        "reason": "Identity and asset shapes: multisig controller members, implicit account creations per transaction, asset name, description and address text lengths, the transfer-control reason length, and FI context assertion capsules and platform request envelopes. FI carriers are unauthenticated candidates until their native verifier succeeds; their byte caps do not authenticate ledger state. A record of this group that travels in a transaction is inside transaction.max_tx_bytes (10 MiB) and transaction.max_instructions whatever its own ceiling says. A ceiling above 10 MiB here therefore never decides the admission of a transaction: it bounds what the product reads from its own files, evidence, requests, queries or served projections, or it cannot be reached. The I105 account-ID literal ceiling (16,384 payload symbols; an ID literal has at most 66) refuses a literal before its quadratic-time base conversion (specs/account_id_commitment.md section 2.3).",
         "files": [
           {
             "path": "crates/iroha_data_model/src/account/address.rs",
@@ -20717,6 +20739,15 @@
             ],
             "exprs": {
               "MAX_ASSET_FI_CONTEXT_REQUEST_BYTES_V1": "64 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/account/commitment.rs",
+            "symbols": [
+              "MAX_I105_PAYLOAD_SYMBOLS"
+            ],
+            "exprs": {
+              "MAX_I105_PAYLOAD_SYMBOLS": "16_384"
             }
           }
         ]
@@ -22909,7 +22940,7 @@
         ]
       },
       {
-        "reason": "Fixed widths of an encoding, compared by name: header, prefix, frame, packet, record, tag, checksum, digest, accumulator and hash-block sizes, the radix of the I105 account-address alphabet (the size of its symbol table), the length prefix of a vector, the payload room of a fixed-size VPN cell and the exact request sizes of the KAGEMUSHA signing tools. A decoder refuses a buffer shorter than the width or a record that is not exactly its frame. The width is the layout of one record; it bounds no variable amount. The ZK-ACE byte packing takes at most its limb width (7 bytes) for each field limb. The record width of Kura's block-hash file (one hash) and the width of one processed Pasta scalar in the key-size prediction of the KAGEMUSHA artifact preflight are of this kind: each multiplies a count into a size, and the scalar width is also one of three candidate payload sizes of a column of which the prediction takes the least. The offset of a proposal header after its version byte and the field count of the original-stream State registry (a fixed schema count asserted to fit its u16 index) are layout constants of the same kind.",
+        "reason": "Fixed widths of an encoding, compared by name: header, prefix, frame, packet, record, tag, checksum, digest, accumulator and hash-block sizes, the radix of the I105 account-address alphabet (the size of its symbol table), the length prefix of a vector, the payload room of a fixed-size VPN cell and the exact request sizes of the KAGEMUSHA signing tools. A decoder refuses a buffer shorter than the width or a record that is not exactly its frame. The width is the layout of one record; it bounds no variable amount. The ZK-ACE byte packing takes at most its limb width (7 bytes) for each field limb. The record width of Kura's block-hash file (one hash) and the width of one processed Pasta scalar in the key-size prediction of the KAGEMUSHA artifact preflight are of this kind: each multiplies a count into a size, and the scalar width is also one of three candidate payload sizes of a column of which the prediction takes the least. The offset of a proposal header after its version byte and the field count of the original-stream State registry (a fixed schema count asserted to fit its u16 index) are layout constants of the same kind. The layout of the account-ID commitment (specs/account_id_commitment.md section 2) is of this kind: the 50-byte width of an ID, the digit buffer of an ID (64, above the at most 60 base-105 digits of 50 bytes), the payload length of the longest ID literal (those 60 digits and the checksum) and the five decimal digits of a u16 numeric sentinel.",
         "files": [
           {
             "path": "crates/iroha_core/src/kura.rs",
@@ -23068,6 +23099,21 @@
             ],
             "exprs": {
               "FIELD_COUNT": "field_count(STATE_FIELDS)"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/account/commitment.rs",
+            "symbols": [
+              "ACCOUNT_ID_LEN",
+              "MAX_ID_DIGITS",
+              "LONGEST_ID_PAYLOAD_SYMBOLS",
+              "MAX_NUMERIC_SENTINEL_DIGITS"
+            ],
+            "exprs": {
+              "ACCOUNT_ID_LEN": "50",
+              "MAX_ID_DIGITS": "64",
+              "LONGEST_ID_PAYLOAD_SYMBOLS": "60 + I105_CHECKSUM_LEN",
+              "MAX_NUMERIC_SENTINEL_DIGITS": "5"
             }
           }
         ]

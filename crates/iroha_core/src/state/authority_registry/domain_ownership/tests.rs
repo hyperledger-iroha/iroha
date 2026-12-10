@@ -13,7 +13,7 @@ use crate::{
     },
 };
 use iroha_data_model::Registrable as _;
-use iroha_test_samples::{ALICE_ID, BOB_ID};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use mv::storage::Storage;
 use std::collections::BTreeMap;
 
@@ -273,8 +273,8 @@ fn named_descriptor_and_full_controller_geometry_are_exact_local_work() {
     assert_eq!(error(&world, 1287), DomainOwnershipError::WorkLimit);
     without_allocations(|| CheckedDomainOwnership::capture(&world, 1288)).unwrap();
     let members = vec![
-        MultisigMember::new(ALICE_ID.expect_single_signatory().clone(), 1).unwrap(),
-        MultisigMember::new(BOB_ID.expect_single_signatory().clone(), 2).unwrap(),
+        MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+        MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 2).unwrap(),
     ];
     let owner = AccountId::new_multisig(MultisigPolicy::new(2, members).unwrap());
     let world = one_domain(owner, id("live"));
@@ -376,7 +376,7 @@ fn physical_next_and_complete_key_equality_require_admission_first() {
 
 #[test]
 fn malformed_typed_keys_preserve_exact_membership_without_ord_error_allocation() {
-    let mut key = ALICE_ID.expect_single_signatory().clone();
+    let mut key = ALICE_KEYPAIR.public_key().clone();
     key.zeroize_for_confidential_discard();
     let malformed = AccountId::new(key);
     let mut world = one_domain(malformed.clone(), id("live"));
@@ -492,8 +492,8 @@ fn complete_controller_work_precedes_equality_even_when_variant_or_key_differs()
         MultisigPolicy::new(
             1,
             vec![
-                MultisigMember::new(ALICE_ID.expect_single_signatory().clone(), 1).unwrap(),
-                MultisigMember::new(BOB_ID.expect_single_signatory().clone(), 1).unwrap(),
+                MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+                MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 1).unwrap(),
             ],
         )
         .unwrap(),

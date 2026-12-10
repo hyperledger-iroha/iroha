@@ -7,7 +7,7 @@ use iroha_data_model::smart_contract::{
     ContractDeploymentOriginV1, ContractEmergencyHoldV1, ContractLifecycleOwnerV1,
     ContractParliamentDelegationV1, ParliamentContractDeploymentOriginV1,
 };
-use iroha_test_samples::{ALICE_ID, BOB_ID};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use mv::storage::Storage;
 
 fn check(world: &World, work: u64) -> Result<(), GroupedOwnershipError> {
@@ -252,11 +252,11 @@ fn derivation_reason_geometry_and_physical_tombstones_only_exhaust_local_work() 
 fn malformed_subject_envelopes_and_nested_owner_comparisons_remain_allocation_free() {
     use iroha_data_model::account::controller::{MultisigMember, MultisigPolicy};
     let members = vec![
-        MultisigMember::new(ALICE_ID.expect_single_signatory().clone(), 1).unwrap(),
-        MultisigMember::new(BOB_ID.expect_single_signatory().clone(), 1).unwrap(),
+        MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+        MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 1).unwrap(),
     ];
     let multi = AccountId::new_multisig(MultisigPolicy::new(1, members).unwrap());
-    let mut discarded = ALICE_ID.expect_single_signatory().clone();
+    let mut discarded = ALICE_KEYPAIR.public_key().clone();
     discarded.zeroize_for_confidential_discard();
     for subject in [AccountId::new(discarded), multi.clone()] {
         let mut world = world();

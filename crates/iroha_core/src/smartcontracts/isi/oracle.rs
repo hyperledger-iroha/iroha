@@ -102,6 +102,22 @@ fn aggregation_err(err: &iroha_data_model::oracle::OracleAggregationError) -> Er
 fn signature_err(message: impl Into<String>) -> Error {
     Error::InvalidParameter(InvalidParameterError::SmartContract(message.into()))
 }
+/// The key `observation` is verified under, read through its section 6.2 accessor
+/// (`specs/account_id_commitment.md`). A binding failure is refused before the signature is
+/// checked and is never slashed.
+fn observation_provider_key(observation: &Observation) -> Result<&iroha_crypto::PublicKey, Error> {
+    observation.provider_key().map_err(|error| match error {
+        iroha_data_model::account::SignerKeyError::NotSingleKey(_) => {
+            signature_err("oracle providers must use single-signature controllers")
+        }
+        // TODO(account-id cutover): a carried `provider_key` can mismatch from then on; until
+        // then the key is the provider's embedded key, so this does not occur.
+        iroha_data_model::account::SignerKeyError::MalformedKey
+        | iroha_data_model::account::SignerKeyError::KeyMismatch => {
+            signature_err("oracle provider key does not match the provider")
+        }
+    })
+}
 fn verify_typed_signature_for_signer<T: norito::codec::Encode>(
     signature: &SignatureOf<T>,
     signer: &PublicKey,
@@ -1099,6 +1115,41 @@ mod tests {
         }
     }
     #[test]
+    fn observation_provider_key_reads_the_bound_key_and_refuses_a_multisig_provider() {
+        let keypair = checked_ed25519_keypair();
+        let body = observation_body(AccountId::new(keypair.public_key().clone()));
+        let signature = SignatureOf::try_new(keypair.private_key(), &body)
+            .expect("oracle observation fixture signing should succeed");
+        let observation = Observation { body, signature };
+        assert_eq!(
+            observation_provider_key(&observation).expect("a single-key provider has a key"),
+            keypair.public_key()
+        );
+        let other = checked_ed25519_keypair();
+        let multisig = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(
+                1,
+                vec![
+                    iroha_data_model::account::MultisigMember::new(keypair.public_key().clone(), 1)
+                        .expect("member"),
+                    iroha_data_model::account::MultisigMember::new(other.public_key().clone(), 1)
+                        .expect("member"),
+                ],
+            )
+            .expect("policy"),
+        );
+        let body = observation_body(multisig);
+        let signature = SignatureOf::try_new(keypair.private_key(), &body)
+            .expect("oracle observation fixture signing should succeed");
+        let refusal = observation_provider_key(&Observation { body, signature })
+            .expect_err("a multisig provider has no single key");
+        assert!(matches!(
+            refusal,
+            Error::InvalidParameter(InvalidParameterError::SmartContract(ref message))
+                if message == "oracle providers must use single-signature controllers"
+        ));
+    }
+    #[test]
     fn oracle_observation_signature_rejects_malformed_ed25519_signature_r() {
         let keypair = checked_ed25519_keypair();
         let body = observation_body(AccountId::new(keypair.public_key().clone()));
@@ -1240,9 +1291,7 @@ impl Execute for SubmitOracleObservation {
             observation.body.request_hash,
         )?;
         // Verify the provider signature over the observation payload.
-        let signatory = provider.controller().single_signatory().ok_or_else(|| {
-            signature_err("oracle providers must use single-signature controllers")
-        })?;
+        let signatory = observation_provider_key(&observation)?;
         if let Err(err) =
             verify_typed_signature_for_signer(&observation.signature, signatory, &observation.body)
         {

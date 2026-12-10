@@ -2594,3 +2594,36 @@ fn only_an_exact_native_readback_wait_is_reported_as_readback_progress() {
         assert!(!remote(code, failure).is_operation_busy());
     }
 }
+
+#[test]
+fn seed_ingress_receipt_signer_holds_the_bound_key_of_its_broker() {
+    let key = |seed: &[u8]| {
+        KeyPair::try_from_seed(seed.to_vec(), Algorithm::Ed25519).expect("derive broker key")
+    };
+    let broker_key = key(b"musubi-seed-ingress-signer-broker");
+    let broker = AccountId::new(broker_key.public_key().clone());
+    let signer = SoftwareMusubiSeedIngressReceiptSignerV1::new(broker.clone(), broker_key.clone())
+        .expect("the broker's own key");
+    assert_eq!(signer.broker(), &broker);
+    assert!(matches!(
+        SoftwareMusubiSeedIngressReceiptSignerV1::new(
+            broker,
+            key(b"musubi-seed-ingress-signer-other")
+        ),
+        Err(MusubiPublicationServiceErrorCodeV1::IdentityMismatch)
+    ));
+    let multisig = AccountId::new_multisig(
+        MultisigPolicy::new(
+            1,
+            vec![
+                iroha_data_model::account::MultisigMember::new(broker_key.public_key().clone(), 1)
+                    .expect("member"),
+            ],
+        )
+        .expect("policy"),
+    );
+    assert!(matches!(
+        SoftwareMusubiSeedIngressReceiptSignerV1::new(multisig, broker_key),
+        Err(MusubiPublicationServiceErrorCodeV1::IdentityMismatch)
+    ));
+}

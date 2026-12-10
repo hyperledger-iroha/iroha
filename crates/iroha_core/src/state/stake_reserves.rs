@@ -142,7 +142,7 @@ pub fn validate_public_lane_stake_reserves(
 mod tests {
     use super::*;
     use iroha_data_model::nexus::PublicLaneUnbonding;
-    use iroha_test_samples::{ALICE_ID, BOB_ID};
+    use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID};
 
     fn fixture() -> (World, AssetId) {
         let mut world = World::new();
@@ -185,7 +185,7 @@ mod tests {
             PublicLaneValidatorRecord {
                 lane_id: key.0,
                 validator: key.1.clone(),
-                peer_id: PeerId::new(ALICE_ID.expect_single_signatory().clone()),
+                peer_id: PeerId::new(ALICE_KEYPAIR.public_key().clone()),
                 stake_account: key.1.clone(),
                 total_stake: Quantity::from(100_u64),
                 self_stake: Quantity::from(100_u64),

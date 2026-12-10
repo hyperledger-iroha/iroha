@@ -216,6 +216,68 @@ fn distinct_account_ids_cannot_hide_shared_operator_and_observer_keys() {
 }
 
 #[test]
+fn controller_keys_are_every_single_and_member_key_of_the_controllers() {
+    let key = |seed: u8| {
+        KeyPair::from_seed(vec![seed; 32], Algorithm::Ed25519)
+            .public_key()
+            .clone()
+    };
+    let single = account(1);
+    let multisig = AccountId::new_multisig(
+        MultisigPolicy::new(
+            1,
+            vec![
+                MultisigMember::new(key(1), 1).unwrap(),
+                MultisigMember::new(key(3), 1).unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    let mut policy = policy();
+    policy.operators = BTreeSet::from([single, multisig]);
+    let (one, three) = (key(1), key(3));
+    assert_eq!(
+        controller_keys(policy.operator_controllers()),
+        BTreeSet::from([&one, &three])
+    );
+    assert!(controller_keys(core::iter::empty()).is_empty());
+}
+
+#[test]
+fn operator_and_observer_controllers_pair_each_account_with_its_controller() {
+    let mut policy = policy();
+    let multisig_policy = MultisigPolicy::new(
+        1,
+        [3_u8, 4]
+            .iter()
+            .map(|seed| {
+                MultisigMember::new(account(*seed).expect_single_signatory().clone(), 1).unwrap()
+            })
+            .collect(),
+    )
+    .unwrap();
+    let multisig = AccountId::new_multisig(multisig_policy.clone());
+    policy.operators.insert(multisig.clone());
+
+    let operators: Vec<_> = policy.operator_controllers().collect();
+    assert_eq!(operators.len(), policy.operators.len());
+    for ((account, controller), expected) in operators.iter().zip(&policy.operators) {
+        assert_eq!(*account, expected);
+        assert!(account.is_bound_to(controller));
+        assert_eq!(&controller.account_id(), *account);
+    }
+    assert!(operators.contains(&(&multisig, &AccountController::Multisig(multisig_policy))));
+    let observers: Vec<_> = policy.observer_controllers().collect();
+    assert_eq!(
+        observers,
+        vec![(
+            &account(2),
+            &AccountController::single(account(2).expect_single_signatory().clone())
+        )]
+    );
+}
+
+#[test]
 fn policy_and_execution_roundtrip_canonical_frames_and_strict_json() {
     let original = policy();
     let frame = norito::encode_canonical(&original).expect("policy encode");

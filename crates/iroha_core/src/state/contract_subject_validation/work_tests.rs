@@ -4,7 +4,7 @@ use super::*;
 use crate::test_allocations::allocations_during;
 use iroha_data_model::account::{MultisigMember, MultisigPolicy};
 use iroha_data_model::smart_contract::ContractEmergencyHoldV1;
-use iroha_test_samples::{ALICE_ID, BOB_ID};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use mv::storage::Storage;
 use std::{cell::Cell, collections::BTreeMap};
 
@@ -21,8 +21,8 @@ fn multi() -> AccountId {
         MultisigPolicy::new(
             2,
             vec![
-                MultisigMember::new(ALICE_ID.expect_single_signatory().clone(), 1).unwrap(),
-                MultisigMember::new(BOB_ID.expect_single_signatory().clone(), 2).unwrap(),
+                MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+                MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 2).unwrap(),
             ],
         )
         .unwrap(),
@@ -175,7 +175,7 @@ fn shared_controller_and_lifecycle_geometry_are_complete_without_new_validity() 
             left == right
         );
     }
-    let mut discarded = ALICE_ID.expect_single_signatory().clone();
+    let mut discarded = ALICE_KEYPAIR.public_key().clone();
     discarded.zeroize_for_confidential_discard();
     let malformed = AccountId::new(discarded);
     assert_eq!(

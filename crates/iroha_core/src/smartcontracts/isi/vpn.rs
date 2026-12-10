@@ -467,12 +467,15 @@ fn verify_operator_quote(
     state_transaction: &StateTransaction<'_, '_>,
 ) -> Result<AccountId, Error> {
     // The V1 helper ticket uses the quote operator as its fixed-width Ed25519
-    // issuer, so consensus must not admit a quote from another key algorithm.
+    // issuer, so consensus must not admit a quote from another key algorithm. The
+    // key is read through its section 6.2 accessor; an operator without a single
+    // key is refused by the signature check that follows the static preflight.
+    // TODO(account-id cutover): the accessor checks the carried `operator_key`,
+    // and its `KeyMismatch` is refused by that signature check as well. Until
+    // then it returns the operator's embedded key or `NotSingleKey`.
     if quote
-        .body
-        .operator_account_id
-        .try_signatory()
-        .is_some_and(|public_key| public_key.try_algorithm() != Ok(Algorithm::Ed25519))
+        .operator_key()
+        .is_ok_and(|public_key| public_key.try_algorithm() != Ok(Algorithm::Ed25519))
     {
         return Err(validation_err(
             "vpn quote operator issuer must use Ed25519 for the V1 helper-ticket format",
@@ -854,8 +857,11 @@ mod tests {
         Quantity::from_canonical_numeric(Numeric::new(u128::from(nanos), 9))
             .expect("test nano-XOR value is a valid quantity")
     }
+    /// A random Ed25519 key pair. The test genesis policy does not admit the default ML-DSA,
+    /// and VPN quotes and usage vouchers are signed with Ed25519 keys only.
     fn checked_keypair() -> KeyPair {
-        KeyPair::try_random().expect("VPN fixture key generation should succeed")
+        KeyPair::try_random_with_algorithm(Algorithm::Ed25519)
+            .expect("VPN fixture key generation should succeed")
     }
     fn relay_keypair() -> KeyPair {
         KeyPair::try_from_seed(vec![0x72; 32], Algorithm::Ed25519)
@@ -903,8 +909,8 @@ mod tests {
         )
     }
     #[test]
-    fn checked_keypair_preserves_default_algorithm() {
-        assert_eq!(checked_keypair().algorithm(), Algorithm::default());
+    fn checked_keypair_helper_uses_an_admitted_algorithm() {
+        assert_eq!(checked_keypair().algorithm(), Algorithm::Ed25519);
     }
     #[test]
     fn xor_asset_check_accepts_canonical_xor_id() {
@@ -1144,6 +1150,44 @@ mod tests {
                 "vpn quote operator issuer must use Ed25519 for the V1 helper-ticket format"
             ),
             "unexpected admission error: {error}"
+        );
+    }
+    #[test]
+    fn open_vpn_lease_admission_leaves_a_multisig_operator_to_signature_verification() {
+        let body = VpnUsageVoucherBodyV1 {
+            session_id: [0x12; 16],
+            quote_id: [0x24; 32],
+            relay_id: [0x34; 32],
+            sequence: 0,
+            ingress_bytes: 0,
+            egress_bytes: 0,
+            active_ms: 0,
+            issued_at_ms: 2_000,
+        };
+        let (mut record, _, _) = settlement_record_and_voucher(body);
+        let members = [Algorithm::Ed25519, Algorithm::Ed25519].map(|algorithm| {
+            let key = KeyPair::try_random_with_algorithm(algorithm)
+                .expect("ed25519 fixture key generation succeeds");
+            iroha_data_model::account::MultisigMember::new(key.public_key().clone(), 1)
+                .expect("member")
+        });
+        record.signed_quote.body.operator_account_id = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(1, members.to_vec()).expect("policy"),
+        );
+        assert!(record.signed_quote.operator_key().is_err());
+        let authority = record.client_account_id.clone();
+
+        let state = vpn_test_state();
+        let mut block = state.block(vpn_test_block_header());
+        let mut transaction = block.transaction();
+        let error = OpenVpnLeaseEscrow::new(record.signed_quote)
+            .execute(&authority, &mut transaction)
+            .expect_err("consensus must reject a multisig quote operator");
+        let message = error.to_string();
+        assert!(
+            message.contains("vpn operator quote signature is invalid")
+                && !message.contains("must use Ed25519"),
+            "unexpected admission error: {message}"
         );
     }
     #[test]

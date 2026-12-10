@@ -2348,12 +2348,11 @@ impl SoftwareMusubiSeedIngressReceiptSignerV1 {
         broker: AccountId,
         key_pair: KeyPair,
     ) -> Result<Self, MusubiPublicationServiceErrorCodeV1> {
-        let AccountController::Single(expected_key) = broker.controller() else {
-            return Err(MusubiPublicationServiceErrorCodeV1::IdentityMismatch);
-        };
-        if expected_key != key_pair.public_key() {
-            return Err(MusubiPublicationServiceErrorCodeV1::IdentityMismatch);
-        }
+        // The broker signs seed-ingress receipts with its one key
+        // (`specs/account_id_commitment.md` section 6.2).
+        broker
+            .bind_signer_key(key_pair.public_key())
+            .map_err(|_| MusubiPublicationServiceErrorCodeV1::IdentityMismatch)?;
         Ok(Self { broker, key_pair })
     }
 }

@@ -1063,6 +1063,59 @@ mod tests {
         ));
     }
     #[test]
+    fn account_controller_policy_reads_single_key_ids_and_looks_up_other_controllers() {
+        let allowed =
+            iroha_data_model::crypto_admission_policy::CryptoAdmissionPolicyV1::new(vec![
+                Algorithm::Ed25519,
+            ])
+            .unwrap();
+        let ed25519 = fixture_keypair(0x54, Algorithm::Ed25519);
+        let secp256k1 = fixture_keypair(0x55, Algorithm::Secp256k1);
+        let world = World::default();
+        let view = world.view();
+        super::isi::ensure_account_controller_policy(
+            &view,
+            &AccountId::new(ed25519.public_key().clone()),
+            &allowed,
+        )
+        .expect("an Ed25519 single-key ID should be accepted");
+        let refusal = |account: &AccountId| match super::isi::ensure_account_controller_policy(
+            &view, account, &allowed,
+        ) {
+            Err(InstructionExecutionError::InvariantViolation(message)) => message.to_string(),
+            other => panic!("expected an invariant violation, got {other:?}"),
+        };
+        let not_permitted = format!(
+            "account controller uses signing algorithm {} which is not permitted by the committed crypto admission policy",
+            Algorithm::Secp256k1
+        );
+        // A single-key ID names its algorithm.
+        assert_eq!(
+            refusal(&AccountId::new(secp256k1.public_key().clone())),
+            not_permitted
+        );
+        // A multisig ID is refused for its first offending member in policy order.
+        let multisig = AccountId::new_multisig(
+            MultisigPolicy::new(
+                1,
+                vec![
+                    MultisigMember::new(ed25519.public_key().clone(), 1).expect("member"),
+                    MultisigMember::new(secp256k1.public_key().clone(), 1).expect("member"),
+                ],
+            )
+            .expect("policy"),
+        );
+        assert_eq!(refusal(&multisig), not_permitted);
+        // A wiped single-key ID names no algorithm: it falls through to its controller,
+        // which keeps the malformed-key error.
+        let mut wiped = AccountId::new(ed25519.public_key().clone());
+        wiped.zeroize_for_confidential_discard();
+        assert_eq!(
+            refusal(&wiped),
+            "account controller public key is malformed: missing public key algorithm tag"
+        );
+    }
+    #[test]
     fn fixture_keypair_uses_checked_seed_derivation() {
         assert_eq!(
             fixture_keypair(0x53, Algorithm::Ed25519).algorithm(),

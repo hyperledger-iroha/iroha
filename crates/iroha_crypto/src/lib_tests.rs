@@ -1744,6 +1744,30 @@ mod tests {
         }
     }
     #[test]
+    fn public_structure_check_is_the_structural_envelope_and_decodes_nothing() {
+        let mut secp_uncompressed = vec![1; 33];
+        secp_uncompressed[0] = 0x04;
+        let cases: [(Algorithm, Vec<u8>); 6] = [
+            (Algorithm::Ed25519, vec![1; 32]),
+            (Algorithm::Ed25519, vec![0; 32]),
+            (Algorithm::Ed25519, vec![1; 31]),
+            (Algorithm::Secp256k1, secp_uncompressed),
+            (Algorithm::BlsNormal, vec![1; 48]),
+            (Algorithm::MlDsa87, vec![1; ML_DSA_87_PUBLIC_KEY_BYTES]),
+        ];
+        for (algorithm, payload) in cases {
+            assert_eq!(
+                validate_public_key_structure(algorithm, &payload),
+                validate_public_key_structural_envelope(algorithm, &payload),
+                "{algorithm:?} with {} bytes",
+                payload.len()
+            );
+        }
+        // No point is decoded: any 32 non-zero bytes have the Ed25519 structure.
+        assert!(validate_public_key_structure(Algorithm::Ed25519, &[1; 32]).is_ok());
+        assert!(validate_public_key_structure(Algorithm::Ed25519, &[0; 32]).is_err());
+    }
+    #[test]
     fn public_key_compact_to_full_rejects_malformed_state_without_panic() {
         let malformed_payload = PublicKeyCompact::new(Algorithm::Ed25519, &[]);
         assert!(PublicKeyMaterial::try_from(&malformed_payload).is_err());

@@ -30,11 +30,12 @@ use confidential_encoding::{
 
 use crate::{
     NetworkId,
-    account::AccountId,
+    account::{AccountId, MultisigPolicy, SignerPolicyError},
     asset::AssetDefinitionId,
     privacy::{
         PRIVACY_IVM_PRIVATE_ENCRYPTED_OUTPUT_BYTES_V1, PrivacyCommitmentV1,
         PrivacyEncryptedOutputV1, PrivacyNullifierV1, PrivacyPoolIdV1, PrivacyRootV1,
+        PrivateSettlementValidityErrorV1, validate_private_settlement_sponsor_v1,
     },
     transaction::FeePaymentIntent,
 };
@@ -1018,6 +1019,28 @@ impl PrivateSettlementAuditPayerAuthorizationV1 {
         Self { body, signatures }
     }
 
+    /// The payer's multisig policy, once it binds `body.payer`
+    /// (`specs/account_id_commitment.md` section 6.2), and `None` for a
+    /// single-key payer, whose one signature entry a verifier then binds with
+    /// [`AccountId::bind_signer_key`].
+    ///
+    /// A verifier maps the error to
+    /// `AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial` before it
+    /// verifies any signature.
+    ///
+    /// TODO(account-id cutover): checks the carried `account_policy` field with
+    /// [`AccountId::bind_signer_policy`]. Until then the policy is the one
+    /// embedded in the payer ID, so this never fails.
+    ///
+    /// # Errors
+    ///
+    /// From the cutover, [`SignerPolicyError`] for a protocol payer, for a
+    /// policy whose presence does not match the payer's class, and for a
+    /// policy that is not the payer's.
+    pub fn account_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
+        self.body.payer.embedded_signer_policy()
+    }
+
     fn validate_shape(&self) -> Result<(), PrivateSettlementValidationError> {
         self.body.validate_shape()?;
         if self.signatures.is_empty()
@@ -1274,6 +1297,28 @@ impl PrivateSettlementAuditViewKeyAuthorizationV1 {
     ) -> Self {
         signatures.sort_unstable_by(|left, right| left.signer.cmp(&right.signer));
         Self { body, signatures }
+    }
+
+    /// The authorized account's multisig policy, once it binds
+    /// `body.authorized_account` (`specs/account_id_commitment.md` section
+    /// 6.2), and `None` for a single-key account, whose one signature entry a
+    /// verifier then binds with [`AccountId::bind_signer_key`].
+    ///
+    /// A verifier maps the error to
+    /// `AtomicPrivateSettlementRelationErrorV1::InvalidAuditMaterial` before it
+    /// verifies any signature.
+    ///
+    /// TODO(account-id cutover): checks the carried `account_policy` field with
+    /// [`AccountId::bind_signer_policy`]. Until then the policy is the one
+    /// embedded in the account ID, so this never fails.
+    ///
+    /// # Errors
+    ///
+    /// From the cutover, [`SignerPolicyError`] for a protocol account, for a
+    /// policy whose presence does not match the account's class, and for a
+    /// policy that is not the account's.
+    pub fn account_policy(&self) -> Result<Option<&MultisigPolicy>, SignerPolicyError> {
+        self.body.authorized_account.embedded_signer_policy()
     }
 
     fn validate_shape(&self) -> Result<(), PrivateSettlementValidationError> {

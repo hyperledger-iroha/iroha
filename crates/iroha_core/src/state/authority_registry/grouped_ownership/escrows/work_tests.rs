@@ -3,7 +3,7 @@ use super::test_support::*;
 use super::*;
 use iroha_crypto::Hash;
 use iroha_data_model::account::{MultisigMember, MultisigPolicy};
-use iroha_test_samples::{ALICE_ID, BOB_ID};
+use iroha_test_samples::{ALICE_ID, ALICE_KEYPAIR, BOB_ID, BOB_KEYPAIR};
 use mv::storage::Storage;
 use std::collections::BTreeMap;
 fn other_id() -> EscrowId {
@@ -27,8 +27,8 @@ fn multisig() -> AccountId {
         MultisigPolicy::new(
             2,
             vec![
-                MultisigMember::new(ALICE_ID.expect_single_signatory().clone(), 1).unwrap(),
-                MultisigMember::new(BOB_ID.expect_single_signatory().clone(), 2).unwrap(),
+                MultisigMember::new(ALICE_KEYPAIR.public_key().clone(), 1).unwrap(),
+                MultisigMember::new(BOB_KEYPAIR.public_key().clone(), 2).unwrap(),
             ],
         )
         .unwrap(),
@@ -231,7 +231,7 @@ fn matching_current_with_two_absent_undo_rows_prepays_every_mask_and_option() {
 #[test]
 fn complete_escrow_controller_id_status_and_optional_projection_geometry_is_paid() {
     let wide = multisig();
-    let mut key = ALICE_ID.expect_single_signatory().clone();
+    let mut key = ALICE_KEYPAIR.public_key().clone();
     key.zeroize_for_confidential_discard();
     let discarded = AccountId::new(key);
     for (left, right, exact, truth) in [
@@ -440,7 +440,7 @@ fn first_busy_escrow_source_retains_its_actual_release_before_later_changes() {
 fn retained_malformed_keys_and_unused_escrow_fields_add_no_new_authority() {
     let mut world = fixture(false);
     let mut record = world.asset_escrows.view().get(&id()).unwrap().clone();
-    let mut key = ALICE_ID.expect_single_signatory().clone();
+    let mut key = ALICE_KEYPAIR.public_key().clone();
     key.zeroize_for_confidential_discard();
     record.seller = AccountId::new(key);
     record.id = other_id();

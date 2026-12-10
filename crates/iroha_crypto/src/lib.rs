@@ -290,6 +290,28 @@ pub const MAX_PRIVATE_KEY_FILE_BYTES: usize = 10 * 1024;
 /// compiled algorithms.
 pub const MAX_PUBLIC_KEY_PAYLOAD_BYTES: usize = 2 + (u16::MAX as usize / 8) + 65;
 
+/// Check that `payload` has the structural envelope of an `algorithm` public key,
+/// without decoding it.
+///
+/// This is the check that account-ID witnesses pass before any key is decoded
+/// (`specs/account_id_commitment.md` section 5.3, step W3): the exact length
+/// of every fixed-length algorithm and its non-zero material, the secp256k1
+/// compression prefix, the Aigis-Sig2-SM3 envelope, and for SM2 the
+/// identifier length prefix, the UTF-8 identifier, the total length and the
+/// SEC1 tag. It needs no cryptographic implementation, so its verdict is the
+/// same in every build. A payload that passes may still fail to decode; only
+/// [`PublicKey::from_bytes`] establishes cryptographic validity.
+///
+/// # Errors
+///
+/// [`ParseError::Invalid`] naming the envelope rule that `payload` breaks.
+pub fn validate_public_key_structure(
+    algorithm: Algorithm,
+    payload: &[u8],
+) -> Result<(), ParseError> {
+    validate_public_key_structural_envelope(algorithm, payload)
+}
+
 /// Validate only the structural wire envelope of a compact public key.
 /// Successful checks allocate no backing; ordinary failure diagnostics own text.
 ///

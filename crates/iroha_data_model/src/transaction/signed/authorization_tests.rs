@@ -500,3 +500,190 @@ fn signed_transaction_verification_borrows_original_signature_under_decode_refus
         transaction.verify_signature().unwrap();
     }
 }
+
+fn multisig_builder(network: u8, policy: MultisigPolicy) -> TransactionBuilder {
+    TransactionBuilder::new(
+        test_network_id(network),
+        AccountId::new_multisig(policy),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, "policy-bound multisig".into())])
+}
+
+#[test]
+fn try_sign_multisig_with_policy_checks_the_authority_policy() {
+    let signers = [checked_random_keypair(), checked_random_keypair()];
+    let members: Vec<MultisigMember> = signers
+        .iter()
+        .map(|signer| MultisigMember::new(signer.public_key().clone(), 1).unwrap())
+        .collect();
+    let policy = MultisigPolicy::new(2, members.clone()).unwrap();
+    let other_policy = MultisigPolicy::new(1, members).unwrap();
+    let private_keys = signers.each_ref().map(KeyPair::private_key);
+
+    let builder = multisig_builder(0x6A, policy.clone());
+    let signed = builder
+        .clone()
+        .try_sign_multisig_with_policy(&policy, private_keys)
+        .expect("the authority's own policy signs");
+    signed.verify_signature().unwrap();
+    // Signatures are randomized, so the transactions agree in everything the
+    // signers sign and in who signed, in bundle order.
+    let signers_of = |transaction: &SignedTransaction| {
+        transaction
+            .multisig_signatures()
+            .expect("multisig bundle")
+            .member_indices(&policy)
+            .unwrap()
+    };
+    let unchecked = builder.clone().sign_multisig(private_keys);
+    let panicking = builder
+        .clone()
+        .sign_multisig_with_policy(&policy, private_keys);
+    for other in [&unchecked, &panicking] {
+        other.verify_signature().unwrap();
+        assert_eq!(
+            other.payload(),
+            signed.payload(),
+            "the policy check adds nothing to the signed payload"
+        );
+        assert_eq!(signers_of(other), signers_of(&signed));
+    }
+    assert_eq!(
+        builder
+            .clone()
+            .try_sign_multisig_with_policy(&other_policy, private_keys),
+        Err(super::MultisigSigningError::AuthorityPolicyMismatch)
+    );
+    let single_authority = TransactionBuilder::new(
+        test_network_id(0x6A),
+        AccountId::new(signers[0].public_key().clone()),
+        FeePaymentIntent::authority(Vec::new(), None),
+    );
+    assert_eq!(
+        single_authority.try_sign_multisig_with_policy(&policy, private_keys),
+        Err(super::MultisigSigningError::AuthorityPolicyMismatch)
+    );
+    assert_eq!(
+        builder.try_sign_multisig_with_policy(&policy, core::iter::empty::<&PrivateKey>()),
+        Err(super::MultisigSigningError::Signature(
+            TransactionSignatureError::NoSignatures
+        ))
+    );
+}
+
+#[test]
+fn member_indices_name_each_signer_in_the_canonical_member_list() {
+    let signers = [
+        checked_random_keypair(),
+        checked_random_keypair(),
+        checked_random_keypair(),
+    ];
+    let members: Vec<MultisigMember> = signers
+        .iter()
+        .map(|signer| MultisigMember::new(signer.public_key().clone(), 1).unwrap())
+        .collect();
+    let policy = MultisigPolicy::new(2, members).unwrap();
+    let signed = multisig_builder(0x6B, policy.clone())
+        .sign_multisig([signers[2].private_key(), signers[0].private_key()]);
+    let bundle = signed.multisig_signatures().expect("multisig bundle");
+    let indices = bundle.member_indices(&policy).unwrap();
+    assert_eq!(indices.len(), bundle.signatures.len());
+    for (entry, index) in bundle.signatures.iter().zip(&indices) {
+        assert_eq!(
+            policy.members()[usize::from(*index)].public_key(),
+            &entry.signer
+        );
+    }
+    let stranger = checked_random_keypair();
+    let foreign = MultisigSignatures::new(vec![MultisigSignature::new(
+        stranger.public_key().clone(),
+        bundle.signatures[0].signature.clone(),
+    )]);
+    assert_eq!(
+        foreign.member_indices(&policy),
+        Err(TransactionSignatureError::UnknownMultisigSigner)
+    );
+}
+
+#[test]
+fn try_build_with_signature_checks_the_signer_key() {
+    let signer = checked_random_keypair();
+    let other = checked_random_keypair();
+    let builder = TransactionBuilder::new(
+        test_network_id(0x6C),
+        AccountId::new(signer.public_key().clone()),
+        FeePaymentIntent::authority(Vec::new(), None),
+    )
+    .with_instructions([Log::new(Level::INFO, "external signer".into())]);
+    let prehash = builder.payload_hash_bytes();
+    let signature = iroha_crypto::Signature::try_new(signer.private_key(), &prehash).unwrap();
+    let built = builder
+        .clone()
+        .try_build_with_signature(signature.clone(), signer.public_key())
+        .expect("the authority's own key");
+    assert_eq!(
+        built,
+        builder.clone().build_with_signature(signature.clone())
+    );
+    built.verify_signature().unwrap();
+    assert_eq!(
+        builder
+            .clone()
+            .try_build_with_signature(signature.clone(), other.public_key()),
+        Err(TransactionSignatureError::AuthorityKeyMismatch)
+    );
+    let member = MultisigMember::new(signer.public_key().clone(), 1).unwrap();
+    let policy = MultisigPolicy::new(1, vec![member]).unwrap();
+    assert_eq!(
+        multisig_builder(0x6C, policy).try_build_with_signature(signature, signer.public_key()),
+        Err(TransactionSignatureError::UnsupportedMultisigAuthority)
+    );
+}
+
+#[test]
+fn authority_witness_views_the_embedded_controller() {
+    use crate::account::{AccountClass, AuthorityWitnessRef};
+
+    let transaction = sample_signed_transaction();
+    let witness = transaction.authority_witness();
+    assert_eq!(witness.class(), AccountClass::SingleKey);
+    assert!(witness.binds(transaction.authority()));
+    let (algorithm, key) = transaction.authority().expect_single_signatory().to_bytes();
+    assert_eq!(witness, AuthorityWitnessRef::Single { algorithm, key });
+
+    let signer = checked_random_keypair();
+    let member = MultisigMember::new(signer.public_key().clone(), 1).unwrap();
+    let policy = MultisigPolicy::new(1, vec![member]).unwrap();
+    let multisig = multisig_builder(0x6D, policy).sign_multisig([signer.private_key()]);
+    let witness = multisig.authority_witness();
+    assert_eq!(witness.class(), AccountClass::Multisig);
+    assert!(witness.binds(multisig.authority()));
+    assert!(!witness.binds(transaction.authority()));
+}
+
+#[test]
+fn fee_metered_bytes_bill_the_payload_frame_alone() {
+    let transaction = sample_signed_transaction();
+    // The bill is the encoded canonical frame of the payload, and nothing of
+    // the signed envelope around it.
+    let billed = super::fee_metered_bytes(&transaction).unwrap();
+    assert_eq!(
+        billed,
+        norito::encode_canonical(transaction.payload())
+            .unwrap()
+            .len()
+    );
+    assert!(billed < norito::encode_canonical(&transaction).unwrap().len());
+    let signer = checked_random_keypair();
+    let member = MultisigMember::new(signer.public_key().clone(), 1).unwrap();
+    let policy = MultisigPolicy::new(1, vec![member]).unwrap();
+    let multisig = multisig_builder(0x6E, policy).sign_multisig([signer.private_key()]);
+    let mut without_bundle = multisig.clone();
+    without_bundle.multisig_signatures = None;
+    assert_eq!(
+        super::fee_metered_bytes(&multisig).unwrap(),
+        super::fee_metered_bytes(&without_bundle).unwrap(),
+        "the multisig bundle stays unbilled"
+    );
+}

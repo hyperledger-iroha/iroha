@@ -1,6 +1,11 @@
 //! Account controller policies (single key and multisignature).
 #![allow(clippy::useless_let_if_seq)]
-use super::curve::CurveId;
+use super::{
+    AccountId,
+    commitment::{AccountIdBytes, CommitmentInputError},
+    curve::CurveId,
+    witness::AuthorityWitnessRef,
+};
 use blake2::{
     Blake2bMac,
     digest::{Mac, consts::U32},
@@ -71,6 +76,34 @@ impl AccountController {
             Self::Single(_) => None,
             Self::Multisig(policy) => Some(policy),
         }
+    }
+    /// The account this controller controls.
+    ///
+    /// TODO(account-id cutover): returns the commitment ID of
+    /// [`Self::commitment_id_bytes`]. Until then the ID embeds a copy of the
+    /// controller, as `AccountId::new` and `AccountId::new_multisig` build it.
+    #[must_use]
+    pub fn account_id(&self) -> AccountId {
+        AccountId {
+            controller: self.clone(),
+        }
+    }
+    /// The 50-byte commitment ID of this controller
+    /// (`specs/account_id_commitment.md` sections 2 and 3), computed over its
+    /// key bytes without decoding them.
+    ///
+    /// TODO(account-id cutover): merges into [`Self::account_id`]. Until then
+    /// nothing on the wire or in state uses these bytes, and no `AccountId`
+    /// equals them: check that a controller controls an account with
+    /// `AccountId::is_bound_to` (`authority.is_bound_to(&controller)`), never
+    /// by comparing these bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`CommitmentInputError::MalformedKey`] when a stored key cannot expose
+    /// its algorithm and payload.
+    pub fn commitment_id_bytes(&self) -> Result<AccountIdBytes, CommitmentInputError> {
+        AuthorityWitnessRef::try_from_controller(self)?.commitment_id_bytes()
     }
     /// Visit the exact nested allocation layouts made by an admitted clone.
     ///
@@ -276,16 +309,19 @@ impl MultisigPolicy {
     }
     /// Look up a signer's weight in the canonical member vector.
     pub(crate) fn member_weight(&self, signer: &PublicKey) -> Option<u16> {
+        let index = self.member_index(signer)?;
+        Some(self.members[index].weight())
+    }
+    /// Index of `signer` in the canonical member vector, if it is a member.
+    pub(crate) fn member_index(&self, signer: &PublicKey) -> Option<usize> {
         let key = policy_key(signer).ok()?;
-        let index = self
-            .members
+        self.members
             .binary_search_by(|member| {
                 policy_key(member.public_key())
                     .expect("validated member key")
                     .cmp(&key)
             })
-            .ok()?;
-        Some(self.members[index].weight())
+            .ok()
     }
     /// Clone the canonical member vector with one exact, fallible allocation.
     ///
@@ -800,7 +836,42 @@ mod tests {
                 .find(|member| member.public_key() == signer)
                 .map(MultisigMember::weight);
             assert_eq!(policy.member_weight(signer), expected);
+            let expected_index = policy
+                .members()
+                .iter()
+                .position(|member| member.public_key() == signer);
+            assert_eq!(policy.member_index(signer), expected_index);
         }
+    }
+    #[test]
+    fn controller_account_id_and_commitment() {
+        // Vectors V1 and V5 of `specs/account_id_commitment.md` section 10.
+        let key = |text: &str| {
+            PublicKey::from_bytes(Algorithm::Ed25519, &hex::decode(text).unwrap()).unwrap()
+        };
+        let test1 = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        let test2 = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+        let test3 = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025";
+        let single = AccountController::single(key(test1));
+        assert_eq!(single.account_id(), AccountId::new(key(test1)));
+        assert_eq!(
+            hex::encode(single.commitment_id_bytes().unwrap()),
+            "0401e8e885793cf8f8c9b48b2c06414ccadc8ca9490abe2fad797c796e0104e177536156d6a62d923013882c2307bc486e10"
+        );
+        let members = [test1, test2, test3].map(|text| MultisigMember::new(key(text), 1).unwrap());
+        let policy = MultisigPolicy::new(2, members.to_vec()).unwrap();
+        let multisig = AccountController::multisig(policy.clone());
+        assert_eq!(multisig.account_id(), AccountId::new_multisig(policy));
+        assert_eq!(
+            hex::encode(multisig.commitment_id_bytes().unwrap()),
+            "0c00b291ae61e5412a137f0f10381d4fb2e2c7c42357d7148425d204c390042ce0d4d67682b13a50d03649f1ff5a86b7cc92"
+        );
+        let mut wiped = single;
+        wiped.zeroize_for_confidential_discard();
+        assert_eq!(
+            wiped.commitment_id_bytes(),
+            Err(CommitmentInputError::MalformedKey)
+        );
     }
     #[test]
     fn multisig_member_confidential_discard_is_idempotent() {
