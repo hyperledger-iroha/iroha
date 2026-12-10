@@ -494,6 +494,49 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn profile_descriptors_name_the_prover_quotient_geometry() {
+        // The prover derives this layout from the relation widths
+        // (`prepare_note_profile_with_fixed_v1`). Both descriptors must name the
+        // cap, stride and boundary-mask size computed from it, so the reserve and
+        // the descriptors' geometry fields cannot change apart.
+        let parameters = settlement_protocol_v1().parameters;
+        let layout = aggregate::AggregateProofLayoutV1::new(
+            parameters,
+            vec![aggregate::AggregateTraceGroupLayoutV1 {
+                native_trace_log2: PrivateNoteStarkRelationV1::trace_log2_v1(),
+                segment_instances: 1,
+                base_width: PrivateNoteStarkRelationV1::base_width_v1(),
+                aux_width: NOTE_COPY_AUX_WIDTH_V1
+                    + PrivateNoteStarkRelationV1::profile_aux_width_v1(),
+            }],
+        )
+        .expect("APZ1 prover layout");
+        assert_eq!(layout, quotient_test_layout());
+        let cap = layout.fri_degree_cap(parameters).unwrap();
+        let stride = layout.composition_stride_v1(parameters).unwrap();
+        let geometry = format!(
+            ":cap={cap}:stride={stride}:boundary-mask={}-fp4:",
+            cap - stride
+        );
+        for (name, descriptor) in [
+            (
+                "data-model profile descriptor",
+                iroha_data_model::nexus::PRIVATE_SETTLEMENT_PROOF_PROFILE_DESCRIPTOR_V1,
+            ),
+            (
+                "STARK profile descriptor",
+                ATOMIC_PRIVATE_SETTLEMENT_STARK_PROFILE_DESCRIPTOR_V1,
+            ),
+        ] {
+            let descriptor = core::str::from_utf8(descriptor).expect("ASCII descriptor");
+            assert!(
+                descriptor.contains(&geometry),
+                "{name} does not contain `{geometry}`"
+            );
+        }
+    }
+
     fn quotient_test_layout() -> aggregate::AggregateProofLayoutV1 {
         aggregate::AggregateProofLayoutV1::new(
             SETTLEMENT_PARAMETERS_V1,
