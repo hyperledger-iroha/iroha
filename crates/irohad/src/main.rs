@@ -5587,11 +5587,18 @@ fn genesis_public_key_from_genesis_block(
     let first = block.external_transactions().next().ok_or_else(|| {
         Report::new(StartError::InitKura).attach("stored genesis block contains no transactions")
     })?;
-    let authority = first.authority();
-    authority.try_signatory().cloned().ok_or_else(|| {
-        Report::new(StartError::InitKura)
-            .attach("stored genesis transaction authority is not a single-key account")
-    })
+    // The genesis key is the first transaction's single-key authority witness once that witness
+    // binds the transaction's authority (`specs/account_id_commitment.md` section 6.10); no key
+    // is read from the account ID.
+    let witness = first.authority_witness();
+    witness
+        .binds(first.authority())
+        .then(|| witness.single_public_key().ok())
+        .flatten()
+        .ok_or_else(|| {
+            Report::new(StartError::InitKura)
+                .attach("stored genesis transaction authority is not a single-key account")
+        })
 }
 fn genesis_account(public_key: PublicKey) -> Account {
     let genesis_account_id = AccountId::new(public_key);
@@ -5680,6 +5687,70 @@ mod genesis_key_tests {
         let derived =
             genesis_public_key_from_genesis_block(&genesis_block.0).expect("derive genesis pubkey");
         assert_eq!(&derived, keypair.public_key());
+    }
+    #[test]
+    fn genesis_pubkey_requires_a_bound_single_key_first_witness() {
+        use iroha_data_model::{
+            account::{MultisigMember, MultisigPolicy},
+            transaction::FeePaymentIntent,
+        };
+        let keypair = KeyPair::random();
+        let unsigned = |authority: AccountId| {
+            TransactionBuilder::new_genesis(
+                authority,
+                FeePaymentIntent::authority(Vec::new(), None),
+            )
+            .with_instructions([iroha_data_model::isi::Log::new(
+                iroha_data_model::Level::INFO,
+                "genesis".to_owned(),
+            )])
+        };
+        let genesis = |transaction: SignedTransaction| {
+            SignedBlock::genesis(vec![transaction], keypair.private_key(), None, None)
+        };
+        let single = genesis(
+            unsigned(AccountId::new(keypair.public_key().clone())).sign(keypair.private_key()),
+        );
+        let first = single
+            .external_transactions()
+            .next()
+            .expect("one transaction");
+        assert!(first.authority_witness().binds(first.authority()));
+        assert_eq!(
+            &genesis_public_key_from_genesis_block(&single).expect("bound single-key witness"),
+            keypair.public_key()
+        );
+        // A multisig witness over the same key binds its authority but has no single key. A
+        // multisig authority cannot sign with one key, so the transaction carries an unchecked
+        // signature; the key derivation never verifies it.
+        let member = MultisigMember::new(keypair.public_key().clone(), 1).expect("valid member");
+        let multisig = genesis(
+            unsigned(AccountId::new_multisig(
+                MultisigPolicy::new(1, vec![member]).expect("policy"),
+            ))
+            .build_with_signature(
+                iroha_crypto::Signature::try_new(
+                    keypair.private_key(),
+                    b"multisig genesis fixture",
+                )
+                .expect("fixture signature"),
+            ),
+        );
+        let first = multisig
+            .external_transactions()
+            .next()
+            .expect("one transaction");
+        assert!(first.authority_witness().binds(first.authority()));
+        let error = genesis_public_key_from_genesis_block(&multisig)
+            .expect_err("a multisig first witness names no genesis key");
+        assert!(matches!(error.current_context(), StartError::InitKura));
+        assert!(
+            format!("{error:?}").contains("is not a single-key account"),
+            "unexpected diagnostic: {error:?}"
+        );
+        // TODO(account-id cutover): until then a transaction's witness is derived from its
+        // authority and always binds it; add a first transaction whose witness binds another
+        // account once the witness is carried separately.
     }
     #[test]
     fn genesis_domain_owner_matches_genesis_authority() {
