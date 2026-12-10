@@ -234,10 +234,18 @@ fn main() -> Result<()> {
             dir.join("contract-keys.bare"),
             norito::codec::encode_adaptive(&paths),
         )?;
-        let account_rows=accounts.iter().zip(selected_assets).map(|(a,asset)|{
-            let quantity=block.world().assets().get(asset).map(|value| value.0.to_string());
-            norito::json!({"key": (hex(a.try_signatory().unwrap().to_bytes().1)), "balance": (quantity)})
-        }).collect::<Vec<_>>();
+        let account_rows = keys
+            .iter()
+            .zip(selected_assets)
+            .map(|(key, asset)| {
+                let quantity = block
+                    .world()
+                    .assets()
+                    .get(asset)
+                    .map(|value| value.0.to_string());
+                norito::json!({"key": (hex(key.public_key().to_bytes().1)), "balance": (quantity)})
+            })
+            .collect::<Vec<_>>();
         let holdings = assets
             .each_ref()
             .map(|a| block.world().assets().get(a).unwrap().0.to_string());

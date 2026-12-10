@@ -194,10 +194,9 @@ mod tests {
             .external_transactions()
             .next()
             .ok_or("empty test genesis")?
-            .authority()
-            .try_signatory()
-            .ok_or("missing test genesis key")?
-            .clone();
+            .authority_witness()
+            .single_public_key()
+            .map_err(|_| "missing test genesis key")?;
         let mut config = actual::Genesis {
             public_key: authority,
             expected_hash: block.hash(),

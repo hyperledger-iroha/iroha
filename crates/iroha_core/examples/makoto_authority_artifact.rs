@@ -3,7 +3,9 @@ mod makoto_contract_fixture;
 
 use iroha_core::smartcontracts::ivm::host::CoreHost;
 use iroha_data_model::{
-    account::AccountId, block::decode_framed_signed_block, transaction::Executable,
+    account::{AccountId, AuthorityWitnessRef},
+    block::decode_framed_signed_block,
+    transaction::Executable,
 };
 use ivm::{
     IvmProfileId,
@@ -111,11 +113,9 @@ fn main() -> Result<()> {
             if frame != fs::read(d.join("authority.nrt"))? {
                 return Err("captured identity differs from the caller".into());
             }
-            let (_, key) = tx
-                .authority()
-                .try_signatory()
-                .ok_or("expected single key")?
-                .to_bytes();
+            let AuthorityWitnessRef::Single { key, .. } = tx.authority_witness() else {
+                return Err("expected single key".into());
+            };
             print!("Authority {} {used}", block.header().height());
             for b in key {
                 print!(" {b}");
