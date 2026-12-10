@@ -805,8 +805,13 @@ def test_i105_numeric_discriminant_must_fit_u16() -> None:
     for discriminant in (-1, 0x10000, 70000):
         with pytest.raises(AccountAddressError, match="between 0 and 65535"):
             address.to_i105(discriminant)
-    for literal in (f"n65536{payload}", f"n70000{payload}"):
-        with pytest.raises(AccountAddressError, match="between 0 and 65535"):
+    # The Rust owner parses literals; a sentinel never exceeds 65535, so the extra
+    # digit stays in the payload, where the checksum or the alphabet refuses it.
+    for literal, refusal in (
+        (f"n65536{payload}", "i105 checksum mismatch"),
+        (f"n70000{payload}", "invalid character `0` in i105 address"),
+    ):
+        with pytest.raises(AccountAddressError, match=refusal):
             AccountAddress.parse_encoded(literal)
 
 
@@ -815,7 +820,8 @@ def test_i105_rejects_fullwidth_sentinel_literal() -> None:
     literal = address.to_i105(0x02F1)
     noncanonical = literal.replace("sora", "ｓｏｒａ", 1)
 
-    with pytest.raises(AccountAddressError, match="missing the expected"):
+    # The Rust owner parses literals and reads no fullwidth sentinel.
+    with pytest.raises(AccountAddressError, match="unsupported account address format"):
         AccountAddress.parse_encoded(noncanonical, expected_discriminant=0x02F1)
 
 
