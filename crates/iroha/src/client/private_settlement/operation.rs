@@ -281,7 +281,29 @@ pub struct PrivateSettlementRunOptions {
     /// [`PrivateSettlementPhaseQuorumError`], unless it independently verifies a terminal outcome.
     /// A collection that fails otherwise ends the wait with its own error. Either way the failed
     /// collection journals nothing and sends no Abort, and a later call resumes the Commit round.
+    ///
+    /// The same `observation_timeout` bounds the wait for a pending independent Prepare audit.
+    /// Prepare asks for no vote until three members of every pending leg's committee have
+    /// acknowledged this journal's promotion for the current Prepare round in this process and
+    /// report the audit threshold (`Audited` or later); until then the Prepare round waits. A
+    /// waiting pass reads the pending legs' status and uploads nothing while three members of
+    /// every pending committee answer and some committee has fewer than three at the threshold.
+    /// Otherwise it sends the promotion to every pending leg's whole committee while fewer than
+    /// three members of some pending committee answer, and else, per pending leg, to the whole
+    /// committee when none of its members acknowledged it in this process and otherwise to the
+    /// members that have neither acknowledged it nor refused it with 409
+    /// `private_settlement_conflict` in this process; such a refusal is never counted. Three
+    /// members of a pending committee reporting `Aborted` or `Expired` end the call with a
+    /// [`PrivateSettlementError::Protocol`] error before any Prepare vote request, and the
+    /// round stays as it was journaled. The call runs the round again every
+    /// [`Self::prepare_audit_poll_interval`] while `observation_timeout`, measured on the
+    /// operation's workflow clock from the first time the round waited in this call, has not
+    /// passed. When it passes the call returns the round's `RoundPending` error with the journal
+    /// unchanged and the round still waiting, and a later call resumes it.
     pub workflow: WorkflowRunOptions,
+    /// Interval between the passes of the wait for a pending independent Prepare audit;
+    /// `None` uses `workflow.poll_interval`. It paces nothing else.
+    pub prepare_audit_poll_interval: Option<std::time::Duration>,
     /// Maximum new finality HTTP reads, including authenticated-prefix catch-up.
     /// Zero permits authenticated cached recovery without acquiring another proof.
     pub max_finality_proof_reads: u16,
@@ -290,8 +312,18 @@ impl Default for PrivateSettlementRunOptions {
     fn default() -> Self {
         Self {
             workflow: WorkflowRunOptions::default(),
+            prepare_audit_poll_interval: None,
             max_finality_proof_reads: 64,
         }
+    }
+}
+impl PrivateSettlementRunOptions {
+    /// The interval of the Prepare audit wait: [`Self::prepare_audit_poll_interval`] when set,
+    /// else `workflow.poll_interval`.
+    #[must_use]
+    pub fn prepare_audit_interval(&self) -> std::time::Duration {
+        self.prepare_audit_poll_interval
+            .unwrap_or(self.workflow.poll_interval)
     }
 }
 /// Verified terminal outcome of the original payment and this coordinator's carrier progress.
@@ -659,7 +691,43 @@ impl PrivateSettlementOperation {
                     )
                     .await
             }
-            None => handle.run(self.driver.as_ref(), &options.workflow).await,
+            None => {
+                // An independent auditor may approve after promotion. Keep the original journal
+                // and phase identity while the caller's observation window for the waiting
+                // Prepare round is open, timed and paced on the operation's workflow clock. A
+                // Commit round does not wait here: the driver repeats a refused Commit
+                // collection itself (`SettlementDriver::collect`).
+                let clock = &self.driver.clock;
+                let timeout = u64::try_from(options.workflow.observation_timeout.as_millis())
+                    .unwrap_or(u64::MAX);
+                let interval = options.prepare_audit_interval();
+                let mut waiting: Option<(u32, u64)> = None;
+                loop {
+                    let result = handle.run(self.driver.as_ref(), &options.workflow).await;
+                    let Some(step) = pending_waiting_round(&result) else {
+                        break result;
+                    };
+                    let began = match waiting {
+                        Some((waiting_step, began)) if waiting_step == step => began,
+                        _ => {
+                            let began = clock.now_unix_ms();
+                            waiting = Some((step, began));
+                            began
+                        }
+                    };
+                    let remaining =
+                        timeout.saturating_sub(clock.now_unix_ms().saturating_sub(began));
+                    if remaining == 0 {
+                        break result;
+                    }
+                    clock
+                        .sleep(interval.min(std::time::Duration::from_millis(remaining)))
+                        .await;
+                    if clock.now_unix_ms().saturating_sub(began) >= timeout {
+                        break result;
+                    }
+                }
+            }
         };
         let original_error = self.ledger.take_error()?;
         let journal = self.load()?;
@@ -1035,6 +1103,21 @@ impl SettlementDriver {
             unsigned_payload,
         })
     }
+}
+
+/// The step of a round left waiting that the caller's observation window may ask again.
+///
+/// Only the Prepare round (pending independent audit) waits. A Commit collection that falls
+/// short on refused votes is repeated by the driver (`SettlementDriver::collect`), never left
+/// waiting; every other step and every other error returns to the caller at once.
+fn pending_waiting_round<T>(result: &std::result::Result<T, WorkflowError>) -> Option<u32> {
+    let Err(error) = result else {
+        return None;
+    };
+    let step = error.step_index?;
+    (error.code == WorkflowErrorCode::RoundPending
+        && usize::try_from(step).is_ok_and(|index| index == PREPARE))
+    .then_some(step)
 }
 
 fn check_payload(

@@ -7,7 +7,9 @@
 //! vote, and a Commit vote requires the member's own durable equivalent Prepare QC. Past a
 //! configured Prepare deadline a Prepare QC handoff is admitted only as the registered barrier's
 //! certificate. A member marked as lagging has not yet applied the Register and refuses Commit
-//! votes with the uniform phase rejection. A faulted request fails with an error that panics
+//! votes with the uniform phase rejection. Members can audit after promotion: until then a
+//! promoted record reports `Collecting` and its member refuses Prepare votes with the uniform
+//! phase rejection. A faulted request fails with an error that panics
 //! where the leg worker drops it. Votes and QCs are real BLS signatures; proofs, World
 //! execution and the store's persistence are not. A scripted workflow clock can replace the
 //! system clock, so that a Commit wait's schedule is exact whatever the host's load.
@@ -66,6 +68,14 @@ pub(super) struct Sidecars {
     late_commit: Mutex<Option<(usize, usize)>>,
     // (stage, leg, member): that member's next such request fails with [`PanicsWhenDropped`].
     leg_fault: Mutex<Option<(&'static str, usize, usize)>>,
+    // Independent audit of promoted records. `None`: every member audits at promotion. Some
+    // clock and time: a promoted record reports `Collecting` until that clock reads the time,
+    // and its member refuses a Prepare vote before then with the uniform phase rejection, as a
+    // committee member refuses one below the audit threshold.
+    audited_at: Mutex<Option<(Arc<dyn WorkflowClock>, u64)>>,
+    // (leg, member) whose promoted record's custody ended (the member applied an abort): its
+    // status row reports `Aborted` while it holds no phase certificate.
+    terminal: Mutex<BTreeSet<(usize, usize)>>,
     // The name of each thread that dropped such a failure.
     fault_drops: Arc<Mutex<Vec<Option<String>>>>,
 }
@@ -182,8 +192,33 @@ impl Sidecars {
             lagging: Mutex::new(BTreeMap::new()),
             late_commit: Mutex::new(None),
             leg_fault: Mutex::new(None),
+            audited_at: Mutex::new(None),
+            terminal: Mutex::new(BTreeSet::new()),
             fault_drops: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// Every member's auditor approves its promoted records once `clock` reads `at`.
+    fn audit_at(&self, clock: Arc<dyn WorkflowClock>, at: u64) {
+        *self.audited_at.lock().unwrap() = Some((clock, at));
+    }
+
+    /// Whether the auditors have approved the promoted records.
+    fn audited(&self) -> bool {
+        self.audited_at
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|(clock, at)| clock.now_unix_ms() >= *at)
+    }
+
+    /// The lifecycle of a promoted record that holds no phase certificate.
+    fn audit_lifecycle(&self) -> PrivateSettlementLifecycleDtoV1 {
+        if self.audited() {
+            PrivateSettlementLifecycleDtoV1::Audited
+        } else {
+            PrivateSettlementLifecycleDtoV1::Collecting
+        }
     }
 
     pub(super) fn register(&self, barrier: PrivateSettlementPrepareBarrierV1) {
@@ -512,7 +547,7 @@ impl Sidecars {
                         payload_digest,
                         leg_ordinal: material.statement.leg_ordinal,
                         disposition,
-                        lifecycle: PrivateSettlementLifecycleDtoV1::Audited,
+                        lifecycle: self.audit_lifecycle(),
                     },
                 )
             }
@@ -544,8 +579,10 @@ impl Sidecars {
                             PrivateSettlementLifecycleDtoV1::CommitCertified
                         } else if record.prepared {
                             PrivateSettlementLifecycleDtoV1::Prepared
+                        } else if self.terminal.lock().unwrap().contains(&(leg, member)) {
+                            PrivateSettlementLifecycleDtoV1::Aborted
                         } else {
-                            PrivateSettlementLifecycleDtoV1::Audited
+                            self.audit_lifecycle()
                         },
                         prepare_certificate: prepare,
                         commit_certificate: commit,
@@ -555,7 +592,7 @@ impl Sidecars {
             "prepare-vote" => {
                 let vote: PrivateSettlementPrepareVoteRequestV1 =
                     norito::json::from_slice(&http.body)?;
-                if record.manifest.as_ref() != Some(&vote.manifest) {
+                if record.manifest.as_ref() != Some(&vote.manifest) || !self.audited() {
                     return rejected();
                 }
                 let (authority, _) = self.authority(leg);
@@ -1168,6 +1205,8 @@ struct ScriptedCommit {
     // Start and pass of every active Commit collection.
     starts: Mutex<Vec<(u64, PhasePass)>>,
     sleeps: AtomicUsize,
+    // Milliseconds of every sleep, numbered or not, in order.
+    slept: Mutex<Vec<u64>>,
 }
 
 impl ScriptedCommit {
@@ -1185,6 +1224,7 @@ impl ScriptedCommit {
             lose_context,
             starts: Mutex::new(Vec::new()),
             sleeps: AtomicUsize::new(0),
+            slept: Mutex::new(Vec::new()),
         })
     }
 
@@ -1250,6 +1290,7 @@ impl WorkflowClock for ScriptedCommit {
                 *self.context.get().unwrap().lock().unwrap() = None;
             }
         }
+        self.slept.lock().unwrap().push(milliseconds);
         self.now.fetch_add(milliseconds, Ordering::SeqCst);
         Box::pin(async {})
     }
@@ -2485,4 +2526,169 @@ async fn private_settlement_carried_prepare_leg_still_meets_the_register_window_
     assert_eq!(receipt.receipt().reason, expired);
     assert_eq!(receipt.receipt().finalized_height, expiry + 2);
     assert_eq!(transport.0.lock().unwrap().submissions, 1);
+}
+
+/// Options of a call that waits for an independent audit: a 20 s observation timeout and a
+/// 100 ms poll interval, set through the workflow options alone.
+fn audit_wait_options() -> PrivateSettlementRunOptions {
+    let mut options = PrivateSettlementRunOptions::default();
+    options.workflow.observation_timeout = Duration::from_secs(20);
+    options.workflow.poll_interval = Duration::from_millis(100);
+    options
+}
+
+/// The committees acknowledge this journal's promotion at `Collecting`, and their auditors
+/// approve 650 ms later on the operation's workflow clock; until then every member refuses a
+/// Prepare vote with the uniform phase rejection. One call waits for the approval within its
+/// observation window and settles. Each member receives the promotion once, before its single
+/// Prepare vote request, and no Prepare vote is asked for before the approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_waits_for_an_audit_approved_after_promotion_and_settles_in_one_call() {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.audit_at(scripted.clone(), scripted.now_unix_ms() + 650);
+    let settled = match open().run(&audit_wait_options()).await {
+        Ok(settled) => settled,
+        Err(error) => {
+            panic!("an audit approved after promotion must not end the call: {error:?}")
+        }
+    };
+    settled
+        .outcome
+        .settled_receipt()
+        .expect("verified settlement");
+    // Register and Finalize only: no other carrier, and no Abort.
+    assert_eq!(transport.0.lock().unwrap().submissions, 2);
+    // The waiting passes ran every 100 ms until the approval at 650 ms.
+    assert_eq!(scripted.slept.lock().unwrap()[..7], [100; 7]);
+    let requests = sidecars.requests.lock().unwrap().clone();
+    for leg in 0..2 {
+        for member in 0..4 {
+            let sent = |stage: &str| {
+                requests
+                    .iter()
+                    .filter(|request| **request == (stage, leg, member))
+                    .count()
+            };
+            let first = |stage: &str| {
+                requests
+                    .iter()
+                    .position(|request| *request == (stage, leg, member))
+                    .unwrap_or_else(|| panic!("no {stage} for leg {leg} member {member}"))
+            };
+            assert_eq!(sent("promotion"), 1, "leg {leg} member {member}");
+            assert_eq!(sent("prepare-vote"), 1, "leg {leg} member {member}");
+            assert!(first("promotion") < first("prepare-vote"));
+        }
+    }
+}
+
+/// The Prepare audit wait passes at `prepare_audit_poll_interval` when it is set and at the
+/// workflow `poll_interval` when it is not, within the same observation timeout. A waiting
+/// pass uploads nothing and asks for no vote; when the window ends the call returns the
+/// round's `RoundPending` with the journal's Prepare round still waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_prepare_audit_wait_polls_at_its_own_interval_or_the_workflow_one() {
+    for (own, slept) in [
+        (None, vec![250; 4]),
+        (Some(Duration::from_millis(100)), vec![100; 10]),
+    ] {
+        let scripted = ScriptedCommit::instantaneous();
+        let (open, transport, sidecars) = scripted.fixture();
+        sidecars.audit_at(scripted.clone(), u64::MAX);
+        let mut options = PrivateSettlementRunOptions::default();
+        options.workflow.observation_timeout = Duration::from_secs(1);
+        options.workflow.poll_interval = Duration::from_millis(250);
+        options.prepare_audit_poll_interval = own;
+        assert_eq!(
+            options.prepare_audit_interval(),
+            own.unwrap_or(Duration::from_millis(250))
+        );
+        let error = open()
+            .run(&options)
+            .await
+            .expect_err("an audit that never completes ends the window");
+        assert!(
+            matches!(
+                &error,
+                PrivateSettlementError::Workflow(error)
+                    if error.code == WorkflowErrorCode::RoundPending
+                        && error.step_index == u32::try_from(PREPARE).ok()
+            ),
+            "{error:?}"
+        );
+        assert_eq!(*scripted.slept.lock().unwrap(), slept, "{own:?}");
+        // Only the first start promoted, once to every member of both legs.
+        let stages = sidecars.stages_from(0);
+        assert_eq!(
+            stages.iter().filter(|stage| **stage == "promotion").count(),
+            8
+        );
+        assert!(!stages.contains(&"prepare-vote"));
+        assert_eq!(transport.0.lock().unwrap().submissions, 0);
+        let journal = open().load().unwrap().unwrap();
+        assert!(!journal.steps[PREPARE].is_done());
+        assert_eq!(
+            journal.steps[PREPARE].round.as_ref().unwrap().state,
+            crate::workflow::RoundStateV1::RoundWaiting
+        );
+    }
+}
+
+/// Three members of a pending committee report terminal custody to a waiting round's status
+/// read: the call ends with the protocol error `private-settlement committee reported terminal
+/// custody`, before any promotion or vote request. Besides the engine's usual re-record of the
+/// round as waiting before the continuation pass, nothing is journaled: no failure, no abort,
+/// and the Prepare round stays waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_settlement_prepare_audit_wait_ends_on_terminal_custody_without_a_vote() {
+    let scripted = ScriptedCommit::instantaneous();
+    let (open, transport, sidecars) = scripted.fixture();
+    sidecars.audit_at(scripted.clone(), u64::MAX);
+    let mut options = PrivateSettlementRunOptions::default();
+    options.workflow.observation_timeout = Duration::from_secs(1);
+    options.workflow.poll_interval = Duration::from_millis(250);
+    let error = open()
+        .run(&options)
+        .await
+        .expect_err("an audit that never completes ends the window");
+    assert!(
+        matches!(
+            &error,
+            PrivateSettlementError::Workflow(error)
+                if error.code == WorkflowErrorCode::RoundPending
+        ),
+        "{error:?}"
+    );
+    let waiting = open().load().unwrap().unwrap();
+    sidecars
+        .terminal
+        .lock()
+        .unwrap()
+        .extend([(0, 0), (0, 1), (0, 2)]);
+    let before = sidecars.request_count();
+    let error = open()
+        .run(&options)
+        .await
+        .expect_err("terminal custody ends the call");
+    let PrivateSettlementError::Protocol(cause) = &error else {
+        panic!("terminal custody is a protocol error: {error:?}");
+    };
+    assert_eq!(
+        cause.to_string(),
+        "private-settlement committee reported terminal custody"
+    );
+    let stages = sidecars.stages_from(before);
+    assert!(
+        !stages.is_empty() && stages.iter().all(|stage| *stage == "recover"),
+        "only the probe and the status read reach the committees: {stages:?}"
+    );
+    assert_eq!(transport.0.lock().unwrap().submissions, 0);
+    let journal = open().load().unwrap().unwrap();
+    assert_eq!(journal.steps, waiting.steps);
+    assert_eq!(journal.status, waiting.status);
+    assert_eq!(journal.sequence, waiting.sequence + 1);
+    let round = journal.steps[PREPARE].round.as_ref().unwrap();
+    assert_eq!(round.state, crate::workflow::RoundStateV1::RoundWaiting);
+    assert!(round.failure.is_none());
 }

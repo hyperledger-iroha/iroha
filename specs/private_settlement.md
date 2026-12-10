@@ -1223,8 +1223,9 @@ independent Prepare QC remains authoritative. Members that hold only provisional
 material do not appear in the recovery read, so a read-only resume reports
 Prepare pending, not failed, when fewer than three members of a committee answer
 and the members that did not refuse admission can still form a quorum (at most
-one refuses); active continuation then repeats the journal-bound promotion before
-any vote. When a leg's promotion, vote or handoff pass then falls short of
+one refuses); active continuation then repeats the journal-bound promotion, to
+the members that the audit wait below selects, before any vote. When a leg's
+promotion, vote or handoff pass then falls short of
 quorum, the call can return a typed refusal observed in that failed pass; it
 need not be the refusal that decided the quorum. A leg's initial strict recovery
 read with fewer than three bound replies likewise returns an observed refusal,
@@ -1233,6 +1234,51 @@ read can fail the same way after the leg's votes and handoff, and sibling legs
 proceed concurrently meanwhile. The two-refusal rule belongs to the read-only
 Prepare probe alone: with two refusals and fewer than three bound replies it
 returns the preferred refusal.
+The prepared operation asks for no Prepare vote until three members of every
+pending leg's committee are bound and report the audit threshold (`Audited` or
+later). A member is bound when it acknowledged this journal's promotion (stored
+or already stored) for this operation's current Prepare round in this process. A
+status row alone never counts: it names no availability certificate. The binding
+is exact because a sidecar never replaces a certified record, and it answers a
+promotion under another availability certificate with 409
+`private_settlement_conflict` and writes nothing; such an answer is never
+counted. A first start promotes every pending leg to its whole committee. A
+continuation of the waiting round reads every pending leg's status from each
+member. While three members of every pending committee answer and some committee
+has fewer than three at the threshold, it uploads nothing. Otherwise it sends
+the promotion to every pending leg's whole committee while fewer than three
+members of some pending committee answer, and else, per pending leg, to its
+whole committee when none of its members is bound, to no member when all are,
+and otherwise to its unbound members. A member that answered this journal's
+promotion with 409 `private_settlement_conflict` in this process is remembered
+as conflicted for the round and is never counted; only that send to a leg's
+unbound members after the status gate leaves it out, and every whole-committee
+send (a first start, fewer than three answers from some pending committee, or a
+leg with no bound member) includes it, because a member that lost its record can
+accept the journal's promotion again. The pass then judges each bound member's
+lifecycle by its acknowledgement in that pass, else by its status row; an
+unbound member's status row only decides whether the round waits, or whether
+terminal custody ends the call. Three members of a pending committee that report
+terminal custody (`Aborted` or `Expired`) in a pass, bound or not, end the call
+with the protocol error `private-settlement committee reported terminal custody`
+before any Prepare vote request, and before any upload when three members of
+every pending committee answer the status read; nothing is journaled for it, and
+the round keeps, with no failure, the state the workflow engine recorded before
+the pass (waiting, for a continuation). Bound and conflicted members live only
+in the operation's memory for its current Prepare round: a new process or a new
+round starts with neither, and a leg whose Prepare vote collection fails loses
+both. The wait is bounded by the caller's `observation_timeout`, measured on the
+operation's workflow clock from the call's first waiting pass. Passes run every
+`PrivateSettlementRunOptions::prepare_audit_poll_interval`, which defaults to
+the workflow `poll_interval`. When the window ends, the call returns
+`RoundPending` for the Prepare step with the journal intact and the round still
+waiting, and a later call resumes it. One limit remains: a bound member that
+loses its durable record and is then promoted by a competing coordinator under
+another certificate within one window still counts as bound. If that leaves its
+leg short of three votes, the call ends with that leg's vote error (the typed
+phase quorum error, or a typed refusal observed in that pass as stated above),
+the leg loses its bound and conflicted members, and the next call promotes the
+leg's whole committee again.
 The prepared operation's active Commit collection, whose every failed leg fell
 short only by members answering the Commit signer's uniform phase rejection,
 as voters whose State has not yet applied the Register answer, is collected
@@ -1715,9 +1761,11 @@ recovery read without new votes. A read-only resume reports a QC held by fewer
 members as pending, or returns a typed refusal under the two-refusal rule above.
 Active continuation reads such a leg again and promotes it only if it is still
 pending on that read; when three members now report the QC it skips promotion
-and votes. Otherwise it promotes the leg and runs the restart-safe collector,
-whose own read may by then find three holders and return their QC without
-votes. If not, a pass that succeeds collects three votes and hands out the QC
+and votes. Otherwise, subject to the audit wait above, it sends the leg's
+journal-bound promotion to the members that wait selects, and runs the
+restart-safe collector only once that wait allows a vote; the collector's own
+read may by then find three holders and return their QC without votes. If not, a
+pass that succeeds collects three votes and hands out the QC
 that read recovered, if any, and otherwise a new equivalent aggregate of those
 votes; a vote, handoff or confirming read that falls short ends the call with
 its error.

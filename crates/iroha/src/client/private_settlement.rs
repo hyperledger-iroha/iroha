@@ -270,6 +270,41 @@ fn private_settlement_phase_rejected_v1(response: &Response<Vec<u8>>) -> bool {
             == Some("private_settlement_phase_rejected")
 }
 
+/// One member's `409 private_settlement_conflict` answer to a certified leg upload.
+///
+/// The member's sidecar store already holds material for this record that differs from the
+/// upload (for example the same record under another availability certificate) and wrote
+/// nothing; it never replaces a stored record. It is never counted as an acknowledgement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrivateSettlementLegUploadConflictV1;
+
+impl std::fmt::Display for PrivateSettlementLegUploadConflictV1 {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("private-settlement leg upload failed: private_settlement_conflict")
+    }
+}
+
+impl std::error::Error for PrivateSettlementLegUploadConflictV1 {}
+
+// Whether `response` is the store conflict: status 409 with the recognized public code
+// `private_settlement_conflict`. Other 409 codes (such as `private_settlement_invalid_transition`)
+// are not.
+fn private_settlement_conflict_v1(response: &Response<Vec<u8>>) -> bool {
+    response.status() == StatusCode::CONFLICT
+        && private_settlement_availability_public_code_v1(response)
+            == Some("private_settlement_conflict")
+}
+
+/// One leg's answers to a promotion: the roster index and acknowledgement of every member that
+/// stored the upload or already held it, and the roster indices of the members that refused it
+/// with [`PrivateSettlementLegUploadConflictV1`] and did not acknowledge it in the same call.
+/// Any other failure of a member is in neither list.
+#[derive(Debug, Default)]
+struct PrivateSettlementLegPromotionV1 {
+    acknowledged: Vec<(usize, PrivateSettlementLegUploadResponseV1)>,
+    conflicted: Vec<usize>,
+}
+
 /// The committee authority supplied for one Commit leg is not the authority that
 /// the Prepare barrier's catalog assigns to that leg.
 ///
@@ -3238,7 +3273,10 @@ impl Client {
     /// # Errors
     ///
     /// Fails on an invalid endpoint base before any request, and under the same
-    /// conditions as [`Self::upload_private_settlement_leg_v1`].
+    /// conditions as [`Self::upload_private_settlement_leg_v1`]. A `409
+    /// private_settlement_conflict` answer, from a member that already holds other material
+    /// for this record, fails with the message
+    /// `private-settlement leg upload failed: private_settlement_conflict`.
     pub fn upload_private_settlement_leg_to_v1(
         &self,
         endpoint: &Url,
@@ -3272,6 +3310,9 @@ impl Client {
                 .header("Content-Type", APPLICATION_JSON)
                 .header("Accept", APPLICATION_JSON))
         })?;
+        if private_settlement_conflict_v1(&response) {
+            return Err(eyre::Report::new(PrivateSettlementLegUploadConflictV1));
+        }
         let decoded: PrivateSettlementLegUploadResponseV1 =
             Self::decode_private_settlement_response_v1(
                 &response,
@@ -3361,8 +3402,9 @@ impl Client {
         self.promote_selected_legs_v1(materials, certificates, committee_endpoints, &legs)
     }
 
-    /// Promote only the listed legs, in the order given. The final manifest and every
-    /// leg's endpoint list are still checked over the whole bundle before any request.
+    /// Promote only the listed legs, in the order given, each to its whole committee under
+    /// the promotion quorum rule. The final manifest and every leg's endpoint list are still
+    /// checked over the whole bundle before any request.
     fn promote_selected_legs_v1(
         &self,
         materials: &[PrivateSettlementProvisionalLegMaterialV1],
@@ -3370,6 +3412,31 @@ impl Client {
         committee_endpoints: &[Vec<Url>],
         legs: &[usize],
     ) -> Result<Vec<PrivateSettlementLegUploadResponseV1>> {
+        let selection = legs.iter().map(|leg| (*leg, None)).collect::<Vec<_>>();
+        Ok(self
+            .promote_leg_members_v1(materials, certificates, committee_endpoints, &selection)?
+            .into_iter()
+            .flat_map(|leg| leg.acknowledged)
+            .map(|(_, response)| response)
+            .collect())
+    }
+
+    /// Promote the listed legs, in the order given, and return each leg's acknowledgements
+    /// with the acknowledging member's roster index, and the members that refused it with the
+    /// store conflict. A leg listed with `None` is promoted to its whole committee under the
+    /// promotion quorum rule: `n - f` acknowledgements, with at most one rehydration of each
+    /// failed endpoint, else the preferred admission refusal or the first failure. A leg listed
+    /// with members is sent one upload per listed member and no rehydration, and a shortfall
+    /// there is no failure: the caller already holds the acknowledgements it counts. The final
+    /// manifest and every leg's endpoint list are still checked over the whole bundle before
+    /// any request.
+    fn promote_leg_members_v1(
+        &self,
+        materials: &[PrivateSettlementProvisionalLegMaterialV1],
+        certificates: &[PrivateSettlementSidecarAvailabilityV1],
+        committee_endpoints: &[Vec<Url>],
+        selection: &[(usize, Option<Vec<usize>>)],
+    ) -> Result<Vec<PrivateSettlementLegPromotionV1>> {
         let final_manifest =
             private_settlement_manifest_with_availability_v1(materials, certificates)?;
         validate_private_settlement_sponsor_context_v1(
@@ -3391,25 +3458,53 @@ impl Client {
                 ));
             }
         }
-        if legs.iter().any(|leg| *leg >= materials.len()) {
-            return Err(eyre!("private-settlement promotion names no such leg"));
+        if selection.iter().any(|(leg, members)| {
+            *leg >= materials.len()
+                || members.as_ref().is_some_and(|members| {
+                    members
+                        .iter()
+                        .any(|member| *member >= committee_endpoints[*leg].len())
+                })
+        }) {
+            return Err(eyre!(
+                "private-settlement promotion names no such leg or member"
+            ));
         }
         // Each leg promotes to its own committee; legs overlap within the bounded leg
         // fan-out, and every started leg joins before any acknowledgement is returned.
-        let acknowledged = collect_private_settlement_legs_v1(legs.len(), |selected| {
-            let leg = legs[selected];
+        collect_private_settlement_legs_v1(selection.len(), |selected| {
+            let (leg, members) = (selection[selected].0, selection[selected].1.as_deref());
             let (material, certificate, endpoints) = (
                 &materials[leg],
                 &certificates[leg],
                 &committee_endpoints[leg],
             );
-            let mut responses = Vec::new();
+            let mut answers = PrivateSettlementLegPromotionV1::default();
             let request = PrivateSettlementLegUploadRequestV1 {
                 manifest: final_manifest.clone(),
                 audit_policy: material.audit_policy.clone(),
                 committee_authority: material.committee_authority.clone(),
                 payload: material.payload_with_certificate(certificate.clone()),
             };
+            if let Some(members) = members {
+                let uploaded = collect_private_settlement_committee_responses_v1(|index| {
+                    if !members.contains(&index) {
+                        return Ok(None);
+                    }
+                    self.upload_private_settlement_leg_to_v1(&endpoints[index], &request)
+                        .map(Some)
+                })?;
+                for (index, response) in uploaded.into_iter().enumerate() {
+                    match response {
+                        Ok(Some(response)) => answers.acknowledged.push((index, response)),
+                        Err(error) if error.is::<PrivateSettlementLegUploadConflictV1>() => {
+                            answers.conflicted.push(index);
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok(answers);
+            }
             let n = material.committee_authority.validators.len();
             let required = n - (n - 1) / 3;
             let mut promoted = 0;
@@ -3422,9 +3517,12 @@ impl Client {
                 match response {
                     Ok(response) => {
                         promoted += 1;
-                        responses.push(response);
+                        answers.acknowledged.push((index, response));
                     }
                     Err(error) => {
+                        if error.is::<PrivateSettlementLegUploadConflictV1>() {
+                            answers.conflicted.push(index);
+                        }
                         // Missing original material can be repaired. Admission refusals
                         // have their own retry rules and cannot establish missing custody.
                         if !error.is::<PrivateSettlementAdmissionError>() {
@@ -3452,13 +3550,22 @@ impl Client {
                     self.upload_private_settlement_leg_to_v1(endpoint, &request)
                         .map(Some)
                 })?;
-                for result in rehydrated {
+                for (index, result) in rehydrated.into_iter().enumerate() {
                     match result {
                         Ok(Some(response)) => {
                             promoted += 1;
-                            responses.push(response);
+                            // A member that acknowledged after rehydration holds the record.
+                            answers.conflicted.retain(|member| *member != index);
+                            answers.acknowledged.push((index, response));
                         }
-                        Err(error) => failures.push(error),
+                        Err(error) => {
+                            if error.is::<PrivateSettlementLegUploadConflictV1>()
+                                && !answers.conflicted.contains(&index)
+                            {
+                                answers.conflicted.push(index);
+                            }
+                            failures.push(error);
+                        }
                         Ok(None) => {}
                     }
                 }
@@ -3473,9 +3580,8 @@ impl Client {
                     .unwrap_or_else(|| eyre!("private-settlement promotion has no quorum"));
                 return Err(error).wrap_err(format!("private-settlement promotion acknowledgements unavailable ({promoted}/{required})"));
             }
-            Ok(responses)
-        })?;
-        Ok(acknowledged.into_iter().flatten().collect())
+            Ok(answers)
+        })
     }
 
     /// Read one account-authenticated, redacted leg lifecycle projection.
@@ -6978,6 +7084,36 @@ mod tests {
         assert_eq!(
             PrivateSettlementCommitVoteRejectedV1.to_string(),
             "private-settlement Commit vote failed: private_settlement_phase_rejected"
+        );
+    }
+
+    #[test]
+    fn only_409_with_the_store_conflict_code_is_an_upload_conflict() {
+        let reply = |status: u16, code: &str| {
+            Response::builder()
+                .status(status)
+                .header("Content-Type", APPLICATION_JSON)
+                .body(norito::json::to_vec(&ErrorEnvelope::new(code, "redacted")).unwrap())
+                .unwrap()
+        };
+        assert!(private_settlement_conflict_v1(&reply(
+            409,
+            "private_settlement_conflict"
+        )));
+        for (status, code) in [
+            (409, "private_settlement_invalid_transition"),
+            (409, "conflict"),
+            (400, "private_settlement_conflict"),
+            (503, "private_settlement_overloaded"),
+        ] {
+            assert!(
+                !private_settlement_conflict_v1(&reply(status, code)),
+                "{status} {code}"
+            );
+        }
+        assert_eq!(
+            PrivateSettlementLegUploadConflictV1.to_string(),
+            "private-settlement leg upload failed: private_settlement_conflict"
         );
     }
 
