@@ -199,6 +199,8 @@ fn semantic_cursors_and_mixed_configuration_are_not_physical_caches() {
     for id in [
         "world.domains_by_owner",
         "world.private_settlement_recipient_index",
+        "world.private_settlement_lock_counts",
+        "world.private_settlement_lock_expiries",
         "world.asset_definition_aliases",
         "world.proofs_by_tag",
         "triggers.ids",

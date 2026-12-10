@@ -1349,6 +1349,8 @@ macro_rules! with_world_overlay_fields {
             private_settlement_outputs,
             private_settlement_recipient_index,
             private_settlement_staged_locks,
+            private_settlement_lock_counts,
+            private_settlement_lock_expiries,
             private_settlement_receipts,
             private_settlement_aborts,
             ]
@@ -4641,6 +4643,12 @@ pub struct WorldData {
     /// Globally replicated complete-bundle and resource Prepare locks.
     pub(crate) private_settlement_staged_locks:
         Storage<PrivateSettlementStagedLockKeyV1, PrivateSettlementStagedLockRecordV1>,
+    /// Total canonical lock rows owned by each bundle.
+    #[norito(skip)]
+    pub(crate) private_settlement_lock_counts: Storage<Hash, usize>,
+    /// One ordered expiry key per registered bundle.
+    #[norito(skip)]
+    pub(crate) private_settlement_lock_expiries: Storage<(u64, Hash), ()>,
     /// Public finalized private-settlement receipts keyed by opaque bundle id.
     pub(crate) private_settlement_receipts:
         Storage<Hash, iroha_data_model::nexus::PrivateSettlementReceiptV1>,
@@ -5767,6 +5775,12 @@ pub struct WorldBlockFields<'world> {
     /// Globally replicated complete-bundle and resource Prepare locks.
     pub(crate) private_settlement_staged_locks:
         StorageField<'world, PrivateSettlementStagedLockKeyV1, PrivateSettlementStagedLockRecordV1>,
+    /// Total canonical lock rows owned by each bundle.
+    #[norito(skip)]
+    pub(crate) private_settlement_lock_counts: StorageField<'world, Hash, usize>,
+    /// One ordered expiry key per registered bundle.
+    #[norito(skip)]
+    pub(crate) private_settlement_lock_expiries: StorageField<'world, (u64, Hash), ()>,
     /// Public finalized private-settlement receipts.
     pub(crate) private_settlement_receipts:
         StorageField<'world, Hash, iroha_data_model::nexus::PrivateSettlementReceiptV1>,
@@ -6911,6 +6925,8 @@ impl WorldBlock<'_> {
             private_settlement_outputs,
             private_settlement_recipient_index,
             private_settlement_staged_locks,
+            private_settlement_lock_counts,
+            private_settlement_lock_expiries,
             private_settlement_receipts,
             private_settlement_aborts,
             privacy_pgc_accounts,
@@ -7691,6 +7707,10 @@ pub struct WorldTransaction<'block, 'world> {
         PrivateSettlementStagedLockKeyV1,
         PrivateSettlementStagedLockRecordV1,
     >,
+    /// Total canonical lock rows owned by each bundle.
+    pub(crate) private_settlement_lock_counts: StorageTransaction<'block, Hash, usize>,
+    /// One ordered expiry key per registered bundle.
+    pub(crate) private_settlement_lock_expiries: StorageTransaction<'block, (u64, Hash), ()>,
     /// Public finalized private-settlement receipts.
     pub(crate) private_settlement_receipts:
         StorageTransaction<'block, Hash, iroha_data_model::nexus::PrivateSettlementReceiptV1>,
@@ -10090,6 +10110,13 @@ pub struct WorldView<'world> {
     /// Globally replicated complete-bundle and resource Prepare-lock view.
     pub(crate) private_settlement_staged_locks:
         StorageView<'world, PrivateSettlementStagedLockKeyV1, PrivateSettlementStagedLockRecordV1>,
+    /// Total canonical lock rows owned by each bundle.
+    pub(crate) private_settlement_lock_counts: StorageView<'world, Hash, usize>,
+    /// One ordered expiry key per registered bundle. Only block and
+    /// transaction overlays sweep expiries; the published view carries the
+    /// index for the tests that compare it with the staged-lock table.
+    #[allow(dead_code)]
+    pub(crate) private_settlement_lock_expiries: StorageView<'world, (u64, Hash), ()>,
     /// Public finalized private-settlement receipt view.
     pub(crate) private_settlement_receipts:
         StorageView<'world, Hash, iroha_data_model::nexus::PrivateSettlementReceiptV1>,
@@ -19619,6 +19646,20 @@ where
     rebuilt
 }
 
+/// Rebuild both generations so replacing the last block restores its lock indexes too.
+pub(crate) fn private_settlement_lock_index_storage(
+    locks: &Storage<PrivateSettlementStagedLockKeyV1, PrivateSettlementStagedLockRecordV1>,
+) -> (Storage<Hash, usize>, Storage<(u64, Hash), ()>) {
+    use crate::private_settlement::global_state::rebuild_private_settlement_lock_indexes_v1;
+    let (counts, expiries) = rebuild_private_settlement_lock_indexes_v1(&locks.view());
+    let (prior_counts, prior_expiries) =
+        rebuild_private_settlement_lock_indexes_v1(&locks.block_and_revert());
+    (
+        rebuild_derived_storage_with_previous(counts, prior_counts),
+        rebuild_derived_storage_with_previous(expiries, prior_expiries),
+    )
+}
+
 /// Reconstruct a skipped derived cell together with its latest-block undo projection.
 fn rebuild_derived_cell_with_previous<V>(current: V, previous: V) -> Cell<V>
 where
@@ -26425,6 +26466,8 @@ impl WorldTransaction<'_, '_> {
             private_settlement_outputs: _,
             private_settlement_recipient_index: _,
             private_settlement_staged_locks: _,
+            private_settlement_lock_counts: _,
+            private_settlement_lock_expiries: _,
             private_settlement_receipts: _,
             private_settlement_aborts: _,
             privacy_pgc_accounts: _,
@@ -26656,6 +26699,8 @@ impl WorldTransaction<'_, '_> {
         self.private_settlement_outputs.apply();
         self.private_settlement_recipient_index.apply();
         self.private_settlement_staged_locks.apply();
+        self.private_settlement_lock_counts.apply();
+        self.private_settlement_lock_expiries.apply();
         self.private_settlement_receipts.apply();
         self.private_settlement_aborts.apply();
         self.privacy_pgc_accounts.apply();
@@ -29379,6 +29424,10 @@ impl State {
                 "persisted private-settlement state is invalid during startup: {error}"
             ))
         })?;
+        (
+            world.private_settlement_lock_counts,
+            world.private_settlement_lock_expiries,
+        ) = private_settlement_lock_index_storage(&world.private_settlement_staged_locks);
         crate::smartcontracts::isi::sorafs_moderation::validate_persisted_moderation_schema_v1(
             &world.view(),
         )
@@ -31094,18 +31143,9 @@ impl State {
     ) -> Result<(), StateStorageAdmissionError> {
         if sb
             .world
-            .private_settlement_staged_locks
-            .iter()
-            .any(|(key, record)| {
-                matches!(
-                    (key, record),
-                    (
-                        PrivateSettlementStagedLockKeyV1::Bundle(bundle_id),
-                        PrivateSettlementStagedLockRecordV1::Bundle { barrier, .. },
-                    ) if bundle_id == &barrier.manifest.bundle_id
-                        && barrier.manifest.expiry_height < now_h
-                )
-            })
+            .private_settlement_lock_expiries
+            .first_key_value()
+            .is_some_and(|((expiry, _), ())| *expiry < now_h)
         {
             let mut expiry = sb.try_transaction()?;
             expiry
@@ -43811,14 +43851,11 @@ impl StateTransaction<'_, '_> {
         if self
             .world
             .private_settlement_staged_locks
-            .iter()
-            .any(|(key, _)| {
-                matches!(
-                    key,
-                    PrivateSettlementStagedLockKeyV1::PoolHead { pool, .. }
-                        if *pool == replacement_key
-                )
-            })
+            .range(
+                crate::private_settlement::global_state::pool_head_lock_range_v1(replacement_key),
+            )
+            .next()
+            .is_some()
         {
             return Err(PrivateSettlementGlobalStateErrorV1::Conflict);
         }
@@ -43898,6 +43935,7 @@ impl StateTransaction<'_, '_> {
             &self.world.private_settlement_outputs,
             &self.world.private_settlement_recipient_index,
             &self.world.private_settlement_staged_locks,
+            &self.world.private_settlement_lock_counts,
             &self.world.private_settlement_receipts,
             &self.world.private_settlement_aborts,
             barrier,
@@ -43906,6 +43944,13 @@ impl StateTransaction<'_, '_> {
         let Some(plan) = plan else {
             return Ok(PrivateSettlementGlobalStateOutcomeV1::Idempotent);
         };
+        let id = barrier.manifest.bundle_id;
+        self.world
+            .private_settlement_lock_counts
+            .insert(id, plan.records.len());
+        self.world
+            .private_settlement_lock_expiries
+            .insert((barrier.manifest.expiry_height, id), ());
         for (key, record) in plan.records {
             self.world
                 .private_settlement_staged_locks
@@ -43952,6 +43997,7 @@ impl StateTransaction<'_, '_> {
             &self.world.private_settlement_outputs,
             &self.world.private_settlement_recipient_index,
             &self.world.private_settlement_staged_locks,
+            &self.world.private_settlement_lock_counts,
             &self.world.private_settlement_receipts,
             &self.world.private_settlement_aborts,
             &receipt,
@@ -43986,7 +44032,7 @@ impl StateTransaction<'_, '_> {
             }
         }
         for key in plan.staged_lock_keys {
-            self.world.private_settlement_staged_locks.remove(key);
+            self.release_private_settlement_lock_v1(key);
         }
         self.world
             .private_settlement_receipts
@@ -44008,13 +44054,14 @@ impl StateTransaction<'_, '_> {
         }
         let staged_lock_keys = plan_private_settlement_abort_v1(
             &self.world.private_settlement_staged_locks,
+            &self.world.private_settlement_lock_counts,
             &self.world.private_settlement_receipts,
             &self.world.private_settlement_aborts,
             &receipt,
             current_height,
         )?;
         for key in staged_lock_keys {
-            self.world.private_settlement_staged_locks.remove(key);
+            self.release_private_settlement_lock_v1(key);
         }
         self.world
             .private_settlement_aborts
@@ -44027,13 +44074,28 @@ impl StateTransaction<'_, '_> {
     ) -> core::result::Result<usize, PrivateSettlementGlobalStateErrorV1> {
         let keys = expired_private_settlement_staged_lock_keys_v1(
             &self.world.private_settlement_staged_locks,
+            &self.world.private_settlement_lock_counts,
+            &self.world.private_settlement_lock_expiries,
             self.block_height(),
         )?;
         let removed = keys.len();
         for key in keys {
-            self.world.private_settlement_staged_locks.remove(key);
+            self.release_private_settlement_lock_v1(key);
         }
         Ok(removed)
+    }
+    // The planner has verified the entire release set. Removing its unique bundle
+    // row also removes both derived entries inside the same MV transaction.
+    fn release_private_settlement_lock_v1(&mut self, key: PrivateSettlementStagedLockKeyV1) {
+        if let Some(PrivateSettlementStagedLockRecordV1::Bundle { barrier, .. }) =
+            self.world.private_settlement_staged_locks.remove(key)
+        {
+            let id = barrier.manifest.bundle_id;
+            self.world.private_settlement_lock_counts.remove(id);
+            self.world
+                .private_settlement_lock_expiries
+                .remove((barrier.manifest.expiry_height, id));
+        }
     }
     /// Read one public receipt by opaque bundle id from this transaction overlay.
     #[must_use]

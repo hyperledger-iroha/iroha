@@ -197,8 +197,7 @@ pub const fn tape(tag: u8) -> [u8; 112] {
 }
 
 /// The nonce `offset` from the zero nonce: `offset` little-endian in the first eight bytes.
-/// Each pinned nonce is the smallest such offset whose work digest reaches 28 bits, found
-/// once with a multi-threaded release-mode search of the same work frame.
+/// Pinned fixtures use offsets whose work digests reach 28 bits.
 pub(crate) const fn offset_nonce(offset: u64) -> [u8; 32] {
     let bytes = offset.to_le_bytes();
     let mut out = [0_u8; 32];
@@ -278,13 +277,15 @@ pub const FORGED_NONCE: [u8; 32] = offset_nonce(202_597_833);
 pub fn fixture_authorization(index: usize) -> AnonymousBallotAuthorizationV1 {
     static PROOFS: [OnceLock<AnonymousBallotAuthorizationV1>; 5] = [const { OnceLock::new() }; 5];
     PROOFS[index]
-        .get_or_init(|| prove_fixture(&FIXTURE_BALLOTS[index]))
+        .get_or_init(|| prove_fixture(&scoped_context(), &FIXTURE_BALLOTS[index]))
         .clone()
 }
 
 /// Prove a fixture ballot directly through the proof crate, independently of the wallet.
-fn prove_fixture(ballot: &FixtureBallot) -> AnonymousBallotAuthorizationV1 {
-    let context = scoped_context();
+pub(crate) fn prove_fixture(
+    context: &ScopedBallotContextV1,
+    ballot: &FixtureBallot,
+) -> AnonymousBallotAuthorizationV1 {
     let profile = proof_profile_v1().expect("profile");
     let secret = CredentialSecret::from_bytes(&secret_bytes(ballot.member));
     let list = crate::inputs::proof_list_v1(&context.context().sealed_list().expect("list"))
@@ -511,7 +512,7 @@ pub(crate) fn signed_fixture_ballot(
             .unwrap();
     let target =
         stamp_payload_digest_encoded_v1(&authorization, context.encoded_context()).unwrap();
-    let envelope = fixture_envelope_v1(&authorization, offset_nonce(236_659_590)).unwrap();
+    let envelope = fixture_envelope_v1(&authorization, offset_nonce(53_285_805)).unwrap();
     assert!(
         iroha_data_model::governance::anonymous_ballot::digests::verify_stamp_encoded_v1(
             &authorization,

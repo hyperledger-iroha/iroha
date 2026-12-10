@@ -331,9 +331,30 @@ mod tests {
             sumeragi_nexus_amx_context_hash(&baseline, Some(&baseline.fees), &pipeline, &[], &[]);
         let mut records = baseline.clone();
         records.atomic_private_settlement.sidecar_max_records = NonZeroU32::new(1).unwrap();
-        let mut bytes = baseline;
+        let mut bytes = baseline.clone();
         bytes.atomic_private_settlement.sidecar_max_total_bytes = NonZeroU64::new(1).unwrap();
-        for (label, changed) in [("record capacity", records), ("byte capacity", bytes)] {
+        let mut sponsor_records = baseline.clone();
+        sponsor_records
+            .atomic_private_settlement
+            .sidecar_max_unbound_records_per_sponsor = NonZeroU32::new(1).unwrap();
+        let mut sponsor_bytes = baseline.clone();
+        sponsor_bytes
+            .atomic_private_settlement
+            .sidecar_max_unbound_bytes_per_sponsor = NonZeroU64::new(1).unwrap();
+        let mut inflight = baseline.clone();
+        inflight.atomic_private_settlement.max_inflight_requests = NonZeroU32::new(1).unwrap();
+        let mut inflight_per_account = baseline;
+        inflight_per_account
+            .atomic_private_settlement
+            .max_inflight_requests_per_account = NonZeroU32::new(1).unwrap();
+        for (label, changed) in [
+            ("record capacity", records),
+            ("byte capacity", bytes),
+            ("per-sponsor record quota", sponsor_records),
+            ("per-sponsor byte quota", sponsor_bytes),
+            ("in-flight request bound", inflight),
+            ("per-account in-flight bound", inflight_per_account),
+        ] {
             assert_eq!(
                 nexus_consensus_policy_digest(&changed, Some(&changed.fees)).unwrap(),
                 policy,

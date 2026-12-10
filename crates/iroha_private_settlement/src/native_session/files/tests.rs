@@ -21,6 +21,36 @@ fn limits() -> NativePrivateSettlementLimits {
         maximum_prepared_bytes: NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
     }
 }
+/// The native request file of `request`, field for field.
+fn request_file(request: &crate::Request) -> RequestFile {
+    RequestFile {
+        layout: "iroha.private-settlement.request.v1".into(),
+        intent: request.intent.clone(),
+        terms: request
+            .terms
+            .iter()
+            .map(|t| TermsFile {
+                asset: t.asset.clone(),
+                payer: t.payer.clone(),
+                recipient: t.recipient.clone(),
+                amount: t.amount,
+                reimbursement: t.reimbursement,
+                memo: t.memo.clone(),
+            })
+            .collect(),
+        schema: request.schema,
+        minimum_context_time_ms: request.minimum_context_time_ms,
+        endpoints: request
+            .endpoints
+            .iter()
+            .map(|row| row.iter().map(ToString::to_string).collect())
+            .collect(),
+        retention_height: request.retention_height,
+        max_carrier_bytes: request.max_carrier_bytes,
+        max_artifact_bytes: request.max_artifact_bytes as u64,
+        max_total_artifact_bytes: request.max_total_artifact_bytes as u64,
+    }
+}
 fn fixture(path: &Path) -> (OpenDescriptor, Vec<u8>) {
     let directory = PrivateDirectory::open_or_create(path.join("sources")).unwrap();
     let root = path.join("custody");
@@ -46,38 +76,7 @@ private_key_file = "{}"
         key_file.display()
     );
     let client_file = write(&directory, "client.toml", config.as_bytes());
-    let request_file = write(
-        &directory,
-        "request.json",
-        &json(&RequestFile {
-            layout: "iroha.private-settlement.request.v1".into(),
-            intent: request.intent.clone(),
-            terms: request
-                .terms
-                .iter()
-                .map(|t| TermsFile {
-                    asset: t.asset.clone(),
-                    payer: t.payer.clone(),
-                    recipient: t.recipient.clone(),
-                    amount: t.amount,
-                    reimbursement: t.reimbursement,
-                    memo: t.memo.clone(),
-                })
-                .collect(),
-            schema: request.schema,
-            minimum_context_time_ms: request.minimum_context_time_ms,
-            endpoints: request
-                .endpoints
-                .iter()
-                .map(|row| row.iter().map(ToString::to_string).collect())
-                .collect(),
-            padding: request.padding,
-            retention_height: request.retention_height,
-            max_carrier_bytes: request.max_carrier_bytes,
-            max_artifact_bytes: request.max_artifact_bytes as u64,
-            max_total_artifact_bytes: request.max_total_artifact_bytes as u64,
-        }),
-    );
+    let request_file = write(&directory, "request.json", &json(&request_file(request)));
     let pins_file = write(
         &directory,
         "pins.json",
@@ -290,7 +289,6 @@ fn stage_fixture(path: &Path) -> (OpenDescriptor, Vec<u8>, Vec<u8>) {
         schema: old.schema,
         minimum_context_time_ms: 0,
         endpoints: old.endpoints,
-        padding: PrivateSettlementCapsulePaddingV1::KiB16,
         retention_height: 100_000,
         max_carrier_bytes: old.max_carrier_bytes,
         max_artifact_bytes: old.max_artifact_bytes,
@@ -500,4 +498,31 @@ async fn complete_file_budget_refuses_before_any_custody_publication() {
     // A larger local allowance retains the exact selected files and identity.
     let wider = open(&files, limits()).await.unwrap();
     assert!(wider.staging.is_some());
+}
+
+/// The request file names no audit capsule class: each leg's governed audit policy revision
+/// fixes it. A file that still names one is refused like any other unknown field, with the
+/// generic `Binding`, and the same file without it decodes into the original request.
+#[test]
+fn request_file_naming_a_capsule_class_is_refused() {
+    let path = tempfile::tempdir().unwrap();
+    let (original, _) = opening::tests::originals(&path.path().join("custody"));
+    let accepted = json(&request_file(&original.request.0));
+    let parsed = parse::<RequestFile>(&accepted)
+        .unwrap()
+        .construct()
+        .unwrap();
+    assert_eq!(parsed.0.digest, original.request.0.digest);
+
+    let mut value: norito::json::Value = norito::json::from_slice(&accepted).unwrap();
+    value.as_object_mut().unwrap().insert(
+        "padding".into(),
+        norito::json::to_value(&iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1::KiB16)
+            .unwrap(),
+    );
+    let refused = norito::json::to_vec(&value).unwrap();
+    assert!(matches!(
+        parse::<RequestFile>(&refused),
+        Err(OneCallPrivateSettlementError::Binding)
+    ));
 }

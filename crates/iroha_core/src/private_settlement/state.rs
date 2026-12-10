@@ -14,7 +14,8 @@ use crate::private_settlement::global_state::PrivateSettlementPoolKeyExtV1 as _;
 use crate::{
     privacy_engines::{
         atomic_private_settlement::{
-            atomic_private_settlement_program_id_v1, verify_atomic_private_settlement_v1,
+            AtomicPrivateSettlementProofErrorV1, atomic_private_settlement_program_id_v1,
+            verify_atomic_private_settlement_v1,
         },
         proof_managed_accumulator::{
             append_proof_managed_commitments_v1, build_proof_managed_frontier_v1,
@@ -268,6 +269,16 @@ impl PrivateSettlementPoolGovernanceExtV1 for PrivateSettlementPoolGovernancePro
 }
 
 /// Authorize one retained capsule against an exact governance projection.
+///
+/// Precondition: `view` comes from the validated durable read,
+/// `PrivateSettlementFileSidecarStoreV1::auditor_material_v1`. That read decodes the
+/// canonical record and validates its payload against the stored policy, capsule class
+/// included, before it constructs the view, and refuses a record whose capsule does not
+/// match that policy as corrupt. This function then authenticates the stored policy
+/// against the governance lineage at the original authority height, and the access policy
+/// and signer at `authoritative_height`; it does not validate the record again. A caller
+/// holding a view from any other source must validate it against the authenticated
+/// original policy before calling this.
 pub(super) fn authorize_private_settlement_auditor_view_against_governance_v1(
     governance: &PrivateSettlementPoolGovernanceProjectionV1,
     network_id: &iroha_data_model::NetworkId,
@@ -736,6 +747,15 @@ pub struct PrivateSettlementSuccessorFrontierV1 {
     pub(super) ommers: Vec<[u8; 32]>,
 }
 
+#[cfg(any(test, feature = "iroha-core-tests"))]
+impl PrivateSettlementSuccessorFrontierV1 {
+    /// The epoch and root this frontier commits, for fixtures outside this
+    /// module that bind a statement to a governed pool head.
+    pub(crate) const fn epoch_and_root_for_tests_v1(&self) -> (u64, PrivacyRootV1) {
+        (self.epoch, self.root)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Encode, norito::NoritoSchema)]
 #[norito_schema(
     name = "iroha_core::private_settlement::state::PrivateSettlementVerifiedLegDigestMaterialV1"
@@ -944,9 +964,35 @@ pub fn validate_private_settlement_leg_v1(
                 current_height,
                 &payload.proof,
             )
-            .map_err(|_| PrivateSettlementStateErrorV1::Proof)
         },
     )
+}
+
+/// Class of a native verifier failure on the committee path.
+///
+/// Classification only: every failure stays a failure. A public relation
+/// failure and a proof that does not verify are the proof refusal. A local
+/// resource limit and a local invariant or profile fault have not judged the
+/// proof and keep their own classes, as on the share-admission route, so the
+/// committee does not answer them as a refusal of the leg.
+fn private_settlement_proof_error_v1(
+    error: AtomicPrivateSettlementProofErrorV1,
+) -> PrivateSettlementStateErrorV1 {
+    match error {
+        AtomicPrivateSettlementProofErrorV1::Relation(_)
+        | AtomicPrivateSettlementProofErrorV1::InvalidProof => PrivateSettlementStateErrorV1::Proof,
+        AtomicPrivateSettlementProofErrorV1::ResourceLimit => {
+            PrivateSettlementStateErrorV1::ProofResourceLimit
+        }
+        // The verifier draws no entropy and never self-verifies; these come
+        // only from proving and would be local faults here.
+        AtomicPrivateSettlementProofErrorV1::ProverInvariant
+        | AtomicPrivateSettlementProofErrorV1::SelfVerification
+        | AtomicPrivateSettlementProofErrorV1::RandomnessUnavailable
+        | AtomicPrivateSettlementProofErrorV1::UnhealthyRandomness => {
+            PrivateSettlementStateErrorV1::ProofFault
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -964,7 +1010,7 @@ fn validate_private_settlement_leg_with_proof_verifier_v1<F>(
     verify_proof: F,
 ) -> Result<ValidatedPrivateSettlementLegV1, PrivateSettlementStateErrorV1>
 where
-    F: FnOnce() -> Result<(), PrivateSettlementStateErrorV1>,
+    F: FnOnce() -> Result<(), AtomicPrivateSettlementProofErrorV1>,
 {
     pool_state.validate()?;
     pool_governance.validate_against_policy_at(policy, manifest.authority_context_height)?;
@@ -1016,7 +1062,7 @@ where
     // Every gate above reads only public state and the leg's own bytes. The native
     // proof verifier runs last, so a stale, replayed or misrouted leg is refused
     // without its cost. No verified leg is returned unless it has succeeded.
-    verify_proof()?;
+    verify_proof().map_err(private_settlement_proof_error_v1)?;
     let manifest_digest = manifest
         .manifest_digest()
         .map_err(|_| PrivateSettlementStateErrorV1::CanonicalEncoding)?;
@@ -1050,7 +1096,8 @@ where
 /// Run every committee state gate with a caller-observed stand-in for the STARK verifier.
 ///
 /// This test-only seam lets a test see whether, and how often, a leg reaches
-/// proof verification.
+/// proof verification. The stand-in returns what the native verifier returns,
+/// and its result takes the same classification as the real verifier's.
 pub fn validate_private_settlement_leg_with_proof_probe_for_test_v1<F>(
     manifest: &AtomicPrivateSettlementV1,
     payload: &PrivateSettlementLegPayloadV1,
@@ -1065,7 +1112,7 @@ pub fn validate_private_settlement_leg_with_proof_probe_for_test_v1<F>(
     verify_proof: F,
 ) -> Result<ValidatedPrivateSettlementLegV1, PrivateSettlementStateErrorV1>
 where
-    F: FnOnce() -> Result<(), PrivateSettlementStateErrorV1>,
+    F: FnOnce() -> Result<(), AtomicPrivateSettlementProofErrorV1>,
 {
     validate_private_settlement_leg_with_proof_verifier_v1(
         manifest,
@@ -1173,6 +1220,14 @@ pub enum PrivateSettlementStateErrorV1 {
     /// Settlement-only proof verification failed.
     #[error("private-settlement proof verification failed")]
     Proof,
+    /// The native proof verifier ran out of a local resource, such as a
+    /// failed allocation, before it judged the proof.
+    #[error("private-settlement proof verification ran out of a local resource")]
+    ProofResourceLimit,
+    /// The native proof verifier stopped on a local invariant or profile fault
+    /// before it judged the proof.
+    #[error("private-settlement proof verification stopped on a local fault")]
+    ProofFault,
     /// The supplied parent root or route differs from authoritative pool state.
     #[error("private-settlement parent pool head is stale")]
     ParentHeadMismatch,
@@ -1198,6 +1253,26 @@ mod tests {
     use super::*;
     use crate::private_settlement::sidecar_store::tests::sidecar_fixture;
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
+
+    #[test]
+    fn successor_epoch_and_root_for_tests_are_the_frontier_fields() {
+        let pool = PrivateSettlementPoolStateV1::bootstrap(
+            route(1),
+            PrivacyPoolIdV1::new([0x11; 32]),
+            Hash::new(b"restricted pool policy"),
+            &[commitment(0x21)],
+        )
+        .expect("governed pool");
+        let successor = pool
+            .successor(&[commitment(0x41), commitment(0x42), commitment(0x43)])
+            .expect("successor frontier");
+        assert_eq!(
+            successor.epoch_and_root_for_tests_v1(),
+            (successor.epoch, successor.root)
+        );
+        assert_eq!(successor.epoch, pool.epoch() + 1);
+        assert_ne!(successor.root, pool.root());
+    }
 
     #[test]
     fn pool_state_and_governance_frames_keep_their_declared_owner_roots() {

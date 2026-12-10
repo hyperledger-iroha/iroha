@@ -92,6 +92,10 @@ impl MlDsaSuite {
     /// # Errors
     /// Returns an error when the byte string has the wrong encoded length or
     /// internally inconsistent public material.
+    #[expect(
+        clippy::inline_always,
+        reason = "forced inlining kept from c7c1b6d164 (\"...with compact linked clients\"): a fixed-suite caller sees the suite dispatch, so, as the backend notes, \"fixed-suite clients link one signing kernel\""
+    )]
     #[inline(always)]
     pub fn validate_secret_key(self, bytes: &[u8]) -> Result<(), MlDsaError> {
         validate_mldsa_secret_key_len(self, bytes)?;
@@ -102,6 +106,10 @@ impl MlDsaSuite {
     ///
     /// # Errors
     /// Returns an error when the secret key is malformed or internally inconsistent.
+    #[expect(
+        clippy::inline_always,
+        reason = "forced inlining kept from c7c1b6d164 (\"...with compact linked clients\"): a fixed-suite caller sees the suite dispatch, so, as the backend notes, \"fixed-suite clients link one signing kernel\""
+    )]
     #[inline(always)]
     pub fn public_key_from_secret_key(self, bytes: &[u8]) -> Result<Vec<u8>, MlDsaError> {
         validate_mldsa_secret_key_len(self, bytes)?;

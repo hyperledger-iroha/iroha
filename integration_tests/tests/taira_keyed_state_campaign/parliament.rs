@@ -237,8 +237,7 @@ fn verify_seating<const N: usize>(
                     .lane_catalog
                     .lanes()
                     .iter()
-                    .filter(|lane| lane.id == iroha_model_base::topology::LaneId::SINGLE)
-                    .next()
+                    .find(|lane| lane.id == iroha_model_base::topology::LaneId::SINGLE)
                     .is_some_and(|lane| lane.governance.is_none()),
             "universal lane already has a governance module"
         );

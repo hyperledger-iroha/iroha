@@ -257,6 +257,24 @@ pub fn readiness(
                 )
                 .is_ok()
         });
+    let citizens = world.citizens();
+    let eligible_citizens = if citizens.len()
+        <= iroha_data_model::governance::types::MAX_PARLIAMENT_CITIZENS_V1 as usize
+    {
+        let mut count = 0_u64;
+        for (_, record) in citizens.iter() {
+            deadline_check(control)?;
+            if crate::state::parliament_anonymous_tables::meets_citizenship_bond(
+                record,
+                &gov.citizenship_bond_amount,
+            ) {
+                count += 1;
+            }
+        }
+        Some(count)
+    } else {
+        None
+    };
     let seats = |value| {
         u64::try_from(value).map_err(|_| SccpNativeReadError::Unavailable("governance body size"))
     };
@@ -275,7 +293,7 @@ pub fn readiness(
     };
     deadline_check(control)?;
     Ok(SccpNativeDataV1 { data: SccpGovernanceReadinessV1 {
-        committed_height, eligible_citizens: None, body_sizes, active_beacon_session, beacon_matches_current_roster,
+        committed_height, eligible_citizens, body_sizes, active_beacon_session, beacon_matches_current_roster,
         parliament_binding_ballot_available: crate::smartcontracts::isi::sccp::parliament_iface::parliament_binding_ballot_available(),
         reconciliation_available: crate::smartcontracts::isi::sccp::governance::sccp_reconciliation_available(),
         attempt_latency_ms: crate::smartcontracts::isi::sccp::parliament_iface::parliament_sccp_attempt_latency_ms(), active_attempts,

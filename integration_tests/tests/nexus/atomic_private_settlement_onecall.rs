@@ -126,7 +126,9 @@ pub(super) struct PreparedPublic {
     proof_lengths: Vec<u64>,
     size_json: Vec<u8>,
 }
-fn sidecar_digest(
+/// Digest binding one leg's original prepared sidecar: policy, authority, statement, delta and
+/// capsule, canonically encoded together.
+pub(super) fn sidecar_digest(
     policy: &PrivateSettlementAuditPolicyV1,
     authority: &PrivateSettlementCommitteeAuthorityV1,
     statement: &PrivateSettlementProofStatementV1,
@@ -248,8 +250,7 @@ impl N3SdkFlow {
         committees: &[CommitteeEndpoints],
         intent: &PrivateSettlementProofIntentV1,
     ) -> Result<Self> {
-        let directory = tempfile::tempdir_in(network.env_dir())?.keep();
-        PrivateDirectory::open_or_create(&directory)?;
+        let directory = private_flow_directory(network.env_dir())?;
         let endpoints = committees
             .iter()
             .map(|committee| committee.endpoints.clone())
@@ -322,17 +323,7 @@ impl N3SdkFlow {
             Self::Prepared { flow, .. } => flow.await_independent_audit(runtime),
             Self::Cold(flow) => {
                 flow.invoke(runtime, child::Mode::Unaudited, None)?;
-                let journal = flow.journal()?;
-                ensure!(
-                    journal.steps[0].is_done()
-                        && !journal.steps[1].is_done()
-                        && journal.steps[2]
-                            .transaction
-                            .as_ref()
-                            .is_none_or(|tx| tx.attempts.is_empty()),
-                    "missing audit cannot authorize Register"
-                );
-                Ok(())
+                prepared_operation::check_unaudited_prepare_checkpoint(&flow.journal()?)
             }
         }
     }
@@ -379,6 +370,22 @@ impl N3SdkFlow {
     }
     pub(super) fn availability_manifest(&self) -> Result<AtomicPrivateSettlementV1> {
         Ok(self.public()?.manifest)
+    }
+    /// Sidecar digests of the original prepared material, in leg order.
+    pub(super) fn original_sidecar_digests(&self) -> Result<Vec<Hash>> {
+        Ok(self.public()?.sidecar_digests)
+    }
+    /// Audit capsule digests of the original prepared material, in leg order.
+    ///
+    /// Only the warm flow holds the producer's materials; the cold report carries no capsule.
+    pub(super) fn original_capsule_digests(&self) -> Result<Vec<Hash>> {
+        match self {
+            Self::Prepared { materials, .. } => materials
+                .iter()
+                .map(|material| Ok(material.audit_capsule.digest()?))
+                .collect(),
+            Self::Cold(_) => Err(eyre!("the cold flow retains no original capsule")),
+        }
     }
     pub(super) fn artifact_sizes(&self) -> Result<norito::json::Value> {
         Ok(norito::json::from_slice(&self.public()?.size_json)?)
@@ -702,7 +709,12 @@ impl ColdFlow {
     ) -> Result<(child::ChildReport, Option<VerifiedPrivateSettlementReceipt>)> {
         if mode != child::Mode::ReadOnly {
             let (read, _) = self.invoke_once(runtime, child::Mode::ReadOnly, audit)?;
-            ensure!(read.openings == 0 && read.stages == 0 && read.reservations == 0);
+            ensure!(
+                read.openings == 0
+                    && read.stages == 0
+                    && read.preflights == 0
+                    && read.reservations == 0
+            );
         }
         self.invoke_once(runtime, mode, audit)
     }
@@ -731,7 +743,10 @@ impl ColdFlow {
         let report = completed.report;
         if self.provisional.borrow().is_some() || mode == child::Mode::ReadOnly {
             ensure!(
-                report.openings == 0 && report.stages == 0 && report.reservations == 0,
+                report.openings == 0
+                    && report.stages == 0
+                    && report.preflights == 0
+                    && report.reservations == 0,
                 "cold original recovery reopened wallet material or reserved again"
             );
         } else {
@@ -739,6 +754,7 @@ impl ColdFlow {
                 mode == child::Mode::PrepareOnly
                     && report.stages == PARTICIPANT_COUNT as u64
                     && report.openings == PARTICIPANT_COUNT as u64
+                    && report.preflights == PARTICIPANT_COUNT as u64
                     && report.reservations == PARTICIPANT_COUNT as u64,
                 "initial genuine proof preparation did not use exactly the original three wallet notes"
             );
@@ -768,7 +784,12 @@ impl ColdFlow {
                 before.effects == after.effects,
                 "read-only recovery changed wallet/artifact originals or journal effect identities"
             );
-            ensure!(report.openings == 0 && report.stages == 0 && report.reservations == 0);
+            ensure!(
+                report.openings == 0
+                    && report.stages == 0
+                    && report.preflights == 0
+                    && report.reservations == 0
+            );
         }
         let verified = if report.receipt.is_some() {
             let (sponsor, barrier) = audit.ok_or_else(|| {
@@ -905,6 +926,26 @@ impl ColdFlow {
     }
 }
 
+/// Creates the flow's custody directory under `parent` and opens it as a [`PrivateDirectory`].
+///
+/// The directory is owner-only (0700) from its creation, whatever the caller's umask:
+/// `tempfile::tempdir_in` alone creates `0777 & !umask`, which `PrivateDirectory` refuses under
+/// the common umask 022. The cold children reopen it with `PrivateDirectory::open_exact`.
+fn private_flow_directory(parent: &std::path::Path) -> Result<PathBuf> {
+    #[cfg(unix)]
+    let created = {
+        use std::os::unix::fs::PermissionsExt as _;
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)?
+    };
+    #[cfg(not(unix))]
+    let created = tempfile::tempdir_in(parent)?;
+    let directory = created.keep();
+    PrivateDirectory::open_or_create(&directory)?;
+    Ok(directory)
+}
+
 fn require_cold_deadline(deadline: Instant) -> Result<()> {
     ensure!(
         Instant::now() < deadline,
@@ -963,4 +1004,61 @@ fn cold_wallet_continuity_allows_only_one_success_gated_envelope_transition() {
     assert!(!state.observe(&consumed, &consumed, 0, true).unwrap());
     assert!(state.observe(&consumed, &pending, 0, true).is_err());
     assert!(state.observe(&consumed, &consumed, 0, false).is_err());
+}
+
+/// Set only in the re-executed child of `private_flow_directory_is_owner_only_under_umask_022`;
+/// it names the parent directory the child creates the flow directory in.
+#[cfg(unix)]
+const PRIVATE_FLOW_DIRECTORY_CHILD_ENV: &str = "IROHA_TEST_ONECALL_PRIVATE_FLOW_DIRECTORY_PARENT";
+
+#[cfg(unix)]
+#[test]
+fn private_flow_directory_is_owner_only_under_umask_022() -> Result<()> {
+    if let Some(parent) = std::env::var_os(PRIVATE_FLOW_DIRECTORY_CHILD_ENV) {
+        return private_flow_directory_child(std::path::Path::new(&parent));
+    }
+    // The umask is process-wide and libtest runs tests on shared threads, so this process never
+    // changes it: a fresh child of this test binary sets umask 022 itself and runs only this test.
+    let parent = tempfile::tempdir()?;
+    let parent_path = std::fs::canonicalize(parent.path())?;
+    let (_, module) = module_path!()
+        .split_once("::")
+        .ok_or_else(|| eyre!("one-call module not nested in test crate"))?;
+    let output = std::process::Command::new("/bin/sh")
+        .args(["-c", "umask 022; exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe()?)
+        .arg(format!(
+            "{module}::private_flow_directory_is_owner_only_under_umask_022"
+        ))
+        .args(["--exact", "--nocapture", "--test-threads=1"])
+        .env(PRIVATE_FLOW_DIRECTORY_CHILD_ENV, &parent_path)
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "umask-022 child did not create an owner-only flow directory: {}\nstdout:\n{stdout}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+/// The umask-022 child: it checks the umask is in effect, then that the flow directory is 0700
+/// and opens exactly as a [`PrivateDirectory`], as the cold children open it.
+#[cfg(unix)]
+fn private_flow_directory_child(parent: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let probe = parent.join("umask-probe");
+    std::fs::create_dir(&probe)?;
+    ensure!(
+        std::fs::symlink_metadata(&probe)?.permissions().mode() & 0o7777 == 0o755,
+        "the child does not run under umask 022"
+    );
+    let directory = private_flow_directory(parent)?;
+    ensure!(
+        std::fs::symlink_metadata(&directory)?.permissions().mode() & 0o7777 == 0o700,
+        "the flow directory is not owner-only 0700"
+    );
+    PrivateDirectory::open_exact(&directory)?;
+    Ok(())
 }

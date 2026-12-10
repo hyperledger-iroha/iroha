@@ -58,7 +58,7 @@ fn retain_cuts(network: &Network, output: &Path, through: u64) -> Result<()> {
     for _ in 0..4 {
         verifiers.push(SumeragiFinalityVerifier::new(
             &genesis,
-            &network.chain_id().to_string(),
+            network.chain_id().as_ref(),
             roster.clone(),
         )?);
     }

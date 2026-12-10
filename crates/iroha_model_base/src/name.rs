@@ -13,7 +13,6 @@ use std::{
     str::FromStr,
     string::String,
     sync::OnceLock,
-    vec::Vec,
 };
 const ERR_DOMAIN_NORMALISATION: &str = "domain name failed UTS-46 STD3 normalization requirements";
 const ERR_NFC_PROFILE: &str =

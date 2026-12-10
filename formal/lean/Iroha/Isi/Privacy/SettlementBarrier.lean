@@ -234,15 +234,176 @@ def Barrier.lockable (c : Wire) (b : Barrier) (h : Nat) : Bool :=
 def lookupLock (rows : List (Resource × Lock)) (k : Resource) : Option Lock :=
   (rows.find? (fun e => e.1 == k)).map Prod.snd
 
+/-- The bundle a row counts toward. A barrier row counts toward its barrier's bundle wherever it
+is stored, and a resource row toward its recorded owner. This is the owner used by the node's
+per-bundle row count (`rebuild_private_settlement_lock_indexes_v1`). The node keeps that count in
+a derived index. Registration and every release update the index in the same transaction as the
+table, and load rebuilds it from the table for both World generations. The model reads the
+table directly. Its refinement hypothesis is that the index equals `ownedCount` on every
+reachable World generation. An index entry for `b` then exists exactly when some row is owned by
+`b`. -/
 def owned (b : Nat) (row : Resource × Lock) : Bool :=
-  match row.2 with | .barrier .. => false | .resource id .. => id == b
+  match row.2 with | .barrier old _ => old.manifest.bundle == b | .resource id .. => id == b
 
+/-- The number of rows owned by `b`: the value of the node's derived count index. -/
+def ownedCount (rows : List (Resource × Lock)) (b : Nat) : Nat :=
+  (rows.filter (owned b)).length
+
+/-- Every expected row must be present with its exact value, and the bundle must own exactly as
+many rows as it expects. The expected keys are distinct and every expected row is owned by the
+bundle, so the count rules out any extra owned row, including a barrier row stored elsewhere. -/
 def exactLocks (c : Wire) (rows : List (Resource × Lock)) (b : Barrier) : Option (List Resource) := do
   let .barrier old h ← lookupLock rows (.bundle b.manifest.bundle) | none
   if !old.equivalent b || !old.lockable c h then none else
   let expected := old.resourceRows h
-  if !expected.all (fun (k,v) => lookupLock rows k == some v) ||
-      rows.any (fun r => owned b.manifest.bundle r && !(expected.map Prod.fst).contains r.1) then
+  if ownedCount rows b.manifest.bundle != expected.length ||
+      !expected.all (fun (k,v) => lookupLock rows k == some v) then
     none else some (expected.map Prod.fst)
+
+/-! The node decides "no extra row" by count equality. On a table with distinct keys, as the
+node's map has, that is the scan over every row the bundle owns. -/
+
+private theorem nodup_length_le {α : Type} [DecidableEq α] :
+    ∀ {l₁ l₂ : List α}, l₁.Nodup → l₁ ⊆ l₂ → l₁.length ≤ l₂.length
+  | [], _, _, _ => Nat.zero_le _
+  | a :: t, l₂, nd, s => by
+    have ⟨ha, nt⟩ := List.nodup_cons.1 nd
+    have mem : a ∈ l₂ := s List.mem_cons_self
+    have st : t ⊆ l₂.erase a := fun x hx => by
+      have hne : x ≠ a := fun e => ha (e ▸ hx)
+      exact (List.mem_erase_of_ne hne).2 (s (List.mem_cons_of_mem a hx))
+    have := nodup_length_le nt st
+    rw [List.length_erase_of_mem mem] at this
+    have := List.length_pos_of_mem mem
+    simp only [List.length_cons]
+    omega
+
+private theorem nodup_of_keys {rows : List (Resource × Lock)} (keys : (rows.map Prod.fst).Nodup) :
+    rows.Nodup :=
+  List.Pairwise.of_map Prod.fst (fun _ _ h e => h (congrArg Prod.fst e)) keys
+
+private theorem key_unique : ∀ {rows : List (Resource × Lock)}, (rows.map Prod.fst).Nodup →
+    ∀ {x y : Resource × Lock}, x ∈ rows → y ∈ rows → x.1 = y.1 → x = y
+  | [], _, _, _, hx, _, _ => nomatch hx
+  | a :: t, keys, x, y, hx, hy, h => by
+    rw [List.map_cons, List.nodup_cons] at keys
+    cases List.mem_cons.1 hx with
+    | inl ex =>
+      cases List.mem_cons.1 hy with
+      | inl ey => rw [ex, ey]
+      | inr yt => exact absurd (List.mem_map.2 ⟨y, yt, by rw [← h, ex]⟩) keys.1
+    | inr xt =>
+      cases List.mem_cons.1 hy with
+      | inl ey => exact absurd (List.mem_map.2 ⟨x, xt, by rw [h, ey]⟩) keys.1
+      | inr yt => exact key_unique keys.2 xt yt h
+
+/-- Take a table with distinct keys and expected rows with distinct keys, each present in the
+table and owned by `b`. Then `b` owns exactly as many rows as are expected iff every row owned by
+`b` has an expected key. -/
+theorem ownedCount_eq_length_iff {rows expected : List (Resource × Lock)} {b : Nat}
+    (keys : (rows.map Prod.fst).Nodup) (expectedKeys : (expected.map Prod.fst).Nodup)
+    (present : ∀ r ∈ expected, r ∈ rows) (own : ∀ r ∈ expected, owned b r = true) :
+    ownedCount rows b = expected.length ↔
+      ∀ r ∈ rows, owned b r = true → r.1 ∈ expected.map Prod.fst := by
+  have hexp : expected.Nodup := nodup_of_keys expectedKeys
+  have hF : (rows.filter (owned b)).Nodup := (nodup_of_keys keys).filter _
+  have sub : expected ⊆ rows.filter (owned b) := fun r hr =>
+    List.mem_filter.2 ⟨present r hr, own r hr⟩
+  have le := nodup_length_le hexp sub
+  unfold ownedCount
+  constructor
+  · intro h r hr ho
+    refine Classical.byContradiction fun hk => ?_
+    have hr' : r ∈ rows.filter (owned b) := List.mem_filter.2 ⟨hr, ho⟩
+    have sub' : expected ⊆ (rows.filter (owned b)).erase r := fun e he => by
+      have hne : e ≠ r := fun heq => hk (List.mem_map.2 ⟨e, he, by rw [heq]⟩)
+      exact (List.mem_erase_of_ne hne).2 (sub he)
+    have := nodup_length_le hexp sub'
+    rw [List.length_erase_of_mem hr'] at this
+    have := List.length_pos_of_mem hr'
+    omega
+  · intro h
+    have sub2 : rows.filter (owned b) ⊆ expected := fun r hr => by
+      obtain ⟨hr, ho⟩ := List.mem_filter.1 hr
+      obtain ⟨e, he, hek⟩ := List.mem_map.1 (h r hr ho)
+      have : e = r := key_unique keys (present e he) hr hek
+      exact this ▸ he
+    have := nodup_length_le hF sub2
+    omega
+
+
+/-- Every row of a registration is owned by its bundle. -/
+theorem resourceRows_owned (old : Barrier) (h : Nat) :
+    ∀ r ∈ old.resourceRows h, owned old.manifest.bundle r = true := by
+  intro r hr
+  simp only [Barrier.resourceRows, List.mem_cons, List.mem_flatMap, List.mem_map] at hr
+  rcases hr with rfl | ⟨_, _, k, _, rfl⟩
+  · simp [owned]
+  · simp [owned]
+
+/-- On a table with distinct keys, the count check of `exactLocks` is the scan "no row owned by
+the bundle lies outside its expected keys". -/
+theorem exactLocks_scan (c : Wire) (rows : List (Resource × Lock)) (b : Barrier)
+    (keys : (rows.map Prod.fst).Nodup) :
+    exactLocks c rows b = (do
+      let .barrier old h ← lookupLock rows (.bundle b.manifest.bundle) | none
+      if !old.equivalent b || !old.lockable c h then none else
+      let expected := old.resourceRows h
+      if !expected.all (fun (k,v) => lookupLock rows k == some v) ||
+          rows.any (fun r => owned b.manifest.bundle r && !(expected.map Prod.fst).contains r.1) then
+        none else some (expected.map Prod.fst)) := by
+  unfold exactLocks
+  cases hl : lookupLock rows (.bundle b.manifest.bundle) with
+  | none => rfl
+  | some l =>
+    cases l with
+    | resource => rfl
+    | barrier old h =>
+      simp only [Option.bind_eq_bind, Option.bind_some]
+      by_cases g : (!old.equivalent b || !old.lockable c h) = true
+      · simp only [g, if_true]
+      · simp only [g, Bool.false_eq_true, if_false]
+        simp only [Bool.or_eq_true, Bool.not_eq_true', not_or, Bool.not_eq_false] at g
+        obtain ⟨eqv, lock⟩ := g
+        have same : old.manifest = b.manifest := by
+          simp only [Barrier.equivalent, Bool.and_eq_true, beq_iff_eq] at eqv
+          exact eqv.1.1.1.1.2
+        have nd : ((old.resourceRows h).map Prod.fst).Nodup := by
+          simp only [Barrier.lockable, Bool.and_eq_true, decide_eq_true_eq] at lock
+          exact lock.2
+        by_cases all : (old.resourceRows h).all (fun (k,v) => lookupLock rows k == some v) = true
+        · have present : ∀ r ∈ old.resourceRows h, r ∈ rows := by
+            intro r hr
+            have := List.all_eq_true.1 all r hr
+            simp only [beq_iff_eq, lookupLock, Option.map_eq_some_iff] at this
+            obtain ⟨e, he, hv⟩ := this
+            have mem := List.mem_of_find?_eq_some he
+            have k := List.find?_some he
+            simp only [beq_iff_eq] at k
+            exact (Prod.ext k hv) ▸ mem
+          have own : ∀ r ∈ old.resourceRows h, owned b.manifest.bundle r = true :=
+            same ▸ resourceRows_owned old h
+          have iff := ownedCount_eq_length_iff keys nd present own
+          have all' : (old.resourceRows h).all (fun x => lookupLock rows x.fst == some x.snd) = true :=
+            all
+          have hany : (rows.any fun r => owned b.manifest.bundle r &&
+                !((old.resourceRows h).map Prod.fst).contains r.1) =
+              (ownedCount rows b.manifest.bundle != (old.resourceRows h).length) := by
+            by_cases cnt : ownedCount rows b.manifest.bundle = (old.resourceRows h).length
+            · rw [cnt, bne_self_eq_false, List.any_eq_false]
+              intro r hr
+              cases ho : owned b.manifest.bundle r
+              · simp
+              · simp [iff.1 cnt r hr ho]
+            · rw [bne_iff_ne.2 cnt]
+              refine Classical.byContradiction fun nn => cnt (iff.2 fun r hr ho => ?_)
+              simp only [Bool.not_eq_true, List.any_eq_false] at nn
+              have := nn r hr
+              simp only [ho, Bool.true_and, Bool.not_eq_false', List.elem_eq_mem,
+                decide_eq_true_eq] at this
+              exact this
+          rw [all', hany]
+          cases (ownedCount rows b.manifest.bundle != (old.resourceRows h).length) <;> rfl
+        · simp [all]
 
 end Iroha.Isi.Privacy.Settlement

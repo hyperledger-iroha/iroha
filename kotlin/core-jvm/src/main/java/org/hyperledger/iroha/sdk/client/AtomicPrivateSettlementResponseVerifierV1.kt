@@ -61,6 +61,17 @@ object AtomicPrivateSettlementNativeResponseVerifierV1 :
     private const val PUBLIC_KEY_MAX_BYTES = 1024
     private const val PRIVATE_SETTLEMENT_REJECTED_STATUS = -507
 
+    /**
+     * Purpose domain that begins every approval signing preimage. A bridge built before approvals
+     * carried it verified a bare body hash and has no domain export, so it is refused.
+     *
+     * TODO: rebuild and pin the Android and JVM `connect_norito_bridge` JNI libraries from this
+     * source; artifacts built before the domain export fail [requireAvailable].
+     */
+    private val AUDIT_APPROVAL_SIGNATURE_DOMAIN: ByteArray =
+        "iroha:nexus:private-settlement:audit-approval-signature:v1\u0000"
+            .toByteArray(StandardCharsets.US_ASCII)
+
     private val nativeLoadResult: Result<Unit> by lazy {
         runCatching {
             System.loadLibrary(LIBRARY_NAME)
@@ -89,6 +100,12 @@ object AtomicPrivateSettlementNativeResponseVerifierV1 :
                         invalid,
                     ) == PRIVATE_SETTLEMENT_REJECTED_STATUS,
             ) { "native private settlement response verifier rejected its linkage probe" }
+            val expectedDomain = AUDIT_APPROVAL_SIGNATURE_DOMAIN.copyOf()
+            check(
+                nativeAuditApprovalSignatureDomainMatchesV1(expectedDomain) == 0 &&
+                    nativeAuditApprovalSignatureDomainMatchesV1(ByteArray(1)) ==
+                    PRIVATE_SETTLEMENT_REJECTED_STATUS,
+            ) { "native private settlement approval verifier uses another signature domain" }
         }
     }
 
@@ -208,6 +225,9 @@ object AtomicPrivateSettlementNativeResponseVerifierV1 :
 
     @JvmStatic
     private external fun nativeBridgeAbiVersion(): Int
+
+    @JvmStatic
+    private external fun nativeAuditApprovalSignatureDomainMatchesV1(expectedDomain: ByteArray): Int
 
     @JvmStatic
     private external fun nativeVerifyCommitteeProofResponseV1(

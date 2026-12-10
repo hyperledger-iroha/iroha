@@ -28,6 +28,30 @@ use std::{
     },
 };
 
+/// The journal an unaudited original leaves: availability complete, a Prepare round whose
+/// intent is durable but which has neither completed nor failed, and a Register that was
+/// never attempted.
+pub(super) fn check_unaudited_prepare_checkpoint(journal: &WorkflowJournalV1) -> Result<()> {
+    let [availability, prepare, register, ..] = journal.steps.as_slice() else {
+        return Err(eyre!(
+            "original settlement journal lacks its first three steps"
+        ));
+    };
+    ensure!(
+        availability.is_done()
+            && prepare
+                .round
+                .as_ref()
+                .is_some_and(|round| round.state.is_unresolved() && round.transcript.is_none())
+            && register
+                .transaction
+                .as_ref()
+                .is_some_and(|tx| tx.attempts.is_empty()),
+        "missing audit must leave Prepare pending and cannot authorize Register"
+    );
+    Ok(())
+}
+
 /// Real file custody with one deliberate acknowledgement loss after durable CAS.
 struct CheckpointStorage {
     inner: FileWorkflowStorage,
@@ -225,22 +249,18 @@ impl PreparedSdkFlow {
     pub(super) fn await_independent_audit(&self, runtime: &tokio::runtime::Runtime) -> Result<()> {
         let operation = self.open()?;
         let outcome = runtime.block_on(operation.run(&Self::options()));
+        // The SDK returns its typed phase quorum error without journaling it. It reports too
+        // few votes, not their cause; the journal below fixes the step.
         ensure!(
-            matches!(outcome, Err(iroha::client::PrivateSettlementError::Workflow(ref error))
-                if error.step_index == Some(1)
-                    && error.code == iroha::workflow::WorkflowErrorCode::LocalResourceUnavailable),
+            matches!(
+                &outcome,
+                Err(iroha::client::PrivateSettlementError::Protocol(error)) if error
+                    .downcast_ref::<iroha::client::PrivateSettlementPhaseQuorumError>()
+                    .is_some()
+            ),
             "unaudited operation must stop specifically at Prepare: {outcome:?}"
         );
-        let journal = self.journal()?;
-        ensure!(
-            journal.steps[0].is_done()
-                && !journal.steps[1].is_done()
-                && journal.steps[2]
-                    .transaction
-                    .as_ref()
-                    .is_none_or(|tx| tx.attempts.is_empty()),
-            "missing audit cannot authorize Register"
-        );
+        check_unaudited_prepare_checkpoint(&self.journal()?)?;
         // The caller next obtains a roster-pinned, BLS-authenticated quorum auditor
         // view of the exact Collecting material. This generic, deliberately redacted
         // phase error alone does not establish the missing-audit cause. Only approvals

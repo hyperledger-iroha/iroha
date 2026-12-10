@@ -19,14 +19,25 @@ use crate::privacy_engines::{
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 
-/// At most four queries retain weights and inversion-prefix scratch, regardless of Rayon width.
-const QUERY_BATCH: usize = 4;
+/// At most four native cosets retain weight tables and inversion scratch at once.
+const COSET_BATCH: usize = 4;
 
 enum Column {
     Constant(F),
-    Dense { offset: F, deltas: Vec<F> },
-    Sparse { offset: F, deltas: Vec<(usize, F)> },
-    Shift { source: usize, offset: F },
+    Dense {
+        offset: F,
+        deltas: Vec<F>,
+        small_sum: bool,
+    },
+    Sparse {
+        offset: F,
+        deltas: Vec<(usize, F)>,
+        small_sum: bool,
+    },
+    Shift {
+        source: usize,
+        offset: F,
+    },
 }
 impl Column {
     fn delta_at(&self, row: usize) -> F {
@@ -47,6 +58,16 @@ impl Column {
                 unreachable!("only unique nonconstant columns are indexed")
             }
         }
+    }
+}
+
+/// When the nonnegative public deltas sum to at most u64::MAX, multiplying
+/// each by any canonical field word still leaves the entire dot product in u128.
+fn base_dot(terms: impl Iterator<Item = (F, F)>, small_sum: bool) -> F {
+    if small_sum {
+        F::reduce(terms.map(|(a, b)| u128::from(a.0) * u128::from(b.0)).sum())
+    } else {
+        terms.fold(F::ZERO, |sum, (a, b)| sum.add(a.mul(b)))
     }
 }
 
@@ -83,10 +104,12 @@ impl Oracle {
         for mut column in columns {
             let offset = column[0];
             let mut nonzero = 0;
+            let mut delta_sum = 0_u128;
             let mut fingerprint = 0xcbf2_9ce4_8422_2325_u64;
             for value in &mut column {
                 *value = value.sub(offset);
                 nonzero += usize::from(*value != F::ZERO);
+                delta_sum += u128::from(value.0);
                 fingerprint = (fingerprint ^ value.0).wrapping_mul(0x0000_0100_0000_01b3);
             }
             if nonzero == 0 {
@@ -114,6 +137,7 @@ impl Oracle {
                 .entry(fingerprint)
                 .or_default()
                 .push(packed.len());
+            let small_sum = delta_sum <= u128::from(u64::MAX);
             if nonzero <= size / 4 {
                 let mut deltas = Vec::new();
                 deltas
@@ -125,11 +149,16 @@ impl Oracle {
                         .enumerate()
                         .filter(|(_, value)| *value != F::ZERO),
                 );
-                packed.push(Column::Sparse { offset, deltas });
+                packed.push(Column::Sparse {
+                    offset,
+                    deltas,
+                    small_sum,
+                });
             } else {
                 packed.push(Column::Dense {
                     offset,
                     deltas: column,
+                    small_sum,
                 });
             }
         }
@@ -142,7 +171,7 @@ impl Oracle {
         })
     }
 
-    fn evaluate(&self, x: F) -> Result<Vec<F>, ProofManagedNoteStarkErrorV1> {
+    fn base_weights(&self, x: F) -> Result<Vec<F>, ProofManagedNoteStarkErrorV1> {
         let size = self.roots.len();
         let factor = x.pow(size as u128).sub(F::ONE).mul(self.inverse_size);
         if factor == F::ZERO {
@@ -158,6 +187,17 @@ impl Oracle {
         for (weight, root) in weights.iter_mut().zip(&self.roots) {
             *weight = weight.mul(*root).mul(factor);
         }
+        Ok(weights)
+    }
+
+    /// If x is advanced by k native roots, its Lagrange weights rotate by k.
+    fn base_row(
+        &self,
+        weights: &[F],
+        rotation: usize,
+    ) -> Result<Vec<F>, ProofManagedNoteStarkErrorV1> {
+        let n = weights.len();
+        let (prefix, suffix) = weights.split_at((n - rotation) & (n - 1));
         let mut result = Vec::<F>::new();
         result
             .try_reserve_exact(self.columns.len())
@@ -166,22 +206,26 @@ impl Oracle {
             result.push(match column {
                 Column::Constant(value) => *value,
                 Column::Shift { source, offset } => result[*source].add(*offset),
-                Column::Dense { offset, deltas } => {
-                    deltas
+                Column::Dense {
+                    offset,
+                    deltas,
+                    small_sum,
+                } => {
+                    let terms = deltas
                         .iter()
-                        .zip(&weights)
-                        .fold(*offset, |sum, (delta, weight)| {
-                            if *delta == F::ZERO {
-                                sum
-                            } else {
-                                sum.add(delta.mul(*weight))
-                            }
-                        })
+                        .copied()
+                        .zip(suffix.iter().chain(prefix).copied());
+                    offset.add(base_dot(terms, *small_sum))
                 }
-                Column::Sparse { offset, deltas } => {
-                    deltas.iter().fold(*offset, |sum, (index, delta)| {
-                        sum.add(delta.mul(weights[*index]))
-                    })
+                Column::Sparse {
+                    offset,
+                    deltas,
+                    small_sum,
+                } => {
+                    let terms = deltas.iter().map(|&(index, delta)| {
+                        (delta, weights[index.wrapping_sub(rotation) & (n - 1)])
+                    });
+                    offset.add(base_dot(terms, *small_sum))
                 }
             });
         }
@@ -190,7 +234,7 @@ impl Oracle {
 
     /// Evaluate every fixed interpolant at one extension-field point.
     ///
-    /// These are the barycentric weights of [`Self::evaluate`] lifted to Fp4. A
+    /// These are the barycentric weights of [`Self::base_weights`] lifted to Fp4. A
     /// point in the native subgroup has no finite weight and is rejected; the
     /// transcript never derives one as an out-of-domain point.
     fn evaluate_extension(&self, point: E) -> Result<Vec<E>, ProofManagedNoteStarkErrorV1> {
@@ -211,9 +255,9 @@ impl Oracle {
             .map_err(|_| ProofManagedNoteStarkErrorV1::Resource)?;
         weights.extend(self.roots.iter().map(|root| point.sub(E::from_base(*root))));
         batch_invert_fp4_nonzero_v1(&mut weights).map_err(map_aggregate_error_v1)?;
-        // L_j(z) = (z^N-1) * omega^j / (N * (z-omega^j)).
+        // The common (z^N-1)/N factor scales each column sum once.
         for (weight, root) in weights.iter_mut().zip(&self.roots) {
-            *weight = weight.mul_base(*root).mul(factor);
+            *weight = weight.mul_base(*root);
         }
         let mut result = Vec::<E>::new();
         result
@@ -223,21 +267,25 @@ impl Oracle {
             result.push(match column {
                 Column::Constant(value) => E::from_base(*value),
                 Column::Shift { source, offset } => result[*source].add(E::from_base(*offset)),
-                Column::Dense { offset, deltas } => deltas.iter().zip(&weights).fold(
-                    E::from_base(*offset),
-                    |sum, (delta, weight)| {
+                Column::Dense { offset, deltas, .. } => deltas
+                    .iter()
+                    .zip(&weights)
+                    .fold(E::ZERO, |sum, (delta, weight)| {
                         if *delta == F::ZERO {
                             sum
                         } else {
                             sum.add(weight.mul_base(*delta))
                         }
-                    },
-                ),
-                Column::Sparse { offset, deltas } => deltas
+                    })
+                    .mul(factor)
+                    .add(E::from_base(*offset)),
+                Column::Sparse { offset, deltas, .. } => deltas
                     .iter()
-                    .fold(E::from_base(*offset), |sum, (index, delta)| {
+                    .fold(E::ZERO, |sum, (index, delta)| {
                         sum.add(weights[*index].mul_base(*delta))
-                    }),
+                    })
+                    .mul(factor)
+                    .add(E::from_base(*offset)),
             });
         }
         Ok(result)
@@ -250,17 +298,30 @@ impl Oracle {
         query_indices: &[usize],
     ) -> Result<BTreeMap<usize, Vec<F>>, ProofManagedNoteStarkErrorV1> {
         let lde_root = goldilocks_primitive_root_v1(lde_log2).map_err(map_transparent_error_v1)?;
+        let stride = checked_trace_size_v1(lde_log2)? / self.roots.len();
+        // For i = r + k * stride, x_i = x_r * omega^k. In
+        // L_j(x) = (x^N - 1) * omega^j / (N * (x - omega^j)) the factor
+        // x^N is invariant on a native coset and L_j(x_i) = L_{j-k}(x_r).
+        let mut cosets = BTreeMap::<usize, Vec<usize>>::new();
+        for &index in query_indices {
+            cosets.entry(index % stride).or_default().push(index);
+        }
+        let cosets = cosets.into_iter().collect::<Vec<_>>();
         let mut rows = BTreeMap::new();
-        for batch in query_indices.chunks(QUERY_BATCH) {
+        for batch in cosets.chunks(COSET_BATCH) {
             let results = batch
                 .par_iter()
-                .map(|index| {
-                    let x = F(GOLDILOCKS_GENERATOR_V1).mul(lde_root.pow(*index as u128));
-                    self.evaluate(x)
+                .map(|(residue, indices)| {
+                    let x = F(GOLDILOCKS_GENERATOR_V1).mul(lde_root.pow(*residue as u128));
+                    let weights = self.base_weights(x)?;
+                    indices
+                        .par_iter()
+                        .map(|&index| Ok((index, self.base_row(&weights, index / stride)?)))
+                        .collect::<Result<Vec<_>, ProofManagedNoteStarkErrorV1>>()
                 })
                 .collect::<Vec<_>>();
-            for (index, row) in batch.iter().copied().zip(results) {
-                rows.insert(index, row?);
+            for result in results {
+                rows.extend(result?);
             }
         }
         Ok(rows)
@@ -463,11 +524,41 @@ mod tests {
     }
 
     #[test]
+    fn orbit_rotations_and_wide_column_sums_match_the_full_coset() {
+        use crate::privacy_engines::transparent_stark::GOLDILOCKS_MODULUS_V1 as P;
+        let n = 32;
+        let columns = vec![
+            (0..n).map(|j| F((j * 7) as u64)).collect(),
+            (0..n)
+                .map(|j| {
+                    if j % 3 == 0 {
+                        F(j as u64)
+                    } else {
+                        F(P - 1 - j as u64)
+                    }
+                })
+                .collect(),
+            (0..n)
+                .map(|j| if j % 7 == 1 { F(P - 1) } else { F::ZERO })
+                .collect(),
+        ];
+        let reference = super::super::fixed_lde_columns_v1(&columns, 5, 7).unwrap();
+        let indices = (0..128).rev().collect::<Vec<_>>();
+        let actual = query_rows_v1(columns, 5, 7, &indices).unwrap();
+        for index in indices {
+            assert_eq!(
+                actual[&index],
+                reference.iter().map(|col| col[index]).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
     fn native_subgroup_is_rejected_and_privacy_coset_is_disjoint() {
         let oracle = Oracle::new(vec![vec![F::ONE; 8]], 3).expect("small native oracle");
         for root in &oracle.roots {
             assert_eq!(
-                oracle.evaluate(*root),
+                oracle.base_weights(*root),
                 Err(ProofManagedNoteStarkErrorV1::InvalidProfile),
                 "a zero denominator must never produce an interpolated row"
             );

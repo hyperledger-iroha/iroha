@@ -737,8 +737,9 @@ pub fn validate_private_settlement_drain_v1(
         ));
     }
     // H1 is the signed initial policy, before any private monetary obligation can exist.
-    // Core unconditionally forbids Register/Finalize/Abort carriers in genesis. Pool bootstrap
-    // remains allowed. The schedule still activates strictly after genesis, never within it.
+    // Core unconditionally forbids Register/Finalize/Abort carriers in genesis, and no pool
+    // can be activated there: genesis resolves routes at anchor 0, which no native route
+    // admits. The schedule still activates strictly after genesis, never within it.
     if scheduled_at_height == 1 {
         return if effective_at_height > scheduled_at_height {
             Ok(())

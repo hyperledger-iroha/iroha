@@ -1,7 +1,12 @@
 //! One existing workflow round owns original source/secret/proof custody.
 use super::*;
 use iroha::workflow::{
-    CustodyHandleV1, WorkflowJournalV1, WorkflowRunnerLease, WorkflowStorageError,
+    CustodyHandleV1, RoundStateV1, WorkflowJournalV1, WorkflowRunnerLease, WorkflowStatusV1,
+    WorkflowStorageError,
+};
+use iroha_core_privacy::privacy_engines::atomic_private_settlement::{
+    check_atomic_private_settlement_capsule_fit_v1,
+    inspect_atomic_private_settlement_authorized_leg_v1,
 };
 use std::{
     collections::BTreeSet,
@@ -112,8 +117,10 @@ impl VerifiedProofs {
 // and actual worker TLS cleanup finish. The canonical worker remains the sole lifecycle owner.
 struct OriginalArtifacts {
     artifacts: Vec<Artifact>,
-    // Derived from the same authenticated cut on every reopen; never node configuration.
-    max_carrier_bytes: u64,
+    // The Register limit: the caller's allowance capped by every selected cut's governed
+    // limit. Derived from the same authenticated cut on every reopen; never node
+    // configuration. Finalize and Abort keep the caller's allowance instead.
+    max_register_carrier_bytes: u64,
     lease: Box<dyn WorkflowRunnerLease>,
 }
 impl OriginalArtifacts {
@@ -130,7 +137,7 @@ impl OriginalArtifacts {
         let Self {
             artifacts,
             lease,
-            max_carrier_bytes: _,
+            max_register_carrier_bytes: _,
         } = self;
         let (result, original_lease) =
             run_native_worker(permit, lease, move || work(artifacts)).await?;
@@ -499,45 +506,19 @@ impl PreparationDriver {
         let original_block = block.clone();
         let (original, original_lease) = run_native_worker(permit, lease, move || {
             (|| -> std::result::Result<_, OneCallPrivateSettlementError> {
-                proof.verify(
-                    request.intent().network_id,
-                    request.0.schemas.as_slice(),
-                    &selectors,
-                    &original_block,
-                )?;
-                // Public mismatches on any later leg must refuse before the first wallet
-                // opening or reservation. Reuse the producer's Model-owned exact join.
-                let mut max_carrier_bytes = request.0.max_carrier_bytes;
-                for (index, member) in proof.contexts.iter().enumerate() {
-                    let selected = member.verify(
-                        request.intent().network_id,
-                        request.0.schemas.as_slice(),
-                        selectors.pools[index],
-                        &original_block,
-                    )?;
-                    selected
-                        .verify_intent(request.intent(), request.intent().legs[index].ordinal)?;
-                    max_carrier_bytes =
-                        max_carrier_bytes.min(validate_selected_request(&request, &selected)?);
-                    if selected.pool_cut().block_time_ms() < request.0.minimum_context_time_ms {
-                        return Err(OneCallPrivateSettlementError::Binding);
-                    }
-                }
-                let digest = domain_digest(
-                    b"iroha:private-settlement:original-contexts:v1\0",
-                    &[&norito::encode_canonical(&proof)?],
-                );
+                let (digest, max_register_carrier_bytes) =
+                    verify_original_contexts(&request, &proof, &selectors, &original_block)?;
                 // All exact selected context is durable before the first wallet call. One
                 // physical source and one atomic encrypted file prevent partial-cut stranding.
                 if publish {
                     artifacts.publish_context(context_key, &proof, maximum)?;
                 }
-                Ok((Arc::new(proof), digest, max_carrier_bytes))
+                Ok((Arc::new(proof), digest, max_register_carrier_bytes))
             })()
         })
         .await?;
         lease = original_lease;
-        let (contexts, context_digest, max_carrier_bytes) = original?;
+        let (contexts, context_digest, max_register_carrier_bytes) = original?;
         // One admitted worker and the original round lease cover every leg. Wallet calls
         // and artifact publication stay on that worker in leg order; only the proofs of
         // already reserved legs overlap, and each window joins before it is published.
@@ -572,7 +553,7 @@ impl PreparationDriver {
         self.retained_bytes.store(bytes, Ordering::Relaxed);
         Ok(Some(OriginalArtifacts {
             artifacts: complete,
-            max_carrier_bytes,
+            max_register_carrier_bytes,
             lease,
         }))
     }
@@ -627,7 +608,7 @@ impl PreparationDriver {
             return Err(OneCallPrivateSettlementError::Pending);
         };
         let request = self.request.clone();
-        let max_carrier_bytes = artifacts.max_carrier_bytes;
+        let max_register_carrier_bytes = artifacts.max_register_carrier_bytes;
         artifacts
             .complete(self.worker.clone(), move |artifacts| {
                 let digests = artifacts
@@ -650,10 +631,13 @@ impl PreparationDriver {
                     inputs,
                 )
                 .map_err(AtomicPrivateSettlementPreparationErrorV1::Wallet)?;
-                Ok(PrivateSettlementRequest::new(
+                // Register is bounded by the governed limit; Finalize and Abort keep the
+                // fixed cleanup envelope within the caller's own, possibly larger, allowance.
+                Ok(PrivateSettlementRequest::with_register_limit(
                     bundle.materials,
                     request.0.endpoints.clone(),
-                    max_carrier_bytes,
+                    request.0.max_carrier_bytes,
+                    max_register_carrier_bytes,
                 )?)
             })
             .await
@@ -698,6 +682,149 @@ impl PreparationDriver {
         drop(original_lease);
         result
     }
+
+    /// The journaled round of this request when no round outcome was ever recorded: the
+    /// engine's intent (round started or waiting, `round`) with no participant, transcript,
+    /// custody handle or failure, on a workflow still in progress or cancelling. These are
+    /// necessary conditions only; [`Self::withdraw_refused`] re-establishes the refusal.
+    pub fn refused_round(
+        &self,
+        journal: &WorkflowJournalV1,
+        round: Digest32,
+    ) -> std::result::Result<Digest32, OneCallPrivateSettlementError> {
+        let step = journal
+            .steps
+            .first()
+            .ok_or(OneCallPrivateSettlementError::Binding)?;
+        let recorded = step
+            .round
+            .as_ref()
+            .ok_or(OneCallPrivateSettlementError::Binding)?;
+        if journal.plan() != self.request.plan()
+            || !matches!(
+                journal.status,
+                WorkflowStatusV1::InProgress | WorkflowStatusV1::Cancelling
+            )
+            || step.transaction.is_some()
+            || !matches!(
+                recorded.state,
+                RoundStateV1::RoundStarted | RoundStateV1::RoundWaiting
+            )
+            || recorded.round_id != Some(round)
+            || !recorded.participants.is_empty()
+            || recorded.transcript.is_some()
+            || recorded.transcript_digest.is_some()
+            || !recorded.custody_handles.is_empty()
+            || recorded.failure.is_some()
+        {
+            return Err(OneCallPrivateSettlementError::Binding);
+        }
+        Ok(round)
+    }
+
+    /// Withdraw the never-bound staged originals of this request's refused `round`, or return
+    /// the receipt of that withdrawal if it already completed.
+    ///
+    /// The round's proof lease fences every preparation, run, recovery and retry of this
+    /// request; it is taken first and, once moved into the native worker, held until that
+    /// worker exits. Under it, `journal` is read again and must show `round` with no outcome
+    /// ([`Self::refused_round`]); the original selected cut is authenticated exactly as
+    /// preparation selects it (from its durable finality checkpoint or this call's bounded
+    /// finality reads, which may record that checkpoint); and, on the worker, the durable
+    /// selected context, which is never fetched or written here, is reverified against it and
+    /// every leg's prepared-artifact slot must be empty and readable. Only then does the wallet
+    /// receive the live invocation, on the same worker. No wallet mutation happens before that
+    /// call; the read-only wallet calls of an earlier pass are not repeated here.
+    pub async fn withdraw_refused(
+        &self,
+        round: Digest32,
+        journal: impl FnOnce() -> std::result::Result<Option<WorkflowJournalV1>, WorkflowError>,
+    ) -> std::result::Result<PrivateSettlementWithdrawalReceipt, OneCallPrivateSettlementError>
+    {
+        let lease_id = WorkflowId::from_bytes(domain_digest(
+            b"iroha:private-settlement:proof-worker:v1\0",
+            &[&round],
+        ));
+        let mut lease = self
+            .storage
+            .acquire_runner(&lease_id)
+            .map_err(storage_error)?;
+        let journal = journal()?.ok_or(OneCallPrivateSettlementError::Binding)?;
+        self.refused_round(&journal, round)?;
+        let request = self.request.clone();
+        let selectors = PrivateSettlementContextRequestV1 {
+            pools: request
+                .intent()
+                .legs
+                .iter()
+                .map(|leg| PrivateSettlementPoolKeyV1 {
+                    route: leg.route,
+                    pool_id: leg.pool_id,
+                })
+                .collect(),
+        };
+        selectors.validate()?;
+        let context_key = ArtifactKey {
+            request: request.0.digest,
+            round,
+            ordinal: 0,
+        };
+        let (block, returned_lease, _) = self.selected_block(context_key, lease).await?;
+        lease = returned_lease;
+        let artifacts = self.artifacts.clone();
+        let wallet = self.wallet.clone();
+        let maximum = request.0.max_artifact_bytes;
+        let permit = self
+            .worker
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| OneCallPrivateSettlementError::Capacity)?;
+        let (receipt, original_lease) = run_native_worker(permit, lease, move || {
+            (|| -> std::result::Result<_, OneCallPrivateSettlementError> {
+                let (contexts, _) = artifacts
+                    .read_context(context_key, maximum)?
+                    .ok_or(OneCallPrivateSettlementError::Binding)?;
+                let (context_digest, _) =
+                    verify_original_contexts(&request, &contexts, &selectors, &block)?;
+                // A present slot is a prepared leg; an unreadable one is uncertain custody.
+                for leg in &request.intent().legs {
+                    let key = ArtifactKey {
+                        request: request.0.digest,
+                        round,
+                        ordinal: leg.ordinal,
+                    };
+                    if artifacts.read(key, maximum)?.is_some() {
+                        return Err(OneCallPrivateSettlementError::Binding);
+                    }
+                }
+                let verified = contexts
+                    .contexts
+                    .iter()
+                    .zip(&request.intent().legs)
+                    .map(|(member, leg)| {
+                        member.verify(
+                            request.intent().network_id,
+                            request.0.schemas.as_slice(),
+                            PrivateSettlementPoolKeyV1 {
+                                route: leg.route,
+                                pool_id: leg.pool_id,
+                            },
+                            &block,
+                        )
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                wallet.withdraw_refused(&PrivateSettlementWithdrawal::new(
+                    &request,
+                    round,
+                    context_digest,
+                    &verified,
+                ))
+            })()
+        })
+        .await?;
+        drop(original_lease);
+        receipt
+    }
 }
 /// Everything one round's legs are prepared from, borrowed by the original native worker.
 struct LegOriginals<'a> {
@@ -710,6 +837,21 @@ struct LegOriginals<'a> {
     wallet: &'a dyn PrivateSettlementWallet,
     verified: &'a VerifiedProofs,
     may_prepare: bool,
+}
+
+/// What preflight decided for one leg, before any reservation or proof of any leg.
+enum Planned<'a> {
+    /// A durable original was reopened, validated and charged to the byte budgets.
+    Reopened((Artifact, usize)),
+    /// The leg needs preparation: its governed openings match the selected cut and the
+    /// exact original authorization the wallet sized fits the leg's capsule class.
+    Sized {
+        context: iroha_data_model::nexus::VerifiedPrivateSettlementContextV1<'a>,
+        opening: PrivateSettlementRestrictedOpening,
+        inspection: AtomicPrivateSettlementReservationInspectionV1,
+    },
+    /// No durable original exists and this call may not prepare one.
+    Absent,
 }
 
 /// One leg whose openings were checked and whose wallet inputs are reserved.
@@ -729,20 +871,116 @@ struct ProvedLeg<'a> {
 impl<'a> LegOriginals<'a> {
     /// Reopen or prepare every leg and return the artifacts with the retained byte total.
     /// `None` means a leg is absent and this call may not prepare it.
+    ///
+    /// Preflight sizes every leg before the first reservation; only then are legs reserved,
+    /// proved and published in windows.
     fn prepare(
         &self,
         retained: usize,
         helpers: &ProverHelpers,
     ) -> std::result::Result<Option<(Vec<Artifact>, usize)>, OneCallPrivateSettlementError> {
-        let mut bytes = retained;
+        let (mut planned, mut bytes) = self.preflight(retained)?;
         let artifacts = leg_pipeline::run_legs(
             self.request.intent().legs.len(),
             helpers,
-            |index| self.admit(index),
+            |index| self.admit(index, planned[index].take()),
             |index, leg| self.prove(index, leg),
             |index, ready| self.complete(index, ready, &mut bytes),
         )?;
         Ok(artifacts.map(|artifacts| (artifacts, bytes)))
+    }
+
+    // On the original worker, before any leg is reserved or proved, in two passes over the
+    // legs in leg order. Pass A: each leg's selected context, then either its durable original,
+    // validated and charged once as it is retained, or, when this call may prepare, its
+    // governed policy through a read-only opening, authenticated against the digest the
+    // original selected cut commits, and that policy's capsule class against the same cut's
+    // governed mask (an excluded class is the generic `Binding`). Pass B, only after every leg
+    // passed A: the exact size of each opened leg's original authorization against that class.
+    // Neither pass reserves, binds a round or publishes, so any refusal here stops the call
+    // before the first reservation of any leg. Planning stops at the first absent leg, which
+    // admission then reports exactly as before.
+    fn preflight(
+        &self,
+        retained: usize,
+    ) -> std::result::Result<(Vec<Option<Planned<'a>>>, usize), OneCallPrivateSettlementError> {
+        let request = self.request;
+        let legs = request.intent().legs.len();
+        let mut planned = Vec::with_capacity(legs);
+        let mut opened = Vec::with_capacity(legs);
+        let mut bytes = retained;
+        for index in 0..legs {
+            let leg = &request.intent().legs[index];
+            let context = self.contexts.contexts[index].verify(
+                request.intent().network_id,
+                request.0.schemas.as_slice(),
+                PrivateSettlementPoolKeyV1 {
+                    route: leg.route,
+                    pool_id: leg.pool_id,
+                },
+                self.block,
+            )?;
+            if context.pool_cut().block_time_ms() < request.0.minimum_context_time_ms {
+                return Err(OneCallPrivateSettlementError::Binding);
+            }
+            if let Some(existing) = self
+                .artifacts
+                .read(self.key(index), request.0.max_artifact_bytes)?
+            {
+                validate_artifact(
+                    request,
+                    &context,
+                    self.context_digest,
+                    &existing.0,
+                    self.verified,
+                )?;
+                bytes = within_total(request, bytes, existing.1)?;
+                planned.push(Some(Planned::Reopened(existing)));
+                continue;
+            }
+            if !self.may_prepare {
+                planned.push(Some(Planned::Absent));
+                break;
+            }
+            let terms = &request.0.terms[index];
+            let opening = self
+                .wallet
+                .open_policy(request.intent(), leg.ordinal, terms)?;
+            context.verify_openings(
+                &opening.governance,
+                &opening.policy,
+                &terms.asset,
+                opening.governance.body.asset_binding_salt,
+                request.intent().expiry_height,
+            )?;
+            // `verify_openings` recomputed the policy digest and bound it to this cut's
+            // committed governance, so the class below is the authenticated one.
+            let class = check_policy_class(&context, &opening.policy)?;
+            planned.push(None);
+            opened.push((index, context, opening, class));
+        }
+        planned.resize_with(legs, || None);
+        for (index, context, opening, class) in opened {
+            let leg = &request.intent().legs[index];
+            let inspection = self.wallet.preflight_authorized(
+                self.round,
+                request.intent(),
+                leg.ordinal,
+                &request.0.terms[index],
+            )?;
+            check_atomic_private_settlement_capsule_fit_v1(
+                leg.ordinal,
+                class,
+                inspection.plaintext_bytes,
+            )
+            .map_err(AtomicPrivateSettlementPreparationErrorV1::from)?;
+            planned[index] = Some(Planned::Sized {
+                context,
+                opening,
+                inspection,
+            });
+        }
+        Ok((planned, bytes))
     }
 
     fn key(&self, index: usize) -> ArtifactKey {
@@ -753,56 +991,31 @@ impl<'a> LegOriginals<'a> {
         }
     }
 
-    // On the original worker, in leg order: every check and wallet effect that precedes a
-    // proof. A leg is reserved only after its openings match the selected cut.
+    // On the original worker, in leg order: the wallet reservation of a leg preflight sized,
+    // and every check that precedes its proof. Reservation takes the custody lock again and
+    // repeats its round, terminal and selection checks, so a conflict still refuses here;
+    // the reserved authorization must then be exactly the one sized, length included.
     fn admit(
         &self,
         index: usize,
+        planned: Option<Planned<'a>>,
     ) -> std::result::Result<
         Admission<AdmittedLeg<'a>, (Artifact, usize)>,
         OneCallPrivateSettlementError,
     > {
+        let (context, opening, sized) =
+            match planned.ok_or(OneCallPrivateSettlementError::Binding)? {
+                Planned::Reopened(existing) => return Ok(Admission::Reopened(existing)),
+                Planned::Absent => return Ok(Admission::Absent),
+                Planned::Sized {
+                    context,
+                    opening,
+                    inspection,
+                } => (context, opening, inspection),
+            };
         let request = self.request;
         let leg = &request.intent().legs[index];
-        let context = self.contexts.contexts[index].verify(
-            request.intent().network_id,
-            request.0.schemas.as_slice(),
-            PrivateSettlementPoolKeyV1 {
-                route: leg.route,
-                pool_id: leg.pool_id,
-            },
-            self.block,
-        )?;
-        if context.pool_cut().block_time_ms() < request.0.minimum_context_time_ms {
-            return Err(OneCallPrivateSettlementError::Binding);
-        }
-        if let Some(existing) = self
-            .artifacts
-            .read(self.key(index), request.0.max_artifact_bytes)?
-        {
-            validate_artifact(
-                request,
-                &context,
-                self.context_digest,
-                &existing.0,
-                self.verified,
-            )?;
-            return Ok(Admission::Reopened(existing));
-        }
-        if !self.may_prepare {
-            return Ok(Admission::Absent);
-        }
         let terms = &request.0.terms[index];
-        let opening = self
-            .wallet
-            .open_policy(request.intent(), leg.ordinal, terms)?;
-        context.verify_openings(
-            &opening.governance,
-            &opening.policy,
-            &terms.asset,
-            opening.governance.body.asset_binding_salt,
-            request.intent().expiry_height,
-        )?;
         let secrets =
             self.wallet
                 .reserve_or_reopen(self.round, request.intent(), leg.ordinal, terms)?;
@@ -815,6 +1028,14 @@ impl<'a> LegOriginals<'a> {
             || plaintext.amount != terms.amount
             || !reimbursement_matches
             || plaintext.memo != terms.memo
+        {
+            return Err(OneCallPrivateSettlementError::Binding);
+        }
+        if inspect_atomic_private_settlement_authorized_leg_v1(
+            request.intent(),
+            leg.ordinal,
+            &secrets,
+        )? != sized
         {
             return Err(OneCallPrivateSettlementError::Binding);
         }
@@ -832,6 +1053,8 @@ impl<'a> LegOriginals<'a> {
         leg: AdmittedLeg<'a>,
     ) -> std::result::Result<ProvedLeg<'a>, OneCallPrivateSettlementError> {
         let request = self.request;
+        #[cfg(test)]
+        record_proof_start(request.0.digest);
         let terms = &request.0.terms[index];
         let AdmittedLeg {
             context,
@@ -852,7 +1075,6 @@ impl<'a> LegOriginals<'a> {
                 request.intent().legs[index].ordinal,
                 &verified,
                 secrets,
-                request.0.padding,
             )?
         };
         Ok(ProvedLeg {
@@ -871,14 +1093,9 @@ impl<'a> LegOriginals<'a> {
         bytes: &mut usize,
     ) -> std::result::Result<Artifact, OneCallPrivateSettlementError> {
         let request = self.request;
-        let within_total = |bytes: usize, length: usize| {
-            bytes
-                .checked_add(length)
-                .filter(|total| *total <= request.0.max_total_artifact_bytes)
-                .ok_or(OneCallPrivateSettlementError::Capacity)
-        };
-        let (artifact, length) = match ready {
-            Ready::Reopened(existing) => existing,
+        match ready {
+            // Preflight charged the reopened original as it retained it.
+            Ready::Reopened((artifact, _)) => Ok(artifact),
             Ready::Proved(ProvedLeg {
                 context,
                 policy,
@@ -911,14 +1128,116 @@ impl<'a> LegOriginals<'a> {
                     self.verified,
                 )?;
                 let length = norito::canonical_frame_len(&artifact)?;
-                within_total(*bytes, length)?;
+                let total = within_total(request, *bytes, length)?;
                 self.artifacts
                     .publish(&artifact, request.0.max_artifact_bytes)?;
-                (artifact, length)
+                *bytes = total;
+                Ok(artifact)
             }
-        };
-        *bytes = within_total(*bytes, length)?;
-        Ok(artifact)
+        }
+    }
+}
+
+// Charge `length` retained bytes to the request's cumulative artifact budget.
+fn within_total(
+    request: &OneCallPrivateSettlementRequest,
+    bytes: usize,
+    length: usize,
+) -> std::result::Result<usize, OneCallPrivateSettlementError> {
+    bytes
+        .checked_add(length)
+        .filter(|total| *total <= request.0.max_total_artifact_bytes)
+        .ok_or(OneCallPrivateSettlementError::Capacity)
+}
+
+// Request digest of every leg proof this test process has started, so a test can show that a
+// refusal proved nothing for its own request while other tests prove concurrently.
+#[cfg(test)]
+static PROOF_STARTS: Mutex<Vec<Digest32>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn record_proof_start(request: Digest32) {
+    PROOF_STARTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(request);
+}
+
+/// Number of leg proofs this test process has started for the one-call request `request`.
+#[cfg(test)]
+pub(crate) fn proof_starts(request: Digest32) -> usize {
+    PROOF_STARTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|started| **started == request)
+        .count()
+}
+
+#[cfg(test)]
+#[test]
+fn proof_starts_count_only_the_named_request() {
+    let (mine, other) = ([0xA7; 32], [0xA8; 32]);
+    let before = proof_starts(mine);
+    record_proof_start(mine);
+    record_proof_start(other);
+    record_proof_start(mine);
+    assert_eq!(proof_starts(mine), before + 2);
+}
+
+// Authenticate every selected context of the original cut against the request and return the
+// contexts' digest with the Register carrier limit the cut allows. Public mismatches on any
+// later leg refuse before the first wallet opening or reservation; this reuses the producer's
+// Model-owned exact join.
+fn verify_original_contexts(
+    request: &OneCallPrivateSettlementRequest,
+    proof: &PrivateSettlementContextsProofV1,
+    selectors: &PrivateSettlementContextRequestV1,
+    block: &VerifiedSumeragiBlock,
+) -> std::result::Result<(Digest32, u64), OneCallPrivateSettlementError> {
+    proof.verify(
+        request.intent().network_id,
+        request.0.schemas.as_slice(),
+        selectors,
+        block,
+    )?;
+    let mut max_register_carrier_bytes = request.0.max_carrier_bytes;
+    for (index, member) in proof.contexts.iter().enumerate() {
+        let selected = member.verify(
+            request.intent().network_id,
+            request.0.schemas.as_slice(),
+            selectors.pools[index],
+            block,
+        )?;
+        selected.verify_intent(request.intent(), request.intent().legs[index].ordinal)?;
+        max_register_carrier_bytes =
+            max_register_carrier_bytes.min(validate_selected_request(request, &selected)?);
+        if selected.pool_cut().block_time_ms() < request.0.minimum_context_time_ms {
+            return Err(OneCallPrivateSettlementError::Binding);
+        }
+    }
+    let digest = domain_digest(
+        b"iroha:private-settlement:original-contexts:v1\0",
+        &[&norito::encode_canonical(proof)?],
+    );
+    Ok((digest, max_register_carrier_bytes))
+}
+
+// A leg's capsule class is not a caller input: the governed audit policy revision fixes it, and
+// only a policy whose recomputed digest the selected cut commits supplies it. A class the
+// original cut's governed mask excludes is refused with the generic `Binding`.
+fn check_policy_class(
+    context: &iroha_data_model::nexus::VerifiedPrivateSettlementContextV1<'_>,
+    policy: &PrivateSettlementAuditPolicyV1,
+) -> std::result::Result<
+    iroha_data_model::nexus::PrivateSettlementCapsulePaddingV1,
+    OneCallPrivateSettlementError,
+> {
+    let class = policy.body.capsule_padding;
+    if context.admission_limits().permits_padding(class) {
+        Ok(class)
+    } else {
+        Err(OneCallPrivateSettlementError::Binding)
     }
 }
 
@@ -929,14 +1248,13 @@ fn validate_selected_request(
     context: &iroha_data_model::nexus::VerifiedPrivateSettlementContextV1<'_>,
 ) -> std::result::Result<u64, OneCallPrivateSettlementError> {
     let limits = context.admission_limits();
-    if !limits.permits_padding(request.0.padding)
-        // A cold original can be uploaded at any still-authorized height through expiry.
-        // Its signed retention must satisfy the store's minimum even at that last height.
-        || request.intent().expiry_height
-            .checked_add(limits.sidecar_retention_blocks)
-            .is_none_or(|minimum| request.0.retention_height < minimum)
+    if request
+        .intent()
+        .expiry_height
+        .checked_add(limits.sidecar_retention_blocks)
+        != Some(request.0.retention_height)
     {
-        return Err(OneCallPrivateSettlementError::Binding);
+        return Err(OneCallPrivateSettlementError::RetentionPolicy);
     }
     Ok(request.0.max_carrier_bytes.min(limits.max_carrier_bytes))
 }
@@ -956,7 +1274,10 @@ fn validate_material_limits(
 }
 
 // Bind `artifact` to the request and selected context, then verify its proof unless this
-// driver already verified these exact artifact bytes.
+// driver already verified these exact artifact bytes. `context` is the original verified
+// selected cut, never a successor: a reopened leg's policy must recompute to the digest that
+// cut commits, its capsule class must equal that policy's class, and the cut's mask must permit
+// it, all before any proof-cache shortcut.
 fn validate_artifact(
     request: &OneCallPrivateSettlementRequest,
     context: &iroha_data_model::nexus::VerifiedPrivateSettlementContextV1<'_>,
@@ -967,14 +1288,20 @@ fn validate_artifact(
     validate_selected_request(request, context)?;
     validate_material_limits(context.admission_limits(), artifact)?;
     let statement = &artifact.statement;
-    if artifact.capsule.padding != request.0.padding
+    let committed = context.pool_cut().governance();
+    let recomputed = artifact
+        .policy
+        .computed_policy_digest()
+        .map_err(|_| OneCallPrivateSettlementError::Binding)?;
+    if recomputed != committed.audit_policy_digest
+        || artifact.capsule.padding != check_policy_class(context, &artifact.policy)?
         || artifact.context_digest != context_digest
         || artifact.context_id != context.pool_cut().context_id()
         || artifact.authority != *context.authority()
         || artifact.retention_height != request.0.retention_height
         || statement.old_root != context.pool_cut().pool().root
         || statement.old_epoch != context.pool_cut().pool().epoch
-        || artifact.policy.policy_digest != context.pool_cut().governance().audit_policy_digest
+        || artifact.policy.policy_digest != committed.audit_policy_digest
     {
         return Err(OneCallPrivateSettlementError::Binding);
     }

@@ -20,7 +20,7 @@ pub(crate) mod air;
 pub(crate) mod allocation_payload;
 mod certificate;
 pub(crate) mod codec;
-mod composition_masking;
+use super::{composition_masking, private_table};
 mod credential_joint;
 pub(crate) mod credential_pre_aux;
 #[doc(hidden)]
@@ -54,7 +54,6 @@ pub(crate) mod p256_value_bus;
 pub(crate) mod p256_window_air;
 /// Ordinary holder-side bounds derived from exact signed DER intervals.
 pub mod presentation;
-mod private_table;
 #[doc(hidden)]
 pub mod profile;
 pub(crate) mod projection_air;

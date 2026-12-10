@@ -46,6 +46,10 @@ impl Dispatch {
         })
     }
 
+    #[expect(
+        clippy::future_not_send,
+        reason = "never spawned: `run` drives each peer's future with `runtime.block_on` on that peer's scoped thread, and the unit test awaits it on a current-thread runtime with a `Cell`-based submit, so it need not be Send"
+    )]
     async fn run_peer<F, R>(self, peer: usize, submit: &F) -> Counts
     where
         F: Fn(usize, Range<usize>) -> R,
@@ -152,7 +156,9 @@ mod tests {
             schedule: SCHEDULE,
             peers: 4,
             payments: 17,
-            start: Instant::now() - Duration::from_millis(500),
+            start: Instant::now()
+                .checked_sub(Duration::from_millis(500))
+                .unwrap(),
             deadline: Instant::now() + Duration::from_secs(10),
         };
         let (sent, acked, partial) = dispatch.run(&runtime, |peer, range| {

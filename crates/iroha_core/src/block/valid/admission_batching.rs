@@ -697,7 +697,8 @@ fn warm_mixed_and_parallel_cold_preserve_signature_and_first_refusal() {
         let selected: Vec<_> = txs
             .iter()
             .zip(&recorded)
-            .filter_map(|(tx, recorded)| recorded.then(|| tx.clone()))
+            .filter(|&(_, &recorded)| recorded)
+            .map(|(tx, _)| tx.clone())
             .collect();
         record_local_evidence(&state, &selected);
         let check = |inputs: Vec<SignedTransaction>, hits: &[bool]| {

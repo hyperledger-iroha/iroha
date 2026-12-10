@@ -152,6 +152,142 @@ fn open_board() -> BallotBoardV1 {
 }
 
 #[test]
+fn freshly_generated_wallets_register_and_seal_their_own_seats() {
+    use iroha_data_model::prelude::KeyPair;
+
+    let mut ledger = RegistrationLedgerV1::new(body_context()).expect("binding body");
+    let mut roster = Vec::new();
+    let mut commitments = Vec::new();
+    for assignment_id in seated() {
+        let key_pair = KeyPair::random();
+        let member = AccountId::new(key_pair.public_key().clone());
+        let wallet = CredentialHandleV1::generate_v1(body_context()).expect("new wallet");
+        let registration = prepare_registration_v1(&wallet, &member, &assignment_id)
+            .expect("prepare credential for assigned seat");
+        let record = ledger
+            .register(&member, assignment_id, &registration)
+            .expect("verify registration for its account and seat");
+        assert_eq!(&record.commitment, wallet.commitment());
+        commitments.push(record.commitment);
+        roster.push(ParliamentSeatAssignmentV1 {
+            assignment_id,
+            member,
+        });
+    }
+    let seal = ledger.seal(&seated()).expect("seal the registered seats");
+    assert_eq!(seal.list().commitments.len(), commitments.len());
+    for commitment in commitments {
+        assert!(seal.list().commitments.contains(&commitment));
+    }
+    let root = seal.roster_root(&roster).expect("bind assigned accounts");
+    let publication = seal
+        .published(body_instance_id(), root)
+        .expect("publish roster");
+    assert_eq!(publication.roster_root, root);
+    assert_eq!(publication.list_digest, *seal.list_digest());
+}
+
+#[test]
+#[ignore = "mines a new full-difficulty admission stamp for a random wallet"]
+fn a_new_wallet_casts_one_vote_on_a_local_candidate_board() {
+    use std::{num::NonZeroUsize, sync::atomic::AtomicBool};
+
+    use iroha_data_model::{governance::anonymous_ballot::BallotChoiceV1, prelude::KeyPair};
+
+    use crate::wallet::{
+        BallotDisclosureV1, BallotPreparationOptionsV1, DisclosureStatementV1, prepare_ballot_v1,
+    };
+
+    let account_key = KeyPair::random();
+    let voter = AccountId::new(account_key.public_key().clone());
+    let mut wallet = CredentialHandleV1::generate_v1(body_context()).expect("new wallet");
+    let credential = prepare_registration_v1(&wallet, &voter, &assignment(0)).expect("register");
+    let mut ledger = RegistrationLedgerV1::new(body_context()).expect("local body");
+    ledger.register(&voter, assignment(0), &credential).unwrap();
+    let mut roster = vec![ParliamentSeatAssignmentV1 {
+        assignment_id: assignment(0),
+        member: voter,
+    }];
+    for seat in 1..SEATS {
+        ledger
+            .register(&account(), assignment(seat), &registration(seat))
+            .unwrap();
+        roster.push(ParliamentSeatAssignmentV1 {
+            assignment_id: assignment(seat),
+            member: account(),
+        });
+    }
+    let seal = ledger.seal(&seated()).unwrap();
+    let mut facts = seal_facts(&seal);
+    facts.roster_root = seal.roster_root(&roster).unwrap();
+    let mut board = BallotBoardV1::sealed(&seal, facts).unwrap();
+    board.schedule_opening(REFLECTION_MS).unwrap();
+    board.open(OPENING).unwrap();
+    let clock = board
+        .establish_casting_clock(OPENING_HEIGHT + 1, CLOCK_MS)
+        .unwrap();
+
+    let context = board.context();
+    let acknowledgement = BallotDisclosureV1::for_context_v1(context)
+        .acknowledge(&DisclosureStatementV1::ALL)
+        .unwrap();
+    let intent = wallet
+        .lock_choice_v1(context, BallotChoiceV1::Aye, &acknowledgement)
+        .unwrap();
+    wallet
+        .confirm_choice_persisted_v1(&intent.record_bytes().unwrap())
+        .unwrap();
+    let ballot = prepare_ballot_v1(
+        &wallet,
+        context,
+        &acknowledgement,
+        BallotPreparationOptionsV1 {
+            stamp_threads: NonZeroUsize::new(2).unwrap(),
+        },
+        &AtomicBool::new(false),
+    )
+    .expect("prove and stamp a fresh local ballot");
+
+    let scope = *board.scope();
+    let mut boards = boards(board);
+    let mut submit = |index| {
+        execute_block_ballot_v1(
+            network_id(),
+            &mut boards,
+            ballot.as_bytes(),
+            height(OPENING_HEIGHT + 1),
+            CLOCK_MS,
+            index,
+        )
+        .unwrap()
+    };
+    assert!(matches!(submit(0), BlockBallotDecisionV1::Accepted(_)));
+    assert_eq!(
+        rejected(&submit(1)),
+        Some(AnonymousBallotRejectionV1::DuplicateNullifier)
+    );
+    let closed = boards
+        .get_mut(&scope)
+        .unwrap()
+        .close(GovernanceAnchorV1 {
+            height: OPENING_HEIGHT + 2,
+            position: 0,
+            timestamp_ms: clock.closing_ms,
+        })
+        .unwrap();
+    assert_eq!(
+        (
+            closed.accepted_ballots,
+            closed.aye,
+            closed.nay,
+            closed.abstain
+        ),
+        (1, 1, 0, 0)
+    );
+    assert_eq!(closed.outcome, BallotOutcomeV1::NoQuorum);
+}
+
+#[test]
 fn the_ledger_verifies_registrations_and_keeps_seats_and_commitments_unique() {
     let mut ledger = RegistrationLedgerV1::new(body_context()).expect("binding body");
     assert!(ledger.is_empty());
@@ -479,6 +615,186 @@ fn a_stale_opening_never_shortens_voting() {
         Err(BoardErrorV1::ClosureNotDue {
             closing_ms: late_clock_ms + window
         })
+    );
+}
+
+#[test]
+fn public_taira_casting_window_uses_committed_time_and_keeps_quorum() {
+    use iroha_data_model::{
+        governance::{
+            anonymous_ballot::FrozenParliamentAttemptPolicyV1,
+            types::{ParliamentBody, RiskTierV1},
+        },
+        parameter::{ParliamentBallotParametersV1, ParliamentLifecycleParametersV1},
+    };
+
+    let parameters: ParliamentBallotParametersV1 = norito::json::from_str(include_str!(
+        "../../../../configs/soranexus/taira/parliament_ballot_v1.json"
+    ))
+    .expect("decode the public Taira ballot parameters");
+    let genesis: norito::json::Value = norito::json::from_str(include_str!(
+        "../../../../configs/soranexus/taira/genesis.template.json"
+    ))
+    .expect("public Taira genesis template");
+    assert_eq!(
+        genesis.get("chain").and_then(norito::json::Value::as_str),
+        Some("fc56984b-2be7-431d-840e-21514d1883f0")
+    );
+    let chain_parameters = genesis
+        .get("transactions")
+        .and_then(norito::json::Value::as_array)
+        .expect("genesis transactions")
+        .iter()
+        .filter_map(|tx| tx.get("parameters"))
+        .find(|p| p.get("custom").is_some())
+        .expect("structured chain parameters");
+    let custom = chain_parameters
+        .get("custom")
+        .expect("Taira bootstrap custom parameters");
+    let bootstrap: ParliamentBallotParametersV1 = norito::json::from_value(
+        custom
+            .get("parliament_ballot_v1")
+            .unwrap()
+            .get("payload")
+            .unwrap()
+            .clone(),
+    )
+    .expect("bootstrap ballot policy");
+    let lifecycle: ParliamentLifecycleParametersV1 = norito::json::from_str(include_str!(
+        "../../../../configs/soranexus/taira/parliament_lifecycle_v1.json"
+    ))
+    .expect("retained-chain lifecycle policy");
+    assert_eq!(
+        custom.get("parliament_lifecycle_v1").unwrap(),
+        &norito::json::to_value(
+            &lifecycle
+                .to_custom_parameter()
+                .expect("canonical lifecycle")
+        )
+        .unwrap()
+    );
+    let baseline = ParliamentLifecycleParametersV1::default();
+    assert_eq!(lifecycle.sortition, baseline.sortition);
+    assert_eq!(lifecycle.body_sizes, baseline.body_sizes);
+    assert_eq!(lifecycle.lifecycle.public_finding_window_ms, 1_800_000);
+    assert_eq!(lifecycle.lifecycle.enactment_delay_ms, 0);
+    let cadence = chain_parameters
+        .get("sumeragi")
+        .unwrap()
+        .get("block_cadence_ms")
+        .unwrap()
+        .as_u64()
+        .unwrap();
+    let fresh = bootstrap
+        .validate(cadence)
+        .expect("4-second bootstrap capacity");
+    assert_eq!(
+        (
+            fresh.opportunities,
+            fresh.ballots_per_block,
+            fresh.capacity,
+            fresh.required
+        ),
+        (449, 7, 3143, 3000)
+    );
+    let retained = parameters
+        .validate(1_000)
+        .expect("1-second retained capacity");
+    assert_eq!(
+        (
+            retained.opportunities,
+            retained.ballots_per_block,
+            retained.capacity,
+            retained.required
+        ),
+        (1799, 3, 5397, 4000)
+    );
+    let committed = parameters
+        .to_custom_parameter()
+        .expect("canonical ballot parameters");
+    assert_eq!(
+        ParliamentBallotParametersV1::from_custom_parameter(&committed).unwrap(),
+        parameters
+    );
+    assert_eq!(bootstrap.vote_notice_ms, parameters.vote_notice_ms);
+    assert_eq!(bootstrap.casting_window_ms, parameters.casting_window_ms);
+    let frozen = FrozenParliamentAttemptPolicyV1::freeze_v1(
+        &crate::test_support::pipeline(),
+        &lifecycle,
+        Some(&parameters),
+        1_000,
+        3_600,
+    )
+    .expect("freeze the retained public Taira policy at admission");
+    let seal = ledger().seal(&seated()).unwrap();
+    let mut facts = seal_facts(&seal);
+    let default_rule = facts.policy.decision_rule;
+    facts.policy = frozen
+        .ballot_policy(RiskTierV1::Standard, ParliamentBody::PolicyJury)
+        .unwrap();
+    assert_eq!(facts.policy.decision_rule, default_rule);
+    let mut board = BallotBoardV1::sealed(&seal, facts).unwrap();
+    let opening_ms = SEALED_MS + 60_000;
+    assert_eq!(board.schedule_opening(SEALED_MS).unwrap(), opening_ms);
+    assert!(!board.opening_due(opening_ms - 1));
+    board
+        .open(GovernanceAnchorV1 {
+            timestamp_ms: opening_ms,
+            ..OPENING
+        })
+        .unwrap();
+    let clock_ms = opening_ms + 90_000;
+    let established = board
+        .establish_casting_clock(OPENING_HEIGHT + 1, clock_ms)
+        .unwrap();
+    let closing_ms = clock_ms + 1_800_000;
+    assert_eq!(established.closing_ms, closing_ms);
+    let authorization = crate::test_support::prove_fixture(
+        board.context(),
+        &crate::test_support::FIXTURE_BALLOTS[AYE_0],
+    );
+    // Pinned 28-bit stamp for member 0's real proof under the retained Taira policy.
+    let ballot = canonical_bytes(&crate::test_support::envelope_of(
+        &authorization,
+        crate::test_support::offset_nonce(14_974_095),
+    ));
+    let mut before_deadline = boards(board.clone());
+    let mut at_deadline = before_deadline.clone();
+    let submit = |target: &mut BTreeMap<_, _>, timestamp_ms| {
+        execute_block_ballot_v1(
+            network_id(),
+            target,
+            &ballot,
+            height(OPENING_HEIGHT + 2),
+            timestamp_ms,
+            0,
+        )
+        .expect("native ballot admission")
+    };
+    assert!(matches!(
+        submit(&mut before_deadline, closing_ms - 1),
+        BlockBallotDecisionV1::Accepted(_)
+    ));
+    assert_eq!(
+        rejected(&submit(&mut at_deadline, closing_ms)),
+        Some(AnonymousBallotRejectionV1::OutsideCastingWindow)
+    );
+    assert_eq!(at_deadline, boards(board.clone()));
+    assert!(board.casting_open_at(OPENING_HEIGHT + 500, closing_ms - 1));
+    assert!(!board.casting_open_at(OPENING_HEIGHT + 2, closing_ms));
+    assert!(!board.closure_due(closing_ms - 1));
+    assert!(board.closure_due(closing_ms));
+    let result = board
+        .close(GovernanceAnchorV1 {
+            height: OPENING_HEIGHT + 2,
+            position: 0,
+            timestamp_ms: closing_ms,
+        })
+        .unwrap();
+    assert_eq!(result.outcome, BallotOutcomeV1::NoQuorum);
+    assert_eq!(
+        ParliamentBallotParametersV1::default().casting_window_ms,
+        86_400_000
     );
 }
 

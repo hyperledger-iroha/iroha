@@ -43,6 +43,13 @@ pub use amx_approval::native_amx_approval_route_fixture;
 mod private_context;
 /// Real paid, certified private context for downstream HTTP authorization tests.
 pub use private_context::native_private_context_route_fixture;
+#[path = "test_chain/private_settlement_committee.rs"]
+mod private_settlement_committee;
+/// Live private-settlement committee lane and governed pools for downstream route tests.
+pub use private_settlement_committee::{
+    InstalledPrivateSettlementPoolV1, install_private_settlement_committee_and_pools_v1,
+    install_private_settlement_committee_lane_v1,
+};
 /// Genuine maximum payment originals shared with downstream native HTTP-owner fixtures.
 pub mod native_payment;
 #[path = "test_chain/retail_multisig.rs"]

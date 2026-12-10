@@ -186,6 +186,7 @@ pub(super) struct ChildReport {
     pub(super) evidence: Option<iroha_data_model::query::CommittedTransaction>,
     pub(super) openings: u64,
     pub(super) stages: u64,
+    pub(super) preflights: u64,
     pub(super) reservations: u64,
     pub(super) reconciliations: u64,
 }
@@ -306,11 +307,13 @@ struct WorkflowCustodySnapshot {
 fn workflow_snapshot(root: &iroha_fs::PrivateDirectory) -> Result<WorkflowCustodySnapshot> {
     let folder = "journals";
     let directory = root.open_child(folder)?;
-    let mut names = directory.entries(4)?;
+    // Two journals (preparation and settlement) and three journal-less leases: the proof
+    // worker, the phase worker and the settlement's carrier choice.
+    let mut names = directory.entries(5)?;
     names.sort();
     let mut result = Vec::new();
     let mut worker_round = None;
-    let mut phase_binding = None;
+    let mut settlement_binding = None;
     let mut settlement = None;
     let mut lease_rows = Vec::new();
     let mut drivers = std::collections::BTreeSet::new();
@@ -356,8 +359,11 @@ fn workflow_snapshot(root: &iroha_fs::PrivateDirectory) -> Result<WorkflowCustod
                         .and_then(|round| round.round_id);
                 } else {
                     let network: iroha_data_model::NetworkId = journal.identity.network.parse()?;
-                    phase_binding =
-                        Some((*network.as_bytes(), journal.identity.request_context_digest));
+                    settlement_binding = Some((
+                        *network.as_bytes(),
+                        journal.identity.request_context_digest,
+                        WorkflowId::from_bytes(id),
+                    ));
                     settlement = Some(WorkflowId::from_bytes(id));
                 }
                 // Recovery may reconcile observations but may not open or dispatch effects.
@@ -377,7 +383,7 @@ fn workflow_snapshot(root: &iroha_fs::PrivateDirectory) -> Result<WorkflowCustod
     }
     {
         for (name, role) in
-            require_original_worker_leases(worker_round, phase_binding, &lease_rows)?
+            require_original_worker_leases(worker_round, settlement_binding, &lease_rows)?
         {
             // Pin the storage-owned lease identity. Lock contents are not application state.
             result.push((
@@ -393,9 +399,11 @@ fn workflow_snapshot(root: &iroha_fs::PrivateDirectory) -> Result<WorkflowCustod
         settlement,
     })
 }
+/// `settlement` is the network, prepared request digest and workflow identity of the one
+/// original settlement journal. Every journal-less row must be one of the leases these derive.
 fn require_original_worker_leases(
     round: Option<Digest32>,
-    phase: Option<(Digest32, Digest32)>,
+    settlement: Option<(Digest32, Digest32, WorkflowId)>,
     leases: &[String],
 ) -> Result<Vec<(String, &'static str)>> {
     let mut expected = std::collections::BTreeMap::new();
@@ -408,7 +416,7 @@ fn require_original_worker_leases(
             "proof-worker-lease",
         );
     }
-    if let Some((network, request)) = phase {
+    if let Some((network, request, workflow)) = settlement {
         expected.insert(
             hex::encode(iroha::workflow::domain_digest(
                 b"iroha:private-settlement:global-phase-worker:v1\0",
@@ -416,10 +424,19 @@ fn require_original_worker_leases(
             )),
             "phase-worker-lease",
         );
+        // The SDK takes this lease for every run, abort and journaled recovery of the
+        // settlement, before it first stores the settlement journal.
+        expected.insert(
+            hex::encode(iroha::workflow::domain_digest(
+                b"iroha:private-settlement:carrier-choice:v1\0",
+                &[workflow.as_bytes()],
+            )),
+            "carrier-choice-lease",
+        );
     }
     ensure!(
         leases.iter().eq(expected.keys()),
-        "worker leases do not bind the original preparation round and prepared request"
+        "worker leases do not bind the original preparation round, prepared request and settlement workflow"
     );
     Ok(expected.into_iter().collect())
 }
@@ -667,7 +684,6 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
         input.schema,
         input.minimum_context_time_ms,
         endpoints,
-        PrivateSettlementCapsulePaddingV1::KiB16,
         input.intent.expiry_height + SIDECAR_RETENTION_BLOCKS,
         PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
         32 * 1024 * 1024,
@@ -691,6 +707,7 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
     ensure!(
         wallet.openings.load(Ordering::SeqCst) == 0
             && wallet.stages.load(Ordering::SeqCst) == 0
+            && wallet.preflights.load(Ordering::SeqCst) == 0
             && wallet.reservations_called.load(Ordering::SeqCst) == 0,
         "cold readonly recovery cannot reopen wallet secrets or acquire notes"
     );
@@ -720,8 +737,17 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
             );
             None
         } else if input.mode == Mode::Unaudited {
+            // The SDK returns its typed phase quorum error without journaling it. It reports
+            // too few votes, not their cause; the parent checks the step from the journal.
             ensure!(
-                matches!(&result, Err(iroha_private_settlement::OneCallPrivateSettlementError::Settlement(iroha::client::PrivateSettlementError::Workflow(error))) if error.step_index == Some(1) && error.code == iroha::workflow::WorkflowErrorCode::LocalResourceUnavailable),
+                matches!(
+                    &result,
+                    Err(iroha_private_settlement::OneCallPrivateSettlementError::Settlement(
+                        iroha::client::PrivateSettlementError::Protocol(error)
+                    )) if error
+                        .downcast_ref::<iroha::client::PrivateSettlementPhaseQuorumError>()
+                        .is_some()
+                ),
                 "unaudited original must stop at Prepare: {result:?}"
             );
             None
@@ -798,6 +824,12 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
     drop(operation);
     drop(account);
     drop(runtime);
+    // After the child's last operation, one atomic load and no I/O: neither preparation nor
+    // recovery may invoke a local withdrawal (CX1ay section 5). The count is not reported.
+    ensure!(
+        wallet.withdrawals.load(Ordering::SeqCst) == 0,
+        "cold preparation or recovery invoked a local wallet withdrawal"
+    );
     Ok(ChildReport {
         pid: std::process::id(),
         binding: input.binding()?,
@@ -809,6 +841,7 @@ fn execute(input: ChildInput) -> Result<ChildReport> {
         evidence,
         openings: wallet.openings.load(Ordering::SeqCst) as u64,
         stages: wallet.stages.load(Ordering::SeqCst) as u64,
+        preflights: wallet.preflights.load(Ordering::SeqCst) as u64,
         reservations: wallet.reservations_called.load(Ordering::SeqCst) as u64,
         reconciliations: wallet.reconciliations.load(Ordering::SeqCst) as u64,
     })
@@ -834,7 +867,12 @@ fn validate_report(report: &ChildReport, input: &ChildInput, pid: u32) -> Result
         "local wallet consumption must follow a successful verified receipt"
     );
     if input.mode.requires_unchanged_effects() {
-        ensure!(report.openings == 0 && report.stages == 0 && report.reservations == 0);
+        ensure!(
+            report.openings == 0
+                && report.stages == 0
+                && report.preflights == 0
+                && report.reservations == 0
+        );
     }
     if matches!(input.mode, Mode::ReadOnly | Mode::RecoverCached) {
         ensure!(
@@ -1108,6 +1146,7 @@ fn cold_child_rejects_substituted_signed_genesis_before_wallet_and_binds_reports
                 evidence: None,
                 openings: 0,
                 stages: 0,
+                preflights: 0,
                 reservations: 0,
                 reconciliations: 0,
             };
@@ -1181,7 +1220,7 @@ fn cold_child_terminal_and_logs_are_exact_and_bounded() {
 }
 
 #[test]
-fn cold_snapshot_accepts_only_the_original_round_and_phase_worker_leases() {
+fn cold_snapshot_accepts_only_the_original_round_phase_and_carrier_choice_leases() {
     let original = [7; 32];
     let name = hex::encode(iroha::workflow::domain_digest(
         b"iroha:private-settlement:proof-worker:v1\0",
@@ -1196,22 +1235,50 @@ fn cold_snapshot_accepts_only_the_original_round_and_phase_worker_leases() {
         require_original_worker_leases(Some(original), None, &[name.clone(), name.clone()])
             .is_err()
     );
-    let phase = ([9; 32], [10; 32]);
+    let workflow = WorkflowId::from_bytes([12; 32]);
+    let settlement = ([9; 32], [10; 32], workflow);
     let phase_name = hex::encode(iroha::workflow::domain_digest(
         b"iroha:private-settlement:global-phase-worker:v1\0",
-        &[&phase.0, &phase.1],
+        &[&settlement.0, &settlement.1],
     ));
-    let mut leases = vec![name, phase_name];
+    let choice_name = hex::encode(iroha::workflow::domain_digest(
+        b"iroha:private-settlement:carrier-choice:v1\0",
+        &[workflow.as_bytes()],
+    ));
+    let mut leases = vec![name.clone(), phase_name.clone(), choice_name.clone()];
     leases.sort();
-    assert!(require_original_worker_leases(Some(original), Some(phase), &leases).is_ok());
+    let accepted = require_original_worker_leases(Some(original), Some(settlement), &leases)
+        .expect("the three leases of one original preparation and settlement");
+    assert_eq!(accepted.len(), 3);
+    assert!(
+        accepted
+            .iter()
+            .any(|(lease, role)| *lease == choice_name && *role == "carrier-choice-lease")
+    );
     assert!(require_original_worker_leases(Some(original), None, &leases).is_err());
-    assert!(require_original_worker_leases(None, Some(phase), &leases).is_err());
+    assert!(require_original_worker_leases(None, Some(settlement), &leases).is_err());
+    for changed in [
+        ([11; 32], settlement.1, settlement.2),
+        (settlement.0, [11; 32], settlement.2),
+        (settlement.0, settlement.1, WorkflowId::from_bytes([11; 32])),
+    ] {
+        assert!(require_original_worker_leases(Some(original), Some(changed), &leases).is_err());
+    }
+    // A settlement journal without its carrier-choice or phase lease, or with a repeated
+    // lease row, is not a normal checkpoint.
+    let mut without_choice = vec![name.clone(), phase_name.clone()];
+    without_choice.sort();
     assert!(
-        require_original_worker_leases(Some(original), Some(([11; 32], phase.1)), &leases).is_err()
+        require_original_worker_leases(Some(original), Some(settlement), &without_choice).is_err()
     );
+    let mut without_phase = vec![name.clone(), choice_name.clone()];
+    without_phase.sort();
     assert!(
-        require_original_worker_leases(Some(original), Some((phase.0, [11; 32])), &leases).is_err()
+        require_original_worker_leases(Some(original), Some(settlement), &without_phase).is_err()
     );
+    let mut repeated = vec![name, phase_name, choice_name.clone(), choice_name];
+    repeated.sort();
+    assert!(require_original_worker_leases(Some(original), Some(settlement), &repeated).is_err());
 }
 
 #[test]

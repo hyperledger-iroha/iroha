@@ -57,12 +57,13 @@ WIRING = {
         "kuraOutputMerkleCache",
         "kuraValidateOutputStructure",
     )},
-    "kuraMeasureWitness": (SEAL, "StateBlock<'_>", "pub(crate) fn verify_sumeragi_execution_witness("),
+    # The witnessed frame's witness measurement: `WitnessedBlock::verify` calls exactly this.
+    "kuraMeasureWitness": (SEAL, "StateBlock<'_>", "pub(crate) fn verify_captured_execution_witness("),
     "kuraCheckWitnessMeasurement": (SEAL, "StateBlock<'_>", "fn verify_publication_witness<'block>("),
     "kuraMeasureAttachment": (SEAL, "impl <'block> MeasuredOutputAttachment<'block>", "fn measure(block: &'block SignedBlock)"),
     # Seal-bound output verification (KuraAppend.SealBound): every Rust order that may skip
-    # the complete validation, the seal's only mint and the laws its theorems take.
-    "kuraMeasureCapturedWitness": (SEAL, "StateBlock<'_>", "pub(crate) fn verify_captured_execution_witness("),
+    # the complete validation (with kuraMeasureWitness above), the seal's only mint and the
+    # laws its theorems take.
     "kuraCheckWitnessWith": (SEAL, "StateBlock<'_>", "fn verify_publication_witness_with<'block>("),
     "kuraSealBoundMeasurement": (SEAL, "StateBlock<'_>", "fn seal_bound_measurement("),
     "kuraBoundSeal": (SEAL, "StateBlock<'_>", "fn bound_seal("),

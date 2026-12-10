@@ -137,6 +137,45 @@ fn java_native_private_settlement_audit_approval_response_verify_v1(
     })
 }
 
+/// Compare the caller's expected approval-signature domain with the one the C
+/// export reports; 0 means the bytes are identical.
+fn java_native_private_settlement_audit_approval_signature_domain_matches_v1(
+    env: &mut jni::Env<'_>,
+    expected_domain: jni::objects::JByteArray<'_>,
+) -> jni::sys::jint {
+    const DOMAIN_CAPACITY: usize = 256;
+    let expected = read_java_private_settlement_bytes(env, &expected_domain, DOMAIN_CAPACITY);
+    java_private_settlement_status(|| {
+        let expected = expected?;
+        let mut reported = [0_u8; DOMAIN_CAPACITY];
+        let length = unsafe {
+            connect_norito_private_settlement_audit_approval_signature_domain_v1(
+                reported.as_mut_ptr(),
+                reported.len() as libc::c_ulong,
+            )
+        };
+        let reported = reported.get(..usize::try_from(length).ok()?)?;
+        Some(if reported == expected.as_slice() {
+            0
+        } else {
+            ERR_PRIVATE_SETTLEMENT_RESPONSE
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeAuditApprovalSignatureDomainMatchesV1(
+    env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    expected_domain: jni::objects::JByteArray<'_>,
+) -> jni::sys::jint {
+    crate::platform_jni::with_java_env(env, |env| {
+        java_native_private_settlement_audit_approval_signature_domain_matches_v1(
+            env,
+            expected_domain,
+        )
+    })
+}
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_org_hyperledger_iroha_sdk_client_AtomicPrivateSettlementNativeResponseVerifierV1_nativeBridgeAbiVersion(
     _env: jni::EnvUnowned<'_>,

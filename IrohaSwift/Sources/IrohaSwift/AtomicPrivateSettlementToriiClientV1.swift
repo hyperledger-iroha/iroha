@@ -933,10 +933,8 @@ public final class AtomicPrivateSettlementToriiClientV1: @unchecked Sendable {
                   legOrdinal < 255,
                   legOrdinal == approvalContext.legOrdinal,
                   let committeeAuthority = object["committee_authority"] as? [String: Any],
-                  let authorityRoute = committeeAuthority["route"] as? [String: Any],
-                  let authorityDataspaceNumber = authorityRoute["dataspace_id"] as? NSNumber,
-                  let authorityDataspace = StrictJSONNumber.uint64(from: authorityDataspaceNumber),
-                  authorityDataspace == approvalContext.dataspaceId,
+                  let authorityRoute = Self.settlementRoute(committeeAuthority["route"]),
+                  authorityRoute == approvalContext.route,
                   let newlyRecorded = object["newly_recorded"] as? NSNumber,
                   CFGetTypeID(newlyRecorded) == CFBooleanGetTypeID(),
                   let attestation = object["responder_attestation"] as? [String: Any],
@@ -955,6 +953,7 @@ public final class AtomicPrivateSettlementToriiClientV1: @unchecked Sendable {
                   body["network_id"] as? String == approvalContext.networkId.literal,
                   body["payload_digest"] as? String == expectedIdentifier.jsonLiteral,
                   object["payload_digest"] as? String == expectedIdentifier.jsonLiteral,
+                  body["authority_digest"] as? String == approvalContext.authorityDigest.jsonLiteral,
                   let lifecycleCode = body["lifecycle_code"] as? NSNumber,
                   let exactLifecycleCode = StrictJSONNumber.uint64(from: lifecycleCode),
                   let lifecycle = object["lifecycle"] as? [String: Any],
@@ -1039,12 +1038,39 @@ public final class AtomicPrivateSettlementToriiClientV1: @unchecked Sendable {
         return decoded.base64EncodedString() == value
     }
 
+    private struct SettlementRouteV1: Equatable {
+        let dataspaceId: UInt64
+        let laneId: UInt64
+        let laneIncarnation: AtomicPrivateSettlementIdentifierV1
+    }
+
     private struct AuditApprovalRequestContextV1 {
         let networkId: NetworkId
         let bundleId: AtomicPrivateSettlementIdentifierV1
         let legOrdinal: UInt64
-        let dataspaceId: UInt64
+        let route: SettlementRouteV1
+        let authorityDigest: AtomicPrivateSettlementIdentifierV1
         let expiryHeight: UInt64
+    }
+
+    private static func settlementRoute(_ value: Any?) -> SettlementRouteV1? {
+        guard let route = value as? [String: Any],
+              Set(route.keys) == ["dataspace_id", "lane_id", "lane_incarnation"],
+              let dataspaceNumber = route["dataspace_id"] as? NSNumber,
+              let dataspaceId = StrictJSONNumber.uint64(from: dataspaceNumber),
+              let laneNumber = route["lane_id"] as? NSNumber,
+              let laneId = StrictJSONNumber.uint64(from: laneNumber),
+              laneId <= UInt64(UInt32.max),
+              let incarnationLiteral = route["lane_incarnation"] as? String,
+              let laneIncarnation = try? AtomicPrivateSettlementIdentifierV1(incarnationLiteral),
+              laneIncarnation.jsonLiteral == incarnationLiteral else {
+            return nil
+        }
+        return SettlementRouteV1(
+            dataspaceId: dataspaceId,
+            laneId: laneId,
+            laneIncarnation: laneIncarnation
+        )
     }
 
     private static func auditApprovalRequestContext(
@@ -1058,9 +1084,10 @@ public final class AtomicPrivateSettlementToriiClientV1: @unchecked Sendable {
               !(approval["signature"] is NSNull),
               let body = approval["body"] as? [String: Any],
               Set(body.keys) == [
-                  "version", "network_id", "bundle_id", "leg_ordinal", "dataspace_id",
-                  "auditor_id", "audit_policy_digest", "audit_key_epoch", "proof_digest",
-                  "capsule_digest", "delta_digest", "old_root", "new_root", "expiry_height",
+                  "version", "network_id", "bundle_id", "leg_ordinal", "route",
+                  "auditor_id", "audit_policy_digest", "audit_key_epoch", "statement_digest",
+                  "proof_digest", "capsule_digest", "delta_digest", "old_root", "new_root",
+                  "authority_digest", "authority_context_height", "expiry_height",
               ],
               let version = body["version"] as? NSNumber,
               StrictJSONNumber.uint64(from: version) == 1,
@@ -1073,15 +1100,21 @@ public final class AtomicPrivateSettlementToriiClientV1: @unchecked Sendable {
               let legOrdinalNumber = body["leg_ordinal"] as? NSNumber,
               let legOrdinal = StrictJSONNumber.uint64(from: legOrdinalNumber),
               legOrdinal < 255,
-              let dataspaceNumber = body["dataspace_id"] as? NSNumber,
-              let dataspaceId = StrictJSONNumber.uint64(from: dataspaceNumber),
+              let route = settlementRoute(body["route"]),
+              let authorityLiteral = body["authority_digest"] as? String,
+              let authorityDigest = try? AtomicPrivateSettlementIdentifierV1(authorityLiteral),
+              authorityDigest.jsonLiteral == authorityLiteral,
+              let authorityHeightNumber = body["authority_context_height"] as? NSNumber,
+              let authorityContextHeight = StrictJSONNumber.uint64(from: authorityHeightNumber),
+              authorityContextHeight > 0,
               let expiryNumber = body["expiry_height"] as? NSNumber,
               let expiryHeight = StrictJSONNumber.uint64(from: expiryNumber),
               expiryHeight > 0 else {
             throw AtomicPrivateSettlementClientErrorV1.invalidPreparedRequest
         }
         for field in [
-            "audit_policy_digest", "proof_digest", "capsule_digest", "delta_digest",
+            "audit_policy_digest", "statement_digest", "proof_digest", "capsule_digest",
+            "delta_digest",
         ] {
             guard let literal = body[field] as? String,
                   let digest = try? AtomicPrivateSettlementIdentifierV1(literal),
@@ -1093,7 +1126,8 @@ public final class AtomicPrivateSettlementToriiClientV1: @unchecked Sendable {
             networkId: networkId,
             bundleId: bundleId,
             legOrdinal: legOrdinal,
-            dataspaceId: dataspaceId,
+            route: route,
+            authorityDigest: authorityDigest,
             expiryHeight: expiryHeight
         )
     }

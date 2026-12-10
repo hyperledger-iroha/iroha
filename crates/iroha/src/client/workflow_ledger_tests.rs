@@ -115,7 +115,20 @@ fn unsigned_original_decode_refusal_retries_without_transport_or_custody_change(
             assert_eq!(error.code, WorkflowErrorCode::LocalResourceUnavailable);
         });
         assert_eq!(unsigned, original);
-        assert_eq!(sign().unwrap(), signed);
+        // The retry signs the same payload again. Signing may be randomised (ML-DSA, the
+        // default algorithm, is), so the signed bytes need not repeat. The identity, which
+        // excludes the authorization proof, the signed payload and the signature's validity
+        // must.
+        let retried = sign().unwrap();
+        assert_eq!(retried.identity, signed.identity);
+        for step in [&retried, &signed] {
+            let transaction = SignedTransaction::decode_all_versioned(&step.signed_transaction)
+                .expect("canonical signed transaction");
+            assert_eq!(transaction.payload(), &payload);
+            transaction
+                .verify_signature()
+                .expect("the authority's signature verifies");
+        }
         assert!(snapshots.lock().unwrap().is_empty());
     }
     let mut malformed = unsigned;

@@ -201,7 +201,6 @@ impl Case {
                 .map_err(|error| eyre!(error))?,
             genesis.header().creation_time().as_millis().try_into()?,
             committees.iter().map(|c| c.endpoints.clone()).collect(),
-            PrivateSettlementCapsulePaddingV1::KiB16,
             intent.expiry_height + SIDECAR_RETENTION_BLOCKS,
             PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
             32 * 1024 * 1024,
@@ -535,11 +534,14 @@ fn observe_leg(
             .client()
             .with_request_deadline(deadline)
             .private_settlement_committee_proof_v1(digest, key)?;
+        // The auditor view carries the committee authority in its `authority` field (taken
+        // from `fetched.committee_authority` above); the proof names it `committee_authority`.
+        let view_committee_authority = &view.authority;
         ensure!(
             proof.manifest == view.manifest
                 && proof.statement == view.statement
                 && proof.delta == view.delta
-                && proof.committee_authority == view.authority
+                && proof.committee_authority == *view_committee_authority
                 && proof.audit_policy == view.policy
                 && proof.availability == *cert
                 && proof.audit_capsule_digest == view.audit_capsule.digest()?

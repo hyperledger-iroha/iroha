@@ -501,15 +501,25 @@ public final class AtomicPrivateSettlementToriiClientV1Tests {
     invalidApprovals.add(changedField(approval, "lifecycle", collectingLifecycle));
     invalidApprovals.add(changedAttestation(approval, "responder", "", null));
     invalidApprovals.add(changedAttestation(approval, null, null, "AQ=="));
-    final Map<String, Object> wrongAuthority = new LinkedHashMap<>(approval);
-    final Map<String, Object> authority =
-        new LinkedHashMap<>(objectField(wrongAuthority, "committee_authority"));
-    final Map<String, Object> route =
-        new LinkedHashMap<>(objectField(authority, "route"));
-    route.put("dataspace_id", 8L);
-    authority.put("route", route);
-    wrongAuthority.put("committee_authority", authority);
-    invalidApprovals.add(wrongAuthority);
+    final Object[][] routeSubstitutions = {
+      {"dataspace_id", 8L},
+      {"lane_id", 4L},
+      {"lane_incarnation", stringField(IDENTIFIERS, "bundle_json")},
+    };
+    for (final Object[] substitution : routeSubstitutions) {
+      final Map<String, Object> wrongAuthority = new LinkedHashMap<>(approval);
+      final Map<String, Object> authority =
+          new LinkedHashMap<>(objectField(wrongAuthority, "committee_authority"));
+      final Map<String, Object> route =
+          new LinkedHashMap<>(objectField(authority, "route"));
+      route.put((String) substitution[0], substitution[1]);
+      authority.put("route", route);
+      wrongAuthority.put("committee_authority", authority);
+      invalidApprovals.add(wrongAuthority);
+    }
+    invalidApprovals.add(
+        changedAttestation(
+            approval, "authority_digest", stringField(IDENTIFIERS, "bundle_json"), null));
     final Map<String, Object> expired = new LinkedHashMap<>(approval);
     expired.put("authoritative_height", 201L);
     expired.put(
@@ -834,16 +844,25 @@ public final class AtomicPrivateSettlementToriiClientV1Tests {
     body.put("version", 1L);
     body.put("network_id", networkId);
     body.put("bundle_id", stringField(IDENTIFIERS, "bundle_json"));
+    final Map<String, Object> acknowledgement =
+        objectField(objectField(FIXTURE, "responses"), "audit_approval");
     body.put("leg_ordinal", 0L);
-    body.put("dataspace_id", 7L);
+    body.put("route", objectField(objectField(acknowledgement, "committee_authority"), "route"));
     body.put("auditor_id", "auditor-test");
     body.put("audit_policy_digest", stringField(IDENTIFIERS, "payload_json"));
     body.put("audit_key_epoch", 1L);
+    body.put("statement_digest", stringField(IDENTIFIERS, "payload_json"));
     body.put("proof_digest", stringField(IDENTIFIERS, "payload_json"));
     body.put("capsule_digest", stringField(IDENTIFIERS, "payload_json"));
     body.put("delta_digest", stringField(IDENTIFIERS, "payload_json"));
     body.put("old_root", "11".repeat(32));
     body.put("new_root", "22".repeat(32));
+    body.put(
+        "authority_digest",
+        stringField(
+            objectField(objectField(acknowledgement, "responder_attestation"), "body"),
+            "authority_digest"));
+    body.put("authority_context_height", 100L);
     body.put("expiry_height", 200L);
     final Map<String, Object> approval = new LinkedHashMap<>();
     approval.put("body", body);

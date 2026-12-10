@@ -29,7 +29,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const USAGE: &str = "makoto_peer_checkpoint --genesis SIGNED_BLOCK --genesis-hash HASH --chain-id LABEL --store KURA_DIRECTORY [--store-owner UID] [--chain-discriminant U16] (--last-height N | --anchor N | --tip N | --receipts N)";
 
 fn hex(data: &[u8]) -> String {
-    data.iter().map(|byte| format!("{byte:02x}")).collect()
+    hex::encode(data)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

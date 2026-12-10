@@ -486,9 +486,13 @@ owned by `integration_tests/tests/native_payment_receipt.rs`.
 
 ## Prepared private settlement
 
-`AccountClient::private_settlement` binds the sponsor, network, complete prepared
-artifact digests, governed carrier limit and original authority rosters. Its five
-steps are availability certification, promotion/Prepare, Register, Commit and
+`AccountClient::private_settlement` binds the sponsor, network, complete
+prepared artifact digests and original authority rosters. The caller's carrier
+allowance and the governed Register limit enter neither the request digest nor
+the workflow identity; they only bound the carriers the workflow signs and sends
+(Register by the smaller of the two, Finalize and Abort by the fixed cleanup
+frame within the allowance; see `specs/private_settlement.md`). Its five steps
+are availability certification, promotion/Prepare, Register, Commit and
 Finalize. Exact availability certificate bytes become durable before promotion:
 reselecting a signer subset would change the final manifest. Prepare and Commit
 reuse the existing certificate validators and quorum-equivalence rules. Each

@@ -1629,6 +1629,7 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha:nexus:private-settlement:asset-binding:v1\0",
             r"iroha:nexus:private-settlement:audit-approval-acknowledgement-attestation:v1\0",
             r"iroha:nexus:private-settlement:audit-approval-acknowledgement:v1\0",
+            r"iroha:nexus:private-settlement:audit-approval-signature:v1\0",
             r"iroha:nexus:private-settlement:audit-approval:v1\0",
             r"iroha:nexus:private-settlement:audit-capsule:v1\0",
             r"iroha:nexus:private-settlement:audit-plaintext:v1\0",
@@ -1663,6 +1664,11 @@ pub(super) const OTHER_DOMAINS: &[OtherDomains] = &[
             r"iroha:nexus:private-settlement:statement:v1\0",
             r"iroha:nexus:private-settlement:verified-leg:v1\0",
         ],
+    },
+    OtherDomains {
+        usage: Use::LocalArtifact,
+        reason: "In-process key of the sidecar store's provisional-admission verdict memory: one digest of a native verification's exact input (canonical proof intent, statement and proof bytes, genesis hash and authoritative height). It lives only in bounded process memory and is never persisted, signed, carried or committed; it is not a commitment over State and grants no admission by itself",
+        literals: &[r"iroha:private-settlement:provisional-proof-verification:v1"],
     },
     OtherDomains {
         usage: Use::Record,

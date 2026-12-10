@@ -488,7 +488,9 @@ impl<'a, F: Field> Rows<'a, F> {
         self.rows.len() << self.shift
     }
     /// Whether row `r` is zero without reading it (a row the caller never
-    /// wrote and the prover has not written).
+    /// wrote and the prover has not written). Tests read it; the prover asks
+    /// for the row's view instead.
+    #[cfg(test)]
     pub fn is_zero_row(&self, r: usize) -> bool {
         matches!(self.rows[r], Row::Zero)
     }
@@ -559,6 +561,8 @@ impl<'a, F: Field> Rows<'a, F> {
     /// The rows as slices for the commitments: a never-written row is empty
     /// (zero, or a padding fixed row, whose commitment is the key's). Dense
     /// witnesses only; a layout-indexed one is read through [`Self::views`].
+    /// Tests read it; the commitments take [`Self::views`].
+    #[cfg(test)]
     pub fn slices(&self) -> Vec<&[F]> {
         self.views()
             .into_iter()

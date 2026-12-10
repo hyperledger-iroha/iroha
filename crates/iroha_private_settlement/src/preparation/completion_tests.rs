@@ -53,7 +53,7 @@ async fn original_artifact_completion_runs_off_executor_with_same_round_lease() 
     let expected = artifact.digest().unwrap();
     let originals = OriginalArtifacts {
         artifacts: vec![artifact],
-        max_carrier_bytes: PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
+        max_register_carrier_bytes: PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
         lease: storage.acquire_runner(&id).unwrap(),
     };
     let worker = Arc::new(tokio::sync::Semaphore::new(1));
@@ -98,7 +98,7 @@ async fn cancelled_original_completion_holds_round_lease_until_native_tls_exits(
     let id = WorkflowId::from_bytes([72; 32]);
     let originals = OriginalArtifacts {
         artifacts: vec![crate::artifacts::tests::fixture()],
-        max_carrier_bytes: PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
+        max_register_carrier_bytes: PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
         lease: storage.acquire_runner(&id).unwrap(),
     };
     let worker = Arc::new(tokio::sync::Semaphore::new(1));
@@ -144,7 +144,7 @@ async fn original_completion_preserves_typed_cause_and_refuses_without_capacity(
     let marker = reached.clone();
     let original = OriginalArtifacts {
         artifacts: vec![crate::artifacts::tests::fixture()],
-        max_carrier_bytes: PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
+        max_register_carrier_bytes: PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
         lease: storage.acquire_runner(&id).unwrap(),
     };
     assert!(matches!(
@@ -159,7 +159,7 @@ async fn original_completion_preserves_typed_cause_and_refuses_without_capacity(
     assert!(!reached.load(Ordering::SeqCst));
     let original = OriginalArtifacts {
         artifacts: vec![crate::artifacts::tests::fixture()],
-        max_carrier_bytes: PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
+        max_register_carrier_bytes: PRIVATE_SETTLEMENT_MAX_RECEIPT_BYTES_V1 as u64,
         lease: storage.acquire_runner(&id).unwrap(),
     };
     let error = original

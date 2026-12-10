@@ -140,6 +140,9 @@ pub enum PrivateSettlementValidationError {
     /// Capsule authenticated data does not match its policy.
     #[error("private settlement audit capsule binding mismatch")]
     AuditCapsuleBindingMismatch,
+    /// Capsule padding class differs from the class its policy revision fixes.
+    #[error("private settlement audit capsule padding class differs from its policy")]
+    AuditCapsulePaddingPolicyMismatch,
     /// Capsule ciphertext does not match its fixed padding class.
     #[error("private settlement audit capsule ciphertext is invalid")]
     InvalidAuditCapsuleCiphertext,

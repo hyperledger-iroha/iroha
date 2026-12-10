@@ -476,13 +476,13 @@ impl<'a> Request<'a> {
             chain_discriminant,
             bind_host,
             public_host,
-            block_cadence_ms: opts
-                .block_cadence_ms
-                .unwrap_or(if opts.perf_profile.is_some() {
+            block_cadence_ms: opts.block_cadence_ms.unwrap_or_else(|| {
+                if opts.perf_profile.is_some() {
                     BlockParameters::THROUGHPUT_BENCHMARK_CADENCE_MS
                 } else {
                     DEFAULT_BLOCK_CADENCE_MS
-                }),
+                }
+            }),
             mode,
         })
     }

@@ -6112,7 +6112,7 @@ std::collections::BTreeSet::default(),
         .expect("test block entrypoint hashes should match payload");
     let_row! { committed = crate::block::ValidBlock::new_unverified_for_tests(block) .commit_unchecked(crate::block::reserve_block_for_tests()) .unpack(|_| {}) };
     let state_block = state.block(committed.as_ref().header());
-    assert!(state_block.verify_execution_output_seal(committed.as_ref()).is_err(),
+    assert!(state_block.verified_execution_output(committed.as_ref()).is_err(),
         "a fabricated committed rejection must not bypass actual source execution");
     assert_eq!(state.committed_height(), 0, "rejected replay grants no State publication");
     let view = state.view();

@@ -9,7 +9,12 @@
 use core::str::FromStr as _;
 
 use iroha_crypto::{Hash, HashOf, PublicKey};
-use iroha_data_model::{NetworkId, nexus::ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1};
+use iroha_data_model::{
+    NetworkId,
+    nexus::{
+        ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1,
+    },
+};
 use iroha_torii_shared::private_settlement_api::{
     PrivateSettlementAuditApprovalRequestV1, PrivateSettlementAuditApprovalResponseV1,
     PrivateSettlementAuditorCapsuleRequestV1, PrivateSettlementAuditorCapsuleResponseV1,
@@ -203,6 +208,46 @@ pub unsafe extern "C" fn connect_norito_private_settlement_auditor_capsule_respo
     )
 }
 
+/// Report the purpose domain this bridge's approval verifier requires.
+///
+/// Approval signatures cover this domain, the canonical body length and the
+/// body. A bridge built before that rule verified a bare body hash and has no
+/// such export, so a wrapper that resolves this symbol and compares the bytes
+/// with its own constant refuses that bridge instead of trusting it.
+///
+/// When `out_capacity` is at least the domain length, the exact domain bytes
+/// are written to `out_ptr` and their length is returned. Otherwise the call
+/// writes nothing and returns the redacted private-settlement status (-507).
+///
+/// TODO: rebuild and pin every native artifact from this source: the
+/// NoritoBridge xcframework (Swift), the Android and JVM `connect_norito_bridge`
+/// JNI libraries (Kotlin), the `iroha_js_host` Node module and the
+/// `iroha_python` wheel. Until then the wrappers refuse the pinned artifacts.
+/// Add `privateSettlementAuditApprovalSignatureDomainV1` and
+/// `private_settlement_audit_approval_signature_domain_v1` to the node and
+/// python inventories in `scripts/check_native_sdk_artifact.py` (and the
+/// hash-pinned JavaScript child-session ABI list) with those rebuilt artifacts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn connect_norito_private_settlement_audit_approval_signature_domain_v1(
+    out_ptr: *mut c_uchar,
+    out_capacity: c_ulong,
+) -> c_int {
+    let domain = PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1;
+    let Ok(capacity) = usize::try_from(out_capacity) else {
+        return BridgeError::PrivateSettlementResponse.code();
+    };
+    let Ok(length) = c_int::try_from(domain.len()) else {
+        return BridgeError::PrivateSettlementResponse.code();
+    };
+    if out_ptr.is_null() || capacity < domain.len() {
+        return BridgeError::PrivateSettlementResponse.code();
+    }
+    // SAFETY: the caller provides `out_capacity` writable bytes at `out_ptr`,
+    // and at most `domain.len() <= out_capacity` of them are written.
+    unsafe { core::ptr::copy_nonoverlapping(domain.as_ptr(), out_ptr, domain.len()) };
+    length
+}
+
 /// Verify one exact approval request/acknowledgement pair.
 ///
 /// This verifies the locally prepared approval signature with the advertised
@@ -246,11 +291,7 @@ pub unsafe extern "C" fn connect_norito_private_settlement_audit_approval_respon
         let request = decode_audit_approval_request(&request_json)?;
         if request.approval.body.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
             || request.approval.body.network_id != expected_network
-            || request
-                .approval
-                .signature
-                .verify(&auditor_key, &request.approval.body)
-                .is_err()
+            || request.approval.verify_signature(&auditor_key).is_err()
         {
             return Err(BridgeError::PrivateSettlementResponse);
         }
@@ -308,6 +349,110 @@ mod tests {
             )
         };
         assert_eq!(code, EXPECTED_ERROR);
+    }
+
+    #[test]
+    fn approval_bridge_reports_its_exact_signature_domain() {
+        let mut buffer = [0xAA_u8; 64];
+        let length = unsafe {
+            connect_norito_private_settlement_audit_approval_signature_domain_v1(
+                buffer.as_mut_ptr(),
+                buffer.len() as c_ulong,
+            )
+        };
+        assert_eq!(
+            usize::try_from(length).expect("domain length"),
+            PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1.len()
+        );
+        assert_eq!(
+            &buffer[..PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1.len()],
+            b"iroha:nexus:private-settlement:audit-approval-signature:v1\0"
+        );
+        assert!(
+            buffer[PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1.len()..]
+                .iter()
+                .all(|byte| *byte == 0xAA)
+        );
+
+        let mut short = [0xAA_u8; 58];
+        let code = unsafe {
+            connect_norito_private_settlement_audit_approval_signature_domain_v1(
+                short.as_mut_ptr(),
+                short.len() as c_ulong,
+            )
+        };
+        assert_eq!(code, EXPECTED_ERROR);
+        assert!(short.iter().all(|byte| *byte == 0xAA));
+        let code = unsafe {
+            connect_norito_private_settlement_audit_approval_signature_domain_v1(
+                core::ptr::null_mut(),
+                64,
+            )
+        };
+        assert_eq!(code, EXPECTED_ERROR);
+    }
+
+    /// The frozen Rust-generated approval vector, passed through this exact
+    /// C entry point as a foreign client passes it.
+    #[test]
+    fn approval_bridge_accepts_the_frozen_vector_and_rejects_altered_and_retired_requests() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/norito_rpc/atomic_private_settlement_audit_approval_kat_v1.json");
+        let vector: norito::json::Value =
+            norito::json::from_str(&std::fs::read_to_string(path).expect("known-answer fixture"))
+                .expect("known-answer JSON");
+        let text = |key: &str| {
+            vector[key]
+                .as_str()
+                .unwrap_or_else(|| panic!("{key} is a string"))
+                .to_owned()
+        };
+        let network = hex::decode(text("network_id_hex")).expect("network hex");
+        let payload = hex::decode(text("requested_payload_digest_hex")).expect("payload hex");
+        let key = text("auditor_signing_key");
+        let response = text("response_json");
+        let verify_with = |request: &str, response: &str| unsafe {
+            connect_norito_private_settlement_audit_approval_response_verify_v1(
+                response.as_ptr(),
+                response.len() as c_ulong,
+                request.as_ptr(),
+                request.len() as c_ulong,
+                network.as_ptr(),
+                network.len() as c_ulong,
+                payload.as_ptr(),
+                payload.len() as c_ulong,
+                key.as_ptr().cast(),
+                key.len() as c_ulong,
+            )
+        };
+        let verify = |request: &str| verify_with(request, &response);
+        assert_eq!(verify(&text("request_json")), 0);
+        assert_eq!(verify(&text("altered_request_json")), EXPECTED_ERROR);
+        assert_eq!(
+            verify(&text("retired_bare_hash_request_json")),
+            EXPECTED_ERROR
+        );
+        // Each negative with its own acknowledgement, genuinely attested over
+        // its approval: only the approval signature is invalid, so a bridge
+        // that skipped the approval signature check would accept these. The
+        // typed reason is asserted on the same bytes in `iroha_torii_shared`.
+        for (request, own_response) in [
+            ("altered_request_json", "altered_response_json"),
+            (
+                "retired_bare_hash_request_json",
+                "retired_bare_hash_response_json",
+            ),
+        ] {
+            assert_eq!(
+                verify_with(&text(request), &text(own_response)),
+                EXPECTED_ERROR,
+                "{request}"
+            );
+        }
+        assert_eq!(
+            hex::decode(text("signature_domain_hex")).expect("domain hex"),
+            PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1
+        );
     }
 
     #[test]

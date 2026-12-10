@@ -1508,9 +1508,14 @@ pub fn mk_minimal_root_cfg() -> iroha_config::parameters::actual::Root {
         crypto: A::Crypto::default(),
         settlement: A::Settlement::default(),
         streaming: A::Streaming {
-            key_material: StreamingKeyMaterial::new(checked_random_keypair(
-                "minimal root streaming key fixture",
-            ))
+            // The streaming identity is Ed25519 only (`StreamingKeyMaterial::new`): a parsed node
+            // configuration always carries an Ed25519 streaming key, so the fixture names the
+            // algorithm instead of taking the default signing algorithm.
+            key_material: StreamingKeyMaterial::new(
+                KeyPair::try_random_with_algorithm(Algorithm::Ed25519).unwrap_or_else(|err| {
+                    panic!("minimal root streaming key fixture: Ed25519 generation failed: {err}")
+                }),
+            )
             .expect("streaming key material"),
             session_store_dir: PathBuf::from(defaults::streaming::SESSION_STORE_DIR),
             feature_bits: defaults::streaming::FEATURE_BITS,
@@ -1663,6 +1668,14 @@ mod tests {
         );
     }
     #[test]
+    fn minimal_root_cfg_streaming_identity_is_ed25519_whatever_the_default() {
+        let cfg = super::mk_minimal_root_cfg();
+        assert_eq!(
+            cfg.streaming.key_material.identity().algorithm(),
+            iroha_crypto::Algorithm::Ed25519
+        );
+    }
+    #[test]
     fn contract_code_hash_hex_matches_domain_separated_full_artifact_hash() {
         let code = minimal_ivm_program(1);
         let expected = hex::encode(<[u8; 32]>::from(ivm::contract_code_hash(&code)));
@@ -1687,7 +1700,14 @@ mod tests {
     }
     #[test]
     fn apply_queued_in_one_block_preserves_native_chain_and_indexes() {
-        let keypair = checked_random_keypair("queued transaction signer fixture");
+        // The certified fixture chain admits only Ed25519, Secp256k1 and BLS-normal
+        // (`crypto_fixture_policy`), so the signer names its algorithm instead of taking the
+        // default signing algorithm.
+        let keypair =
+            iroha_crypto::KeyPair::try_random_with_algorithm(iroha_crypto::Algorithm::Ed25519)
+                .unwrap_or_else(|err| {
+                    panic!("queued transaction signer fixture: Ed25519 generation failed: {err}")
+                });
         let authority = AccountId::new(keypair.public_key().clone());
         let world = World::with([], [Account::new(authority.clone()).build(&authority)], []);
         let chain_id: ChainId = "chain".parse().expect("chain id");

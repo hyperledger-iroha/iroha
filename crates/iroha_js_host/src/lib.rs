@@ -1069,7 +1069,9 @@ pub fn ed25519_keypair(seed: Option<Uint8Array>) -> napi::Result<JsKeyPair> {
 }
 /// Parse an exact canonical `iroha_crypto` algorithm label; `None` selects the default signing algorithm.
 fn parse_crypto_algorithm(value: Option<&str>) -> napi::Result<Algorithm> {
-    let value = value.unwrap_or(Algorithm::default().as_static_str());
+    let Some(value) = value else {
+        return Ok(Algorithm::default());
+    };
     value.parse::<Algorithm>().map_err(|_| {
         napi::Error::new(
             napi::Status::InvalidArg,
@@ -7843,6 +7845,10 @@ mod tests {
         assert_eq!(
             parse_crypto_algorithm(None).expect("default crypto algorithm"),
             Algorithm::MlDsa
+        );
+        assert_eq!(
+            parse_crypto_algorithm(None).expect("default crypto algorithm"),
+            Algorithm::default()
         );
         for expected in SUPPORTED_CRYPTO_ALGORITHMS {
             let label = expected.as_static_str();

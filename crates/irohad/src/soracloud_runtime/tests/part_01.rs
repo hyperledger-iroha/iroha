@@ -1013,8 +1013,9 @@ fn portable_vm_bundle_block_stage_failure_preserves_published_file() -> Result<(
         (&payload[..], Hash::new(&padded), u64::MAX),
     ] {
         fs::write(&cache_path, bytes)?;
-        stage_portable_vm_bundle_block_device(&materialization_dir, &cache_path, hash, limit)
-            .expect_err("a rejected input must not replace the published block");
+        let _rejection =
+            stage_portable_vm_bundle_block_device(&materialization_dir, &cache_path, hash, limit)
+                .expect_err("a rejected input must not replace the published block");
         assert_eq!(fs::read(&published)?, b"previous block");
         assert_eq!(fs::read_dir(materialization_dir.path())?.count(), 2);
     }

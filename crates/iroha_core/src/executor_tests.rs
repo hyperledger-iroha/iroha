@@ -3788,8 +3788,8 @@ fn initial_executor_committee_publication_preserves_owner_proofs_and_parameter_a
 fn initial_executor_citizenship_preserves_owner_bond_and_release_checks() {
     use crate::sumeragi::test_chain::{CertifiedTestChain, TestChainConfig};
     use iroha_data_model::isi::governance::{RegisterCitizen, UnregisterCitizen};
-    let owner_key = checked_keypair();
-    let escrow_key = checked_keypair();
+    let owner_key = checked_keypair_with_algorithm(Algorithm::Ed25519);
+    let escrow_key = checked_keypair_with_algorithm(Algorithm::Ed25519);
     let owner = AccountId::new(owner_key.public_key().clone());
     let escrow = AccountId::new(escrow_key.public_key().clone());
     let domain = DomainId::try_new("citizens", "universal").unwrap();

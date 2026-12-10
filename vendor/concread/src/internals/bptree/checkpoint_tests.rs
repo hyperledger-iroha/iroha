@@ -629,6 +629,10 @@ fn untouched_deferred_checkpoint_applies_and_aborts_without_changing_the_writer(
     assert_eq!(snapshot(&cursor), before);
     let checkpoint = without_allocations(|| CursorCheckpoint::new_deferred(&mut cursor)).unwrap();
     let retained = without_allocations(|| checkpoint.apply_retaining());
+    #[expect(
+        clippy::drop_non_drop,
+        reason = "Untracked retains no displaced allocation (`RetainedBuffer<T> = ()`), so this release is empty; it stays inside the allocation guard like every other release in this test"
+    )]
     without_allocations(|| drop(retained));
     assert_eq!(snapshot(&cursor), before);
     let checkpoint = without_allocations(|| CursorCheckpoint::new_deferred(&mut cursor)).unwrap();

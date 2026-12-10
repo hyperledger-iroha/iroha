@@ -1,7 +1,12 @@
 //! Native authentication for restricted atomic-private-settlement responses.
 
 use iroha_crypto::{Hash, HashOf, PublicKey};
-use iroha_data_model::{NetworkId, nexus::ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1};
+use iroha_data_model::{
+    NetworkId,
+    nexus::{
+        ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1, PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1,
+    },
+};
 use iroha_torii_shared::private_settlement_api::{
     PrivateSettlementAuditApprovalRequestV1, PrivateSettlementAuditApprovalResponseV1,
     PrivateSettlementAuditorCapsuleRequestV1, PrivateSettlementAuditorCapsuleResponseV1,
@@ -11,7 +16,7 @@ use iroha_torii_shared::private_settlement_api::{
     validate_private_settlement_auditor_identity_v1,
     validate_private_settlement_committee_proof_response_v1,
 };
-use napi::bindgen_prelude::Uint8Array;
+use napi::bindgen_prelude::{Buffer, Uint8Array};
 use napi_derive::napi;
 use norito::json;
 use std::str::FromStr;
@@ -112,6 +117,16 @@ pub fn verify_auditor_capsule_response_with_request_v1(
     .map_err(|_| invalid())
 }
 
+/// Report the purpose domain this module's approval verifier requires.
+///
+/// A module built before approvals carried this domain verified a bare body
+/// hash and lacks this export; the JavaScript wrapper compares the returned
+/// bytes with its own constant and refuses the module otherwise.
+#[napi(js_name = "privateSettlementAuditApprovalSignatureDomainV1")]
+pub fn audit_approval_signature_domain_v1() -> Buffer {
+    Buffer::from(PRIVATE_SETTLEMENT_AUDIT_APPROVAL_SIGNATURE_DOMAIN_V1.to_vec())
+}
+
 /// Verify an approval acknowledgement against the exact signed approval request.
 #[napi(js_name = "privateSettlementVerifyAuditApprovalResponseV1")]
 pub fn verify_audit_approval_response_v1(
@@ -130,11 +145,7 @@ pub fn verify_audit_approval_response_v1(
     let auditor_key = auditor_signing_key(&auditor_signing_key_literal)?;
     if request.approval.body.version != ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1
         || request.approval.body.network_id != network
-        || request
-            .approval
-            .signature
-            .verify(&auditor_key, &request.approval.body)
-            .is_err()
+        || request.approval.verify_signature(&auditor_key).is_err()
     {
         return Err(invalid());
     }
@@ -153,6 +164,65 @@ pub fn verify_audit_approval_response_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exported_signature_domain_is_the_approval_domain() {
+        assert_eq!(
+            audit_approval_signature_domain_v1().as_ref(),
+            b"iroha:nexus:private-settlement:audit-approval-signature:v1\0"
+        );
+    }
+
+    /// The frozen Rust-generated approval vector, passed through this exact
+    /// N-API entry point as the JavaScript client passes it.
+    #[test]
+    fn frozen_approval_vector_verifies_and_altered_and_retired_requests_fail() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/norito_rpc/atomic_private_settlement_audit_approval_kat_v1.json");
+        let vector: json::Value =
+            json::from_str(&std::fs::read_to_string(path).expect("known-answer fixture"))
+                .expect("known-answer JSON");
+        let text = |key: &str| {
+            vector[key]
+                .as_str()
+                .unwrap_or_else(|| panic!("{key} is a string"))
+                .to_owned()
+        };
+        let bytes = |key: &str| hex::decode(text(key)).expect("fixture hex");
+        let verify_with = |request: &str, response: &str| {
+            verify_audit_approval_response_v1(
+                Uint8Array::from(response.as_bytes().to_vec()),
+                Uint8Array::from(request.as_bytes().to_vec()),
+                Uint8Array::from(bytes("network_id_hex")),
+                Uint8Array::from(bytes("requested_payload_digest_hex")),
+                text("auditor_signing_key"),
+            )
+        };
+        let verify = |request: &str| verify_with(request, &text("response_json"));
+        verify(&text("request_json")).expect("frozen approval verifies");
+        for key in ["altered_request_json", "retired_bare_hash_request_json"] {
+            let error = verify(&text(key)).expect_err("altered or retired request must fail");
+            assert_eq!(error.status, napi::Status::InvalidArg, "{key}");
+        }
+        // Each negative with its own acknowledgement, genuinely attested over
+        // its approval: only the approval signature is invalid. The typed
+        // reason is asserted on the same bytes in `iroha_torii_shared`.
+        for (request, own_response) in [
+            ("altered_request_json", "altered_response_json"),
+            (
+                "retired_bare_hash_request_json",
+                "retired_bare_hash_response_json",
+            ),
+        ] {
+            let error = verify_with(&text(request), &text(own_response))
+                .expect_err("only the approval signature is invalid, and it must fail");
+            assert_eq!(error.status, napi::Status::InvalidArg, "{request}");
+        }
+        assert_eq!(
+            bytes("signature_domain_hex"),
+            audit_approval_signature_domain_v1().to_vec()
+        );
+    }
 
     #[test]
     fn exported_verifiers_reject_untrusted_inputs_without_details() {

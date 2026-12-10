@@ -324,3 +324,40 @@ fn opaque_finality_response_keeps_original_deadline_before_native_decode() {
             .contains("activation evidence deadline elapsed")
     );
 }
+
+#[tokio::test]
+async fn account_context_policy_refusal_precedes_generic_429_retry() {
+    let client = client_with_base_url(crate::client::evidence_http_tests::base_url());
+    let proof = context_fixture(client.network_id(), client.account());
+    let selectors = PrivateSettlementContextRequestV1 {
+        pools: vec![PrivateSettlementPoolKeyV1 {
+            route: proof.pool.pool.route,
+            pool_id: proof.pool.pool.pool_id,
+        }],
+    };
+    let refusal = PrivateSettlementAdmissionError::SponsorQuotaExceeded;
+    let response = http::Response::builder()
+        .status(429)
+        .header("content-type", APPLICATION_NORITO)
+        .header("retry-after", "1")
+        .body(
+            norito::encode_canonical(&ErrorEnvelope::new(refusal.to_string(), "private")).unwrap(),
+        )
+        .unwrap();
+    let transport = Arc::new(Transport {
+        response: Mutex::new(Some(response)),
+        requests: Mutex::new(Vec::new()),
+    });
+    let client = client
+        .with_test_http_transport(DefaultHttpTransport::from_shared(transport.clone()))
+        .with_request_deadline(std::time::Instant::now() + Duration::from_secs(60));
+    mark_data_model_compatible(&client);
+    let error = client
+        .account_client()
+        .unwrap()
+        .get_private_settlement_context_async(NonZeroU64::new(2).unwrap(), selectors)
+        .await
+        .unwrap_err();
+    assert_eq!(error.downcast_ref(), Some(&refusal));
+    assert_eq!(transport.requests.lock().unwrap().len(), 1);
+}

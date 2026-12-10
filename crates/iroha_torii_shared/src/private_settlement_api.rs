@@ -648,9 +648,13 @@ fn validate_response_availability_certificate_v1(
 /// Validate a committee-only proof response against the exact requested leg.
 ///
 /// This verifies the manifest, policy, authority and every validator proof of
-/// possession, proof statement, fixed-shape delta, availability certificate,
+/// possession, that no auditor signing key is a committee validator key,
+/// proof statement, fixed-shape delta, availability certificate,
 /// proof/capsule/delta digests, and the canonical governed approval threshold.
-/// No private response material is retained in an error.
+/// The response carries the capsule digest but not the capsule, so this
+/// verifier checks approvals against that digest and cannot inspect the
+/// capsule AAD; full-payload admission does. No private response material is
+/// retained in an error.
 ///
 /// # Errors
 ///
@@ -669,6 +673,14 @@ pub fn validate_private_settlement_committee_proof_response_v1(
         .committee_authority
         .validate()
         .map_err(|_| invalid)?;
+    // Same separation as core sidecar admission: no approving auditor key is
+    // also a validator key of the committee that certifies availability.
+    if !response
+        .audit_policy
+        .signing_keys_are_disjoint_from(&response.committee_authority)
+    {
+        return Err(invalid);
+    }
     response.statement.validate().map_err(|_| invalid)?;
     response
         .delta
@@ -747,14 +759,17 @@ pub fn validate_private_settlement_committee_proof_response_v1(
             || approval.body.network_id != response.statement.network_id
             || approval.body.bundle_id != response.statement.bundle_id
             || approval.body.leg_ordinal != response.statement.leg_ordinal
-            || approval.body.dataspace_id != response.statement.route.dataspace_id
+            || approval.body.route != response.statement.route
             || approval.body.audit_policy_digest != response.audit_policy.policy_digest
             || approval.body.audit_key_epoch != response.audit_policy.body.key_epoch
+            || approval.body.statement_digest != statement_digest
             || approval.body.proof_digest != proof_digest
             || approval.body.capsule_digest != response.audit_capsule_digest
             || approval.body.delta_digest != delta_digest
             || approval.body.old_root != response.delta.old_root
             || approval.body.new_root != response.delta.new_root
+            || approval.body.authority_digest != authority_digest
+            || approval.body.authority_context_height != response.statement.authority_context_height
             || approval.body.expiry_height != response.statement.expiry_height
         {
             return Err(invalid);
@@ -1074,13 +1089,6 @@ pub fn validate_private_settlement_audit_approval_response_v1(
         .approval
         .verify(&request.audit_policy, response.authoritative_height)
         .map_err(|_| invalid)?;
-    let approval_auditor = request
-        .audit_policy
-        .body
-        .auditors
-        .iter()
-        .find(|auditor| auditor.auditor_id == request.approval.body.auditor_id)
-        .ok_or(invalid)?;
     let lifecycle_is_exact = if response.collected < response.required {
         response.lifecycle == PrivateSettlementLifecycleDtoV1::Collecting
     } else {
@@ -1091,8 +1099,8 @@ pub fn validate_private_settlement_audit_approval_response_v1(
         || response.payload_digest != requested_payload_digest
         || response.bundle_id != request.approval.body.bundle_id
         || response.leg_ordinal != request.approval.body.leg_ordinal
-        || response.committee_authority.route.dataspace_id != request.approval.body.dataspace_id
-        || request.audit_policy.body.dataspace_id != request.approval.body.dataspace_id
+        || response.committee_authority.route != request.approval.body.route
+        || request.audit_policy.body.dataspace_id != request.approval.body.route.dataspace_id
         || request.audit_policy.policy_digest != request.approval.body.audit_policy_digest
         || request.audit_policy.body.key_epoch != request.approval.body.audit_key_epoch
         || response.collected == 0
@@ -1108,6 +1116,12 @@ pub fn validate_private_settlement_audit_approval_response_v1(
         .committee_authority
         .validate()
         .map_err(|_| invalid)?;
+    if !request
+        .audit_policy
+        .signing_keys_are_disjoint_from(&response.committee_authority)
+    {
+        return Err(invalid);
+    }
     for (validator, pop) in response
         .committee_authority
         .validators
@@ -1116,7 +1130,6 @@ pub fn validate_private_settlement_audit_approval_response_v1(
     {
         if validator.public_key().try_algorithm().ok() != Some(Algorithm::BlsNormal)
             || iroha_crypto::bls_normal_pop_verify(validator.public_key(), pop).is_err()
-            || validator.public_key() == &approval_auditor.signing_key
         {
             return Err(invalid);
         }
@@ -1124,6 +1137,9 @@ pub fn validate_private_settlement_audit_approval_response_v1(
     let approval_digest = request.approval.digest().map_err(|_| invalid)?;
     let acknowledgement_digest = response.acknowledgement_digest().map_err(|_| invalid)?;
     let authority_digest = response.committee_authority.digest().map_err(|_| invalid)?;
+    if authority_digest != request.approval.body.authority_digest {
+        return Err(invalid);
+    }
     let attestation = &response.responder_attestation;
     attestation.validate_shape().map_err(|_| invalid)?;
     let expected_body =
@@ -1256,7 +1272,7 @@ pub enum PrivateSettlementBundleReceiptResponseV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use iroha_crypto::{HashOf, HybridKeyPair, KeyPair, SignatureOf};
+    use iroha_crypto::{HashOf, HybridKeyPair, KeyPair};
     use iroha_data_model::{
         account::AccountId,
         block::BlockHeader,
@@ -1281,16 +1297,16 @@ mod tests {
     use iroha_model_base::peer::PeerId;
     use iroha_model_base::{topology::DataSpaceId, topology::LaneId};
 
-    struct ResponseValidationFixtureV1 {
-        network_id: NetworkId,
-        payload_digest: Hash,
-        auditor_signing: KeyPair,
-        validator_keys: Vec<KeyPair>,
-        committee: PrivateSettlementCommitteeProofResponseV1,
-        capsule_request: PrivateSettlementAuditorCapsuleRequestV1,
-        auditor: PrivateSettlementAuditorCapsuleResponseV1,
-        approval_request: PrivateSettlementAuditApprovalRequestV1,
-        approval_response: PrivateSettlementAuditApprovalResponseV1,
+    pub(super) struct ResponseValidationFixtureV1 {
+        pub(super) network_id: NetworkId,
+        pub(super) payload_digest: Hash,
+        pub(super) auditor_signing: KeyPair,
+        pub(super) validator_keys: Vec<KeyPair>,
+        pub(super) committee: PrivateSettlementCommitteeProofResponseV1,
+        pub(super) capsule_request: PrivateSettlementAuditorCapsuleRequestV1,
+        pub(super) auditor: PrivateSettlementAuditorCapsuleResponseV1,
+        pub(super) approval_request: PrivateSettlementAuditApprovalRequestV1,
+        pub(super) approval_response: PrivateSettlementAuditApprovalResponseV1,
     }
 
     fn assert_unknown_json_error<T>(result: Result<T, norito::json::Error>) {
@@ -1353,7 +1369,7 @@ mod tests {
         }
     }
 
-    fn sign_bytes(key: &KeyPair, preimage: &[u8]) -> Vec<u8> {
+    pub(super) fn sign_bytes(key: &KeyPair, preimage: &[u8]) -> Vec<u8> {
         Signature::try_new(key.private_key(), preimage)
             .expect("fixture signature")
             .payload()
@@ -1406,6 +1422,7 @@ mod tests {
             activation_height: 15,
             retirement_height: Some(500),
             min_approvals: 1,
+            capsule_padding: historical_policy.body.capsule_padding,
             auditors: vec![PrivateSettlementAuditorV1 {
                 auditor_id: stable_auditor_id,
                 signing_key: signing.public_key().clone(),
@@ -1416,11 +1433,20 @@ mod tests {
         (policy, signing)
     }
 
-    fn response_validation_fixture_v1() -> ResponseValidationFixtureV1 {
+    pub(super) fn response_validation_fixture_v1() -> ResponseValidationFixtureV1 {
+        response_validation_fixture_with_auditor_v1(KeyPair::from_seed(
+            vec![0x41; 32],
+            Algorithm::Ed25519,
+        ))
+    }
+
+    /// The fixture's committee validators use BLS seeds `0x50..=0x53`.
+    fn response_validation_fixture_with_auditor_v1(
+        auditor_signing: KeyPair,
+    ) -> ResponseValidationFixtureV1 {
         let network_id = validation_network(0x31);
         let route = validation_route(7);
         let second_route = validation_route(8);
-        let auditor_signing = KeyPair::from_seed(vec![0x41; 32], Algorithm::Ed25519);
         let auditor_id = AccountId::new(auditor_signing.public_key().clone());
         let mut hybrid_rng = iroha_crypto::rng_from_seed_slice(b"shared response verifier auditor");
         let hybrid = HybridKeyPair::generate(&mut hybrid_rng).expect("fixture hybrid key");
@@ -1434,6 +1460,7 @@ mod tests {
                 activation_height: 5,
                 retirement_height: Some(20),
                 min_approvals: 1,
+                capsule_padding: PrivateSettlementCapsulePaddingV1::KiB4,
                 auditors: vec![PrivateSettlementAuditorV1 {
                     auditor_id: auditor_id.clone(),
                     signing_key: auditor_signing.public_key().clone(),
@@ -1550,7 +1577,7 @@ mod tests {
             validation_output(0x92),
             validation_output(0x93),
         ];
-        let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3Out;
+        let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
         let statement = PrivateSettlementProofStatementV1 {
             version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
             profile,
@@ -1656,22 +1683,23 @@ mod tests {
             network_id,
             bundle_id: manifest.bundle_id,
             leg_ordinal: 0,
-            dataspace_id: route.dataspace_id,
+            route,
             auditor_id,
             audit_policy_digest: audit_policy.policy_digest,
             audit_key_epoch: audit_policy.body.key_epoch,
+            statement_digest: statement.digest().expect("fixture statement digest"),
             proof_digest,
             capsule_digest,
             delta_digest,
             old_root: delta.old_root,
             new_root: delta.new_root,
+            authority_digest,
+            authority_context_height: manifest.authority_context_height,
             expiry_height: manifest.expiry_height,
         };
-        let approval = PrivateSettlementAuditApprovalV1 {
-            signature: SignatureOf::try_new(auditor_signing.private_key(), &approval_body)
-                .expect("fixture auditor approval"),
-            body: approval_body,
-        };
+        let approval =
+            PrivateSettlementAuditApprovalV1::sign(approval_body, auditor_signing.private_key())
+                .expect("fixture auditor approval");
         approval
             .verify(&audit_policy, manifest.authority_context_height)
             .expect("fixture governed approval");
@@ -1811,6 +1839,75 @@ mod tests {
     }
 
     #[test]
+    fn shared_committee_response_verifier_binds_each_approval_to_route_statement_and_authority() {
+        let fixture = response_validation_fixture_v1();
+        let mutations: [fn(&mut PrivateSettlementAuditApprovalBodyV1); 4] = [
+            |body| body.route.lane_incarnation = Hash::new(b"substituted lane incarnation"),
+            |body| body.statement_digest = Hash::new(b"substituted statement digest"),
+            |body| body.authority_digest = Hash::new(b"substituted authority digest"),
+            |body| body.authority_context_height += 1,
+        ];
+        for mutate in mutations {
+            let mut substituted = fixture.committee.clone();
+            let mut body = substituted.audit_approvals[0].body.clone();
+            mutate(&mut body);
+            substituted.audit_approvals[0] =
+                PrivateSettlementAuditApprovalV1::sign(body, fixture.auditor_signing.private_key())
+                    .expect("substituted approval is validly re-signed");
+            assert_eq!(
+                validate_private_settlement_committee_proof_response_v1(
+                    &fixture.network_id,
+                    fixture.payload_digest,
+                    &substituted,
+                ),
+                Err(PrivateSettlementResponseValidationErrorV1::CommitteeProofResponse)
+            );
+        }
+    }
+
+    #[test]
+    fn shared_committee_response_verifier_requires_auditor_keys_disjoint_from_the_committee() {
+        // A BLS auditor key outside the committee: the complete fixture is valid.
+        let separate = response_validation_fixture_with_auditor_v1(KeyPair::from_seed(
+            vec![0x59; 32],
+            Algorithm::BlsNormal,
+        ));
+        assert!(
+            separate
+                .committee
+                .audit_policy
+                .signing_keys_are_disjoint_from(&separate.committee.committee_authority)
+        );
+        validate_private_settlement_committee_proof_response_v1(
+            &separate.network_id,
+            separate.payload_digest,
+            &separate.committee,
+        )
+        .expect("separate auditor key is admitted");
+        // The same construction with the auditor key equal to a committee
+        // validator key: every signature is genuine, but core would refuse
+        // the sidecar, so the shared verifier refuses the response.
+        let overlapping = response_validation_fixture_with_auditor_v1(KeyPair::from_seed(
+            vec![0x51; 32],
+            Algorithm::BlsNormal,
+        ));
+        assert!(
+            !overlapping
+                .committee
+                .audit_policy
+                .signing_keys_are_disjoint_from(&overlapping.committee.committee_authority)
+        );
+        assert_eq!(
+            validate_private_settlement_committee_proof_response_v1(
+                &overlapping.network_id,
+                overlapping.payload_digest,
+                &overlapping.committee,
+            ),
+            Err(PrivateSettlementResponseValidationErrorV1::CommitteeProofResponse)
+        );
+    }
+
+    #[test]
     fn shared_committee_response_verifier_binds_network_payload_and_private_material() {
         let fixture = response_validation_fixture_v1();
         validate_private_settlement_committee_proof_response_v1(
@@ -1858,12 +1955,13 @@ mod tests {
             .expect("substituted delta remains encodable");
         substituted_policy.manifest.legs[0].delta_digest = substituted_delta_digest;
         substituted_policy.audit_approvals[0].body.delta_digest = substituted_delta_digest;
-        let substituted_approval_signature = SignatureOf::try_new(
+        substituted_policy.audit_approvals[0].body.statement_digest =
+            substituted_policy.delta.statement_digest;
+        substituted_policy.audit_approvals[0] = PrivateSettlementAuditApprovalV1::sign(
+            substituted_policy.audit_approvals[0].body.clone(),
             fixture.auditor_signing.private_key(),
-            &substituted_policy.audit_approvals[0].body,
         )
         .expect("substituted approval remains internally signed");
-        substituted_policy.audit_approvals[0].signature = substituted_approval_signature;
         assert_eq!(
             validate_private_settlement_committee_proof_response_v1(
                 &fixture.network_id,
@@ -2099,6 +2197,92 @@ mod tests {
         );
     }
 
+    /// The fixture acknowledgement for `request`, attested by the fixture
+    /// responder at `height` with a genuine signature.
+    pub(super) fn acknowledgement_at_height_v1(
+        fixture: &ResponseValidationFixtureV1,
+        request: &PrivateSettlementAuditApprovalRequestV1,
+        height: u64,
+    ) -> PrivateSettlementAuditApprovalResponseV1 {
+        let mut response = fixture.approval_response.clone();
+        response.authoritative_height = height;
+        let body = PrivateSettlementAuditApprovalAcknowledgementAttestationBodyV1 {
+            version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
+            network_id: fixture.network_id,
+            payload_digest: fixture.payload_digest,
+            approval_digest: request.approval.digest().expect("approval digest"),
+            acknowledgement_digest: response
+                .acknowledgement_digest()
+                .expect("acknowledgement digest"),
+            authority_digest: response
+                .committee_authority
+                .digest()
+                .expect("authority digest"),
+            lifecycle_code: response.lifecycle.attestation_code(),
+            authoritative_height: height,
+            responder: response.committee_authority.validators[0].clone(),
+        };
+        response.responder_attestation =
+            PrivateSettlementAuditApprovalAcknowledgementAttestationV1 {
+                signature: sign_bytes(
+                    &fixture.validator_keys[0],
+                    &body.signature_preimage().expect("attestation preimage"),
+                ),
+                body,
+            };
+        response
+    }
+
+    #[test]
+    fn shared_approval_response_verifier_requires_height_from_authority_context_through_expiry() {
+        let fixture = response_validation_fixture_v1();
+        let request = &fixture.approval_request;
+        let context = request.approval.body.authority_context_height;
+        assert!(request.audit_policy.is_active_at(context - 1));
+        // Lower bound: a genuine responder report one height before the
+        // authority snapshot the approval signs is not an acknowledgement.
+        for (height, accepted) in [(context - 1, false), (context, true)] {
+            let response = acknowledgement_at_height_v1(&fixture, request, height);
+            assert_eq!(
+                validate_private_settlement_audit_approval_response_v1(
+                    fixture.payload_digest,
+                    request,
+                    &response,
+                )
+                .is_ok(),
+                accepted,
+                "acknowledgement at height {height} for authority context {context}"
+            );
+        }
+        // Upper bound, with an approval genuinely re-signed to expire while
+        // its policy is still active.
+        let mut body = request.approval.body.clone();
+        body.expiry_height = context + 5;
+        assert!(request.audit_policy.is_active_at(body.expiry_height + 1));
+        let short = PrivateSettlementAuditApprovalRequestV1 {
+            audit_policy: request.audit_policy.clone(),
+            approval: PrivateSettlementAuditApprovalV1::sign(
+                body,
+                fixture.auditor_signing.private_key(),
+            )
+            .expect("re-signed approval"),
+        };
+        let expiry = short.approval.body.expiry_height;
+        for (height, accepted) in [(expiry, true), (expiry + 1, false)] {
+            let response = acknowledgement_at_height_v1(&fixture, &short, height);
+            assert_eq!(
+                validate_private_settlement_audit_approval_response_v1(
+                    fixture.payload_digest,
+                    &short,
+                    &response,
+                )
+                .is_ok(),
+                accepted,
+                "acknowledgement at height {height} for expiry {expiry}"
+            );
+        }
+    }
+
     #[test]
     fn shared_response_validation_errors_are_redacted() {
         let sensitive_canary = "account=alice amount=424242 memo=classified";
@@ -2306,6 +2490,9 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod approval_known_answer_tests;
 
 #[cfg(test)]
 mod captured_frame_identity_tests {

@@ -32,7 +32,7 @@ fn destination(path: &Path) -> io::Result<PathBuf> {
     let dir = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+        .unwrap_or_else(|| Path::new("."));
     let target = fs::canonicalize(dir)?.join(name);
     match target.symlink_metadata() {
         Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),

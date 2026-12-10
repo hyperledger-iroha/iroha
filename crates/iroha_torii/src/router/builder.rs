@@ -775,13 +775,21 @@ impl CatalogMethodRouter<SharedAppState, ToriiDefaultAuthentication> {
         }
     }
     /// Apply Torii's request-signature middleware bound to the submitted identity.
+    ///
+    /// The middleware is the outermost route layer and reads at most
+    /// `max_body_bytes` (never more than the operator-wide limit) before it
+    /// verifies the signature. Pass the largest legal request for the route.
     #[must_use]
     pub(crate) fn authenticated_identity_bound(
         self,
         app_state: SharedAppState,
+        max_body_bytes: usize,
     ) -> CatalogMethodRouter<SharedAppState, SealedAuthentication> {
         let layer = axum::middleware::from_fn_with_state(
-            app_state,
+            operator_signatures::IdentityBoundSignatureState {
+                app: app_state,
+                max_body_bytes,
+            },
             operator_signatures::enforce_identity_bound_signature,
         );
         CatalogMethodRouter {

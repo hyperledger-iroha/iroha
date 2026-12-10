@@ -247,6 +247,7 @@ pub fn availability_material_fixture_v1(
         activation_height: 5,
         retirement_height: None,
         min_approvals: 1,
+        capsule_padding: PrivateSettlementCapsulePaddingV1::KiB4,
         auditors: vec![PrivateSettlementAuditorV1 {
             auditor_id: auditor_id.clone(),
             signing_key: auditor.public_key().clone(),
@@ -293,7 +294,7 @@ pub fn availability_material_fixture_v1(
             wrapped_dek: vec![0xE7; PRIVATE_SETTLEMENT_WRAPPED_DEK_BYTES_V1],
         }],
     };
-    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3Out;
+    let profile = PrivateSettlementProofProfileV1::IvmPrivateNoteFixed2In3OutMaskedQuotient;
     let statement = PrivateSettlementProofStatementV1 {
         version: ATOMIC_PRIVATE_SETTLEMENT_VERSION_V1,
         profile,

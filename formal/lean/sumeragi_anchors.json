@@ -914,7 +914,6 @@
     "crates/iroha_core/src/state/output_seal.rs::pub(crate) fn execute_and_seal_ordinary_outputs_with_amx<E>(": "759669b2d63921e31ac101112acfd7505eef63908801733c058d05d028a7d691",
     "crates/iroha_core/src/state/output_seal.rs::pub(crate) fn verified_execution_output<'block>(": "5ed87eccb5272a720bab266da9e199b439d819cbc9744a47b80a5a39528fa525",
     "crates/iroha_core/src/state/output_seal.rs::pub(crate) fn verify_captured_execution_witness(": "5d937a2a770e397f9869979bfb08fffbc7aba2b6f9f87a170909f046c2253707",
-    "crates/iroha_core/src/state/output_seal.rs::pub(crate) fn verify_sumeragi_execution_witness(": "12f6c041e270e46e63263d3c48ebabede094452603d28f5e818c5b64fd1d7764",
     "crates/iroha_core/src/state/output_seal.rs::pub(in crate::state) fn seal_bound_execution_output<'block>(": "bf834731e078ae460a89f72d22d902a8d80f4d2d6d587b707e37f76b2309f760",
     "crates/iroha_core/src/sumeragi/block_store.rs::fn height(&self)": "9e57568dff439340fcfedc140765dc38efa51eafa7ea134bd64fece40f3981c0",
     "crates/iroha_core/src/sumeragi/block_store.rs::fn read_committed<T>(": "85ef5ac7b007222cc8f96188ed312d6b6ebf6443f4a56e9d3609652ee36297b9",
