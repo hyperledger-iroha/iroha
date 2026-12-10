@@ -44,8 +44,9 @@ class is a generic `Binding` refusal before any leg's private sizing. The second
 the wallet for `preflight_authorized` on each opened leg, which reports the exact canonical
 plaintext length of the original authorization without reserving it. A leg whose length does not fit
 the capsule class its audit policy revision fixes stops the call before any
-reservation, proof or publication on any leg, with a local typed error whose
-journal code is `ResourceLimitExceeded`.
+reservation, proof or publication on any leg, with a local typed error mapped to
+`ResourceLimitExceeded`. This first-pass refusal writes neither the code nor the
+plaintext byte count to the journal.
 Legs are then prepared in leg-ordered windows of at most four. For each window the
 worker reserves the sized legs in leg order and requires each reserved
 authorization to match its sizing exactly. It then constructs the reserved legs'
