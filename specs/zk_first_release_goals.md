@@ -347,8 +347,9 @@ Open in this family, each a census entry with its owner:
   needs the pinned first-release history regenerated in a declared cutover
   (`switch.zk.backend_enabled`).
 - `confidential.enabled`, `assume_valid` and `verifier_backend` are still
-  node-local and compared in the P2P handshake; the plan author decided they
-  are deleted (`cfg.confidential.node_switches`).
+  node-local; the P2P handshake carries them but compares only the confidential
+  feature digest. The plan author decided they are deleted
+  (`cfg.confidential.node_switches`).
 - The AMX budget values are tested at their boundary through the budget
   check with the limits a block freezes
   (`amx_budgets_accept_exactly_the_committed_budget_and_reject_one_unit_above`);

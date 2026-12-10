@@ -1239,14 +1239,29 @@ mod tests {
         let features = Some(confidential_feature_digest(Some(0xAA)));
         let validator = || confidential_zk_caps_full(true, false, "halo2-ipa-pallas", features);
         for (label, other) in [
-            ("enabled", confidential_zk_caps_full(false, false, "halo2-ipa-pallas", features)),
-            ("assume_valid", confidential_zk_caps_full(true, true, "halo2-ipa-pallas", features)),
-            ("verifier_backend", confidential_zk_caps_full(true, false, "other-backend", features)),
-            ("all three", confidential_zk_caps_full(false, true, "other-backend", features)),
+            (
+                "enabled",
+                confidential_zk_caps_full(false, false, "halo2-ipa-pallas", features),
+            ),
+            (
+                "assume_valid",
+                confidential_zk_caps_full(true, true, "halo2-ipa-pallas", features),
+            ),
+            (
+                "verifier_backend",
+                confidential_zk_caps_full(true, false, "other-backend", features),
+            ),
+            (
+                "all three",
+                confidential_zk_caps_full(false, true, "other-backend", features),
+            ),
         ] {
             for (sender, receiver) in [(other.clone(), validator()), (validator(), other.clone())] {
                 let outcome = confidential_handshake_outcome(Some(sender), Some(receiver)).await;
-                assert!(outcome.is_ok(), "{label}: peers with one digest refused: {outcome:?}");
+                assert!(
+                    outcome.is_ok(),
+                    "{label}: peers with one digest refused: {outcome:?}"
+                );
             }
         }
         // The digest is still compared when the switches agree or differ.

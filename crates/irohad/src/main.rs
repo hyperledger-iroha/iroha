@@ -3090,8 +3090,9 @@ impl Iroha {
             }
         }
         // TODO(F.4): `confidential.enabled` and `confidential.assume_valid` are node-local
-        // switches advertised to peers (census entry `cfg.confidential.node_switches`).
-        // Remove them together with the handshake fields and the generators that write them.
+        // switches still carried in the handshake record but not compared: peers compare
+        // only the feature digest (census entry `cfg.confidential.node_switches`). Remove
+        // them together with the handshake fields and the generators that write them.
         let confidential_caps = iroha_p2p::ConfidentialHandshakeCaps {
             enabled: config.confidential.enabled,
             assume_valid: config.confidential.assume_valid,

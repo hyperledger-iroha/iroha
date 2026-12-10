@@ -8340,8 +8340,9 @@ impl Queue {
 pub struct Confidential {
     /// Enables confidential asset features for this node.
     // TODO(F.4): the plan author decided `enabled` and `assume_valid` are
-    // deleted together with their P2P handshake comparison (verification is
-    // always on); they remain node-local switches until that change lands.
+    // deleted together with their P2P handshake fields (verification is always
+    // on); the handshake already compares only the feature digest, and they
+    // remain node-local switches until the deletion lands.
     #[config(default = "defaults::confidential::ENABLED")]
     pub enabled: bool,
     /// Allows observers to accept confidential blocks without verification (validators must keep false).

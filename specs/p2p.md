@@ -806,7 +806,7 @@ The handshake compares only the confidential feature digest. `confidential.enabl
 | Digest stale or different | Rejected (`HandshakeConfidentialMismatch`) | Run the same release (rules version and confidential policy hash). |
 | Digest missing, or no confidential metadata | Rejected (`HandshakeConfidentialMismatch`) | Upgrade the peer. |
 
-An observer that skips verification (`assume_valid=true`) is not refused by the handshake; it cannot affect consensus safety, because a validator's own startup check keeps it out of the validator set.
+An observer that skips verification (`assume_valid=true`) is not refused by the handshake. Refusing it would add no safety: the switches are the peer's own claim, which no receiver can check, so a peer that wanted to skip verification could advertise `false` anyway. Safety does not rest on peers' switches. Every validator verifies every confidential proof itself, with the verifying keys in its own State, before it signs a vote, and a block commits only with the BLS-signed votes of a quorum of the committee, whose keys come from State, not from the handshake. An observer is in no committee, so it signs nothing that counts, and blocks or transactions it relays are verified again by each validator. What an observer accepts affects only its own view of the chain; in this release `assume_valid = true` skips no proof check in any case, since block execution always verifies proofs with the keys in State. A validator cannot run that way: its startup check refuses `assume_valid=true` (or `enabled=false`) for a node configured as a validator.
 
 ### Per-Peer Post Overflow Policy
 
