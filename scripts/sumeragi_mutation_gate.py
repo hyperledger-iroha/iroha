@@ -468,6 +468,8 @@ MUTATIONS = [
     m("MLA9", "on_tc: the view u64::MAX drop follows verification and failing senders are not refused",
       ["tc_of_the_last_view_is_dropped_before_verification",
        "adv_la_tc_sender_failing_verification_is_refused"]),
+    m("MLA10", "validate_local: the load-attestation timing (G2) is not checked",
+      ["validate_local_refuses_load_attestation_timing_beyond_the_gossip_bound"]),
     m("ML8", "timeout_insert: join rule deleted", ["det_l8_join_f_plus_1"], ["f11"]),
     m("ML9", "persist: high_tc not copied", ["det_l9_restart_after_tc_entry"], ["f13", "f11"]),
     m("ML10", "on_proposal step 8: StoreBody omitted",

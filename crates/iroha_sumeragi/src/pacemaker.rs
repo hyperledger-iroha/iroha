@@ -141,6 +141,19 @@ pub fn validate_local(local: &LocalParams, configs: &[&HeightConfig]) -> Result<
     if local.fetch_retry > local.rebroadcast_interval {
         return Err(ConfigError::FetchRetryTooLong);
     }
+    // §2.1 (G2): an honest leader holding work by an attester's anchor builds within
+    // `build_timeout` and is committed after `Δ` of view-entry skew and five message delays
+    // (proposal, prepare votes, PrepareQC, commit votes, CommitQC), before `anchor + T(0)`.
+    // MLA10: the timing of load attestation is not checked.
+    let needed = local
+        .build_timeout
+        .saturating_add(local.load_delay.saturating_mul(6));
+    if needed >= local.t_base && !cfg!(sumeragi_mutation = "MLA10") {
+        return Err(ConfigError::LoadAttestationTiming {
+            t_base: local.t_base,
+            needed,
+        });
+    }
     for config in configs {
         let needed = u64::from(config.params.max_block_bytes) + u64::from(FRAME_OVERHEAD);
         if u64::from(local.sync_max_bytes) < needed {
@@ -535,6 +548,46 @@ impl Pacemaker {
 mod tests {
     use super::*;
     use crate::types::{Committee, PublicKey};
+
+    /// §2.1 (G), §9.4, MLA10: a configuration under which an honest leader holding work by an
+    /// attester's anchor could still fail its view is refused at startup: `build_timeout + 6·Δ`
+    /// must stay below `T_base` for the stated `Δ = load_delay`.
+    #[test]
+    fn validate_local_refuses_load_attestation_timing_beyond_the_gossip_bound() {
+        let cfg4 = config(4, ChainParams::default());
+        let base = LocalParams::default();
+        assert_eq!(
+            (base.build_timeout, base.load_delay, base.t_base),
+            (200, 250, 2_000)
+        );
+        assert_eq!(validate_local(&base, &[&cfg4]), Ok(()));
+        for (t_base, build_timeout, load_delay, needed) in [
+            (1_700, 200, 250, Some(1_700)),
+            (1_701, 200, 250, None),
+            (2_000, 200, 300, Some(2_000)),
+            (2_000, 200, 299, None),
+            (400, 200, 0, None),
+            (400, 400, 0, Some(400)),
+            (2_000, 200, u64::MAX, Some(u64::MAX)),
+        ] {
+            let local = LocalParams {
+                t_base,
+                rebroadcast_interval: t_base / 2,
+                fetch_retry: t_base / 2,
+                build_timeout,
+                load_delay,
+                t_max: 600_000,
+                ..base
+            };
+            let expected =
+                needed.map(|needed| ConfigError::LoadAttestationTiming { t_base, needed });
+            assert_eq!(
+                validate_local(&local, &[&cfg4]).err(),
+                expected,
+                "T_base {t_base}, build {build_timeout}, Δ {load_delay}"
+            );
+        }
+    }
 
     /// §2.1, MLA8: a timeout attests at most the last `LOAD_WINDOW` views of its run, so a run
     /// longer than 64 views is attested from `w − 63`; shorter runs keep their start.

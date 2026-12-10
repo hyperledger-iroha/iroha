@@ -82,6 +82,7 @@ sync_batch = 32
 sync_retry_ms = 1500
 sync_max_bytes = 8388608
 max_observers = 16
+load_attestation_delay_ms = 120
 records_dir = "/srv/sumeragi/records"
 installation_log = "/srv/keys/installation.log"
 retired_keys = ["{OTHER_KEY_A}", "{OTHER_KEY_B}"]
@@ -98,6 +99,7 @@ retired_keys = ["{OTHER_KEY_A}", "{OTHER_KEY_B}"]
     assert_eq!(local.build_timeout, Some(Duration::from_millis(150)));
     assert_eq!(local.fetch_retry, Some(Duration::from_millis(300)));
     assert_eq!(local.sync_batch, Some(32));
+    assert_eq!(local.load_delay, Some(Duration::from_millis(120)));
     assert_eq!(local.sync_retry, Some(Duration::from_millis(1_500)));
     assert_eq!(local.sync_max_bytes, Some(8 * 1024 * 1024));
     assert_eq!(local.max_observers, Some(16));

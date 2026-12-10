@@ -129,6 +129,10 @@ expected_hash_file = "genesis.expected_hash"
 ## added at most the chain frame limit: both are 17041440 at the 16 MiB payload default.
 # sync_max_bytes = 17041440
 # max_observers = 64
+## Load attestation (§2.1 (G)): the stated network delay. The driver counts a queued
+## transaction as held work once it is `transaction_gossiper.gossip_period` plus this
+## delay old, and startup refuses build_timeout_ms + 6 x this delay >= view_timeout_base_ms.
+# load_attestation_delay_ms = 250
 ## Safety records and key installation log (§7.4). Records must stay outside
 ## `kura.store_dir` and out of backups; the log must be outside `records_dir`.
 ## Defaults are siblings of the Kura store directory.

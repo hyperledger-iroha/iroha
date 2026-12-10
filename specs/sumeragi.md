@@ -2789,7 +2789,8 @@ committed state, §10); local ones only change performance.
 chain's `a_max`, `e_max`. Defaults: n = 4 → 16.1 s; n = 22 → 19.6 s; both ≤ 30 s.
 `Core::new` rejects a local config if `T_max < T_req(nominal)` for the initial configurations,
 `rebroadcast_interval > T_base / 2`, `sync_batch < 1`,
-`sync_max_bytes < max_block_bytes + FRAME_OVERHEAD`, `fetch_retry > rebroadcast_interval`, or
+`sync_max_bytes < max_block_bytes + FRAME_OVERHEAD`, `fetch_retry > rebroadcast_interval`,
+`build_timeout + 6 · load_delay ≥ T_base` (load attestation (G2), §2.1), or
 `demotion_window < 1`. The application MUST reject chain parameters with
 `block_time > payload_retry_interval`, `payload_retry_interval == 0`, or
 `max_block_bytes + 2·FRAME_OVERHEAD > transport_limit` (§12.3 O10). The latter leaves room
@@ -4289,6 +4290,7 @@ and MS30.
 | MLA7 | `sample_load` — the load is read when the timeout is signed instead of at the anchor | `det_la_load_is_sampled_at_the_anchor`: work held at the anchor attests view 0; work arriving after the anchor and before the deadline attests nothing | — (deterministic) | O-PERF P4 |
 | MLA8 | `load_in_window`/`run_since` — the load window is neither enforced nor attested | `det_la_load_outside_the_window_is_rejected`: `loaded_since = view − 64` fails `HqAboveView` in a timeout and in a TC entry, `view − 63` verifies; `run_since_attests_at_most_the_load_window` and `det_la_long_run_is_attested_within_the_window`: a run of views 0 … 70 attests `[w − 63, w]`; `adv_la_forged_tc_load_groups_are_bounded_by_the_window`: a forged TC of 100 entries pairs at most 65 load groups | — (deterministic) | O-PERF (b′) |
 | MLA9 | `on_tc` — the view `u64::MAX` drop follows verification and failing senders are not refused | `tc_of_the_last_view_is_dropped_before_verification`: no pairing for TC(`u64::MAX`); `adv_la_tc_sender_failing_verification_is_refused`: after a forged TC on the wire or in a `Status`, the sender's next TC is refused unverified for `rebroadcast_interval`, another peer's TC is verified | — (deterministic) | O-PERF |
+| MLA10 | `validate_local` — the load-attestation timing (G2) is not checked | `validate_local_refuses_load_attestation_timing_beyond_the_gossip_bound`: `build_timeout + 6·load_delay ≥ T_base` is refused, one millisecond less is admitted | — (deterministic) | O-PERF (a) |
 | ML8 | `timeout_insert` — join rule deleted | `det_l8_join_f_plus_1`: `f + 1` other members' timeouts at w ≥ view → X signs a timeout at w | F11 | O-LIVE |
 | ML9 | `persist` — `high_tc` not copied | `det_l9_restart_after_tc_entry`: n=4, D silent, X alone forms TC(6), enters 7, times out, restarts → all reach 7 and commit | F13 + F11 | O-LIVE |
 | ML10 | `on_proposal` step 8 — `StoreBody` omitted | `det_l10_cluster_restart_lock_no_cqc`: PQC(B) locked everywhere, no CQC, whole-cluster restart → B is re-proposed and commits | F32 | O-LIVE |

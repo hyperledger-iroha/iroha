@@ -6463,6 +6463,8 @@ pub struct SumeragiLocalOverrides {
     pub sync_max_bytes: Option<u32>,
     /// Observers kept in the peer table besides the committee.
     pub max_observers: Option<u32>,
+    /// The stated one-way delay `Δ` of load attestation (`specs/sumeragi.md` §2.1 (G)).
+    pub load_delay: Option<Duration>,
 }
 impl SumeragiLocalOverrides {
     /// Whether no local parameter is overridden.

@@ -5833,6 +5833,11 @@ pub struct Sumeragi {
     pub sync_max_bytes: Option<u32>,
     /// Override of the number of observers kept in the peer table besides the committee.
     pub max_observers: Option<u32>,
+    /// The one-way message delay `Δ` this operator states for load attestation, in
+    /// milliseconds (`specs/sumeragi.md` §2.1 (G); default 250). The node refuses to start when
+    /// `build_timeout + 6·Δ ≥ T_base`, and counts a transaction as held work once it was
+    /// admitted the transaction gossip period plus `Δ` ago. Zero is allowed.
+    pub load_attestation_delay_ms: Option<DurationMs>,
     /// Directory holding the Sumeragi safety records (one file per instance and key) and the
     /// record-store id (§7.4). It must not be inside the Kura store directory and must be
     /// excluded from backups. Default: a sibling of `kura.store_dir` named
@@ -5993,6 +5998,8 @@ impl Sumeragi {
             sync_retry: sync_retry_ms.map(DurationMs::get),
             sync_max_bytes,
             max_observers,
+            // Zero is a valid stated delay; the caller merges `load_attestation_delay_ms`.
+            load_delay: None,
         })
     }
 
@@ -6064,6 +6071,7 @@ impl Sumeragi {
             sync_retry_ms,
             sync_max_bytes,
             max_observers,
+            load_attestation_delay_ms,
             records_dir,
             installation_log,
             retired_keys,
@@ -6083,7 +6091,10 @@ impl Sumeragi {
             sync_max_bytes,
             max_observers,
         ) {
-            Ok(local) => local,
+            Ok(local) => actual::SumeragiLocalOverrides {
+                load_delay: load_attestation_delay_ms.map(DurationMs::get),
+                ..local
+            },
             Err(message) => {
                 emitter.emit(Report::new(ParseError::InvalidSumeragiConfig).attach(message));
                 valid = false;

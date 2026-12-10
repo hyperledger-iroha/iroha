@@ -8,7 +8,10 @@
 //! - `load_sample <now> <anchor> <work> <accepted> = <0|1|none>`: `pacemaker::load_sample`.
 //! - `run <run> <height> <view> <loaded> = <run>`: `pacemaker::extend_run`, a run written
 //!   `<height>:<since>:<last>` or `none`.
-//! - `run_since <run> <height> <w> = <since|none>`: `pacemaker::run_since`.
+//! - `run_since <run> <height> <w> = <since|none>`: `pacemaker::run_since` (clamped to the
+//!   64-view load window).
+//! - `validate_local <13 local words> …`: the local words end with `load_delay`, and the
+//!   load-attestation timing rule prints `LoadAttestationTiming <t_base> <needed>`.
 //!
 //! Usage: `makoto_pacemaker_vectors <seed> <cases> > vectors.txt`.
 
@@ -95,7 +98,7 @@ impl Rng {
 
 fn local_words(local: &LocalParams) -> String {
     format!(
-        "{} {} {} {} {} {} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {} {} {} {} {}",
         local.t_base,
         local.t_max,
         local.start_cap,
@@ -107,7 +110,8 @@ fn local_words(local: &LocalParams) -> String {
         local.sync_batch,
         local.sync_retry,
         local.sync_max_bytes,
-        local.max_observers
+        local.max_observers,
+        local.load_delay
     )
 }
 
@@ -188,6 +192,9 @@ fn error_text(error: ConfigError) -> String {
             format!("TMaxBelowRequirement {t_max} {t_req}")
         }
         ConfigError::ZeroInterval(name) => format!("ZeroInterval {name}"),
+        ConfigError::LoadAttestationTiming { t_base, needed } => {
+            format!("LoadAttestationTiming {t_base} {needed}")
+        }
         other => format!("{other:?}"),
     }
 }
@@ -232,7 +239,7 @@ fn random_chain(rng: &mut Rng) -> ChainParams {
 fn random_local(rng: &mut Rng, n: usize) -> LocalParams {
     let mut local = LocalParams::for_committee_size(n);
     for _ in 0..rng.below(4) {
-        match rng.below(13) {
+        match rng.below(14) {
             0 => local.t_base = rng.word(),
             1 => {
                 local.t_max = local
@@ -265,6 +272,15 @@ fn random_local(rng: &mut Rng, n: usize) -> LocalParams {
                     (16 * 1024 * 1024 + FRAME_OVERHEAD - 1) + u32::try_from(rng.below(3)).unwrap()
             }
             11 => local.rebroadcast_interval = rng.word(),
+            // Around the load-attestation timing bound `build_timeout + 6·load_delay < T_base`.
+            12 => {
+                local.load_delay = match rng.below(3) {
+                    0 => rng.word(),
+                    _ => (local.t_base.saturating_sub(local.build_timeout) / 6)
+                        .wrapping_add(rng.below(3))
+                        .wrapping_sub(1),
+                }
+            }
             _ => local.fetch_retry = rng.word(),
         }
     }
@@ -656,6 +672,34 @@ fn main() {
         verdict(validate_local(&defaults, &[]))
     )
     .unwrap();
+    // The load-attestation timing (§2.1 (G2)) at its bound, with zero and saturating delays.
+    for (t_base, build_timeout, load_delay) in [
+        (2_000, 200, 299),
+        (2_000, 200, 300),
+        (1_701, 200, 250),
+        (1_700, 200, 250),
+        (3_000, 200, 466),
+        (3_000, 200, 467),
+        (2_000, 200, 0),
+        (2_000, 200, u64::MAX),
+        (2_000, u64::MAX, 0),
+    ] {
+        let local = LocalParams {
+            t_base,
+            rebroadcast_interval: t_base / 2,
+            fetch_retry: t_base / 2,
+            build_timeout,
+            load_delay,
+            ..defaults
+        };
+        writeln!(
+            out,
+            "validate_local {} 0 = {}",
+            local_words(&local),
+            verdict(validate_local(&local, &[]))
+        )
+        .unwrap();
+    }
     // §9.4 chain rules at their boundaries, including the u32 FRAME_OVERHEAD headroom.
     let base = ChainParams::default();
     let limit = minimum_transport_frame_bytes(base.max_block_bytes);

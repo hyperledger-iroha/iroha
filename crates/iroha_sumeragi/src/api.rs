@@ -72,6 +72,10 @@ pub struct LocalParams {
     pub sync_max_bytes: u32,
     /// Observers kept in the peer table besides the committee.
     pub max_observers: u32,
+    /// The one-way message delay `Δ` the operator states for load attestation (§2.1 (G)):
+    /// `validate_local` refuses a configuration with `build_timeout + 6·Δ ≥ T_base`, under
+    /// which an honest leader that holds work by an attester's anchor could still fail its view.
+    pub load_delay: Millis,
 }
 
 impl LocalParams {
@@ -109,6 +113,7 @@ impl Default for LocalParams {
             sync_retry: 1_000,
             sync_max_bytes: 16 * 1024 * 1024 + crate::pacemaker::FRAME_OVERHEAD,
             max_observers: 64,
+            load_delay: 250,
         }
     }
 }
@@ -139,6 +144,14 @@ pub enum ConfigError {
     FetchRetryTooLong,
     /// A timer interval is zero.
     ZeroInterval(&'static str),
+    /// `build_timeout + 6·load_delay ≥ T_base`: the gossip assumption (G) of load attestation
+    /// cannot hold for the stated `Δ` (§2.1, §9.4).
+    LoadAttestationTiming {
+        /// Configured `T_base = T(0)`.
+        t_base: Millis,
+        /// `build_timeout + 6·load_delay`, which `T_base` must exceed.
+        needed: Millis,
+    },
     /// Chain parameters: `block_time > payload_retry_interval`.
     BlockTimeAbovePayloadRetry,
     /// Chain parameters: payload rebuild polling must not busy-loop.

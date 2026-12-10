@@ -1640,6 +1640,7 @@ pub(crate) fn local_params(n: usize, overrides: &SumeragiLocalOverrides) -> Loca
         sync_retry: overrides.sync_retry.map_or(defaults.sync_retry, millis),
         sync_max_bytes: overrides.sync_max_bytes.unwrap_or(defaults.sync_max_bytes),
         max_observers: overrides.max_observers.unwrap_or(defaults.max_observers),
+        load_delay: overrides.load_delay.map_or(defaults.load_delay, millis),
     }
 }
 
