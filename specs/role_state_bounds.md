@@ -120,3 +120,24 @@ H47 deletes and recreates a team role. The closing permission projection
 and the full block, including fees, are compared through H48 in Makoto's
 `tools/check_separate_assets.py --role-scale`. The entry and book fixtures
 also cross the previous single-record and aggregate storage thresholds.
+
+## Landing this branch
+
+Commit `a7c8b5846b` adds the multisig authority tests before the handler
+change that makes them pass, `9cb7836dd1`, and it fails by design. History is
+not rewritten on this branch, so the squash is done when the branch lands:
+
+```text
+git rebase -i c108684daf
+  pick   aa776ad71b Refuse grants of existing roles in the reserved multisig namespace
+  pick   a7c8b5846b Test that multisig membership writes no role and roles confer no authority
+  squash 9cb7836dd1 Authorize multisig proposals and approvals from the specification alone
+```
+
+`aa776ad71b` moves ahead of the pair because one test that `a7c8b5846b` adds,
+the refused grant of an existing marker role, passes only once that refusal
+exists (the commit message of `a7c8b5846b` says so). `aa776ad71b` changes only
+`executor.rs` and does not depend on the handler change. Squashing all three
+commits into one is equivalent. The squashed message keeps both descriptions:
+the rule the tests state and the consensus-visible verdicts the handler
+changes. The intermediate revisions were not rebuilt to confirm this order.
