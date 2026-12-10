@@ -527,7 +527,10 @@ where
                 .or(self.config.signing_public_key.as_ref()),
         )?;
         let signature = verify_wallet_signature(&signable, &key, algorithm, &signature_bytes)?;
-        let signed = signable.builder.build_with_signature(signature);
+        let signed = signable
+            .builder
+            .try_build_with_signature(signature, &key)
+            .map_err(|err| NexusAppError::SignatureVerification(err.to_string()))?;
         signed
             .verify_signature()
             .map_err(|err| NexusAppError::SignatureVerification(err.to_string()))?;
