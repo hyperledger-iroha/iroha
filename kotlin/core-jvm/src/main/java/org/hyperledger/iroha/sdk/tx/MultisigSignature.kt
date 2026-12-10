@@ -63,8 +63,13 @@ class MultisigSignature private constructor(
             return fromCurveId(payload.curveId, payload.keyBytes, signature)
         }
 
+        // Account curve identifier (`crates/iroha_data_model/src/account/curve.rs`) to the
+        // `iroha_crypto::Algorithm` wire tag (`crates/iroha_crypto/src/algorithm.rs`).
         private fun algorithmTagForCurveId(curveId: Int): Int = when (curveId) {
             0x01 -> 0
+            0x04 -> 1
+            0x03 -> 2
+            0x05 -> 3
             0x02 -> 4
             0x0A -> 5
             0x0B -> 6
@@ -73,6 +78,7 @@ class MultisigSignature private constructor(
             0x0E -> 9
             0x0F -> 10
             0x10 -> 11
+            0x11 -> 12
             else -> -1
         }
     }
