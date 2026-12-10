@@ -226,6 +226,7 @@ public final class SorafsReputationClient: @unchecked Sendable {
             ToriiCanonicalRequest.headerSignature.lowercased(),
             ToriiCanonicalRequest.headerTimestampMs.lowercased(),
             ToriiCanonicalRequest.headerNonce.lowercased(),
+            ToriiCanonicalRequest.headerPublicKey.lowercased(),
         ])
         let configuredSessionHeaders = session.configuration.httpAdditionalHeaders?.keys
             .compactMap { ($0 as? String)?.lowercased() } ?? []

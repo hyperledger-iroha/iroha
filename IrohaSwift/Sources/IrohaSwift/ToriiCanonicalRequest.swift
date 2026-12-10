@@ -28,6 +28,23 @@ public enum ToriiCanonicalRequest {
     public static let headerSignature = "X-Iroha-Signature"
     public static let headerTimestampMs = "X-Iroha-Timestamp-Ms"
     public static let headerNonce = "X-Iroha-Nonce"
+    /// The single-key signer of a canonical request (`specs/account_id_commitment.md`
+    /// section 6.3). It names the key and is not part of the signed message.
+    public static let headerPublicKey = "X-Iroha-Public-Key"
+    /// The longest canonical public-key payload, an SM2 key with the longest distinguishing
+    /// identifier (`iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES`).
+    public static let maxPublicKeyBytesV1 = 2 + Int(UInt16.max) / 8 + 65
+    /// The base64 length of `maxPublicKeyBytesV1`: 11,012 characters.
+    public static let maxPublicKeyHeaderCharactersV1 = 4 * ((maxPublicKeyBytesV1 + 2) / 3)
+
+    /// The `X-Iroha-Public-Key` value for a signer's canonical public-key bytes without an
+    /// algorithm tag: strict padded base64 (RFC 4648 section 4, no line breaks), as Rust's
+    /// `canonical_request_public_key_header_value` encodes them. Returns `nil` for an empty
+    /// key or one longer than `maxPublicKeyBytesV1` bytes.
+    public static func publicKeyHeaderValue(_ publicKey: Data) -> String? {
+        guard !publicKey.isEmpty, publicKey.count <= maxPublicKeyBytesV1 else { return nil }
+        return publicKey.base64EncodedString()
+    }
 
     /// Canonicalise a bounded raw query string by decoding, sorting, and re-encoding.
     public static func canonicalQueryString(from raw: String?) throws -> String {
@@ -88,6 +105,10 @@ public enum ToriiCanonicalRequest {
     }
 
     /// Build canonical signing headers including freshness metadata.
+    ///
+    /// The headers also name the Ed25519 signing key in `X-Iroha-Public-Key`; the signed
+    /// message does not contain it. Torii treats that header as optional until the
+    /// account-ID cutover, when it verifies the signature with this key.
     public static func buildHeaders(method: String,
                                     url: URL,
                                     body: Data? = nil,
@@ -115,6 +136,8 @@ public enum ToriiCanonicalRequest {
             headerSignature: signature.base64EncodedString(),
             headerTimestampMs: String(timestampMs),
             headerNonce: nonce,
+            // A 32-byte Ed25519 key is always within the header bound.
+            headerPublicKey: try signer.publicKey().base64EncodedString(),
         ]
     }
 

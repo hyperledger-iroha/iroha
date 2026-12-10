@@ -24241,6 +24241,7 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             "X-Iroha-Signature",
             "X-Iroha-Timestamp-Ms",
             "X-Iroha-Nonce",
+            "X-Iroha-Public-Key",
             "X-Iroha-Witness",
             "X-Iroha-Operator-Public-Key",
             "X-Iroha-Operator-Timestamp-Ms",
@@ -24310,7 +24311,8 @@ public final class ToriiClient: ToriiTransactionEntrypointSubmitting, @unchecked
             ToriiCanonicalRequest.headerAccount,
             ToriiCanonicalRequest.headerSignature,
             ToriiCanonicalRequest.headerTimestampMs,
-            ToriiCanonicalRequest.headerNonce
+            ToriiCanonicalRequest.headerNonce,
+            ToriiCanonicalRequest.headerPublicKey
         ]
         guard !(Array(defaultHeaders.keys) + Array(headers.keys)).contains(where: { candidate in
             managedHeaders.contains { $0.caseInsensitiveCompare(candidate) == .orderedSame }

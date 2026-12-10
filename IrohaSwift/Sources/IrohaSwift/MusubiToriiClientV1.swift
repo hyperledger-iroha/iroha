@@ -258,6 +258,7 @@ public final class MusubiToriiClientV1: @unchecked Sendable {
                 ToriiCanonicalRequest.headerSignature,
                 ToriiCanonicalRequest.headerTimestampMs,
                 ToriiCanonicalRequest.headerNonce,
+                ToriiCanonicalRequest.headerPublicKey,
                 "X-Iroha-Witness",
             ].map { $0.lowercased() })
         guard defaultHeaders.keys.allSatisfy({ !reserved.contains($0.lowercased()) }) else {

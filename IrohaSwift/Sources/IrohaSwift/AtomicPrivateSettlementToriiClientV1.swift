@@ -1155,7 +1155,7 @@ public final class AtomicPrivateSettlementToriiClientV1: @unchecked Sendable {
 
     private static let forbiddenDefaultHeaders: Set<String> = [
         "authorization", "x-api-token", "x-iroha-witness", "x-iroha-account",
-        "x-iroha-signature", "x-iroha-timestamp-ms", "x-iroha-nonce",
+        "x-iroha-signature", "x-iroha-timestamp-ms", "x-iroha-nonce", "x-iroha-public-key",
         "x-iroha-operator-public-key", "x-iroha-operator-timestamp-ms",
         "x-iroha-operator-nonce", "x-iroha-operator-signature", "accept",
         "accept-encoding", "content-type", "content-length", "cache-control", "pragma", "host",
