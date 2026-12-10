@@ -1159,8 +1159,7 @@ impl ExecSched {
     /// has input to handle first).
     fn next_work_query(&mut self, now: Millis) -> Option<ExecOp> {
         let timing = self.work_timing?;
-        if self.work_held_back
-            || (!self.work_query && self.work_check_at.is_none_or(|at| at > now))
+        if self.work_held_back || (!self.work_query && self.work_check_at.is_none_or(|at| at > now))
         {
             return None;
         }
@@ -1177,14 +1176,17 @@ impl ExecSched {
     /// may have read the queue before it, and is followed by `PayloadReady` at once (E55). The
     /// work predicate is read again (§2.1) unless the arrival cannot change its answer: an input
     /// queues behind every resident one, so with work held, or with an older input ripening at
-    /// a scheduled read, the selected input stays the same. The arrival itself reports nothing.
+    /// a scheduled read, the selected input stays the same. A read in flight may have taken the
+    /// queue before the arrival and answer that nothing is held (the held input committed or
+    /// expired), so an arrival during a read always asks for another. The arrival itself
+    /// reports nothing.
     pub fn transactions_available(&mut self) {
         if self.halted.is_some() {
             return;
         }
         if self.work_timing.is_some()
-            && self.work_reported != Some(true)
-            && self.work_check_at.is_none()
+            && (matches!(self.running, Some(Running::WorkQuery))
+                || (self.work_reported != Some(true) && self.work_check_at.is_none()))
         {
             self.work_query = true;
         }

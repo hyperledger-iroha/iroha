@@ -540,6 +540,45 @@ fn work_reports_follow_the_predicate_with_slack() {
     assert_eq!(rig.sched.wakeup(), Millis::MAX);
 }
 
+/// A predicate read in flight may have taken the queue before an arrival (§2.1). If it then
+/// answers that nothing is held (the held input committed or expired meanwhile), the arrival
+/// is read at once, not at the next apply: an arrival during a read always asks for another,
+/// also while work is reported.
+#[test]
+fn an_arrival_during_a_work_read_is_read_again() {
+    let mut rig = Rig::new();
+    rig.sched.set_work_timing(Some(WorkTiming {
+        slack: 1_000,
+        refresh: 500,
+    }));
+    let mut answers = std::collections::VecDeque::from([Some(Some(1_000))]);
+    drain_with(&mut rig, &mut answers);
+    assert_eq!(work_reports(&rig.events), vec![true], "work held");
+    rig.events.clear();
+    // The refresh read starts; an input arrives while it runs.
+    rig.now += 500;
+    let read = rig.start();
+    assert!(
+        matches!(read, Some(ExecOp::PendingWork { .. })),
+        "the refresh read: {read:?}"
+    );
+    rig.sched.transactions_available();
+    // The read had taken the queue before the arrival: the held input is gone.
+    rig.sched.done(rig.now, ExecDone::WorkHeld(Some(None)));
+    rig.events.extend(rig.sched.take_events());
+    assert_eq!(work_reports(&rig.events), vec![false]);
+    rig.events.clear();
+    let again = rig.start();
+    assert!(
+        matches!(again, Some(ExecOp::PendingWork { .. })),
+        "the arrival is read at once: {again:?}"
+    );
+    rig.sched.done(rig.now, ExecDone::WorkHeld(Some(Some(0))));
+    rig.events.extend(rig.sched.take_events());
+    assert!(work_reports(&rig.events).is_empty(), "younger than S");
+    assert_eq!(rig.sched.wakeup(), rig.now + 1_000, "read again when S old");
+}
+
 /// Requests of heights applied meanwhile are answered on the apply (never left waiting), and
 /// new ones at once.
 #[test]
