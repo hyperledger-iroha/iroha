@@ -1226,23 +1226,35 @@ regenerates.
   `ContractAddressV1.swift`). JavaScript has no subject mirror; its
   `deriveContractAddress` (`smartContractDeployment.js`) mirrors
   `ContractAddress::derive` and changes value with the ID bytes.
-- Genesis: `authenticate_genesis_block_intents` (`block.rs`) reads the genesis
-  key from the configured genesis account (`try_signatory`). The configured
-  genesis `PublicKey` replaces that `genesis_account: &AccountId` parameter
-  along its whole path: in `block.rs` `ensure_genesis_transactions_clean`,
-  `validate_signed_genesis`, `validate_sumeragi_block`,
-  `validate_with_profile`, `validate_static_state_dependent` and
-  `validate_static_with_snapshot`; `with_authenticated_genesis_crypto_policy`
-  (`iroha_core/src/lib.rs`); and irohad `main.rs`, `startup_preparation.rs`
-  (`PrepareInputs`) and `replay_check.rs` (`ReplayCheckInputs`), which build
-  the account from the key today. The check becomes
-  `AccountId::new(genesis_key) == genesis authority` followed by the block
-  signature under `genesis_key`.
-  `genesis_public_key_from_genesis_block` (irohad `main.rs`) becomes the same
-  comparison, as do the bridge (`kagemusha_wallet_ffi/installed/selection.rs`,
-  `selection/universal.rs`, `kagemusha_wallet_artifacts.rs`) and
-  `iroha_contract_deploy/src/expiry.rs`. Genesis transactions carry the witness
-  like any other.
+- Genesis: `authenticate_genesis_block_intents` (`iroha_core/src/block.rs`)
+  keeps its `genesis_account: &AccountId` parameter, and no public signature on
+  its path changes. Today it reads the genesis key from that account
+  (`try_signatory`). After the cutover it takes the key from the first genesis
+  transaction's single-key authority witness, after checking that the witness
+  binds the configured genesis account, and verifies the block signature under
+  that key. A multisig or protocol genesis authority is refused with the
+  existing `InvalidGenesisError::GenesisAuthorityNotSingleKey`. The data
+  model's genesis authenticator follows the same rule:
+  `sumeragi_finality/genesis.rs` `authenticated_genesis` (through
+  `authenticate_with_policy`) takes the signer from the first transaction's
+  `authority_witness().single_public_key()` and checks every genesis
+  authority with `bind_signer_key`, and `authenticate_signed_genesis_v1`
+  checks every authority with `bind_signer_key` against its pinned genesis
+  key. The node's trust input stays the configured genesis account, which
+  irohad derives as `AccountId::new(config.genesis.public_key)` (`main.rs`,
+  `startup_preparation.rs`, `replay_check.rs`); because the ID commits to the
+  key, a witness that binds that account carries that key. The one observable
+  difference: for a genesis that is invalid in two ways at once, no
+  transactions or a first authority other than the genesis account together
+  with a bad block signature, the reported error can change from
+  `InvalidSignature` to `BadTransactionsAmount` or `UnexpectedAuthority`,
+  because the key now comes from the first transaction, which today is
+  examined only after the block signature.
+  `genesis_public_key_from_genesis_block` (irohad `main.rs`) compares
+  `AccountId::new(genesis_key) == genesis authority`, as do the bridge
+  (`kagemusha_wallet_ffi/installed/selection.rs`, `selection/universal.rs`,
+  `kagemusha_wallet_artifacts.rs`) and `iroha_contract_deploy/src/expiry.rs`.
+  Genesis transactions carry the witness like any other.
 - Validator-to-peer lookups compare `AccountId::new(peer public key) ==
   validator` instead of extracting a key from the validator ID (for example
   `izanami/src/instructions.rs`, `sorafs_node/src/bin/sorafs-node.rs`,
@@ -2260,6 +2272,15 @@ Decided during implementation (2026-12-10), for owner review:
   metadata and off-chain signing keys (section 7.1).
 - The final-promotion observer signer takes and binds the observer's public key
   (section 6.2).
+- Core genesis authentication takes the genesis key from the first genesis
+  transaction's witness, bound to the configured genesis account, instead of
+  threading the key (section 6.10). Threading it would change the public
+  signatures of `validate_genesis_block`, `validate_signed_genesis`,
+  `check_genesis_block`, `check_genesis_block_intents` and
+  `with_authenticated_genesis_crypto_policy`, which kagami, deploy,
+  `iroha_test_network`, the CLI, irohad and the integration tests call, and the
+  `genesis_account` fields of `PrepareInputs`, `NodeInputs` and
+  `ReplayCheckInputs`, for no gain in what is verified.
 - The claim consumed set is keyed by the normalized SORA 2 hash and records the
   mint destination as the recipient (section 9.3.5).
 - The retired-layout decoder is deleted at the cutover and recreated in the
