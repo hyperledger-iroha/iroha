@@ -1477,7 +1477,8 @@
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "bsc-mainnet", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ethereum-mainnet", 1],
     ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "sora-taira", 1],
-    ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ton-mainnet", 1]
+    ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ton-mainnet", 1],
+    ["crates/iroha_data_model/src/bridge/sccp.rs", "chain_literal", "ton-testnet", 1]
    ]
   },
   {
@@ -1490,16 +1491,20 @@
    "gates": "Wall-clock and elapsed-time readings in Core's block, transaction, State and publication files that are not on the proof path.",
    "decided_by": "Committed State already decides it.",
    "attribution": "read",
-   "note": "Read site by site; none compares a reading with a limit. block.rs: `Instant::now()` at the start of each validation and execution phase and `elapsed()` written into the `timings` record (stateless, snapshot, DA indexes, State block, transactions, AXT, DA cursor, genesis clean-up, apply). state.rs: lock-wait timings while a view is built (`block_hashes_wait`, `world_wait`, `commit_topology_wait`, `nexus_wait`, `transactions_wait`, `total_wait`) and the age of a view for diagnostics (`created_at`, `held`). state/publication.rs: lock wait and hold timings of the commit path. smartcontracts/isi/oracle.rs: the duration of one aggregation for telemetry, compiled with the `telemetry` feature. state/tiered.rs: a Unix time stamp in the directory name of a retired lane snapshot. tx.rs: `unix_time_from_network_status` converts this node's network time for queue admission (creation time and time-to-live of an incoming transaction); a refusal there keeps a transaction out of this node's queue, and the certified result of a block is judged with the block's committed timestamp. The entry pins where and how often a clock is read in these files, so a new reading fails the check.",
+   "note": "Read site by site; none compares a reading with a limit. block.rs: `Instant::now()` at the start of each validation and execution phase and `elapsed()` written into the `timings` record (stateless, snapshot, DA indexes, State block, transactions, AXT, DA cursor, genesis clean-up, apply). state.rs: lock-wait timings while a view is built (`block_hashes_wait`, `world_wait`, `commit_topology_wait`, `nexus_wait`, `transactions_wait`, `total_wait`) and the age of a view for diagnostics (`created_at`, `held`). state/publication.rs: lock wait and hold timings of the commit path. smartcontracts/isi/oracle.rs: the duration of one aggregation for telemetry, compiled with the `telemetry` feature. state/tiered.rs: a Unix time stamp in the directory name of a retired lane snapshot. tx.rs: `unix_time_from_network_status` converts this node's network time for queue admission (creation time and time-to-live of an incoming transaction); a refusal there keeps a transaction out of this node's queue, and the certified result of a block is judged with the block's committed timestamp. block/valid/validation_cpu.rs: a macOS CPU measurement harness that prints the wall time of each decode and validation phase; it is declared only inside the `#[cfg(test)]` admission-batching test module of block.rs, under its own `#[cfg(target_os = \"macos\")]` declaration, which the scan cannot see as test-only. state/taira_keyed_state_rehearsal.rs: the time each of the two keyed State captures took, written into the rehearsal report of a disposable replay State; the rehearsal constructs no block, vote or certificate. The entry pins where and how often a clock is read in these files, so a new reading fails the check.",
    "sites": [
     ["crates/iroha_core/src/block.rs", "core_wall_clock", "elapsed", 21],
     ["crates/iroha_core/src/block.rs", "core_wall_clock", "instant", 12],
+    ["crates/iroha_core/src/block/valid/validation_cpu.rs", "core_wall_clock", "elapsed", 1],
+    ["crates/iroha_core/src/block/valid/validation_cpu.rs", "core_wall_clock", "instant", 1],
     ["crates/iroha_core/src/smartcontracts/isi/oracle.rs", "core_wall_clock", "elapsed", 1],
     ["crates/iroha_core/src/smartcontracts/isi/oracle.rs", "core_wall_clock", "instant", 1],
     ["crates/iroha_core/src/state.rs", "core_wall_clock", "elapsed", 13],
     ["crates/iroha_core/src/state.rs", "core_wall_clock", "instant", 14],
     ["crates/iroha_core/src/state/publication.rs", "core_wall_clock", "elapsed", 13],
     ["crates/iroha_core/src/state/publication.rs", "core_wall_clock", "instant", 13],
+    ["crates/iroha_core/src/state/taira_keyed_state_rehearsal.rs", "core_wall_clock", "elapsed", 2],
+    ["crates/iroha_core/src/state/taira_keyed_state_rehearsal.rs", "core_wall_clock", "instant", 2],
     ["crates/iroha_core/src/state/tiered.rs", "core_wall_clock", "system_time", 3],
     ["crates/iroha_core/src/tx.rs", "core_wall_clock", "system_time", 1]
    ]
@@ -2946,7 +2951,7 @@
    "note": "QuantityLifecycleOrder, lifecycle layouts and `quantity_kind_matches_live_lifecycle` order and check the writes of one quantity through its creation, mutation and retirement inside a block (state/fastpq_quantity_capture.rs and the prover's quantity tape). Nothing is activated or made available.",
    "sites": [
     ["crates/fastpq_prover/src/gadgets/public_transfer_statement/execution_effect/funded_preparation.rs", "activation", "lifecycle", 2],
-    ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "activation", "lifecycle", 21],
+    ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "activation", "lifecycle", 20],
     ["crates/iroha_core/src/state/fastpq_quantity_write_plan.rs", "activation", "lifecycle", 12],
     ["crates/iroha_data_model/src/fastpq/execution_effect.rs", "activation", "lifecycle", 1]
    ]
@@ -2985,7 +2990,7 @@
     ["crates/fastpq_isi/src/params.rs", "unavailable", "unavailable", 2],
     ["crates/fastpq_prover/src/error.rs", "unavailable", "unsupported", 1],
     ["crates/iroha_core/src/fastpq/source_prefix_lengths.rs", "unavailable", "unsupported", 2],
-    ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "unavailable", "unsupported", 14],
+    ["crates/iroha_core/src/state/fastpq_quantity_capture.rs", "unavailable", "unsupported", 13],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal.rs", "unavailable", "unsupported", 11],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/commitment_journal/finalized_source.rs", "unavailable", "unsupported", 4],
     ["crates/iroha_core/src/state/fastpq_quantity_capture/source_census.rs", "unavailable", "unsupported", 4],
@@ -3511,7 +3516,6 @@
     ["crates/iroha_core/src/kagemusha_wallet_v1/spartan.rs", "activation", "lifecycle", 1],
     ["crates/iroha_core/src/kagemusha_wallet_v1/storage.rs", "activation", "activation", 2],
     ["crates/iroha_core/src/kagemusha_wallet_v1/suffix.rs", "activation", "lifecycle", 2],
-    ["crates/iroha_core/src/runtime/catalog/additions.rs", "activation", "activation", 1],
     ["crates/iroha_core/src/runtime/catalog/kagemusha_spartan.rs", "activation", "lifecycle", 1],
     ["crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs", "activation", "activation", 10],
     ["crates/iroha_core/src/smartcontracts/isi/kagemusha_wallet.rs", "activation", "lifecycle", 1],
@@ -3519,7 +3523,7 @@
     ["crates/iroha_core_zk/src/kagemusha_spartan_native.rs", "activation", "activation", 1],
     ["crates/iroha_core_zk/src/kagemusha_spartan_native/account.rs", "activation", "activation", 1],
     ["crates/iroha_core_zk/src/kagemusha_spartan_native/activation.rs", "activation", "activation", 29],
-    ["crates/iroha_core_zk/src/kagemusha_spartan_native/settlement.rs", "activation", "activation", 20],
+    ["crates/iroha_core_zk/src/kagemusha_spartan_native/settlement.rs", "activation", "activation", 24],
     ["crates/iroha_core_zk/src/kagemusha_wallet_advance_v1/setup.rs", "activation", "activation", 2],
     ["crates/iroha_core_zk/src/kagemusha_wallet_preparation_v1.rs", "activation", "lifecycle", 4],
     ["crates/iroha_core_zk/src/kagemusha_wallet_preparation_v1/archive/prepare.rs", "activation", "lifecycle", 2],
@@ -3561,7 +3565,8 @@
     ["crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/ledger.rs", "activation", "activation", 20],
     ["crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/ledger.rs", "activation", "lifecycle", 3],
     ["crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/messages.rs", "activation", "lifecycle", 2],
-    ["crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/state.rs", "activation", "lifecycle", 28]
+    ["crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/state.rs", "activation", "lifecycle", 28],
+    ["crates/iroha_data_model/src/runtime/mod.rs", "activation", "activation", 1]
    ]
   },
   {
@@ -3576,9 +3581,9 @@
    "attribution": "path_rule",
    "note": "KAGEMUSHA is the offline monetary authority. AGENTS.md keeps its hardware-backed release and custody policy separate; it is not a product of the ZK delivery plan, which only requires mixed blocks with KAGEMUSHA top-ups to be exercised (A.1, A.3). Its release, qualification and lifecycle names are recorded so that a change to them is seen, not because F.4 or a later plan task removes them.",
    "sites": [
-    ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection.rs", "digest_identity", "catalog", 12],
+    ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection.rs", "digest_identity", "catalog", 13],
     ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/boi.rs", "digest_identity", "catalog", 1],
-    ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/bpng.rs", "digest_identity", "catalog", 2],
+    ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/bpng.rs", "digest_identity", "catalog", 1],
     ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/cbsi.rs", "digest_identity", "catalog", 2],
     ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/session.rs", "digest_identity", "release", 2],
     ["crates/connect_norito_bridge/src/kagemusha_wallet_ffi/installed/selection/universal.rs", "digest_identity", "catalog", 1],
@@ -4504,7 +4509,7 @@
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/evidence.rs", "time_budget", "deadline", 5],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/fast_pause.rs", "time_budget", "deadline", 6],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata.rs", "time_budget", "deadline", 14],
-    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata/diagnostics.rs", "time_budget", "deadline", 6],
+    ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/governance_metadata/diagnostics.rs", "time_budget", "deadline", 7],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/light_client_metadata.rs", "time_budget", "deadline", 18],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/message_metadata.rs", "time_budget", "deadline", 13],
     ["crates/iroha_core/src/smartcontracts/isi/sccp/read/native/reconciliation.rs", "time_budget", "deadline", 4]
@@ -7355,19 +7360,20 @@
    "application": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "bfv-accel": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
    "bfv-test-fixtures": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
-   "bls": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 106},
+   "bls": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 111},
    "consensus": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "crypto-parity-tests": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
    "dev-tools": {"class": "development_or_test", "reason": "Development, test, benchmark or measurement tooling; not part of a node release."},
    "ecc-batch": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
+   "ed25519-native": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
    "gost": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 32},
    "json": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "node-crypto": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
-   "pqc": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 49},
+   "pqc": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 67},
    "rand": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "rayon": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
-   "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 33},
+   "sm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 34},
    "sm-ccm": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 9},
    "sm-ffi-openssl": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 14},
    "sm-neon": {"class": "acceleration", "reason": "Hardware acceleration or parallelism with a deterministic scalar fallback."},
@@ -7431,6 +7437,7 @@
    "default": {"class": "packaging", "reason": "The default feature set of the crate."},
    "gost": {"class": "validity_gate", "entry": "feature.sm_gost_bls_pqc", "cfg_sites": 0},
    "ipa-commitment": {"class": "validity_gate", "entry": "feature.zk_halo2_family", "cfg_sites": 4},
+   "iso-native-payment-verifier": {"class": "service_surface", "reason": "Builds only the standalone iroha-verify-iso-native-payment binary, an offline checker of the native-payment value in a Torii ISO journal record; no source is compiled under it and no node validation reads it."},
    "mutation-testing": {"class": "development_or_test", "reason": "Test-only mutation feature: the crate unconditionally includes its *_mutation_guard.rs, whose compile_error rejects this feature outside cfg(test). No shipping dependency/library build can enable it."},
    "node-api": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
    "p2p_ws": {"class": "service_surface", "reason": "Selects an API, transport, codec or model surface of the crate, not a validity rule."},
@@ -7497,7 +7504,7 @@
  },
  "summary": {
   "entries": 246,
-  "sites": 1582,
+  "sites": 1587,
   "by_status": {"done": 18, "local_resource": 25, "not_a_gate": 127, "open": 37, "out_of_plan": 21, "unsupported": 18},
   "by_owner": {"-": 148, "A.3": 2, "B.2": 3, "C.2": 1, "C.5": 6, "C.6": 4, "F.4": 29, "M.2": 7, "P.11": 1, "P.12": 2, "P.13": 2, "P.14": 3, "P.15": 3, "P.16": 1, "P.17": 1, "P.18": 1, "P.19": 1, "P.20": 2, "P.5": 10, "P.8": 8, "P.9": 3, "R.12": 3, "S.1": 1, "X.3": 1, "X.4": 3}
  }
