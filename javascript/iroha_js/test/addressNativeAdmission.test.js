@@ -89,6 +89,31 @@ nativeTest("canonical decoders report the fault Rust's decoder reports first", (
   }
 });
 
+nativeTest("canonical decoders report the header fault Rust's decoder reports first", () => {
+  // Rust's AddressHeader::decode checks the extension flag, then the class, then
+  // the version, then the normalization version.
+  const controller = [0x00, 0x01, 0x20, ...Buffer.from(VALID_KEY_HEX, "hex")];
+  const { INVALID_HEADER_VERSION, UNEXPECTED_EXTENSION_FLAG, UNKNOWN_ADDRESS_CLASS } = AccountAddressErrorCode;
+  const cases = [
+    ["unknown class, then a version and normalization fault", 0x38, UNKNOWN_ADDRESS_CLASS],
+    ["unknown class, then a version fault", 0x3a, UNKNOWN_ADDRESS_CLASS],
+    ["extension flag, then a class and normalization fault", 0x19, UNEXPECTED_EXTENSION_FLAG],
+    ["extension flag, then class, version and normalization faults", 0xb9, UNEXPECTED_EXTENSION_FLAG],
+    ["version, then a normalization fault", 0x20, INVALID_HEADER_VERSION],
+  ];
+  for (const [name, header, expected] of cases) {
+    const canonical = Uint8Array.from([header, ...controller]);
+    assert.throws(
+      () => nativeBinding.accountAddressRender(canonical, 753),
+      (error) => /^([A-Z_][A-Z0-9_]*): /u.exec(error.message)?.[1] === expected,
+      `Rust: ${name}`,
+    );
+    for (const Address of [AccountAddress, DistAccountAddress]) {
+      assert.throws(() => Address.fromCanonicalBytes(canonical), { code: expected }, name);
+    }
+  }
+});
+
 nativeTest("admitted account controller is isolated from caller and property mutation", () => {
   for (const Address of [AccountAddress, DistAccountAddress, PublicAccountAddress]) {
     let forgedReceiverReads = 0;

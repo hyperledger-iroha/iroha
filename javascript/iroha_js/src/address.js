@@ -413,6 +413,19 @@ function decodeHeader(byte) {
   const classBits = (byte >> 3) & 0b11;
   const normVersion = (byte >> 1) & 0b11;
   const extFlag = (byte & 0b1) === 1;
+  // Rust's AddressHeader::decode order: extension flag, class, version, normalization.
+  if (extFlag) {
+    throw new AccountAddressError(
+      AccountAddressErrorCode.UNEXPECTED_EXTENSION_FLAG,
+      "unexpected address header extension flag",
+    );
+  }
+  if (!Object.values(AddressClass).includes(classBits)) {
+    throw new AccountAddressError(
+      AccountAddressErrorCode.UNKNOWN_ADDRESS_CLASS,
+      `unknown address class: ${classBits}`,
+    );
+  }
   if (version !== HEADER_VERSION_V1) {
     throw new AccountAddressError(
       AccountAddressErrorCode.INVALID_HEADER_VERSION,
@@ -423,18 +436,6 @@ function decodeHeader(byte) {
     throw new AccountAddressError(
       AccountAddressErrorCode.INVALID_NORM_VERSION,
       `unsupported normalization version: ${normVersion}`,
-    );
-  }
-  if (!Object.values(AddressClass).includes(classBits)) {
-    throw new AccountAddressError(
-      AccountAddressErrorCode.UNKNOWN_ADDRESS_CLASS,
-      `unknown address class: ${classBits}`,
-    );
-  }
-  if (extFlag) {
-    throw new AccountAddressError(
-      AccountAddressErrorCode.UNEXPECTED_EXTENSION_FLAG,
-      "unexpected address header extension flag",
     );
   }
   return { version, classId: classBits, normVersion, extFlag };
