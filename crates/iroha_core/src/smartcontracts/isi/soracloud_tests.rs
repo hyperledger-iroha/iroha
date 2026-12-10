@@ -6929,9 +6929,8 @@ fn assert_bfv_policy_identity_fixture(root: &norito::json::Value) {
         Algorithm::Ed25519,
         "BFV fixture resolver must use Ed25519"
     );
-    assert_eq!(
-        owner.try_signatory(),
-        Some(&resolver),
+    assert!(
+        owner.bind_signer_key(&resolver).is_ok(),
         "BFV fixture owner must be controlled by the resolver public key"
     );
     let receipt_fixture = shared_identifier_receipt_fixture();
@@ -16321,12 +16320,28 @@ fn consensus_hf_repo_parser_and_source_id_reject_alias_spellings() {
         hf_source_id("openai/GPT-OSS", COMMIT).expect("lowercase canonical source ID")
     );
 }
+/// The peer of a sample validator, from the sample key pair that binds its account.
+fn sample_validator_peer_id(validator_account_id: &AccountId) -> String {
+    [
+        &*ALICE_KEYPAIR,
+        &*BOB_KEYPAIR,
+        &*iroha_test_samples::CARPENTER_KEYPAIR,
+    ]
+    .into_iter()
+    .find(|pair| {
+        validator_account_id
+            .bind_signer_key(pair.public_key())
+            .is_ok()
+    })
+    .map(|pair| PeerId::from(pair.public_key().clone()).to_string())
+    .expect("Soracloud sample validators are sample accounts")
+}
 fn sample_inrou_host_capability(
     validator_account_id: AccountId,
     advertised_at_ms: u64,
     heartbeat_expires_at_ms: u64,
 ) -> SoraInrouHostCapabilityRecordV1 {
-    let peer_id = PeerId::from(validator_account_id.expect_single_signatory().clone()).to_string();
+    let peer_id = sample_validator_peer_id(&validator_account_id);
     SoraInrouHostCapabilityRecordV1 {
         schema_version: SORA_INROU_HOST_CAPABILITY_RECORD_VERSION_V1,
         validator_account_id,
@@ -16342,7 +16357,7 @@ fn sample_inrou_host_capability(
     }
 }
 fn sample_inrou_placement_target(validator_account_id: AccountId) -> SoraInrouPlacementTargetV1 {
-    let peer_id = PeerId::from(validator_account_id.expect_single_signatory().clone()).to_string();
+    let peer_id = sample_validator_peer_id(&validator_account_id);
     sample_inrou_placement_target_for_peer(validator_account_id, peer_id)
 }
 fn sample_inrou_placement_target_for_peer(
