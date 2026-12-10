@@ -12285,8 +12285,8 @@
         },
         {
           "stage": "follower",
-          "path": "crates/iroha_core/src/governance/parliament_anonymous/world_pass/runtime_upgrade.rs",
-          "contains": "results.admit(receipt).map_err(PassError::Results)?;"
+          "path": "crates/iroha_core/src/state/governance_start.rs",
+          "contains": "results.admit(receipt).map_err(Error::Results)?;"
         }
       ],
       "tests": [
@@ -22636,9 +22636,9 @@
               "MAX_RESPONSE_BYTES"
             ],
             "exprs": {
-              "MAX_REQUEST_BYTES": "4096",
-              "MAX_ACCOUNT_BYTES": "2048",
-              "MAX_RESPONSE_BYTES": "8192"
+              "MAX_REQUEST_BYTES": "32 * 1024",
+              "MAX_ACCOUNT_BYTES": "32 * 1024",
+              "MAX_RESPONSE_BYTES": "64 * 1024"
             }
           },
           {
@@ -23453,7 +23453,7 @@
         ]
       },
       {
-        "reason": "Node-local work sizing compared by name: the parallel and GPU thresholds of digest finalization and the number of accelerator digests it recomputes on the CPU before accepting a batch (a mismatch only sends that node back to its CPU result), the candidate window of a history checkpoint, a peer cache, the partition count of query projections, a staging retry count, the top-holder count of a rendered list, and the scan and eviction batch sizes of the webhook queue and the prover report store. They size how one node does its own work or renders one response; no peer decides anything on them. Also the block quantum in which the telemetry status journal is classified and the five simultaneous representations of one signed-query body by which Torii divides an ingress memory slot. So are the manifest-chunk digit selection, grow and shrink thresholds and writer threads of a tiered State snapshot, the heights one background archive-finality audit slice verifies, the records and bytes one finalized provider-ingest retention compaction prunes, and the worker split of portable finality page verification.",
+        "reason": "Node-local work sizing compared by name: the parallel and GPU thresholds of digest finalization and the number of accelerator digests it recomputes on the CPU before accepting a batch (a mismatch only sends that node back to its CPU result), the candidate window of a history checkpoint, a peer cache, the partition count of query projections, a staging retry count, the top-holder count of a rendered list, and the scan and eviction batch sizes of the webhook queue and the prover report store. They size how one node does its own work or renders one response; no peer decides anything on them. Also the block quantum in which the telemetry status journal is classified and the five simultaneous representations of one signed-query body by which Torii divides an ingress memory slot. So are the manifest-chunk digit selection, grow and shrink thresholds and writer threads of a tiered State snapshot, the heights one background archive-finality audit slice verifies, the records and bytes one finalized provider-ingest retention compaction prunes, and the worker split of portable finality page verification. Likewise the payment count, word width and process-wide allocation budget of the optional transfer-digest preparation (a refused allocation or a longer payment hashes inline), the shortest unmerged tail of a quantity archive map, and the records per generation and shard of the node-local Ed25519 signature-evidence cache (a miss verifies in full).",
         "files": [
           {
             "path": "crates/iroha_core/src/fastpq/mod.rs",
@@ -23597,6 +23597,37 @@
               "PAGE_WORKER_LIMIT": "8",
               "PAGE_WORKER_MIN_FRAMES": "128",
               "PAGE_WORKER_MIN_CHUNK": "64"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/fastpq/transfer_digest_plan.rs",
+            "symbols": [
+              "MAX_PAYMENTS",
+              "MAX_WORDS",
+              "PREPARATION_BUDGET"
+            ],
+            "exprs": {
+              "MAX_PAYMENTS": "2048",
+              "MAX_WORDS": "40",
+              "PREPARATION_BUDGET": "LazyLock::new(|| AllocationBudget::new(4 * MAX_PAYMENTS * size_of::<PaymentDigest>()))"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/state/fastpq_quantity_archive.rs",
+            "symbols": [
+              "MIN_TAIL"
+            ],
+            "exprs": {
+              "MIN_TAIL": "16"
+            }
+          },
+          {
+            "path": "crates/iroha_core/src/tx/signature_evidence.rs",
+            "symbols": [
+              "ENTRIES_PER_GENERATION"
+            ],
+            "exprs": {
+              "ENTRIES_PER_GENERATION": "512"
             }
           }
         ]
@@ -24434,7 +24465,7 @@
               "MULTISIG_EXECUTION_EVIDENCE_MAX_BYTES_V1"
             ],
             "exprs": {
-              "MULTISIG_EXECUTION_EVIDENCE_MAX_BYTES_V1": "16 * 1024 * 1024"
+              "MULTISIG_EXECUTION_EVIDENCE_MAX_BYTES_V1": "MAX_WORLD_STATE_SNAPSHOT_BYTES_V1 + 1024 * 1024"
             }
           },
           {
@@ -25027,7 +25058,7 @@
         ]
       },
       {
-        "reason": "Terms of excluded limits, defined in iroha_primitives: the mantissa width in bits and in bytes, the numeric frame header and the integer and decimal frame lengths, from which the V1 quantity frame length (excluded above with the numeric domain) is built. Fixed widths of the numeric encoding: they share the reason of that limit.",
+        "reason": "Terms of excluded limits, defined in iroha_primitives: the mantissa width in bits and in bytes, the numeric frame header and the integer and decimal frame lengths, from which the V1 quantity frame length (excluded above with the numeric domain) is built. Fixed widths of the numeric encoding: they share the reason of that limit. The mantissa width is also compared by itself: the fee-reservation memo of the transaction queue keeps a running sum only while it stays representable at the largest decimal scale and otherwise sums the original charges again, so it decides no validity.",
         "files": [
           {
             "path": "crates/iroha_primitives/src/numeric.rs",
@@ -25040,9 +25071,6 @@
               "MAX_MANTISSA_BYTES": "MAX_MANTISSA_BITS / 8"
             },
             "term_of": {
-              "MAX_MANTISSA_BITS": [
-                "crates/iroha_primitives/src/numeric.rs: MAX_MANTISSA_BYTES"
-              ],
               "MAX_MANTISSA_BYTES": [
                 "crates/iroha_primitives/src/numeric_abi.rs: MAX_INT_FRAME_BYTES_V1"
               ]
@@ -26110,7 +26138,7 @@
               "SCCP_MIN_EPOCH_MS_V1": "3_600_000",
               "SCCP_MIN_HEARTBEAT_MS_V1": "3_600_000",
               "SCCP_MIN_FORGERY_EVIDENCE_GRACE_MS_V1": "86_400_000",
-              "SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1": "5",
+              "SCCP_FIXED_EXEMPT_QUOTAS_PER_BLOCK_V1": "2 + super::registry::SCCP_ROUTE_NETWORKS_V1.len() as u32",
               "SCCP_MIN_FAST_PAUSE_SEAT_ACCEPT_WINDOW_MS_V1": "600_000",
               "SCCP_MIN_FAST_PAUSE_ENDORSE_WINDOW_MS_V1": "300_000",
               "SCCP_FAST_PAUSE_HOLD_MARGIN_MS_V1": "86_400_000"
@@ -27309,7 +27337,7 @@
         }
       },
       {
-        "reason": "Shapes of the runtime governance records of the live-upgrade foundation (specs/live_runtime_upgrades.md): the JSON ceiling of the committed notice policy (runtime_upgrade_policy_v1), provenance policy (runtime_provenance_policy_v1) and emergency panel (runtime_emergency_panel_v1) parameters, checked before decoding; the text length, reference count, carrier-schema nodes, depth, members and declared length bound, and initial storage bytes a runtime definition descriptor may hold; and the lifetime of an emergency containment endorsement. Change-set admission and containment check them on governance records, and a proposal carries at most one endorsement per trusted release signer the committed provenance policy lists; an instruction or proof is judged by the definitions a selection activates, so they bound no transaction, block or proof. The one exception is the wire-ID length of an instruction envelope (\u00a75.2): it is the definition text limit by construction, so every wire ID an interface can declare fits, and it is a structural decode rule of an envelope that travels inside transaction.max_tx_bytes, not a separate resource bound. The later runtime records are of the same kind: the terminal effects, nested bindings and live time of one runtime obligation; the complete retirement proof and the permanent definition-history capacity of definition retirement; the JSON ceiling of the runtime checkpoint policy; and the canonical plan or certificate (8 MiB, below transaction.max_tx_bytes) of the owner-authorized SoraFS repair and Taira activation. Each bounds its own record, which travels inside transaction.max_tx_bytes when submitted; none enlarges a transaction, block or proof bound.",
+        "reason": "Shapes of the runtime governance records of the live-upgrade foundation (specs/live_runtime_upgrades.md): the JSON ceiling of the committed notice policy (runtime_upgrade_policy_v1), provenance policy (runtime_provenance_policy_v1) and emergency panel (runtime_emergency_panel_v1) parameters, checked before decoding; the text length, reference count, carrier-schema nodes, depth, members and declared length bound, and initial storage bytes a runtime definition descriptor may hold; and the lifetime of an emergency containment endorsement. Change-set admission and containment check them on governance records, and a proposal carries at most one endorsement per trusted release signer the committed provenance policy lists; an instruction or proof is judged by the definitions a selection activates, so they bound no transaction, block or proof. The one exception is the wire-ID length of an instruction envelope (\u00a75.2): it is the definition text limit by construction, so every wire ID an interface can declare fits, and it is a structural decode rule of an envelope that travels inside transaction.max_tx_bytes, not a separate resource bound. The later runtime records are of the same kind: the terminal effects, nested bindings and live time of one runtime obligation; the complete retirement proof and the permanent definition-history capacity of definition retirement; the JSON ceiling of the runtime checkpoint policy; and the canonical plan or certificate (8 MiB, below transaction.max_tx_bytes) of the owner-authorized SoraFS repair, Taira activation, Taira keyed State change sets and Taira Parliament bootstrap. Each bounds its own record, which travels inside transaction.max_tx_bytes when submitted; none enlarges a transaction, block or proof bound.",
         "files": [
           {
             "path": "crates/iroha_data_model/src/parameter/runtime_upgrade_policy.rs",
@@ -27435,6 +27463,24 @@
             ],
             "exprs": {
               "TAIRA_READ_SCOPE_MAX_CERTIFICATE_BYTES_V1": "8 * 1024 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/runtime/taira_keyed_state.rs",
+            "symbols": [
+              "TAIRA_KEYED_STATE_MAX_CERTIFICATE_BYTES_V1"
+            ],
+            "exprs": {
+              "TAIRA_KEYED_STATE_MAX_CERTIFICATE_BYTES_V1": "8 * 1024 * 1024"
+            }
+          },
+          {
+            "path": "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs",
+            "symbols": [
+              "TAIRA_PARLIAMENT_BOOTSTRAP_MAX_CERTIFICATE_BYTES_V1"
+            ],
+            "exprs": {
+              "TAIRA_PARLIAMENT_BOOTSTRAP_MAX_CERTIFICATE_BYTES_V1": "8 * 1024 * 1024"
             }
           }
         ]
@@ -27583,7 +27629,7 @@
           ]
         },
         {
-          "reason": "Block heights and generations compared with the first heights after genesis (2 is the first block that follows genesis): a reader that serves no evidence at the genesis height, a proof whose window opens after genesis, a generation that has a predecessor. They select which history exists and bound no size, count or work. Runtime records (keyed State and lifecycle activation heights, the retirement history start, the Taira activation effective height, keyed-row and lifecycle-runtime witnesses), the game-partition capture, checkpoint transfer, the certified current cut, the KAGEMUSHA suffix custody record and the ledger State-rows and SNS lease readers compare heights with 2 in the same way. The native provider capture of a retained World also starts at the first height after genesis.",
+          "reason": "Block heights and generations compared with the first heights after genesis (2 is the first block that follows genesis): a reader that serves no evidence at the genesis height, a proof whose window opens after genesis, a generation that has a predecessor. They select which history exists and bound no size, count or work. Runtime records (keyed State and lifecycle activation heights, the retirement history start, the Taira activation, keyed State and Parliament bootstrap effective heights, keyed-row and lifecycle-runtime witnesses), the game-partition capture, checkpoint transfer, the certified current cut, the KAGEMUSHA suffix custody record and the ledger State-rows and SNS lease readers compare heights with 2 in the same way. The native provider capture of a retained World also starts at the first height after genesis.",
           "files": [
             {
               "path": "crates/iroha_data_model/src/sumeragi_amx/approval_proof.rs",
@@ -28128,6 +28174,18 @@
               "sites": {
                 "through >= 2": 1
               }
+            },
+            {
+              "path": "crates/iroha_data_model/src/runtime/taira_keyed_state.rs",
+              "sites": {
+                "self.change_set.effective_height < 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_data_model/src/runtime/taira_parliament_bootstrap.rs",
+              "sites": {
+                "change.effective_height < 2": 1
+              }
             }
           ]
         },
@@ -28412,7 +28470,7 @@
           ]
         },
         {
-          "reason": "Value ranges of one numeric field: basis points (10,000), percent (100), per mille (1,000), parts per million (1,000,000) and decimal scales (18). A fraud score in basis points is compared with its denominator and with the first band threshold (1,000). They bound the value of a number, not a size. A ratio is also compared by cross-multiplication: a governance margin below five percent of the decisive ballots, and an oracle error share above its configured basis points.",
+          "reason": "Value ranges of one numeric field: basis points (10,000), percent (100), per mille (1,000), parts per million (1,000,000) and decimal scales (18). A fraud score in basis points is compared with its denominator and with the first band threshold (1,000). They bound the value of a number, not a size. A ratio is also compared by cross-multiplication: a governance margin below five percent of the decisive ballots, and an oracle error share above its configured basis points. A VPN cover plan draws a per-mille value below 1,000 and compares it with its configured cover-to-data per mille.",
           "files": [
             {
               "path": "crates/iroha_core/src/smartcontracts/isi/defi.rs",
@@ -28565,6 +28623,12 @@
               "path": "crates/iroha_data_model/src/settlement_router_policy.rs",
               "sites": {
                 "self.buffer_alert_pct > 100": 1
+              }
+            },
+            {
+              "path": "crates/iroha_data_model/src/soranet/vpn.rs",
+              "sites": {
+                "prng.next_below(1_000) < u64::from(self.cover_to_data_per_mille)": 1
               }
             }
           ]
@@ -29164,7 +29228,7 @@
           ]
         },
         {
-          "reason": "A literal given to `.min`, `.max`, `.clamp`, `.take` or `.truncate`. The call clamps a value the code computed or cuts an iterator or list the code built, and refuses nothing where it is written: a pre-allocation hint or a preview length, the page window of a listing, the exponent of a retry backoff, a queue depth derived from a worker count, the bytes a reader takes for one field, the padding of a circuit row, a ratio clamped to its denominator, a height raised to the first block after genesis. Where a clamped value is later a bound, the comparison that refuses is elsewhere and is scanned there. One clamp is a structure cap: the fold arity of a STARK/FRI proof, clamped to 32 in crates/iroha_core_zk/src/stark.rs, belongs with the excluded structure caps of that verifier. A literal inside the clamped expression is recorded with the call: the two predecessors of a tip in `height.saturating_sub(2).max(1)`. The lifecycle witness reader (its 16-height batches and response demand), the lifecycle preflight report (its twenty largest actions and level estimate), the trigger lifecycle journal frame budget and the KAGEMUSHA suffix preparation batch clamp in the same way.",
+          "reason": "A literal given to `.min`, `.max`, `.clamp`, `.take` or `.truncate`. The call clamps a value the code computed or cuts an iterator or list the code built, and refuses nothing where it is written: a pre-allocation hint or a preview length, the page window of a listing, the exponent of a retry backoff, a queue depth derived from a worker count, the bytes a reader takes for one field, the padding of a circuit row, a ratio clamped to its denominator, a height raised to the first block after genesis. Where a clamped value is later a bound, the comparison that refuses is elsewhere and is scanned there. One clamp is a structure cap: the fold arity of a STARK/FRI proof, clamped to 32 in crates/iroha_core_zk/src/stark.rs, belongs with the excluded structure caps of that verifier. A literal inside the clamped expression is recorded with the call: the two predecessors of a tip in `height.saturating_sub(2).max(1)`. The lifecycle witness reader (its 16-height batches and response demand), the lifecycle preflight report (its twenty largest actions and level estimate), the trigger lifecycle journal frame budget and the KAGEMUSHA suffix preparation batch clamp in the same way, and so does the chunk length (one to 32 rows per worker) of the optional transfer-digest preparation.",
           "files": [
             {
               "path": "crates/iroha_core/src/gas.rs",
@@ -29523,6 +29587,12 @@
               "sites": {
                 "first .max(2)": 1
               }
+            },
+            {
+              "path": "crates/iroha_core/src/fastpq/transfer_digest_plan.rs",
+              "sites": {
+                ".clamp(1, 32)": 1
+              }
             }
           ]
         },
@@ -29840,7 +29910,7 @@
           ]
         },
         {
-          "reason": "Field ceilings and exact ranges of the KAGEMUSHA offline-cash product (data model and proof crate): the length of one original document, certificate, attestation, signature, token, account, package or identifier; the count of one list; a journal sequence, a history size and a tree depth; the fields of the documents the offline artifact tool reads and writes (host-name and label lengths, role, certificate, root and session counts, chain and output names, compact session tokens and proofs); and the compiled selector table of the wallet proofs (monetary source slots two to six, the two-bit Send control word). Each is checked where that record is decoded or admitted. They are shape limits of one product's own records, like its named constants excluded above. None is a transaction, block, frame or generic proof ceiling. Some are written as a named ceiling of the product with a fixed allowance: 1,024 bytes above a possession record for its archive, 64 KiB kept free below a Node Mint submission, 87 bytes added to a proof input before it is compared with the proof ceiling, a quarter of a frame for one of four clock originals, and 65,536-byte chunks of a journal. The named ceiling is excluded above; the allowance is pinned here. The suffix unload adds its stage ordinals (Begin 0, Append from 1, Finalize from 2, at most 513 instructions), its step, chunk, partial-step and signed-wire lengths and counts, the preparation and anchor choices of the native Spartan provider, the beneficiary length, state and reason codes, the length prefix of a stream entry and the 1,024-byte fee payout original of the World-state snapshot.",
+          "reason": "Field ceilings and exact ranges of the KAGEMUSHA offline-cash product (data model and proof crate): the length of one original document, certificate, attestation, signature, token, account, package or identifier; the count of one list; a journal sequence, a history size and a tree depth; the fields of the documents the offline artifact tool reads and writes (host-name and label lengths, role, certificate, root and session counts, chain and output names, compact session tokens and proofs); and the compiled selector table of the wallet proofs (monetary source slots two to six, the two-bit Send control word). Each is checked where that record is decoded or admitted. They are shape limits of one product's own records, like its named constants excluded above. None is a transaction, block, frame or generic proof ceiling. Some are written as a named ceiling of the product with a fixed allowance: 1,024 bytes above a possession record for its archive, 64 KiB kept free below a Node Mint submission, 87 bytes added to a proof input before it is compared with the proof ceiling, a quarter of a frame for one of four clock originals, and 65,536-byte chunks of a journal. The named ceiling is excluded above; the allowance is pinned here. The suffix unload adds its stage ordinals (Begin 0, Append from 1, Finalize from 2, at most 513 instructions), its step, chunk, partial-step and signed-wire lengths and counts, the preparation and anchor choices of the native Spartan provider, the beneficiary length, state and reason codes, the length prefix of a stream entry and the 1,024-byte fee payout original of the World-state snapshot. An enrollment pre-key configuration names at most eight previous enrollment releases.",
           "files": [
             {
               "path": "crates/iroha_data_model/src/kagemusha/kagemusha_wallet_v1/keys.rs",
@@ -30121,11 +30191,17 @@
                 "self.emitted_chunks > 512": 1,
                 "self.partial_step_length > 65536": 1
               }
+            },
+            {
+              "path": "crates/iroha_core_zk/src/kagemusha_wallet_enrollment_v1/owner/prekey_owner.rs",
+              "sites": {
+                "previous.len() > 8": 1
+              }
             }
           ]
         },
         {
-          "reason": "Shape ceilings in the node, each of one record, file or loop: nesting depths (the private-instruction review, a recovery record, the fee-reward head tree); search and index ceilings in Kura's own files; ceilings on the configuration, paths and output of the read-only evidence reader (its Unix and Windows store readers) and of the fee-reward evidence tool, and the child directory name of the KAGEMUSHA issuer-journal initialization tool; snapshot field sizes; manifest and outcome shapes of a game session; request shapes of the retail-fee service; a ticket, a signer and a chain identifier; the execution results and outputs a driver retains; and the rejection-tail and self-claim instruction counts. Each is compared where it is written. None is a transaction, block, frame or generic proof byte ceiling. So are the 4,096 certified cuts of one lifecycle witness read, the twenty largest trigger actions a lifecycle preflight reports, the evidence input of the Ironwood activation preflight tool and the sponsor-stage input. The storage planner of a missing MUSUBI purpose refuses to compose a replication order whose canonical frame exceeds 256 KiB, the ceiling Torii's registry applies to a canonical order; the instruction checks its own payload ceiling when the order is submitted.",
+          "reason": "Shape ceilings in the node, each of one record, file or loop: nesting depths (the private-instruction review, a recovery record, the fee-reward head tree); search and index ceilings in Kura's own files; ceilings on the configuration, paths and output of the read-only evidence reader (its Unix and Windows store readers) and of the fee-reward evidence tool, and the child directory name of the KAGEMUSHA issuer-journal initialization tool; snapshot field sizes; manifest and outcome shapes of a game session; request shapes of the retail-fee service; a ticket, a signer and a chain identifier; the execution results and outputs a driver retains; and the rejection-tail and self-claim instruction counts. Each is compared where it is written. None is a transaction, block, frame or generic proof byte ceiling. So are the 4,096 certified cuts of one lifecycle witness read, the twenty largest trigger actions a lifecycle preflight reports, the evidence input of the Ironwood activation preflight tool and the sponsor-stage input. The storage planner of a missing MUSUBI purpose refuses to compose a replication order whose canonical frame exceeds 256 KiB, the ceiling Torii's registry applies to a canonical order; the instruction checks its own payload ceiling when the order is submitted. The node-local Ed25519 signature-evidence cache keeps a record only when its metadata has at most eight entries with keys of at most 96 bytes; a larger transaction is still verified, only not cached.",
           "files": [
             {
               "path": "crates/iroha_core/src/bin/validation_fee_rewards_evidence_verify.rs",
@@ -30323,6 +30399,13 @@
               "path": "crates/iroha_core/src/query/native_musubi_storage.rs",
               "sites": {
                 "length > 256 * 1024": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/tx/signature_evidence.rs",
+              "sites": {
+                "depths.len() > 8": 1,
+                "key.len() > 96": 1
               }
             }
           ]
@@ -30556,7 +30639,7 @@
           ]
         },
         {
-          "reason": "Test support that a non-test build compiles only with a test feature of its crate (`iroha-core-tests`, `test-fixtures`, `test-utils`, `kagemusha-real-proof-harness`) or as a fixture tool in src/bin: fixture builders, the certified test chain and a qualification harness. Also a test helper of a production file that only `#[cfg(test)]` compiles: the fee-snapshot helper of the World-state snapshot bounds the payout frame it builds at 4,096 bytes. Nothing a node receives is compared with them. The ADDR-2 compliance-vector generator of the data model is compiled into the library for the example binary and the CLI; it shortens an encoding by four bytes to build a negative vector. The component block executor selects the existing native parent service certificate only after the first successor of genesis; this history-shape check bounds no received data or work.",
+          "reason": "Test support that a non-test build compiles only with a test feature of its crate (`iroha-core-tests`, `test-fixtures`, `test-utils`, `kagemusha-real-proof-harness`) or as a fixture tool in src/bin: fixture builders, the certified test chain and a qualification harness. Also a test helper of a production file that only `#[cfg(test)]` compiles: the fee-snapshot helper of the World-state snapshot bounds the payout frame it builds at 4,096 bytes. Nothing a node receives is compared with them. The ADDR-2 compliance-vector generator of the data model is compiled into the library for the example binary and the CLI; it shortens an encoding by four bytes to build a negative vector. The component block executor selects the existing native parent service certificate only after the first successor of genesis; this history-shape check bounds no received data or work. The Ironwood activation fixture schedules a change set at least two blocks ahead of the certified test chain.",
           "files": [
             {
               "path": "crates/iroha_core/src/beacon/fixtures.rs",
@@ -30578,7 +30661,7 @@
                 "self.height() < boundary - 2": 1,
                 "2_000.max(self.committed(self.height()).block_time_ms() + 1)": 1,
                 "record.session.adaptive_dkg.finalized_at_height <= boundary - 2": 1,
-                ".take(2)": 1
+                ".iter() .take(3)": 1
               }
             },
             {
@@ -30629,11 +30712,17 @@
               "sites": {
                 "block.header().height().get() > 2": 1
               }
+            },
+            {
+              "path": "crates/iroha_core/src/runtime/ironwood/test_activation.rs",
+              "sites": {
+                "height >= chain.height() + 2": 1
+              }
             }
           ]
         },
         {
-          "reason": "A fixed factor written beside a named limit, where the amount compared is a multiple of what the limit counts: the hex text of a byte string is twice its bytes (the autoscale committee and a MUSUBI account identifier); an operation history advances by two revisions for each admitted operation, so its revision ceiling is twice the operation ceiling (SoraFS topology, final promotion and stream-token authority); a lane-geometry transition lists at most two operations for each binding; the effective World authority catalog is a baseline plus runtime additions, each within the catalog ceiling; the NFT preview of the IVM host queues two instructions for each NFT; and the journal share of a native-finality response budget is two of its eight units, clamped to the named journal ceiling. Each named limit is a shape limit of its own record and is excluded above. The factor is pinned here because changing it moves the ceiling while the constant stays the same. Checkpoint staging compares its count with twice MAX_PENDING, the ledger State-rows reader takes the same two-unit journal share of a native-finality response budget, and a portable prefix admits a fixed 128-byte framing allowance above the availability frame ceiling.",
+          "reason": "A fixed factor written beside a named limit, where the amount compared is a multiple of what the limit counts: the hex text of a byte string is twice its bytes (the autoscale committee and a MUSUBI account identifier); an operation history advances by two revisions for each admitted operation, so its revision ceiling is twice the operation ceiling (SoraFS topology, final promotion and stream-token authority); a lane-geometry transition lists at most two operations for each binding; the effective World authority catalog is a baseline plus runtime additions, each within the catalog ceiling; the NFT preview of the IVM host queues two instructions for each NFT; and the journal share of a native-finality response budget is two of its eight units, clamped to the named journal ceiling. Each named limit is a shape limit of its own record and is excluded above. The factor is pinned here because changing it moves the ceiling while the constant stays the same. Checkpoint staging compares its count with twice MAX_PENDING, the ledger State-rows reader takes the same two-unit journal share of a native-finality response budget, and a portable prefix admits a fixed 128-byte framing allowance above the availability frame ceiling. The fee-reservation memo of the transaction queue counts four bits for each decimal digit a sum may still be rescaled by (10^d <= 2^(4d)) against the mantissa width.",
           "files": [
             {
               "path": "crates/iroha_core/src/state.rs",
@@ -30749,6 +30838,12 @@
               "sites": {
                 "count >= 2 * MAX_PENDING": 1
               }
+            },
+            {
+              "path": "crates/iroha_core/src/queue.rs",
+              "sites": {
+                "total.mantissa().bit_len() + 4 * ((MAX_DECIMAL_SCALE - total.scale()) as usize) < MAX_MANTISSA_BITS": 1
+              }
             }
           ]
         },
@@ -30862,7 +30957,7 @@
           ]
         },
         {
-          "reason": "Fractions and multiples of an amount one node computed or was configured with: a drand quorum must be more than half of the configured endpoints; half of the open-file budget, a quarter of the dispatch slots and half of a scan's time budget are set aside; an expiry index is compacted at twice its capacity, and the write memo and the phase-object cache of a KAGEMUSHA wallet archive compact their key queues at twice their entry count (with 64 keys of slack for the cache); a scan budget is eight times the page limit, under its named ceiling; a decode allowance is at most half of the fanout's; half of the history-checkpoint slots, up to a named capacity, are recent ones; a name suggestion tolerates an edit distance of a quarter of the name, at least 2; and a query scans the assets directly when its selection covers an eighth of them. Each splits or scales a local amount that is bounded where it is configured or computed and decides no validity: none is a transaction, block, frame or proof ceiling. An in-place heap sort of a buffer the node built (the retained semantic leaves of the authority registry, the directory tokens of a MUSUBI revision check) finds the children of a node only below half the heap length. Likewise the age budget of the queue-pressure heuristic is three block times and a resolver bloom filter takes 16 bits for each expected item, each clamped between two named values, and a staging buffer of the authority registry doubles its capacity up to its maximum. The signed-query decode phase reserves at least two bytes so the retained request and one local clone each receive a nonzero half; this is local working-set geometry, not a protocol validity limit.",
+          "reason": "Fractions and multiples of an amount one node computed or was configured with: a drand quorum must be more than half of the configured endpoints; half of the open-file budget, a quarter of the dispatch slots and half of a scan's time budget are set aside; an expiry index is compacted at twice its capacity, and the write memo and the phase-object cache of a KAGEMUSHA wallet archive compact their key queues at twice their entry count (with 64 keys of slack for the cache); a scan budget is eight times the page limit, under its named ceiling; a decode allowance is at most half of the fanout's; half of the history-checkpoint slots, up to a named capacity, are recent ones; a name suggestion tolerates an edit distance of a quarter of the name, at least 2; and a query scans the assets directly when its selection covers an eighth of them. Each splits or scales a local amount that is bounded where it is configured or computed and decides no validity: none is a transaction, block, frame or proof ceiling. An in-place heap sort of a buffer the node built (the retained semantic leaves of the authority registry, the directory tokens of a MUSUBI revision check) finds the children of a node only below half the heap length. Likewise the age budget of the queue-pressure heuristic is three block times and a resolver bloom filter takes 16 bits for each expected item, each clamped between two named values, and a staging buffer of the authority registry doubles its capacity up to its maximum. The signed-query decode phase reserves at least two bytes so the retained request and one local clone each receive a nonzero half; this is local working-set geometry, not a protocol validity limit. A Parliament ranking keeps a working buffer of twice the demanded prefix before it discards the less preferred half (the ranked prefix is exact either way), the unmerged tail of a quantity archive map is about the square root of twice its rows, and a proposer's learned input limit probes upward to at most twice its current value; peers validate the proposal on its own.",
           "files": [
             {
               "path": "crates/iroha_torii/src/collections/engine.rs",
@@ -30970,6 +31065,24 @@
               "path": "crates/iroha_core/src/state/deserialize_world_musubi_revisions.rs",
               "sites": {
                 "root >= self.sort_end / 2": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/governance/draw.rs",
+              "sites": {
+                "candidates.len().min(limit.saturating_mul(2))": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/state/fastpq_quantity_archive.rs",
+              "sites": {
+                "len.saturating_mul(2).isqrt().max(MIN_TAIL)": 1
+              }
+            },
+            {
+              "path": "crates/iroha_core/src/sumeragi/executor/proposal_sizing.rs",
+              "sites": {
+                "estimate.clamp(current.saturating_add(1), current.saturating_mul(2))": 1
               }
             }
           ]
