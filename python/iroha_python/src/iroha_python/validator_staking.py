@@ -10,13 +10,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import NoReturn, cast
 
-from iroha_torii_client._account_id import (
-    AccountKey,
-    account_curve_wire_tag,
-    decode_account_id_norito,
-    encode_account_id_norito,
-    read_account_controller,
-)
 from norito.codec import NoritoDecoder, NoritoEncoder
 from norito.header import COMPACT_LEN
 
@@ -465,6 +458,10 @@ def _same_asset(left, right):
 
 
 def _account_order(text):
+    # The owner is imported on first use: importing this SDK must not load the Torii
+    # client package.
+    from iroha_torii_client._account_id import AccountKey, account_curve_wire_tag, read_account_controller
+
     controller = read_account_controller(AccountAddress.from_i105(text).canonical_bytes())
     if isinstance(controller, AccountKey):
         return (0, (account_curve_wire_tag(controller.curve), controller.public_key))
@@ -592,10 +589,14 @@ def _key_decode(payload):
 
 def _account_encode(text):
     # The Rust owner admitted the whole account, keys included, when it parsed it.
+    from iroha_torii_client._account_id import encode_account_id_norito
+
     return encode_account_id_norito(AccountAddress.from_i105(text).canonical_bytes())
 
 
 def _account_decode(payload):
+    from iroha_torii_client._account_id import decode_account_id_norito
+
     return AccountAddress.from_canonical_bytes(decode_account_id_norito(payload)).to_i105()
 
 

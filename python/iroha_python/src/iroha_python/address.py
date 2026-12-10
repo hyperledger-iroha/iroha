@@ -8,7 +8,6 @@ from typing import List, Mapping, Optional, Sequence, Tuple, Union
 
 from blake3 import blake3
 from iroha_native import require_account_codec_v1
-from iroha_torii_client import _account_id
 
 HEADER_VERSION_V1 = 0
 HEADER_NORM_VERSION_V1 = 1
@@ -27,11 +26,30 @@ I105_WARNING = (
 BASE58_ALPHABET: Tuple[str, ...] = tuple(
     "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 )
+
+
+def _owner():
+    """The account-ID owner module (``iroha_torii_client._account_id``).
+
+    Imported on first use: importing this SDK must not load the Torii client package.
+    """
+
+    from iroha_torii_client import _account_id
+
+    return _account_id
+
+
 # The I105 alphabet and text rules belong to the account-ID owner module.
-IROHA_POEM_KANA_HALFWIDTH = _account_id.IROHA_POEM_KANA_HALFWIDTH
-I105_ALPHABET: Tuple[str, ...] = _account_id.I105_ALPHABET
-I105_BASE = _account_id.I105_BASE
-I105_INDEX = _account_id.I105_INDEX
+_OWNER_CONSTANTS = frozenset(
+    ("IROHA_POEM_KANA_HALFWIDTH", "I105_ALPHABET", "I105_BASE", "I105_INDEX")
+)
+
+
+def __getattr__(name: str):
+    if name in _OWNER_CONSTANTS:
+        return getattr(_owner(), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 
 def require_canonical_asset_definition_id(value: object, context: str) -> str:
@@ -406,11 +424,12 @@ class AccountAddress:
         header = AddressHeader.decode(payload[0])
         # The account-ID owner reads the controller out of the bytes; this model
         # only validates and wraps what it read.
+        owner = _owner()
         try:
-            read = _account_id.read_account_controller(payload)
-        except _account_id.AccountIdLayoutError as error:
+            read = owner.read_account_controller(payload)
+        except owner.AccountIdLayoutError as error:
             raise AccountAddressError(str(error)) from error
-        if isinstance(read, _account_id.AccountKey):
+        if isinstance(read, owner.AccountKey):
             tag = (
                 ControllerPayload.CONTROLLER_SINGLE_KEY_TAG
                 if len(read.public_key) <= 0xFF
@@ -498,13 +517,13 @@ def normalize_i105_discriminant(
 
 
 def i105_sentinel_for_discriminant(discriminant: int) -> str:
-    return _account_id.i105_sentinel(normalize_i105_discriminant(discriminant))
+    return _owner().i105_sentinel(normalize_i105_discriminant(discriminant))
 
 
 def i105_payload(canonical: bytes) -> str:
     """The text after an I105 literal's sentinel (``_account_id.i105_payload``)."""
 
-    return _account_id.i105_payload(canonical)
+    return _owner().i105_payload(canonical)
 
 
 def split_i105_sentinel(encoded: str, canonical: bytes) -> Tuple[str, int]:
@@ -512,7 +531,7 @@ def split_i105_sentinel(encoded: str, canonical: bytes) -> Tuple[str, int]:
     ``canonical`` as the Rust owner decoded it (``_account_id.split_i105_sentinel``)."""
 
     try:
-        return _account_id.split_i105_sentinel(encoded, canonical)
+        return _owner().split_i105_sentinel(encoded, canonical)
     except ValueError as error:
         raise AccountAddressError(str(error)) from error
 
