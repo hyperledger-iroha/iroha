@@ -1,4 +1,5 @@
 using System.Numerics;
+using Hyperledger.Iroha.Address;
 using Hyperledger.Iroha.Norito;
 using Hyperledger.Iroha.Transactions;
 
@@ -319,7 +320,7 @@ public sealed class TransactionWireCodecTests
     {
         var writer = new CanonicalNoritoWriter(layout);
         writer.WriteField(TransactionWireCodec.EncodeDomain(layout, NetworkIdBytes));
-        writer.WriteField(TransactionWireCodec.EncodeAccountController(layout, new WireSingleKeyController(KeyA)));
+        writer.WriteField(AccountIdCodec.Encode(layout, new WireSingleKeyController(KeyA)));
         writer.WriteField(TransactionWireCodec.EncodeUInt64(layout, 1));
         writer.WriteField(executable
             ?? TransactionWireCodec.EncodeExecutable(layout, new WireInstructionsExecutable([])));

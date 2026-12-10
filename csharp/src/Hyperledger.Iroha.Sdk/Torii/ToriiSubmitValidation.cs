@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Text;
+using Hyperledger.Iroha.Address;
 using Hyperledger.Iroha.Crypto;
 using Hyperledger.Iroha.Numeric;
 
@@ -192,7 +193,7 @@ internal static class ToriiSubmitValidation
         WriteBigEndian(canonical, checked((ushort)canonicalMembers.Count));
         foreach (var member in canonicalMembers)
         {
-            canonical.WriteByte(CanonicalCurveId(member.PublicKey[0]));
+            canonical.WriteByte(AccountIdCodec.CurveIdForPublicKeyWireTag(member.PublicKey[0]));
             WriteBigEndian(canonical, member.Weight);
             WriteBigEndian(canonical, checked((ushort)(member.PublicKey.Length - 1)));
             canonical.Write(member.PublicKey.AsSpan(1));
@@ -208,30 +209,12 @@ internal static class ToriiSubmitValidation
         var keyOffset = extended ? 4 : 3;
         var result = new byte[keyOffset + keyLength];
         result[0] = extended ? (byte)2 : (byte)0;
-        result[1] = CanonicalCurveId(publicKey[0]);
+        result[1] = AccountIdCodec.CurveIdForPublicKeyWireTag(publicKey[0]);
         if (extended) BinaryPrimitives.WriteUInt16BigEndian(result.AsSpan(2), keyLength);
         else result[2] = (byte)keyLength;
         publicKey.AsSpan(1).CopyTo(result.AsSpan(keyOffset));
         return result;
     }
-
-    private static byte CanonicalCurveId(byte algorithm) => algorithm switch
-    {
-        0 => 1,
-        1 => 4,
-        2 => 3,
-        3 => 5,
-        4 => 2,
-        5 => 10,
-        6 => 11,
-        7 => 12,
-        8 => 13,
-        9 => 14,
-        10 => 15,
-        11 => 16,
-        12 => 17,
-        _ => throw new ArgumentException("Transaction public key algorithm is unknown."),
-    };
 
     private static void WriteBigEndian(Stream output, ushort value)
     {

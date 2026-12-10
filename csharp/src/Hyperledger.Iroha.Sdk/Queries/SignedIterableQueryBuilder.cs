@@ -519,15 +519,8 @@ public sealed class SignedIterableQueryBuilder
     private static string NormalizeAccountId(string value, string paramName)
     {
         var exact = NormalizeRequiredValue(value, paramName);
-        try
-        {
-            _ = AccountAddress.Parse(exact);
-            return exact;
-        }
-        catch (AccountAddressException exception)
-        {
-            throw new ArgumentException("Account id must be a canonical I105 account id.", paramName, exception);
-        }
+        _ = AccountIdCodec.RequireCanonical(exact, paramName);
+        return exact;
     }
 
     private static byte[] EncodeSingleFieldStruct(byte[] field)

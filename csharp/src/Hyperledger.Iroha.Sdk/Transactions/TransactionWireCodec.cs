@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Text;
+using Hyperledger.Iroha.Address;
 using Hyperledger.Iroha.Norito;
 
 namespace Hyperledger.Iroha.Transactions;
@@ -32,8 +33,6 @@ internal static class TransactionWireCodec
 
     private const uint DomainNetworkTag = 0;
     private const uint DomainGenesisTag = 1;
-    private const uint ControllerSingleTag = 0;
-    private const uint ControllerMultisigTag = 1;
     private const uint ExecutableInstructionsTag = 0;
     private const uint ExecutableContractCallTag = 1;
     private const uint ExecutableIvmTag = 2;
@@ -83,7 +82,7 @@ internal static class TransactionWireCodec
         var layout = payload.Layout;
         var writer = new CanonicalNoritoWriter(layout);
         writer.WriteField(EncodeDomain(layout, payload.NetworkId, genesis: payload.IsGenesisDomain));
-        writer.WriteField(EncodeAccountController(layout, payload.Authority));
+        writer.WriteField(AccountIdCodec.Encode(layout, payload.Authority));
         writer.WriteField(EncodeUInt64(layout, payload.CreationTimeMilliseconds));
         writer.WriteField(EncodeExecutable(layout, payload.Executable));
         writer.WriteField(EncodeOptionUInt64(layout, payload.TimeToLiveMilliseconds));
@@ -115,41 +114,6 @@ internal static class TransactionWireCodec
 
         writer.WriteEnumTag(DomainNetworkTag);
         writer.WriteField(networkId);
-        return writer.ToArray();
-    }
-
-    internal static byte[] EncodeAccountController(NoritoWireLayout layout, WireAccountController controller)
-    {
-        ArgumentNullException.ThrowIfNull(controller);
-        var writer = new CanonicalNoritoWriter(layout);
-        switch (controller)
-        {
-            case WireSingleKeyController single:
-                writer.WriteEnumTag(ControllerSingleTag);
-                writer.WriteField(EncodeConstVec(layout, single.TaggedPublicKey));
-                break;
-            case WireMultisigController multisig:
-                var members = new CanonicalNoritoWriter(layout);
-                members.WriteSequenceLength(checked((ulong)multisig.Members.Count));
-                foreach (var member in multisig.Members)
-                {
-                    var memberWriter = new CanonicalNoritoWriter(layout);
-                    memberWriter.WriteField(EncodeConstVec(layout, member.TaggedPublicKey));
-                    memberWriter.WriteField(EncodeUInt16(layout, member.Weight));
-                    members.WriteField(memberWriter.ToArray());
-                }
-
-                var policy = new CanonicalNoritoWriter(layout);
-                policy.WriteField([multisig.Version]);
-                policy.WriteField(EncodeUInt16(layout, multisig.Threshold));
-                policy.WriteField(members.ToArray());
-                writer.WriteEnumTag(ControllerMultisigTag);
-                writer.WriteField(policy.ToArray());
-                break;
-            default:
-                throw new ArgumentException("Unknown account controller.", nameof(controller));
-        }
-
         return writer.ToArray();
     }
 
@@ -335,7 +299,7 @@ internal static class TransactionWireCodec
                 break;
             case WireSponsorFeePayment sponsor:
                 var programId = new CanonicalNoritoWriter(layout);
-                programId.WriteField(EncodeAccountController(layout, sponsor.Sponsor));
+                programId.WriteField(AccountIdCodec.Encode(layout, sponsor.Sponsor));
                 programId.WriteField(EncodeString(layout, sponsor.ProgramName));
                 body.WriteField(programId.ToArray());
                 body.WriteField(EncodeUInt64(layout, sponsor.ProgramRevision));
@@ -550,7 +514,7 @@ internal static class TransactionWireCodec
         return new WireTransactionPayload(
             layout,
             DecodeDomain(domain, parameterName, layout),
-            DecodeAccountController(authority, "TransactionPayload.authority", parameterName, layout),
+            AccountIdCodec.Decode(authority, "TransactionPayload.authority", parameterName, layout),
             DecodeUInt64(creationTime, "TransactionPayload.creation_time_ms", parameterName),
             DecodeExecutable(executable, parameterName, layout),
             timeToLiveMilliseconds,
@@ -581,60 +545,6 @@ internal static class TransactionWireCodec
                 return null;
             default:
                 throw new ArgumentException($"TransactionDomain has unknown discriminant {tag}.", parameterName);
-        }
-    }
-
-    private static WireAccountController DecodeAccountController(
-        ReadOnlySpan<byte> bytes,
-        string context,
-        string parameterName,
-        NoritoWireLayout layout)
-    {
-        var reader = new CanonicalNoritoReader(bytes, context, parameterName, layout);
-        var tag = reader.ReadEnumTag("discriminant");
-        var body = reader.ReadField("controller");
-        reader.RequireEnd();
-        switch (tag)
-        {
-            case ControllerSingleTag:
-                return new WireSingleKeyController(
-                    DecodeConstVec(body, $"{context}.public_key", parameterName, layout));
-            case ControllerMultisigTag:
-                var policy = new CanonicalNoritoReader(body, $"{context}.policy", parameterName, layout);
-                var version = policy.ReadField("version");
-                var threshold = policy.ReadField("threshold");
-                var membersField = policy.ReadField("members");
-                policy.RequireEnd();
-                if (version.Length != 1)
-                {
-                    throw new ArgumentException($"{context}.policy.version must be one byte.", parameterName);
-                }
-
-                var members = new CanonicalNoritoReader(membersField, $"{context}.policy.members", parameterName, layout);
-                var count = members.ReadBoundedSequenceLength("count", minimumElementBytes: 1);
-                var decoded = new List<WireMultisigMember>();
-                for (var index = 0; index < count; index++)
-                {
-                    var member = new CanonicalNoritoReader(
-                        members.ReadField($"[{index}]"),
-                        $"{context}.policy.members[{index}]",
-                        parameterName,
-                        layout);
-                    var publicKey = member.ReadField("public_key");
-                    var weight = member.ReadField("weight");
-                    member.RequireEnd();
-                    decoded.Add(new WireMultisigMember(
-                        DecodeConstVec(publicKey, $"{context}.policy.members[{index}].public_key", parameterName, layout),
-                        DecodeUInt16(weight, $"{context}.policy.members[{index}].weight", parameterName)));
-                }
-
-                members.RequireEnd();
-                return new WireMultisigController(
-                    version[0],
-                    DecodeUInt16(threshold, $"{context}.policy.threshold", parameterName),
-                    decoded.AsReadOnly());
-            default:
-                throw new ArgumentException($"{context} has unknown discriminant {tag}.", parameterName);
         }
     }
 
@@ -810,7 +720,7 @@ internal static class TransactionWireCodec
                 var name = programId.ReadField("name");
                 programId.RequireEnd();
                 return new WireSponsorFeePayment(
-                    DecodeAccountController(sponsor, "FeePaymentIntent.program_id.sponsor", parameterName, layout),
+                    AccountIdCodec.Decode(sponsor, "FeePaymentIntent.program_id.sponsor", parameterName, layout),
                     DecodeString(name, "FeePaymentIntent.program_id.name", parameterName, layout),
                     DecodeUInt64(revision, "FeePaymentIntent.program_revision", parameterName),
                     DecodeFeeChargeLimits(limits, parameterName, layout),
@@ -974,7 +884,7 @@ internal static class TransactionWireCodec
         }
     }
 
-    private static ushort DecodeUInt16(ReadOnlySpan<byte> bytes, string context, string parameterName) =>
+    internal static ushort DecodeUInt16(ReadOnlySpan<byte> bytes, string context, string parameterName) =>
         bytes.Length == sizeof(ushort)
             ? BinaryPrimitives.ReadUInt16LittleEndian(bytes)
             : throw new ArgumentException($"{context} must be {sizeof(ushort)} bytes.", parameterName);
