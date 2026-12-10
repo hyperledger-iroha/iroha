@@ -478,8 +478,8 @@ fn genesis_reconstruction_still_authenticates_transactions_and_changed_signed_cr
     let wrong = KeyPair::from_seed(vec![94; 32], Algorithm::Ed25519);
     let original_transaction = fixture.genesis.external_transactions().next().unwrap();
     assert_eq!(
-        original_transaction.authority().try_signatory(),
-        Some(authority.public_key())
+        original_transaction.authority(),
+        &crate::account::AccountId::new(authority.public_key().clone())
     );
     let Executable::Instructions(instructions) = original_transaction.instructions() else {
         panic!("fixture must use signed instructions");

@@ -987,6 +987,9 @@ impl Registrable for NewAccount {
 }
 impl fmt::Display for Account {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // TODO(account-id cutover): describe the controller from the
+        // account's controller record (`specs/account_id_commitment.md`
+        // section 7.1); an ID no longer yields it.
         let controller_desc = match self.controller() {
             AccountController::Single(signatory) => signatory.to_string(),
             AccountController::Multisig(policy) => format!(
@@ -1245,10 +1248,7 @@ mod account_id_parsing_tests {
             .to_i105_for_discriminant(7)
             .expect("encode i105 with configured prefix");
         let parsed = AccountId::parse_encoded(&literal).expect("matching prefix should parse");
-        assert_eq!(
-            parsed.expect_single_signatory(),
-            account.expect_single_signatory()
-        );
+        assert_eq!(parsed, account);
     }
     #[test]
     fn from_str_rejects_encoded_address_with_domain_suffix() {
@@ -1405,8 +1405,8 @@ mod tests {
         let account_id = AccountId::new(key_pair.public_key().clone());
         let literal = account_id.to_string();
         let parsed = AccountId::parse_encoded(&literal).expect("should be valid");
-        assert_eq!(parsed.controller(), account_id.controller());
-        assert_eq!(parsed.expect_single_signatory(), key_pair.public_key());
+        assert_eq!(parsed, account_id);
+        assert_eq!(parsed, AccountId::new(key_pair.public_key().clone()));
         let _err_empty_address =
             AccountId::parse_encoded("@domain").expect_err("@domain should not be valid");
         let _err_empty_domain = AccountId::parse_encoded(&format!("{literal}@"))
@@ -1428,10 +1428,7 @@ mod tests {
         let account_id = AccountId::new(kp.public_key().clone());
         let rendered = account_id.to_string();
         let parsed = AccountId::parse_encoded(&rendered).expect("rendered i105 must parse");
-        assert_eq!(
-            parsed.expect_single_signatory(),
-            account_id.expect_single_signatory()
-        );
+        assert_eq!(parsed, account_id);
     }
     #[test]
     fn rekey_record_uses_account_alias() {
@@ -1514,11 +1511,8 @@ mod tests {
             .canonical_i105()
             .expect("i105 encoding should succeed");
         let parsed = AccountId::parse_encoded(&literal).expect("should parse multisig");
-        let parsed_policy = parsed
-            .multisig_policy()
-            .expect("multisig policy should be present");
-        assert_eq!(parsed_policy, &policy);
-        assert!(parsed.try_signatory().is_none());
+        assert_eq!(parsed, AccountId::new_multisig(policy));
+        assert_eq!(parsed.class(), AccountClass::Multisig);
     }
     #[test]
     fn account_subject_id_is_domainless() {
@@ -1687,7 +1681,7 @@ mod json_tests {
         let expected = format!("\"{i105}\"");
         assert_eq!(json, expected);
         let decoded: AccountId = norito::json::from_json(&json).expect("deserialize account id");
-        assert_eq!(decoded.controller(), id.controller());
+        assert_eq!(decoded, id);
 
         let map = std::collections::BTreeMap::from([(id.clone(), 7_u8)]);
         let expected_map = format!("{{\"{i105}\":7}}");
