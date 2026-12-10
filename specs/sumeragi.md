@@ -2182,9 +2182,58 @@ Consequence (liveness): the block of every PrepareQC is durably held by ≥ `q �
 members until its height is applied, and every committed block is held by them until its height is
 durably in their block stores. Bodies must not be deleted merely because a newer Prepare
 replaced an earlier local record: an older valid PrepareQC may still arrive and require that
-body. The production store has a finite 1 GiB cap and fails closed on exhaustion. An unbounded
-sequence of uncommitted views can exhaust it; safe earlier reclamation requires an additional
-availability proof and is not implemented. This limitation never authorizes an empty block.
+body. The production store has a finite 1 GiB cap (`BodyLimits::max_bytes`) and fails closed on
+exhaustion. This limitation never authorizes an empty block.
+
+**Body store bound (open defect; the rules below are designed, not implemented).**
+
+1. *What is exposed now.* Every failed view of one height may leave one fresh body of up to
+   `max_block_bytes` in the store of every member that accepted its proposal, until the height is
+   applied. No faulty member is needed: under asynchrony an honest leader's proposal can reach
+   members that then fail to form a quorum, view after view. At the defaults (1 GiB cap, 16 MiB
+   blocks) 64 such views at one height fill the store; the next `StoreBody` fails like a full
+   disk, is retried forever, and holds every later safety record behind it (O2), so the member
+   stops signing. It does not recover: `CommitBlock`, whose apply would prune the store, waits
+   behind the same records (§12.3 O2).
+2. *Why no rule bounds the store under the present certificate rules.* For a body `b` that
+   `f + 1` honest members stored and Prepare-voted at view `y`, the `f` faulty members can form
+   `PrepareQC(b, y)` with their own votes and withhold it. An honest member that did not see it
+   cannot tell it from "no certificate exists". Revealed later as a TC's `max hq`, the TC rule
+   (§7.3) makes every later proposal re-propose `b`, which only members that stored it can serve.
+   So a rule that deletes a voted, uncertified body before its height applies can lose every
+   honest copy of a body the protocol later requires (a permanent stall of that height; safety is
+   unaffected), and a rule that keeps all of them needs storage linear in the number of failed
+   views. Restoring a voter-side lock check would avoid this but is rejected for liveness (§7.3).
+3. *Rule R, sound reclamation.* Let `y(b)` be the highest view at which this member stored or
+   Prepare-voted `b` (its stored view, raised by its recorded Prepare vote for `b`). `b` may be
+   deleted before its height applies when (i) it is not the block of `high_pqc`, of
+   `high_tc.high_pqc`, of the held or recorded proposal, or of `pending_apply`, and (ii) the
+   member holds verified timeouts or TC entries of the current height from `q` distinct signers
+   whose `hq > y(b)`. Proof: those `q` statements include at least `f + 1` honest signers whose
+   locks exceed `y(b)` and never decrease; every later TC at a view above theirs shares an honest
+   signer with them (`2q − n ≥ f + 1`), so its `max hq > y(b)` and no certificate at or below
+   `y(b)` can again justify a re-proposal. If `b` is certified at some `z > y(b)`, its voters at
+   `z` keep it under the same rule. A committed block is never deleted: its `≥ q − f` honest
+   committers hold it as `high_pqc`, and every later `PrepareQC` of its height is for it. Rule R
+   reclaims everything below a certificate that a quorum has seen; it cannot reclaim bodies of
+   views in which no certificate formed, by point 2.
+4. *Eviction at the cap.* When a body would exceed the cap after rule R, delete unprotected
+   bodies (protection as in rule R (i)) in increasing `y(b)`, then height, then hash, until it
+   fits, and never stop. The exposure that remains: once every honest voter of `b` evicted it, a
+   faulty minority that withheld `PrepareQC(b, y)` can reveal it after GST and stall that height
+   permanently. Abstaining instead of evicting is worse: when `q` honest members are full and no
+   certificate exists at the height, no fresh body can be certified, without any faulty member.
+5. *Complete fix, a baseline protocol extension (designed, not reviewed or modelled).* A member
+   that cannot obtain the body of `TC.high_pqc` within `fetch_retry`, or that sees `f + 1` valid
+   statements for it, signs `Unavailable(h, block_hash)` and from then on never Prepare- or
+   Commit-votes that block at `h`; the safety record holds the statement before it leaves (O2).
+   `q` statements form `UC(h, block_hash)`, and a fresh proposal justified by `TC(w)` together with
+   `UC(h, TC(w).high_pqc.block_hash)` is valid. Safety: a committed block has `≥ q − f` honest
+   committers that hold it and never sign for it, and every `q` signers intersect them in an
+   honest member; a block with a `UC` is never committed later, since its `q` signers never vote
+   for it and every quorum intersects them in an honest member. Liveness after GST: either some
+   honest member serves the body, or every honest member signs (directly or after `f + 1`
+   statements) and the `UC` forms. With rule R and eviction this bounds the store by its cap.
 
 **Persist-before-send (O2).** No externally visible effect of anything a node does after a
 `PersistSafety` may exist outside the node until that record is durable: no message, no
@@ -2624,7 +2673,7 @@ turns in exchange for no absence records in headers.
 | application-control ingress | one timestamp per current member; driver one pending 2048-byte partial per sender | bounded cadence; obsolete source or halt clears |
 | certificates | `high_pqc`, `high_tc`, `tip.commit_qc`; `cert_cache` ≤ `4n` digests (LRU) | replaced monotonically / LRU / on commit |
 | block bodies in memory | ≤ 6: current proposal, `high_pqc`'s, `high_tc.high_pqc`'s, 2 `pending_apply`, 1 in flight | `advance_to` keeps only `high_pqc`'s, `high_tc.high_pqc`'s and `pending_apply`'s; height entry keeps only `pending_apply`'s (all reloadable from the body store) |
-| body store (driver, disk) | finite configured capacity (production default 1 GiB), fail closed if exhausted; no unproved early deletion | when the height is applied |
+| body store (driver, disk) | finite configured capacity (production default 1 GiB), fail closed if exhausted (the member stops signing, §7.4 body store bound); no early deletion | when the height is applied |
 | `exec` entries | one per body in memory, plus `tip.exec_req` | at every `DiscardExecution` not keeping them (view change, commit); all on height entry except `tip.exec_req` (cleared by its answer) |
 | probe table | ≤ `n` member keys of `C_{tip.height+2}` | entries of other keys at height entry; all when the key is anchored |
 | keys (configured and retired) and their records | one per key with an installation-log entry for `I`; records ≤ ~3 KB each on disk (§7.4 Keys) | never: retired records are kept |
@@ -2636,7 +2685,7 @@ turns in exchange for no absence records in headers.
 | evidence dedup set (`reported`) | ≤ `3 views × (3n + 1)` keys | with the vote pools' window; all on height entry (evidence itself is emitted immediately) |
 
 No in-memory structure grows with the number of views, with time, or with message volume; the
-only on-disk structure that does is the body store, by one header-sized body per failed view until
+only on-disk structure that does is the body store, by one body of up to `max_block_bytes` per failed view until
 the height is applied. Messages for
 heights `> h` (other than those listed in §6.1) and views outside the window are dropped, not
 queued; rebroadcast re-delivers the current state later.
@@ -5269,8 +5318,10 @@ of `handle` with arbitrary events (no panic, O-MEM holds).
 2. **Crashed-leader cost and durable availability.** `payload_retry_interval` is 5 s and never
    creates a block. Queue-independent view-0 grace still costs 7.2 s at the defaults before
    replacing a crashed leader. Durable bodies are retained through their height's apply;
-   reclaiming earlier under prolonged uncommitted view churn needs a reviewed availability
-   proof, because a withheld PrepareQC can later require an older body.
+   prolonged uncommitted view churn at one height fills the store and stops the member. §7.4
+   (body store bound) states why no deletion rule is sound under the present certificate
+   rules, the sound reclamation rule R, eviction at the cap and the remaining exposure, and the
+   unavailability certificate that would close it; none of them is implemented.
 3. **Predictable schedule.** Leaders and proxy tails are a round-robin over a per-committee
    permutation, so they are known ahead of time. This removes seed grinding and gives slot
    fairness (§2.1), but lets an attacker aim a DoS at upcoming leaders; the cost of that is bounded by
