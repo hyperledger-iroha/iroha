@@ -2531,12 +2531,6 @@ front of the `Prune` of its height.
      A statement signed by a holder is not attributable (holding is local), so there is no
      evidence.
 
-7. *Why the earlier certificate was wrong (reviewer findings F2, F3).*
-   - The earlier design had no view in the statement. A member signed it if it could not fetch the
-     body, *or if it saw `f + 1` statements*. A signer never voted for the block at that height
-     again, and the safety proof assumed that committers hold the block.
-   - F2, unsafe: the amplification lets holders sign, and a committer need not hold the block. With
-     `n = 4` (A, B and C honest, F faulty):
    *Safety of points 4–6 together (re-review finding N8: the arguments of points 4, 5 and 6 each
    assumed the others).* Let `c` commit at view `v` of height `h`, and let `V` be the honest
    Prepare voters of the committing `PrepareQC(c, v)`, so `|V| ≥ q − f ≥ f + 1`; each stored `c`
@@ -2563,6 +2557,12 @@ front of the `Prune` of its height.
    So no violation occurs: every member of `V` holds `c` until it applies `h`, no `UC(h, u, c)`
    exists, and every PrepareQC of height `h` at a view `≥ v` is for `c`.
 
+7. *Why the earlier certificate was wrong (reviewer findings F2, F3).*
+   - The earlier design had no view in the statement. A member signed it if it could not fetch the
+     body, *or if it saw `f + 1` statements*. A signer never voted for the block at that height
+     again, and the safety proof assumed that committers hold the block.
+   - F2, unsafe: the amplification lets holders sign, and a committer need not hold the block. With
+     `n = 4` (A, B and C honest, F faulty):
      1. A and B store `b` and vote for it at `v`.
      2. F forms `PrepareQC(b, v)` and gives it to A and C only.
      3. A, C and F Commit-vote, and F withholds the CommitQC.
