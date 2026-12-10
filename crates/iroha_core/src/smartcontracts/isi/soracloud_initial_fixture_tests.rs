@@ -102,7 +102,7 @@ fn soracloud_provenance_rejects_multisig_authority_without_panicking() {
     let policy =
         iroha_data_model::account::MultisigPolicy::new(1, vec![member]).expect("multisig policy");
     let authority = AccountId::new_multisig(policy);
-    let error = single_signatory_authority(&authority)
+    let error = provenance_signer_binds(&authority, member_key.public_key())
         .expect_err("multisig authority must fail provenance admission");
     assert!(
         matches!(
@@ -113,6 +113,10 @@ fn soracloud_provenance_rejects_multisig_authority_without_panicking() {
         ),
         "unexpected multisig provenance rejection: {error:?}"
     );
+    let single = AccountId::new(member_key.public_key().clone());
+    assert!(provenance_signer_binds(&single, member_key.public_key()).unwrap());
+    let other = checked_keypair();
+    assert!(!provenance_signer_binds(&single, other.public_key()).unwrap());
 }
 fn seed_domain_name_lease_tx(
     state_transaction: &mut StateTransaction<'_, '_>,

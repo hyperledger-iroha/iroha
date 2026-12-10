@@ -8,7 +8,7 @@
 use crate::state::WorldReadOnly;
 use iroha_crypto::{Hash, HashOf, PublicKey};
 use iroha_data_model::{
-    account::{AccountId, rekey::AccountAliasDomain},
+    account::{AccountClass, AccountId, rekey::AccountAliasDomain},
     nexus::{AssetPermissionManifest, DataSpaceCatalog, UniversalAccountId},
 };
 use iroha_model_base::domain::DomainId;
@@ -43,6 +43,12 @@ pub enum AxtIssuerResolutionError {
     /// V1 handles require one unambiguous signature-verification key.
     #[error("AXT issuer account must use a single-signature controller")]
     MultisigIssuer,
+    /// A protocol account has no signing key.
+    #[error("AXT issuer account is a protocol account without a signing key")]
+    ProtocolIssuer,
+    /// The single-key issuer's key has not been revealed to the committed state.
+    #[error("AXT issuer account key is not recorded")]
+    IssuerControllerUnrevealed,
 }
 /// Exact committed issuer identity and verification key for one AXT policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +67,9 @@ pub struct AxtIssuerBinding {
 /// # Errors
 ///
 /// Fails closed for zero/missing/ambiguous manifests, stale indexes, absent
-/// dataspace bindings, and multisignature controllers.
+/// dataspace bindings, multisignature and protocol issuers, and a single-key issuer whose key
+/// is not recorded. The key comes from the controller lookup, never from the account ID
+/// (`specs/account_id_commitment.md` section 7.1).
 pub fn resolve_axt_issuer_binding(
     world: &(impl WorldReadOnly + ?Sized),
     dataspace: DataSpaceId,
@@ -111,10 +119,16 @@ pub fn resolve_axt_issuer_binding(
     if !is_bound {
         return Err(AxtIssuerResolutionError::MissingDataspaceBinding);
     }
-    let public_key = account
-        .try_signatory()
-        .cloned()
-        .ok_or(AxtIssuerResolutionError::MultisigIssuer)?;
+    let public_key = match account.class() {
+        AccountClass::SingleKey => world
+            .account_controller(account)
+            .ok_or(AxtIssuerResolutionError::IssuerControllerUnrevealed)?
+            .single_signatory()
+            .cloned()
+            .ok_or(AxtIssuerResolutionError::IdentityIndexMismatch)?,
+        AccountClass::Multisig => return Err(AxtIssuerResolutionError::MultisigIssuer),
+        AccountClass::Protocol => return Err(AxtIssuerResolutionError::ProtocolIssuer),
+    };
     Ok(AxtIssuerBinding {
         issuer: uaid,
         public_key,
@@ -527,7 +541,7 @@ mod tests {
     use super::*;
     use crate::state::World;
     use base64::Engine as _;
-    use iroha_crypto::Hash;
+    use iroha_crypto::{Hash, KeyPair};
     use iroha_data_model::nexus::ManifestVersion;
     use iroha_data_model::{account::Account, domain::Domain, prelude::*};
     use iroha_test_samples::gen_account_in;
@@ -706,8 +720,24 @@ mod tests {
         dataspace: DataSpaceId,
         with_manifest: bool,
         manifest_active: bool,
-    ) -> (World, AccountId) {
-        let (authority, _) = gen_account_in("wonderland");
+    ) -> (World, AccountId, KeyPair) {
+        let (authority, keypair) = gen_account_in("wonderland");
+        let world = world_with_uaid_account(
+            authority.clone(),
+            uaid,
+            dataspace,
+            with_manifest,
+            manifest_active,
+        );
+        (world, authority, keypair)
+    }
+    fn world_with_uaid_account(
+        authority: AccountId,
+        uaid: UniversalAccountId,
+        dataspace: DataSpaceId,
+        with_manifest: bool,
+        manifest_active: bool,
+    ) -> World {
         let domain_id: DomainId =
             DomainId::try_new("wonderland", "universal").expect("static domain id");
         let domain = Domain::new(domain_id.clone()).build(&authority);
@@ -739,7 +769,7 @@ mod tests {
                 world.uaid_dataspaces.insert(uaid, bindings);
             }
         }
-        (world, authority)
+        world
     }
     fn active_manifest_root(
         world: &World,
@@ -759,16 +789,13 @@ mod tests {
     fn axt_issuer_resolution_uses_only_consistent_committed_identity() {
         let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::axt-issuer"));
         let dataspace = DataSpaceId::new(31);
-        let (world, authority) = world_with_uaid(uaid, dataspace, true, true);
+        let (world, authority, keypair) = world_with_uaid(uaid, dataspace, true, true);
         let root = active_manifest_root(&world, uaid, dataspace);
         assert_eq!(
             resolve_axt_issuer_binding(&world.view(), dataspace, root),
             Ok(AxtIssuerBinding {
                 issuer: uaid,
-                public_key: authority
-                    .try_signatory()
-                    .expect("single-key fixture account")
-                    .clone(),
+                public_key: keypair.public_key().clone(),
             })
         );
         let mut accounts = world.accounts.block();
@@ -783,10 +810,34 @@ mod tests {
         );
     }
     #[test]
+    fn axt_issuer_resolution_refuses_a_multisig_issuer_by_class() {
+        // TODO(account-id cutover): add the protocol issuer (`ProtocolIssuer`); until then a
+        // protocol ID is a single-key ID over its derived key and reports `SingleKey`.
+        let dataspace = DataSpaceId::new(33);
+        let (_, keypair) = gen_account_in("wonderland");
+        let multisig = AccountId::new_multisig(
+            iroha_data_model::account::MultisigPolicy::new(
+                1,
+                vec![
+                    iroha_data_model::account::MultisigMember::new(keypair.public_key().clone(), 1)
+                        .expect("member"),
+                ],
+            )
+            .expect("policy"),
+        );
+        let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::axt-multisig-issuer"));
+        let world = world_with_uaid_account(multisig, uaid, dataspace, true, true);
+        let root = active_manifest_root(&world, uaid, dataspace);
+        assert_eq!(
+            resolve_axt_issuer_binding(&world.view(), dataspace, root),
+            Err(AxtIssuerResolutionError::MultisigIssuer)
+        );
+    }
+    #[test]
     fn axt_issuer_resolution_rejects_missing_dataspace_binding() {
         let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::axt-unbound"));
         let dataspace = DataSpaceId::new(32);
-        let (world, _) = world_with_uaid(uaid, dataspace, true, true);
+        let (world, _, _) = world_with_uaid(uaid, dataspace, true, true);
         let root = active_manifest_root(&world, uaid, dataspace);
         let mut bindings = world.uaid_dataspaces.block();
         bindings.remove(uaid);
@@ -800,7 +851,7 @@ mod tests {
     fn lane_identity_metadata_rejects_missing_dataspace_binding() {
         let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::lane-helper-missing"));
         let dataspace = DataSpaceId::new(17);
-        let (world, authority) = world_with_uaid(uaid, dataspace, false, true);
+        let (world, authority, _) = world_with_uaid(uaid, dataspace, false, true);
         let world_view = world.view();
         let err = extract_lane_identity_metadata(&world_view, &authority, dataspace)
             .expect_err("UAID routing must require a dataspace binding");
@@ -813,7 +864,7 @@ mod tests {
     fn lane_identity_metadata_rejects_inactive_target_manifest() {
         let uaid = UniversalAccountId::from_hash(Hash::new(b"uaid::lane-helper-inactive"));
         let dataspace = DataSpaceId::new(23);
-        let (world, authority) = world_with_uaid(uaid, dataspace, true, false);
+        let (world, authority, _) = world_with_uaid(uaid, dataspace, true, false);
         let world_view = world.view();
         let err = extract_lane_identity_metadata(&world_view, &authority, dataspace)
             .expect_err("inactive target manifest must be rejected");
