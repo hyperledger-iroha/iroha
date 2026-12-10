@@ -1,7 +1,7 @@
 //! Public preparation tests use native signed genesis fixtures and owner-controlled ancestor custody.
 
 use super::*;
-use iroha_crypto::HashOf;
+use iroha_crypto::{HashOf, KeyPair};
 use iroha_data_model::parameter::system::SumeragiConsensusMode;
 
 use crate::deployment_genesis_fixture::{Fixture, fixture_staking_policy, key};
@@ -167,7 +167,115 @@ fn rejects_noncanonical_identity_and_non_ed25519_canary() {
         .contains("must use Ed25519")
     );
     assert!(canonical_public_key(b"not-a-key\n").is_err());
-    assert!(canonical_line(&vec![b'a'; 1025]).is_err());
+    assert!(canonical_line(&vec![b'a'; 1025], MAX_NETWORK_ID_LINE_BYTES).is_err());
+}
+
+/// The genesis key line Kagami writes by default (ML-DSA-65) and an ML-DSA-87 one exceed the
+/// short-identity bound that once applied to every public-key file.
+fn ml_dsa_key_lines() -> [(KeyPair, Vec<u8>); 2] {
+    [(Algorithm::MlDsa, 3_913), (Algorithm::MlDsa87, 5_193)].map(|(algorithm, length)| {
+        let pair = key(105, algorithm);
+        let text = line(pair.public_key());
+        assert_eq!(text.len(), length, "{algorithm:?} key line");
+        assert!(text.len() as u64 > MAX_NETWORK_ID_LINE_BYTES);
+        (pair, text)
+    })
+}
+
+#[test]
+fn public_key_line_bound_holds_the_longest_key_text_of_every_algorithm() {
+    for &algorithm in Algorithm::ALL {
+        let Ok(pair) = KeyPair::try_from_seed(vec![7; 32], algorithm)
+            .or_else(|_| KeyPair::try_random_with_algorithm(algorithm))
+        else {
+            continue;
+        };
+        let text = line(pair.public_key());
+        let (_, payload) = pair.public_key().try_to_bytes().unwrap();
+        // The multihash header holds the algorithm code (Aigis-Sig2-SM3's takes four varint
+        // bytes) and the payload length; the bound allows any code and the longest payload.
+        let header = text.len() - 1 - 2 * payload.len();
+        assert!(
+            header as u64
+                <= 2 * (varint_bytes(u64::MAX)
+                    + varint_bytes(iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES as u64)),
+            "{algorithm:?} header"
+        );
+        assert!(payload.len() <= iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES);
+        assert!(text.len() as u64 <= MAX_PUBLIC_KEY_LINE_BYTES);
+    }
+    for (pair, text) in ml_dsa_key_lines() {
+        assert_eq!(&canonical_public_key(&text).unwrap(), pair.public_key());
+    }
+    assert!(canonical_public_key(&vec![b'A'; MAX_PUBLIC_KEY_LINE_BYTES as usize + 1]).is_err());
+    assert_eq!(
+        [0, 0x7f, 0x80, 0x3fff, 0x4000, 0x30_0011, u64::MAX].map(varint_bytes),
+        [1, 1, 2, 2, 3, 4, 10]
+    );
+    assert_eq!(MAX_PUBLIC_KEY_LINE_BYTES, 2 * (10 + 2 + 8_258) + 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn ml_dsa_genesis_keys_pass_the_bound_and_longer_key_files_are_refused() {
+    let temp = private_custody_test_dir("taira-public-inputs-ml-dsa-");
+    let fixture = Fixture::seated();
+    for (index, (pair, text)) in ml_dsa_key_lines().into_iter().enumerate() {
+        let root = temp.path().join(format!("case-{index}"));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let args = fixture.write(&root);
+        // The key is read and parsed; the fixture genesis is signed by another key, so
+        // preparation stops at the signature check and publishes nothing.
+        fs::write(args.localnet_dir.join("genesis.public_key"), &text).unwrap();
+        let error = format!("{:#}", prepare(&args, &mut Vec::new()).unwrap_err());
+        assert!(
+            error.contains("generated signed genesis failed native identity validation"),
+            "{:?}: {error}",
+            pair.algorithm()
+        );
+        // A canary key reaches its algorithm rule instead of the size bound.
+        fs::write(
+            args.localnet_dir.join("genesis.public_key"),
+            line(fixture.genesis.public_key()),
+        )
+        .unwrap();
+        fs::write(args.canary_public_key.as_ref().unwrap(), &text).unwrap();
+        let error = format!("{:#}", prepare(&args, &mut Vec::new()).unwrap_err());
+        assert!(
+            error.contains("canary public key must use Ed25519"),
+            "{error}"
+        );
+        assert!(!args.output_dir.exists());
+    }
+    let root = temp.path().join("over-limit");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let args = fixture.write(&root);
+    let oversized = vec![b'A'; MAX_PUBLIC_KEY_LINE_BYTES as usize + 1];
+    fs::write(args.localnet_dir.join("genesis.public_key"), &oversized).unwrap();
+    let error = format!("{:#}", prepare(&args, &mut Vec::new()).unwrap_err());
+    assert!(
+        error.contains(&format!(
+            "public reset input exceeds the {MAX_PUBLIC_KEY_LINE_BYTES}-byte V1 limit"
+        )),
+        "{error}"
+    );
+    let oversized = vec![b'A'; MAX_NETWORK_ID_LINE_BYTES as usize + 1];
+    fs::write(
+        args.localnet_dir.join("genesis.public_key"),
+        line(fixture.genesis.public_key()),
+    )
+    .unwrap();
+    fs::write(args.localnet_dir.join("genesis.expected_hash"), &oversized).unwrap();
+    let error = format!("{:#}", prepare(&args, &mut Vec::new()).unwrap_err());
+    assert!(
+        error.contains(&format!(
+            "public reset input exceeds the {MAX_NETWORK_ID_LINE_BYTES}-byte V1 limit"
+        )),
+        "{error}"
+    );
+    assert!(!args.output_dir.exists());
 }
 
 #[cfg(unix)]

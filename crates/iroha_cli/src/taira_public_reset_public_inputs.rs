@@ -12,7 +12,29 @@ use iroha_data_model::NetworkId;
 
 const SCHEMA: &str = "iroha.taira.public-reset.public-inputs.v1";
 const MAX_GENESIS_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_IDENTITY_BYTES: u64 = 1024;
+/// Bound of the one-line `NetworkId` file `genesis.expected_hash`, a short identity: its
+/// canonical text is `hash:`, 64 hexadecimal digits and a checksum (74 bytes).
+const MAX_NETWORK_ID_LINE_BYTES: u64 = 1024;
+/// Bound of a one-line public-key file (`genesis.public_key` and the canary key): the longest
+/// canonical public-key text and its newline. The text is bare multihash hexadecimal: the
+/// algorithm code as a `u64` varint, the payload length as a varint, and the payload, which is at
+/// most [`iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES`] for every algorithm. Kagami writes an
+/// ML-DSA-65 genesis key by default (3,913 bytes with the newline); an ML-DSA-87 key takes 5,193.
+const MAX_PUBLIC_KEY_LINE_BYTES: u64 = 2
+    * (varint_bytes(u64::MAX)
+        + varint_bytes(iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES as u64)
+        + iroha_crypto::MAX_PUBLIC_KEY_PAYLOAD_BYTES as u64)
+    + 1;
+
+/// Bytes of the unsigned LEB128 varint of `value`, as multihash writes it.
+const fn varint_bytes(mut value: u64) -> u64 {
+    let mut bytes = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        bytes += 1;
+    }
+    bytes
+}
 const OUTPUT_FILES: [&str; 6] = [
     "genesis.signed.nrt",
     "nexus-amx-context.v1.bin",
@@ -68,9 +90,9 @@ fn require(condition: bool, message: &'static str) -> Result<()> {
     Ok(())
 }
 
-fn canonical_line(bytes: &[u8]) -> Result<&str> {
+fn canonical_line(bytes: &[u8], maximum: u64) -> Result<&str> {
     require(
-        !bytes.is_empty() && bytes.len() as u64 <= MAX_IDENTITY_BYTES,
+        !bytes.is_empty() && bytes.len() as u64 <= maximum,
         "public identity text is empty or exceeds its bound",
     )?;
     let text = std::str::from_utf8(bytes).wrap_err("public identity text is not UTF-8")?;
@@ -85,7 +107,7 @@ fn canonical_line(bytes: &[u8]) -> Result<&str> {
 }
 
 fn canonical_public_key(bytes: &[u8]) -> Result<PublicKey> {
-    let value = canonical_line(bytes)?;
+    let value = canonical_line(bytes, MAX_PUBLIC_KEY_LINE_BYTES)?;
     let key: PublicKey = value.parse().wrap_err("invalid native public key")?;
     require(
         key.to_string() == value,
@@ -107,7 +129,7 @@ fn derive(
         !wire.is_empty() && wire.len() as u64 <= MAX_GENESIS_BYTES,
         "signed genesis is empty or exceeds its byte bound",
     )?;
-    let network_text = canonical_line(network_bytes)?;
+    let network_text = canonical_line(network_bytes, MAX_NETWORK_ID_LINE_BYTES)?;
     let network: NetworkId = network_text.parse().wrap_err("invalid checked NetworkId")?;
     require(
         network.to_string() == network_text,
@@ -283,11 +305,11 @@ pub(super) fn prepare(args: &PreparePublicInputs, output: &mut impl Write) -> Re
         ),
         (
             args.localnet_dir.join("genesis.expected_hash"),
-            MAX_IDENTITY_BYTES,
+            MAX_NETWORK_ID_LINE_BYTES,
         ),
         (
             args.localnet_dir.join("genesis.public_key"),
-            MAX_IDENTITY_BYTES,
+            MAX_PUBLIC_KEY_LINE_BYTES,
         ),
         (args.localnet_dir.join("genesis.json"), MAX_JSON_BYTES),
         (
@@ -299,7 +321,7 @@ pub(super) fn prepare(args: &PreparePublicInputs, output: &mut impl Write) -> Re
     }
     let (canary_bytes, draft_request) = match (&args.canary_public_key, &args.intent) {
         (Some(path), None) => {
-            let input = public_file(path, MAX_IDENTITY_BYTES)?;
+            let input = public_file(path, MAX_PUBLIC_KEY_LINE_BYTES)?;
             let bytes = input.1.clone();
             retained.push(input);
             (bytes, None)
