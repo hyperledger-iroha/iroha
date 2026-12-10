@@ -143,7 +143,9 @@ demoted, and it is demoted once it fails a turn under load).
 ## 5. TC intake order (§6.7 rules 0–1)
 
 The rate limit and the order of the drops are [local]. Dropping a TC of view `u64::MAX` is
-[consensus]: it decides whether a proposal justified by such a TC is valid.
+[local] as well: it decides no validity, because a proposal justified by such a TC is already a
+signed defect of its proposer (§6.2 step 3, below). It is still state-visible, so Makoto drops the
+same TCs: a TC of that view changes neither `high_tc` nor the lock.
 
 For a TC from the wire or from a peer's `Status` (TCs carried in a `Status` are rate-limited in
 exactly the same way), in this order:

@@ -2305,7 +2305,14 @@ its height is applied, unless one of those rules deleted it at all of them; a co
 is (points 4 and 5). Bodies are never deleted merely because a newer Prepare replaced an earlier
 local record: an older valid PrepareQC may still arrive and require that body.
 
-The production store has a finite 1 GiB cap (`BodyLimits::max_bytes`). A body that does not fit is
+The production store has a finite 1 GiB cap (`BodyLimits::max_bytes`). After GST at most `f` views of
+a height fail (their leaders are faulty), each leaving one fresh body, the current view adds one, and
+the protected set `Π` below holds at most `5 + p` bodies, where `p` is the number of heights in
+`pending_apply`. The cap must therefore satisfy `max_bytes ≥ (f + 1 + 5 + p)·max_block_bytes`, or
+an honest member can be full at a height after GST with every member honest but its leaders. At the
+defaults (1 GiB, 16 MiB, so 64 blocks) and the largest admitted committee (`f = 10`) this leaves
+room for `p ≤ 48`; a committee with `f ≥ 64` would need a larger cap, scaled with `f`
+(re-review finding N7). A body that does not fit is
 refused (`StorageFull` with the store's own `BodyCapacityRefusal` marker):
 - the refusal is final for that write, and the persistence queue holds nothing behind it;
 - the driver reports `LocalFault(BodyStoreFull{height, block_hash})` and abstains on that block as
@@ -2357,8 +2364,11 @@ front of the `Prune` of its height.
    (a) persist `y(b)` with the body, raise-only, durable before any Prepare for `b` at that view
        leaves (the body write precedes the record, O2);
    (b) after a restart, set `y(b) := max(origin_view(b), V_rec)` for every body of the record's
-       height. `V_rec` is the highest view named in the restored record: `proposal.view`,
-       `prepare.view`, `timeout.view`, `lock.view` and `high_tc.view + 1`.
+       height, and `y(b) := origin_view(b)` for every body above it (the record names no view of
+       a later height, and the member can have Prepare-voted such a body only after a record
+       write at its height, which a restart before that write never saw). `V_rec` is the highest
+       view named in the restored record: `proposal.view`, `prepare.view`, `timeout.view`,
+       `lock.view` and `high_tc.view + 1`.
 
    (b) is an upper bound for every view at which the member Prepare-voted `b`: that reservation was
    durable before the vote left, and later record writes at the height only raise these views. It
@@ -2370,20 +2380,19 @@ front of the `Prune` of its height.
    a body that its voters later need. Schedule F4 of point 8 does this.
 
 4. *Rule R: reclamation below a quorum's locks.* Delete a body `b` of the current height `h` before
-   `h` is applied when both hold:
+   `h` is applied when all three hold:
    - `b ∉ Π`;
    - the member holds verified statements of height `h` from `q` distinct signers whose `hq` views
-     exceed `y(b)`.
+     exceed `y(b)`;
+   - the member's own `high_pqc` is of height `h` at a view above `y(b)` (re-review finding N8: the
+     safety argument below uses the certificate the member adopted, and statements carried by
+     timeouts alone do not make it adopt one).
 
    A statement is either a timeout of height `h` (its `hq`) or an entry of a verified TC of height
    `h` (its signed `hq` view). The TC's `high_pqc` is the maximum of its entries, and the member
    adopts it (§6.7). Rule R does not depend on point 6, and its effects are local.
-   - *No committed block is deleted before it is applied.* Let `c` commit at view `v`. By Lemma 1
-     and the Theorem of §7.5, every PrepareQC of height `h` at a view `≥ v` is for `c`. Suppose a
-     member that Prepare-voted `c` at `v` deletes it. Then `y(c) ≥ v`, and the member holds
-     statements above `y(c)`. It therefore adopted a PrepareQC above `v`, which is for `c`, so
-     `c ∈ Π`, a contradiction. Hence every one of the `≥ f + 1` honest Prepare voters of the
-     committing PrepareQC holds `c` until it applies `h`.
+   - *No committed block is deleted before it is applied:* the deletion case of the argument after
+     point 6.
    - *No forced body is lost for more than finitely many views.* Let `z*` be the highest view of a
      PrepareQC for `b` at `h`. Its `≥ f + 1` honest voters each have `y(b) ≥ z*`.
      - Suppose each of them, `X`, deleted `b`. `X` held statements from `q` signers with
@@ -2404,21 +2413,20 @@ front of the `Prune` of its height.
 5. *Eviction at a TC: bounded, with an exposure.* When a body does not fit after Rule R, delete
    bodies `b ∉ Π` with `y(b) ≤ high_tc.view`, in increasing `y(b)`, then height, then hash, until it
    fits. If it still does not fit, refuse it (body durability above). The store then holds at most
-   the protected bodies (six blocks) and the bodies stored at views above the highest held TC.
-   - *No committed block is evicted before it is applied.* Let `c` commit at `v`, and let `X` be an
-     honest Prepare voter at `v`, so `y_X(c) ≥ v`. By Lemma 3 and the Theorem of §7.5, every TC of
-     `h` at a view `≥ v` has a `high_pqc` for `c`, and `X` adopts it when it accepts such a TC
-     (§6.7 rule 3). So once `X` holds a TC of a view `≥ v`, `c ∈ Π` through `high_pqc`. Each of
-     the two conditions of the rule keeps `c` until then:
+   the protected bodies (five blocks and one per height in `pending_apply`, which can hold several
+   heights) and the bodies stored at views above the highest held TC.
+   - *No committed block is evicted before it is applied:* the eviction case of the argument after
+     point 6, which uses the following. Let `c` commit at `v`, and let `X` be an honest Prepare
+     voter at `v`, so `y_X(c) ≥ v`. Once `X` holds a TC of a view `≥ v`, its `high_pqc` is for `c`
+     and `X` adopted it (§6.7 rule 3), so `c ∈ Π` through `high_pqc`. Each of the two conditions
+     of the rule keeps `c` until then:
      - The TC bound: evicting `c` needs a held TC of view `w ≥ y_X(c) ≥ v`.
      - The recorded Prepare in `Π`: `X`'s recorded Prepare stays `(v, c)` until `X` Prepare-votes
        at a later view `u`. That needs a proposal justified by `TC(u − 1)`, with `u − 1 ≥ v`, which
        `X` accepts first (§6.2 step 3).
 
      After a restart the same holds: the record's lock is at least its `high_tc.high_pqc`,
-     because §6.7 rule 3 precedes the write. Hence, as with Rule R, all `≥ f + 1` honest Prepare
-     voters of a committing PrepareQC hold the block until they apply its height. Agreement is
-     unaffected.
+     because §6.7 rule 3 precedes the write. Agreement is unaffected.
 
      Either condition alone suffices, and the model checks each alone (point 8). Without both, a
      member can evict `c` before it accepts the TC (a body for another purpose arrives first),
@@ -2449,9 +2457,26 @@ front of the `Prune` of its height.
      - it is in round `(h, w + 1)`;
      - it holds a verified `TC(h, w)` whose `high_pqc` names `bh`;
      - it holds no copy of `bh`'s body when it signs;
-     - its acquisition of `bh` has run for `unavailable_wait` in that view. This is a local timer.
-       `f + 1` valid statements for `(h, w, bh)` from other members may end the wait early, but
-       they never let a holder sign.
+     - its acquisition of `bh` in that view has asked every member of `C_h` and has run for
+       `unavailable_wait`. This is a local timer. `f + 1` valid statements for `(h, w, bh)` from
+       other members may end the wait early, but they never let a holder sign, nor a member that
+       has not yet asked every member of `C_h`.
+   - **Acquisition before a statement (re-review finding N2).** The present fetch asks only the
+     PrepareQC's signers, the leader and Status senders whose `proposal_hash` is `bh` (`want`,
+     §6.9), with no fallback to the other members. A sole honest holder that nobody asks then
+     blocks both the re-proposal and the certificate. At `n = 4` (A, B and C honest, F faulty, C
+     demoted for `h` by earlier naming, so it never leads there): at view `y` leader F sends a
+     fresh `b` to A, B and C, which store and vote it; F forms `PrepareQC(b, y)` from A, B and F,
+     leaving C's vote out, and withholds it. Before GST the TCs omit it, A and B Prepare-vote later
+     fresh blocks, and F fills their stores so that they evict `b` (point 5 allows it); C keeps
+     `b`. F reveals the certificate in its timeout at view `w`, so every later TC forces `b`. GST
+     arrives and F crashes. The leaders A and B ask only A, B and F and cannot re-propose; A and B
+     sign `Unavailable`, C as a holder cannot, and F is silent: two statements, fewer than `q`. C
+     never leads at `h`, so the height stalls for ever. The acquisition therefore asks in rounds
+     of doubling fan-out, one round per `fetch_retry`: the PrepareQC's signers first, then the
+     other members of `C_h` in canonical order, each round asking twice as many members not yet
+     asked. Every member of `C_h` has been asked after `⌈log2 n⌉` rounds, so
+     `unavailable_wait > ⌈log2 n⌉·fetch_retry + Δ` (the `+ Δ` lets the last answer arrive).
 
      The member sends the statement to `L(h, w + 1)` and to the other members. A signer may still
      fetch, store and Prepare-vote `bh` at view `w + 1`. The statement binds nothing beyond its view,
@@ -2465,20 +2490,16 @@ front of the `Prune` of its height.
      - The fresh-block header checks of §6.2 step 6 then apply.
      - A `UC` justifies nothing at any other view, and a `UC` for a block other than the one
        `TC(w)` names is invalid.
-   - **Safety.** Let `c` commit at view `v`, and take any `w ≥ v`.
-     - Each of the `≥ q − f` honest Prepare voters of the committing PrepareQC stored `c` before it
-       voted at `v`. It holds `c` until it applies `h` (points 4 and 5), and it can sign for
-       `(h, w, c)` only in round `(h, w + 1)`, after its vote, so it never signs.
-     - At most `(n − f) − (q − f) = n − q` honest members can therefore sign, and with the faulty
-       members at most `n − q + f < q` (because `2q − n ≥ f + 1`). So `UC(h, w, c)` does not exist.
-     - §7.5's Theorem then extends by one case: a fresh proposal at a view `u + 1 > v` needs
-       `UC(h, u, c)`, since by Lemma 3 `TC(u)` names `c`. That certificate does not exist, so every
-       PrepareQC at a view `≥ v` is still for `c`.
+   - **Safety.** Let `c` commit at view `v`. No `UC(h, w, c)` with `w ≥ v` exists, and every
+     PrepareQC at a view `≥ v` is still for `c`: case (ii) of the argument below. In short, the
+     `≥ q − f` honest Prepare voters of the committing PrepareQC hold `c` when they could sign, so
+     at most `n − q + f < q` members can sign (because `2q − n ≥ f + 1`).
    - **Liveness after GST.** Let `TC(w)` force `bh`, with an honest leader at `w + 1` and every
      honest member in round `(h, w + 1)` within `Δ`.
-     - If an honest member holds `bh`: every honest member obtains it within the fetch bound
-       (`unavailable_wait` exceeds that bound), stores it (`bh ∈ Π` through `high_tc`, so eviction
-       makes room), and votes. The re-proposal is certified exactly as without the certificate.
+     - If an honest member holds `bh`: every honest member asks it within `⌈log2 n⌉` rounds of the
+       acquisition and obtains `bh` within `Δ` of asking (`unavailable_wait` exceeds that bound),
+       stores it (`bh ∈ Π` through `high_tc`, so eviction makes room), and votes; no honest member
+       signs. The re-proposal is certified exactly as without the certificate.
      - If no honest member holds it: every honest member signs, and `n − f ≥ q` statements reach the
        leader, which proposes a fresh block justified by `TC(w)` and `UC(h, w, bh)`.
      - A faulty member can serve `bh` late in the view to some honest members, so that neither path
@@ -2489,8 +2510,23 @@ front of the `Prune` of its height.
      - the message, its preimage and their vectors;
      - the `UC` in `ProposalMessage` and `att_digest`;
      - the fresh-block branch of §6.2 step 6;
-     - the `unavailable_wait` parameter;
-     - the acquisition timer in the core.
+     - the `unavailable_wait` parameter, checked against `⌈log2 n⌉·fetch_retry + Δ`;
+     - the acquisition timer in the core, and the acquisition rounds above (every member of `C_h`,
+       signers first), which the present `want` lacks;
+     - (re-review finding N3(a)) the certificate in the safety record: `SafetyRecord.proposal` is
+       `(view, block_hash, Option<TimeoutCert>)`, with no certificate, so after a restart
+       `resend_recorded_proposal` would reuse a signature whose `att_digest` covered the
+       certificate and send the proposal without it. The record carries the certificate or its
+       digest, verified on restore, with a restart test;
+     - (re-review finding N3(b)) a branch on the certificate at every site that now takes
+       "`justify` has a `high_pqc`" to mean a re-proposal: the early return of `header_defect`;
+       `accept_proposal`, whose `expected = q.result` would make honest members compare the fresh
+       block's result with `bh`'s, raise `ExecutionMismatch` and never vote; `certified_results`
+       and the certified flag of `request_exec`; the TC branch of `propose()`; the certified test
+       of `send_proposal`; `try_repropose`; `after_body`; and §8.2 P4. Each gets a test;
+     - the model extension of finding N2 below (leader identity, demotion, stored but unvoted
+       copies), which finds the schedule above under the earlier acquisition and not under the
+       new one.
 
      A statement signed by a holder is not attributable (holding is local), so there is no
      evidence.
@@ -2501,6 +2537,32 @@ front of the `Prune` of its height.
      again, and the safety proof assumed that committers hold the block.
    - F2, unsafe: the amplification lets holders sign, and a committer need not hold the block. With
      `n = 4` (A, B and C honest, F faulty):
+   *Safety of points 4–6 together (re-review finding N8: the arguments of points 4, 5 and 6 each
+   assumed the others).* Let `c` commit at view `v` of height `h`, and let `V` be the honest
+   Prepare voters of the committing `PrepareQC(c, v)`, so `|V| ≥ q − f ≥ f + 1`; each stored `c`
+   before it voted, so `y_X(c) ≥ v` for `X ∈ V`. Call a *violation* any of: (i) a PrepareQC of
+   height `h` at a view `≥ v` for a block other than `c`; (ii) a `UC(h, u, c)` with `u ≥ v`; (iii)
+   a member of `V` deleting `c` by Rule R before it applies `h`; (iv) a member of `V` evicting `c`
+   before it applies `h`. Suppose a violation occurs, and take the first in real time (induction on
+   the order of events; equivalently on the view `w` at which it occurs).
+   - (i) A PrepareQC at view `u ≥ v` for `b ≠ c`: at `u = v` Lemma 1 excludes it. At `u > v`, by
+     the Theorem of §7.5, whose only case point 6 adds is a fresh proposal at a view `u' + 1`
+     justified by `TC(u')`, `v ≤ u' < u`, and `UC(h, u', c)` (by Lemma 3 and the absence of an
+     earlier (i), `TC(u')` names `c`), some `UC(h, u', c)` existed earlier: an earlier (ii).
+   - (ii) `UC(h, u, c)` needs `q` signers. At most `n − q` honest members are outside `V`, and with
+     the `f` faulty members `n − q + f < q`, so some `X ∈ V` signed, in round `(h, u + 1)`, after
+     its vote at `v`, while holding no copy of `c`. `X` stored `c` before voting, so it deleted or
+     evicted `c` earlier: an earlier (iii) or (iv).
+   - (iii) Rule R at `X ∈ V` needs `X`'s `high_pqc` at a view above `y_X(c) ≥ v`. That certificate
+     formed earlier, so it is for `c` (no earlier (i)), and `c ∈ Π_X`: Rule R does not apply.
+   - (iv) Eviction at `X ∈ V` needs a held TC of a view `w ≥ y_X(c) ≥ v`. By Lemma 3 its
+     `high_pqc` is a PrepareQC at a view `≥ v`, formed earlier, hence for `c`, and `X` adopted it
+     when it accepted the TC (§6.7 rule 3 precedes the eviction): `c ∈ Π_X`. Before `X` accepts
+     such a TC, its recorded Prepare `(v, c)` keeps `c ∈ Π_X` (point 5).
+
+   So no violation occurs: every member of `V` holds `c` until it applies `h`, no `UC(h, u, c)`
+   exists, and every PrepareQC of height `h` at a view `≥ v` is for `c`.
+
      1. A and B store `b` and vote for it at `v`.
      2. F forms `PrepareQC(b, v)` and gives it to A and C only.
      3. A, C and F Commit-vote, and F withholds the CommitQC.
@@ -2516,7 +2578,7 @@ front of the `Prune` of its height.
      5. Every re-proposal of `b` gets two votes, and the certificate one signature, for ever.
 
 8. *Model.* `scripts/formal/sumeragi_body_store_model.py` enumerates every choice of the network and
-   of one faulty member for `n = 4` and three views before GST. In a second world all four members
+   of one faulty member for `n = 4` and two views before GST. In a second world all four members
    are honest and only the network chooses. The model checks every view boundary for:
    - agreement, counting withheld CommitQCs;
    - the honest holders of a committed block;
