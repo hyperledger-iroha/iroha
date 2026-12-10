@@ -74,6 +74,10 @@ where
         .map_err(|_| Error::Original("canonical frame"))
 }
 fn authorize(account: &AccountId, message: &[u8; 32], signature: &[u8]) -> Result<(), Error> {
+    // TODO(account-id cutover): verify under the carried account key once it
+    // is bound to `account`, checking class, clear curve `0x01`, key and
+    // binding in the order of `specs/account_id_commitment.md` section 6.5;
+    // an ID no longer yields its key.
     let key = account
         .try_signatory()
         .filter(|key| key.algorithm() == Algorithm::Ed25519)

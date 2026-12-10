@@ -137,10 +137,9 @@ pub(crate) fn account(original: &[u8], expected_digest: &[u8; 32]) -> Result<Acc
         )
     })
     .map_err(|error| Error::decode_attempt(error, "canonical account frame"))?;
-    account
-        .try_signatory()
-        .filter(|key| key.algorithm() == Algorithm::Ed25519)
-        .ok_or(Error::Authority("existing single Ed25519 account"))?;
+    if account.single_key_algorithm() != Ok(Algorithm::Ed25519) {
+        return Err(Error::Authority("existing single Ed25519 account"));
+    }
     if kagemusha_wallet_account_digest_v1(&account)
         .map_err(|_| Error::Authority("account digest"))?
         != *expected_digest
@@ -206,6 +205,10 @@ pub(crate) fn authorize_account(
     challenge: &[u8],
     original: &[u8],
 ) -> Result<(), Error> {
+    // TODO(account-id cutover): verify under the carried account key once it
+    // is bound to `account`, checking class, clear curve `0x01`, key and
+    // binding in the order of `specs/account_id_commitment.md` section 6.5;
+    // an ID no longer yields its key.
     let key = account
         .try_signatory()
         .filter(|key| key.algorithm() == Algorithm::Ed25519)
