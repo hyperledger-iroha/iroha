@@ -15,7 +15,7 @@ use super::cluster::Cluster;
 use crate::{
     api::{Event, LocalParams},
     machine::Build,
-    message::WireMessage,
+    message::{LOAD_WINDOW, WireMessage},
     types::{ChainParams, Millis, ValidatorIndex},
 };
 
@@ -258,15 +258,27 @@ fn idle_arrival_within_f_views_differs_from_a_crash() {
 
 /// Re-sign every timeout node `byz` sends with the load attestation `since` (a faulty signer).
 fn forge_loads(c: &mut Cluster, byz: usize, since: Option<u64>) {
-    let signer = c.v.signer(u32::try_from(byz).unwrap()).clone();
+    forge_loads_by(c, &[byz], since);
+}
+
+/// Re-sign every timeout the nodes `byz` send with the load attestation `since` (faulty
+/// signers acting together).
+fn forge_loads_by(c: &mut Cluster, byz: &[usize], since: Option<u64>) {
+    let signers: Vec<(usize, _)> = byz
+        .iter()
+        .map(|b| (*b, c.v.signer(u32::try_from(*b).unwrap()).clone()))
+        .collect();
     let crypto = c.v.crypto.clone();
     c.rewrite = Box::new(move |from, msg| {
-        if from != byz {
+        let Some((_, signer)) = signers.iter().find(|(b, _)| *b == from) else {
             return;
-        }
+        };
         if let WireMessage::Timeout(t) = msg {
-            t.loaded_since = since.filter(|since| *since <= t.view);
-            let sign = |m: &[u8]| crate::crypto::Signer::sign(&signer, m).expect("fixture signing");
+            // A forger keeps its statement valid: within the load window (§2.1).
+            t.loaded_since = since
+                .filter(|since| *since <= t.view)
+                .map(|since| since.max(t.view.saturating_sub(LOAD_WINDOW - 1)));
+            let sign = |m: &[u8]| crate::crypto::Signer::sign(signer, m).expect("fixture signing");
             t.sig = sign(&t.preimage());
             if let Some(load) = t.load_preimage() {
                 let shares = [t.sig, sign(&load)];
@@ -335,4 +347,48 @@ fn faulty_load_denial_never_unnames_a_loaded_failure() {
         ]
     );
     assert_eq!(d3, vec![u32::try_from(crashed).unwrap()]);
+}
+
+/// The demotion requirement with a full faulty minority, n = 7 (`f = 2`): one faulty member is
+/// silent (crashed before height 1) and the other attests load at every anchor of a long idle
+/// period. When work arrives, no header names and no `D_h` holds anyone but the silent member,
+/// and the silent member is demoted after it fails a turn under load (requirement (a) with both
+/// faulty members acting, and (b′) with `2f + 1` live honest holders).
+#[test]
+fn faulty_minority_on_an_idle_chain_demotes_only_the_silent_member() {
+    let mut c = Cluster::with(7, LocalParams::default(), ChainParams::default(), true);
+    let topology = c.nodes[0].core.as_ref().unwrap().topology_of(1).unwrap();
+    let silent = usize::try_from(topology.leader(2)).unwrap();
+    let forger = usize::try_from(topology.leader(4)).unwrap();
+    assert_ne!(silent, forger);
+    forge_loads_by(&mut c, &[forger], Some(0));
+    c.crash(silent);
+    let live: Vec<usize> = (0..7).filter(|i| *i != silent).collect();
+    // Idle past a full rotation of height 1: every view fails and is advanced by a TC.
+    idle_until_view(&mut c, &live, 9, 900_000);
+    deliver_work(&mut c, &live);
+    let silent_index = u32::try_from(silent).unwrap();
+    let silent_key = c.v.committee.get(silent_index).unwrap().clone();
+    let mut demoted_from = None;
+    for height in 3..16 {
+        let d = demoted_at(&mut c, &live, height, 300_000);
+        assert!(
+            d.iter().all(|m| *m == silent_index),
+            "D_{height} = {d:?} holds a member other than the silent {silent}"
+        );
+        if demoted_from.is_none() && d.contains(&silent_index) {
+            demoted_from = Some(height);
+        }
+    }
+    for (height, block) in &c.blocks {
+        assert!(
+            block.header().skipped_leaders.iter().all(|k| *k == silent_key),
+            "height {height} names {:?}",
+            block.header().skipped_leaders
+        );
+    }
+    assert!(
+        demoted_from.is_some(),
+        "the silent member {silent} is demoted once it fails a turn under load"
+    );
 }
